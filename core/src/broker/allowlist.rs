@@ -17,6 +17,11 @@
 //! - `[[login]]` references: a vault item, its permitted HTTPS origins and
 //!   its login URL (on one of those origins). The caller names only the
 //!   reference;
+//! - `[dashboard]` (optional, ADR-045 §4 and §6): the dashboard process
+//!   that may unlock and lock the broker and use the live login view: the
+//!   OS user it runs as (a client uid: the dashboard runs as the workspace
+//!   user) and its executable, a protected path (the root-owned copy of
+//!   `nucleus`). Without it the broker refuses the dashboard;
 //! - `[[value]]` references: a vault item field, the OS user the consumer
 //!   runs as (`consumer_uid`, never a client uid or the operator uid, so no
 //!   process of the workspace user can receive the value), and the
@@ -50,6 +55,10 @@
 //!
 //! [browser]                     # the broker's own Chrome
 //! executable = "/opt/google/chrome/chrome"
+//!
+//! [dashboard]                   # unlock and live view from the dashboard
+//! uid = 501
+//! executable = "/usr/local/libexec/nucleus/nucleus"
 //! ```
 
 use super::origin::HttpsOrigin;
@@ -71,6 +80,22 @@ pub struct Allowlist {
     pub store: Option<StoreConfig>,
     /// The broker's own browser (`[browser]`). Without it every login fails.
     pub browser: Option<BrowserConfig>,
+    /// The dashboard (`[dashboard]`). Without it the dashboard can neither
+    /// unlock nor use the live view.
+    pub dashboard: Option<DashboardConfig>,
+}
+
+/// `[dashboard]`: the dashboard process the broker accepts for the unlock,
+/// the lock and the live login view (ADR-045 §4, §6). The dashboard runs as
+/// the workspace user, so `uid` is a client uid; the broker tells it apart
+/// from a session by its executable (a protected path, checked at each
+/// request) and by an ancestry without an agent session. Both are second
+/// layers: see the implementation notes, "Residuals".
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardConfig {
+    pub uid: u32,
+    pub executable: PathBuf,
 }
 
 /// `[store]`: where the machine's operational account lives (ADR-045 §2).
@@ -157,6 +182,8 @@ struct RawFile {
     store: Option<StoreConfig>,
     #[serde(default)]
     browser: Option<BrowserConfig>,
+    #[serde(default)]
+    dashboard: Option<DashboardConfig>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +292,16 @@ impl Allowlist {
         if raw.browser.as_ref().is_some_and(|b| !b.executable.is_absolute()) {
             bail!("[browser] executable must be an absolute path");
         }
+        if let Some(d) = &raw.dashboard {
+            if !raw.client_uids.contains(&d.uid) {
+                bail!("[dashboard] uid {} is not a client uid; the dashboard runs as the workspace user", d.uid);
+            }
+            if !d.executable.is_absolute()
+                || d.executable.components().any(|p| matches!(p, std::path::Component::ParentDir | std::path::Component::CurDir))
+            {
+                bail!("[dashboard] executable must be an absolute, canonical path");
+            }
+        }
         Ok(Self {
             client_uids: raw.client_uids,
             operator_uid: raw.operator_uid,
@@ -273,6 +310,7 @@ impl Allowlist {
             values,
             store: raw.store,
             browser: raw.browser,
+            dashboard: raw.dashboard,
         })
     }
 
@@ -383,6 +421,9 @@ consumers = ["/usr/local/libexec/nucleus/backup"]
         assert_eq!(a.login("site-a").unwrap().origins.len(), 2);
         assert!(a.value("backup-key").is_some());
         assert!(a.login("backup-key").is_none());
+        assert!(a.dashboard.is_none());
+        let d = Allowlist::parse(&format!("{OK}[dashboard]\nuid = 501\nexecutable = \"/usr/local/libexec/nucleus/nucleus\"\n")).unwrap();
+        assert_eq!(d.dashboard.unwrap().uid, 501);
         for (bad, why) in [
             (OK.replace("https://login.example.com/signin", "http://login.example.com/signin"), "http login url"),
             (OK.replace("https://login.example.com/signin", "https://other.example.com/signin"), "login url off origin"),
@@ -395,6 +436,10 @@ consumers = ["/usr/local/libexec/nucleus/backup"]
             (OK.replace("consumer_uid = 0", "consumer_uid = 502"), "consumer runs as the operator"),
             (OK.replace("consumer_uid = 0\n", ""), "consumer uid missing"),
             (OK.replace("/usr/local/libexec/nucleus/backup", "/usr/local/libexec/../nucleus/backup"), "non-canonical consumer"),
+            (format!("{OK}[dashboard]\nuid = 502\nexecutable = \"/usr/local/libexec/nucleus/nucleus\"\n"), "dashboard as the operator"),
+            (format!("{OK}[dashboard]\nuid = 501\nexecutable = \"nucleus\"\n"), "relative dashboard executable"),
+            (format!("{OK}[dashboard]\nuid = 501\nexecutable = \"/a/../nucleus\"\n"), "non-canonical dashboard executable"),
+            (format!("{OK}[dashboard]\nuid = 501\nexecutable = \"/a/nucleus\"\nport = 1\n"), "unknown dashboard field"),
         ] {
             assert!(Allowlist::parse(&bad).is_err(), "{why}");
         }

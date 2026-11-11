@@ -18,6 +18,12 @@
 //! - an unlock, or a new period (the broker restarted or was locked again),
 //!   closes the open rows of earlier periods.
 //!
+//! Failed unlocks (review M3) are part of the same row: a locked period in
+//! which an unlock failed opens the row too (or updates it), keeps the
+//! count in `failed`, and queues one WhatsApp alert of its own
+//! ([`FAILED_ALERT_TEXT`], deduplicated on the period's id). An unlock from
+//! the dashboard that fails runs the check at once.
+//!
 //! [`open_waits`] lists the open rows; ADR-046's "login steps" source
 //! ([`crate::needs_you::sources::BrokerLogins`]) reports each as a numbered
 //! broker-locked line. Every word of the alert and of the line is code; only
@@ -34,22 +40,28 @@ pub const DB_PATH: &str = "memory/broker_waits.db";
 /// you" page when `NUCLEUS_PUBLIC_URL` is set, else empty.
 pub const ALERT_TEXT: &str = "🔒 The login broker is locked and a task is waiting for it. Unlock it from the operator's own account: nucleus broker unlock.";
 
-/// One open locked period with waiting consumers.
+/// The WhatsApp alert for failed unlocks in a locked period, code-owned.
+pub const FAILED_ALERT_TEXT: &str = "⚠️ An unlock of the login broker failed: a wrong master password was entered. If it was not you, someone is trying the password; the broker stays locked.";
+
+/// One open locked period with waiting consumers or failed unlocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenWait {
     /// The row id: the item's number.
     pub id: i64,
     /// Secret requests the broker refused in this period (last check).
     pub waiting: u64,
+    /// Unlocks that failed in this period (last check).
+    pub failed: u64,
     /// When the wait was first seen (RFC 3339).
     pub since: String,
 }
 
-pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
-    version: 1,
-    name: "adr045-broker-waits",
-    step: crate::migrate::Step::Sql(
-        "CREATE TABLE IF NOT EXISTS broker_waits (
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration {
+        version: 1,
+        name: "adr045-broker-waits",
+        step: crate::migrate::Step::Sql(
+            "CREATE TABLE IF NOT EXISTS broker_waits (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             episode TEXT NOT NULL UNIQUE,
             opened_at TEXT NOT NULL,
@@ -57,8 +69,17 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration
             alert_outbound_id INTEGER,
             closed_at TEXT
         )",
-    ),
-}];
+        ),
+    },
+    crate::migrate::Migration {
+        version: 2,
+        name: "adr045-broker-failed-unlocks",
+        step: crate::migrate::Step::Sql(
+            "ALTER TABLE broker_waits ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE broker_waits ADD COLUMN failed_alert_outbound_id INTEGER",
+        ),
+    },
+];
 
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
@@ -80,13 +101,15 @@ pub struct Checked {
     pub opened: Option<i64>,
     /// The outbound row of the alert queued now, if any.
     pub alerted: Option<i64>,
+    /// The outbound row of the failed-unlock alert queued now, if any.
+    pub failed_alerted: Option<i64>,
     pub closed: u64,
 }
 
-fn alert_body(public_url: Option<&str>) -> String {
+fn alert_body(text: &str, public_url: Option<&str>) -> String {
     match public_url.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(u) => format!("{ALERT_TEXT}\n{}/needs-you", u.trim_end_matches('/')),
-        None => ALERT_TEXT.to_string(),
+        Some(u) => format!("{text}\n{}/needs-you", u.trim_end_matches('/')),
+        None => text.to_string(),
     }
 }
 
@@ -106,42 +129,62 @@ pub async fn observe(pool: &SqlitePool, whatsapp: Option<&SqlitePool>, state: &B
         .await?;
     out.closed = r.rows_affected();
     let Some(episode) = current else { return Ok(out) };
-    if state.waiting == 0 {
+    if state.waiting == 0 && state.failed_in_episode == 0 {
         return Ok(out);
     }
-    let existing: Option<(i64, Option<i64>)> =
-        sqlx::query_as("SELECT id, alert_outbound_id FROM broker_waits WHERE episode = ?1").bind(&episode).fetch_optional(pool).await?;
-    let (id, alerted) = match existing {
-        Some((id, alerted)) => {
-            sqlx::query("UPDATE broker_waits SET waiting = ?1 WHERE id = ?2").bind(state.waiting as i64).bind(id).execute(pool).await?;
-            (id, alerted)
+    let existing: Option<(i64, Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT id, alert_outbound_id, failed_alert_outbound_id FROM broker_waits WHERE episode = ?1")
+            .bind(&episode)
+            .fetch_optional(pool)
+            .await?;
+    let (id, alerted, failed_alerted) = match existing {
+        Some((id, alerted, failed_alerted)) => {
+            sqlx::query("UPDATE broker_waits SET waiting = ?1, failed = ?2 WHERE id = ?3")
+                .bind(state.waiting as i64)
+                .bind(state.failed_in_episode as i64)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            (id, alerted, failed_alerted)
         }
         None => {
-            let (id,): (i64,) =
-                sqlx::query_as("INSERT INTO broker_waits (episode, opened_at, waiting) VALUES (?1, ?2, ?3) RETURNING id")
-                    .bind(&episode)
-                    .bind(&now)
-                    .bind(state.waiting as i64)
-                    .fetch_one(pool)
-                    .await?;
+            let (id,): (i64,) = sqlx::query_as(
+                "INSERT INTO broker_waits (episode, opened_at, waiting, failed) VALUES (?1, ?2, ?3, ?4) RETURNING id",
+            )
+            .bind(&episode)
+            .bind(&now)
+            .bind(state.waiting as i64)
+            .bind(state.failed_in_episode as i64)
+            .fetch_one(pool)
+            .await?;
             out.opened = Some(id);
-            (id, None)
+            (id, None, None)
         }
     };
-    if alerted.is_none() {
-        if let Some(wa) = whatsapp {
-            let body = alert_body(public_url);
-            let qid = crate::whatsapp_queue::enqueue_text_once(
-                wa,
-                crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
-                &body,
-                "broker",
-                &format!("broker-locked:{episode}"),
-            )
-            .await?;
-            sqlx::query("UPDATE broker_waits SET alert_outbound_id = ?1 WHERE id = ?2").bind(qid).bind(id).execute(pool).await?;
-            out.alerted = Some(qid);
-        }
+    let Some(wa) = whatsapp else { return Ok(out) };
+    if alerted.is_none() && state.waiting > 0 {
+        let qid = crate::whatsapp_queue::enqueue_text_once(
+            wa,
+            crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+            &alert_body(ALERT_TEXT, public_url),
+            "broker",
+            &format!("broker-locked:{episode}"),
+        )
+        .await?;
+        sqlx::query("UPDATE broker_waits SET alert_outbound_id = ?1 WHERE id = ?2").bind(qid).bind(id).execute(pool).await?;
+        out.alerted = Some(qid);
+    }
+    if failed_alerted.is_none() && state.failed_in_episode > 0 {
+        let qid = crate::whatsapp_queue::enqueue_text_once(
+            wa,
+            crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+            &alert_body(FAILED_ALERT_TEXT, public_url),
+            "broker",
+            &format!("broker-failed-unlock:{episode}"),
+        )
+        .await?;
+        sqlx::query("UPDATE broker_waits SET failed_alert_outbound_id = ?1 WHERE id = ?2").bind(qid).bind(id).execute(pool).await?;
+        out.failed_alerted = Some(qid);
     }
     Ok(out)
 }
@@ -180,10 +223,13 @@ pub async fn open_waits(workspace_root: &Path) -> Result<Vec<OpenWait>> {
         return Ok(Vec::new());
     }
     let pool = crate::db::open_read_only(&path).await?;
-    let rows: Result<Vec<(i64, i64, String)>, _> =
-        sqlx::query_as("SELECT id, waiting, opened_at FROM broker_waits WHERE closed_at IS NULL ORDER BY id").fetch_all(&pool).await;
+    let rows: Result<Vec<(i64, i64, i64, String)>, _> =
+        sqlx::query_as("SELECT id, waiting, failed, opened_at FROM broker_waits WHERE closed_at IS NULL ORDER BY id").fetch_all(&pool).await;
     pool.close().await;
-    Ok(rows?.into_iter().map(|(id, waiting, since)| OpenWait { id, waiting: waiting.max(0) as u64, since }).collect())
+    Ok(rows?
+        .into_iter()
+        .map(|(id, waiting, failed, since)| OpenWait { id, waiting: waiting.max(0) as u64, failed: failed.max(0) as u64, since })
+        .collect())
 }
 
 #[cfg(test)]
@@ -199,6 +245,7 @@ mod tests {
             unlock_blocked_secs: 0,
             locked_episode: Some(episode.into()),
             waiting,
+            ..Default::default()
         }
     }
 
@@ -208,6 +255,32 @@ mod tests {
 
     async fn outbound(wa: &SqlitePool) -> Vec<(String, String, String)> {
         sqlx::query_as("SELECT target, body, source FROM outbound_queue ORDER BY id").fetch_all(wa).await.unwrap()
+    }
+
+    /// Review M3: a failed unlock in a locked period opens the period's
+    /// item (even with nobody waiting) and sends one alert of its own; a
+    /// waiting consumer later adds the locked alert; the unlock closes it.
+    #[tokio::test]
+    async fn failed_unlocks_open_the_item_and_alert_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open(tmp.path()).await.unwrap();
+        let wa = crate::whatsapp_queue::open(tmp.path()).await.unwrap();
+        let failed = |n: u64, waiting: u64| BrokerState { failed_in_episode: n, ..locked("e1", waiting) };
+        let c = observe(&pool, Some(&wa), &failed(1, 0), None).await.unwrap();
+        assert!(c.opened.is_some() && c.failed_alerted.is_some() && c.alerted.is_none(), "{c:?}");
+        for n in 2..4 {
+            let c = observe(&pool, Some(&wa), &failed(n, 0), None).await.unwrap();
+            assert_eq!((c.opened, c.failed_alerted, c.alerted), (None, None, None));
+        }
+        let c = observe(&pool, Some(&wa), &failed(3, 2), None).await.unwrap();
+        assert!(c.alerted.is_some() && c.failed_alerted.is_none());
+        let items = open_waits(tmp.path()).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].failed, items[0].waiting), (3, 2));
+        let sent: Vec<String> = outbound(&wa).await.into_iter().map(|r| r.1).collect();
+        assert_eq!(sent, vec![FAILED_ALERT_TEXT.to_string(), ALERT_TEXT.to_string()]);
+        assert_eq!(observe(&pool, Some(&wa), &unlocked(), None).await.unwrap().closed, 1);
+        assert!(open_waits(tmp.path()).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -142,9 +142,19 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let usage_state = Arc::new(handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents));
     app = app.nest("/usage/api", handlers::usage::router(usage_state));
 
-    // ADR-045 broker unlock and live login view: behind the ADR-040 §6
-    // operator gate.
-    app = app.nest("/broker/api", handlers::broker::router(operator_gate.clone()));
+    // ADR-045 broker unlock and live login view: refused from an agent
+    // session (the loopback peer's ancestry), then behind the ADR-040 §6
+    // operator gate. The socket is owner-checked at every request.
+    let broker_socket = std::env::var_os("NUCLEUS_BROKER_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(nucleus_core::broker::client::DEFAULT_SOCKET));
+    let broker_routes = Arc::new(handlers::broker::BrokerRoutes {
+        gate: operator_gate.clone(),
+        broker: Arc::new(handlers::broker::SocketBroker { socket: broker_socket.clone() }),
+        peer: Arc::new(handlers::broker::SystemPeerCheck { local_port: settings.ports.nucleus_dashboard }),
+        alert: Some((workspace_root.clone(), broker_socket)),
+    });
+    app = app.nest("/broker/api", handlers::broker::router(broker_routes));
 
     // Vault — filesystem mtime feed over the Obsidian vault.
     // Tilde-expand the configured vault_path since the config loader
@@ -385,7 +395,8 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    // The peer address reaches the broker routes' session check.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 

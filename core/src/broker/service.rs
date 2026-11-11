@@ -1,13 +1,26 @@
 //! The broker's verbs, independent of the socket (ADR-045 §3, §4).
 
-use super::allowlist::{Allowlist, check_protected_path};
-use super::browser::LoginBrowser;
+use super::allowlist::{Allowlist, LoginRef, check_protected_path};
+use super::browser::{BrowserContext, LiveView, LoginBrowser};
 use super::peer::Chain;
-use super::protocol::{BrokerState, Request, Response};
+use super::protocol::{BrokerState, InputEvent, MAX_INPUT_EVENTS, Request, Response, StepInfo};
+use super::storage_state::StorageState;
 use super::store::{SecretStore, StoreError, UnlockedStore};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+
+/// Operator steps held at once (each is a browser process).
+pub const MAX_STEPS: usize = 2;
+/// How long a login waits at the operator's step (ADR-045 §6).
+pub const STEP_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// How often a held page is checked for the end of the step.
+pub const STEP_POLL: Duration = Duration::from_secs(2);
+/// How long a `step_frame` waits for a new frame.
+pub const FRAME_WAIT: Duration = Duration::from_secs(2);
+/// How long a step's end waits for its `login_continue`.
+pub const OUTCOME_KEEP: Duration = Duration::from_secs(5 * 60);
 
 /// Failed unlocks in a row before unlocks are refused for a back-off.
 pub const MAX_FAILED_UNLOCKS: u32 = 5;
@@ -31,7 +44,41 @@ pub struct Broker {
     /// it) must have: root and the broker's own user, so the workspace user
     /// cannot replace it.
     exe_owners: Vec<u32>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    /// Operator steps by id (ADR-045 §6): logins stopped at a second step
+    /// with their page held for the live login view.
+    steps: Arc<std::sync::Mutex<HashMap<String, Step>>>,
+    /// Timing of the steps (tests shorten it).
+    step_timing: StepTiming,
+}
+
+/// The step timings; [`StepTiming::default`] is production's.
+#[derive(Debug, Clone, Copy)]
+pub struct StepTiming {
+    pub lifetime: Duration,
+    pub poll: Duration,
+    pub frame_wait: Duration,
+    pub outcome_keep: Duration,
+}
+
+impl Default for StepTiming {
+    fn default() -> Self {
+        Self { lifetime: STEP_LIFETIME, poll: STEP_POLL, frame_wait: FRAME_WAIT, outcome_keep: OUTCOME_KEEP }
+    }
+}
+
+/// How an operator step ended: the state to hand over and its origins, or
+/// a refusal code and message.
+type StepOutcome = Result<(StorageState, Vec<String>), (String, String)>;
+
+struct Step {
+    reference: String,
+    started: Instant,
+    deadline: Instant,
+    live: Arc<dyn LiveView>,
+    outcome: watch::Receiver<Option<StepOutcome>>,
+    /// Ends the step early (a lock).
+    cancel: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -50,6 +97,8 @@ struct Inner {
     /// Blocks since the last successful unlock; sets the back-off.
     blocks: u32,
     unlock_blocked_until: Option<Instant>,
+    /// Failed unlocks in the current locked period.
+    failed_in_episode: u64,
 }
 
 enum Refusal {
@@ -96,7 +145,21 @@ impl Broker {
     /// A broker that starts locked.
     pub fn new(store: Arc<dyn SecretStore>, browser: Arc<dyn LoginBrowser>, allowlist: Allowlist, exe_owners: Vec<u32>) -> Self {
         let inner = Inner { episode: uuid::Uuid::new_v4().to_string(), ..Inner::default() };
-        Self { store, browser, allowlist, exe_owners, inner: Mutex::new(inner) }
+        Self {
+            store,
+            browser,
+            allowlist,
+            exe_owners,
+            inner: Arc::new(Mutex::new(inner)),
+            steps: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            step_timing: StepTiming::default(),
+        }
+    }
+
+    /// The same broker with other step timings (tests).
+    pub fn with_step_timing(mut self, t: StepTiming) -> Self {
+        self.step_timing = t;
+        self
     }
 
     /// Handle one request. Every outcome is written to the audit log
@@ -105,6 +168,9 @@ impl Broker {
         let verb = req.verb();
         let reference = match &req {
             Request::Login { reference } | Request::Value { reference } => Some(reference.clone()),
+            Request::LoginContinue { step } | Request::StepFrame { step, .. } | Request::StepInput { step, .. } => {
+                Some(format!("step:{step}"))
+            }
             _ => None,
         };
         let resp = self.dispatch(caller, req).await;
@@ -144,6 +210,17 @@ impl Broker {
             Request::Login { reference } if self.is_client(uid) => self.login(&reference).await,
             Request::Login { .. } => Err(Refusal::NotAllowed("login is for the client users".into())),
             Request::Value { reference } => self.value(caller, &reference).await,
+            Request::LoginContinue { step } if self.is_client(uid) => self.login_continue(&step).await,
+            Request::LoginContinue { .. } => Err(Refusal::NotAllowed("login_continue is for the client users".into())),
+            Request::Steps => self.dashboard_only(caller).map(|()| self.list_steps()),
+            Request::StepFrame { step, after } => match self.dashboard_only(caller) {
+                Ok(()) => self.step_frame(&step, after).await,
+                Err(e) => Err(e),
+            },
+            Request::StepInput { step, events } => match self.dashboard_only(caller) {
+                Ok(()) => self.step_input(&step, &events).await,
+                Err(e) => Err(e),
+            },
         };
         out.unwrap_or_else(Refusal::response)
     }
@@ -161,6 +238,9 @@ impl Broker {
                 unlock_blocked_secs: blocked,
                 locked_episode: inner.unlocked.is_none().then(|| inner.episode.clone()),
                 waiting: if inner.unlocked.is_none() { inner.waiting } else { 0 },
+                failed_in_episode: if inner.unlocked.is_none() { inner.failed_in_episode } else { 0 },
+                operator_steps: self.open_steps().len() as u64,
+                dashboard: self.allowlist.dashboard.is_some(),
             }),
             ..Response::ok()
         }
@@ -179,8 +259,40 @@ impl Broker {
         Ok(())
     }
 
+    /// The dashboard of `[dashboard]`: its OS user, running its registered
+    /// executable (protected: root or the broker's user own it and every
+    /// directory above it), with no agent session in its ancestry. The
+    /// dashboard runs as the workspace user, so this is weaker than the
+    /// operator's own OS user: see the implementation notes, "Residuals".
+    fn dashboard_only(&self, caller: &Caller) -> Result<(), Refusal> {
+        let Some(d) = &self.allowlist.dashboard else {
+            return Err(Refusal::NotAllowed("this broker does not accept the dashboard (no [dashboard] in its allowlist)".into()));
+        };
+        if caller.uid != d.uid {
+            return Err(Refusal::NotAllowed("only the dashboard may use this verb".into()));
+        }
+        if let Some(why) = caller.chain.session_ancestor(&self.allowlist.session_executables) {
+            return Err(Refusal::NotAllowed(format!("refused from a session: {why}")));
+        }
+        if caller.chain.caller.exe.as_ref() != Some(&d.executable) {
+            return Err(Refusal::NotAllowed("only the dashboard's registered executable may use this verb".into()));
+        }
+        check_protected_path(&d.executable, &self.exe_owners)
+            .map_err(|e| Refusal::NotAllowed(format!("the dashboard's executable is not protected: {e}")))?;
+        Ok(())
+    }
+
+    /// Unlock and lock: the operator's own OS user, or the dashboard.
+    fn operator_or_dashboard(&self, caller: &Caller) -> Result<(), Refusal> {
+        match self.operator_only(caller) {
+            Ok(()) => Ok(()),
+            Err(_) if self.allowlist.dashboard.as_ref().is_some_and(|d| d.uid == caller.uid) => self.dashboard_only(caller),
+            Err(op) => Err(op),
+        }
+    }
+
     async fn unlock(&self, caller: &Caller, master: &super::secret::Secret) -> Result<Response, Refusal> {
-        self.operator_only(caller)?;
+        self.operator_or_dashboard(caller)?;
         {
             let inner = self.inner.lock().await;
             if let Some(t) = inner.unlock_blocked_until.filter(|t| Instant::now() < *t) {
@@ -203,6 +315,7 @@ impl Broker {
                 if e == StoreError::BadUnlock {
                     inner.failed_in_row += 1;
                     inner.failed_unlocks += 1;
+                    inner.failed_in_episode += 1;
                     tracing::warn!(target: "nucleus::broker::audit", failed_unlocks = inner.failed_unlocks, "failed unlock");
                     if inner.failed_in_row >= MAX_FAILED_UNLOCKS {
                         let backoff = unlock_backoff(inner.blocks);
@@ -217,11 +330,18 @@ impl Broker {
     }
 
     async fn lock(&self, caller: &Caller) -> Result<Response, Refusal> {
-        self.operator_only(caller)?;
-        let mut inner = self.inner.lock().await;
-        if inner.unlocked.take().is_some() {
-            inner.episode = uuid::Uuid::new_v4().to_string();
-            inner.waiting = 0;
+        self.operator_or_dashboard(caller)?;
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.unlocked.take().is_some() {
+                inner.episode = uuid::Uuid::new_v4().to_string();
+                inner.waiting = 0;
+                inner.failed_in_episode = 0;
+            }
+        }
+        // A lock forgets everything: every open operator step ends.
+        for s in self.steps.lock().unwrap().values() {
+            s.cancel.notify_one();
         }
         Ok(Response::ok())
     }
@@ -244,22 +364,151 @@ impl Broker {
     }
 
     async fn login(&self, reference: &str) -> Result<Response, Refusal> {
+        use super::login::{LoginFailure, Outcome};
         let r = self.allowlist.login(reference).ok_or(Refusal::UnknownReference)?;
         let store = self.unlocked().await?;
         let item = store.login(&r.item).await.map_err(Refusal::Store)?;
-        let result = super::login::login(self.browser.as_ref(), r, &item).await;
+        let hold = self.open_steps().len() < MAX_STEPS;
+        let result = super::login::login_or_hold(self.browser.as_ref(), r, &item, hold).await;
         drop(item);
         match result {
-            Ok(state) => Ok(Response {
+            Ok(Outcome::Done(state)) => Ok(Response {
                 storage_state: Some(state),
                 origins: Some(r.origins.iter().map(|o| o.serialize()).collect()),
                 ..Response::ok()
             }),
+            Ok(Outcome::Held(ctx)) => {
+                let f = LoginFailure::NeedsOperator;
+                let step = self.hold_step(r, ctx).await;
+                Ok(Response { step, ..Response::refuse(f.code(), f.to_string()) })
+            }
             Err(f) => {
-                if let super::login::LoginFailure::Browser(detail) = &f {
+                if let LoginFailure::Browser(detail) = &f {
                     tracing::warn!(target: "nucleus::broker", reference, error = %redact_for_log(detail), "browser error");
                 }
                 Ok(Response::refuse(f.code(), f.to_string()))
+            }
+        }
+    }
+
+    /// The steps still waiting for the operator (not ended).
+    fn open_steps(&self) -> Vec<StepInfo> {
+        let now = Instant::now();
+        let steps = self.steps.lock().unwrap();
+        let mut out: Vec<StepInfo> = steps
+            .iter()
+            .filter(|(_, s)| s.outcome.borrow().is_none())
+            .map(|(id, s)| StepInfo {
+                id: id.clone(),
+                reference: s.reference.clone(),
+                age_secs: now.saturating_duration_since(s.started).as_secs(),
+                expires_in_secs: s.deadline.saturating_duration_since(now).as_secs(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then(a.id.cmp(&b.id)));
+        out
+    }
+
+    /// Keep a login's page open at the operator's step: start its live
+    /// view and a task that watches for the end of the step. Returns the
+    /// step id, or `None` when the page cannot be shown (it is closed).
+    async fn hold_step(&self, r: &LoginRef, mut ctx: Box<dyn BrowserContext>) -> Option<String> {
+        let live = match ctx.live_view().await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(target: "nucleus::broker", reference = %r.reference, error = %redact_for_log(&e.0), "live view unavailable");
+                ctx.close().await;
+                return None;
+            }
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = watch::channel(None);
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let t = self.step_timing;
+        let now = Instant::now();
+        self.steps.lock().unwrap().insert(
+            id.clone(),
+            Step { reference: r.reference.clone(), started: now, deadline: now + t.lifetime, live: live.clone(), outcome: rx, cancel: cancel.clone() },
+        );
+        tracing::info!(target: "nucleus::broker::audit", reference = %r.reference, step = %id, "login waits at the operator's step");
+        let (store, inner, steps, r, step_id) = (self.store.clone(), self.inner.clone(), self.steps.clone(), r.clone(), id.clone());
+        tokio::spawn(async move {
+            let outcome = watch_step(ctx.as_mut(), &r, &store, &inner, &cancel, now + t.lifetime, t.poll).await;
+            live.stop().await;
+            ctx.close().await;
+            tracing::info!(
+                target: "nucleus::broker::audit",
+                reference = %r.reference,
+                step = %step_id,
+                ok = outcome.is_ok(),
+                error = outcome.as_ref().err().map(|e| e.0.as_str()).unwrap_or(""),
+                "operator step ended"
+            );
+            let _ = tx.send(Some(outcome));
+            // The end waits a while for the login client to collect it.
+            tokio::time::sleep(t.outcome_keep).await;
+            steps.lock().unwrap().remove(&step_id);
+        });
+        Some(id)
+    }
+
+    /// Wait for the end of step `id` and hand over its state, once.
+    async fn login_continue(&self, id: &str) -> Result<Response, Refusal> {
+        let rx = self.steps.lock().unwrap().get(id).map(|s| s.outcome.clone());
+        let Some(mut rx) = rx else {
+            return Ok(Response::refuse("unknown_step", "no such operator step (it ended or was collected)"));
+        };
+        let limit = self.step_timing.lifetime + self.step_timing.poll * 2 + Duration::from_secs(30);
+        let ended = tokio::time::timeout(limit, rx.wait_for(|o| o.is_some())).await;
+        let outcome = match ended {
+            Ok(Ok(o)) => o.clone(),
+            _ => return Ok(Response::refuse("operator_step_expired", "the operator step did not end in time")),
+        };
+        self.steps.lock().unwrap().remove(id);
+        Ok(match outcome {
+            Some(Ok((state, origins))) => Response { storage_state: Some(state), origins: Some(origins), ..Response::ok() },
+            Some(Err((code, message))) => Response::refuse(&code, message),
+            None => Response::refuse("operator_step_expired", "the operator step did not end in time"),
+        })
+    }
+
+    fn list_steps(&self) -> Response {
+        Response { steps: Some(self.open_steps()), ..Response::ok() }
+    }
+
+    fn live_of(&self, id: &str) -> Result<Arc<dyn LiveView>, Refusal> {
+        let steps = self.steps.lock().unwrap();
+        match steps.get(id) {
+            Some(s) if s.outcome.borrow().is_none() => Ok(s.live.clone()),
+            _ => Err(Refusal::NotAllowed("no such open operator step".into())),
+        }
+    }
+
+    async fn step_frame(&self, id: &str, after: u64) -> Result<Response, Refusal> {
+        let live = match self.live_of(id) {
+            Ok(l) => l,
+            Err(_) => return Ok(Response::refuse("step_ended", "the operator step ended")),
+        };
+        let frame = live.frame(after, self.step_timing.frame_wait).await;
+        Ok(Response { frame, ..Response::ok() })
+    }
+
+    async fn step_input(&self, id: &str, events: &[InputEvent]) -> Result<Response, Refusal> {
+        if events.is_empty() || events.len() > MAX_INPUT_EVENTS {
+            return Ok(Response::refuse("bad_request", format!("send 1 to {MAX_INPUT_EVENTS} input events")));
+        }
+        if let Some(e) = events.iter().find_map(|e| e.check().err()) {
+            return Ok(Response::refuse("bad_request", e));
+        }
+        let live = match self.live_of(id) {
+            Ok(l) => l,
+            Err(_) => return Ok(Response::refuse("step_ended", "the operator step ended")),
+        };
+        match live.input(events).await {
+            Ok(()) => Ok(Response::ok()),
+            Err(e) => {
+                tracing::warn!(target: "nucleus::broker", step = id, error = %redact_for_log(&e.0), "live view input failed");
+                Ok(Response::refuse("browser_error", "the input did not reach the page (see the broker log)"))
             }
         }
     }
@@ -291,6 +540,66 @@ impl Broker {
         let store = self.unlocked().await?;
         let v = store.field(&r.item, &r.field).await.map_err(Refusal::Store)?;
         Ok(Response { value: Some(v.expose().to_string()), ..Response::ok() })
+    }
+}
+
+/// Watch a held page until the step ends: the page moved past the login
+/// (its state is handed over, checked as a login's: the password, fetched
+/// again for the check, must not be in it), the page left the reference's
+/// origins, the deadline passed, or the broker was locked.
+async fn watch_step(
+    ctx: &mut dyn BrowserContext,
+    r: &LoginRef,
+    store: &Arc<dyn SecretStore>,
+    inner: &Mutex<Inner>,
+    cancel: &tokio::sync::Notify,
+    deadline: Instant,
+    poll: Duration,
+) -> StepOutcome {
+    use super::login::{LoginFailure, StepCheck, hand_over, step_check};
+    let fail = |f: LoginFailure| {
+        if let LoginFailure::Browser(detail) = &f {
+            tracing::warn!(target: "nucleus::broker", reference = %r.reference, error = %redact_for_log(detail), "browser error");
+        }
+        Err((f.code().to_string(), f.to_string()))
+    };
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(poll) => {}
+            _ = cancel.notified() => {
+                return Err(("locked".into(), "the broker was locked; the operator step ended".into()));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(("operator_step_expired".into(), "the operator step did not end in time".into()));
+        }
+        let state = match step_check(ctx, r).await {
+            Ok(StepCheck::Waiting) => continue,
+            Ok(StepCheck::Done(state)) => state,
+            Err(f) => return fail(f),
+        };
+        // The password for the check, fetched again (nothing is kept while
+        // the step waits).
+        let unlocked = inner.lock().await.unlocked.clone();
+        let Some(unlocked) = unlocked else {
+            return Err(("locked".into(), "the broker was locked; the operator step ended".into()));
+        };
+        if store.ping().await.is_err() {
+            return Err(("store_unreachable".into(), "the secret store is unreachable".into()));
+        }
+        let item = match unlocked.login(&r.item).await {
+            Ok(i) => i,
+            Err(e) => {
+                let resp = Refusal::Store(e).response();
+                return Err((resp.error.unwrap_or_default(), resp.message.unwrap_or_default()));
+            }
+        };
+        let out = hand_over(state, r, &item.password);
+        drop(item);
+        return match out {
+            Ok(state) => Ok((state, r.origins.iter().map(|o| o.serialize()).collect())),
+            Err(f) => fail(f),
+        };
     }
 }
 

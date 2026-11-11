@@ -10,9 +10,15 @@
 //!   and debugger attachment is refused ([`harden`]).
 //! - **Starts locked.** After a start the broker answers every secret verb
 //!   with `locked` until the operator unlocks it from a terminal on the
-//!   machine ([`service::Broker::handle`], verb `unlock`). The dashboard's
-//!   unlock route is behind ADR-040's operator gate and does not reach the
-//!   broker (it accepts an unlock only from the operator's OS user).
+//!   machine ([`service::Broker::handle`], verb `unlock`), or from the
+//!   dashboard when the allowlist names it (`[dashboard]`), behind ADR-040's
+//!   operator confirmation there.
+//! - **Operator steps (ADR-045 §6).** A login that stops at a second step
+//!   keeps its page open; the dashboard alone sees its screencast and sends
+//!   the operator's input to that page; the waiting login client collects
+//!   the storage state when the page moves past the login
+//!   ([`service`], verbs `steps`, `step_frame`, `step_input`,
+//!   `login_continue`).
 //! - **Refuses while the store is unreachable.** Each secret verb and the
 //!   unlock first check that the store answers; there is no cache to fall
 //!   back to.
@@ -59,3 +65,5 @@ pub mod chrome;
 pub mod vaultwarden;
 #[cfg(test)]
 pub mod testing;
+#[cfg(test)]
+mod live_tests;

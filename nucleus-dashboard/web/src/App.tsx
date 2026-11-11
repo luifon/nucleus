@@ -16,6 +16,7 @@ import {
   Inbox,
   ShieldCheck,
   BellDot,
+  KeyRound,
   Menu,
   X,
   type LucideIcon,
@@ -34,6 +35,7 @@ import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
 import ApprovalsPage from "./pages/ApprovalsPage";
 import NeedsYouPage from "./pages/NeedsYouPage";
+import LoginsPage from "./pages/LoginsPage";
 import { usePolling } from "./lib/hooks";
 import { getNeedsYou } from "./lib/api";
 import { badgeText, waitingCount } from "./lib/needsYou";
@@ -65,6 +67,7 @@ export const ROUTES: RouteEntry[] = [
   { path: "/reminders", label: "reminders", icon: Bell,            group: "manage",        impl: "scaffolded" },
   { path: "/skills",    label: "skills",    icon: Sparkles,        group: "manage",        impl: "scaffolded" },
   { path: "/vault",     label: "vault",     icon: Database,        group: "manage",        impl: "scaffolded" },
+  { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
   { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
@@ -139,6 +142,7 @@ export default function App() {
               <Route path="/work" element={<WorkPage />} />
               <Route path="/approvals" element={<ApprovalsPage />} />
               <Route path="/needs-you" element={<NeedsYouPage />} />
+              <Route path="/logins" element={<LoginsPage />} />
               {/* The page was /intake before the rename; WhatsApp notices sent
                   before it still link there. */}
               <Route path="/intake" element={<LegacyWorkRedirect />} />

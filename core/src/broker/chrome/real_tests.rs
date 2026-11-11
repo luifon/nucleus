@@ -24,7 +24,7 @@
 
 use super::ChromeBrowser;
 use crate::broker::allowlist::LoginRef;
-use crate::broker::login::{LoginFailure, login};
+use crate::broker::login::{LoginFailure, Outcome, StepCheck, login, login_or_hold, step_check};
 use crate::broker::origin::HttpsOrigin;
 use crate::broker::secret::Secret;
 use crate::broker::store::LoginItem;
@@ -35,6 +35,9 @@ const PASS: &str = "Real-pass-4Hd7";
 // An e-mail: the site's username field is `type=email`, and a submit of
 // an invalid value is cancelled by the form's own validation.
 const USER: &str = "agent-user@example.com";
+
+/// The code the operator types into the live view.
+const OPERATOR_CODE: &str = "424242";
 
 const NEEDS_CHROME: &str = "NUCLEUS_TEST_CHROME must name a Chrome or Chromium executable for the real-browser tests";
 
@@ -190,6 +193,25 @@ fn site(evil: String) -> Handler {
                 String::new(),
             ),
             ("POST", "/session") => ok(form("/session")),
+            // A second step (ADR-045 §6): the password leads to a code page;
+            // the code typed through the live view ends on /home.
+            ("GET", "/signin-2fa") => ok(form("/session-2fa")),
+            ("POST", "/session-2fa") if body.contains(&url::form_urlencoded::byte_serialize(PASS.as_bytes()).collect::<String>()) => {
+                redirect("302 Found", "/code".into())
+            }
+            ("GET", "/code") => ok(format!(
+                r#"<!doctype html><title>code</title>{hostile}
+<form method="post" action="/verify" style="margin:40px">
+  <input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" autofocus style="width:300px;height:40px">
+  <button type="submit">Verify</button>
+</form>"#
+            )),
+            ("POST", "/verify") if body == format!("code={OPERATOR_CODE}") => (
+                "302 Found".into(),
+                vec![("location".into(), "/home".into()), ("set-cookie".into(), "sid=2fa-ok; Secure; HttpOnly; Path=/".into())],
+                String::new(),
+            ),
+            ("POST", "/verify") => redirect("302 Found", "/code".into()),
             ("GET", "/home") => ok("<!doctype html><script>localStorage.setItem('seen','1')</script>home".into()),
             _ => ("404 Not Found".into(), vec![], String::new()),
         }
@@ -298,4 +320,60 @@ async fn real_browser_refuses_a_state_that_holds_the_password() {
     let r = rig().await;
     let out = login(&r.browser, &reference(r.site, "/autosave"), &item()).await;
     assert_eq!(out.err(), Some(LoginFailure::SecretInState));
+}
+
+/// ADR-045 §6 on Chrome: the login stops at the code page and is held; the
+/// live view's screencast delivers JPEG frames of that page; a click into
+/// the code field, the typed code and Enter, sent as live-view input, move
+/// the page past the login; the step's end hands over the new session
+/// cookie. The collector receives nothing, the code included.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_finishes_a_second_step() {
+    use crate::broker::protocol::InputEvent;
+    let r = rig().await;
+    let reference = reference(r.site, "/signin-2fa");
+    let mut ctx = match login_or_hold(&r.browser, &reference, &item(), true).await {
+        Ok(Outcome::Held(ctx)) => ctx,
+        Ok(Outcome::Done(_)) => panic!("the login did not stop at the code page"),
+        Err(e) => panic!("{e:?}"),
+    };
+    let live = ctx.live_view().await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a screencast frame");
+    // A JPEG (FF D8 FF) of the page's viewport.
+    assert!(frame.jpeg.starts_with("/9j/"), "not a JPEG: {}", &frame.jpeg[..frame.jpeg.len().min(16)]);
+    assert!(frame.width >= 800 && frame.height >= 600, "{}x{}", frame.width, frame.height);
+    let key = |action: &str| InputEvent::Key { action: action.into(), key: "Enter".into(), code: "Enter".into(), text: None, modifiers: 0 };
+    let click = |action: &str| InputEvent::Mouse {
+        action: action.into(),
+        x: 100.0,
+        y: 60.0,
+        button: Some("left".into()),
+        clicks: 1,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        modifiers: 0,
+    };
+    live.input(&[click("down"), click("up"), InputEvent::Text { text: OPERATOR_CODE.into() }, key("down"), key("up")])
+        .await
+        .expect("input");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let state = loop {
+        match step_check(ctx.as_mut(), &reference).await.expect("step check") {
+            StepCheck::Done(state) => break state,
+            StepCheck::Waiting if std::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            StepCheck::Waiting => panic!("the page did not move past the code"),
+        }
+    };
+    // A newer frame shows the page after the step.
+    assert!(live.frame(frame.seq, std::time::Duration::from_secs(5)).await.is_some());
+    live.stop().await;
+    ctx.close().await;
+    assert!(state.cookies.iter().any(|c| c.name == "sid" && c.value == "2fa-ok"), "{state:?}");
+    assert!(
+        r.site_seen.lock().unwrap().iter().any(|(m, p, b)| m == "POST" && p == "/verify" && b == &format!("code={OPERATOR_CODE}")),
+        "{:?}",
+        r.site_seen.lock().unwrap()
+    );
+    assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
 }

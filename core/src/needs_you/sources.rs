@@ -204,7 +204,7 @@ impl Source for BrokerLogins {
         let mut out: Vec<Entry> = crate::broker::alert::open_waits(&self.workspace_root)
             .await?
             .into_iter()
-            .map(|w| Entry::new(Pending::Login { need: LoginNeed::BrokerLocked { wait: w.id, waiting: w.waiting } }).since(w.since))
+            .map(|w| Entry::new(Pending::Login { need: LoginNeed::BrokerLocked { wait: w.id, waiting: w.waiting, failed: w.failed } }).since(w.since))
             .collect();
         let step = crate::chore_state::watermark_read_only(&self.workspace_root, crate::cmd::broker::OPERATOR_STEP_KEY).await?;
         if let Some(at) = step.filter(|v| !v.is_empty()) {
@@ -613,6 +613,7 @@ mod connected_tests {
             unlock_blocked_secs: 0,
             locked_episode: Some(episode.into()),
             waiting,
+            ..Default::default()
         }
     }
 
@@ -642,7 +643,7 @@ mod connected_tests {
         let since: String = sqlx::query_scalar("SELECT opened_at FROM broker_waits WHERE id = ?1").bind(opened).fetch_one(&pool).await.unwrap();
         let p = src().pending().await.unwrap();
         assert_eq!(p.len(), 1);
-        assert_eq!(p[0].pending, Pending::Login { need: LoginNeed::BrokerLocked { wait: opened, waiting: 3 } });
+        assert_eq!(p[0].pending, Pending::Login { need: LoginNeed::BrokerLocked { wait: opened, waiting: 3, failed: 0 } });
         assert_eq!(p[0].since.as_deref(), Some(since.as_str()));
 
         // The login client's record of an operator step.
@@ -653,8 +654,8 @@ mod connected_tests {
         assert_eq!(
             texts,
             [
-                format!("login #{opened} · the login broker is locked and refused 3 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine").as_str(),
-                "login · a login stopped at a step only you can do → log in with tools/playwright-auth, then run the waiting task again",
+                format!("login #{opened} · the login broker is locked and refused 3 requests since it was locked → unlock it on the logins page, or with `nucleus broker unlock` in a terminal of your account on this machine").as_str(),
+                "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
             ]
         );
         assert!(list.lines.iter().all(|l| l.kind == Kind::LoginStep));

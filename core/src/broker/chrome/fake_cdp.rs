@@ -51,6 +51,9 @@ pub struct FPage {
     /// The child frame navigates here right after the broker read the
     /// form's destination (a race between the check and the fill).
     pub frame_after_check: Option<String>,
+    /// A second-step page: Enter in it posts what the operator typed here
+    /// (the live view's input moves the page on).
+    pub on_code: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -64,6 +67,12 @@ pub struct Log {
     /// Sessions on which `Target.setAutoAttach` was sent.
     pub auto_attach: Vec<String>,
     pub closed: bool,
+    /// Live view: (session, method, params) of every `Input.*` command.
+    pub inputs: Vec<(String, String, Value)>,
+    /// Live view: screencast starts, acknowledged frames, stops.
+    pub screencast_started: usize,
+    pub frame_acks: usize,
+    pub screencast_stopped: usize,
 }
 
 #[derive(Clone, Default)]
@@ -131,6 +140,10 @@ struct Peer {
     action_override: Option<String>,
     fail_fetch: Vec<String>,
     frame_override: Option<String>,
+    /// The screencast runs; frames sent so far; text the operator typed.
+    casting: bool,
+    frames_sent: u64,
+    typed: String,
 }
 
 fn frame_of(object: &str) -> String {
@@ -224,6 +237,7 @@ impl Peer {
                 }
                 self.event("Page.loadEventFired", json!({}), Some("s-main"));
                 self.event("Page.frameStoppedLoading", json!({ "frameId": "main" }), Some("s-main"));
+                self.cast();
                 if let Some(id) = nav.reply {
                     self.reply(id, json!({ "frameId": "main" }));
                 }
@@ -232,6 +246,23 @@ impl Peer {
                 }
             }
         }
+    }
+
+    /// One screencast frame of the current page (its "pixels" name the URL
+    /// and what was typed).
+    fn cast(&mut self) {
+        if !self.casting {
+            return;
+        }
+        self.frames_sent += 1;
+        use base64::Engine;
+        let pixels = format!("frame {} of {} typed {}", self.frames_sent, self.current, self.typed);
+        let data = base64::engine::general_purpose::STANDARD.encode(pixels);
+        self.event(
+            "Page.screencastFrame",
+            json!({ "data": data, "metadata": { "deviceWidth": 1280, "deviceHeight": 800, "offsetTop": 0, "pageScaleFactor": 1 }, "sessionId": self.frames_sent }),
+            Some("s-main"),
+        );
     }
 
     fn tree(&self, session: &str) -> Value {
@@ -394,6 +425,44 @@ impl Peer {
                     }
                 }
                 self.reply(id, json!({ "cookies": kept }));
+            }
+            "Page.startScreencast" => {
+                self.log.lock().unwrap().screencast_started += 1;
+                self.casting = true;
+                self.reply(id, json!({}));
+                self.cast();
+            }
+            "Page.stopScreencast" => {
+                self.log.lock().unwrap().screencast_stopped += 1;
+                self.casting = false;
+                self.reply(id, json!({}));
+            }
+            "Page.screencastFrameAck" => {
+                self.log.lock().unwrap().frame_acks += 1;
+                self.reply(id, json!({}));
+            }
+            "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" => {
+                self.log.lock().unwrap().inputs.push((session.unwrap_or_default().to_string(), method.to_string(), p.clone()));
+                self.reply(id, json!({}));
+                if session != Some("s-main") {
+                    return;
+                }
+                match method {
+                    "Input.insertText" => self.typed.push_str(p["text"].as_str().unwrap_or_default()),
+                    "Input.dispatchKeyEvent" if p["key"] == "Enter" && p["type"] == "keyDown" => {
+                        if let Some(to) = self.page().on_code {
+                            let body = vec![std::mem::take(&mut self.typed)];
+                            self.start_nav(Nav { url: to, body: Some(body), reply: None });
+                        }
+                    }
+                    "Input.dispatchKeyEvent" if p["type"] == "keyDown" => {
+                        if let Some(t) = p["text"].as_str() {
+                            self.typed.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+                self.cast();
             }
             "Browser.close" | "Target.disposeBrowserContext" => {
                 self.log.lock().unwrap().closed = true;
