@@ -38,7 +38,9 @@
 # NUCLEUS_WORKSPACE_ROOT), log (file under {root}/memory/), run_at_load,
 # throttle (seconds between restarts), launchd / systemd (false: no
 # template for that platform), systemd_service (extra [Service] lines),
-# notes (comment text in both templates).
+# persistent (systemd calendar timers: run a slot missed while the machine
+# was off once at boot; default true), notes (comment text in both
+# templates).
 
 [[job]]
 name = "discord"
@@ -84,6 +86,10 @@ name = "reminders-tick"
 description = "Nucleus reminders tick (ADR-006)"
 roles = ["control"]
 command = ["{bin}", "reminders", "due"]
+notes = """
+Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
+NUCLEUS_CLAUDE_BIN (CLAUDE.md Rule 5)."""
+claude = true
 interval = 60
 log = "reminders.log"
 
@@ -194,6 +200,7 @@ script exits by design)."""
 shell = "exec {root}/tools/restart-bots.sh"
 workspace_env = true
 calendar = [{ hour = 4, minute = 0 }]
+persistent = false
 log = "bot-restart.log"
 
 [[job]]

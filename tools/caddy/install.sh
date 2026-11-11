@@ -6,6 +6,8 @@
 #   ./tools/caddy/install.sh                 # render (both systems)
 #   ./tools/caddy/install.sh --apply         # Linux: also install and (re)start
 #                                            # the system unit (sudo)
+#   ./tools/caddy/install.sh --dry-run       # list what would be written or
+#                                            # deleted; change nothing (ADR-041)
 #
 # Machine role (ADR-047): with NUCLEUS_MACHINE_ROLE=node in .env the
 # dashboard block is left out (the dashboard is served by the control
@@ -15,9 +17,10 @@
 # machine's Caddy".
 #
 # On Linux (the homelab as the control plane) the output is the Caddyfile
-# and nucleus-caddy.service (from caddy.service.example); the token goes to
-# tools/caddy/caddy.env (gitignored, 0600) and, with --apply, to
-# /etc/nucleus-caddy/caddy.env (root, 0600).
+# and nucleus-caddy.service (from caddy.service.example). The token is never
+# written into the workspace (review L8): with --apply it is piped straight
+# into /etc/nucleus-caddy/caddy.env (root, 0600); without, the printed steps
+# do the same.
 #
 # Requires in .env (or the environment):
 #   NUCLEUS_PUBLIC_URL   — e.g. https://nucleus.<yourdomain>
@@ -46,11 +49,12 @@ fi
 
 host_from_url() { echo "${1:-}" | sed -E 's#^[a-z]+://##; s#/.*$##'; }
 
-APPLY=0
+APPLY=0 DRY_RUN=0
 case "${1:-}" in
   --apply) APPLY=1 ;;
+  --dry-run) DRY_RUN=1 ;;
   "") ;;
-  *) echo "usage: $0 [--apply]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--apply|--dry-run]" >&2; exit 2 ;;
 esac
 
 NUCLEUS_HOSTNAME="$(host_from_url "${NUCLEUS_PUBLIC_URL:-}")"
@@ -64,13 +68,32 @@ SERVE_DASHBOARD=1
 
 if [ "$SERVE_DASHBOARD" = 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
   echo "nothing to serve on this machine: the dashboard is served by the control plane (NUCLEUS_MACHINE_ROLE=node) and no extra services are listed"
-  rm -f "$SCRIPT_DIR/Caddyfile"
+  if [ -f "$SCRIPT_DIR/Caddyfile" ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "would delete $SCRIPT_DIR/Caddyfile"
+    else
+      echo "deleting $SCRIPT_DIR/Caddyfile"
+      rm -f "$SCRIPT_DIR/Caddyfile"
+    fi
+  fi
   exit 3
 fi
 
 [ "$SERVE_DASHBOARD" = 0 ] || : "${NUCLEUS_HOSTNAME:?NUCLEUS_PUBLIC_URL not set in .env}"
 : "${TAILNET_IP:?could not read tailnet IP — is 'tailscale up' done?}"
 : "${CF_API_TOKEN:?CF_API_TOKEN not set (Cloudflare token, Zone:DNS:Edit)}"
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "would write $SCRIPT_DIR/Caddyfile (bind=$TAILNET_IP)"
+  if [ "$OS" = Linux ]; then
+    echo "would write $SCRIPT_DIR/nucleus-caddy.service"
+    [ -f "$SCRIPT_DIR/caddy.env" ] && echo "would delete $SCRIPT_DIR/caddy.env (an old copy of the CF token)"
+  else
+    echo "would write $SCRIPT_DIR/$PREFIX.caddy.plist (0600, carries the token)"
+  fi
+  echo "dry run: nothing changed"
+  exit 0
+fi
 
 # Caddyfile (no secrets — the token stays in the service's environment).
 if [ "$SERVE_DASHBOARD" = 1 ]; then
@@ -114,13 +137,18 @@ done
 if [ "$OS" = Linux ]; then
   unit="$SCRIPT_DIR/nucleus-caddy.service"
   cp "$SCRIPT_DIR/caddy.service.example" "$unit"
-  envf="$SCRIPT_DIR/caddy.env"
-  ( umask 077; printf 'CF_API_TOKEN=%s\n' "$CF_API_TOKEN" > "$envf" )
-  echo "wrote $unit and $envf (chmod 600 — contains the CF token)"
-  steps=(
+  # A token file left by an earlier version of this script.
+  if [ -f "$SCRIPT_DIR/caddy.env" ]; then
+    echo "deleting $SCRIPT_DIR/caddy.env (an old copy of the CF token in the workspace)"
+    rm -f "$SCRIPT_DIR/caddy.env"
+  fi
+  echo "wrote $unit (no secret in it)"
+  envstep="install -o root -g root -m 0600 /dev/stdin /etc/nucleus-caddy/caddy.env"
+  pre=(
     "install -d -o root -g root -m 0755 /etc/nucleus-caddy"
     "install -o root -g root -m 0644 $SCRIPT_DIR/Caddyfile /etc/nucleus-caddy/Caddyfile"
-    "install -o root -g root -m 0600 $envf /etc/nucleus-caddy/caddy.env"
+  )
+  post=(
     "install -o root -g root -m 0644 $unit /etc/systemd/system/nucleus-caddy.service"
     "systemctl daemon-reload"
     "systemctl enable nucleus-caddy.service"
@@ -128,18 +156,28 @@ if [ "$OS" = Linux ]; then
   )
   if [ "$APPLY" = 1 ]; then
     [ -x /usr/local/bin/caddy ] || { echo "/usr/local/bin/caddy is missing (the build with caddy-dns/cloudflare)" >&2; exit 1; }
-    for s in "${steps[@]}"; do
+    for s in "${pre[@]}"; do
       echo "+ sudo $s"
       # shellcheck disable=SC2086
       sudo $s
     done
-    rm -f "$envf"
+    # The token goes from this shell's memory through a pipe (printf is a
+    # builtin: it is in no process's argv) straight into the root-only file.
+    echo "+ sudo $envstep   (CF_API_TOKEN from .env on stdin)"
+    # shellcheck disable=SC2086
+    printf 'CF_API_TOKEN=%s\n' "$CF_API_TOKEN" | sudo $envstep
+    for s in "${post[@]}"; do
+      echo "+ sudo $s"
+      # shellcheck disable=SC2086
+      sudo $s
+    done
     echo "installed nucleus-caddy; check: curl -sI --resolve $NUCLEUS_HOSTNAME:443:$TAILNET_IP https://$NUCLEUS_HOSTNAME/"
   else
     echo
     echo "next (needs sudo — Caddy binds :443), or run this script with --apply:"
-    for s in "${steps[@]}"; do echo "  sudo $s"; done
-    echo "  rm $envf"
+    for s in "${pre[@]}"; do echo "  sudo $s"; done
+    echo "  set -a; . $WORKSPACE_ROOT/.env; set +a; printf 'CF_API_TOKEN=%s\\n' \"\$CF_API_TOKEN\" | sudo $envstep"
+    for s in "${post[@]}"; do echo "  sudo $s"; done
   fi
   exit 0
 fi

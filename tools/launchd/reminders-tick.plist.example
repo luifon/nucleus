@@ -4,6 +4,9 @@
   GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
   nucleus-roles: control
   Nucleus reminders tick (ADR-006)
+
+  Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
+  NUCLEUS_CLAUDE_BIN (CLAUDE.md Rule 5).
 -->
 <plist version="1.0">
 <dict>
@@ -23,6 +26,8 @@
         <string>__TZ__</string>
         <key>NUCLEUS_LOG</key>
         <string>info</string>
+        <key>NUCLEUS_CLAUDE_BIN</key>
+        <string>__USER_HOME__/.local/bin/claude</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>

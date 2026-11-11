@@ -6,7 +6,9 @@
 # Checked:
 #   - every installed Nucleus user unit generated from tools/jobs.toml: a
 #     resident job is active; a scheduled job's timer is active and its last
-#     run did not fail; a unit in the `failed` state fails;
+#     run did not fail; a unit in the `failed` state fails; a unit that is
+#     installed but disabled (a control job in standby before the move's
+#     import) is a WARN, not a FAIL;
 #   - the system units the control plane depends on (default:
 #     tailscaled.service nucleus-caddy.service; plus NUCLEUS_SYSTEM_UNITS
 #     from .env), and syncthing.service as a user unit when vault sync is
@@ -74,6 +76,13 @@ for f in "$UNITS_DIR"/nucleus-*.service; do
   grep -q "GENERATED from tools/jobs.toml" "$f" || continue
   found=1
   u="$(basename "$f" .service)"
+  # Installed but not enabled on purpose: a control job on a machine the
+  # control plane has not moved to yet (ADR-047 review H4). Not a failure.
+  if [ -f "$UNITS_DIR/$u.timer" ]; then ufs="$(prop user "$u.timer" UnitFileState)"; else ufs="$(prop user "$u.service" UnitFileState)"; fi
+  if [ "$ufs" = disabled ]; then
+    WARN "$u — installed, not enabled (standby until \`nucleus deploy move import --start\`)"
+    continue
+  fi
   state="$(prop user "$u.service" ActiveState)"
   result="$(prop user "$u.service" Result)"
   if [ -f "$UNITS_DIR/$u.timer" ]; then

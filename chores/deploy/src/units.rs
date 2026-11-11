@@ -74,6 +74,11 @@ pub struct Job {
     pub systemd: bool,
     #[serde(default)]
     pub systemd_service: Vec<String>,
+    /// systemd calendar timers only: run a missed slot after boot
+    /// (`Persistent=`). False for a job that must never run at start
+    /// (review L11: the bots' daily recycle).
+    #[serde(default = "yes")]
+    pub persistent: bool,
 }
 
 fn yes() -> bool {
@@ -383,7 +388,7 @@ pub fn timer(j: &Job) -> Result<Option<String>> {
                     None => s.push_str(&format!("OnCalendar=*-*-* *:{:02}:00 __TZ__\n", a.minute)),
                 }
             }
-            s.push_str("AccuracySec=1min\nPersistent=true\n");
+            s.push_str(&format!("AccuracySec=1min\nPersistent={}\n", j.persistent));
         }
         Schedule::KeepAlive => unreachable!(),
     }
@@ -577,6 +582,9 @@ log = "daily.log"
         let dt = &all[Path::new("tools/systemd/nucleus-daily.timer.example")];
         assert!(dt.contains("OnCalendar=*-*-* 04:30:00 __TZ__\nOnCalendar=*-*-* *:15:00 __TZ__\n"));
         assert!(dt.contains("Persistent=true"));
+        let mut once = m.job.iter().find(|j| j.name == "daily").unwrap().clone();
+        once.persistent = false;
+        assert!(timer(&once).unwrap().unwrap().contains("Persistent=false"), "review L11");
         let dp = &all[Path::new("tools/launchd/daily.plist.example")];
         assert!(dp.contains("<dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>"));
         assert!(dp.contains("<dict><key>Minute</key><integer>15</integer></dict>"));

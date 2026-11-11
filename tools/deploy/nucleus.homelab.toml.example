@@ -69,7 +69,7 @@ device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
 # news-fetcher runs here (it owns memory/news.db); the notch widget on the
 # Mac reads the same folder, shared by tools/syncthing/setup.sh.
 [news]
-widget_feed_dir = "~/Sync/nucleus-news-feed"
+widget_feed_dir = "~/nucleus-news-feed"
 
 # ── backup: the homelab backs itself up to its own HDD ────────────────────
 # A local repository (NUCLEUS_BACKUP_REPOSITORY is an absolute path); the

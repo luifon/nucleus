@@ -13,11 +13,15 @@
 # Reads from .env: NUCLEUS_PUBLIC_URL (the hostname), CF_API_TOKEN (Zone:DNS:
 # Edit), and CF_ZONE_ID (optional; found from the hostname's last two labels
 # otherwise). The record stays DNS-only (not proxied). Refuses an address
-# outside 100.64.0.0/10, so the dashboard can never be pointed at a public
-# address by this script. Rollback: run it again with the previous address
-# (the dry run prints it).
+# that is not a device of this tailnet (`tailscale status --json`, review
+# L10; 100.64.0.0/10 alone is any CGNAT address), so the dashboard can never
+# be pointed at a public address by this script. Refuses while the hostname
+# has an AAAA record: clients that prefer IPv6 would still reach the old
+# machine (remove or move that record first). Rollback: run it again with
+# the previous address (the dry run prints it). The token reaches curl on
+# stdin, never in its argv (review L9).
 #
-# Requires curl and python3.
+# Requires curl, python3 and tailscale.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,13 +43,25 @@ in_tailnet_range() {
 }
 [ -n "$TO" ] || { echo "--to is required" >&2; exit 2; }
 in_tailnet_range "$TO" || { echo "$TO is not a tailnet address (100.64.0.0/10); refused" >&2; exit 2; }
+TS_JSON="$(tailscale status --json 2>/dev/null || true)"
+printf '%s' "$TS_JSON" | python3 -I -c '
+import json, sys
+want = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+ips = list((d.get("Self") or {}).get("TailscaleIPs") or [])
+for p in (d.get("Peer") or {}).values():
+    ips += p.get("TailscaleIPs") or []
+sys.exit(0 if want in ips else 1)' "$TO" || { echo "$TO is not a device of this tailnet (tailscale status --json); refused" >&2; exit 2; }
 
 HOST="$(echo "${NUCLEUS_PUBLIC_URL:-}" | sed -E 's#^[a-z]+://##; s#/.*$##')"
 : "${HOST:?NUCLEUS_PUBLIC_URL not set in .env}"
 : "${CF_API_TOKEN:?CF_API_TOKEN not set in .env}"
 API="${CF_API_BASE:-https://api.cloudflare.com/client/v4}"
 
-cf() { curl -fsS -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+cf() { printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" | curl -K - -fsS -H "Content-Type: application/json" "$@"; }
 json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); $1"; }
 
 ZONE="${CF_ZONE_ID:-}"
@@ -55,6 +71,11 @@ if [ -z "$ZONE" ]; then
   [ -n "$ZONE" ] || { echo "no zone found for $apex; set CF_ZONE_ID" >&2; exit 1; }
 fi
 
+aaaa="$(cf "$API/zones/$ZONE/dns_records?type=AAAA&name=$HOST" | json 'print(len(d["result"]))')"
+if [ "$aaaa" != 0 ]; then
+  echo "$HOST has $aaaa AAAA record(s): clients that prefer IPv6 would keep reaching the old address; remove or move it first. Refused." >&2
+  exit 1
+fi
 rec="$(cf "$API/zones/$ZONE/dns_records?type=A&name=$HOST")"
 count="$(printf '%s' "$rec" | json 'print(len(d["result"]))')"
 [ "$count" = 1 ] || { echo "expected one A record for $HOST, found $count" >&2; exit 1; }

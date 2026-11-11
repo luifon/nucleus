@@ -62,7 +62,7 @@ primary = true
 
 # ── news: the notch widget reads the folder the homelab writes ───────────
 [news]
-widget_feed_dir = "~/Sync/nucleus-news-feed"
+widget_feed_dir = "~/nucleus-news-feed"
 
 # ── backup: what only the Mac holds ───────────────────────────────────────
 # The databases and the WhatsApp login moved to the homelab (its own backup

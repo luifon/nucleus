@@ -34,7 +34,7 @@
 #       [--vault <path>] [--feed-dir <path>] [--apply]
 #
 # --vault defaults to [obsidian] vault_path (~/Documents/Obsidian);
-# --feed-dir to ~/Sync/nucleus-news-feed. Run it on both machines, each
+# --feed-dir to ~/nucleus-news-feed (outside ~/Sync). Run it on both machines, each
 # naming the other. Rollback: remove the folders and the device in the
 # Syncthing GUI (or DELETE /rest/config/folders/<id>); the files stay.
 #
@@ -52,7 +52,9 @@ URL="${SYNCTHING_URL:-http://127.0.0.1:8384}"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$ROOT/target/release/nucleus}"
 APPLY=0 TAILNET_IP="" PEER_NAME="" PEER_ID="" PEER_IP=""
 VAULT="${HOME}/Documents/Obsidian"
-FEED="${HOME}/Sync/nucleus-news-feed"
+# Outside ~/Sync, Syncthing's default folder: a shared folder nested in
+# another is synced twice (review L14).
+FEED="${HOME}/nucleus-news-feed"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -96,9 +98,11 @@ call() {  # <method> <path> [json body]
   local method="$1" path="$2" body="${3:-}"
   printf '+ %s %s%s\n' "$method" "$path" "${body:+ $body}"
   [ "$APPLY" = 1 ] || return 0
-  local args=(-fsS -X "$method" -H "X-API-Key: $KEY" --noproxy '*')
+  local args=(-fsS -X "$method" --noproxy '*')
   [ -n "$body" ] && args+=(-H "Content-Type: application/json" --data "$body")
-  curl "${args[@]}" "$URL$path"
+  # The key reaches curl on stdin (a config line), never in its argv, which
+  # other local users can read (review L9).
+  printf 'header = "X-API-Key: %s"\n' "$KEY" | curl -K - "${args[@]}" "$URL$path"
 }
 
 json_str() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }

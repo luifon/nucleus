@@ -2,6 +2,9 @@
 # nucleus-roles: control
 # Nucleus reminders tick (ADR-006)
 #
+# Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
+# NUCLEUS_CLAUDE_BIN (CLAUDE.md Rule 5).
+#
 # Starts nucleus-reminders-tick.service; enable the timer, not the service.
 
 [Unit]

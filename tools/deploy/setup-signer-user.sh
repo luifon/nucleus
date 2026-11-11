@@ -29,6 +29,10 @@
 #      key_file in the workspace's nucleus.toml as printed, then copy it to the
 #      configuration directory again (rerun this script with --apply).
 #
+# After a control-plane move (nucleus deploy move import) run it again with
+# --apply: the import installs tasks.db as a new file (the import keeps the
+# ACL of the file it replaced on Linux, but not on its -wal/-shm).
+#
 # Rollback: stop and remove the service, then `userdel <user>` (Linux) or
 # `dscl . -delete /Users/<user>` (macOS); remove the directories listed in the
 # plan. Nothing in the workspace is changed except ACL entries on the path to
@@ -91,6 +95,23 @@ step() {
   if [ "$APPLY" = 1 ]; then "$@"; fi
 }
 
+# The signer's .env holds only what `nucleus node signer` needs to load its
+# settings (review M7), never a copy of the workspace's .env with every
+# token in it. Written from stdin, so no copy lands anywhere else.
+SIGNER_ENV_KEYS="NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ"
+signer_env() {
+  local k line
+  for k in $SIGNER_ENV_KEYS; do
+    line="$(grep -E "^(export )?$k=" "$ROOT/.env" 2>/dev/null | tail -1 || true)"
+    [ -n "$line" ] && printf '%s\n' "${line#export }"
+  done
+  return 0
+}
+install_signer_env() {  # <group>
+  printf '+ sudo install -o root -g %s -m 0640 /dev/stdin %s   (only: %s)\n' "$1" "$ETC/.env" "$SIGNER_ENV_KEYS"
+  if [ "$APPLY" = 1 ]; then signer_env | sudo install -o root -g "$1" -m 0640 /dev/stdin "$ETC/.env"; fi
+}
+
 echo "signer broker setup ($OS) — $( [ "$APPLY" = 1 ] && echo APPLY || echo 'dry run: nothing is changed' )"
 echo "  signer user:      $USER_NAME"
 echo "  workspace user:   $WS_USER (uid $WS_UID)"
@@ -126,7 +147,7 @@ if [ "$OS" = Linux ]; then
   step sudo install -o root -g root -m 0755 "$BINARY" "$LIBDIR/nucleus"
   step sudo install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
   step sudo install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
-  step sudo install -o root -g "$USER_NAME" -m 0640 "$ROOT/.env" "$ETC/.env"
+  install_signer_env "$USER_NAME"
   step sudo install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$STATE"
   for d in $(acl_dirs); do step sudo setfacl -m "u:$USER_NAME:x" "$d"; done
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
@@ -160,7 +181,7 @@ else
   step sudo install -o root -g wheel -m 0755 "$BINARY" "$LIBDIR/nucleus"
   step sudo install -d -o root -g "$USER_NAME" -m 0750 "$ETC"
   step sudo install -o root -g "$USER_NAME" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
-  step sudo install -o root -g "$USER_NAME" -m 0640 "$ROOT/.env" "$ETC/.env"
+  install_signer_env "$USER_NAME"
   step sudo install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$STATE"
   step sudo install -d -o "$USER_NAME" -g "$USER_NAME" -m 0755 "$(dirname "$SOCKET")"
   for d in $(acl_dirs); do step sudo chmod +a "user:$USER_NAME allow search" "$d"; done

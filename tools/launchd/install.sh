@@ -32,6 +32,13 @@
 # removes the bots, the ticks and the dashboard that moved to the homelab.
 # Unset: every template is installed (the single-machine layout).
 #
+# Standby (ADR-047 review H4): with role control, the control-only jobs are
+# written but disabled (`launchctl disable`, not bootstrapped) until this
+# machine holds the control plane by its move records (`nucleus deploy move
+# live`); `nucleus deploy move import --start` enables them. A login or a
+# reboot then loads none of them. --first-control-plane skips the check
+# (a machine that is the control plane without a move).
+#
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
 #   ./tools/launchd/install.sh --dry-run         # print what a full install would do
@@ -39,6 +46,7 @@
 #   ./tools/launchd/install.sh caddy             # just the caddy perimeter daemon
 #   ./tools/launchd/install.sh newsyslog         # just the log-rotation config
 #   ./tools/launchd/install.sh --uninstall       # boot out + remove all (incl. caddy, newsyslog)
+#   ./tools/launchd/install.sh --first-control-plane   # role control without a move
 #   NUCLEUS_LAUNCHD_PREFIX=tech.mycompany ./tools/launchd/install.sh
 
 set -euo pipefail
@@ -47,7 +55,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEST="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
-mkdir -p "$DEST"
+NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 
 # Load .env if present so NUCLEUS_LAUNCHD_PREFIX is visible without manual export.
 if [ -f "$WORKSPACE_ROOT/.env" ]; then
@@ -204,18 +212,39 @@ uninstall() {
   fi
 }
 
-if [ "${1:-}" = "--uninstall" ]; then
+DRY_RUN=0 FIRST_CONTROL=0 UNINSTALL=0 FILTER=""
+for a in "$@"; do
+  case "$a" in
+    --uninstall) UNINSTALL=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --first-control-plane) FIRST_CONTROL=1 ;;
+    -*) echo "unknown option: $a" >&2; exit 2 ;;
+    *) FILTER="$a" ;;
+  esac
+done
+
+if [ "$UNINSTALL" = 1 ]; then
   uninstall
   exit 0
 fi
+[ "$DRY_RUN" = 1 ] || mkdir -p "$DEST"
 
-DRY_RUN=0
-if [ "${1:-}" = "--dry-run" ]; then
-  DRY_RUN=1
-  shift
+# A job of role control only (not one that also runs on a node).
+control_only() {
+  local roles
+  roles="$(sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1)"
+  case " $roles " in *" node "*) return 1 ;; *" control "*) return 0 ;; esac
+  return 1
+}
+
+STANDBY=0
+if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
+  if ! "$NUCLEUS_BIN" deploy move live --root "$WORKSPACE_ROOT" >/dev/null 2>&1; then
+    STANDBY=1
+    echo "standby: this machine does not hold the control plane yet; the control jobs are written but disabled until \`nucleus deploy move import --start\`"
+  fi
 fi
 
-FILTER="${1:-}"
 [ -z "$FILTER" ] && prune_orphans
 
 for template in "$SCRIPT_DIR"/*.plist.example; do
@@ -227,8 +256,11 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     continue
   fi
   dest="$DEST/${PREFIX}.${service}.plist"
+  hold=0
+  if [ "$STANDBY" = 1 ] && control_only "$template"; then hold=1; fi
   if [ "$DRY_RUN" = 1 ]; then
-    echo "would install ${PREFIX}.${service}"
+    if [ "$hold" = 1 ]; then echo "would install ${PREFIX}.${service} (standby: disabled)"; else echo "would install ${PREFIX}.${service}"; fi
+    [ -f "$dest" ] && echo "  would overwrite $dest"
     continue
   fi
   sed \
@@ -236,6 +268,13 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
     -e "s|__TZ__|$NUCLEUS_TZ|g" \
     "$template" > "$dest"
+  if [ "$hold" = 1 ]; then
+    # Written, disabled, not loaded (review H4).
+    launchctl disable "$DOMAIN/${PREFIX}.${service}" 2>/dev/null || true
+    launchctl bootout "$DOMAIN" "$dest" 2>/dev/null || true
+    echo "standby ${PREFIX}.${service} (disabled until the import)"
+    continue
+  fi
   # `launchctl disable` is sticky: it lives in launchd's override database,
   # survives bootout and outlives the plist itself. A label disabled months
   # ago refuses every later bootstrap with a bare "Input/output error" (EIO,
@@ -254,7 +293,22 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
   echo "installed ${PREFIX}.${service}"
 done
 
-[ "$DRY_RUN" = 1 ] && { echo "dry run: nothing changed"; exit 0; }
+if [ "$DRY_RUN" = 1 ]; then
+  # ADR-041: what the sudo steps would change, listed before they run (review L6).
+  if [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; then
+    echo "would install the log-rotation policy $NEWSYSLOG_SYS (sudo, overwrites it when its content differs)"
+  fi
+  if { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; } && caddy_configured; then
+    if [ "$ROLE" = node ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
+      [ -f "$CADDY_SYS" ] && echo "would remove $CADDY_SYS (sudo launchctl bootout + rm: the dashboard is served by the control plane)"
+      [ -f "$WORKSPACE_ROOT/tools/caddy/Caddyfile" ] && echo "would delete $WORKSPACE_ROOT/tools/caddy/Caddyfile"
+    else
+      echo "would re-render the Caddy perimeter (tools/caddy/install.sh) and overwrite $CADDY_SYS (sudo)"
+    fi
+  fi
+  echo "dry run: nothing changed"
+  exit 0
+fi
 
 # Log rotation (ADR-020) — when no filter, or when the filter matches.
 if [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; then

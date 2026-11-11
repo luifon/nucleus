@@ -252,6 +252,11 @@ impl Services for LaunchdServices {
         let mut errors = Vec::new();
         for (_, v) in self.jobs()? {
             if let Some(label) = resident_label(&v, installed_bin) {
+                // A job that is not loaded (disabled on purpose, ADR-047
+                // review H4) stays down.
+                if Self::print(&label).is_none() {
+                    continue;
+                }
                 let target = format!("{}/{label}", Self::domain());
                 let ok = Command::new("launchctl").args(["kickstart", "-k", &target]).status().map(|s| s.success()).unwrap_or(false);
                 if ok { restarted.push(label) } else { errors.push(format!("{label}: kickstart -k failed")) }

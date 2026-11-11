@@ -27,7 +27,7 @@ const UNIT_PREFIX: &str = "nucleus-";
 
 /// The properties [`SystemdServices`] reads from `systemctl show`.
 const PROPERTIES: &str =
-    "LoadState,ActiveState,MainPID,NRestarts,ExecMainCode,ExecMainStatus,ExecMainStartTimestampMonotonic,Restart,Type,ExecStart";
+    "LoadState,ActiveState,MainPID,NRestarts,ExecMainCode,ExecMainStatus,ExecMainStartTimestampMonotonic,Restart,Type,ExecStart,UnitFileState";
 
 pub struct SystemdServices {
     /// `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`).
@@ -64,6 +64,8 @@ pub struct UnitShow {
     pub service_type: String,
     /// The program of the first `ExecStart=` command.
     pub program: Option<PathBuf>,
+    /// `UnitFileState`: `enabled`, `disabled`, …
+    pub unit_file_state: String,
 }
 
 impl UnitShow {
@@ -71,6 +73,13 @@ impl UnitShow {
     /// policy other than `no` (launchd's KeepAlive).
     pub fn resident(&self) -> bool {
         self.service_type != "oneshot" && !self.restart.is_empty() && self.restart != "no"
+    }
+
+    /// Enabled to start with the user manager. A unit installed but not
+    /// enabled is held back on purpose (ADR-047 review H4: a control job on
+    /// a machine the control plane has not moved to yet).
+    pub fn enabled(&self) -> bool {
+        matches!(self.unit_file_state.as_str(), "enabled" | "enabled-runtime" | "linked" | "linked-runtime")
     }
 
     /// Active, or on its way in or out of it.
@@ -104,6 +113,7 @@ pub fn parse_show(text: &str) -> UnitShow {
         restart: get("Restart").to_string(),
         service_type: get("Type").to_string(),
         program: exec_start_program(get("ExecStart")),
+        unit_file_state: get("UnitFileState").to_string(),
     }
 }
 
@@ -225,7 +235,9 @@ impl Services for SystemdServices {
         let mut errors = Vec::new();
         for job in self.jobs()? {
             let svc = self.show(&format!("{}.service", job.name))?;
-            if svc.program.as_deref() != Some(installed_bin) || !svc.resident() {
+            // A unit installed but not enabled stays down (review H4): a
+            // restart would start it.
+            if svc.program.as_deref() != Some(installed_bin) || !svc.resident() || !svc.enabled() {
                 continue;
             }
             let ok = self.systemctl().args(["restart", &format!("{}.service", job.name)]).status().map(|s| s.success()).unwrap_or(false);
@@ -327,7 +339,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const RUNNING: &str = "LoadState=loaded\nActiveState=active\nMainPID=4242\nNRestarts=1\nExecMainCode=0\nExecMainStatus=0\n\
-ExecMainStartTimestampMonotonic=90000000\nRestart=on-failure\nType=simple\n\
+ExecMainStartTimestampMonotonic=90000000\nRestart=on-failure\nType=simple\nUnitFileState=enabled\n\
 ExecStart={ path=/w/target/release/nucleus ; argv[]=/w/target/release/nucleus discord ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n";
 
     #[test]
@@ -440,6 +452,15 @@ exit 0
         assert_eq!(s.restart(bin).unwrap(), ["nucleus-discord"]);
         assert!(log(&t).contains("restart nucleus-discord.service"));
         assert!(!log(&t).contains("restart nucleus-reminders-tick"));
+
+        // ADR-047 review H4: a resident unit installed but not enabled (a
+        // control job before the import) is never started by a restart.
+        let state = t.path().join("state/nucleus-discord.service");
+        let text = std::fs::read_to_string(&state).unwrap().replace("UnitFileState=enabled", "UnitFileState=disabled").replace("ActiveState=active", "ActiveState=inactive");
+        std::fs::write(&state, text).unwrap();
+        std::fs::write(t.path().join("state/log"), "").unwrap();
+        assert!(s.restart(bin).unwrap().is_empty());
+        assert!(!log(&t).contains("restart nucleus-discord"));
     }
 
     #[test]

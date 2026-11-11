@@ -17,7 +17,7 @@ Description=Start: Nucleus daily recycle of the resident bots
 [Timer]
 OnCalendar=*-*-* 04:00:00 __TZ__
 AccuracySec=1min
-Persistent=true
+Persistent=false
 
 [Install]
 WantedBy=timers.target

@@ -14,6 +14,16 @@
 # of that role are installed; an installed Nucleus unit of another role, or
 # whose template is gone, is stopped, disabled and removed. Unset: every job.
 #
+# Standby (ADR-047 review H4): with role control, the control-only jobs (the
+# bots, ticks, dashboard and chores) are installed but NOT enabled or
+# started until this machine holds the control plane by its move records
+# (`nucleus deploy move live`: an import finished here and no fence). A
+# reboot, a user-manager restart or an update window's restart then starts
+# none of them; `nucleus deploy move import --start` enables them. The jobs
+# of both roles (backup, vault sync, the update supervisor) are enabled as
+# usual. --first-control-plane skips the check, for a machine that is the
+# control plane without a move (the first install ever).
+#
 # The jobs run without a login session only with linger on: the script
 # checks `loginctl show-user` and prints the command when it is off (it does
 # not run it: enabling linger for another user needs root).
@@ -24,9 +34,11 @@
 #   ./tools/systemd/install.sh <filter>        # only jobs whose name contains <filter>
 #   ./tools/systemd/install.sh --no-start      # install and enable, start nothing now
 #   ./tools/systemd/install.sh --uninstall     # stop, disable and remove every Nucleus unit
+#   ./tools/systemd/install.sh --first-control-plane   # role control without a move
 #
 # Environment: SYSTEMCTL (default systemctl), LOGINCTL (default loginctl),
-# XDG_CONFIG_HOME (default ~/.config) — the tests point these at fakes.
+# XDG_CONFIG_HOME (default ~/.config), NUCLEUS_BIN (default
+# <root>/target/release/nucleus) — the tests point these at fakes.
 
 set -euo pipefail
 
@@ -34,6 +46,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 LOGINCTL="${LOGINCTL:-loginctl}"
+NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
 DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 GENERATED_TAG="GENERATED from tools/jobs.toml"
 
@@ -56,10 +69,11 @@ if [ -z "${NUCLEUS_TZ:-}" ]; then
   NUCLEUS_TZ="${NUCLEUS_TZ:-UTC}"
 fi
 
-DRY_RUN=0 START=1 UNINSTALL=0 FILTER=""
+DRY_RUN=0 START=1 UNINSTALL=0 FILTER="" FIRST_CONTROL=0
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
+    --first-control-plane) FIRST_CONTROL=1 ;;
     --no-start) START=0 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -85,6 +99,21 @@ for_this_role() {
 }
 
 is_generated() { grep -q "$GENERATED_TAG" "$1" 2>/dev/null; }
+
+# A job of role control only (not one that also runs on a node).
+control_only() {
+  case " $(roles_of "$1") " in *" node "*) return 1 ;; *" control "*) return 0 ;; esac
+  return 1
+}
+
+# Standby: role control, and this machine does not hold the control plane
+# by its move records. Fails closed: no binary, or any error, is standby.
+STANDBY=0
+if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
+  if ! "$NUCLEUS_BIN" deploy move live --root "$WORKSPACE_ROOT" >/dev/null 2>&1; then
+    STANDBY=1
+  fi
+fi
 
 # The units this machine should have: "<unit> <timer:0|1>" per job.
 wanted() {
@@ -129,8 +158,11 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-mkdir -p "$DEST"
+run mkdir -p "$DEST"
 echo "role: ${ROLE:-(all jobs)}; timezone: $NUCLEUS_TZ; units: $DEST"
+if [ "$STANDBY" = 1 ]; then
+  echo "standby: this machine does not hold the control plane yet (no finished import here, or fenced); the control jobs are installed but not enabled — \`nucleus deploy move import --start\` enables them"
+fi
 
 # Prune (full runs only): a unit of another role, or whose template is gone.
 if [ -z "$FILTER" ]; then
@@ -151,7 +183,10 @@ WANTED="$(wanted)"
 while read -r unit timer; do
   [ -n "$unit" ] || continue
   if [ "$DRY_RUN" = 1 ]; then
-    if [ "$timer" = 1 ]; then echo "would install $unit (timer)"; else echo "would install $unit"; fi
+    hold=""
+    if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$unit.service.example"; then hold=" (standby: not enabled)"; fi
+    if [ "$timer" = 1 ]; then echo "would install $unit (timer)$hold"; else echo "would install $unit$hold"; fi
+    if [ -f "$DEST/$unit.service" ]; then echo "  would overwrite $DEST/$unit.service"; fi
     continue
   fi
   render "$SCRIPT_DIR/$unit.service.example" "$DEST/$unit.service"
@@ -167,6 +202,12 @@ run "$SYSTEMCTL" --user daemon-reload
 while read -r unit timer; do
   [ -n "$unit" ] || continue
   if [ "$timer" = 1 ]; then target="$unit.timer"; else target="$unit.service"; fi
+  if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$unit.service.example"; then
+    # Installed, never enabled or started before the import (review H4).
+    run "$SYSTEMCTL" --user disable --now "$target" 2>/dev/null || true
+    echo "standby $unit (not enabled until the import)"
+    continue
+  fi
   if [ "$START" = 1 ]; then
     # A resident job is restarted so a changed unit takes effect.
     run "$SYSTEMCTL" --user enable "$target"
