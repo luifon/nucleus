@@ -103,8 +103,143 @@ pub fn run(sys: &dyn System, sandbox: Option<&Sandbox>) -> Vec<Check> {
     }
     if let Some(s) = sandbox {
         lists(sys, s, &mut out);
+        launchers(sys, s, &mut out);
     }
     out
+}
+
+/// The routes by which a Claude Code session gets its sandbox settings
+/// (ADR-041 implementation notes, "Launchers"): the user settings file must
+/// hold no write list and no grant that widens every session's writes, the
+/// interactive settings file must match what `[sandbox]` renders now, and
+/// the `claude` function must be loaded by `~/.zshenv`. Launchers that do not
+/// pass through the function are listed as not covered.
+fn launchers(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
+    let Some(paths) = &s.paths else { return };
+    let home = &paths.home;
+    for name in [".claude/settings.json", ".claude/settings.local.json"] {
+        let file = home.join(name);
+        let Some(text) = sys.read(&file) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            out.push(check("user settings", Status::Warn, format!("{} is not valid JSON; not checked", file.display()), None));
+            continue;
+        };
+        user_settings(&file, &v, out);
+    }
+    let interactive = home.join(super::INTERACTIVE_SETTINGS_FILE);
+    let installed = match sys.read(&interactive) {
+        None => {
+            out.push(check(
+                "interactive settings",
+                Status::Info,
+                format!("{} does not exist: the operator's sessions start without the sandbox", interactive.display()),
+                Some("tools/sandbox/install-sandbox-settings.sh"),
+            ));
+            false
+        }
+        Some(text) => {
+            let want = s.settings_value(super::WriteProfile::Interactive);
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) if v == want => out.push(check("interactive settings", Status::Ok, format!("{} matches [sandbox]", interactive.display()), None)),
+                Ok(_) => out.push(check(
+                    "interactive settings",
+                    Status::Warn,
+                    format!("{} differs from what [sandbox] renders now (configuration or environment changed)", interactive.display()),
+                    Some("tools/sandbox/install-sandbox-settings.sh"),
+                )),
+                Err(_) => out.push(check(
+                    "interactive settings",
+                    Status::Missing,
+                    format!("{} is not valid JSON: the claude function refuses to start sessions", interactive.display()),
+                    Some("tools/sandbox/install-sandbox-settings.sh"),
+                )),
+            }
+            true
+        }
+    };
+    let zshenv = home.join(".zshenv");
+    let wrapper = sys.read(&zshenv).is_some_and(|t| {
+        t.lines().any(|l| {
+            let l = l.trim_start();
+            !l.starts_with('#') && l.contains("claude-wrapper.zsh")
+        })
+    });
+    match (wrapper, installed) {
+        (true, _) => out.push(check("claude function", Status::Ok, format!("{} sources tools/claude-wrapper.zsh", zshenv.display()), None)),
+        (false, true) => out.push(check(
+            "claude function",
+            Status::Missing,
+            format!("{} does not source tools/claude-wrapper.zsh: the interactive settings reach no session", zshenv.display()),
+            Some("add `source <checkout>/tools/claude-wrapper.zsh` to ~/.zshenv"),
+        )),
+        (false, false) => out.push(check("claude function", Status::Info, format!("{} does not source tools/claude-wrapper.zsh", zshenv.display()), None)),
+    }
+    if installed {
+        out.push(check(
+            "not covered",
+            Status::Warn,
+            "sessions that do not start through the zsh `claude` function run without the interactive sandbox: \
+             `claude-cli://` deep links, the desktop app and IDE extensions, bash or sh, `command claude` or an absolute path, \
+             and Codex agents. Orca terminals run `zsh -l`, so Claude agents typed or dispatched there are covered. \
+             Nucleus sessions pass their own profile's --settings and are not affected",
+            None,
+        ));
+    }
+}
+
+/// Checks of one user-level settings file.
+fn user_settings(file: &Path, v: &serde_json::Value, out: &mut Vec<Check>) {
+    let shown = file.display();
+    let fs = v.pointer("/sandbox/filesystem");
+    let lists: Vec<&str> =
+        ["allowWrite", "denyWrite"].into_iter().filter(|k| fs.and_then(|f| f.get(*k)).is_some()).collect();
+    if !lists.is_empty() {
+        out.push(check(
+            "user settings",
+            Status::Missing,
+            format!(
+                "{shown} has sandbox.filesystem.{}: Claude Code merges these lists into every session, the narrow Nucleus profiles included",
+                lists.join(" and ")
+            ),
+            Some("tools/sandbox/install-sandbox-settings.sh removes them (the interactive lists move to --settings)"),
+        ));
+    }
+    if fs.and_then(|f| f.get("disabled")).is_some() {
+        out.push(check("user settings", Status::Warn, format!("{shown} has sandbox.filesystem.disabled"), None));
+    }
+    let non_empty = |p: &str| v.pointer(p).and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty());
+    if non_empty("/sandbox/excludedCommands") {
+        out.push(check("user settings", Status::Warn, format!("{shown} has sandbox.excludedCommands: those commands run outside the sandbox in every session"), None));
+    }
+    if non_empty("/permissions/additionalDirectories") {
+        out.push(check(
+            "user settings",
+            Status::Warn,
+            format!("{shown} has permissions.additionalDirectories: sandboxed commands of every session may write there"),
+            None,
+        ));
+    }
+    let edit_allows = v
+        .pointer("/permissions/allow")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|e| e.as_str()).filter(|e| e.starts_with("Edit(") || e.starts_with("Write(")).count())
+        .unwrap_or(0);
+    if edit_allows > 0 {
+        out.push(check(
+            "user settings",
+            Status::Warn,
+            format!("{shown} has {edit_allows} Edit(...)/Write(...) allow rule(s): sandboxed commands of every session may write there too"),
+            None,
+        ));
+    }
+    if let Some(e) = v.pointer("/sandbox/enabled").and_then(|e| e.as_bool()) {
+        out.push(check(
+            "user settings",
+            Status::Info,
+            format!("{shown} sets sandbox.enabled = {e} for sessions started without --settings"),
+            None,
+        ));
+    }
 }
 
 fn macos(sys: &dyn System, out: &mut Vec<Check>) {

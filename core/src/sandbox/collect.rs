@@ -21,11 +21,18 @@
 //!
 //! The helper reads only; it changes no file. Its output is a report and a
 //! `[sandbox.extra_write]` snippet for `nucleus.toml`.
+//!
+//! Data it keeps. Transcripts hold commands, file contents and secrets. The
+//! helper parses only the lines that contain a violation marker, takes the
+//! denied paths and hosts out of the tool result's text, and drops the rest
+//! of the line at once. It keeps no command, no tool input and no output
+//! text, and it writes nothing to disk. The report holds paths and hosts;
+//! `--project` limits the read to one project's transcripts.
 
 use super::{Sandbox, WriteProfile, expand_entry};
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
@@ -59,7 +66,6 @@ pub struct Violation {
     pub target: String,
     pub source: Source,
     pub session: String,
-    pub command: Option<String>,
     pub timestamp: Option<String>,
 }
 
@@ -172,6 +178,9 @@ pub struct Options {
     pub exclude_sessions: HashSet<String>,
     /// Also read `Read-only file system` errors (the Linux source).
     pub error_text: bool,
+    /// Read only the transcripts of this project folder name (Claude Code's
+    /// encoded working folder, [`crate::claude_session::project_dir_name`]).
+    pub project: Option<String>,
 }
 
 /// Every violation in the transcripts of `opts.projects_dir` changed since
@@ -185,6 +194,9 @@ pub fn collect(opts: &Options) -> Result<Vec<Violation>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", opts.projects_dir.display())),
     };
     for project in dirs.flatten() {
+        if opts.project.as_ref().is_some_and(|want| project.file_name().to_string_lossy() != want.as_str()) {
+            continue;
+        }
         let Ok(files) = std::fs::read_dir(project.path()) else { continue };
         for f in files.flatten() {
             let p = f.path();
@@ -208,14 +220,13 @@ pub fn collect(opts: &Options) -> Result<Vec<Violation>> {
 /// The violations of one transcript.
 pub fn scan_transcript(path: &Path, session: &str, opts: &Options, out: &mut Vec<Violation>) -> Result<()> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut commands: HashMap<String, String> = HashMap::new();
     for line in std::io::BufReader::new(file).lines() {
         let Ok(line) = line else { break };
-        // Cheap filter before parsing: tool uses, and results that can hold
-        // a violation.
+        // Only lines that can hold a violation are parsed; every other line
+        // (commands, file contents) is dropped unread.
         let has_block = line.contains("sandbox_violations");
         let has_ro = opts.error_text && line.contains("Read-only file system");
-        if !(line.contains("\"tool_use\"") || has_block || has_ro) {
+        if !(has_block || has_ro) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
@@ -228,17 +239,8 @@ pub fn scan_transcript(path: &Path, session: &str, opts: &Options, out: &mut Vec
         let Some(items) = v.pointer("/message/content").and_then(|c| c.as_array()) else { continue };
         for item in items {
             match item.get("type").and_then(|t| t.as_str()) {
-                Some("tool_use") => {
-                    if let (Some(id), Some(cmd)) = (
-                        item.get("id").and_then(|i| i.as_str()),
-                        item.pointer("/input/command").and_then(|c| c.as_str()),
-                    ) {
-                        commands.insert(id.to_string(), cmd.to_string());
-                    }
-                }
                 Some("tool_result") => {
                     let text = result_text(item.get("content").unwrap_or(&serde_json::Value::Null));
-                    let command = item.get("tool_use_id").and_then(|i| i.as_str()).and_then(|i| commands.get(i)).cloned();
                     let push = |out: &mut Vec<Violation>, kind, operation: String, target: String, source| {
                         out.push(Violation {
                             kind,
@@ -246,7 +248,6 @@ pub fn scan_transcript(path: &Path, session: &str, opts: &Options, out: &mut Vec
                             target,
                             source,
                             session: session.to_string(),
-                            command: command.clone(),
                             timestamp: ts.clone(),
                         })
                     };

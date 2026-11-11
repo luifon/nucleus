@@ -76,7 +76,10 @@ The operator's interactive shells get the same flag from
 checkout, it adds `--add-dir <main checkout>/.nucleus`. Inside a worktree it
 resolves the main checkout through git's common directory
 (`git rev-parse --git-common-dir`), so a worktree session loads the skills
-from the main checkout.
+from the main checkout. When the caller passes its own `--settings` with a
+`sandbox` key (a launcher that chose its own ADR-041 sandbox profile), the
+function adds no `--add-dir`; the same function also passes the operator's
+interactive sandbox settings (ADR-041 implementation notes, "Launchers").
 
 ### Path helpers
 

@@ -104,7 +104,7 @@ pub fn write_new_secret(path: &Path, force: bool) -> Result<Vec<u8>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_path(path);
     {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -120,6 +120,16 @@ pub fn write_new_secret(path: &Path, force: bool) -> Result<Vec<u8>> {
     }
     std::fs::rename(&tmp, path)?;
     Ok(secret)
+}
+
+/// The sidecar extensions of the secret file ([`sidecar`]): the used-code
+/// record, the lock and the check state. Each is protected as the secret is
+/// (`seal::Protected`, the ADR-041 sandbox `denyWrite`).
+pub const SIDECARS: [&str; 3] = ["used", "locked", "state"];
+
+/// The temporary file [`write_new_secret`] writes before the rename.
+pub fn temp_path(secret: &Path) -> PathBuf {
+    secret.with_extension("tmp")
 }
 
 /// `<secret file>.<ext>`: the files kept next to the secret (same folder,

@@ -1,20 +1,24 @@
 // The write sandbox of the WhatsApp sessions (ADR-041 layer 2).
 //
-// The Rust side owns the write lists (`nucleus_core::sandbox`); this file
-// only decides what to pass as `--settings` when a session is spawned:
+// The Rust side owns the decision and the write lists
+// (`nucleus_core::sandbox`); this file only asks it and checks the answer:
 //
-// - `[sandbox] enabled` is not true in nucleus.toml: `SANDBOX_OFF`, the
-//   same text the Rust sessions get, so a sandbox the operator turns on in
-//   his user settings for his interactive sessions does not reach the bots.
-// - it is true: the output of `nucleus sandbox settings --profile <p>`. When
-//   that fails (no built binary, an error, output that does not turn the
-//   sandbox on) the spawn fails: a session never starts unsandboxed while
-//   the switch is on.
+// - The nucleus binary exists: `nucleus sandbox settings --profile <p>`
+//   decides, with a conforming TOML parser, whether `[sandbox] enabled` is on
+//   (every spelling: `[sandbox]`, `["sandbox"]`, `"enabled" = true`,
+//   `sandbox.enabled = true`, an inline table). Its output must be exactly
+//   the off settings or a complete bot sandbox object (enabled,
+//   failIfUnavailable true, allowUnsandboxedCommands false, both lists);
+//   anything else, or a failure, refuses the spawn.
+// - No binary: the off settings only when nucleus.toml cannot name the
+//   sandbox at all (no file, or no `sandbox` text and no `\u` escape that
+//   could spell it); otherwise the spawn is refused, because the switch
+//   cannot be read safely here.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { findNucleusBin, parseToml } from "./config.js";
+import { findNucleusBin } from "./config.js";
 
 /** Identical to `nucleus_core::sandbox::OFF_SETTINGS`. */
 export const SANDBOX_OFF = '{"sandbox":{"enabled":false}}';
@@ -42,39 +46,64 @@ export const realSandboxDeps: SandboxDeps = {
   },
 };
 
-/** True when nucleus.toml sets `[sandbox] enabled = true`. */
-export function sandboxEnabled(workspaceRoot: string, deps: SandboxDeps = realSandboxDeps): boolean {
-  const text = deps.readToml(workspaceRoot);
-  if (text === null) return false;
-  return parseToml(text).sandbox?.enabled === true;
+/** True when the text of nucleus.toml could set the sandbox: it names
+ *  `sandbox` in any letter case, or holds a `\u` / `\U` escape (a quoted
+ *  TOML key can spell `sandbox` with escapes). Used only without the binary. */
+export function mayNameSandbox(toml: string): boolean {
+  return /sandbox/i.test(toml) || /\\[uU]/.test(toml);
+}
+
+const BOT_KEYS = ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"];
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((e) => typeof e === "string");
+}
+
+/** True when `v` is exactly a bot profile's sandbox object as
+ *  `nucleus_core::sandbox::Sandbox::settings_value` renders it with the
+ *  switch on: nothing that disables or widens the sandbox. */
+export function isCompleteBotSandbox(v: any): boolean {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  if (Object.keys(v).join(",") !== "sandbox") return false;
+  const sb = v.sandbox;
+  if (!sb || typeof sb !== "object" || Object.keys(sb).sort().join(",") !== BOT_KEYS.join(",")) return false;
+  if (sb.enabled !== true || sb.failIfUnavailable !== true || sb.allowUnsandboxedCommands !== false) return false;
+  const fs = sb.filesystem;
+  if (!fs || typeof fs !== "object" || Object.keys(fs).sort().join(",") !== "allowWrite,denyWrite") return false;
+  return isStringArray(fs.allowWrite) && isStringArray(fs.denyWrite) && fs.denyWrite.length > 0;
 }
 
 /** The `--settings` value for a session of `profile`. Throws when the
- *  switch is on and the settings cannot be produced. */
+ *  decision cannot be made safely or the binary's answer is not exactly the
+ *  off settings or a complete sandbox object. */
 export function sandboxSettings(
   workspaceRoot: string,
   profile: WriteProfile = "agentic",
   deps: SandboxDeps = realSandboxDeps,
 ): string {
-  if (!sandboxEnabled(workspaceRoot, deps)) return SANDBOX_OFF;
   const bin = deps.findBin(workspaceRoot);
   if (!bin) {
-    throw new Error("[sandbox] enabled is true, but the nucleus binary is not built; the session is not started without its sandbox");
+    const text = deps.readToml(workspaceRoot);
+    if (text === null || !mayNameSandbox(text)) return SANDBOX_OFF;
+    throw new Error(
+      "nucleus.toml may configure [sandbox], but the nucleus binary is not built; the session is not started without its sandbox decision",
+    );
   }
   let out: string;
   try {
     out = deps.run(bin, ["sandbox", "settings", "--profile", profile, "--workspace", workspaceRoot], workspaceRoot).trim();
   } catch (e) {
-    throw new Error(`[sandbox] enabled is true, but \`nucleus sandbox settings\` failed: ${(e as Error).message}`);
+    throw new Error(`\`nucleus sandbox settings\` failed; the session is not started: ${(e as Error).message}`);
   }
   let parsed: any;
   try {
     parsed = JSON.parse(out);
   } catch {
-    throw new Error("[sandbox] enabled is true, but `nucleus sandbox settings` printed no JSON");
+    throw new Error("`nucleus sandbox settings` printed no JSON; the session is not started");
   }
-  if (parsed?.sandbox?.enabled !== true) {
-    throw new Error("[sandbox] enabled is true, but `nucleus sandbox settings` did not turn the sandbox on");
+  if (JSON.stringify(parsed) === SANDBOX_OFF) return SANDBOX_OFF;
+  if (!isCompleteBotSandbox(parsed)) {
+    throw new Error("`nucleus sandbox settings` printed settings that are neither off nor a complete sandbox; the session is not started");
   }
-  return out;
+  return JSON.stringify(parsed);
 }

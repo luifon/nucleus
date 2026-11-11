@@ -11,18 +11,23 @@
 //!
 //! - Nucleus sessions get it through `--settings` at spawn
 //!   (`crate::claude_session::build_claude_args`, ADR-020 profiles). While
-//!   `[sandbox] enabled` is false they get `{"sandbox":{"enabled":false}}`,
-//!   which keeps them unsandboxed when the operator's user settings turn the
-//!   sandbox on for his interactive sessions (rollout stage 1).
-//! - The operator's interactive sessions get it in the user settings file
-//!   through `tools/sandbox/install-sandbox-settings.sh`, which runs
-//!   `nucleus sandbox settings --profile interactive`.
+//!   `[sandbox] enabled` is false they get `{"sandbox":{"enabled":false}}`.
+//! - The operator's interactive sessions get it through `--settings` too:
+//!   `tools/sandbox/install-sandbox-settings.sh` writes the output of
+//!   `nucleus sandbox settings --profile interactive` to
+//!   [`INTERACTIVE_SETTINGS_FILE`], and the `claude` function of
+//!   `tools/claude-wrapper.zsh` passes that file's object at each start.
+//!
+//! The user settings file holds no write list. Claude Code merges array
+//! settings across every scope a session loads, so a list there would reach
+//! every session, the narrow bot profiles included.
 //!
 //! No path of a particular machine is written here: every path comes from
 //! the configuration or the environment at run time.
 
 pub mod collect;
 pub mod doctor;
+pub mod replace;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,7 +37,8 @@ use std::sync::Arc;
 /// The write lists a session gets, by what the session does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WriteProfile {
-    /// The operator's interactive Claude Code sessions (user settings).
+    /// The operator's interactive Claude Code sessions (the `claude`
+    /// function of `tools/claude-wrapper.zsh`, [`INTERACTIVE_SETTINGS_FILE`]).
     Interactive,
     /// One-shot sessions that answer in text and are not expected to write
     /// (`SessionProfile::one_shot_utility`: scoring, titles, distiller
@@ -118,11 +124,19 @@ pub struct SandboxConfig {
     /// permission flow, and the violation is recorded either way.
     pub interactive_allow_unsandboxed_commands: bool,
     /// Build tool folders (the cargo and rustup homes, the npm cache, the
-    /// sccache cache) for the `interactive` and `code` profiles.
+    /// sccache cache) for the `interactive` and `code` profiles. The folders
+    /// named by `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`,
+    /// `SCCACHE_DIR` and `npm_config_cache` in the environment of the
+    /// process that renders the settings are added to them
+    /// ([`Paths::tool_dirs`]).
     pub toolchain_write: Vec<String>,
-    /// The npm global folder (`$(npm prefix -g)/lib/node_modules`), for the
-    /// `interactive` profile only. Empty: none.
-    pub npm_global: String,
+    /// The npm global prefix (`npm prefix -g`) for the `interactive`
+    /// profile: its `lib/node_modules`, `bin` and `share/man` folders become
+    /// writable. It must be a folder below the home folder; a system prefix
+    /// (`/usr/local`, `/opt/homebrew`) is refused, because writing its `bin`
+    /// would let a sandboxed command replace programs that run unsandboxed
+    /// later. Empty: global installs are not part of the sandboxed workflow.
+    pub npm_prefix: String,
     pub extra_write: ExtraWrite,
     /// Extra `denyWrite` entries for every profile.
     pub extra_deny: Vec<String>,
@@ -136,7 +150,7 @@ impl Default for SandboxConfig {
             allow_unsandboxed_commands: false,
             interactive_allow_unsandboxed_commands: true,
             toolchain_write: default_toolchain_write(),
-            npm_global: String::new(),
+            npm_prefix: String::new(),
             extra_write: ExtraWrite::default(),
             extra_deny: Vec::new(),
         }
@@ -161,7 +175,26 @@ pub struct Paths {
     /// The delete guard's token store (ADR-041 layer 1), resolved as the
     /// guard resolves it.
     pub delete_guard_state: PathBuf,
+    /// Build tool folders named in the environment ([`TOOL_DIR_VARS`]),
+    /// each with the variable it came from.
+    pub tool_dirs: Vec<(String, PathBuf)>,
+    /// ADR-040's protected files for the effective `[approvals]` settings
+    /// (`crate::approvals::seal::Protected`): the TOTP secret and its
+    /// sidecars wherever `totp_secret_file` points, the hook folder, the
+    /// key, the seal and the approved copies.
+    pub protected: Vec<PathBuf>,
 }
+
+/// Environment variables that move a build tool's folder away from its
+/// default, and so add a write location for the `interactive` and `code`
+/// profiles.
+pub const TOOL_DIR_VARS: [&str; 6] =
+    ["CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "SCCACHE_DIR", "npm_config_cache", "NPM_CONFIG_CACHE"];
+
+/// Where the installer writes the interactive settings object, relative to
+/// the home folder. It is under `~/.config/nucleus`, which every profile's
+/// `denyWrite` holds and ADR-040's hook protects.
+pub const INTERACTIVE_SETTINGS_FILE: &str = ".config/nucleus/sandbox/interactive.json";
 
 impl Paths {
     /// Paths for this process: `$HOME`, and the delete guard's state folder
@@ -173,7 +206,25 @@ impl Paths {
         let delete_guard_state = state("NUCLEUS_DELETE_GUARD_STATE")
             .or_else(|| state("XDG_STATE_HOME").map(|x| x.join("nucleus/delete-guard")))
             .unwrap_or_else(|| home.join(".local/state/nucleus/delete-guard"));
-        Paths::new(home, workspace_root.to_path_buf(), vault, tier2, delete_guard_state)
+        let tool_dirs = TOOL_DIR_VARS.iter().filter_map(|v| state(v).map(|p| (v.to_string(), p))).collect();
+        Ok(Paths::new(home, workspace_root.to_path_buf(), vault, tier2, delete_guard_state)?.with_tool_dirs(tool_dirs))
+    }
+
+    /// The build tool folders from the environment (see [`TOOL_DIR_VARS`]).
+    /// A relative one is kept and refused by [`Sandbox::new`].
+    pub fn with_tool_dirs(mut self, dirs: Vec<(String, PathBuf)>) -> Paths {
+        self.tool_dirs = dirs;
+        self
+    }
+
+    /// ADR-040's protected files for `approvals` (the effective settings,
+    /// seal overlay applied).
+    pub fn with_approvals(mut self, ws: &Path, approvals: &crate::config::ApprovalsConfig) -> Paths {
+        let p = crate::approvals::seal::Protected::for_workspace(ws, approvals);
+        let mut v = p.no_write;
+        v.extend(p.no_read);
+        self.protected = v;
+        self
     }
 
     pub fn new(
@@ -190,7 +241,7 @@ impl Paths {
                 }
             }
         }
-        Ok(Paths { home, workspace_root, vault, tier2, delete_guard_state })
+        Ok(Paths { home, workspace_root, vault, tier2, delete_guard_state, tool_dirs: Vec::new(), protected: Vec::new() })
     }
 }
 
@@ -230,9 +281,27 @@ impl Sandbox {
     /// may start without its lists. With the switch off it is logged and the
     /// sandbox stays off without lists, so a mistake in the table does not
     /// stop services that do not use it; `nucleus sandbox` still reports it.
-    pub fn for_settings(config: SandboxConfig, workspace_root: &Path, vault: PathBuf, tier2: PathBuf) -> Result<Sandbox> {
+    pub fn for_settings(
+        config: SandboxConfig,
+        workspace_root: &Path,
+        vault: PathBuf,
+        tier2: PathBuf,
+        approvals: &crate::config::ApprovalsConfig,
+    ) -> Result<Sandbox> {
+        Self::lenient(config, workspace_root, Some(vault), Some(tier2), approvals)
+    }
+
+    /// [`Self::for_settings`] with optional vault and Tier-2 paths.
+    fn lenient(
+        config: SandboxConfig,
+        workspace_root: &Path,
+        vault: Option<PathBuf>,
+        tier2: Option<PathBuf>,
+        approvals: &crate::config::ApprovalsConfig,
+    ) -> Result<Sandbox> {
         let enabled = config.enabled;
-        let built = Paths::from_env(workspace_root, Some(vault), Some(tier2))
+        let built = Paths::from_env(workspace_root, vault, tier2)
+            .map(|p| p.with_approvals(workspace_root, approvals))
             .and_then(|paths| Sandbox::new(config.clone(), paths))
             .context("loading nucleus.toml [sandbox]");
         match built {
@@ -247,9 +316,28 @@ impl Sandbox {
 
     /// The sandbox for a `nucleus` command without the full settings: reads
     /// `[sandbox]` and `[obsidian] vault_path` from
-    /// `<workspace_root>/nucleus.toml` and `NUCLEUS_TIER2_DIR` from the
+    /// `<workspace_root>/nucleus.toml`, the effective `[approvals]`
+    /// (`crate::config::load_approvals`), and `NUCLEUS_TIER2_DIR` from the
     /// environment. A missing file gives the defaults.
     pub fn load_for_workspace(workspace_root: &Path) -> Result<Sandbox> {
+        let (config, vault, tier2, approvals) = Self::read_workspace(workspace_root)?;
+        Sandbox::new(config, Paths::from_env(workspace_root, vault, tier2)?.with_approvals(workspace_root, &approvals))
+    }
+
+    /// The sandbox a session spawned by another program gets (`nucleus
+    /// sandbox settings --profile <bot profile>`, the WhatsApp sessions):
+    /// the rule of [`Self::for_settings`]. A `nucleus.toml` that is not
+    /// valid TOML, or an invalid `[sandbox]` with the switch on, is an
+    /// error; an invalid table with the switch off gives the off settings.
+    pub fn load_for_spawn(workspace_root: &Path) -> Result<Sandbox> {
+        let (config, vault, tier2, approvals) = Self::read_workspace(workspace_root)?;
+        Self::lenient(config, workspace_root, vault, tier2, &approvals)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_workspace(
+        workspace_root: &Path,
+    ) -> Result<(SandboxConfig, Option<PathBuf>, Option<PathBuf>, crate::config::ApprovalsConfig)> {
         #[derive(Deserialize, Default)]
         struct Obsidian {
             #[serde(default)]
@@ -270,16 +358,38 @@ impl Sandbox {
         };
         let vault = partial.obsidian.vault_path.as_deref().map(crate::config::expand_home);
         let tier2 = std::env::var_os("NUCLEUS_TIER2_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-        Sandbox::new(partial.sandbox, Paths::from_env(workspace_root, vault, tier2)?)
+        let approvals = crate::config::load_approvals(workspace_root);
+        Ok((partial.sandbox, vault, tier2, approvals))
     }
 
     fn validate(&self) -> Result<()> {
         let Some(paths) = &self.paths else { return Ok(()) };
         let c = &self.config;
+        // Values that would turn the sandbox off or let a command leave it
+        // are refused, not obeyed: the keys exist so that a configuration
+        // that names them is read, and only their safe value is accepted.
+        if !c.fail_if_unavailable {
+            bail!("[sandbox] fail_if_unavailable = false is refused: a session whose sandbox cannot start would run its commands unsandboxed");
+        }
+        if c.allow_unsandboxed_commands {
+            bail!("[sandbox] allow_unsandboxed_commands = true is refused: a Nucleus session could run a blocked command outside the sandbox");
+        }
         let mut entries: Vec<(&str, &String)> = Vec::new();
         entries.extend(c.toolchain_write.iter().map(|e| ("toolchain_write", e)));
-        if !c.npm_global.is_empty() {
-            entries.push(("npm_global", &c.npm_global));
+        if !c.npm_prefix.is_empty() {
+            check_entry(&c.npm_prefix, &paths.home).with_context(|| format!("[sandbox] npm_prefix: {:?}", c.npm_prefix))?;
+            let prefix = expand_entry(&c.npm_prefix, &paths.home);
+            if !prefix.starts_with(&paths.home) || prefix == paths.home || c.npm_prefix.ends_with("/**") {
+                bail!(
+                    "[sandbox] npm_prefix: {:?} must be a folder below the home folder (`npm config set prefix ~/.npm-global`); \
+                     a system prefix stays outside the sandboxed workflow",
+                    c.npm_prefix
+                );
+            }
+        }
+        for (var, dir) in &paths.tool_dirs {
+            let e = path_str(dir);
+            check_entry(&e, &paths.home).with_context(|| format!("environment {var}={e:?}"))?;
         }
         for p in WriteProfile::ALL {
             entries.extend(c.extra_write.for_profile(p).iter().map(|e| ("extra_write", e)));
@@ -312,17 +422,52 @@ impl Sandbox {
         match profile {
             WriteProfile::Interactive => {
                 nucleus_state(&mut allow);
-                allow.extend(c.toolchain_write.iter().cloned());
-                if !c.npm_global.is_empty() {
-                    allow.push(c.npm_global.clone());
-                }
+                allow.extend(self.build_dirs(paths));
+                allow.extend(self.npm_prefix_dirs(paths));
             }
             WriteProfile::Agentic => nucleus_state(&mut allow),
-            WriteProfile::Code => allow.extend(c.toolchain_write.iter().cloned()),
+            WriteProfile::Code => allow.extend(self.build_dirs(paths)),
             WriteProfile::Utility | WriteProfile::NoBash => {}
         }
         allow.extend(c.extra_write.for_profile(profile).iter().cloned());
-        WriteLists { allow_write: dedup(allow), deny_write: dedup(self.deny_entries(paths)) }
+        let mut deny = self.deny_entries(paths);
+        deny.extend(Self::forbidden_trees(paths, profile).iter().map(|p| path_str(p)));
+        WriteLists { allow_write: dedup(allow), deny_write: dedup(deny) }
+    }
+
+    /// `toolchain_write` and the build tool folders of the environment.
+    fn build_dirs(&self, paths: &Paths) -> Vec<String> {
+        let mut v = self.config.toolchain_write.clone();
+        v.extend(paths.tool_dirs.iter().map(|(_, p)| path_str(p)));
+        v
+    }
+
+    /// The folders an `npm install -g` writes below `npm_prefix`.
+    fn npm_prefix_dirs(&self, paths: &Paths) -> Vec<String> {
+        if self.config.npm_prefix.is_empty() {
+            return Vec::new();
+        }
+        let prefix = expand_entry(&self.config.npm_prefix, &paths.home);
+        ["lib/node_modules", "bin", "share/man"].iter().map(|s| path_str(&prefix.join(s))).collect()
+    }
+
+    /// The Nucleus state a profile must not write, denied whole. Claude Code
+    /// makes the working folder and every `--add-dir` folder writable
+    /// whatever `allowWrite` says, and these sessions start in the
+    /// workspace (utility sessions) or get the vault and `.nucleus/` added
+    /// to read skills and notes; a `denyWrite` entry takes precedence over
+    /// both. The `code` worker's working folder is its clone under `[work]
+    /// clones_dir`, outside all of these.
+    pub fn forbidden_trees(paths: &Paths, profile: WriteProfile) -> Vec<PathBuf> {
+        match profile {
+            WriteProfile::Interactive | WriteProfile::Agentic => Vec::new(),
+            WriteProfile::Utility | WriteProfile::Code | WriteProfile::NoBash => {
+                let mut v = vec![paths.workspace_root.clone(), crate::skills::private_dir(&paths.workspace_root)];
+                v.extend(paths.vault.iter().cloned());
+                v.extend(paths.tier2.iter().cloned());
+                v
+            }
+        }
     }
 
     /// The `denyWrite` list, the same for every profile: files whose change
@@ -360,6 +505,9 @@ impl Sandbox {
             home.join(".config/git"),
             home.join(".gitconfig"),
         ];
+        // ADR-040's own list for the effective settings: the TOTP secret and
+        // its sidecars wherever `totp_secret_file` points.
+        deny.extend(paths.protected.iter().cloned());
         // The hooks and configuration of every git repository a profile can
         // write into: the operator's git commands run them unsandboxed.
         let mut repos = vec![ws.clone(), crate::skills::private_dir(ws)];
@@ -382,16 +530,14 @@ impl Sandbox {
         if !on {
             return serde_json::json!({ "sandbox": { "enabled": false } });
         }
-        let allow_unsandboxed = if profile.is_bot() {
-            self.config.allow_unsandboxed_commands
-        } else {
-            self.config.interactive_allow_unsandboxed_commands
-        };
+        // `validate` refuses the weakening values; the constants are the
+        // only values a bot session can get.
+        let allow_unsandboxed = if profile.is_bot() { false } else { self.config.interactive_allow_unsandboxed_commands };
         let lists = self.lists(profile);
         serde_json::json!({
             "sandbox": {
                 "enabled": true,
-                "failIfUnavailable": self.config.fail_if_unavailable,
+                "failIfUnavailable": true,
                 "allowUnsandboxedCommands": allow_unsandboxed,
                 "filesystem": {
                     "allowWrite": lists.allow_write,

@@ -49,7 +49,7 @@ fn s(p: &Path) -> String {
 fn each_profile_gets_its_own_allow_list() {
     let f = fixture();
     let mut cfg = SandboxConfig::default();
-    cfg.npm_global = "/opt/npm/lib/node_modules".into();
+    cfg.npm_prefix = "~/.npm-global".into();
     cfg.extra_write.interactive = vec!["~/nucleus-wt-target".into()];
     cfg.extra_write.code = vec!["~/.cache/code-only".into()];
     let sb = sandbox(&f, cfg);
@@ -59,8 +59,9 @@ fn each_profile_gets_its_own_allow_list() {
     for e in nucleus_state.iter() {
         assert!(i.contains(e), "{e} in {i:?}");
     }
-    for e in ["~/.cargo", "~/.rustup", "~/.npm", "/opt/npm/lib/node_modules", "~/nucleus-wt-target"] {
-        assert!(i.contains(&e.to_string()), "{e} in {i:?}");
+    let npm = [s(&f.home.join(".npm-global/lib/node_modules")), s(&f.home.join(".npm-global/bin")), s(&f.home.join(".npm-global/share/man"))];
+    for e in ["~/.cargo", "~/.rustup", "~/.npm", "~/nucleus-wt-target"].iter().map(|e| e.to_string()).chain(npm.iter().cloned()) {
+        assert!(i.contains(&e), "{e} in {i:?}");
     }
 
     let a = sb.lists(WriteProfile::Agentic).allow_write;
@@ -71,7 +72,9 @@ fn each_profile_gets_its_own_allow_list() {
     for e in nucleus_state.iter() {
         assert!(!c.contains(e), "code must not write {e}");
     }
-    assert!(!c.contains(&"/opt/npm/lib/node_modules".to_string()), "code installs no global package");
+    for e in &npm {
+        assert!(!c.contains(e), "code installs no global package: {e}");
+    }
 
     assert!(sb.lists(WriteProfile::Utility).allow_write.is_empty());
     assert!(sb.lists(WriteProfile::NoBash).allow_write.is_empty());
@@ -299,7 +302,7 @@ fn transcript_line(kind: &str, ts: &str, content: serde_json::Value) -> String {
 }
 
 #[test]
-fn transcripts_are_read_with_their_commands_and_bots_are_skipped() {
+fn transcripts_are_read_without_their_commands_and_bots_are_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("-ws");
     std::fs::create_dir_all(&proj).unwrap();
@@ -308,7 +311,7 @@ fn transcripts_are_read_with_their_commands_and_bots_are_skipped() {
     let old = (now - chrono::Duration::days(30)).to_rfc3339();
     let body = |target: &str| format!("Operation not permitted\n<sandbox_violations>\ncp(7) deny(1) file-write-create {target}\n</sandbox_violations>");
     let lines = [
-        transcript_line("assistant", &ts, serde_json::json!([{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "cp a ~/.local/bin/x" } }])),
+        transcript_line("assistant", &ts, serde_json::json!([{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "curl -H 'Authorization: Bearer SECRET-TOKEN-123' x > ~/.local/bin/x" } }])),
         transcript_line("user", &ts, serde_json::json!([{ "type": "tool_result", "tool_use_id": "t1", "content": body("/h/.local/bin/x") }])),
         transcript_line("user", &old, serde_json::json!([{ "type": "tool_result", "tool_use_id": "t0", "content": [{ "type": "text", "text": body("/h/old") }] }])),
         transcript_line("user", &ts, serde_json::json!([{ "type": "tool_result", "tool_use_id": "t2", "content": [{ "type": "text", "text": "touch: cannot touch '/h/ro': Read-only file system" }] }])),
@@ -320,16 +323,24 @@ fn transcripts_are_read_with_their_commands_and_bots_are_skipped() {
         since: now - chrono::Duration::days(7),
         exclude_sessions: HashSet::from(["bot".to_string()]),
         error_text: false,
+        project: None,
     };
     let v = collect::collect(&opts).unwrap();
     assert_eq!(v.len(), 1, "{v:?}");
     assert_eq!(v[0].target, "/h/.local/bin/x");
-    assert_eq!(v[0].command.as_deref(), Some("cp a ~/.local/bin/x"));
+    // Paths only: the command (and the token in it) is never kept.
+    assert!(!format!("{v:?}").contains("SECRET-TOKEN"), "{v:?}");
+    assert!(!format!("{v:?}").contains("curl"), "{v:?}");
     assert_eq!(v[0].session, "operator");
     assert_eq!(v[0].source, Source::Block);
     opts.error_text = true;
     let v = collect::collect(&opts).unwrap();
     assert!(v.iter().any(|x| x.target == "/h/ro" && x.source == Source::ErrorText), "{v:?}");
+    // Project scoping: another project's transcripts are not read.
+    opts.project = Some("-other".into());
+    assert!(collect::collect(&opts).unwrap().is_empty());
+    opts.project = Some("-ws".into());
+    assert!(!collect::collect(&opts).unwrap().is_empty());
 }
 
 #[test]
@@ -357,7 +368,6 @@ fn write_violation(target: &Path, source: Source) -> collect::Violation {
         target: s(target),
         source,
         session: "s".into(),
-        command: None,
         timestamp: None,
     }
 }
@@ -491,11 +501,12 @@ fn an_invalid_table_fails_the_settings_only_while_the_switch_is_on() {
     let f = fixture();
     let mut cfg = SandboxConfig::default();
     cfg.extra_write.agentic = vec!["relative".into()];
-    let off = Sandbox::for_settings(cfg.clone(), &f.ws, f.vault.clone(), f.tier2.clone()).unwrap();
+    let a = crate::config::ApprovalsConfig::default();
+    let off = Sandbox::for_settings(cfg.clone(), &f.ws, f.vault.clone(), f.tier2.clone(), &a).unwrap();
     assert!(off.paths.is_none());
     assert_eq!(off.settings_json(WriteProfile::Agentic), OFF_SETTINGS);
     cfg.enabled = true;
-    assert!(Sandbox::for_settings(cfg, &f.ws, f.vault.clone(), f.tier2.clone()).is_err());
+    assert!(Sandbox::for_settings(cfg, &f.ws, f.vault.clone(), f.tier2.clone(), &a).is_err());
 }
 
 #[test]
@@ -510,4 +521,293 @@ fn the_example_table_parses_and_is_off() {
     assert_eq!((e.sandbox.fail_if_unavailable, e.sandbox.allow_unsandboxed_commands, e.sandbox.interactive_allow_unsandboxed_commands),
         (d.fail_if_unavailable, d.allow_unsandboxed_commands, d.interactive_allow_unsandboxed_commands));
     assert_eq!(e.sandbox.extra_write, ExtraWrite::default());
+    assert!(e.sandbox.npm_prefix.is_empty());
+}
+
+// ── review fixes (ADR-041 layer-2 review R1–R9) ────────────────────────────
+
+/// The settings merge Claude Code documents: array settings are
+/// concatenated across every scope a session loads, a scalar comes from the
+/// scope with the highest precedence (`--settings` above the user file).
+/// Returns the effective `sandbox` object.
+fn merged_sandbox(user: &serde_json::Value, cli: &serde_json::Value) -> serde_json::Value {
+    fn merge(low: &serde_json::Value, high: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match (low, high) {
+            (Value::Object(a), Value::Object(b)) => {
+                let mut out = a.clone();
+                for (k, v) in b {
+                    let merged = match a.get(k) {
+                        Some(old) => merge(old, v),
+                        None => v.clone(),
+                    };
+                    out.insert(k.clone(), merged);
+                }
+                Value::Object(out)
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                let mut out = a.clone();
+                out.extend(b.iter().filter(|x| !a.contains(x)).cloned());
+                Value::Array(out)
+            }
+            (_, h) => h.clone(),
+        }
+    }
+    merge(user, cli).get("sandbox").cloned().unwrap_or_default()
+}
+
+/// Whether a sandboxed command may write `target`: inside the working
+/// folder, an `--add-dir` folder or an `allowWrite` entry, and not inside a
+/// `denyWrite` entry (deny takes precedence).
+fn may_write(sandbox: &serde_json::Value, cwd: &Path, add_dirs: &[PathBuf], home: &Path, target: &Path) -> bool {
+    let list = |k: &str| -> Vec<PathBuf> {
+        sandbox["filesystem"][k].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).map(|e| expand_entry(e, home)).collect()).unwrap_or_default()
+    };
+    if sandbox["enabled"] != true {
+        return true;
+    }
+    let mut allowed = vec![cwd.to_path_buf()];
+    allowed.extend(add_dirs.iter().cloned());
+    allowed.extend(list("allowWrite"));
+    allowed.iter().any(|a| target.starts_with(a)) && !list("denyWrite").iter().any(|d| target.starts_with(d))
+}
+
+#[test]
+fn r1_the_user_file_holds_no_list_so_a_code_worker_keeps_its_narrow_list() {
+    let f = fixture();
+    let mut cfg = SandboxConfig { enabled: true, ..Default::default() };
+    cfg.extra_write.interactive = vec!["~/Documents/private".into()];
+    let sb = sandbox(&f, cfg);
+    let clone = f.home.join("nucleus-work/item-1");
+    let code = sb.settings_value(WriteProfile::Code);
+    let private = f.home.join("Documents/private/a.txt");
+    let vault_note = f.vault.join("note.md");
+    let tasks_db = f.ws.join("memory/tasks.db");
+    // The user settings file after the installer: global hooks, no sandbox
+    // lists (the interactive lists travel in --settings).
+    let user = serde_json::json!({ "hooks": { "PreToolUse": [] }, "model": "x" });
+    let eff = merged_sandbox(&user, &code);
+    assert!(may_write(&eff, &clone, &[], &f.home, &clone.join("src/main.rs")));
+    assert!(!may_write(&eff, &clone, &[], &f.home, &vault_note));
+    assert!(!may_write(&eff, &clone, &[], &f.home, &tasks_db));
+    assert!(!may_write(&eff, &clone, &[], &f.home, &private));
+    // The old layout (interactive lists in the user file) reached the code
+    // worker: the reason the lists left the user file.
+    let old_user = sb.settings_value(WriteProfile::Interactive);
+    let eff = merged_sandbox(&old_user, &code);
+    assert!(may_write(&eff, &clone, &[], &f.home, &private), "the merge model must show the old leak");
+    // The Nucleus state stays denied to the code worker even then.
+    assert!(!may_write(&eff, &clone, &[], &f.home, &vault_note));
+}
+
+#[test]
+fn r2_utility_sessions_cannot_write_their_working_folder_or_added_folders() {
+    let f = fixture();
+    let sb = sandbox(&f, SandboxConfig { enabled: true, ..Default::default() });
+    let user = serde_json::json!({});
+    // The distiller's utility session: working folder = the workspace, the
+    // vault and .nucleus added to read notes and skills.
+    let add = [f.vault.clone(), f.ws.join(".nucleus")];
+    for p in [WriteProfile::Utility, WriteProfile::NoBash, WriteProfile::Code] {
+        let eff = merged_sandbox(&user, &sb.settings_value(p));
+        for t in [f.vault.join("note.md"), f.ws.join("memory/tasks.db"), f.ws.join(".nucleus/data.json"), f.ws.join("core/src/lib.rs"), f.tier2.join("x.md")] {
+            assert!(!may_write(&eff, &f.ws, &add, &f.home, &t), "{}: {}", p.as_str(), t.display());
+        }
+    }
+    // Agentic sessions keep their Nucleus state.
+    let eff = merged_sandbox(&user, &sb.settings_value(WriteProfile::Agentic));
+    assert!(may_write(&eff, &f.ws, &add, &f.home, &f.vault.join("note.md")));
+    assert!(may_write(&eff, &f.ws, &add, &f.home, &f.ws.join("memory/tasks.db")));
+    assert!(!may_write(&eff, &f.ws, &add, &f.home, &f.ws.join("memory/approvals.db")));
+}
+
+#[test]
+fn r4_a_relocated_totp_secret_and_its_sidecars_are_denied() {
+    let f = fixture();
+    let mut a = crate::config::ApprovalsConfig::default();
+    let secret = f.vault.join("private/operator-totp");
+    a.dashboard.totp_secret_file = s(&secret);
+    let sb = Sandbox::new(SandboxConfig { enabled: true, ..Default::default() }, paths(&f).with_approvals(&f.ws, &a)).unwrap();
+    for p in WriteProfile::ALL {
+        let d = sb.lists(p).deny_write;
+        for e in ["", ".used", ".locked", ".state"] {
+            let want = s(&secret.with_file_name(format!("operator-totp{e}")));
+            assert!(d.contains(&want), "{}: {want} in {d:?}", p.as_str());
+        }
+        assert!(d.contains(&s(&secret.with_extension("tmp"))), "{d:?}");
+    }
+    // The vault is still writable for agentic sessions, the secret is not.
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
+    assert!(may_write(&eff, &f.ws, &[], &f.home, &f.vault.join("note.md")));
+    assert!(!may_write(&eff, &f.ws, &[], &f.home, &secret));
+    assert!(!may_write(&eff, &f.ws, &[], &f.home, &secret.with_file_name("operator-totp.state")));
+}
+
+#[test]
+fn r5_build_folders_from_the_environment_reach_the_build_profiles() {
+    let f = fixture();
+    let target = f.home.join("nucleus-wt-target");
+    let cargo = f.home.join("tools/cargo");
+    let p = paths(&f).with_tool_dirs(vec![("CARGO_TARGET_DIR".into(), target.clone()), ("CARGO_HOME".into(), cargo.clone())]);
+    let sb = Sandbox::new(SandboxConfig { enabled: true, ..Default::default() }, p).unwrap();
+    for prof in [WriteProfile::Interactive, WriteProfile::Code] {
+        let a = sb.lists(prof).allow_write;
+        assert!(a.contains(&s(&target)) && a.contains(&s(&cargo)), "{}: {a:?}", prof.as_str());
+    }
+    for prof in [WriteProfile::Agentic, WriteProfile::Utility] {
+        assert!(!sb.lists(prof).allow_write.contains(&s(&target)), "{}", prof.as_str());
+    }
+    // A code worker in its clone can write the shared target folder.
+    let clone = f.home.join("nucleus-work/item-1");
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Code));
+    assert!(may_write(&eff, &clone, &[], &f.home, &target.join("debug/nucleus")));
+    // An environment value that covers the home folder, or a relative one,
+    // is refused with the variable's name.
+    for bad in [f.home.clone(), PathBuf::from("rel/target")] {
+        let p = paths(&f).with_tool_dirs(vec![("CARGO_TARGET_DIR".into(), bad)]);
+        let e = format!("{:#}", Sandbox::new(SandboxConfig::default(), p).unwrap_err());
+        assert!(e.contains("CARGO_TARGET_DIR"), "{e}");
+    }
+}
+
+#[test]
+fn r6_npm_prefix_grants_its_bin_and_must_be_below_home() {
+    let f = fixture();
+    let ok = |prefix: &str| {
+        let cfg = SandboxConfig { npm_prefix: prefix.into(), ..Default::default() };
+        Sandbox::new(cfg, paths(&f)).map_err(|e| format!("{e:#}"))
+    };
+    let sb = ok("~/.npm-global").unwrap();
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Interactive));
+    let cwd = f.home.join("Development/x");
+    assert!(may_write(&eff, &cwd, &[], &f.home, &f.home.join(".npm-global/bin/some-cli")));
+    assert!(may_write(&eff, &cwd, &[], &f.home, &f.home.join(".npm-global/lib/node_modules/some-cli/index.js")));
+    assert!(!may_write(&eff, &cwd, &[], &f.home, &f.home.join(".npm-global/etc/npmrc")));
+    for bad in ["/opt/homebrew", "/usr/local", "~", "~/.npm-global/**"] {
+        assert!(ok(bad).is_err(), "{bad} must be refused");
+    }
+}
+
+#[test]
+fn r3_values_that_weaken_the_sandbox_are_refused() {
+    let f = fixture();
+    for cfg in [
+        SandboxConfig { fail_if_unavailable: false, ..Default::default() },
+        SandboxConfig { allow_unsandboxed_commands: true, ..Default::default() },
+    ] {
+        assert!(Sandbox::new(cfg.clone(), paths(&f)).is_err(), "{cfg:?}");
+        // With the switch on the load fails; with it off the bots stay off.
+        let a = crate::config::ApprovalsConfig::default();
+        assert!(Sandbox::for_settings(SandboxConfig { enabled: true, ..cfg.clone() }, &f.ws, f.vault.clone(), f.tier2.clone(), &a).is_err());
+        let off = Sandbox::for_settings(cfg, &f.ws, f.vault.clone(), f.tier2.clone(), &a).unwrap();
+        assert_eq!(off.settings_json(WriteProfile::Code), OFF_SETTINGS);
+    }
+    // Every TOML spelling of the switch reaches the same value (the
+    // WhatsApp side asks this binary instead of parsing it itself).
+    for text in ["[sandbox]\nenabled = true", "[\"sandbox\"]\nenabled = true", "[sandbox]\n\"enabled\" = true", "sandbox.enabled = true", "sandbox = { enabled = true }"] {
+        #[derive(serde::Deserialize)]
+        struct T {
+            sandbox: SandboxConfig,
+        }
+        let t: T = toml::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert!(t.sandbox.enabled, "{text}");
+    }
+}
+
+#[test]
+fn r8_bot_settings_are_complete_and_fixed() {
+    let f = fixture();
+    let sb = sandbox(&f, SandboxConfig { enabled: true, ..Default::default() });
+    for p in [WriteProfile::Utility, WriteProfile::Agentic, WriteProfile::Code, WriteProfile::NoBash] {
+        let v = sb.settings_value(p);
+        let o = v["sandbox"].as_object().unwrap();
+        let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"], "{}", p.as_str());
+        assert_eq!((o["enabled"].as_bool(), o["failIfUnavailable"].as_bool(), o["allowUnsandboxedCommands"].as_bool()), (Some(true), Some(true), Some(false)));
+        assert!(!o["filesystem"]["denyWrite"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn doctor_reports_lists_and_widening_grants_in_the_user_settings() {
+    let f = fixture();
+    let sb = sandbox(&f, SandboxConfig::default());
+    let mut sys = FakeSystem { os: "macos", run_ok: true, ..Default::default() };
+    sys.files.insert(PathBuf::from("/usr/bin/sandbox-exec"), String::new());
+    sys.files.insert(
+        f.home.join(".claude/settings.json"),
+        serde_json::json!({
+            "sandbox": { "enabled": true, "excludedCommands": ["docker"], "filesystem": { "allowWrite": ["~/x"] } },
+            "permissions": { "additionalDirectories": ["~/y"], "allow": ["Edit(~/z/**)", "Bash(ls:*)"] }
+        })
+        .to_string(),
+    );
+    let checks = doctor::run(&sys, Some(&sb));
+    let user: Vec<&doctor::Check> = checks.iter().filter(|c| c.name == "user settings").collect();
+    assert!(user.iter().any(|c| c.status == Status::Missing && c.detail.contains("allowWrite")), "{user:?}");
+    for word in ["excludedCommands", "additionalDirectories", "Edit("] {
+        assert!(user.iter().any(|c| c.status == Status::Warn && c.detail.contains(word)), "{word}: {user:?}");
+    }
+    assert!(!doctor::passed(&checks), "lists in the user file fail the doctor");
+}
+
+#[test]
+fn doctor_checks_the_interactive_file_and_the_wrapper() {
+    let f = fixture();
+    let sb = sandbox(&f, SandboxConfig::default());
+    let base = || {
+        let mut sys = FakeSystem { os: "macos", run_ok: true, ..Default::default() };
+        sys.files.insert(PathBuf::from("/usr/bin/sandbox-exec"), String::new());
+        sys
+    };
+    let file = f.home.join(INTERACTIVE_SETTINGS_FILE);
+    // Not installed: information only, no "not covered" warning.
+    let checks = doctor::run(&base(), Some(&sb));
+    assert_eq!(status_of(&checks, "interactive settings"), Some(Status::Info));
+    assert_eq!(status_of(&checks, "not covered"), None);
+    // Installed and current, but the wrapper is not loaded: missing.
+    let mut sys = base();
+    sys.files.insert(file.clone(), sb.settings_json(WriteProfile::Interactive));
+    let checks = doctor::run(&sys, Some(&sb));
+    assert_eq!(status_of(&checks, "interactive settings"), Some(Status::Ok));
+    assert_eq!(status_of(&checks, "claude function"), Some(Status::Missing));
+    assert_eq!(status_of(&checks, "not covered"), Some(Status::Warn));
+    // A commented-out line does not count; a real one does.
+    sys.files.insert(f.home.join(".zshenv"), "# source /x/tools/claude-wrapper.zsh\n".into());
+    assert_eq!(status_of(&doctor::run(&sys, Some(&sb)), "claude function"), Some(Status::Missing));
+    sys.files.insert(f.home.join(".zshenv"), "source /x/tools/claude-wrapper.zsh\n".into());
+    let checks = doctor::run(&sys, Some(&sb));
+    assert_eq!(status_of(&checks, "claude function"), Some(Status::Ok));
+    assert!(doctor::passed(&checks), "{checks:?}");
+    // A stale file (the configuration changed since the install): warning.
+    let mut cfg = SandboxConfig::default();
+    cfg.extra_write.interactive = vec!["~/new".into()];
+    let changed = sandbox(&f, cfg);
+    assert_eq!(status_of(&doctor::run(&sys, Some(&changed)), "interactive settings"), Some(Status::Warn));
+    // An invalid file: the wrapper refuses to start sessions.
+    sys.files.insert(file, "{".into());
+    assert_eq!(status_of(&doctor::run(&sys, Some(&sb)), "interactive settings"), Some(Status::Missing));
+}
+
+#[test]
+fn r3_the_spawn_answer_reads_every_spelling_and_refuses_bad_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().canonicalize().unwrap();
+    let write = |t: &str| std::fs::write(ws.join("nucleus.toml"), t).unwrap();
+    for text in ["[\"sandbox\"]\nenabled = true\n", "[sandbox]\n\"enabled\" = true\n", "sandbox.enabled = true\n"] {
+        write(text);
+        let sb = Sandbox::load_for_spawn(&ws).unwrap();
+        assert_eq!(sb.settings_value(WriteProfile::Agentic)["sandbox"]["enabled"], true, "{text}");
+    }
+    // A wrong type is not valid configuration: refused, never read as off.
+    write("[sandbox]\nenabled = \"true\"\n");
+    assert!(Sandbox::load_for_spawn(&ws).is_err());
+    write("[sandbox\nenabled = true\n");
+    assert!(Sandbox::load_for_spawn(&ws).is_err());
+    // An invalid entry: off while the switch is off, an error while it is on.
+    write("[sandbox]\nenabled = false\n[sandbox.extra_write]\nagentic = [\"relative\"]\n");
+    assert_eq!(Sandbox::load_for_spawn(&ws).unwrap().settings_json(WriteProfile::Agentic), OFF_SETTINGS);
+    write("[sandbox]\nenabled = true\nallow_unsandboxed_commands = true\n");
+    assert!(Sandbox::load_for_spawn(&ws).is_err());
 }

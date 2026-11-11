@@ -1,42 +1,53 @@
 #!/usr/bin/env bash
 # Install the write sandbox (ADR-041 layer 2) for the operator's interactive
-# Claude Code sessions: write the `sandbox` settings of the `interactive`
-# profile into the user-level Claude Code settings file. This is rollout
-# stage 1 (ADR-041 §3): the sandbox is on for every session that reads the
-# user settings file.
+# Claude Code sessions (rollout stage 1, ADR-041 §3).
 #
-# Bot sessions read the user settings file too. Nucleus sessions are started
-# with `--settings` (ADR-041 implementation notes, "Session spawning"): while
-# `[sandbox] enabled` is false in nucleus.toml it holds
-# {"sandbox":{"enabled":false}}, which takes precedence over the user
-# settings. Install only after the bots run a build that passes it (Rust
-# services and the WhatsApp bot restarted), or the bots become sandboxed
-# with the interactive lists.
+# What it does:
 #
-# The lists come from `nucleus sandbox settings --profile interactive`
-# (nucleus.toml `[sandbox]`, `[obsidian] vault_path`, NUCLEUS_TIER2_DIR).
-# Add entries in nucleus.toml (`[sandbox.extra_write] interactive = […]`,
-# `nucleus sandbox collect` proposes them) and run this again; entries
-# added to the settings file by hand are replaced, and the installer lists
-# them.
+# 1. Removes the sandbox keys a Nucleus installer owns from the user-level
+#    settings file (sandbox.enabled, sandbox.failIfUnavailable,
+#    sandbox.allowUnsandboxedCommands, sandbox.filesystem.allowWrite,
+#    sandbox.filesystem.denyWrite) and names every list entry it removes.
+#    Claude Code merges array settings across every settings scope a session
+#    loads, so a write list in the user file would reach every session,
+#    including the bots' narrow profiles. The global hooks and every other
+#    key stay.
+# 2. Writes the output of `nucleus sandbox settings --profile interactive`
+#    to ~/.config/nucleus/sandbox/interactive.json (mode 0600). The `claude`
+#    function of tools/claude-wrapper.zsh passes that object as `--settings`
+#    when a session starts. Every profile's denyWrite holds ~/.config/nucleus,
+#    so a sandboxed command cannot change the file.
+#
+# Sessions that do not start through the zsh function (deep links, the
+# desktop app, IDE extensions, bash, an absolute path) do not get the
+# interactive settings; `nucleus sandbox doctor` lists them. Nucleus sessions
+# pass their own profile's `--settings` (ADR-041 implementation notes,
+# "Launchers").
+#
+# The lists come from nucleus.toml `[sandbox]`, `[obsidian] vault_path`,
+# NUCLEUS_TIER2_DIR and the build tool variables of this shell
+# (CARGO_TARGET_DIR …). Add entries in nucleus.toml (`[sandbox.extra_write]
+# interactive = […]`, `nucleus sandbox collect` proposes them) and run this
+# again.
 #
 # Usage:
 #   tools/sandbox/install-sandbox-settings.sh [--settings FILE] [--workspace DIR] [--binary FILE]
-#   tools/sandbox/install-sandbox-settings.sh --uninstall [--settings FILE]
+#   tools/sandbox/install-sandbox-settings.sh --uninstall [--settings FILE] [--workspace DIR] [--binary FILE]
 #
-#   --settings FILE   the settings file (default ~/.claude/settings.json). A
-#                     symlink is followed: the file it points to is changed.
+#   --settings FILE   the user settings file (default ~/.claude/settings.json).
+#                     A symlink is followed: the file it points to is changed.
 #   --workspace DIR   the Nucleus workspace (default $NUCLEUS_WORKSPACE_ROOT,
 #                     else the main checkout of this repository)
 #   --binary FILE     the nucleus binary (default <workspace>/target/release/nucleus)
-#   --uninstall       remove the keys this installer writes; other sandbox
-#                     keys (network, denyRead, excludedCommands …) stay.
+#   --uninstall       remove the interactive settings file and the owned keys.
 #
-# The keys it owns: sandbox.enabled, sandbox.failIfUnavailable,
-# sandbox.allowUnsandboxedCommands, sandbox.filesystem.allowWrite and
-# sandbox.filesystem.denyWrite. The settings file is changed under a lock,
-# through a temporary file and a rename, only if nobody changed it since it
-# was read; a file that is not a JSON object is not changed.
+# Concurrent changes. The installer holds the lock shared by the Nucleus
+# settings installers (tools/lib/settings-lock.sh). Other programs (Claude
+# Code, an editor) do not take it; for them the user settings file is
+# replaced with `nucleus sandbox replace-file`, which exchanges the files in
+# one system call and checks that what it displaced is what was read. An
+# edit made since the read is put back and the installer stops without a
+# change. The replaced file is kept at FILE.sandbox-installer.bak.
 
 set -euo pipefail
 
@@ -44,6 +55,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
 
 settings="$HOME/.claude/settings.json"
+interactive="$HOME/.config/nucleus/sandbox/interactive.json"
 workspace=""
 binary=""
 uninstall=0
@@ -56,32 +68,45 @@ while [ $# -gt 0 ]; do
     --workspace) [ $# -ge 2 ] || die "--workspace needs a folder"; workspace="$2"; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
-    -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
 command -v jq >/dev/null || die "jq is required"
 
-new_sandbox='{}'
-if [ "$uninstall" -eq 0 ]; then
-  if [ -z "$workspace" ]; then
-    if [ -n "${NUCLEUS_WORKSPACE_ROOT:-}" ]; then
-      workspace="$NUCLEUS_WORKSPACE_ROOT"
-    elif common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
-      workspace="$(dirname "$common")"
-    else
-      workspace="$repo"
-    fi
+if [ -z "$workspace" ]; then
+  if [ -n "${NUCLEUS_WORKSPACE_ROOT:-}" ]; then
+    workspace="$NUCLEUS_WORKSPACE_ROOT"
+  elif common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    workspace="$(dirname "$common")"
+  else
+    workspace="$repo"
   fi
-  case "$workspace" in /*) ;; *) die "--workspace must be an absolute path: $workspace" ;; esac
-  [ -n "$binary" ] || binary="$workspace/target/release/nucleus"
-  [ -x "$binary" ] || die "$binary is missing or not executable; build nucleus first"
+fi
+case "$workspace" in /*) ;; *) die "--workspace must be an absolute path: $workspace" ;; esac
+[ -n "$binary" ] || binary="$workspace/target/release/nucleus"
+[ -x "$binary" ] || die "$binary is missing or not executable; build nucleus first"
+
+# The complete form of the interactive settings: exactly these keys, the
+# sandbox on, failIfUnavailable on, both lists arrays of strings and a
+# non-empty denyWrite. Anything else is refused.
+valid='
+  (keys == ["sandbox"])
+  and (.sandbox | keys == ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
+  and .sandbox.enabled == true and .sandbox.failIfUnavailable == true
+  and (.sandbox.allowUnsandboxedCommands | type == "boolean")
+  and (.sandbox.filesystem | keys == ["allowWrite", "denyWrite"])
+  and (.sandbox.filesystem.allowWrite | type == "array" and all(type == "string"))
+  and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string"))'
+
+generated=""
+if [ "$uninstall" -eq 0 ]; then
   generated="$("$binary" sandbox settings --profile interactive --workspace "$workspace")" \
     || die "\`nucleus sandbox settings --profile interactive\` failed; nothing changed"
-  printf '%s' "$generated" | jq -e '.sandbox.enabled == true and (.sandbox.filesystem.allowWrite | type == "array") and (.sandbox.filesystem.denyWrite | type == "array")' >/dev/null 2>&1 \
-    || die "the generated settings do not turn the sandbox on with both lists; nothing changed"
-  new_sandbox="$(printf '%s' "$generated" | jq -c '.sandbox')"
+  printf '%s' "$generated" | jq -e "$valid" >/dev/null 2>&1 \
+    || die "the generated settings are not a complete interactive sandbox object; nothing changed"
+  generated="$(printf '%s' "$generated" | jq -c .)"
 fi
 
 hops=0
@@ -92,80 +117,79 @@ while [ -L "$settings" ]; do
   hops=$((hops + 1))
   [ "$hops" -lt 20 ] || die "too many symlinks at the settings file"
 done
-
 if [ -e "$settings" ]; then
   jq -e 'type == "object"' "$settings" >/dev/null 2>&1 || die "$settings is not a JSON object; not changed"
-else
-  [ "$uninstall" -eq 1 ] && { echo "no settings file at $settings; nothing to remove"; exit 0; }
-  mkdir -p "$(dirname "$settings")"
 fi
+mkdir -p "$(dirname "$settings")"
 
-sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; }
+. "$repo/tools/lib/settings-lock.sh"
+settings_lock "$settings" || exit 1
 
-lock="$settings.sandbox-settings.lock"
-tries=0
-until mkdir "$lock" 2>/dev/null; do
-  tries=$((tries + 1))
-  [ "$tries" -lt 50 ] || die "$lock exists; another installer runs, or remove it"
-  sleep 0.1
-done
-trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1; else sha256sum | cut -d' ' -f1; fi; }
 
+# 1. The user settings file: remove the owned keys.
 if [ -e "$settings" ]; then
-  before_sum="$(sum256 < "$settings")"
-  current="$(cat "$settings")"
-else
-  before_sum=""
-  current='{}'
-fi
-
-# Remove the owned keys, then drop a filesystem or sandbox object left empty.
-strip='
-  if (.sandbox | type) == "object" then
-    .sandbox |= (del(.enabled, .failIfUnavailable, .allowUnsandboxedCommands)
-      | if (.filesystem | type) == "object" then
-          .filesystem |= del(.allowWrite, .denyWrite)
-          | if .filesystem == {} then del(.filesystem) else . end
-        else . end)
-    | if .sandbox == {} then del(.sandbox) else . end
-  else . end'
-if [ "$uninstall" -eq 1 ]; then
+  # One read: the content and its hash come from the same snapshot.
+  snap="$(mktemp "${TMPDIR:-/tmp}/sandbox-installer.XXXXXX")"
+  cat "$settings" > "$snap"
+  before_sum="$(sum256 < "$snap")"
+  current="$(cat "$snap")"
+  rm -f "$snap"
+  strip='
+    if (.sandbox | type) == "object" then
+      .sandbox |= (del(.enabled, .failIfUnavailable, .allowUnsandboxedCommands)
+        | if (.filesystem | type) == "object" then
+            .filesystem |= del(.allowWrite, .denyWrite)
+            | if .filesystem == {} then del(.filesystem) else . end
+          else . end)
+      | if .sandbox == {} then del(.sandbox) else . end
+    else . end'
   updated="$(printf '%s' "$current" | jq "$strip")"
-else
-  updated="$(printf '%s' "$current" | jq --argjson new "$new_sandbox" '
-    (if (.sandbox | type) == "object" then .sandbox else {} end) as $old
-    | .sandbox = ($old
-        + {enabled: $new.enabled, failIfUnavailable: $new.failIfUnavailable, allowUnsandboxedCommands: $new.allowUnsandboxedCommands}
-        + {filesystem: ((if ($old.filesystem | type) == "object" then $old.filesystem else {} end)
-            + {allowWrite: $new.filesystem.allowWrite, denyWrite: $new.filesystem.denyWrite})})')"
-  # Entries the file had that the generated lists do not: hand-added ones.
-  for list in allowWrite denyWrite; do
-    printf '%s' "$current" | jq -r --argjson new "$new_sandbox" --arg l "$list" '
-      ((.sandbox.filesystem[$l]? // []) - ($new.filesystem[$l])) | .[]' 2>/dev/null \
-      | while IFS= read -r e; do echo "replaced: $list entry $e is not in nucleus.toml; add it to [sandbox] to keep it"; done
-  done
-fi
-
-if [ "$(printf '%s' "$current" | jq -S .)" = "$(printf '%s' "$updated" | jq -S .)" ]; then
-  echo "settings: $settings already up to date"
-  exit 0
-fi
-tmp="$(mktemp "$(dirname "$settings")/.settings.sandbox-settings.XXXXXX")"
-printf '%s\n' "$updated" > "$tmp"
-if [ -e "$settings" ]; then
-  chmod "$(stat -c '%a' "$settings" 2>/dev/null || stat -f '%Lp' "$settings")" "$tmp"
-  now_sum="$(sum256 < "$settings")"
-  if [ "$now_sum" != "$before_sum" ]; then
-    rm -f "$tmp"
-    die "$settings changed while the installer ran; not changed. Run it again."
+  if [ "$(printf '%s' "$current" | jq -S .)" != "$(printf '%s' "$updated" | jq -S .)" ]; then
+    for list in allowWrite denyWrite; do
+      printf '%s' "$current" | jq -r --arg l "$list" '(.sandbox.filesystem[$l]? // []) | .[] | tostring' 2>/dev/null \
+        | while IFS= read -r e; do echo "removed from $settings: sandbox.filesystem.$list entry $e"; done
+    done
+    tmp="$(mktemp "$(dirname "$settings")/.settings.sandbox-installer.XXXXXX")"
+    printf '%s\n' "$updated" > "$tmp"
+    chmod "$(stat -c '%a' "$settings" 2>/dev/null || stat -f '%Lp' "$settings")" "$tmp"
+    rc=0
+    "$binary" sandbox replace-file --expect-sha256 "$before_sum" "$tmp" "$settings" "$settings.sandbox-installer.bak" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      rm -f "$tmp"
+      [ "$rc" -eq 3 ] && die "$settings changed while the installer ran; not changed. Run it again."
+      die "replacing $settings failed (exit $rc); not changed"
+    fi
+    echo "settings: removed the sandbox keys from $settings (previous file: $settings.sandbox-installer.bak)"
+  else
+    echo "settings: $settings holds no sandbox key of the installer"
   fi
 fi
-mv "$tmp" "$settings"
+
+# 2. The interactive settings file (only this installer writes it, under the
+# same lock).
 if [ "$uninstall" -eq 1 ]; then
-  echo "settings: removed the sandbox keys from $settings"
-else
-  n_allow="$(printf '%s' "$new_sandbox" | jq '.filesystem.allowWrite | length')"
-  n_deny="$(printf '%s' "$new_sandbox" | jq '.filesystem.denyWrite | length')"
-  echo "settings: sandbox on in $settings ($n_allow allowWrite, $n_deny denyWrite entries; workspace $workspace)"
-  echo "note: start a new session for the change to apply, and check it there with /sandbox (Config tab)"
+  if [ -e "$interactive" ]; then
+    rm -f "$interactive"
+    echo "interactive: removed $interactive; new sessions start without the sandbox"
+  else
+    echo "interactive: no $interactive"
+  fi
+  exit 0
 fi
+dir="$(dirname "$interactive")"
+mkdir -p "$dir"
+chmod 700 "$dir"
+if [ -e "$interactive" ] && [ "$(jq -c . "$interactive" 2>/dev/null || true)" = "$generated" ]; then
+  echo "interactive: $interactive already up to date"
+else
+  tmp="$(mktemp "$dir/.interactive.XXXXXX")"
+  chmod 600 "$tmp"
+  printf '%s\n' "$generated" > "$tmp"
+  mv -f "$tmp" "$interactive"
+  n_allow="$(printf '%s' "$generated" | jq '.sandbox.filesystem.allowWrite | length')"
+  n_deny="$(printf '%s' "$generated" | jq '.sandbox.filesystem.denyWrite | length')"
+  echo "interactive: wrote $interactive ($n_allow allowWrite, $n_deny denyWrite entries; workspace $workspace)"
+fi
+echo "note: sessions get it through the zsh \`claude\` function (source tools/claude-wrapper.zsh from ~/.zshenv);"
+echo "      start a new session and check it with /sandbox; \`nucleus sandbox doctor\` lists the launchers it does not reach"

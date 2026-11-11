@@ -123,14 +123,9 @@ else
   mkdir -p "$(dirname "$settings")"
 fi
 
-lock="$settings.approvals-hook.lock"
-tries=0
-until mkdir "$lock" 2>/dev/null; do
-  tries=$((tries + 1))
-  [ "$tries" -lt 50 ] || die "$lock exists; another installer runs, or remove it"
-  sleep 0.1
-done
-trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+# The lock shared by every Nucleus installer of this settings file.
+. "$here/../lib/settings-lock.sh"
+settings_lock "$settings" || exit 1
 
 if [ -e "$settings" ]; then
   before_sum="$(sum256 < "$settings")"

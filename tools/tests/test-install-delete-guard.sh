@@ -150,12 +150,12 @@ case "$OUT" in *"has no [approvals] table"*) ;; *) fail "no hint about [approval
 case_ "a held lock: not changed, exit 1"
 fresh
 echo '{}' > "$SETTINGS"
-mkdir "$SETTINGS.delete-guard.lock"
+mkdir "$SETTINGS.nucleus-settings.lock"
 before="$(cksum < "$SETTINGS")"
 run
 [ "$RC" -eq 1 ] || fail "exit $RC"
 [ "$(cksum < "$SETTINGS")" = "$before" ] || fail "file changed"
-rmdir "$SETTINGS.delete-guard.lock"
+rmdir "$SETTINGS.nucleus-settings.lock"
 
 case_ "--uninstall: removes only the guard entry"
 fresh

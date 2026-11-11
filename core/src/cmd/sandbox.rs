@@ -6,12 +6,15 @@
 //!   nucleus sandbox doctor                   # can this machine run the sandbox?
 //!
 //! None of them changes a file. `settings --profile interactive` is what
-//! `tools/sandbox/install-sandbox-settings.sh` writes into the user
-//! settings file. The workspace is `--workspace`, else
+//! `tools/sandbox/install-sandbox-settings.sh` writes into
+//! `~/.config/nucleus/sandbox/interactive.json`, which
+//! `tools/claude-wrapper.zsh` passes as `--settings`. The hidden
+//! `replace-file` is the installer's compare-and-replace of the user
+//! settings file (`crate::sandbox::replace`). The workspace is `--workspace`, else
 //! `NUCLEUS_WORKSPACE_ROOT` (after reading `.env` in the current folder),
 //! else the current folder.
 
-use crate::sandbox::{Sandbox, WriteProfile, collect, doctor};
+use crate::sandbox::{Sandbox, WriteProfile, collect, doctor, replace};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -66,8 +69,24 @@ enum Cmd {
         /// the sandbox reports no violations itself).
         #[arg(long)]
         error_text: bool,
+        /// Read only the sessions started in this folder.
+        #[arg(long)]
+        project: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Put NEW at TARGET only if TARGET still has the content of
+    /// --expect-sha256 (or does not exist, with --expect-absent); the
+    /// previous content goes to BACKUP. Exit 3 when TARGET changed.
+    #[command(hide = true)]
+    ReplaceFile {
+        #[arg(long, conflicts_with = "expect_absent", required_unless_present = "expect_absent")]
+        expect_sha256: Option<String>,
+        #[arg(long)]
+        expect_absent: bool,
+        new: PathBuf,
+        target: PathBuf,
+        backup: PathBuf,
     },
     /// Check this machine for what the sandbox needs (Seatbelt on macOS;
     /// bubblewrap, socat and user namespaces on Linux). Installs nothing.
@@ -105,7 +124,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     match cli.cmd {
         Cmd::Settings { profile: p, as_if_enabled } => {
             let p = profile(&p)?;
-            let mut sb = Sandbox::load_for_workspace(&ws)?;
+            // A bot profile follows the spawn rule (an invalid table with the
+            // switch off gives the off settings, as in `Settings::load`); the
+            // interactive profile and --as-if-enabled need a valid table.
+            let mut sb = if p.is_bot() && !as_if_enabled {
+                Sandbox::load_for_spawn(&ws)?
+            } else {
+                Sandbox::load_for_workspace(&ws)?
+            };
             if as_if_enabled {
                 sb.config.enabled = true;
             }
@@ -125,6 +151,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 println!("{}", serde_json::Value::Object(map));
             } else {
                 println!("[sandbox] enabled = {} (Nucleus sessions; the interactive profile is installed separately)\n", sb.config.enabled);
+                println!("Every profile can also write its working folder, the temp folder and its --add-dir folders, except where denyWrite says otherwise.\n");
                 for p in profiles {
                     let l = sb.lists(p);
                     println!("{}:", p.as_str());
@@ -143,7 +170,20 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             }
         }
-        Cmd::Collect { days, profile: p, projects_dir, include_bots, error_text, json } => {
+        Cmd::ReplaceFile { expect_sha256, expect_absent: _, new, target, backup } => {
+            let expect = match expect_sha256 {
+                Some(h) => replace::Expect::Sha256(h),
+                None => replace::Expect::Absent,
+            };
+            match replace::replace(&new, &target, &expect, &backup)? {
+                replace::Outcome::Replaced => {}
+                replace::Outcome::Changed => {
+                    eprintln!("{} changed since it was read; not replaced", target.display());
+                    std::process::exit(3);
+                }
+            }
+        }
+        Cmd::Collect { days, profile: p, projects_dir, include_bots, error_text, project, json } => {
             let p = profile(&p)?;
             let sb = Sandbox::load_for_workspace(&ws)?;
             let projects_dir = match projects_dir {
@@ -158,6 +198,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 since: chrono::Utc::now() - chrono::Duration::days(i64::from(days)),
                 exclude_sessions: if include_bots { Default::default() } else { collect::bot_session_ids(&ws) },
                 error_text: error_text || cfg!(target_os = "linux"),
+                project: project.as_deref().map(crate::claude_session::project_dir_name),
             };
             let violations = collect::collect(&opts)?;
             let report = collect::propose(&violations, &sb, p);

@@ -2667,6 +2667,7 @@ impl Settings {
             &identity.workspace_root,
             toml.obsidian.vault_dir(),
             identity.tier2_dir.clone(),
+            &approvals,
         )?);
 
         Ok(Settings {
