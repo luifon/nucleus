@@ -56,7 +56,7 @@
 
 use crate::holders;
 use anyhow::{Context, Result, bail};
-use nucleus_core::restore_gate::{self, Gate};
+use nucleus_core::restore_gate::{self, Fence, Gate};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -66,7 +66,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const FORMAT: u32 = 1;
+/// 2: the manifest carries the move's sequence number, its parent move and
+/// the target the operator named (review H2, M2).
+pub const FORMAT: u32 = 2;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATA_DIR: &str = "data";
 /// The WhatsApp login state (Baileys' multi-file auth state).
@@ -76,22 +78,32 @@ pub const MOVED_IN: &str = "memory/moved-in";
 pub const MOVED_ASIDE: &str = "memory/moved-aside";
 const GATE_OUT: &str = "move-out-";
 const GATE_IN: &str = "move-in-";
+/// Sessions the control plane's bots and fires run in (tmux); `--stop` ends
+/// them so no session keeps writing the source's state (review M1).
+pub const VENUE_SESSIONS: &[&str] = &["nucleus-whatsapp", "nucleus-whatsapp-dm", "nucleus-discord", "nucleus-reminders-fire"];
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Directories under `memory/` that belong to this machine, not to the
 /// control plane: the writer registry, the node daemon's state, the vault
 /// sync gate's state, the session compaction locks, and the move's own
 /// records.
-const LOCAL_DIRS: &[&str] = &["writers.d", "node", "vault_sync", "compaction", "moved-out", "moved-in", "moved-aside"];
+pub const LOCAL_DIRS: &[&str] = &["writers.d", "node", "vault_sync", "compaction", "moved-out", "moved-in", "moved-aside"];
 /// Files under `memory/` that belong to this machine. The authorization
 /// epoch is sealed with this machine's approvals key; the target starts its
-/// own epoch.
-const LOCAL_FILES: &[&str] = &[
+/// own epoch. Per-machine databases (review M6): the vault sync ledger
+/// (each machine's own conflicts; the primary's resolver writes it), the
+/// vault search index (derived from this machine's copy of the vault) and
+/// the off-site backup observations (this machine's backup job).
+pub const LOCAL_FILES: &[&str] = &[
     "writers.lock",
     "restore-in-progress.json",
+    "move-fence.json",
     "authorization-epoch.json",
     "authorization-epoch.lock",
     "generations-location",
+    "vault_sync.db",
+    "vault_index.db",
+    "backup_offsite.db",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,8 +130,21 @@ pub struct Entry {
 pub struct BundleManifest {
     pub format: u32,
     pub move_id: String,
+    /// One more than the highest move sequence the source knew (review H2):
+    /// every move of the control plane has a higher number than the move
+    /// that brought it to the exporting machine.
+    #[serde(default)]
+    pub seq: u64,
+    /// The move that brought the control plane to the exporting machine
+    /// (its latest import), if any. A machine fenced by move X takes only a
+    /// bundle whose parent is X.
+    #[serde(default)]
+    pub parent: Option<String>,
     pub created_at: String,
     pub source_host: String,
+    /// The target the operator named at the export (`--target`).
+    #[serde(default)]
+    pub target: String,
     pub entries: Vec<Entry>,
 }
 
@@ -278,7 +303,12 @@ pub fn scan(root: &Path) -> Result<Plan> {
     walk(root, &root.join("memory"), &memory_skip, &mut files, &mut plan.refusals)?;
     for f in files {
         plan.bytes += std::fs::metadata(root.join(&f))?.len();
-        if is_sqlite(&root.join(&f)) {
+        // A WAL database whose main file has no header yet keeps all its
+        // content in `-wal` (review L3): a `-wal` sibling makes it a
+        // database, copied through SQLite with that content.
+        let mut wal = root.join(&f).into_os_string();
+        wal.push("-wal");
+        if is_sqlite(&root.join(&f)) || Path::new(&wal).exists() {
             plan.databases.push(f);
         } else {
             plan.files.push(f);
@@ -293,12 +323,14 @@ pub fn scan(root: &Path) -> Result<Plan> {
 
 // ── what is in flight ─────────────────────────────────────────────────────
 
+/// A read-only connection (review M4): SQLite's read-only open plus
+/// `query_only`, so no write and no checkpoint can come from it. Callers
+/// check the gate before they open anything.
 fn open_ro(db: &Path) -> Result<Connection> {
-    // Read-write without CREATE (a WAL database needs its -shm); nothing is
-    // written through this connection.
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("opening {}", db.display()))?;
     c.busy_timeout(Duration::from_secs(5))?;
+    c.execute_batch("PRAGMA query_only = 1")?;
     Ok(c)
 }
 
@@ -324,6 +356,18 @@ pub fn in_flight(root: &Path) -> Result<Vec<String>> {
         ("memory/whatsapp.db", "SELECT COUNT(*) FROM session_inbox WHERE status = 'claimed'", "session inbox message(s) being typed"),
         ("memory/whatsapp.db", "SELECT COUNT(*) FROM jobs WHERE status = 'running'", "WhatsApp document job(s) running"),
         ("memory/tasks.db", "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running')", "task(s) queued or running (ADR-033)"),
+        // Review L2: a result delivery cut by the stop would be sent again
+        // by the target's sweep.
+        (
+            "memory/tasks.db",
+            "SELECT COUNT(*) FROM tasks WHERE delivery_claimed_at IS NOT NULL AND delivered_at IS NULL",
+            "task result delivery(ies) claimed and not finished: the target would deliver them again",
+        ),
+        (
+            "memory/tasks.db",
+            "SELECT COUNT(*) FROM task_outbox WHERE status = 'pending'",
+            "task outbox message(s) being sent (task_outbox pending): a Discord result could arrive twice",
+        ),
     ];
     for (db, sql, what) in checks {
         let path = root.join(db);
@@ -447,15 +491,6 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
     sync_dir(dir)
 }
 
-// ── export ─────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-pub struct ExportOptions {
-    pub dry_run: bool,
-    /// How long to wait for the writers lock once the gate is closed.
-    pub writer_timeout: Duration,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveRecord {
     pub move_id: String,
@@ -464,9 +499,147 @@ pub struct MoveRecord {
     pub other: String,
     pub entries: usize,
     #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// `out`: the target the operator named; `in`: the source host.
+    #[serde(default)]
+    pub peer: String,
+    #[serde(default)]
     pub reopened_at: Option<String>,
     #[serde(default)]
     pub set_aside: Option<String>,
+}
+
+
+// ── move records and the move sequence (review H2) ─────────────────────────
+
+/// Every move record of this machine: `moved-out/<id>/move.json` and
+/// `moved-in/<id>.json`. An unreadable record is an error (fail closed: the
+/// sequence checks need all of them).
+pub fn records(root: &Path) -> Result<Vec<MoveRecord>> {
+    let mut out = Vec::new();
+    for (dir, nested) in [(MOVED_OUT, true), (MOVED_IN, false)] {
+        let entries = match std::fs::read_dir(root.join(dir)) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("listing {dir}")),
+        };
+        for e in entries.flatten() {
+            let p = if nested { e.path().join("move.json") } else { e.path() };
+            if !nested && p.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            if nested && !p.exists() {
+                // An export that failed before its record was written left
+                // nothing else behind (it removes its folder).
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            out.push(serde_json::from_str::<MoveRecord>(&text).with_context(|| format!("parsing {}", p.display()))?);
+        }
+    }
+    out.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.at.cmp(&b.at)));
+    Ok(out)
+}
+
+/// The sequence number and parent of the next export from `root`: one more
+/// than every move this machine took part in, and the move that brought the
+/// control plane here (its latest import), if any.
+fn next_seq(root: &Path) -> Result<(u64, Option<String>)> {
+    let recs = records(root)?;
+    let max = recs.iter().map(|r| r.seq).max().unwrap_or(0);
+    let parent = recs.iter().filter(|r| r.direction == "in").max_by_key(|r| r.seq).map(|r| r.move_id.clone());
+    Ok((max + 1, parent))
+}
+
+/// Whether this machine holds the live control plane by its move records:
+/// not fenced, and its latest move record is an import. Read by the install
+/// scripts before they enable control jobs (review H4).
+pub fn live(root: &Path) -> Result<bool> {
+    let root = canonical_root(root)?;
+    if restore_gate::fence(&root).is_some() || restore_gate::gate_file(&root).is_some() {
+        return Ok(false);
+    }
+    Ok(records(&root)?.last().is_some_and(|r| r.direction == "in"))
+}
+
+// ── what a move must wait for ──────────────────────────────────────────────
+
+/// The gate and the fence, before anything opens a database (review M4).
+fn gate_refusals(root: &Path) -> Vec<String> {
+    let mut r = Vec::new();
+    if let Some(f) = restore_gate::fence(root) {
+        r.push(match f.direction.as_str() {
+            "out" => format!(
+                "the control plane already moved out of this machine (move {}, since {}); nothing to export",
+                f.move_id, f.since
+            ),
+            "in" => format!("an import of move {} did not finish here (since {}); run the same import again", f.move_id, f.since),
+            _ => format!("this machine is fenced ({})", f.reason),
+        });
+    }
+    if let Some(g) = restore_gate::gate_file(root) {
+        r.push(format!("the restore gate is closed ({}: {}); wait for the restore or move to end", g.txn, g.reason));
+    }
+    r
+}
+
+/// An open ADR-043 check window or an unfinished install or rollback of
+/// `root`: its rollback would restore snapshots taken before the move
+/// (review H1). An unreadable file counts as open.
+pub fn generations_busy(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.join("generations")];
+    match std::fs::read_to_string(root.join("memory/generations-location")) {
+        Ok(t) if !t.trim().is_empty() => dirs.insert(0, PathBuf::from(t.trim())),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => out.push(format!("memory/generations-location cannot be read ({e}); an update window may be open")),
+    }
+    dirs.dedup();
+    for d in dirs {
+        let txn = d.join("txn.json");
+        if txn.exists() {
+            out.push(format!(
+                "an update install or rollback is not finished ({}); let `nucleus generations` complete it first",
+                txn.display()
+            ));
+        }
+        match std::fs::read_to_string(d.join("window.json")) {
+            Ok(text) => {
+                let status = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string));
+                match status.as_deref() {
+                    Some("open") | None => out.push(format!(
+                        "an update check window is open ({}): its rollback would restore snapshots taken before the move; \
+                         accept or end it (`nucleus generations status`) first",
+                        d.join("window.json").display()
+                    )),
+                    Some(_) => {}
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => out.push(format!("{} cannot be read ({e})", d.join("window.json").display())),
+        }
+    }
+    out
+}
+
+// ── export ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct ExportOptions {
+    pub dry_run: bool,
+    /// How long to wait for the writers lock once the gate is closed.
+    pub writer_timeout: Duration,
+    /// The machine the bundle is for, as the operator names it (review M2:
+    /// `reopen` asks for the same name).
+    pub target: String,
+    /// Tests only: called at named points (`after_copy`, `after_auth_move`)
+    /// with the workspace root; an error fails the export there.
+    pub hook: Option<fn(&str, &Path) -> Result<()>>,
 }
 
 #[derive(Debug)]
@@ -483,26 +656,44 @@ fn canonical_root(root: &Path) -> Result<PathBuf> {
     Ok(r)
 }
 
-/// The refusals that hold for an export of `root` now.
+/// The refusals that hold for an export of `root` now. While the gate or
+/// the fence is closed nothing else is checked, so no database is opened
+/// during a restore (review M4).
 pub fn export_refusals(root: &Path, plan: &Plan) -> Result<Vec<String>> {
-    let mut r = Vec::new();
-    if let Some(g) = restore_gate::closed(root) {
-        if g.txn.starts_with(GATE_OUT) {
-            r.push(format!("the control plane already moved out of this machine ({}, since {}); nothing to export", g.txn, g.since));
-        } else {
-            r.push(format!("the restore gate is closed ({}: {}); wait for the restore or move to end", g.txn, g.reason));
-        }
+    let r = gate_refusals(root);
+    if !r.is_empty() {
+        return Ok(r);
     }
+    let mut r = generations_busy(root);
     r.extend(plan.refusals.iter().cloned());
     r.extend(in_flight(root)?);
     r.extend(busy(root)?.into_iter().map(|b| format!("{b}; stop the control plane's jobs first (`nucleus deploy move export --stop`)")));
     Ok(r)
 }
 
+/// What an export changes on this machine, for the dry run (ADR-041: every
+/// move, delete and overwrite is listed before it is made).
+pub fn export_changes(root: &Path, bundle: &Path) -> Vec<String> {
+    vec![
+        format!("create {} (0700) with a copy of every database, file and the login state", bundle.display()),
+        format!("write {} (the fence: every Nucleus command but `deploy move` refuses here)", restore_gate::FENCE_PATH),
+        format!("move {AUTH_DIR} to {MOVED_OUT}/<id>/whatsapp-auth (the WhatsApp login leaves this machine's workspace)"),
+        format!("write {MOVED_OUT}/<id>/manifest.json and move.json"),
+        format!(
+            "on a failure: delete {} and {MOVED_OUT}/<id> again, move the login state back, remove the fence",
+            bundle.display()
+        ),
+        format!("nothing under {} is deleted or overwritten", root.join("memory").display()),
+    ]
+}
+
 pub fn export(root: &Path, bundle: &Path, opts: &ExportOptions) -> Result<ExportOutcome> {
     let root = canonical_root(root)?;
     let mut plan = scan(&root)?;
     plan.refusals = export_refusals(&root, &plan)?;
+    if opts.target.trim().is_empty() {
+        plan.refusals.push("name the machine the bundle is for (--target <host>)".into());
+    }
     if bundle.exists() {
         plan.refusals.push(format!("{} already exists; give a new bundle directory", bundle.display()));
     }
@@ -519,36 +710,74 @@ pub fn export(root: &Path, bundle: &Path, opts: &ExportOptions) -> Result<Export
         bail!("the move cannot run now:\n{}", plan.refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
     }
 
+    let (seq, parent_move) = next_seq(&root)?;
     let id = new_id()?;
+    let txn = format!("{GATE_OUT}{id}");
     let gate = Gate {
-        txn: format!("{GATE_OUT}{id}"),
+        txn: txn.clone(),
         since: now(),
-        reason: format!(
-            "the control plane moved out of this machine (ADR-047 move {id}); `nucleus deploy move reopen --move-id {id}` or an import undoes it"
-        ),
+        reason: format!("the control plane is moving out of this machine (ADR-047 move {id})"),
     };
-    if let Err(e) = restore_gate::acquire_exclusive(&root, &gate, opts.writer_timeout) {
-        let _ = restore_gate::open(&root);
+    // Refused while another transaction holds the gate (review H1: no
+    // take-over); an undo opens only this move's own gate.
+    if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, opts.writer_timeout) {
+        let _ = restore_gate::open_if_own(&root, &txn);
         restore_gate::release_exclusive(&root);
         return Err(e.context("taking the writers lock"));
     }
-    let bundle = bundle.to_path_buf();
-    let result = copy_out(&root, &bundle, &id);
-    match result {
-        Ok(manifest) => {
+    let undo_copy = |root: &Path, e: anyhow::Error| -> anyhow::Error {
+        let _ = std::fs::remove_dir_all(bundle);
+        let _ = restore_gate::open_if_own(root, &txn);
+        restore_gate::release_exclusive(root);
+        e.context("the export failed; nothing changed on this machine")
+    };
+    // Checked again under the lock: a window opened meanwhile.
+    let late = generations_busy(&root);
+    if !late.is_empty() {
+        return Err(undo_copy(&root, anyhow::anyhow!("{}", late.join("; "))));
+    }
+    let meta = Meta { id: id.clone(), seq, parent: parent_move, target: opts.target.trim().to_string() };
+    let manifest = match copy_out(&root, bundle, &meta, opts.hook) {
+        Ok(m) => m,
+        Err(e) => return Err(undo_copy(&root, e)),
+    };
+    match fence_out(&root, bundle, &manifest, opts.hook) {
+        Ok(()) => {}
+        Err(FenceError::Undone(e)) => return Err(undo_copy(&root, e)),
+        Err(FenceError::Stuck(e)) => {
+            // The login state could not be put back: the gate stays closed
+            // (nothing runs here) and the operator decides.
             restore_gate::release_exclusive(&root);
-            Ok(ExportOutcome::Done { manifest, bundle })
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&bundle);
-            let _ = restore_gate::open(&root);
-            restore_gate::release_exclusive(&root);
-            Err(e.context("the export failed; nothing changed on this machine"))
+            return Err(e.context(format!(
+                "the export failed half-way and could not be undone; the gate stays closed. \
+                 See {MOVED_OUT}/{id}, then `nucleus deploy move reopen --move-id {id} --target-checked {}`",
+                meta.target
+            )));
         }
     }
+    let opened = restore_gate::open(&root, &txn);
+    restore_gate::release_exclusive(&root);
+    opened.context("the export finished and this machine is fenced, but its transient gate could not be removed")?;
+    Ok(ExportOutcome::Done { manifest, bundle: bundle.to_path_buf() })
 }
 
-fn copy_out(root: &Path, bundle: &Path, id: &str) -> Result<BundleManifest> {
+struct Meta {
+    id: String,
+    seq: u64,
+    parent: Option<String>,
+    target: String,
+}
+
+/// `PRAGMA data_version` of a connection held across the copy: it changes
+/// when another connection commits (review M1: a writer outside the
+/// writers lock that lands a row after the snapshot fails the export).
+fn data_version(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+
+type Hook = Option<fn(&str, &Path) -> Result<()>>;
+
+fn copy_out(root: &Path, bundle: &Path, meta: &Meta, hook: Hook) -> Result<BundleManifest> {
     // Whatever started between the check and the gate.
     let late: Vec<String> = in_flight(root)?.into_iter().chain(busy(root)?).collect();
     if !late.is_empty() {
@@ -557,6 +786,14 @@ fn copy_out(root: &Path, bundle: &Path, id: &str) -> Result<BundleManifest> {
     let plan = scan(root)?;
     if !plan.refusals.is_empty() {
         bail!("{}", plan.refusals.join("; "));
+    }
+    // One connection per source database, held until the end: a commit by
+    // any other connection after this point changes its data_version.
+    let mut watch = Vec::new();
+    for db in &plan.databases {
+        let c = open_ro(&root.join(db))?;
+        let v = data_version(&c)?;
+        watch.push((db.clone(), c, v));
     }
     std::fs::create_dir(bundle).with_context(|| format!("creating {}", bundle.display()))?;
     std::fs::set_permissions(bundle, std::fs::Permissions::from_mode(0o700))?;
@@ -587,35 +824,128 @@ fn copy_out(root: &Path, bundle: &Path, id: &str) -> Result<BundleManifest> {
             entries.push(Entry { path: rel_str(f), kind, bytes, sha256, tables: BTreeMap::new() });
         }
     }
+    if let Some(h) = hook {
+        h("after_copy", root)?;
+    }
     let late: Vec<String> = busy(root)?;
     if !late.is_empty() {
         bail!("a process opened the state while it was copied: {}", late.join("; "));
     }
-    let manifest = BundleManifest { format: FORMAT, move_id: id.to_string(), created_at: now(), source_host: hostname(), entries };
+    // After the last look for open files: nothing committed and no file
+    // changed since its copy, and nothing new appeared.
+    for (db, c, v) in &watch {
+        if data_version(c)? != *v {
+            bail!("{} was written while it was copied (a writer outside the writers lock)", db.display());
+        }
+    }
+    for e in entries.iter().filter(|e| e.kind != Kind::Database) {
+        let p = root.join(&e.path);
+        let same = sha256_file(&p).is_ok_and(|(b, h)| b == e.bytes && h == e.sha256);
+        if !same {
+            bail!("{} changed after it was copied", e.path);
+        }
+    }
+    let again = scan(root)?;
+    if again.databases != plan.databases || again.files != plan.files || again.auth != plan.auth {
+        bail!("files appeared or disappeared under memory/ or the login state while they were copied");
+    }
+    drop(watch);
+    let manifest = BundleManifest {
+        format: FORMAT,
+        move_id: meta.id.clone(),
+        seq: meta.seq,
+        parent: meta.parent.clone(),
+        created_at: now(),
+        source_host: hostname(),
+        target: meta.target.clone(),
+        entries,
+    };
     verify_bundle(bundle, &manifest)?;
     write_json(&bundle.join(MANIFEST_FILE), &manifest)?;
-
-    // Fence: the login state leaves the workspace.
-    let aside = root.join(MOVED_OUT).join(id);
-    std::fs::create_dir_all(&aside)?;
-    std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o700))?;
-    if root.join(AUTH_DIR).exists() {
-        std::fs::rename(root.join(AUTH_DIR), aside.join("whatsapp-auth")).context("moving the WhatsApp login state aside")?;
-    }
-    write_json(&aside.join(MANIFEST_FILE), &manifest)?;
-    write_json(
-        &aside.join("move.json"),
-        &MoveRecord {
-            move_id: id.to_string(),
-            direction: "out".into(),
-            at: now(),
-            other: bundle.display().to_string(),
-            entries: manifest.entries.len(),
-            reopened_at: None,
-            set_aside: None,
-        },
-    )?;
     Ok(manifest)
+}
+
+enum FenceError {
+    /// Nothing of the fence is left; the export can be undone.
+    Undone(anyhow::Error),
+    /// The login state could not be moved back.
+    Stuck(anyhow::Error),
+}
+
+/// Fence the source (review M3): the records first, then the fence, then
+/// the login state leaves the workspace. Any failure is undone in reverse
+/// order before the gate opens.
+fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, hook: Hook) -> std::result::Result<(), FenceError> {
+    let aside = root.join(MOVED_OUT).join(&m.move_id);
+    let auth = root.join(AUTH_DIR);
+    let auth_aside = aside.join("whatsapp-auth");
+    let records = || -> Result<()> {
+        std::fs::create_dir_all(root.join(MOVED_OUT))?;
+        std::fs::create_dir(&aside).with_context(|| format!("creating {}", aside.display()))?;
+        std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o700))?;
+        write_json(&aside.join(MANIFEST_FILE), m)?;
+        write_json(
+            &aside.join("move.json"),
+            &MoveRecord {
+                move_id: m.move_id.clone(),
+                direction: "out".into(),
+                at: now(),
+                other: bundle.display().to_string(),
+                entries: m.entries.len(),
+                seq: m.seq,
+                parent: m.parent.clone(),
+                peer: m.target.clone(),
+                reopened_at: None,
+                set_aside: None,
+            },
+        )?;
+        restore_gate::set_fence(
+            root,
+            &Fence {
+                move_id: m.move_id.clone(),
+                direction: "out".into(),
+                seq: m.seq,
+                peer: m.target.clone(),
+                since: now(),
+                reason: format!(
+                    "the control plane moved out of this machine to {} (ADR-047 move {}); `nucleus deploy move reopen` or the reverse import undoes it",
+                    m.target, m.move_id
+                ),
+            },
+        )?;
+        Ok(())
+    };
+    let undo_records = || {
+        let _ = restore_gate::clear_fence(root, &m.move_id);
+        let _ = std::fs::remove_dir_all(&aside);
+    };
+    if let Err(e) = records() {
+        undo_records();
+        return Err(FenceError::Undone(e));
+    }
+    if auth.exists() {
+        if let Err(e) = std::fs::rename(&auth, &auth_aside).context("moving the WhatsApp login state aside") {
+            undo_records();
+            return Err(FenceError::Undone(e));
+        }
+        let after = || -> Result<()> {
+            if let Some(h) = hook {
+                h("after_auth_move", root)?;
+            }
+            sync_dir(&aside)?;
+            sync_dir(auth.parent().unwrap_or(root))
+        };
+        if let Err(e) = after() {
+            return match std::fs::rename(&auth_aside, &auth) {
+                Ok(()) => {
+                    undo_records();
+                    Err(FenceError::Undone(e))
+                }
+                Err(back) => Err(FenceError::Stuck(e.context(format!("moving the login state back failed too: {back}")))),
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Check every file of a bundle against its manifest.
@@ -665,12 +995,15 @@ pub struct ImportOptions {
     /// refusing (a homelab that ran tests before the move).
     pub set_aside_existing: bool,
     pub writer_timeout: Duration,
+    /// The move id the operator confirms (printed by the dry run); the
+    /// import itself refuses without it (review H2).
+    pub move_id: Option<String>,
 }
 
 #[derive(Debug)]
 pub enum ImportOutcome {
-    DryRun { manifest: BundleManifest, existing: Vec<String>, refusals: Vec<String> },
-    Done { manifest: BundleManifest, set_aside: Option<PathBuf>, epoch: u64 },
+    DryRun { manifest: BundleManifest, existing: Vec<String>, refusals: Vec<String>, changes: Vec<String> },
+    Done { manifest: BundleManifest, set_aside: Option<PathBuf>, epoch: u64, notes: Vec<String> },
 }
 
 /// What on the target an import would replace: its SQLite databases under
@@ -690,31 +1023,99 @@ fn existing_state(root: &Path, m: &BundleManifest) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Whether `m` is a bundle this machine may take now (review H2). Returns
+/// (returning, resuming): a machine fenced by the move this bundle follows,
+/// or an import of this same move that did not finish.
+fn sequence_refusals(root: &Path, m: &BundleManifest, refusals: &mut Vec<String>) -> Result<(bool, bool)> {
+    let id = &m.move_id;
+    if m.seq == 0 {
+        refusals.push("the bundle carries no move sequence number; export it again with this version".into());
+        return Ok((false, false));
+    }
+    if let Some(g) = restore_gate::gate_file(root) {
+        if g.txn != format!("{GATE_IN}{id}") {
+            refusals.push(format!("the restore gate is closed ({}: {}); wait for it to end", g.txn, g.reason));
+        }
+    }
+    let recs = records(root)?;
+    let fence = restore_gate::fence(root);
+    let resuming = fence.as_ref().is_some_and(|f| f.direction == "in" && &f.move_id == id);
+    if resuming {
+        return Ok((false, true));
+    }
+    if recs.iter().any(|r| r.direction == "in" && &r.move_id == id) || root.join(MOVED_IN).join(format!("{id}.json")).exists() {
+        refusals.push(format!("move {id} was already imported here; a bundle is imported once"));
+    }
+    let returning = match &fence {
+        None => {
+            let max = recs.iter().map(|r| r.seq).max().unwrap_or(0);
+            if m.seq <= max {
+                refusals.push(format!(
+                    "the bundle (move {id}, sequence {}) is older than a move this machine took part in (sequence {max}); \
+                     only the newest move's bundle is imported",
+                    m.seq
+                ));
+            }
+            if let Some(last) = recs.last().filter(|r| r.direction == "out" && r.reopened_at.is_none()) {
+                if m.parent.as_deref() != Some(last.move_id.as_str()) {
+                    refusals.push(format!(
+                        "this machine's last move was the export of move {}; it takes only the bundle of the move that follows it \
+                         (this bundle follows {})",
+                        last.move_id,
+                        m.parent.as_deref().unwrap_or("no move")
+                    ));
+                }
+            }
+            false
+        }
+        Some(f) if f.direction == "out" => {
+            if &f.move_id == id {
+                refusals.push("this machine exported this bundle; import it on the target (or `reopen` here)".into());
+            } else if m.parent.as_deref() != Some(f.move_id.as_str()) || m.seq <= f.seq {
+                refusals.push(format!(
+                    "this machine is fenced by move {} (sequence {}); it takes only the bundle of the move that follows it, \
+                     and this bundle (move {id}, sequence {}) follows {}",
+                    f.move_id,
+                    f.seq,
+                    m.seq,
+                    m.parent.as_deref().unwrap_or("no move")
+                ));
+            }
+            true
+        }
+        Some(f) => {
+            refusals.push(format!("this machine is fenced by {} ({}); finish that first", f.txn(), f.reason));
+            false
+        }
+    };
+    Ok((returning, false))
+}
+
+/// What an import changes, for the dry run (ADR-041).
+fn import_changes(m: &BundleManifest, existing: &[String]) -> Vec<String> {
+    let mut c = Vec::new();
+    if !existing.is_empty() {
+        c.push(format!("move this machine's own {} to {MOVED_ASIDE}/<time>/ (nothing is deleted)", existing.join(", ")));
+    }
+    c.push(format!(
+        "install {} file(s) from the bundle (databases, files under memory/, the login state in {AUTH_DIR})",
+        m.entries.len()
+    ));
+    c.push("delete the -wal, -shm and -journal files of each database the bundle replaces (after the set-aside above)".into());
+    c.push("start a new authorization epoch; write memory/moved-in/<id>.json; lift the fence".into());
+    c
+}
+
 pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<ImportOutcome> {
     let root = canonical_root(root)?;
     let manifest = read_manifest(bundle)?;
     verify_bundle(bundle, &manifest)?;
-    let id = &manifest.move_id;
+    let id = manifest.move_id.clone();
     let mut refusals = Vec::new();
-    // A target fenced by an earlier move takes the import (the rollback);
-    // its own copy is stale and is set aside. An import of the same move
-    // that failed half-way is run again the same way.
-    let returning = match restore_gate::closed(&root) {
-        None => false,
-        Some(g) if g.txn.starts_with(GATE_OUT) => true,
-        Some(g) if g.txn == format!("{GATE_IN}{id}") => true,
-        Some(g) => {
-            refusals.push(format!("the restore gate is closed ({}: {}); wait for it to end", g.txn, g.reason));
-            false
-        }
-    };
-    if let Some(g) = restore_gate::closed(&root) {
-        if g.txn == format!("{GATE_OUT}{id}") {
-            refusals.push("this machine exported this bundle; import it on the target (or `reopen` here)".into());
-        }
-    }
+    let (returning, resuming) = sequence_refusals(&root, &manifest, &mut refusals)?;
+    refusals.extend(generations_busy(&root));
     let existing = existing_state(&root, &manifest)?;
-    if !existing.is_empty() && !returning && !opts.set_aside_existing {
+    if !existing.is_empty() && !returning && !resuming && !opts.set_aside_existing {
         refusals.push(format!(
             "this machine already has state the import would replace ({}); pass --set-aside-existing to move it to {MOVED_ASIDE}/",
             existing.join(", ")
@@ -722,24 +1123,68 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
     }
     refusals.extend(busy(&root)?.into_iter().map(|b| format!("{b}; stop the jobs here first")));
     if opts.dry_run {
-        return Ok(ImportOutcome::DryRun { manifest, existing, refusals });
+        let changes = import_changes(&manifest, &existing);
+        return Ok(ImportOutcome::DryRun { manifest, existing, refusals, changes });
+    }
+    if opts.move_id.as_deref() != Some(id.as_str()) {
+        refusals.push(format!(
+            "confirm the bundle: pass --move-id {id} (move {id} from {}, created {}, sequence {}), as the dry run shows",
+            manifest.source_host, manifest.created_at, manifest.seq
+        ));
     }
     if !refusals.is_empty() {
         bail!("the import cannot run now:\n{}", refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
     }
 
+    let txn = format!("{GATE_IN}{id}");
     let gate = Gate {
-        txn: format!("{GATE_IN}{id}"),
+        txn: txn.clone(),
         since: now(),
         reason: format!("the control plane is moving in (ADR-047 move {id}); run the same import again if it was interrupted"),
     };
-    restore_gate::acquire_exclusive(&root, &gate, opts.writer_timeout).context("taking the writers lock")?;
-    // From here on a failure leaves the gate closed: the target is half
+    if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, opts.writer_timeout) {
+        if !resuming {
+            let _ = restore_gate::open_if_own(&root, &txn);
+        }
+        restore_gate::release_exclusive(&root);
+        return Err(e.context("taking the writers lock"));
+    }
+    // From here on a failure leaves the machine fenced (`in`): it is half
     // installed, and the same import run again finishes it.
-    let result = install(&root, bundle, &manifest, &existing);
+    let result = (|| {
+        let late = generations_busy(&root);
+        if !late.is_empty() {
+            bail!("{}", late.join("; "));
+        }
+        restore_gate::set_fence(
+            &root,
+            &Fence {
+                move_id: id.clone(),
+                direction: "in".into(),
+                seq: manifest.seq,
+                peer: manifest.source_host.clone(),
+                since: now(),
+                reason: format!("the control plane is moving in (ADR-047 move {id}); run the same import again if it was interrupted"),
+            },
+        )?;
+        install(&root, bundle, &manifest, &existing)
+    })();
+    let (set_aside, epoch, notes) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            restore_gate::release_exclusive(&root);
+            if restore_gate::fence(&root).is_none_or(|f| f.move_id != id) {
+                // Nothing was installed: the fence was not set.
+                let _ = restore_gate::open_if_own(&root, &txn);
+                return Err(e.context("the import did not start; nothing changed"));
+            }
+            return Err(e.context("the import did not finish; this machine stays fenced, run the same import again"));
+        }
+    };
+    let cleared = restore_gate::clear_fence(&root, &id).and_then(|()| restore_gate::open(&root, &txn));
     restore_gate::release_exclusive(&root);
-    let (set_aside, epoch) = result.context("the import did not finish; the gate stays closed, run the same import again")?;
-    Ok(ImportOutcome::Done { manifest, set_aside, epoch })
+    cleared.context("the import installed everything, but lifting its fence failed; run the same import again")?;
+    Ok(ImportOutcome::Done { manifest, set_aside, epoch, notes })
 }
 
 fn set_aside(root: &Path, existing: &[String]) -> Result<Option<PathBuf>> {
@@ -770,7 +1215,85 @@ fn set_aside(root: &Path, existing: &[String]) -> Result<Option<PathBuf>> {
     Ok(Some(dir))
 }
 
-fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) -> Result<(Option<PathBuf>, u64)> {
+/// The POSIX ACL of a file (Linux: the `system.posix_acl_access` extended
+/// attribute), to carry it over to the file that replaces it (review M7:
+/// the signer's read access to `tasks.db`).
+#[cfg(target_os = "linux")]
+fn read_acl(p: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let name = c"system.posix_acl_access";
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: c and name are valid C strings; buf is writable for its length.
+    let n = unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn write_acl(p: &Path, acl: &[u8]) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes())?;
+    let name = c"system.posix_acl_access";
+    // SAFETY: valid C strings and a readable buffer of acl.len() bytes.
+    if unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("setting the ACL of {}", p.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_acl(_p: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_acl(_p: &Path, _acl: &[u8]) -> Result<()> {
+    Ok(())
+}
+
+/// Approval rules that no longer verify on this machine (review M5): each
+/// carries a MAC under the source's approvals key and is never used here.
+fn unverified_rules(db: &Path) -> Result<(usize, usize)> {
+    use nucleus_core::approvals::store::{Rule, rule_valid};
+    let c = open_ro(db)?;
+    let mut st = match c.prepare(
+        "SELECT id, agent, site, kind, created_at, created_via, from_request, revoked_at, automation, mac FROM rules WHERE revoked_at IS NULL",
+    ) {
+        Ok(st) => st,
+        Err(_) => return Ok((0, 0)),
+    };
+    let rules: Vec<Rule> = st
+        .query_map([], |r| {
+            Ok(Rule {
+                id: r.get(0)?,
+                agent: r.get(1)?,
+                site: r.get(2)?,
+                kind: r.get(3)?,
+                created_at: r.get(4)?,
+                created_via: r.get(5)?,
+                from_request: r.get(6)?,
+                revoked_at: r.get(7)?,
+                automation: r.get(8)?,
+                mac: r.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let bad = rules.iter().filter(|r| !rule_valid(r).unwrap_or(false)).count();
+    Ok((bad, rules.len()))
+}
+
+fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) -> Result<(Option<PathBuf>, u64, Vec<String>)> {
+    let mut notes = Vec::new();
+    let acls: Vec<(String, Vec<u8>)> = m
+        .entries
+        .iter()
+        .filter(|e| e.kind == Kind::Database)
+        .filter_map(|e| read_acl(&root.join(&e.path)).map(|a| (e.path.clone(), a)))
+        .collect();
     let aside = set_aside(root, existing)?;
     // Sidecars of a database the bundle replaces must not survive it.
     for e in m.entries.iter().filter(|e| e.kind == Kind::Database) {
@@ -793,6 +1316,10 @@ fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) 
         copy_private(&from, &tmp)?;
         std::fs::rename(&tmp, &to).with_context(|| format!("installing {}", e.path))?;
     }
+    for (path, acl) in &acls {
+        write_acl(&root.join(path), acl)?;
+        notes.push(format!("{path}: the ACL of the file it replaced is kept (rerun tools/deploy/setup-signer-user.sh --apply for its -wal/-shm)"));
+    }
     let mut dirs: Vec<PathBuf> = m.entries.iter().filter_map(|e| root.join(&e.path).parent().map(Path::to_path_buf)).collect();
     dirs.sort();
     dirs.dedup();
@@ -809,6 +1336,16 @@ fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) 
             quick_check(&p)?;
         }
     }
+    let approvals = root.join("memory/approvals.db");
+    if approvals.exists() {
+        match unverified_rules(&approvals) {
+            Ok((0, _)) => {}
+            Ok((bad, all)) => notes.push(format!(
+                "{bad} of {all} saved approval rule(s) carry the source machine's MAC and are never used here; add them again (`nucleus approvals rules add`)"
+            )),
+            Err(e) => notes.push(format!("the saved approval rules could not be checked: {e:#}")),
+        }
+    }
     let epoch = nucleus_core::authz_epoch::bump(root, &format!("the control plane moved in (ADR-047 move {})", m.move_id))
         .context("starting a new authorization epoch")?;
     write_json(
@@ -819,29 +1356,60 @@ fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) 
             at: now(),
             other: m.source_host.clone(),
             entries: m.entries.len(),
+            seq: m.seq,
+            parent: m.parent.clone(),
+            peer: m.source_host.clone(),
             reopened_at: None,
             set_aside: aside.as_ref().map(|p| p.display().to_string()),
         },
     )?;
-    restore_gate::open(root)?;
-    Ok((aside, epoch))
+    Ok((aside, epoch, notes))
 }
 
 // ── reopen (rollback before the target ran) ────────────────────────────────
 
-/// Undo an export on the source: the login state comes back and the gate
-/// opens. Only when the target never ran with the bundle: otherwise the
-/// target has newer state, and the rollback is the reverse move.
-pub fn reopen(root: &Path, move_id: &str) -> Result<()> {
-    let root = canonical_root(root)?;
-    match restore_gate::closed(&root) {
-        Some(g) if g.txn == format!("{GATE_OUT}{move_id}") => {}
-        Some(g) => bail!("the gate is held by {}, not by move {move_id}", g.txn),
+fn fenced_out_by(root: &Path, move_id: &str) -> Result<Fence> {
+    if let Some(g) = restore_gate::gate_file(root) {
+        bail!("the restore gate is closed by {} ({}); wait for it to end", g.txn, g.reason);
+    }
+    match restore_gate::fence(root) {
+        Some(f) if f.direction == "out" && f.move_id == move_id => Ok(f),
+        Some(f) => bail!("this machine is fenced by {}, not by the export of move {move_id}", f.txn()),
         None => bail!("this machine is not fenced by a move"),
+    }
+}
+
+/// What `reopen` changes, for its dry run.
+pub fn reopen_changes(move_id: &str) -> Vec<String> {
+    vec![
+        format!("move {MOVED_OUT}/{move_id}/whatsapp-auth back to {AUTH_DIR}"),
+        format!("record the reopen in {MOVED_OUT}/{move_id}/move.json"),
+        format!("remove {} (the fence)", restore_gate::FENCE_PATH),
+        "nothing is deleted".into(),
+    ]
+}
+
+/// Undo an export on the source: the login state comes back and the fence
+/// is lifted. Only when the target never ran with the bundle: otherwise the
+/// target has newer state, and the rollback is the reverse move. The
+/// operator names the target (review M2), which must be the one the export
+/// recorded.
+pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -> Result<Vec<String>> {
+    let root = canonical_root(root)?;
+    let f = fenced_out_by(&root, move_id)?;
+    if target_checked.trim().is_empty() || target_checked.trim() != f.peer {
+        bail!(
+            "move {move_id} went to `{}`: run `nucleus deploy move status` there, and pass --target-checked {} only if it shows no import of move {move_id}",
+            f.peer,
+            f.peer
+        );
     }
     let busy = busy(&root)?;
     if !busy.is_empty() {
         bail!("{}", busy.join("; "));
+    }
+    if dry_run {
+        return Ok(reopen_changes(move_id));
     }
     let dir = root.join(MOVED_OUT).join(move_id);
     let aside = dir.join("whatsapp-auth");
@@ -857,24 +1425,66 @@ pub fn reopen(root: &Path, move_id: &str) -> Result<()> {
         std::fs::rename(&aside, &auth).context("bringing the WhatsApp login state back")?;
     }
     let rec_path = dir.join("move.json");
-    if let Ok(text) = std::fs::read_to_string(&rec_path) {
-        if let Ok(mut rec) = serde_json::from_str::<MoveRecord>(&text) {
-            rec.reopened_at = Some(now());
-            write_json(&rec_path, &rec)?;
-        }
+    let text = std::fs::read_to_string(&rec_path).with_context(|| format!("reading {}", rec_path.display()))?;
+    let mut rec = serde_json::from_str::<MoveRecord>(&text).with_context(|| format!("parsing {}", rec_path.display()))?;
+    rec.reopened_at = Some(now());
+    write_json(&rec_path, &rec)?;
+    restore_gate::clear_fence(&root, move_id)?;
+    Ok(Vec::new())
+}
+
+// ── retire (the source becomes a node) ─────────────────────────────────────
+
+/// What `retire` must know about this machine (review H3).
+#[derive(Debug, Clone, Default)]
+pub struct RetireChecks {
+    /// `NUCLEUS_MACHINE_ROLE` of this machine.
+    pub role: Option<String>,
+    /// Control jobs whose plist or unit is installed, or which are loaded.
+    pub installed_control_jobs: Vec<String>,
+}
+
+/// What `retire` changes, for its dry run.
+pub fn retire_changes(root: &Path, move_id: &str) -> Result<Vec<String>> {
+    let dir = root.join(MOVED_OUT).join(move_id);
+    let manifest: BundleManifest = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(MANIFEST_FILE)).with_context(|| format!("reading {}", dir.join(MANIFEST_FILE).display()))?,
+    )?;
+    let mut c: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.kind != Kind::Auth && root.join(&e.path).exists())
+        .map(|e| format!("move {} (and its -wal/-shm) to {MOVED_OUT}/{move_id}/state/", e.path))
+        .collect();
+    if dir.join("whatsapp-auth").exists() {
+        c.push(format!(
+            "DELETE {MOVED_OUT}/{move_id}/whatsapp-auth (the stale copy of the WhatsApp login; the target holds the live one)"
+        ));
     }
-    restore_gate::open(&root)
+    c.push(format!("remove {} (the fence)", restore_gate::FENCE_PATH));
+    Ok(c)
 }
 
 /// After the target runs: move the stale state the bundle carried out of
-/// the way on the source and open its gate, so the source can run as a node.
-/// Returns the folder the state went to.
-pub fn retire(root: &Path, move_id: &str) -> Result<PathBuf> {
+/// the way on the source, delete the stale copy of the login state (review
+/// L5) and lift the fence, so the source can run as a node. Refused while
+/// this machine's role is not `node` or any control job is installed or
+/// loaded here (review H3). Returns the folder the state went to.
+pub fn retire(root: &Path, move_id: &str, checks: &RetireChecks) -> Result<PathBuf> {
     let root = canonical_root(root)?;
-    match restore_gate::closed(&root) {
-        Some(g) if g.txn == format!("{GATE_OUT}{move_id}") => {}
-        Some(g) => bail!("the gate is held by {}, not by move {move_id}", g.txn),
-        None => bail!("this machine is not fenced by a move"),
+    fenced_out_by(&root, move_id)?;
+    if checks.role.as_deref() != Some("node") {
+        bail!(
+            "NUCLEUS_MACHINE_ROLE is `{}` here; set it to `node` in .env and install the node jobs (tools/launchd/install.sh or tools/systemd/install.sh) before retiring",
+            checks.role.as_deref().unwrap_or("")
+        );
+    }
+    if !checks.installed_control_jobs.is_empty() {
+        bail!(
+            "control job(s) still installed or loaded here: {}; they would start against an empty state once the fence is lifted. \
+             Run the install script with NUCLEUS_MACHINE_ROLE=node first (it removes them)",
+            checks.installed_control_jobs.join(", ")
+        );
     }
     let busy = busy(&root)?;
     if !busy.is_empty() {
@@ -906,14 +1516,18 @@ pub fn retire(root: &Path, move_id: &str) -> Result<PathBuf> {
             }
         }
     }
-    let rec_path = dir.join("move.json");
-    if let Ok(text) = std::fs::read_to_string(&rec_path) {
-        if let Ok(mut rec) = serde_json::from_str::<MoveRecord>(&text) {
-            rec.set_aside = Some(to.display().to_string());
-            write_json(&rec_path, &rec)?;
-        }
+    let auth_copy = dir.join("whatsapp-auth");
+    match std::fs::remove_dir_all(&auth_copy) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("deleting {}", auth_copy.display())),
     }
-    restore_gate::open(&root)?;
+    let rec_path = dir.join("move.json");
+    let text = std::fs::read_to_string(&rec_path).with_context(|| format!("reading {}", rec_path.display()))?;
+    let mut rec = serde_json::from_str::<MoveRecord>(&text).with_context(|| format!("parsing {}", rec_path.display()))?;
+    rec.set_aside = Some(to.display().to_string());
+    write_json(&rec_path, &rec)?;
+    restore_gate::clear_fence(&root, move_id)?;
     Ok(to)
 }
 
@@ -921,36 +1535,30 @@ pub fn retire(root: &Path, move_id: &str) -> Result<PathBuf> {
 pub fn status(root: &Path) -> Result<String> {
     let root = canonical_root(root)?;
     let mut s = String::new();
-    match restore_gate::closed(&root) {
-        Some(g) if g.txn.starts_with(GATE_OUT) => {
-            s.push_str(&format!("fenced: the control plane moved out ({}, since {})\n", g.txn, g.since))
+    match (restore_gate::fence(&root), restore_gate::gate_file(&root)) {
+        (Some(f), _) if f.direction == "out" => s.push_str(&format!(
+            "fenced: the control plane moved out to {} (move {}, sequence {}, since {})\n",
+            f.peer, f.move_id, f.seq, f.since
+        )),
+        (Some(f), _) if f.direction == "in" => {
+            s.push_str(&format!("fenced: the import of move {} did not finish (since {}); run it again\n", f.move_id, f.since))
         }
-        Some(g) if g.txn.starts_with(GATE_IN) => s.push_str(&format!("an import did not finish ({}, since {})\n", g.txn, g.since)),
-        Some(g) => s.push_str(&format!("the restore gate is closed by {} ({})\n", g.txn, g.reason)),
-        None => s.push_str("not fenced: this machine's state is live\n"),
+        (Some(f), _) => s.push_str(&format!("fenced: {} ({})\n", f.txn(), f.reason)),
+        (None, Some(g)) => s.push_str(&format!("the restore gate is closed by {} ({})\n", g.txn, g.reason)),
+        (None, None) => s.push_str("not fenced: this machine's state is live\n"),
     }
-    for (dir, file) in [(MOVED_OUT, Some("move.json")), (MOVED_IN, None)] {
-        let Ok(entries) = std::fs::read_dir(root.join(dir)) else { continue };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let p = match file {
-                Some(f) => e.path().join(f),
-                None => e.path(),
-            };
-            if let Ok(rec) = std::fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|t| Ok(serde_json::from_str::<MoveRecord>(&t)?)) {
-                s.push_str(&format!(
-                    "move {} {} at {} ({} entries, {}){}{}\n",
-                    rec.move_id,
-                    rec.direction,
-                    rec.at,
-                    rec.entries,
-                    rec.other,
-                    rec.reopened_at.map(|r| format!(", reopened at {r}")).unwrap_or_default(),
-                    rec.set_aside.filter(|_| rec.direction == "out").map(|p| format!(", retired: stale state in {p}")).unwrap_or_default()
-                ));
-            }
-        }
+    for rec in records(&root)? {
+        s.push_str(&format!(
+            "move {} {} at {} (sequence {}, {} entries, {}){}{}\n",
+            rec.move_id,
+            rec.direction,
+            rec.at,
+            rec.seq,
+            rec.entries,
+            if rec.peer.is_empty() { rec.other.clone() } else { rec.peer.clone() },
+            rec.reopened_at.map(|r| format!(", reopened at {r}")).unwrap_or_default(),
+            rec.set_aside.filter(|_| rec.direction == "out").map(|p| format!(", retired: stale state in {p}")).unwrap_or_default()
+        ));
     }
     Ok(s)
 }

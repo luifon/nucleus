@@ -70,9 +70,13 @@ enum MoveCmd {
         /// Only check and print the plan.
         #[arg(long)]
         dry_run: bool,
-        /// Stop the control plane's jobs on this machine first.
+        /// Stop and disable the control plane's jobs (and the update window
+        /// supervisor) on this machine first, and end the bots' tmux sessions.
         #[arg(long)]
         stop: bool,
+        /// The machine the bundle is for (its host name); `reopen` asks for it.
+        #[arg(long, default_value = "")]
+        target: String,
     },
     /// Install a bundle on this machine.
     Import {
@@ -83,29 +87,44 @@ enum MoveCmd {
         /// Move this machine's own databases and login state aside instead of refusing.
         #[arg(long)]
         set_aside_existing: bool,
-        /// Start the control plane's jobs after the import.
+        /// Enable and start the control plane's jobs after the import.
         #[arg(long)]
         start: bool,
+        /// The bundle's move id, as the dry run prints it (confirms the bundle).
+        #[arg(long)]
+        move_id: Option<String>,
     },
-    /// Undo an export on this machine (only when the target never ran).
+    /// Undo an export on this machine (only when the target never imported it).
     Reopen {
         #[arg(long)]
         move_id: String,
-        /// Confirms that the target never started with the bundle.
+        /// The target the export named, after `deploy move status` there
+        /// shows no import of this move.
+        #[arg(long, default_value = "")]
+        target_checked: String,
         #[arg(long)]
-        target_never_started: bool,
+        dry_run: bool,
+        /// Enable and start the control plane's jobs again.
+        #[arg(long)]
+        start: bool,
     },
-    /// After the target runs: set the stale state aside here and open the
-    /// gate, so this machine can run as a node.
+    /// After the target runs: set the stale state aside here and lift the
+    /// fence, so this machine can run as a node.
     Retire {
         #[arg(long)]
         move_id: String,
         /// Confirms that the target runs the control plane now.
         #[arg(long)]
         target_runs: bool,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Whether this machine is fenced, and the moves it took part in.
     Status,
+    /// Exit 0 when this machine holds the live control plane by its move
+    /// records (not fenced, last move an import); read by the install
+    /// scripts before they enable control jobs.
+    Live,
 }
 
 fn workspace_root(given: Option<PathBuf>) -> PathBuf {
@@ -131,7 +150,15 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
     let read_only = matches!(
         cmd,
         Cmd::Units { cmd: UnitsCmd::Check | UnitsCmd::List { .. } }
-            | Cmd::Move { cmd: MoveCmd::Plan | MoveCmd::Status | MoveCmd::Export { dry_run: true, .. } | MoveCmd::Import { dry_run: true, .. } }
+            | Cmd::Move {
+                cmd: MoveCmd::Plan
+                    | MoveCmd::Status
+                    | MoveCmd::Live
+                    | MoveCmd::Export { dry_run: true, .. }
+                    | MoveCmd::Import { dry_run: true, .. }
+                    | MoveCmd::Reopen { dry_run: true, .. }
+                    | MoveCmd::Retire { dry_run: true, .. }
+            }
     );
     match origin {
         Origin::Unknown(r) => bail!("nucleus deploy cannot identify its caller: {r}"),
@@ -210,55 +237,83 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             print!("{}", moving::status(root)?);
             Ok(())
         }
-        MoveCmd::Export { to, dry_run, stop } => {
+        MoveCmd::Live => {
+            if moving::live(root)? {
+                println!("live: this machine holds the control plane");
+                Ok(())
+            } else {
+                println!("not live: this machine is fenced, or its last move was not an import");
+                std::process::exit(1);
+            }
+        }
+        MoveCmd::Export { to, dry_run, stop, target } => {
             if stop {
                 let m = units::Manifest::load(root)?;
-                let jobs: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
+                let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
                 let svc = services::for_this_machine(&m);
                 if dry_run {
                     for c in svc.stop_commands(&jobs) {
                         println!("would run: {}", c.join(" "));
                     }
                 } else {
-                    println!("stopping the control plane's jobs: {}", jobs.join(", "));
+                    println!("stopping and disabling the control plane's jobs: {}", jobs.join(", "));
                     svc.stop(&jobs)?;
                     // A stopped job's process may take a moment to exit.
                     std::thread::sleep(Duration::from_secs(3));
                 }
             }
-            match moving::export(root, &to, &moving::ExportOptions { dry_run, writer_timeout: WRITER_TIMEOUT })? {
+            let opts = moving::ExportOptions { dry_run, writer_timeout: WRITER_TIMEOUT, target: target.clone(), hook: None };
+            match moving::export(root, &to, &opts)? {
                 moving::ExportOutcome::DryRun(plan) => {
                     print!("{}", plan.describe());
+                    println!("an export would:");
+                    for c in moving::export_changes(root, &to) {
+                        println!("  - {c}");
+                    }
                     println!("dry run: nothing changed");
                 }
                 moving::ExportOutcome::Done { manifest, bundle } => {
                     println!(
-                        "exported move {} ({} entries) to {}\n\
-                         this machine is fenced: Nucleus commands refuse to run here, and the WhatsApp login state is in {}/{}/whatsapp-auth\n\
-                         next: copy the bundle to the target (e.g. rsync -a over the tailnet), then on the target:\n  \
-                         nucleus deploy move import --from <bundle> --dry-run\n  nucleus deploy move import --from <bundle> --start\n\
-                         rollback before the target starts: nucleus deploy move reopen --move-id {} --target-never-started",
-                        manifest.move_id,
-                        manifest.entries.len(),
-                        bundle.display(),
-                        moving::MOVED_OUT,
-                        manifest.move_id,
-                        manifest.move_id
+                        "exported move {id} (sequence {seq}, {n} entries) for {target} to {b}\n\
+                         this machine is fenced ({fence}): Nucleus commands refuse to run here, and the WhatsApp login state is in {out}/{id}/whatsapp-auth\n\
+                         next: copy the bundle to {target} (e.g. rsync -a over the tailnet), then there:\n  \
+                         nucleus deploy move import --from <bundle> --dry-run\n  nucleus deploy move import --from <bundle> --move-id {id} --start\n\
+                         rollback before {target} imported it: nucleus deploy move reopen --move-id {id} --target-checked {target} --start",
+                        id = manifest.move_id,
+                        seq = manifest.seq,
+                        n = manifest.entries.len(),
+                        target = manifest.target,
+                        b = bundle.display(),
+                        fence = nucleus_core::restore_gate::FENCE_PATH,
+                        out = moving::MOVED_OUT,
                     );
                 }
             }
             Ok(())
         }
-        MoveCmd::Import { from, dry_run, set_aside_existing, start } => {
-            let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT };
+        MoveCmd::Import { from, dry_run, set_aside_existing, start, move_id } => {
+            let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT, move_id };
             match moving::import(root, &from, &opts)? {
-                moving::ImportOutcome::DryRun { manifest, existing, refusals } => {
-                    println!("bundle {} from {}: {} entries, verified", manifest.move_id, manifest.source_host, manifest.entries.len());
+                moving::ImportOutcome::DryRun { manifest, existing, refusals, changes } => {
+                    println!(
+                        "bundle: move {} (sequence {}, follows {}) from {} for {}, created {}; {} entries, verified",
+                        manifest.move_id,
+                        manifest.seq,
+                        manifest.parent.as_deref().unwrap_or("no earlier move"),
+                        manifest.source_host,
+                        manifest.target,
+                        manifest.created_at,
+                        manifest.entries.len()
+                    );
                     if !existing.is_empty() {
                         println!("this machine's own state that would be set aside: {}", existing.join(", "));
                     }
+                    println!("an import would:");
+                    for c in changes {
+                        println!("  - {c}");
+                    }
                     if refusals.is_empty() {
-                        println!("the import can run");
+                        println!("the import can run: nucleus deploy move import --from {} --move-id {} [--start]", from.display(), manifest.move_id);
                     } else {
                         println!("refused:");
                         for r in refusals {
@@ -267,44 +322,71 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                     }
                     println!("dry run: nothing changed");
                 }
-                moving::ImportOutcome::Done { manifest, set_aside, epoch } => {
+                moving::ImportOutcome::Done { manifest, set_aside, epoch, notes } => {
                     println!("imported move {} ({} entries); authorization epoch {epoch}", manifest.move_id, manifest.entries.len());
                     if let Some(a) = set_aside {
                         println!("this machine's earlier state is in {}", a.display());
                     }
+                    for n in notes {
+                        println!("note: {n}");
+                    }
                     if start {
                         let m = units::Manifest::load(root)?;
-                        let jobs: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
+                        let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
                         services::for_this_machine(&m).start(&jobs)?;
-                        println!("started: {}", jobs.join(", "));
+                        println!("enabled and started: {}", jobs.join(", "));
                     } else {
-                        println!("next: start the control plane's jobs (tools/systemd/install.sh, or this import with --start)");
+                        println!("next: enable and start the control plane's jobs (this import's --start, or the install script, which enables them now that the import is recorded)");
                     }
                 }
             }
             Ok(())
         }
-        MoveCmd::Retire { move_id, target_runs } => {
+        MoveCmd::Retire { move_id, target_runs, dry_run } => {
+            if dry_run {
+                println!("retire of move {move_id} would:");
+                for c in moving::retire_changes(&std::fs::canonicalize(root)?, &move_id)? {
+                    println!("  - {c}");
+                }
+                println!("dry run: nothing changed");
+                return Ok(());
+            }
             if !target_runs {
                 bail!("retire sets this machine's copy of the control plane aside for good; pass --target-runs once the target runs it (tools/systemd/check.sh there)");
             }
-            let to = moving::retire(root, &move_id)?;
+            let m = units::Manifest::load(root)?;
+            let control: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
+            let checks = moving::RetireChecks {
+                role: services::machine_role(root),
+                installed_control_jobs: services::for_this_machine(&m).installed(&control)?,
+            };
+            let to = moving::retire(root, &move_id, &checks)?;
             println!(
-                "move {move_id} retired here: the stale state is in {}, the gate is open; this machine runs as a node now (NUCLEUS_MACHINE_ROLE=node). \
+                "move {move_id} retired here: the stale state is in {}, the stale login copy is deleted, the fence is lifted; this machine runs as a node now. \
                  A rollback is the reverse move, imported here with --set-aside-existing",
                 to.display()
             );
             Ok(())
         }
-        MoveCmd::Reopen { move_id, target_never_started } => {
-            if !target_never_started {
-                bail!(
-                    "reopen discards everything the target did with the bundle. Pass --target-never-started only if the target's jobs never ran; \
-                     otherwise roll back with the reverse move (export on the target, import here)"
-                );
+        MoveCmd::Reopen { move_id, target_checked, dry_run, start } => {
+            let changes = moving::reopen(root, &move_id, &target_checked, dry_run)?;
+            if dry_run {
+                println!("reopen of move {move_id} would:");
+                for c in changes {
+                    println!("  - {c}");
+                }
+                println!("dry run: nothing changed");
+                return Ok(());
             }
-            moving::reopen(root, &move_id)?;
-            println!("move {move_id} undone here: the WhatsApp login state is back and the gate is open; delete the bundle and never import it");
+            println!("move {move_id} undone here: the WhatsApp login state is back and the fence is lifted; delete the bundle and never import it");
+            if start {
+                let m = units::Manifest::load(root)?;
+                let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
+                services::for_this_machine(&m).start(&jobs)?;
+                println!("enabled and started: {}", jobs.join(", "));
+            } else {
+                println!("next: start the control plane's jobs again (this command's --start)");
+            }
             Ok(())
         }
     }
@@ -343,6 +425,9 @@ mod tests {
         assert!(authorize(&op, &cmd(&["move", "import", "--from", "/x"])).is_err());
         assert!(authorize(&op, &cmd(&["move", "reopen", "--move-id", "a"])).is_err());
         assert!(authorize(&op, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, &cmd(&["move", "retire", "--move-id", "a", "--dry-run"])).is_ok());
+        assert!(authorize(&nucleus, &cmd(&["move", "live"])).is_ok());
+        assert!(authorize(&nucleus, &cmd(&["move", "reopen", "--move-id", "a", "--target-checked", "h"])).is_err());
         assert!(authorize(&nucleus, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
         assert!(authorize(&Origin::Terminal, &cmd(&["move", "import", "--from", "/x"])).is_ok());
         assert!(authorize(&Origin::Detached, &cmd(&["move", "export", "--to", "/x"])).is_err());

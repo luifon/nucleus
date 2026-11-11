@@ -44,6 +44,22 @@
 //! The `nucleus` binary also refuses every command but the ones the rollback
 //! and the window need ([`EXEMPT`]) at start ([`check`]); that early check
 //! gives a clear message, and the lock is the barrier.
+//!
+//! **Ownership.** The gate file names the transaction that closed it. Only
+//! that transaction opens it again ([`open`] takes the txn and leaves a
+//! gate of another one in place), and [`acquire_exclusive`] refuses while
+//! another transaction holds it (review H1: a rollback could otherwise take
+//! over, and then remove, a gate it did not close).
+//!
+//! **The move fence** (`memory/move-fence.json`, ADR-047). A machine the
+//! control plane moved out of, or that an import is moving into, is fenced.
+//! The fence is a file of its own, not the gate file: [`open`] never
+//! removes it, [`acquire_exclusive`] refuses while it is there (so an
+//! ADR-043 rollback cannot restore snapshots on a fenced machine), and only
+//! [`clear_fence`], called by `nucleus deploy move` with the fence's own
+//! move id, removes it. For every writer it counts as a closed gate:
+//! [`closed`], [`check`] and [`admit`] report it, and the WhatsApp scripts
+//! read it too.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -57,20 +73,24 @@ use std::time::{Duration, Instant};
 
 pub const GATE_PATH: &str = "memory/restore-in-progress.json";
 
+/// The ADR-047 move fence (see the module documentation).
+pub const FENCE_PATH: &str = "memory/move-fence.json";
+
 /// The writers lock of a workspace root.
 pub const WRITERS_LOCK: &str = "memory/writers.lock";
 
 /// Commands that run while the gate is closed: the generations commands
 /// (the rollback and its recovery), the checks of a build, help, and
-/// `deploy` (ADR-047: a machine the control plane moved out of keeps the
-/// gate closed as its fence; `deploy move` checks the gate's owner itself).
+/// `deploy move` (ADR-047: the move sets and lifts the fence and checks the
+/// gate's owner itself; the binary passes `deploy move` as the command name
+/// for it, so `deploy units` is not exempt, review M4).
 pub const EXEMPT: &[&str] = &[
     "generations",
     "rollback",
     "self-test",
     "schema-versions",
     "sandbox",
-    "deploy",
+    "deploy move",
     "--version",
     "-V",
     "version",
@@ -91,45 +111,167 @@ pub fn path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(GATE_PATH)
 }
 
-/// Close the gate. Written to a temporary file, synced and renamed.
-pub fn close(workspace_root: &Path, gate: &Gate) -> Result<()> {
-    let path = path(workspace_root);
-    let dir = path.parent().context("gate path has no parent")?;
-    let tmp = dir.join(format!(".restore-in-progress.json.tmp.{}", std::process::id()));
+fn write_synced<T: Serialize>(path: &Path, v: &T) -> Result<PathBuf> {
+    let dir = path.parent().context("path has no parent")?;
+    let name = path.file_name().context("path has no name")?.to_string_lossy();
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
     {
         let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(serde_json::to_string_pretty(gate)?.as_bytes())?;
+        f.write_all(serde_json::to_string_pretty(v)?.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    Ok(tmp)
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    let dir = path.parent().context("path has no parent")?;
     std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))
 }
 
-/// Open the gate again. A missing file is already open.
-pub fn open(workspace_root: &Path) -> Result<()> {
+/// Close the gate for `gate.txn`. Refused while another transaction holds
+/// it (review H1); closing it again for the same transaction rewrites it.
+/// A gate that did not exist is created atomically (link of a synced
+/// temporary file), so two callers cannot both believe they closed it.
+pub fn close(workspace_root: &Path, gate: &Gate) -> Result<()> {
     let path = path(workspace_root);
+    let tmp = write_synced(&path, gate)?;
+    let result = (|| {
+        for _ in 0..2 {
+            match gate_file(workspace_root) {
+                Some(g) if g.txn == gate.txn => {
+                    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+                    return sync_parent(&path);
+                }
+                Some(g) => bail!("the restore gate is held by {} (since {}: {}); {} does not take it over", g.txn, g.since, g.reason, gate.txn),
+                None => match std::fs::hard_link(&tmp, &path) {
+                    Ok(()) => return sync_parent(&path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
+                },
+            }
+        }
+        bail!("the restore gate changed while {} closed it", gate.txn)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+/// Open the gate that `txn` closed. A missing file is already open; a gate
+/// held by another transaction (or one that cannot be read) is left in
+/// place and refused, and the move fence is never touched here.
+pub fn open(workspace_root: &Path, txn: &str) -> Result<()> {
+    let path = path(workspace_root);
+    match gate_file(workspace_root) {
+        None => return Ok(()),
+        Some(g) if g.txn == txn => {}
+        Some(g) => bail!("the restore gate is held by {} ({}), not by {txn}; it stays closed", g.txn, g.reason),
+    }
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
     }
-    let dir = path.parent().context("gate path has no parent")?;
-    std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))
+    sync_parent(&path)
 }
 
-/// The closed gate, if any. A file that cannot be read or parsed counts as
-/// closed (fail closed), with its error as the reason.
-pub fn closed(workspace_root: &Path) -> Option<Gate> {
-    let path = path(workspace_root);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Some(serde_json::from_str(&text).unwrap_or_else(|e| Gate {
-            txn: "unknown".into(),
-            since: String::new(),
-            reason: format!("{} cannot be parsed: {e}", path.display()),
-        })),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(Gate { txn: "unknown".into(), since: String::new(), reason: format!("{} cannot be read: {e}", path.display()) }),
+/// [`open`] for an undo path: opens the gate only when `txn` holds it, and
+/// returns whether it did; a gate of another transaction (or an unreadable
+/// one) is left alone without an error.
+pub fn open_if_own(workspace_root: &Path, txn: &str) -> Result<bool> {
+    match gate_file(workspace_root) {
+        Some(g) if g.txn == txn => open(workspace_root, txn).map(|()| true),
+        _ => Ok(false),
     }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, broken: impl Fn(String) -> T) -> Option<T> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(serde_json::from_str(&text).unwrap_or_else(|e| broken(format!("{} cannot be parsed: {e}", path.display())))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(broken(format!("{} cannot be read: {e}", path.display()))),
+    }
+}
+
+/// The gate file alone (not the move fence). A file that cannot be read or
+/// parsed counts as closed by the transaction `unknown`.
+pub fn gate_file(workspace_root: &Path) -> Option<Gate> {
+    read_json(&path(workspace_root), |reason| Gate { txn: "unknown".into(), since: String::new(), reason })
+}
+
+/// The closed gate, if any: the gate file, else the move fence. A file that
+/// cannot be read or parsed counts as closed (fail closed), with its error
+/// as the reason.
+pub fn closed(workspace_root: &Path) -> Option<Gate> {
+    gate_file(workspace_root).or_else(|| fence(workspace_root).map(|f| f.as_gate()))
+}
+
+// ── the move fence (ADR-047) ───────────────────────────────────────────────
+
+/// A machine the control plane moved out of (`out`), or that an import is
+/// moving into (`in`, until the import finishes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fence {
+    pub move_id: String,
+    /// `out` or `in`.
+    pub direction: String,
+    /// The move's sequence number (each move of the control plane is one
+    /// more than the move that brought it to the exporting machine).
+    #[serde(default)]
+    pub seq: u64,
+    /// The other machine of the move, as the operator named it.
+    #[serde(default)]
+    pub peer: String,
+    pub since: String,
+    pub reason: String,
+}
+
+impl Fence {
+    /// The fence as a transaction name: `move-out-<id>` or `move-in-<id>`.
+    pub fn txn(&self) -> String {
+        format!("move-{}-{}", self.direction, self.move_id)
+    }
+    pub fn as_gate(&self) -> Gate {
+        Gate { txn: self.txn(), since: self.since.clone(), reason: self.reason.clone() }
+    }
+}
+
+pub fn fence_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(FENCE_PATH)
+}
+
+/// The move fence, if any. Unreadable counts as fenced (move id `unknown`).
+pub fn fence(workspace_root: &Path) -> Option<Fence> {
+    read_json(&fence_path(workspace_root), |reason| Fence {
+        move_id: "unknown".into(),
+        direction: "unknown".into(),
+        seq: u64::MAX,
+        peer: String::new(),
+        since: String::new(),
+        reason,
+    })
+}
+
+/// Set (or replace) the move fence. Only `nucleus deploy move` calls this,
+/// while it holds the writers lock exclusively.
+pub fn set_fence(workspace_root: &Path, f: &Fence) -> Result<()> {
+    let path = fence_path(workspace_root);
+    let tmp = write_synced(&path, f)?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    sync_parent(&path)
+}
+
+/// Remove the fence of `move_id`; a fence of another move stays and is
+/// refused. A missing fence is already clear.
+pub fn clear_fence(workspace_root: &Path, move_id: &str) -> Result<()> {
+    let path = fence_path(workspace_root);
+    match fence(workspace_root) {
+        None => return Ok(()),
+        Some(f) if f.move_id == move_id && f.move_id != "unknown" => {}
+        Some(f) => bail!("the machine is fenced by move {} ({}), not by {move_id}", f.move_id, f.reason),
+    }
+    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    sync_parent(&path)
 }
 
 /// The workspace roots a process of the binary may write to: the checkout
@@ -161,7 +303,7 @@ pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
     for root in roots {
         if let Some(g) = closed(root) {
             bail!(
-                "a database restore is in progress in {} (rollback {}, since {}: {}); `nucleus {command}` does not run until it ends",
+                "a database restore or a control-plane move holds {} ({}, since {}: {}); `nucleus {command}` does not run until it ends",
                 root.display(),
                 g.txn,
                 g.since,
@@ -413,9 +555,37 @@ pub fn admit_db(db: &Path) -> Result<()> {
 /// When the lock still cannot be taken (a holder that is not registered),
 /// the error names what is known. This process is admitted throughout.
 /// Kept until [`release_exclusive`] or the end of the process; on an error
-/// the caller opens the gate and calls [`release_exclusive`].
+/// the caller opens the gate (with its own txn) and calls
+/// [`release_exclusive`].
+///
+/// Refused, with nothing changed, while the machine is fenced by a move or
+/// another transaction holds the gate (review H1).
 pub fn acquire_exclusive(root: &Path, gate: &Gate, timeout: Duration) -> Result<Acquired> {
+    if let Some(f) = fence(root) {
+        bail!(
+            "this machine is fenced by the control-plane move {} ({}, since {}); no restore runs here until `nucleus deploy move` lifts the fence",
+            f.move_id,
+            f.reason,
+            f.since
+        );
+    }
+    acquire(root, gate, timeout)
+}
+
+/// [`acquire_exclusive`] for `nucleus deploy move`: the fence does not
+/// refuse it (the move sets and lifts the fence itself, and checks it
+/// before calling this). Another transaction's gate still does.
+pub fn acquire_exclusive_for_move(root: &Path, gate: &Gate, timeout: Duration) -> Result<Acquired> {
+    acquire(root, gate, timeout)
+}
+
+fn acquire(root: &Path, gate: &Gate, timeout: Duration) -> Result<Acquired> {
     let k = key(root);
+    if let Some(g) = gate_file(&k) {
+        if g.txn != gate.txn {
+            bail!("the restore gate is held by {} (since {}: {}); {} waits for it to end", g.txn, g.since, g.reason, gate.txn);
+        }
+    }
     {
         let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(holds.get(&k), Some(Hold::Restorer(Some(_)))) {
@@ -428,7 +598,10 @@ pub fn acquire_exclusive(root: &Path, gate: &Gate, timeout: Duration) -> Result<
         // gate closes.
         holds.insert(k.clone(), Hold::Restorer(None));
     }
-    close(&k, gate)?;
+    if let Err(e) = close(&k, gate) {
+        HOLDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+        return Err(e);
+    }
     let f = lock_file(&k)?;
     let wait = |until: Duration| -> Result<bool> {
         let deadline = Instant::now() + until;
@@ -520,9 +693,64 @@ mod tests {
         assert!(check("rollback", &roots).is_ok());
         std::fs::write(path(t.path()), "{broken").unwrap();
         assert!(check("work", &roots).is_err(), "an unreadable gate counts as closed");
-        open(t.path()).unwrap();
+        assert!(open(t.path(), "r-1").is_err(), "an unreadable gate is not removed by a guess");
+        std::fs::remove_file(path(t.path())).unwrap();
         assert!(check("reminders", &roots).is_ok());
-        open(t.path()).unwrap();
+        open(t.path(), "r-1").unwrap();
+    }
+
+    /// Review H1: the gate has an owner, and the move fence is a state of
+    /// its own that a rollback can neither take over nor remove.
+    #[test]
+    fn the_gate_has_an_owner_and_the_move_fence_survives_a_rollback() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("ws");
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let roots = vec![root.clone()];
+        let g = |txn: &str| Gate { txn: txn.into(), since: "now".into(), reason: "test".into() };
+
+        // Another transaction's gate is neither taken over nor removed.
+        close(&root, &g("r-1")).unwrap();
+        assert!(close(&root, &g("r-2")).is_err());
+        assert!(acquire_exclusive(&root, &g("r-2"), Duration::from_millis(200)).is_err());
+        assert!(open(&root, "r-2").is_err());
+        assert_eq!(gate_file(&root).unwrap().txn, "r-1");
+        open(&root, "r-1").unwrap();
+        assert!(closed(&root).is_none());
+
+        // A fenced machine: every writer is refused, a rollback cannot
+        // close the gate, and opening the gate leaves the fence.
+        let f = Fence {
+            move_id: "m1".into(),
+            direction: "out".into(),
+            seq: 1,
+            peer: "homelab".into(),
+            since: "now".into(),
+            reason: "moved".into(),
+        };
+        set_fence(&root, &f).unwrap();
+        assert_eq!(closed(&root).unwrap().txn, "move-out-m1");
+        assert!(check("reminders", &roots).is_err());
+        assert!(check("deploy move", &roots).is_ok());
+        assert!(check("deploy", &roots).is_err(), "only `deploy move` is exempt");
+        assert!(admit_db(&root.join("memory/x.db")).is_err());
+        let e = acquire_exclusive(&root, &g("r-3"), Duration::from_millis(200)).unwrap_err();
+        assert!(format!("{e:#}").contains("fenced"), "{e:#}");
+        assert!(gate_file(&root).is_none(), "the refused rollback closed nothing");
+        open(&root, "r-3").unwrap();
+        assert_eq!(fence(&root), Some(f.clone()), "open() never removes the fence");
+        assert!(clear_fence(&root, "m2").is_err());
+        assert!(fence(&root).is_some());
+
+        // The move itself takes the lock while fenced, and lifts its own fence.
+        acquire_exclusive_for_move(&root, &g("move-in-m2"), Duration::from_secs(1)).unwrap();
+        release_exclusive(&root);
+        open(&root, "move-in-m2").unwrap();
+        clear_fence(&root, "m1").unwrap();
+        assert!(closed(&root).is_none());
+        std::fs::write(fence_path(&root), "{broken").unwrap();
+        assert!(closed(&root).is_some(), "an unreadable fence counts as fenced");
+        assert!(clear_fence(&root, "unknown").is_err());
     }
 
     #[test]
@@ -540,7 +768,7 @@ mod tests {
         let gate = Gate { txn: "r-1".into(), since: "now".into(), reason: "restore".into() };
         close(&root, &gate).unwrap();
         assert!(admit_db(&db).is_err(), "a new writer is refused and holds nothing");
-        open(&root).unwrap();
+        open(&root, "r-1").unwrap();
         admit_db(&db).unwrap();
         assert_eq!(live_writers(&root).len(), 1, "this process is registered");
         acquire_exclusive(&root, &gate, Duration::from_secs(1)).unwrap();
@@ -548,7 +776,7 @@ mod tests {
         assert!(closed(&root).is_some());
         assert!(admit_db(&db).is_ok(), "the restorer writes");
         release_exclusive(&root);
-        open(&root).unwrap();
+        open(&root, "r-1").unwrap();
         admit_db(&db).unwrap();
     }
 }

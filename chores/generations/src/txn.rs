@@ -130,7 +130,7 @@ pub fn recover(l: &Layout, deps: &Deps) -> Result<Recovered> {
             Err(e) => Err(e.context(format!("completing the interrupted install of generation {}", i.generation))),
         },
         Op::Rollback(r) if r.phase == crate::rollback::Phase::Preparing => {
-            crate::rollback::abort_preparing(l, deps, &r)
+            crate::rollback::abort_preparing(l, deps, &t.id, &r)
                 .with_context(|| format!("undoing the interrupted preparation of the rollback to generation {}", r.target))?;
             Ok(Recovered::RollbackNotStarted { reason: r.reason.clone() })
         }

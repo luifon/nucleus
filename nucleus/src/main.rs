@@ -101,7 +101,10 @@ async fn main() -> Result<()> {
 
     // ADR-043 §4: while a rollback restores database snapshots, no command
     // that can write to them runs (the rollback and the checks still do).
-    nucleus_core::restore_gate::check(&name, &nucleus_core::restore_gate::roots_of_this_process())?;
+    // `deploy move` sets and lifts the ADR-047 move fence and is the only
+    // `deploy` subcommand exempt from the gate (review M4).
+    let gate_name = if name == "deploy" && argv.get(1).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
+    nucleus_core::restore_gate::check(&gate_name, &nucleus_core::restore_gate::roots_of_this_process())?;
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
