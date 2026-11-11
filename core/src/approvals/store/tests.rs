@@ -306,8 +306,11 @@ async fn a_used_push_approval_covers_one_pre_push_check() {
     decide(&pool, &ep, &cfg(), 1, &decision(true, None)).await.unwrap().unwrap();
     assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&id, None, Route::Chat)).await.unwrap(), Outcome::Granted { .. }));
     let fits = |j: &str| j.contains("push-target https://example.invalid/r.git");
-    assert_eq!(claim_prepush(&pool, &ep, &cfg(), fits).await.unwrap(), Some(1));
-    assert_eq!(claim_prepush(&pool, &ep, &cfg(), fits).await.unwrap(), None, "one push per approval");
+    // Only the session whose hook used the grant claims it (review M1, L5).
+    assert_eq!(claim_prepush(&pool, &ep, &cfg(), "sess-2", fits).await.unwrap(), None, "another session");
+    assert_eq!(claim_prepush(&pool, &ep, &cfg(), "", fits).await.unwrap(), None, "a caller with no session");
+    assert_eq!(claim_prepush(&pool, &ep, &cfg(), &id.session_id, fits).await.unwrap(), Some(1));
+    assert_eq!(claim_prepush(&pool, &ep, &cfg(), &id.session_id, fits).await.unwrap(), None, "one push per approval");
 }
 
 #[tokio::test]

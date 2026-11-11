@@ -194,7 +194,11 @@ database, so ADR-043's snapshots never contain it.
   the approved one: a ref moved after the approval is refused (review M3).
   A request the check made itself covers its one push when its grant is
   used and is never claimed again (fixed 2026-11-11: such an approval let a
-  second identical push through).
+  second identical push through). The check binds to the pushing session:
+  its request records the session the process tree names (a waiting task
+  worker waits on it), and only a grant that session's own hook used covers
+  the push. A used row's `push-target` notes count only when they match its
+  `url` and `ref` destinations and its payload (`prepush::targets_consistent`).
   The installer copies the check to `~/.local/share/nucleus/hooks/
   approvals-pre-push`; the operator chains it from the machine-wide
   pre-push hook. The work pipeline's pushes run with hooks off and never
@@ -322,8 +326,9 @@ database, so ADR-043's snapshots never contain it.
 - **Task workers on another machine (ADR-047).** A worker a node daemon
   runs has `NUCLEUS_NODE_WORKER` in its session's start environment; for
   such a caller the hook, the pre-push check and the delete guard's request
-  record nothing on the node. They send the resolved action to the daemon's
-  local socket and wait; the task's own worker on the control plane reads
+  record nothing on the node. They send the call itself (never an identity)
+  to the daemon's local socket and wait; the daemon resolves it with the
+  hook's resolver and sets the session from the process tree; the task's own worker on the control plane reads
   the ask through the signed node channel, checks it belongs to the task's
   session and node, records and decides it in the control plane's store as
   a background request (`Delivery::Task`, column `task:<id>`), and answers

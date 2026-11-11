@@ -690,18 +690,21 @@ pub async fn claim_prepush(
     pool: &SqlitePool,
     epoch: &str,
     cfg: &ApprovalsConfig,
+    session_id: &str,
     fits: impl Fn(&str) -> bool,
 ) -> Result<Option<i64>> {
     let at = now();
     let since = minus_minutes(&at, cfg.grant_minutes.max(1));
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Only a grant the pushing session's own hook used (review M1, L5).
     let rows: Vec<Request> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM requests
           WHERE kind = 'git_push' AND state = 'used' AND epoch = ?1 AND used_at > ?2 AND prepush_at IS NULL
-            AND tool != 'git pre-push' ORDER BY id"
+            AND tool != 'git pre-push' AND session_id = ?3 ORDER BY id"
     ))
     .bind(epoch)
     .bind(&since)
+    .bind(session_id)
     .fetch_all(&mut *tx)
     .await?;
     for r in rows {

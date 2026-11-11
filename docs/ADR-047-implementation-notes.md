@@ -219,28 +219,47 @@ records or holds a grant.
   request` read it from the process tree (`proc_tree::NucleusSession.node`)
   and give the caller the delivery `Delivery::Task(<task id>)`: its requests
   go to the daemon, never to the node's `memory/approvals.db`.
-- **Hook → daemon.** The resolved action (or the pre-push ref updates, or
-  the delete with its manifest) goes as a JSON line to the daemon's socket
-  `memory/node/approvals.sock` (folder 0700, socket 0600). The hook checks
-  that the socket's server runs as its own uid and outside any Nucleus or
-  Claude session. The daemon checks the asker from peer credentials and the
-  process tree: the outermost marked ancestor must carry this node's name,
-  a task and a session id, and the daemon must run that session for that
-  task; an identity naming another session is refused. It appends the note
-  `runs on node <name> (ADR-047)` to the identity (part of the action hash,
-  shown to the operator) and holds the ask **in memory** while the hook
+- **Hook → daemon.** The hook sends the **call**, never an identity: the
+  tool name, its input, the working directory and the hash of its own
+  resolution; the delete guard sends its delete request; the pre-push check
+  sends git's remote, URL and ref updates. One JSON line goes to the
+  daemon's socket `memory/node/approvals.sock` (folder 0700, socket 0600).
+  The hook checks that the socket's server runs as its own uid and outside
+  any Nucleus or Claude session (`remote::ServerCheck`). The daemon checks
+  the asker from peer credentials and the process tree: the outermost marked
+  ancestor must carry this node's name, a task and a session id, and the
+  daemon must run that session for that task. **The daemon builds the
+  identity itself** (`remote::resolve_on_node`, review H1, M3): a tool call
+  through the hook's own resolver with the node's `[approvals]` scope (a
+  resolution that differs from the hook's, a file changed in between, is
+  refused, so the files the hook pinned are the ones approved), a delete
+  through the local builder (`approvals::delete_identity`). The session is
+  the one it identified, the agent the task worker's, no automation; it
+  appends the note `runs on node <name> (ADR-047)` (part of the action hash,
+  shown to the operator). So the ask's identity is daemon-resolved, not
+  asserted by the asking process: whatever a session writes on the socket
+  is resolved like a call it runs, and a session asks nothing it could not
+  ask by running the call. It holds the ask **in memory** while the hook
   waits (30 s; 8 s for a delete guard request, whose program gets 10 s; at
-  most 4 per session). A hook that stops waiting, a closed session and a
-  daemon stop drop the ask; the hook then refuses the action. The transcript
-  read reports `pending_asks`.
+  most 4 per session), inserted under the sessions lock, so a session that
+  closes never leaves an ask behind (review L2). A hook that stops waiting,
+  a closed session and a daemon stop drop the ask; the hook then refuses
+  the action. The transcript read reports `pending_asks`. A connection holds
+  one of 16 gate slots only while its asker is identified and its line is
+  read (5 s at most); the wait for the control plane holds none (review
+  L3). The probe that notices a hook giving up reads the socket itself, so
+  an ask of exactly the size limit is held (review L4).
 - **Control plane.** The task's own worker (`follow_remote`) reads the asks
   when `pending_asks > 0` (`GET /v1/sessions/{id}/approvals`) and decides
   each in the **control plane's** store through the hook's own path
   (`hook::submit_local`, `prepush::check_local`) as a background request of
   the task: WhatsApp notice, dashboard, ADR-046 line, expiry. It first checks
   that the ask belongs to the task: the task's recorded session, the worker
-  agent label, no automation, and the node's note naming the node the task
-  is placed on. The answer (`POST /v1/sessions/{id}/approvals/{ask}`, ask ids
+  agent label, no automation, the node's note naming the node the task is
+  placed on (and no other note of that form), and a shape the node's
+  resolver produces: a push's `push-target` notes name exactly its one
+  `url` destination, its `ref` destinations and their committed payload
+  (`prepush::targets_consistent`), a delete is a Bash command. The answer (`POST /v1/sessions/{id}/approvals/{ask}`, ask ids
   are 32 random hex characters) carries the action hash and manifest hash the
   store recorded; the daemon recomputes them from the ask and refuses
   another action's answer (409), and a second answer (410). The signer
@@ -252,8 +271,19 @@ records or holds a grant.
   (`used`) and answers `granted` for that one ask. A replayed ask asks
   again. The node never holds a grant: a daemon restart drops only asks
   (the hooks are refused). A grant used by the control plane whose answer
-  cannot reach the hook any more (the hook gave up in between) is lost,
-  fail closed: the operator approves again.
+  cannot reach the hook any more (the hook gave up in between, or a
+  transport error) is lost, fail closed: the operator approves again; the
+  task's log records the answer that did not arrive (review L1).
+- **Pre-push.** git's pre-push check of a node's push is decided for the
+  task's recorded session (review M1): its request records that session, so
+  the worker whose turn ends "waiting for approval #N" waits on it like any
+  other request (review M2; it used to end the task "done"), and a hook
+  grant covers the push only when that session's own hook used it (L5).
+  `claim_prepush` reads a used push row's targets only when they are
+  consistent with its destinations, so a push goes only to the URL the
+  operator approved. The same binding holds locally (the session the
+  process tree names; a caller whose tree names none claims only grants
+  recorded without one).
 - **Decision message.** The tick never types into a node's session: for a
   `Delivery::Task` row it waits while the task runs and gives the message up
   once the worker is gone. The task's worker types it through the daemon's
@@ -272,7 +302,11 @@ held at all. Nothing checks this yet (open).
 **Residual (same user, ADR-033).** A worker could remove the socket and
 listen on its own: the hook refuses a server inside a session, but one
 started detached with the session variables removed is not caught. The
-ADR-041 sandbox's `denyWrite` on `memory/node/` closes it.
+ADR-041 sandbox's `denyWrite` on `memory/node/` closes it (and keeps
+sessions from connecting to the socket at all; hooks run outside the
+sandbox). Any process of a worker session can still write on the socket;
+since the daemon resolves what it sends, it gets only what running the call
+would get.
 
 ## Linux
 
@@ -323,9 +357,18 @@ action, 410 twice), the per-session limit, a closed session and a daemon stop
 refusing the waiting hook, the socket round trip and its modes, the broker's
 approval routes, the control plane recording the request for the task and
 using its grant once, foreign asks refused unrecorded, a delete's manifest, a
-node's pre-push check, the tick leaving the message to the worker, and a
-remote task end to end: ask, wait, typed decision, grant used once, and an
-earlier turn's tool failure in the result). The macOS-only code (`LOCAL_PEERPID`, `memory_mb`) is not
+node's pre-push check bound to the task's session, a hook grant covering
+that session's pre-push once and no other session's or URL's, a used row
+whose push targets are not its destinations covering nothing, forged push
+targets and second node notes refused, the daemon resolving a push itself
+and refusing a differing resolution, the hook of a node worker sending the
+call and getting the control plane's answer, the hook's check of the
+socket's server (another uid, a server inside a session), the daemon's
+identification of the asker from real peer credentials, an ask of exactly
+the size limit, the tick leaving the message to a running task's worker and
+giving it up after, and a remote task end to end: a pre-push wait, the
+typed decision, the push covered once, and an earlier turn's tool failure
+in the result). The macOS-only code (`LOCAL_PEERPID`, `memory_mb`) is not
 compiled here.
 
 ## Not in this build / open

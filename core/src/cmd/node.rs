@@ -103,7 +103,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let ws = settings.workspace_root()?;
             let identity: Arc<dyn identity::IdentityProvider> = Arc::from(identity::from_config(&cfg)?);
             let host = Arc::new(server::LiveHost::new(&settings, ws.clone()));
-            let state = server::NodeState::new(cfg.clone(), ws, host, identity);
+            let state = server::NodeState::new(cfg.clone(), ws, host, identity).with_approvals(settings.approvals.clone());
             let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("binding {bind}"))?;
             tracing::info!(node = %cfg.name, %bind, callers = cfg.callers.len(), "node daemon listening");
             server::serve(state, listener, shutdown_signal()).await

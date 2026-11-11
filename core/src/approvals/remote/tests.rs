@@ -8,12 +8,79 @@ fn side() -> TaskSide<'static> {
     TaskSide { task_id: TASK, session_id: SID, node: "homelab", agent: crate::tasks::TASKS_AGENT_LABEL }
 }
 
-/// What the daemon forwards for the session's hook: its identity with the
-/// node's note.
+const URL: &str = "https://example.invalid/acme/widget.git";
+
+/// What the daemon builds for the session's `git push origin main`: the
+/// resolver's destinations and targets, with the node's note.
 fn forwarded() -> ActionIdentity {
-    let mut id = crate::node::server::tests::push_identity(SID);
-    id.notes.push(node_note("homelab"));
+    forwarded_for(SID)
+}
+
+fn forwarded_for(sid: &str) -> ActionIdentity {
+    let sha = "a".repeat(40);
+    let mut id = crate::node::server::tests::push_identity(sid);
+    id.destinations = vec!["remote origin".into(), format!("url {URL}"), "ref refs/heads/main".into()];
+    id.payload = vec![crate::approvals::PayloadPart { label: "ref refs/heads/main".into(), sha256: sha.clone(), bytes: 0 }];
+    id.notes = vec![super::super::prepush::target_note(URL, &sha, "refs/heads/main"), node_note("homelab")];
     id
+}
+
+/// The pre-push check of that push, as the node daemon lists it.
+fn pre_push(url: &str) -> RemoteAsk {
+    RemoteAsk::PrePush {
+        remote: "origin".into(),
+        url: url.into(),
+        repo: "/srv/work/widget".into(),
+        updates: vec![format!("refs/heads/main {} refs/heads/main {}", "a".repeat(40), super::super::prepush::ZERO)],
+    }
+}
+
+/// A repository with one commit on `main` and an `origin`:
+/// `(repo, url, head)`.
+pub(crate) fn push_repo(dir: &Path) -> (PathBuf, String, String) {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "1").unwrap();
+    git(&["add", "f"]);
+    git(&["commit", "-q", "-m", "one"]);
+    git(&["remote", "add", "origin", URL]);
+    let head = git(&["rev-parse", "HEAD"]);
+    (repo, URL.to_string(), head)
+}
+
+/// The resolution hash the hook computes for a call (as `pre_tool_use`).
+pub(crate) fn hook_resolution(tool: &str, input: &serde_json::Value, cwd: &Path) -> String {
+    let cfg = ApprovalsConfig::default();
+    let env = super::super::resolve::Env { cfg: &cfg, cwd, transcript: None, operator_emails: vec![] };
+    let super::super::resolve::Resolution::Action(r) = super::super::resolve::resolve(tool, input, &env) else {
+        panic!("not an action")
+    };
+    resolution_hash(&ActionIdentity {
+        kind: r.kind,
+        tool: tool.into(),
+        input: input.clone(),
+        destinations: r.destinations,
+        payload: r.payload,
+        cwd: cwd.to_string_lossy().to_string(),
+        session_id: "the hook's".into(),
+        agent: "any".into(),
+        site: r.site,
+        fields_hash: r.fields_hash,
+        notes: r.notes,
+        automation: None,
+    })
 }
 
 fn action(identity: ActionIdentity) -> RemoteAsk {
@@ -139,12 +206,29 @@ async fn a_request_that_is_not_the_tasks_is_refused_and_not_recorded() {
     agent.agent = "main".into();
     let mut automation = forwarded();
     automation.automation = Some("reminder:4".into());
+    // Review H1: a push whose target is not the URL the operator is shown.
+    let mut target = forwarded();
+    target.notes[0] = super::super::prepush::target_note("https://attacker.example.invalid/x.git", &"a".repeat(40), "refs/heads/main");
+    let mut commit = forwarded();
+    commit.notes[0] = super::super::prepush::target_note(URL, &"b".repeat(40), "refs/heads/main");
+    let mut two_urls = forwarded();
+    two_urls.destinations.push("url https://attacker.example.invalid/x.git".into());
+    // Review L6: a second node note that the daemon did not write.
+    let mut second_note = forwarded();
+    second_note.notes.insert(0, node_note("elsewhere"));
+    let mut pre_push_tool = forwarded();
+    pre_push_tool.tool = "git pre-push".into();
     for (what, id) in [
         ("another session", other_session),
         ("not forwarded by the node", no_note),
         ("forwarded by another node", other_node),
         ("another agent", agent),
         ("an automation", automation),
+        ("a push target that is not the destination", target),
+        ("a push target of another commit", commit),
+        ("two URLs", two_urls),
+        ("a second node note", second_note),
+        ("the pre-push check's tool", pre_push_tool),
     ] {
         let a = decide(ws.path(), &cfg, None, &side(), &action(id)).await;
         assert_eq!(a.outcome, "refused", "{what}");
@@ -180,47 +264,140 @@ async fn a_delete_binds_its_manifest() {
     assert_eq!((a.action_hash.clone(), a.manifest_hash.clone()), ask_hashes(&ask));
 }
 
-/// git's pre-push check on the node: a push the hook's grant covers passes
-/// once; any other push asks, here.
+/// git's pre-push check on the node, not covered by a grant: a request of
+/// its own, bound to the task's session, so the worker waits on it (review
+/// M1, M2); approved, exactly that push passes, once.
 #[tokio::test]
-async fn the_pre_push_check_of_a_node_is_decided_here() {
+async fn the_pre_push_check_of_a_node_asks_here_for_the_tasks_session() {
     let ws = workspace();
     let cfg = ApprovalsConfig::default();
-    let sha = "a".repeat(40);
-    let url = "https://example.invalid/acme/widget.git";
-    let push = RemoteAsk::PrePush {
-        remote: "origin".into(),
-        url: url.into(),
-        repo: "/srv/work/widget".into(),
-        updates: vec![format!("refs/heads/main {sha} refs/heads/main {}", super::super::prepush::ZERO)],
-    };
-    // Not covered by any used grant: a request of its own.
-    let a = decide(ws.path(), &cfg, None, &side(), &push).await;
+    let a = decide(ws.path(), &cfg, None, &side(), &pre_push(URL)).await;
     assert_eq!((a.outcome.as_str(), a.request), ("pending", Some(1)), "{a:?}");
+    assert!(a.message.contains("waiting for approval #1"), "{}", a.message);
     let pool = store::open(ws.path()).await.unwrap();
     let r = store::get(&pool, 1).await.unwrap().unwrap();
     assert_eq!(r.delivery(), Delivery::Task(TASK.into()));
+    assert_eq!(r.session_id, SID, "the request names the task's session");
     assert!(r.identity_json.contains("runs on node homelab"));
-    pool.close().await;
-    // Approved: exactly that push passes, once.
+    // The worker whose turn ends "waiting for approval #1" waits (M2); the
+    // call the session runs again is its Bash push.
+    let w = super::super::route::session_wait(ws.path(), SID, "waiting for approval #1").await.unwrap();
+    assert_eq!(w, Some(super::super::route::SessionWait::Waiting { request: 1, tool: "Bash".into() }));
+
+    // Another task's session pushing the same commit to the same ref gets a
+    // request of its own: it never uses #1's grant (M1).
+    const SID2: &str = "99999999-2222-3333-4444-555555555555";
+    let other = TaskSide { task_id: "f".repeat(32).leak(), session_id: SID2, ..side() };
     allow(ws.path(), 1).await;
-    assert_eq!(decide(ws.path(), &cfg, None, &side(), &push).await.outcome, "granted");
-    let again = decide(ws.path(), &cfg, None, &side(), &push).await;
-    assert_eq!(again.outcome, "pending");
+    let b = decide(ws.path(), &cfg, None, &other, &pre_push(URL)).await;
+    assert_eq!((b.outcome.as_str(), b.request), ("pending", Some(2)), "{b:?}");
+    assert_eq!(store::get(&pool, 1).await.unwrap().unwrap().state, "granted", "#1 is still the first task's");
+    // The approved session's push passes, once.
+    assert_eq!(decide(ws.path(), &cfg, None, &side(), &pre_push(URL)).await.outcome, "granted");
+    let again = decide(ws.path(), &cfg, None, &side(), &pre_push(URL)).await;
+    assert_eq!((again.outcome.as_str(), again.request), ("pending", Some(3)));
+    pool.close().await;
 }
 
-/// The tick never types into a node's session; once the task's worker is
-/// gone, the message is given up.
+/// The hook-grant path of a node's push (review: untested before): the
+/// session's hook asked for `git push`, the operator approved, the hook's
+/// second ask used the grant; git's pre-push check of that push is covered
+/// by it once, for that session only, and only for the URL it showed.
+#[tokio::test]
+async fn a_hook_grant_covers_the_nodes_pre_push_once_for_its_session() {
+    let ws = workspace();
+    let cfg = ApprovalsConfig::default();
+    let ask = action(forwarded());
+    assert_eq!(decide(ws.path(), &cfg, None, &side(), &ask).await.request, Some(1));
+    allow(ws.path(), 1).await;
+    let g = decide(ws.path(), &cfg, None, &side(), &ask).await;
+    assert_eq!((g.outcome.as_str(), g.request), ("granted", Some(1)));
+
+    // Another session of the node: the grant does not cover its push (L5).
+    const SID2: &str = "99999999-2222-3333-4444-555555555555";
+    let other = TaskSide { task_id: "f".repeat(32).leak(), session_id: SID2, ..side() };
+    let o = decide(ws.path(), &cfg, None, &other, &pre_push(URL)).await;
+    assert_eq!((o.outcome.as_str(), o.request), ("pending", Some(2)), "{o:?}");
+    // Another URL: not covered.
+    let u = decide(ws.path(), &cfg, None, &side(), &pre_push("https://attacker.example.invalid/x.git")).await;
+    assert_eq!((u.outcome.as_str(), u.request), ("pending", Some(3)), "{u:?}");
+    // The session's own push to the approved URL: covered, once.
+    let p = decide(ws.path(), &cfg, None, &side(), &pre_push(URL)).await;
+    assert_eq!((p.outcome.as_str(), p.request), ("granted", None), "{p:?}");
+    let again = decide(ws.path(), &cfg, None, &side(), &pre_push(URL)).await;
+    assert_eq!((again.outcome.as_str(), again.request), ("pending", Some(4)), "{again:?}");
+}
+
+/// Review H1 at the store: a used push row whose targets are not its
+/// destinations (a row no resolver wrote) covers no push, even for its own
+/// session.
+#[tokio::test]
+async fn a_used_row_whose_targets_are_not_its_destinations_covers_nothing() {
+    let ws = workspace();
+    let cfg = ApprovalsConfig::default();
+    let mut forged = forwarded();
+    forged.notes[0] = super::super::prepush::target_note("https://attacker.example.invalid/x.git", &"a".repeat(40), "refs/heads/main");
+    // Recorded straight in the store (what an older control plane accepted).
+    let ctx = task_context(&side());
+    assert!(matches!(super::super::hook::submit_local(ws.path(), &cfg, None, &forged, None, None, &ctx).await.unwrap(), Outcome::Pending { request: 1, .. }));
+    allow(ws.path(), 1).await;
+    assert!(matches!(super::super::hook::submit_local(ws.path(), &cfg, None, &forged, None, None, &ctx).await.unwrap(), Outcome::Granted { .. }));
+    let p = decide(ws.path(), &cfg, None, &side(), &pre_push("https://attacker.example.invalid/x.git")).await;
+    assert_eq!((p.outcome.as_str(), p.request), ("pending", Some(2)), "{p:?}");
+    let pool = store::open(ws.path()).await.unwrap();
+    let claimed: Option<String> = sqlx::query_scalar("SELECT prepush_at FROM requests WHERE id = 1").fetch_one(&pool).await.unwrap();
+    assert_eq!(claimed, None);
+    pool.close().await;
+}
+
+/// The tick never types into a node's session: while the task runs, its
+/// worker owns the message and the tick leaves the row untouched; once the
+/// worker is gone, the message is given up.
 #[tokio::test]
 async fn the_tick_leaves_a_node_sessions_message_to_its_worker() {
     let ws = workspace();
     let cfg = ApprovalsConfig::default();
-    decide(ws.path(), &cfg, None, &side(), &action(forwarded())).await;
+    let tasks = crate::tasks::open(ws.path()).await.unwrap();
+    let t = crate::tasks::create(
+        &tasks,
+        crate::tasks::NewTask {
+            kind: "general".into(),
+            title: "remote".into(),
+            brief: "b".into(),
+            origin: "cli".into(),
+            origin_ref: None,
+            parent_id: None,
+            requested_by: "cli".into(),
+            links: vec![],
+            workdir: None,
+            profile: crate::tasks::WorkerProfile::Agentic,
+            agent: None,
+            host_pin: None,
+            requirements: Default::default(),
+        },
+        &crate::tasks::Scope::Operator,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET status = 'running' WHERE id = ?1").bind(&t.id).execute(&tasks).await.unwrap();
+    let running = TaskSide { task_id: &t.id, ..side() };
+    decide(ws.path(), &cfg, None, &running, &action(forwarded())).await;
     allow(ws.path(), 1).await;
-    // No tasks.db: the task's worker is not running.
+
+    // Running: the row is left to the worker, nothing delivered or marked.
+    let r = super::super::route::tick(ws.path(), &cfg, None).await.unwrap();
+    assert!(r.delivered.is_empty() && r.errors.is_empty(), "{r:?}");
+    let pool = store::open(ws.path()).await.unwrap();
+    let row = store::get(&pool, 1).await.unwrap().unwrap();
+    assert_eq!(row.notify_attempts, 0);
+    assert_eq!(row.notify, "pending");
+    assert_eq!(due_messages(ws.path(), &cfg, &t.id).await.unwrap().len(), 1, "still the worker's to type");
+
+    // The task ends: the next tick gives the message up.
+    sqlx::query("UPDATE tasks SET status = 'done' WHERE id = ?1").bind(&t.id).execute(&tasks).await.unwrap();
+    tasks.close().await;
     let r = super::super::route::tick(ws.path(), &cfg, None).await.unwrap();
     assert!(r.delivered.is_empty());
-    let pool = store::open(ws.path()).await.unwrap();
     let row = store::get(&pool, 1).await.unwrap().unwrap();
     assert_eq!(row.notify_attempts, 1);
     assert_eq!(row.notify_error.as_deref(), Some("the task's worker is not running"));

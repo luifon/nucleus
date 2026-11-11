@@ -2026,6 +2026,18 @@ async fn answer_asks(
         };
         if let Err(e) = client.answer(sid, &a.id, &answer).await {
             tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: answering the node's approval request failed");
+            // The decision was recorded here: a grant it used is spent and
+            // nothing ran (review L1). The task's log says so; the session's
+            // hook refuses its action, and a retry asks again.
+            if let Some(n) = answer.request {
+                let note = format!(
+                    "the answer to approval #{n} ({}) did not reach node {}: the action was not run{}",
+                    answer.outcome,
+                    client.node(),
+                    if answer.outcome == "granted" { ", and the one-time grant was used" } else { "" }
+                );
+                let _ = add_event(pool, &task.id, "progress", &note).await;
+            }
             continue;
         }
         let _ = add_event(pool, &task.id, "progress", &note).await;
@@ -3231,16 +3243,16 @@ mod tests {
         assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host, None);
     }
 
-    /// ADR-040 on ADR-047 with ADR-044: a worker on a node that hits an "ask
-    /// me first" action waits for the operator exactly as a local worker:
-    /// the request is recorded in the control plane's store (never the
-    /// node's), the decision message reaches the session through the node,
-    /// the grant is used once, and a tool failure of an earlier turn still
-    /// reaches the result.
+    /// ADR-040 on ADR-047 with ADR-044: a worker on a node whose push git's
+    /// pre-push check stops waits for the operator exactly as a local
+    /// worker (review M2: it used to end the task "done"): the request is
+    /// recorded in the control plane's store (never the node's) for the
+    /// task's session, the decision message reaches the session through the
+    /// node, the approval covers the push once, and a tool failure of an
+    /// earlier turn still reaches the result.
     #[tokio::test]
     async fn a_remote_worker_waits_for_an_approval_through_the_node() {
-        use crate::approvals::remote::{HookAsk, RemoteAsk};
-        use crate::node::server::tests::push_identity;
+        use crate::approvals::remote::{HookAsk, NodeAsk};
         use crate::node::sign::Signer;
         use std::sync::atomic::Ordering;
         let (d, pool) = temp_pool().await;
@@ -3283,10 +3295,19 @@ mod tests {
             }
         };
         let asker = crate::node::server::Asker { task_id: t.id.clone(), session_id: sid.clone() };
-        let push = || HookAsk { ask: RemoteAsk::Action { identity: push_identity(&sid), manifest: None, carried: None }, wait_secs: 20 };
+        let push = || HookAsk {
+            ask: NodeAsk::PrePush {
+                remote: "origin".into(),
+                url: "https://example.invalid/acme/widget.git".into(),
+                repo: "/srv/work/widget".into(),
+                updates: vec![format!("refs/heads/main {} refs/heads/main {}", "a".repeat(40), crate::approvals::prepush::ZERO)],
+            },
+            wait_secs: 20,
+        };
 
-        // 1. The session's hook asks: the control plane records request #1
-        //    for this task and answers "waiting for approval #1".
+        // 1. git's pre-push check of the session's push asks: the control
+        //    plane records request #1 for this task's session and answers
+        //    "waiting for approval #1".
         let a = state.handle_ask(&asker, push()).await;
         assert_eq!((a.outcome.as_str(), a.request), ("pending", Some(1)), "{a:?}");
         assert!(a.message.contains("waiting for approval #1"));
@@ -3341,7 +3362,7 @@ mod tests {
 
         // 4. The session runs the same push again: granted, once.
         let g = state.handle_ask(&asker, push()).await;
-        assert_eq!((g.outcome.as_str(), g.request), ("granted", Some(1)), "{g:?}");
+        assert_eq!(g.outcome.as_str(), "granted", "{g:?}");
         assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().state, "used");
 
         // 5. The final turn: the result keeps the earlier turn's failure,

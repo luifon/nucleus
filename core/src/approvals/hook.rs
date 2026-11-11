@@ -214,8 +214,11 @@ impl HookSettings {
 /// background request.
 ///
 /// A worker a node daemon runs (`Delivery::Task` on the node) records
-/// nothing here: the request goes to the control plane through the daemon
-/// (`super::remote`), with the delete guard's short wait.
+/// nothing here, and never sends a resolved identity to the daemon: the
+/// daemon resolves the raw call itself (`super::remote`). Its hook and
+/// delete requests take their own paths ([`pre_tool_use`],
+/// `super::request_delete`); an identity that reaches this function for
+/// such a caller is refused.
 pub async fn submit(
     workspace_root: &Path,
     cfg: &ApprovalsConfig,
@@ -225,15 +228,12 @@ pub async fn submit(
     ctx: &CallerContext,
 ) -> Result<Outcome> {
     if let Delivery::Task(_) = ctx.delivery {
-        let ask = super::remote::RemoteAsk::Action {
-            identity: identity.clone(),
-            manifest: manifest.map(<[String]>::to_vec),
-            carried,
-        };
-        return match super::remote::ask_daemon(workspace_root, &ask, super::remote::DELETE_WAIT).await {
-            Ok(a) => Ok(a.outcome()),
-            Err(e) => Ok(Outcome::Refused { request: None, reason: super::remote::unreachable_text(&e) }),
-        };
+        return Ok(Outcome::Refused {
+            request: None,
+            reason: "Refused (ADR-040): this session runs on a node, and its requests go to the control plane only \
+                     as the call itself, through the node daemon. The action was not run."
+                .into(),
+        });
     }
     submit_local(workspace_root, cfg, None, identity, manifest, carried, ctx).await
 }
@@ -544,7 +544,15 @@ async fn decide_attempt(workspace_root: &Path, hs: &HookSettings, identity: &Act
     if let Delivery::Task(_) = ctx.delivery {
         // A node's worker: the control plane records and decides it; its
         // answer carries the code-written text the session reads.
-        let ask = super::remote::RemoteAsk::Action { identity: identity.clone(), manifest: None, carried: None };
+        // The daemon resolves the call again itself; the hook sends only the
+        // call and the hash of its own resolution, so the files the hook
+        // pinned are the ones the operator approves.
+        let ask = super::remote::NodeAsk::Tool {
+            tool: identity.tool.clone(),
+            input: identity.input.clone(),
+            cwd: identity.cwd.clone(),
+            resolution: super::remote::resolution_hash(identity),
+        };
         return Ok(match super::remote::ask_daemon(workspace_root, &ask, super::remote::HOOK_WAIT).await {
             Ok(a) if a.outcome == "granted" => Reply::Pass,
             Ok(a) if a.message.trim().is_empty() => Reply::Deny("The control plane refused this action (ADR-040); it was not run.".into()),

@@ -287,13 +287,16 @@ pub async fn session_wait(workspace_root: &Path, session_id: &str, final_text: &
     pool.close().await;
     let Some(r) = row.filter(|r| r.session_id == session_id) else { return Ok(None) };
     let typing = matches!(r.notify.as_str(), "pending" | "sent");
+    // git's pre-push check refuses the Bash call that pushed: that call is
+    // the one the session runs again (review M2).
+    let tool = if r.tool == "git pre-push" { "Bash".to_string() } else { r.tool.clone() };
     let expired_by_clock = r.state == "pending"
         && r.expires_at.as_deref().is_some_and(|e| crate::timestamp::to_sortable(e) <= crate::timestamp::to_sortable(&crate::timestamp::now()));
     Ok(Some(match r.state.as_str() {
         "pending" if expired_by_clock => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
-        "pending" => SessionWait::Waiting { request: n, tool: r.tool.clone() },
+        "pending" => SessionWait::Waiting { request: n, tool: tool.clone() },
         "expired" => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
-        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting { request: n, tool: r.tool.clone() },
+        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting { request: n, tool },
         "used" => return Ok(None),
         other => SessionWait::Closed {
             request: n,
