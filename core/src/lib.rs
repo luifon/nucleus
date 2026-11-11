@@ -45,6 +45,7 @@ pub mod node;
 pub mod ntfy;
 pub mod proc_tree;
 pub mod runlog;
+pub mod sandbox;
 pub mod secret_filter;
 pub mod credential_scan;
 pub mod session_index;

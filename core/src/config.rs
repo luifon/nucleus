@@ -67,6 +67,11 @@ pub struct ClaudeConfig {
     pub binary: String,
     pub permission_mode: String,
     pub disallowed_tools: Vec<String>,
+    /// The write sandbox (ADR-041 layer 2), from `[sandbox]`: every
+    /// profile a session is spawned with renders its `--settings` from it.
+    /// Filled by [`Settings::load`]; the default is off, without lists.
+    #[serde(skip)]
+    pub sandbox: std::sync::Arc<crate::sandbox::Sandbox>,
 }
 
 #[derive(Debug, Clone)]
@@ -2556,6 +2561,8 @@ struct TomlConfig {
     nodes: NodesConfig,
     #[serde(default)]
     vault_sync: VaultSyncConfig,
+    #[serde(default)]
+    sandbox: crate::sandbox::SandboxConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -2667,10 +2674,20 @@ impl Settings {
         let generations = toml.generations;
         generations.validate(&identity.workspace_root)?;
 
+        // ADR-041 layer 2: the write lists of every session profile.
+        let mut claude = toml.claude;
+        claude.sandbox = std::sync::Arc::new(crate::sandbox::Sandbox::for_settings(
+            toml.sandbox,
+            &identity.workspace_root,
+            toml.obsidian.vault_dir(),
+            identity.tier2_dir.clone(),
+            &approvals,
+        )?);
+
         Ok(Settings {
             identity,
             public_urls,
-            claude: toml.claude,
+            claude,
             discord,
             whatsapp,
             ntfy: crate::ntfy::NtfyConfig::from_env(),

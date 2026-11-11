@@ -63,7 +63,7 @@ pub const WRITERS_LOCK: &str = "memory/writers.lock";
 /// Commands that run while the gate is closed: the generations commands
 /// (the rollback and its recovery), the checks of a build, and help.
 pub const EXEMPT: &[&str] =
-    &["generations", "rollback", "self-test", "schema-versions", "--version", "-V", "version", "-h", "--help", "help"];
+    &["generations", "rollback", "self-test", "schema-versions", "sandbox", "--version", "-V", "version", "-h", "--help", "help"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Gate {

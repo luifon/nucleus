@@ -14,6 +14,7 @@ pub mod events;
 pub mod node;
 pub mod work;
 pub mod secrets;
+pub mod sandbox;
 pub mod session_search;
 pub mod session_send;
 pub mod skills;

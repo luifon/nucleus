@@ -377,8 +377,8 @@ impl Protected {
         }
         let totp = super::totp::expand(&cfg.dashboard.totp_secret_file);
         no_read.push(totp.clone());
-        no_read.push(super::totp::sidecar(&totp, "used"));
-        no_read.push(super::totp::sidecar(&totp, "locked"));
+        no_read.extend(super::totp::SIDECARS.iter().map(|ext| super::totp::sidecar(&totp, ext)));
+        no_read.push(super::totp::temp_path(&totp));
         let both = |v: Vec<PathBuf>| -> Vec<PathBuf> {
             let mut out = Vec::new();
             for p in v {

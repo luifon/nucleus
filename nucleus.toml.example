@@ -649,3 +649,38 @@ git_bin = "git"
 # name = "homelab"
 # device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
 # primary = true
+
+# ADR-041 layer 2: the Claude Code write sandbox. Every Nucleus session is
+# started with `--settings` holding its profile's write lists (see
+# `nucleus sandbox show`). While `enabled` is false that is
+# {"sandbox":{"enabled":false}}. The operator's interactive sessions get the
+# `interactive` profile through tools/claude-wrapper.zsh after
+# tools/sandbox/install-sandbox-settings.sh has run; no write list goes into
+# the user settings file. Entries are absolute paths or `~/` paths; only a
+# trailing `/**` wildcard is allowed.
+[sandbox]
+enabled = false
+# Must stay true: false (commands run unsandboxed when the sandbox cannot
+# start) is refused.
+fail_if_unavailable = true
+# Nucleus sessions; must stay false: true (a blocked command may run outside
+# the sandbox) is refused.
+allow_unsandboxed_commands = false
+# The operator's interactive sessions (trial week: the retry stays).
+interactive_allow_unsandboxed_commands = true
+# The interactive and code profiles (defaults shown; Linux uses
+# ~/.cache/sccache for sccache). CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR,
+# SCCACHE_DIR and npm_config_cache from the environment are added.
+toolchain_write = ["~/.cargo", "~/.rustup", "~/.npm", "~/Library/Caches/Mozilla.sccache"]
+# The npm global prefix for the interactive profile (its lib/node_modules,
+# bin and share/man); a folder below the home folder, e.g. "~/.npm-global".
+# Empty: global installs are not part of the sandboxed workflow.
+npm_prefix = ""
+# Extra denyWrite entries for every profile.
+extra_deny = []
+
+[sandbox.extra_write]
+interactive = []
+utility = []
+agentic = []
+code = []

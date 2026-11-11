@@ -296,8 +296,9 @@ impl WorkerProfile {
 
     /// Tool patterns the profile refuses, on top of the Settings denylist
     /// and the worker denylist. A denylist is not isolation: a `code`
-    /// session can still write a script that opens a socket. OS sandboxing
-    /// is deferred (ADR-036); these refusals stop the ordinary paths.
+    /// session can still write a script that opens a socket. The OS write
+    /// sandbox is ADR-041 layer 2 ([`Self::write_profile`], off until
+    /// `[sandbox] enabled`); these refusals stop the ordinary paths.
     pub fn disallowed_tools(self) -> Vec<String> {
         match self {
             Self::Agentic => vec![],
@@ -330,6 +331,17 @@ impl WorkerProfile {
                 }
                 v
             }
+        }
+    }
+
+    /// The write sandbox lists of the profile (ADR-041 layer 2): an
+    /// agentic worker writes where skill fires do, a code worker only in
+    /// its clone and the build tool folders, a read-only worker has no Bash.
+    pub fn write_profile(self) -> crate::sandbox::WriteProfile {
+        match self {
+            Self::Agentic => crate::sandbox::WriteProfile::Agentic,
+            Self::ReadOnly => crate::sandbox::WriteProfile::NoBash,
+            Self::Code => crate::sandbox::WriteProfile::Code,
         }
     }
 
@@ -1531,7 +1543,9 @@ pub fn worker_profile_as(
     if let Some(n) = remote_node {
         p = p.env(crate::proc_tree::ENV_NODE_WORKER, n.to_string());
     }
-    p.state_root(workspace_root).extend_disallowed_tools(denied)
+    p.state_root(workspace_root)
+        .extend_disallowed_tools(denied)
+        .sandbox_profile(profile.write_profile())
 }
 
 /// Told to a worker that a node daemon runs for the control plane.
