@@ -366,6 +366,20 @@ max_runtime_hours = 12
 # [work.texts]
 # approve_hint = "Plan v{version} is ready. When it is right, tell me to approve it, …"
 
+# ADR-042 agent profiles. Engineers and area agents live in the private
+# registry .nucleus/agents/registry.toml (never in a tracked file); each
+# repository in [[work.repos]] gets an engineer without an entry there.
+# Every value is optional.
+# [agents]
+# knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
+# size_review_percent = 80      # a file at this share of its limit gets a size review
+# auto_after_accepts = 5        # automatic mode is proposed after N accepts in a row without edits
+# auto_daily_limit = 3          # automatic edits per target per day
+# auto_max_diff_chars = 2000    # largest change an automatic edit may make
+# claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose
+# codex_bin = "/opt/homebrew/bin/codex"   # the second review; launchd has no PATH (Rule 5)
+# reviewer_timeout_secs = 600
+
 # ADR-027 WhatsApp connection circuit breaker. Defaults are sane; every
 # value is optional. ladder_ms = reconnect backoff per consecutive quick
 # failure; open_threshold failures within window_ms open the circuit

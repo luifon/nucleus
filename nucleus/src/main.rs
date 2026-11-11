@@ -39,6 +39,7 @@ Operator tools:
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
+  engineers <sub>       per-repository engineers (list|add|resolve|show)
 
 Every command accepts --help.
 ";
@@ -73,7 +74,7 @@ async fn main() -> Result<()> {
     sub.extend(argv.into_iter().skip(1));
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills") {
+    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills" | "engineers") {
         nucleus_core::init_tracing_stderr();
     } else {
         nucleus_core::init_tracing();
@@ -109,6 +110,7 @@ async fn main() -> Result<()> {
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
+        "engineers" => nucleus_core::cmd::engineers::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

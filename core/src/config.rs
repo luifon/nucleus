@@ -30,6 +30,7 @@ pub struct Settings {
     pub backup: BackupConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
+    pub agents: AgentsConfig,
     pub ports: PortsConfig,
 }
 
@@ -978,6 +979,49 @@ impl Default for TasksConfig {
     }
 }
 
+/// Agent profiles, engineers, automatic edits and the track record
+/// (ADR-042, `[agents]`). Every number here is a limit code enforces.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// Largest knowledge file of one profile, in characters. A knowledge
+    /// suggestion whose result is longer is refused.
+    pub knowledge_max_chars: usize,
+    /// A knowledge file at or above this share of its limit (percent) gets
+    /// a size review before the monthly one.
+    pub size_review_percent: u32,
+    /// Automatic mode is proposed for a target after this many suggestions
+    /// in a row were accepted without an edit.
+    pub auto_after_accepts: u32,
+    /// Most automatic edits per target per local day.
+    pub auto_daily_limit: u32,
+    /// Largest change an automatic edit may make: the characters removed
+    /// plus the characters added, counted per changed line.
+    pub auto_max_diff_chars: usize,
+    /// Largest CLAUDE.md a `draft-pr` engineer may propose, in characters.
+    pub claude_md_max_chars: usize,
+    /// The Codex binary of the second review (`codex exec`). launchd has no
+    /// shell PATH (Rule 5); use an absolute path there.
+    pub codex_bin: String,
+    /// The second review is stopped after this many seconds.
+    pub reviewer_timeout_secs: u64,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            knowledge_max_chars: 12_000,
+            size_review_percent: 80,
+            auto_after_accepts: 5,
+            auto_daily_limit: 3,
+            auto_max_diff_chars: 2_000,
+            claude_md_max_chars: 8_000,
+            codex_bin: "codex".into(),
+            reviewer_timeout_secs: 600,
+        }
+    }
+}
+
 /// Work items and the issue pipeline (ADR-036). Off unless `enabled` and
 /// at least one repo is configured. The repos name the operator's projects,
 /// so they live in the untracked `nucleus.toml`; the committed example uses
@@ -1526,6 +1570,8 @@ struct TomlConfig {
     tasks: TasksConfig,
     #[serde(default)]
     work: WorkConfig,
+    #[serde(default)]
+    agents: AgentsConfig,
     ports: PortsConfig,
 }
 
@@ -1640,6 +1686,7 @@ impl Settings {
             backup,
             tasks: toml.tasks,
             work: toml.work,
+            agents: toml.agents,
             ports: toml.ports,
         })
     }

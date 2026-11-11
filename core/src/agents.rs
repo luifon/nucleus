@@ -14,6 +14,10 @@
 //! the session DBs and the run-log index. The registry describes the fixed
 //! set of agents, not their individual executions.
 
+pub mod private_git;
+pub mod profiles;
+pub mod repo_key;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -105,6 +109,15 @@ pub struct Agent {
     pub enabled: bool,
 }
 
+/// The repositories of the ADR-036 pipeline (`[[work.repos]]`), when it is
+/// enabled.
+pub fn pipeline_repos(settings: &crate::config::Settings) -> Vec<String> {
+    if !settings.work.enabled {
+        return vec![];
+    }
+    settings.work.repos.iter().map(|r| r.repo.clone()).collect()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -126,6 +139,11 @@ impl Agent {
 pub struct Registry {
     #[serde(default, rename = "agent")]
     pub agents: Vec<Agent>,
+    /// Every agent profile (ADR-042): the venue agents above, and the
+    /// engineers and areas of the private registry. Filled by
+    /// [`Registry::load_workspace`]; empty after [`Registry::load_from`].
+    #[serde(skip)]
+    pub profiles: Vec<profiles::Profile>,
 }
 
 impl Registry {
@@ -138,6 +156,30 @@ impl Registry {
             .with_context(|| format!("parsing agent registry {}", path.display()))?;
         registry.validate()?;
         Ok(registry)
+    }
+
+    /// Load `agents.toml` and the private registry under `.nucleus/` of
+    /// `workspace_root` into one list ([`Registry::profiles`]). Every
+    /// repository of `pipeline_repos` (`owner/name`, the ADR-036
+    /// `[[work.repos]]`) gets an engineer when no registry entry names it.
+    /// A missing private registry leaves only the venue agents and the
+    /// pipeline engineers.
+    pub fn load_workspace(workspace_root: &Path, pipeline_repos: &[String]) -> Result<Self> {
+        let mut registry = Self::load_from(workspace_root.join("agents.toml"))?;
+        registry.profiles = profiles::load(workspace_root, &registry, pipeline_repos)?;
+        Ok(registry)
+    }
+
+    /// [`Registry::load_workspace`] with the pipeline repositories of the
+    /// workspace's settings.
+    pub fn load_for_settings(settings: &crate::config::Settings) -> Result<Self> {
+        let ws = settings.workspace_root()?;
+        Self::load_workspace(&ws, &pipeline_repos(settings))
+    }
+
+    /// The profile named `name`.
+    pub fn profile(&self, name: &str) -> Option<&profiles::Profile> {
+        self.profiles.iter().find(|p| p.name == name)
     }
 
     /// Look up an agent by name.
