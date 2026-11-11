@@ -12,4 +12,5 @@ pub mod session_send;
 pub mod skills;
 pub mod usage;
 pub mod vault_search;
+pub mod vault_sync;
 pub mod tasks;

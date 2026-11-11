@@ -19,6 +19,9 @@
 //!   vocabulary, grouped by value.
 //! - **empty files** — 0-byte files, empty notes, canvases with no nodes.
 //! - **oversized** — notes over [`super::MAX_NOTE_BYTES`], skipped unread.
+//! - **sync conflicts** — Syncthing `.sync-conflict` copies the ADR-047
+//!   resolver left (it merges appends on the primary and reports the rest).
+//!   A conflict copy is listed only here: it is not analysed as a note.
 //!
 //! The fix (only with `apply`, recorded on its finding; see the "fixes"
 //! section for the checks it makes before it touches a file): move an
@@ -60,6 +63,7 @@ pub const KIND_FRONTMATTER: &str = "frontmatter";
 pub const KIND_UNKNOWN_SOURCE: &str = "unknown_source";
 pub const KIND_EMPTY_FILE: &str = "empty_file";
 pub const KIND_OVERSIZED: &str = "oversized";
+pub const KIND_SYNC_CONFLICT: &str = "sync_conflict";
 
 // ─── wire types ─────────────────────────────────────────────────────────────
 
@@ -102,6 +106,9 @@ pub struct CheckCounts {
     /// Notes over the size limit, not checked.
     #[ts(type = "number")]
     pub oversized: i64,
+    /// Syncthing conflict copies left in the vault (ADR-047).
+    #[ts(type = "number")]
+    pub sync_conflicts: i64,
     /// Fixes applied in this run.
     #[ts(type = "number")]
     pub fixed: i64,
@@ -244,6 +251,8 @@ struct Loaded {
     /// Paths that may appear in a finding (not excluded).
     reportable: Vec<String>,
     oversized: Vec<VaultFile>,
+    /// Syncthing conflict copies (ADR-047), not analysed as notes.
+    conflicts: Vec<VaultFile>,
     files_excluded: i64,
 }
 
@@ -258,10 +267,27 @@ fn load(vault: &Path, ex: &Exclusions) -> Result<Loaded> {
         targets: walk.excluded.clone(),
         reportable: Vec::new(),
         oversized: Vec::new(),
+        conflicts: Vec::new(),
         files_excluded: walk.excluded.len() as i64,
     };
     for f in walk.files.iter().cloned() {
         l.targets.push(f.rel.clone());
+        if super::sync::conflict::is_conflict_file(&f.rel) {
+            // A copy of a credential note stays unlisted like the note.
+            if f.is_markdown() && f.size <= super::MAX_NOTE_BYTES {
+                match root.read_note(&f.raw_rel) {
+                    Ok(Some(t)) if ex.content_excluded(&t) => {
+                        l.files_excluded += 1;
+                        continue;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => continue,
+                }
+            }
+            l.reportable.push(f.rel.clone());
+            l.conflicts.push(f);
+            continue;
+        }
         if !f.is_markdown() {
             l.reportable.push(f.rel.clone());
             if f.size == 0 || other_is_empty(root, &f) {
@@ -385,7 +411,7 @@ impl LinkIndex {
 pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Analysis> {
     let started = std::time::Instant::now();
     let started_at = crate::timestamp::now();
-    let Loaded { notes, empty_others, targets, reportable, oversized, files_excluded } = load(vault, ex)?;
+    let Loaded { notes, empty_others, targets, reportable, oversized, conflicts, files_excluded } = load(vault, ex)?;
     // Excluded paths resolve links, but only reportable paths name the
     // folder in a broken-link hint.
     let resolver = Resolver::new(&targets, &reportable);
@@ -400,6 +426,28 @@ pub fn analyze(vault: &Path, ex: &Exclusions, opts: &CheckOptions) -> Result<Ana
             &f.rel,
             format!("{} bytes, over the {} byte limit; not checked", f.size, super::MAX_NOTE_BYTES),
         ));
+    }
+
+    for f in &conflicts {
+        counts.sync_conflicts += 1;
+        let (note, detail) = match super::sync::conflict::parse_name(&f.rel) {
+            Some(c) => (
+                Some(c.original.clone()),
+                format!(
+                    "Syncthing conflict copy of {} (device {}, {}); not merged: compare it with the note, merge by hand, then delete the copy",
+                    c.original, c.device, c.stamp
+                ),
+            ),
+            None => (None, "Syncthing conflict copy; not merged".to_string()),
+        };
+        findings.push(Finding {
+            kind: KIND_SYNC_CONFLICT.into(),
+            path: Some(f.rel.clone()),
+            detail,
+            related: note.into_iter().collect(),
+            fixed: false,
+            fix_action: None,
+        });
     }
 
     // Broken links.
@@ -1241,6 +1289,13 @@ const MIGRATIONS: &[crate::migrate::Migration] = &[
             )",
         ),
     },
+    crate::migrate::Migration {
+        version: 3,
+        name: "adr047-sync-conflicts",
+        step: crate::migrate::Step::Sql(
+            "ALTER TABLE check_runs ADD COLUMN sync_conflicts INTEGER NOT NULL DEFAULT 0",
+        ),
+    },
 ];
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
@@ -1261,8 +1316,8 @@ pub async fn record(pool: &SqlitePool, r: &CheckReport) -> Result<i64> {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO check_runs (started_at, finished_at, trigger, applied, notes_scanned,
             files_excluded, duration_ms, duplicates, broken_links, orphans, stale_inbox,
-            missing_frontmatter, unknown_source, empty_files, fixed, oversized)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            missing_frontmatter, unknown_source, empty_files, fixed, oversized, sync_conflicts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          RETURNING id",
     )
     .bind(&r.started_at)
@@ -1281,6 +1336,7 @@ pub async fn record(pool: &SqlitePool, r: &CheckReport) -> Result<i64> {
     .bind(c.empty_files)
     .bind(c.fixed)
     .bind(c.oversized)
+    .bind(c.sync_conflicts)
     .fetch_one(&mut *tx)
     .await?;
     for f in &r.findings {
@@ -1316,7 +1372,7 @@ pub async fn record(pool: &SqlitePool, r: &CheckReport) -> Result<i64> {
 /// indexes past its cached column list and panics.
 const RUN_COLUMNS: &str = "id, started_at, finished_at, trigger, applied, notes_scanned, files_excluded,
     duration_ms, duplicates, broken_links, orphans, stale_inbox, missing_frontmatter, unknown_source,
-    empty_files, oversized, fixed";
+    empty_files, oversized, sync_conflicts, fixed";
 
 fn counts_from_row(r: &sqlx::sqlite::SqliteRow) -> CheckCounts {
     CheckCounts {
@@ -1328,6 +1384,7 @@ fn counts_from_row(r: &sqlx::sqlite::SqliteRow) -> CheckCounts {
         unknown_source: r.get("unknown_source"),
         empty_files: r.get("empty_files"),
         oversized: r.get("oversized"),
+        sync_conflicts: r.get("sync_conflicts"),
         fixed: r.get("fixed"),
     }
 }
@@ -1458,6 +1515,7 @@ pub fn counts_of(findings: &[Finding]) -> CheckCounts {
             KIND_UNKNOWN_SOURCE => c.unknown_source += f.related.len() as i64,
             KIND_EMPTY_FILE => c.empty_files += 1,
             KIND_OVERSIZED => c.oversized += 1,
+            KIND_SYNC_CONFLICT => c.sync_conflicts += 1,
             _ => {}
         }
         if f.fixed {
@@ -1566,6 +1624,7 @@ pub fn summary_line(c: &CheckCounts, link: Option<&str>) -> String {
         (c.unknown_source, "unknown source", "unknown sources"),
         (c.empty_files, "empty file", "empty files"),
         (c.oversized, "oversized note", "oversized notes"),
+        (c.sync_conflicts, "sync conflict", "sync conflicts"),
         (c.fixed, "fixed", "fixed"),
     ]
     .iter()
@@ -1915,6 +1974,41 @@ mod tests {
         assert_eq!(r.counts.oversized, 1);
         assert_eq!(r.notes_scanned, 0);
         assert_eq!(of(&r, KIND_OVERSIZED)[0].path.as_deref(), Some("0-Inbox/huge.md"));
+    }
+
+    /// ADR-047: a Syncthing conflict copy the resolver left is listed as a
+    /// `sync_conflict` naming its note, and is not analysed as a note (no
+    /// duplicate, orphan or frontmatter findings); a copy of a credential
+    /// note is not listed.
+    #[test]
+    fn sync_conflict_copies_are_listed_not_analysed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        let f = "---\ncreated: 2026-11-11\nsource: manual\n---\n";
+        write(vault, "3-Projects/Alpha/plan.md", &format!("{f}# Plan\n\nship on monday\n"));
+        write(
+            vault,
+            "3-Projects/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md",
+            "# Plan\n\nship on thursday\n",
+        );
+        write(vault, "4-Areas/Box/setup.sync-conflict-20261111-101800-HOMELAB.md", "Password: hunter2hunter2\n");
+        let r = run(vault, &ex(), &opts(false)).unwrap();
+        let c = of(&r, KIND_SYNC_CONFLICT);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].path.as_deref(), Some("3-Projects/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md"));
+        assert_eq!(c[0].related, vec!["3-Projects/Alpha/plan.md"]);
+        assert!(c[0].detail.contains("HOMELAB"));
+        assert_eq!(r.counts.sync_conflicts, 1);
+        assert_eq!(counts_of(&r.findings).sync_conflicts, 1);
+        assert_eq!(r.notes_scanned, 1);
+        for f in &r.findings {
+            if f.kind != KIND_SYNC_CONFLICT {
+                assert!(!f.path.as_deref().unwrap_or("").contains("sync-conflict"), "{f:?}");
+                assert!(!f.related.iter().any(|p| p.contains("sync-conflict")), "{f:?}");
+            }
+        }
+        assert!(!r.findings.iter().any(|f| f.path.as_deref().is_some_and(|p| p.contains("Box"))));
+        assert!(summary_line(&r.counts, None).contains("1 sync conflict"));
     }
 
     /// A missing or empty `created:` is reported (apart: `missing:` and

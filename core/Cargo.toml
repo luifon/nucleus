@@ -44,3 +44,5 @@ tempfile = "3"
 axum = { workspace = true }
 ring = "0.17"
 base64 = "0.22"
+# ADR-047 vault sync: the history schedule (the same cron crate as reminders).
+croner = "3"

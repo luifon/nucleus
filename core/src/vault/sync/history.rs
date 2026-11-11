@@ -1,0 +1,316 @@
+//! The primary's git history of the vault (ADR-047 §5).
+//!
+//! Every machine in the sync can change or delete shared notes, and
+//! Syncthing applies such a change everywhere. The primary commits the
+//! vault to a local git repository on a schedule (`[vault_sync]
+//! history_cron`, default hourly) so any change from any machine can be
+//! found and reverted. This is a history, not the sync method.
+//!
+//! - The git directory lives outside the vault (`history_git_dir`, default
+//!   `memory/vault_history.git`), so nothing of it syncs and Obsidian never
+//!   sees it. The vault is its work tree.
+//! - git runs from a canonical path pinned by SHA-256 for the run
+//!   ([`crate::work::tools::Pin`]), with no global or system config, hooks
+//!   off, no prompt, and a cleared environment.
+//! - Credential notes stay out: the floor patterns and the content-flagged
+//!   notes of [`super::stignore::collect`] are written to the repository's
+//!   `info/exclude` before every commit, and a tracked note that became a
+//!   credential note is removed from the index (its earlier commits keep
+//!   it; the notes say how to purge). Syncthing's own files and conflict
+//!   copies are not committed.
+//!
+//! Restore a note: `git --git-dir <dir> --work-tree <vault> log -- <path>`,
+//! then `git … checkout <commit> -- <path>` (or `<commit>^` for a deleted
+//! note).
+
+use super::stignore::Excluded;
+use crate::work::tools::{resolve_bin, Pin};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+/// Commit identity: code-owned, names no person.
+const AUTHOR_NAME: &str = "Nucleus vault history";
+const AUTHOR_EMAIL: &str = "nucleus-vault-history";
+
+/// Always kept out of the history: Syncthing's files, conflict copies (the
+/// resolver merges or reports them), and this module's temporary files.
+const STATIC_EXCLUDES: &[&str] = &[
+    ".stfolder",
+    ".stversions/",
+    ".stignore",
+    ".stignore.nucleus-*",
+    ".syncthing.*",
+    "~syncthing~*",
+    "*.sync-conflict-*",
+];
+
+pub struct History {
+    git: Pin,
+    git_dir: PathBuf,
+    vault: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Unchanged,
+    Committed { commit: String, files: usize },
+}
+
+impl History {
+    /// Pin git and name the repository. `git_dir` relative to the
+    /// workspace root.
+    pub fn new(git_bin: &str, workspace_root: &Path, git_dir: &str, vault: &Path) -> Result<Self> {
+        let git = Pin::new(&resolve_bin(git_bin)?)?;
+        let git_dir = if Path::new(git_dir).is_absolute() {
+            PathBuf::from(git_dir)
+        } else {
+            workspace_root.join(git_dir)
+        };
+        let vault = vault.canonicalize().with_context(|| format!("vault {}", vault.display()))?;
+        if git_dir.starts_with(&vault) {
+            bail!("[vault_sync] history_git_dir must be outside the vault (it would sync)");
+        }
+        Ok(Self { git, git_dir, vault })
+    }
+
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    async fn git(&self, args: &[&str]) -> Result<std::process::Output> {
+        let mut cmd = self.git.command()?;
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.git_dir)
+            .env("LC_ALL", "C")
+            .env("GIT_DIR", &self.git_dir)
+            .env("GIT_WORK_TREE", &self.vault)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false"])
+            .args(args)
+            .current_dir(&self.vault)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = cmd.output().await.context("running git")?;
+        Ok(out)
+    }
+
+    async fn git_ok(&self, args: &[&str]) -> Result<String> {
+        let out = self.git(args).await?;
+        if !out.status.success() {
+            bail!("git {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Create the repository on first use.
+    pub async fn ensure_init(&self) -> Result<()> {
+        if self.git_dir.join("HEAD").is_file() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.git_dir)?;
+        self.git_ok(&["init", "-q"]).await?;
+        for (k, v) in [
+            ("user.name", AUTHOR_NAME),
+            ("user.email", AUTHOR_EMAIL),
+            ("core.ignorecase", "true"),
+            ("core.precomposeunicode", "true"),
+            ("commit.gpgsign", "false"),
+        ] {
+            self.git_ok(&["config", k, v]).await?;
+        }
+        Ok(())
+    }
+
+    /// Write `info/exclude` from the credential list.
+    fn write_excludes(&self, ex: &Excluded) -> Result<()> {
+        let mut s = String::from("# generated by nucleus vault-sync (ADR-047); replaced before every commit\n");
+        for p in STATIC_EXCLUDES {
+            s.push_str(p);
+            s.push('\n');
+        }
+        for g in &ex.globs {
+            s.push_str(g);
+            s.push('\n');
+        }
+        for n in &ex.notes {
+            s.push('/');
+            s.push_str(&gitignore_escape(n));
+            s.push('\n');
+        }
+        let info = self.git_dir.join("info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::write(info.join("exclude"), s)?;
+        Ok(())
+    }
+
+    /// Commit the vault as it is now. `Unchanged` when nothing differs from
+    /// the last commit.
+    pub async fn commit(&self, ex: &Excluded, message: &str) -> Result<CommitOutcome> {
+        self.ensure_init().await?;
+        self.write_excludes(ex)?;
+        self.git_ok(&["add", "-A"]).await?;
+        // A tracked note that is now excluded leaves the index.
+        let ignored = self.git_ok(&["ls-files", "-z", "-c", "-i", "--exclude-standard"]).await?;
+        let ignored: Vec<&str> = ignored.split('\0').filter(|s| !s.is_empty()).collect();
+        for chunk in ignored.chunks(200) {
+            let mut args = vec!["rm", "--cached", "-q", "--"];
+            args.extend(chunk.iter().copied());
+            self.git_ok(&args).await?;
+        }
+        let names = self.git_ok(&["diff", "--cached", "--name-only", "-z"]).await?;
+        let files = names.split('\0').filter(|s| !s.is_empty()).count();
+        if files == 0 {
+            return Ok(CommitOutcome::Unchanged);
+        }
+        self.git_ok(&["commit", "-q", "--no-verify", "-m", message]).await?;
+        let commit = self.git_ok(&["rev-parse", "HEAD"]).await?.trim().to_string();
+        Ok(CommitOutcome::Committed { commit, files })
+    }
+
+    /// Commits that touched `rel`, newest first (at most `limit`).
+    pub async fn commits_of(&self, rel: &str, limit: usize) -> Result<Vec<String>> {
+        if !self.git_dir.join("HEAD").is_file() {
+            return Ok(Vec::new());
+        }
+        let n = format!("-n{limit}");
+        let out = self.git(&["log", "--format=%H", &n, "--", rel]).await?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
+    }
+
+    /// The text of `rel` at `commit`, when it existed there and is UTF-8.
+    pub async fn show(&self, commit: &str, rel: &str) -> Result<Option<String>> {
+        let spec = format!("{commit}:{rel}");
+        let out = self.git(&["show", &spec]).await?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(out.stdout).ok())
+    }
+}
+
+fn gitignore_escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '!' | '#') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    // Trailing spaces are ignored by git unless escaped.
+    if out.ends_with(' ') {
+        out.pop();
+        out.push_str("\\ ");
+    }
+    out
+}
+
+/// Whether the history is due: the first match of `cron` after `last`
+/// (in `NUCLEUS_TZ`) is at or before `now`. No `last`: due now (the first
+/// snapshot).
+pub fn due(cron: &str, last: Option<chrono::DateTime<chrono::Utc>>, now: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+    let Some(last) = last else { return Ok(true) };
+    Ok(next_match(cron, last)? <= now)
+}
+
+pub fn next_match(cron: &str, after: chrono::DateTime<chrono::Utc>) -> Result<chrono::DateTime<chrono::Utc>> {
+    use std::str::FromStr;
+    let parsed = croner::Cron::from_str(cron).map_err(|e| anyhow::anyhow!("[vault_sync] history_cron {cron:?}: {e}"))?;
+    let tz = tz();
+    let next = parsed
+        .find_next_occurrence(&after.with_timezone(&tz), false)
+        .map_err(|e| anyhow::anyhow!("[vault_sync] history_cron {cron:?} has no future match: {e}"))?;
+    Ok(next.with_timezone(&chrono::Utc))
+}
+
+fn tz() -> chrono_tz::Tz {
+    for c in [std::env::var("NUCLEUS_TZ").ok(), std::env::var("TZ").ok()].into_iter().flatten() {
+        if let Ok(tz) = c.parse::<chrono_tz::Tz>() {
+            return tz;
+        }
+    }
+    chrono_tz::UTC
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn excluded(vault: &Path) -> Excluded {
+        super::super::stignore::collect(vault, "").unwrap()
+    }
+
+    #[tokio::test]
+    async fn commits_changes_and_deletions_restorably_without_credentials() {
+        let ws = tempfile::tempdir().unwrap();
+        let v = tempfile::tempdir().unwrap();
+        write(v.path(), "2-Daily-Notes/2026-11-11.md", "# day\n\nfirst\n");
+        write(v.path(), "3-Projects/Alpha/plan.md", "# plan\n");
+        write(v.path(), "4-Areas/Wifi/router.md", "Password: s3cr3tvalue99\n");
+        write(v.path(), "5-Resources/api-key notes.md", "named\n");
+        write(v.path(), "3-Projects/Alpha/plan.sync-conflict-20261111-101500-ABCDEFG.md", "x\n");
+        write(v.path(), ".stfolder/marker", "");
+        let h = History::new("git", ws.path(), "memory/vault_history.git", v.path()).unwrap();
+        let first = h.commit(&excluded(v.path()), "vault history").await.unwrap();
+        let CommitOutcome::Committed { files, .. } = first else { panic!("{first:?}") };
+        assert_eq!(files, 2, "only the two ordinary notes");
+        assert_eq!(h.commit(&excluded(v.path()), "vault history").await.unwrap(), CommitOutcome::Unchanged);
+
+        // A change and a deletion on "another machine" (synced in).
+        write(v.path(), "2-Daily-Notes/2026-11-11.md", "# day\n\nfirst\nsecond\n");
+        std::fs::remove_file(v.path().join("3-Projects/Alpha/plan.md")).unwrap();
+        let CommitOutcome::Committed { commit, files } = h.commit(&excluded(v.path()), "vault history").await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(files, 2);
+        let log = h.commits_of("3-Projects/Alpha/plan.md", 10).await.unwrap();
+        assert_eq!(log.len(), 2, "added, then deleted");
+        assert_eq!(log[0], commit);
+        // Restorable from the commit before the deletion.
+        assert_eq!(h.show(&log[1], "3-Projects/Alpha/plan.md").await.unwrap().as_deref(), Some("# plan\n"));
+        assert_eq!(h.show(&commit, "3-Projects/Alpha/plan.md").await.unwrap(), None);
+
+        // A tracked note that becomes a credential note leaves the index.
+        write(v.path(), "2-Daily-Notes/2026-11-11.md", "# day\n\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n");
+        let out = h.commit(&excluded(v.path()), "vault history").await.unwrap();
+        assert!(matches!(out, CommitOutcome::Committed { .. }));
+        let head = h.git_ok(&["ls-files"]).await.unwrap();
+        assert!(!head.contains("2026-11-11.md"), "{head}");
+        assert!(h.git_dir().starts_with(ws.path()));
+    }
+
+    #[test]
+    fn refuses_a_git_dir_inside_the_vault() {
+        let v = tempfile::tempdir().unwrap();
+        let abs = v.path().canonicalize().unwrap().join(".history");
+        assert!(History::new("git", v.path(), abs.to_str().unwrap(), v.path()).is_err());
+    }
+
+    #[test]
+    fn escapes_gitignore_specials() {
+        assert_eq!(gitignore_escape("a [b]!#*.md"), "a \\[b\\]\\!\\#\\*.md");
+        assert_eq!(gitignore_escape("x "), "x\\ ");
+    }
+
+    #[test]
+    fn schedule() {
+        let t = |h, m| chrono::Utc.with_ymd_and_hms(2026, 11, 11, h, m, 0).unwrap();
+        assert!(due("0 * * * *", None, t(10, 5)).unwrap(), "first snapshot at once");
+        assert!(!due("0 * * * *", Some(t(10, 5)), t(10, 59)).unwrap());
+        assert!(due("0 * * * *", Some(t(10, 5)), t(11, 0)).unwrap());
+        assert!(due("bad", Some(t(10, 5)), t(11, 0)).is_err());
+    }
+}

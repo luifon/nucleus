@@ -30,6 +30,7 @@ Services (run by launchd):
   news-fetcher          feed pull + profile ranking → widget feed
   dashboard             web dashboard + API
   node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)
+  vault-sync <sub>      the vault on every node (run|gate|status|resolve|conflicts|stignore|commit)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -111,6 +112,7 @@ async fn main() -> Result<()> {
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
         "node" => nucleus_core::cmd::node::run(sub).await,
+        "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

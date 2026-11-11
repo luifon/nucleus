@@ -51,6 +51,7 @@ function run(id: number, broken: number): CheckRunSummary {
     unknown_source: 0,
     empty_files: 0,
     oversized: 0,
+    sync_conflicts: 0,
     fixed: 0,
   };
   return { id, started_at: "2026-01-01T00:00:00.000Z", trigger: "scheduled", applied: false, notes_scanned: 1, duration_ms: 1, counts };
@@ -75,6 +76,7 @@ describe("COUNT_COLUMNS", () => {
       unknown_source: 0,
       empty_files: 0,
       oversized: 0,
+      sync_conflicts: 0,
       fixed: 0,
     };
     expect(COUNT_COLUMNS.map((c) => c.key).sort()).toEqual(Object.keys(counts).sort());
