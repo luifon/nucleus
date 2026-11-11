@@ -39,7 +39,7 @@ Operator tools:
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
-  approvals <sub>       "ask me first" approvals (hook|list|show|allow|deny|rules|tick|…)
+  approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
 
 Every command accepts --help.
 ";

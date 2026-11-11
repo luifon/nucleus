@@ -144,8 +144,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                         "Approval needed (ADR-040): request #{request}, {identity_what}. {} End your turn now with \
                          exactly: {}",
                         match ctx.route {
-                            approvals::Route::Chat => "The operator answers in this chat with \"allow #N\" or \"deny #N\".",
-                            approvals::Route::Background => "The operator was asked on WhatsApp and on the dashboard.",
+                            approvals::Route::Chat => format!(
+                                "The operator answers in this chat with \"allow #{request}\" or \"deny #{request}\"."
+                            ),
+                            approvals::Route::Background => "The operator was asked on WhatsApp and on the dashboard.".to_string(),
                         },
                         approvals::waiting_line(*request)
                     );
