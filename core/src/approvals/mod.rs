@@ -45,6 +45,7 @@ pub mod hook;
 pub mod identity;
 pub mod resolve;
 pub mod prepush;
+pub mod remote;
 pub mod route;
 pub mod seal;
 pub mod shell;
@@ -114,6 +115,11 @@ pub enum Delivery {
     /// The operator's WhatsApp DM chat session: through the bot's inbox
     /// (the turn engine owns that window, ADR-033).
     WhatsappDm,
+    /// A worker session a node daemon runs for task `<id>` (ADR-047): the
+    /// task's own worker on the control plane types the message through the
+    /// daemon's signed channel ([`remote`]). On the node, the hook of such a
+    /// session sends its requests to the daemon instead of a store.
+    Task(String),
     /// Nowhere Nucleus can type into (an interactive session outside tmux).
     None,
 }
@@ -124,6 +130,7 @@ impl Delivery {
             Delivery::Pane(p, None) => Some(format!("pane:{p}")),
             Delivery::Pane(p, Some(sock)) => Some(format!("pane:{p}|{sock}")),
             Delivery::WhatsappDm => Some("whatsapp-dm".into()),
+            Delivery::Task(id) => Some(format!("task:{id}")),
             Delivery::None => None,
         }
     }
@@ -131,6 +138,7 @@ impl Delivery {
     pub fn from_column(s: Option<&str>) -> Delivery {
         match s {
             Some("whatsapp-dm") => Delivery::WhatsappDm,
+            Some(t) if t.strip_prefix("task:").is_some_and(crate::node::is_task_id) => Delivery::Task(t[5..].to_string()),
             Some(p) => match p.strip_prefix("pane:") {
                 Some(p) if !p.is_empty() => match p.split_once('|') {
                     Some((pane, sock)) => Delivery::Pane(pane.to_string(), Some(sock.to_string()).filter(|s| !s.is_empty())),
@@ -145,7 +153,7 @@ impl Delivery {
 
 /// What the delete guard (or any other in-process caller) sends for a delete
 /// escalation (ADR-041 §1.5).
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct DeleteRequest {
     /// The Bash command, without the guard's token comment.
     pub command: String,
@@ -171,6 +179,22 @@ pub async fn request_delete(
     req: &DeleteRequest,
     ctx: &hook::CallerContext,
 ) -> Result<Outcome> {
+    // A worker a node daemon runs (ADR-047): the daemon builds the identity
+    // from this request itself and the control plane decides it.
+    if let Delivery::Task(_) = ctx.delivery {
+        let ask = remote::NodeAsk::Delete { request: req.clone() };
+        return Ok(match remote::ask_daemon(workspace_root, &ask, remote::DELETE_WAIT).await {
+            Ok(a) => a.outcome(),
+            Err(e) => Outcome::Refused { request: None, reason: remote::unreachable_text(&e) },
+        });
+    }
+    let (identity, manifest) = delete_identity(req, &ctx.agent, ctx.automation.clone());
+    hook::submit(workspace_root, cfg, &identity, Some(&manifest), req.request, ctx).await
+}
+
+/// The identity and the sorted manifest of a delete request: the one
+/// builder of the local path and of a node daemon (`remote`).
+pub fn delete_identity(req: &DeleteRequest, agent: &str, automation: Option<String>) -> (ActionIdentity, Vec<String>) {
     let mut manifest = req.manifest.clone();
     manifest.sort();
     manifest.dedup();
@@ -182,11 +206,11 @@ pub async fn request_delete(
         payload: Vec::new(),
         cwd: req.cwd.clone(),
         session_id: req.session_id.clone().unwrap_or_default(),
-        agent: ctx.agent.clone(),
+        agent: agent.to_string(),
         site: None,
         fields_hash: None,
         notes: req.reasons.clone(),
-        automation: ctx.automation.clone(),
+        automation,
     };
-    hook::submit(workspace_root, cfg, &identity, Some(&manifest), req.request, ctx).await
+    (identity, manifest)
 }

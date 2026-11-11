@@ -67,6 +67,10 @@ pub const SESSION_AGENT: &str = "agent";
 /// (`reminder:<id>`), set at spawn; saved approval rules bind to it
 /// (ADR-040 §3, review M5).
 pub const ENV_AUTOMATION: &str = "NUCLEUS_AUTOMATION";
+/// Set by a node daemon (ADR-047) on the worker sessions it runs for a
+/// control plane: the node's name. Its approval requests go to the control
+/// plane through the daemon, never to this machine's store (ADR-040).
+pub const ENV_NODE_WORKER: &str = "NUCLEUS_NODE_WORKER";
 
 /// The variables that identify a Nucleus session. A process Nucleus starts
 /// outside a session (the detached task worker, a tmux server) must not
@@ -78,6 +82,7 @@ pub const SESSION_VARS: &[&str] = &[
     crate::caller::ENV_TASK_WORKER,
     crate::caller::ENV_CLAUDE_SESSION,
     ENV_AUTOMATION,
+    ENV_NODE_WORKER,
 ];
 
 /// One process of the tree, as the classifier needs it.
@@ -127,6 +132,9 @@ pub struct NucleusSession {
     pub session_id: Option<String>,
     /// [`ENV_AUTOMATION`] of the session's start environment.
     pub automation: Option<String>,
+    /// [`ENV_NODE_WORKER`] of the session's start environment: the node
+    /// daemon that runs this worker for a control plane.
+    pub node: Option<String>,
 }
 
 impl NucleusSession {
@@ -174,6 +182,7 @@ fn nucleus_of(node: &Node, env: &BTreeMap<String, String>) -> Option<NucleusSess
         worker: nonempty(env, crate::caller::ENV_TASK_WORKER),
         session_id: node.session_id.clone(),
         automation: nonempty(env, ENV_AUTOMATION),
+        node: nonempty(env, ENV_NODE_WORKER),
     })
 }
 
@@ -537,6 +546,11 @@ fn snapshot_of(pid: i32) -> Snapshot {
 /// The origin of the calling process.
 pub fn origin() -> Origin {
     classify(&snapshot())
+}
+
+/// The origin of another process of this user (a socket peer).
+pub fn origin_of(pid: i32) -> Origin {
+    classify(&snapshot_of(pid))
 }
 
 #[cfg(test)]

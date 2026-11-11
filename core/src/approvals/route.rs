@@ -152,6 +152,9 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &ApprovalsCo
             wa.close().await;
             res
         }
+        // A node's worker session: its task's worker types the message
+        // through the daemon (`super::remote::due_messages`).
+        super::Delivery::Task(_) => Err(anyhow::anyhow!("the session runs on a node; its task's worker types the message")),
         super::Delivery::None => Err(anyhow::anyhow!("the session has no place Nucleus can type into")),
     };
     match result {
@@ -220,6 +223,17 @@ pub async fn tick(workspace_root: &Path, cfg: &ApprovalsConfig, public_url: Opti
         }
     }
     for req in store::due_notifications(&pool).await? {
+        if let super::Delivery::Task(task) = req.delivery() {
+            // The task's own worker types it through the node (ADR-047);
+            // once that worker is gone, nobody can.
+            if task_running(workspace_root, &task).await {
+                continue;
+            }
+            if let Err(e) = store::mark_notified(&pool, req.id, Some("the task's worker is not running")).await {
+                r.errors.push(format!("#{} decision message: {e:#}", req.id));
+            }
+            continue;
+        }
         match deliver(workspace_root, &pool, cfg, &req).await {
             Ok(()) => r.delivered.push(req.id),
             Err(e) => r.errors.push(format!("#{} decision message: {e:#}", req.id)),
@@ -227,6 +241,19 @@ pub async fn tick(workspace_root: &Path, cfg: &ApprovalsConfig, public_url: Opti
     }
     pool.close().await;
     Ok(r)
+}
+
+/// Whether task `id` is running (its worker is the one that types into its
+/// remote session).
+async fn task_running(workspace_root: &Path, id: &str) -> bool {
+    if !workspace_root.join("memory/tasks.db").exists() {
+        return false;
+    }
+    let Ok(pool) = crate::tasks::open_read_only(workspace_root).await else { return false };
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1").bind(id).fetch_optional(&pool).await.ok().flatten();
+    pool.close().await;
+    status.as_deref() == Some("running")
 }
 
 /// What a session that ended its turn with "waiting for approval #N" is
@@ -260,13 +287,16 @@ pub async fn session_wait(workspace_root: &Path, session_id: &str, final_text: &
     pool.close().await;
     let Some(r) = row.filter(|r| r.session_id == session_id) else { return Ok(None) };
     let typing = matches!(r.notify.as_str(), "pending" | "sent");
+    // git's pre-push check refuses the Bash call that pushed: that call is
+    // the one the session runs again (review M2).
+    let tool = if r.tool == "git pre-push" { "Bash".to_string() } else { r.tool.clone() };
     let expired_by_clock = r.state == "pending"
         && r.expires_at.as_deref().is_some_and(|e| crate::timestamp::to_sortable(e) <= crate::timestamp::to_sortable(&crate::timestamp::now()));
     Ok(Some(match r.state.as_str() {
         "pending" if expired_by_clock => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
-        "pending" => SessionWait::Waiting { request: n, tool: r.tool.clone() },
+        "pending" => SessionWait::Waiting { request: n, tool: tool.clone() },
         "expired" => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
-        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting { request: n, tool: r.tool.clone() },
+        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting { request: n, tool },
         "used" => return Ok(None),
         other => SessionWait::Closed {
             request: n,

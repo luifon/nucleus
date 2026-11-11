@@ -67,18 +67,43 @@ pub fn target_note(url: &str, sha: &str, remote_ref: &str) -> String {
 /// A deleted ref's local sha.
 pub const ZERO: &str = "0000000000000000000000000000000000000000";
 
-fn targets_of(identity_json: &str) -> Vec<(String, String, String)> {
-    let v: serde_json::Value = serde_json::from_str(identity_json).unwrap_or_default();
-    v["notes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| {
-            let rest = n.as_str()?.strip_prefix("push-target ")?;
-            let mut f = rest.split(' ');
-            Some((f.next()?.to_string(), f.next()?.to_string(), f.next()?.to_string()))
+fn note_targets(notes: &[String]) -> Option<Vec<(String, String, String)>> {
+    notes
+        .iter()
+        .filter(|n| n.starts_with("push-target "))
+        .map(|n| {
+            let mut f = n["push-target ".len()..].split(' ');
+            let t = (f.next()?.to_string(), f.next()?.to_string(), f.next()?.to_string());
+            f.next().is_none().then_some(t)
         })
         .collect()
+}
+
+/// Whether a push identity's `push-target` notes come from the same
+/// resolution the operator is shown (review H1): every target's URL is the
+/// one `url` destination, its ref is a `ref` destination, and its commit
+/// is the payload of that ref. A note that says anything else is not the
+/// resolver's, and the identity is refused or never matched.
+pub fn targets_consistent(identity: &ActionIdentity) -> bool {
+    let Some(targets) = note_targets(&identity.notes) else { return false };
+    let urls: Vec<&str> = identity.destinations.iter().filter_map(|d| d.strip_prefix("url ")).collect();
+    targets.iter().all(|(url, sha, r)| {
+        urls.len() == 1
+            && urls[0] == url
+            && identity.destinations.iter().any(|d| d.strip_prefix("ref ") == Some(r.as_str()))
+            && identity.payload.iter().any(|p| p.label.strip_prefix("ref ") == Some(r.as_str()) && &p.sha256 == sha)
+    })
+}
+
+/// The approved targets of a used push row, `[]` unless its notes are
+/// consistent with its destinations ([`targets_consistent`]).
+fn targets_of(identity_json: &str) -> Vec<(String, String, String)> {
+    let Ok(identity) = serde_json::from_str::<ActionIdentity>(identity_json) else { return Vec::new() };
+    if !targets_consistent(&identity) {
+        tracing::warn!("approvals: a used push request's targets do not match its destinations; not claimed");
+        return Vec::new();
+    }
+    note_targets(&identity.notes).unwrap_or_default()
 }
 
 /// Whether the approved targets cover every update to `url`.
@@ -114,10 +139,62 @@ pub async fn check(
     if !cfg.enabled || terminal || updates.is_empty() {
         return Ok(Verdict::Pass);
     }
+    // A worker a node daemon runs (ADR-047): the control plane decides,
+    // against its own store (`super::remote`), for the session the daemon
+    // identifies.
+    if let super::Delivery::Task(_) = ctx.delivery {
+        let ask = super::remote::NodeAsk::PrePush {
+            remote: remote.to_string(),
+            url: url.to_string(),
+            repo: repo.to_string_lossy().to_string(),
+            updates: updates.iter().map(|u| format!("{} {} {} {}", u.local_ref, u.local_sha, u.remote_ref, u.remote_sha)).collect(),
+        };
+        return Ok(match super::remote::ask_daemon(workspace_root, &ask, super::remote::HOOK_WAIT).await {
+            Ok(a) if a.outcome == "granted" => Verdict::Pass,
+            Ok(a) => Verdict::Refuse(if a.message.trim().is_empty() { "Approvals (ADR-040): the control plane refused this push.".into() } else { a.message }),
+            Err(e) => Verdict::Refuse(super::remote::unreachable_text(&e)),
+        });
+    }
+    let at = Pushing { session: ctx.tree_session.as_deref(), node: None };
+    check_local(workspace_root, cfg, ctx, repo, remote, url, updates, at).await
+}
+
+/// Who pushes, as [`check_local`] binds it (review M1, M2, L5).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pushing<'a> {
+    /// The session the push runs in: the process tree's on this machine,
+    /// the task's recorded session for a node's worker. A request records
+    /// it (the worker waits on it), and only a grant of this session's hook
+    /// covers the push. `None`: a caller whose tree names no session; it
+    /// claims only grants recorded without one.
+    pub session: Option<&'a str>,
+    /// The node a remote task's push runs on (the control plane decides it
+    /// for that node's worker); its note is part of the request.
+    pub node: Option<&'a str>,
+}
+
+/// [`check`] against this machine's store.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_local(
+    workspace_root: &Path,
+    cfg: &ApprovalsConfig,
+    ctx: &CallerContext,
+    repo: &Path,
+    remote: &str,
+    url: &str,
+    updates: &[Update],
+    at: Pushing<'_>,
+) -> Result<Verdict> {
+    if updates.is_empty() {
+        return Ok(Verdict::Refuse("Approvals (ADR-040): git reported no ref update; the push was stopped.".into()));
+    }
+    let session = at.session.unwrap_or("");
     let ep = epoch::current(workspace_root)?;
     let pool = store::open(workspace_root).await?;
-    // An approval the PreToolUse hook used for exactly this push.
-    if let Some(n) = store::claim_prepush(&pool, &ep.token, cfg, |identity_json| covers(&targets_of(identity_json), url, updates)).await? {
+    // An approval this session's PreToolUse hook used for exactly this push.
+    if let Some(n) =
+        store::claim_prepush(&pool, &ep.token, cfg, session, |identity_json| covers(&targets_of(identity_json), url, updates)).await?
+    {
         pool.close().await;
         tracing::info!(request = n, "approvals: pre-push matched the approved push");
         return Ok(Verdict::Pass);
@@ -125,6 +202,9 @@ pub async fn check(
     // Otherwise this check asks for exactly these updates.
     let mut notes: Vec<String> = updates.iter().map(|u| target_note(url, &u.local_sha, &u.remote_ref)).collect();
     notes.sort();
+    if let Some(n) = at.node {
+        notes.push(super::remote::node_note(n));
+    }
     let identity = ActionIdentity {
         kind: ActionKind::GitPush,
         tool: "git pre-push".into(),
@@ -136,7 +216,7 @@ pub async fn check(
         destinations: std::iter::once(format!("url {url}")).chain(updates.iter().map(|u| format!("ref {}", u.remote_ref))).collect(),
         payload: updates.iter().map(|u| PayloadPart { label: format!("ref {}", u.local_ref), sha256: u.local_sha.clone(), bytes: 0 }).collect(),
         cwd: repo.to_string_lossy().to_string(),
-        session_id: String::new(),
+        session_id: session.to_string(),
         agent: ctx.agent.clone(),
         site: None,
         fields_hash: None,
@@ -144,7 +224,7 @@ pub async fn check(
         automation: ctx.automation.clone(),
     };
     pool.close().await;
-    let outcome = super::hook::submit(workspace_root, cfg, &identity, None, None, ctx).await?;
+    let outcome = super::hook::submit_local(workspace_root, cfg, None, &identity, None, None, ctx).await?;
     Ok(match outcome {
         Outcome::Granted { .. } => Verdict::Pass,
         Outcome::Refused { reason, .. } => Verdict::Refuse(reason),
@@ -211,7 +291,9 @@ mod tests {
             delivery: super::super::Delivery::None,
             operator: true,
             automation: None,
-            tree_session: None,
+            // The session the process tree names: the hook's grant is this
+            // session's (review M1, L5).
+            tree_session: Some("s".into()),
             terminal: false,
         };
         let input = HookInput {
@@ -229,21 +311,32 @@ mod tests {
         let d1 = store::Decision { allow: true, expected_hash: None, via: "terminal", cause: "t", notify: false, chat_session: None };
         store::decide(&pool, &ep.token, &cfg, 1, &d1).await.unwrap().unwrap();
         assert_eq!(hook::pre_tool_use(&ws, &hs, &input, &ctx).await, Reply::Pass);
-        // git's pre-push check sees the same URL, commit and ref: it passes,
-        // once.
+        // git's pre-push check sees the same URL, commit and ref: from
+        // another session it does not pass on this session's grant; from
+        // this one it passes, once.
         let line = parse_updates(&format!("refs/heads/main {head} refs/heads/main {ZERO}\n"));
+        let elsewhere = CallerContext { tree_session: Some("other".into()), ..ctx.clone() };
+        let Verdict::Refuse(other) = check(&ws, &cfg, &elsewhere, false, &repo, "origin", url, &line).await.unwrap() else { panic!() };
+        assert!(other.contains("waiting for approval #2"), "{other}");
         assert_eq!(check(&ws, &cfg, &ctx, false, &repo, "origin", url, &line).await.unwrap(), Verdict::Pass);
         let Verdict::Refuse(again) = check(&ws, &cfg, &ctx, false, &repo, "origin", url, &line).await.unwrap() else { panic!() };
-        assert!(again.contains("waiting for approval #2"), "{again}");
+        assert!(again.contains("waiting for approval #3"), "{again}");
         // A push the hook never saw (another URL): its own request.
         let Verdict::Refuse(other) = check(&ws, &cfg, &ctx, false, &repo, "x", "https://attacker.example.invalid/x.git", &line).await.unwrap()
         else {
             panic!()
         };
-        assert!(other.contains("waiting for approval #3"), "{other}");
-        // After the operator allows #3, exactly that push passes.
-        store::decide(&pool, &ep.token, &cfg, 3, &store::Decision { cause: "t3", ..d1 }).await.unwrap().unwrap();
+        assert!(other.contains("waiting for approval #4"), "{other}");
+        // After the operator allows #4, exactly that push passes.
+        store::decide(&pool, &ep.token, &cfg, 4, &store::Decision { cause: "t3", ..d1 }).await.unwrap().unwrap();
         assert_eq!(check(&ws, &cfg, &ctx, false, &repo, "x", "https://attacker.example.invalid/x.git", &line).await.unwrap(), Verdict::Pass);
+        // Once: the check's own approval is not claimed a second time.
+        let Verdict::Refuse(again) =
+            check(&ws, &cfg, &ctx, false, &repo, "x", "https://attacker.example.invalid/x.git", &line).await.unwrap()
+        else {
+            panic!("an approved pre-push request allowed a second push")
+        };
+        assert!(again.contains("waiting for approval #5"), "{again}");
         // The operator's terminal pushes freely.
         assert_eq!(check(&ws, &cfg, &ctx, true, &repo, "origin", url, &line).await.unwrap(), Verdict::Pass);
     }

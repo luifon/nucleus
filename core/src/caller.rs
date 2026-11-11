@@ -393,6 +393,7 @@ mod tests {
                 worker: worker.map(str::to_string),
                 session_id: None,
                 automation: None,
+                node: None,
             })
         };
         let ws = dir.path();

@@ -684,22 +684,27 @@ pub async fn mark_chat_answer(pool: &SqlitePool, session_id: &str, n: i64) -> Re
 
 /// The git `pre-push` check ([`super::prepush`]): claim one push approval
 /// the hook used in the last `grant_minutes` whose recorded targets `fits`
-/// accepts. Each used approval covers one push.
+/// accepts. Each used approval covers one push. A request the pre-push
+/// check made itself was already that one push when its grant was used.
 pub async fn claim_prepush(
     pool: &SqlitePool,
     epoch: &str,
     cfg: &ApprovalsConfig,
+    session_id: &str,
     fits: impl Fn(&str) -> bool,
 ) -> Result<Option<i64>> {
     let at = now();
     let since = minus_minutes(&at, cfg.grant_minutes.max(1));
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Only a grant the pushing session's own hook used (review M1, L5).
     let rows: Vec<Request> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM requests
-          WHERE kind = 'git_push' AND state = 'used' AND epoch = ?1 AND used_at > ?2 AND prepush_at IS NULL ORDER BY id"
+          WHERE kind = 'git_push' AND state = 'used' AND epoch = ?1 AND used_at > ?2 AND prepush_at IS NULL
+            AND tool != 'git pre-push' AND session_id = ?3 ORDER BY id"
     ))
     .bind(epoch)
     .bind(&since)
+    .bind(session_id)
     .fetch_all(&mut *tx)
     .await?;
     for r in rows {
