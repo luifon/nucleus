@@ -79,24 +79,63 @@ pub enum Kdf {
     Argon2id { iterations: u32, memory_mib: u32, parallelism: u32 },
 }
 
+/// The lowest PBKDF2 work the broker derives with: Bitwarden's default
+/// since 2023. A server that answers less is refused before anything is
+/// derived (review M2: a lower count sent with the server hash is an
+/// offline guessing aid for the master password).
+pub const PBKDF2_MIN_ITERATIONS: u32 = 600_000;
+/// Bitwarden's own Argon2id minimums (passes, MiB, lanes).
+pub const ARGON2_MIN: (u32, u32, u32) = (2, 15, 1);
+
 impl Kdf {
     /// The prelogin fields (`kdf` 0 = PBKDF2-SHA256, 1 = Argon2id), bounded
     /// so a hostile or broken server cannot make the broker spin or
-    /// allocate without limit, and cannot lower the work below Bitwarden's
-    /// own minimums.
+    /// allocate without limit, and cannot lower the work below
+    /// [`PBKDF2_MIN_ITERATIONS`] or Bitwarden's Argon2id minimums.
     pub fn from_prelogin(kdf: u8, iterations: u32, memory: Option<u32>, parallelism: Option<u32>) -> Result<Self, CryptoError> {
         match kdf {
-            0 if (5_000..=2_000_000).contains(&iterations) => Ok(Kdf::Pbkdf2 { iterations }),
+            0 if (PBKDF2_MIN_ITERATIONS..=2_000_000).contains(&iterations) => Ok(Kdf::Pbkdf2 { iterations }),
             0 => Err(CryptoError::Kdf(format!("PBKDF2 iterations {iterations}"))),
             1 => {
                 let memory_mib = memory.unwrap_or(64);
                 let parallelism = parallelism.unwrap_or(4);
-                if !(2..=10).contains(&iterations) || !(15..=1024).contains(&memory_mib) || !(1..=16).contains(&parallelism) {
+                let (t, m, p) = ARGON2_MIN;
+                if !(t..=10).contains(&iterations) || !(m..=1024).contains(&memory_mib) || !(p..=16).contains(&parallelism) {
                     return Err(CryptoError::Kdf(format!("Argon2id t={iterations} m={memory_mib}MiB p={parallelism}")));
                 }
                 Ok(Kdf::Argon2id { iterations, memory_mib, parallelism })
             }
             other => Err(CryptoError::Kdf(format!("kdf type {other}"))),
+        }
+    }
+
+    /// The `[store]` pin: the KDF the operator set for the account, as
+    /// minimums (`kdf = "pbkdf2" | "argon2id"`, `kdf_iterations`, and for
+    /// Argon2id `kdf_memory_mib` and `kdf_parallelism`). Every field is
+    /// required; the same bounds as a prelogin answer apply.
+    pub fn pin(kind: &str, iterations: u32, memory_mib: Option<u32>, parallelism: Option<u32>) -> Result<Self, CryptoError> {
+        match kind {
+            "pbkdf2" if memory_mib.is_none() && parallelism.is_none() => Self::from_prelogin(0, iterations, None, None),
+            "pbkdf2" => Err(CryptoError::Kdf("kdf_memory_mib and kdf_parallelism go with argon2id".into())),
+            "argon2id" => match (memory_mib, parallelism) {
+                (Some(m), Some(p)) => Self::from_prelogin(1, iterations, Some(m), Some(p)),
+                _ => Err(CryptoError::Kdf("argon2id needs kdf_memory_mib and kdf_parallelism".into())),
+            },
+            other => Err(CryptoError::Kdf(format!("kdf {other:?} (pbkdf2 or argon2id)"))),
+        }
+    }
+
+    /// Whether this KDF (a prelogin answer) is the pinned kind with at
+    /// least the pinned work. A server cannot move the account to a weaker
+    /// or another KDF without the operator changing the pin.
+    pub fn at_least(&self, pin: &Kdf) -> bool {
+        match (self, pin) {
+            (Kdf::Pbkdf2 { iterations: a }, Kdf::Pbkdf2 { iterations: b }) => a >= b,
+            (
+                Kdf::Argon2id { iterations: a, memory_mib: am, parallelism: ap },
+                Kdf::Argon2id { iterations: b, memory_mib: bm, parallelism: bp },
+            ) => a >= b && am >= bm && ap >= bp,
+            _ => false,
         }
     }
 }
@@ -275,10 +314,35 @@ mod tests {
     fn kdf_bounds() {
         assert!(Kdf::from_prelogin(0, 600_000, None, None).is_ok());
         assert!(Kdf::from_prelogin(0, 1, None, None).is_err());
+        // Review M2: the old floor of 5 000 is refused.
+        assert!(Kdf::from_prelogin(0, 5_000, None, None).is_err());
+        assert!(Kdf::from_prelogin(0, 599_999, None, None).is_err());
         assert!(Kdf::from_prelogin(0, u32::MAX, None, None).is_err());
         assert!(Kdf::from_prelogin(1, 3, Some(64), Some(4)).is_ok());
         assert!(Kdf::from_prelogin(1, 3, Some(1 << 20), Some(4)).is_err());
         assert!(Kdf::from_prelogin(7, 3, None, None).is_err());
+    }
+
+    /// Review M2: the pin is required in full, and a prelogin answer must
+    /// be the pinned kind with at least the pinned work.
+    #[test]
+    fn kdf_pin_refuses_weaker_or_other_answers() {
+        let pb = Kdf::pin("pbkdf2", 600_000, None, None).unwrap();
+        assert!(Kdf::pin("pbkdf2", 5_000, None, None).is_err());
+        assert!(Kdf::pin("pbkdf2", 600_000, Some(64), None).is_err());
+        assert!(Kdf::pin("argon2id", 3, None, Some(4)).is_err());
+        assert!(Kdf::pin("scrypt", 3, None, None).is_err());
+        let ar = Kdf::pin("argon2id", 3, Some(64), Some(4)).unwrap();
+        assert!(Kdf::Pbkdf2 { iterations: 600_000 }.at_least(&pb));
+        assert!(Kdf::Pbkdf2 { iterations: 700_000 }.at_least(&pb));
+        assert!(!Kdf::Pbkdf2 { iterations: 599_999 }.at_least(&pb));
+        // Another kind is refused, even a strong one.
+        assert!(!Kdf::Argon2id { iterations: 10, memory_mib: 1024, parallelism: 16 }.at_least(&pb));
+        assert!(!Kdf::Pbkdf2 { iterations: 2_000_000 }.at_least(&ar));
+        assert!(Kdf::Argon2id { iterations: 3, memory_mib: 64, parallelism: 4 }.at_least(&ar));
+        assert!(!Kdf::Argon2id { iterations: 2, memory_mib: 64, parallelism: 4 }.at_least(&ar));
+        assert!(!Kdf::Argon2id { iterations: 3, memory_mib: 32, parallelism: 4 }.at_least(&ar));
+        assert!(!Kdf::Argon2id { iterations: 3, memory_mib: 64, parallelism: 1 }.at_least(&ar));
     }
 
     #[test]

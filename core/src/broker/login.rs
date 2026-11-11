@@ -9,7 +9,8 @@
 //! one checked; every URL each navigation and each submit passed through is
 //! checked. Any other origin ends the login as [`LoginFailure::Destination`];
 //! nothing more is typed, nothing is submitted, and no storage state is
-//! returned.
+//! returned. A storage state that holds the password in any common encoding
+//! is not returned either ([`LoginFailure::SecretInState`]).
 
 use super::allowlist::LoginRef;
 use super::browser::{BrowserContext, BrowserError, Field, FieldHandle, LoginBrowser, Submitted};
@@ -32,6 +33,11 @@ pub enum LoginFailure {
     /// A second step (code, CAPTCHA, approval) needs the operator.
     #[error("the login needs the operator (second step)")]
     NeedsOperator,
+    /// The context's cookies or storage hold the password (a page copied
+    /// the typed value into a cookie or `localStorage`): nothing is handed
+    /// over (review M1).
+    #[error("the site stored the password in its cookies or storage")]
+    SecretInState,
     /// The broker's browser failed. The detail can quote a URL with a
     /// token: it goes only to the broker's log, redacted (review L4).
     #[error("the broker's browser failed (see the broker log)")]
@@ -52,6 +58,7 @@ impl LoginFailure {
             LoginFailure::NoForm => "no_login_form",
             LoginFailure::Rejected => "login_rejected",
             LoginFailure::NeedsOperator => "needs_operator",
+            LoginFailure::SecretInState => "secret_in_state",
             LoginFailure::Browser(_) => "browser_error",
         }
     }
@@ -132,5 +139,12 @@ async fn run(ctx: &mut dyn BrowserContext, r: &LoginRef, item: &LoginItem) -> Re
     if ctx.find(Field::Password).await?.is_some() {
         return Err(LoginFailure::Rejected);
     }
-    Ok(ctx.storage_state().await?.limited_to(&r.origins))
+    // The whole context is checked, not only what is handed over: a page
+    // that copies the password anywhere is not trusted with the session.
+    let state = ctx.storage_state().await?;
+    if state.holds(item.password.expose()) {
+        tracing::warn!(target: "nucleus::broker::audit", reference = %r.reference, "the site stored the password in its cookies or storage; nothing was handed over");
+        return Err(LoginFailure::SecretInState);
+    }
+    Ok(state.limited_to(&r.origins))
 }

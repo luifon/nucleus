@@ -81,3 +81,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
+# The adapter refuses PBKDF2 below 600 000 rounds (ADR-045 review M2); its
+# tests derive with that count.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3

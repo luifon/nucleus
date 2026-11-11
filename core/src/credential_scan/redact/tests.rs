@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::credential_scan::scan::tests::{ROUTER, env_text, env_token, fixture, gh};
-use crate::credential_scan::scan::{marks_template, report};
+use crate::credential_scan::scan::{marks_template, report, scan};
 
 const ID: &str = "20261111T000000Z";
 
@@ -162,6 +162,128 @@ async fn a_file_that_changed_meanwhile_is_not_replaced() {
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "x\n");
     assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// Review T5: a change of only the modification time, or only the inode
+/// (a file replaced by another of the same size), is a change too.
+#[test]
+fn an_mtime_or_inode_change_alone_is_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.jsonl");
+    std::fs::write(&p, "a\n").unwrap();
+    let before = std::fs::symlink_metadata(&p).unwrap();
+    let f = std::fs::File::options().write(true).open(&p).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    drop(f);
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), before.len());
+    assert!(!replace_file(&p, b"x\n", &before).unwrap());
+    // Same size, same times, another inode.
+    let before = std::fs::symlink_metadata(&p).unwrap();
+    let other = dir.path().join("o");
+    std::fs::write(&other, "a\n").unwrap();
+    let f = std::fs::File::options().write(true).open(&other).unwrap();
+    f.set_modified(before.modified().unwrap()).unwrap();
+    drop(f);
+    std::fs::rename(&other, &p).unwrap();
+    assert!(!replace_file(&p, b"x\n", &before).unwrap());
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\n");
+    // A temporary file left by a crashed run does not block the next one.
+    let before = std::fs::symlink_metadata(&p).unwrap();
+    std::fs::write(dir.path().join(format!(".t.jsonl.redact-{}", std::process::id())), "stale").unwrap();
+    assert!(replace_file(&p, b"x\n", &before).unwrap());
+}
+
+/// Review M3 and T5: the only labeled copies of a value are removed (the
+/// transcript and, with the vault option, the vault note), and a bare copy
+/// sits in a file the redaction cannot rewrite (not UTF-8). A new scan would
+/// no longer search for the value; the check after the writes still does,
+/// reports it and names the file.
+#[tokio::test]
+async fn the_check_after_the_writes_searches_with_the_original_list() {
+    let s = setup().await;
+    let dir = s.sources.stores.iter().find(|st| st.id == "transcripts-1").unwrap().path.clone();
+    let mut bad = format!("{{\"a\":\"ref {ROUTER}\"}}\n").into_bytes();
+    bad.extend_from_slice(b"\xff\xfe broken\n");
+    std::fs::write(dir.join("bad.jsonl"), &bad).unwrap();
+    let applied = run(&s.report, Some(&marks(&s)), &s.sources, &s.env, &s.key, Options { vault_important: true }).await.unwrap();
+    assert_eq!(applied.vault_files, 1, "{applied:?}");
+    assert!(applied.remaining >= 1, "{applied:?}");
+    assert!(
+        applied.remaining_at.iter().any(|l| matches!(l, Location::Transcript { store, file, .. } if store == "transcripts-1" && file == "bad.jsonl")),
+        "{:?}",
+        applied.remaining_at
+    );
+    assert_eq!(std::fs::read(dir.join("bad.jsonl")).unwrap(), bad, "a file that is not UTF-8 is not rewritten");
+}
+
+/// Review M4 and T5: a reader that holds a snapshot of a database stops the
+/// checkpoint; the redaction fails instead of reporting success with the
+/// old pages still in the main file.
+#[tokio::test]
+async fn a_database_in_use_fails_the_redaction() {
+    use sqlx::Connection;
+    let s = setup().await;
+    let db = s.sources.stores.iter().find(|st| st.id == "db-whatsapp").unwrap().path.clone();
+    let opts = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&format!("sqlite://{}", db.display())).unwrap();
+    let mut reader = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    let _: (i64,) = sqlx::query_as("SELECT count(*) FROM messages").fetch_one(&mut reader).await.unwrap();
+    let err = run(&s.report, Some(&marks(&s)), &s.sources, &s.env, &s.key, Options::default()).await.unwrap_err();
+    assert!(err.to_string().contains("in use"), "{err:#}");
+    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    reader.close().await.unwrap();
+    // With the reader gone, a second run completes.
+    let applied = run(&s.report, Some(&marks(&s)), &s.sources, &s.env, &s.key, Options::default()).await.unwrap();
+    assert_eq!(applied.remaining, 0, "{applied:?}");
+}
+
+/// Review M5: the stopped-bots check reads what runs. An open file under a
+/// store directory, a database and its WAL count; a sibling path does not.
+#[test]
+fn open_store_files_and_agent_processes_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let tr = root.join("projects");
+    std::fs::create_dir_all(&tr).unwrap();
+    let db = root.join("whatsapp.db");
+    std::fs::write(&db, "").unwrap();
+    let stores = vec![tr.clone(), db.clone()];
+    let open = vec![
+        (1, tr.join("s1.jsonl")),
+        (2, root.join("whatsapp.db-wal")),
+        (3, db.clone()),
+        (4, root.join("projects-other/x.jsonl")),
+        (5, root.join("whatsapp.dbx")),
+    ];
+    let found: Vec<u32> = holders(&open, &stores).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(found, vec![1, 2, 3]);
+    for (args, agent) in [
+        ("/Users/u/.local/bin/claude --resume x", true),
+        ("claude", true),
+        ("/opt/homebrew/bin/codex exec", true),
+        ("node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js", true),
+        ("node /usr/local/lib/node_modules/@openai/codex/bin/codex.js", true),
+        ("/usr/local/bin/nucleus secrets cleanup --apply --bots-stopped", false),
+        ("vim /home/u/.claude/projects/x.jsonl", false),
+    ] {
+        assert_eq!(quiet::is_agent_session(args), agent, "{args}");
+    }
+    assert_eq!(quiet::parse_lsof("p12\nfcwd\nn/a/b\np13\nn/c\nnpipe\n"), vec![(12, "/a/b".into()), (13, "/c".into())]);
+}
+
+/// On Linux the open files come from `/proc`: a file this process holds
+/// under a store is found.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_held_transcript_is_seen_through_proc() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let f = root.join("s1.jsonl");
+    std::fs::write(&f, "{}\n").unwrap();
+    let held = std::fs::File::open(&f).unwrap();
+    let found = holders(&quiet::open_files().unwrap(), std::slice::from_ref(&root));
+    assert!(found.iter().any(|(p, path)| *p == std::process::id() && path == &f), "{found:?}");
+    drop(held);
 }
 
 #[test]

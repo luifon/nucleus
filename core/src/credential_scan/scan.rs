@@ -733,6 +733,34 @@ async fn visit(
     Ok(())
 }
 
+/// Where `detector` finds a value whose fingerprint `keep` accepts (with
+/// the location). The cleanup's check after its writes runs this with the
+/// detector it built before them (review M3): a value whose labeled copies
+/// are gone is still searched for.
+pub(super) async fn locate_with(
+    sources: &Sources,
+    detector: &Detector,
+    key: &Key,
+    keep: &dyn Fn(&Location, &str) -> bool,
+) -> Result<Vec<Location>> {
+    let mut stats = Stats::default();
+    let mut notes = BTreeSet::new();
+    let mut skipped = Vec::new();
+    let mut out = Vec::new();
+    visit(sources, &mut stats, &mut notes, &mut skipped, &mut |base, text, class| {
+        let hits = detector.find(text, class);
+        for h in &hits {
+            let loc = location(base, text, h.range.start);
+            if keep(&loc, &key.fingerprint(&text[h.range.clone()])) {
+                out.push(loc);
+            }
+        }
+        !hits.is_empty()
+    })
+    .await?;
+    Ok(out)
+}
+
 /// Every regular file below `root` (symbolic links are not followed),
 /// relative path first, sorted. `skip_dir` names directories not entered.
 /// A `root` that is a file gives that file, named by its file name.

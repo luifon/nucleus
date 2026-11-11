@@ -15,7 +15,8 @@ pub const EMAIL: &str = "machine-a@example.com";
 pub const PASSWORD: &str = "fake master password 1";
 pub const ORG: &str = "11111111-1111-1111-1111-111111111111";
 pub const OTHER_ORG: &str = "22222222-2222-2222-2222-222222222222";
-const ITERATIONS: u32 = 5000;
+/// The adapter's floor (review M2); `profile.dev.package.pbkdf2` keeps it fast.
+pub const ITERATIONS: u32 = 600_000;
 
 #[derive(Debug, Clone)]
 pub struct Recorded {
@@ -34,6 +35,8 @@ pub struct State {
     pub visible: Vec<String>,
     /// Access tokens expire at once (forces a renewal on each fetch).
     pub short_tokens: bool,
+    /// Answer prelogin with this instead of the account's KDF (a downgrade).
+    pub prelogin: Option<serde_json::Value>,
 }
 
 pub struct FakeServer {
@@ -76,6 +79,7 @@ impl FakeServer {
             ciphers: HashMap::new(),
             visible: Vec::new(),
             short_tokens: false,
+            prelogin: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -195,7 +199,10 @@ fn route(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/alive") => ("200 OK", "\"2026-11-11T00:00:00Z\"".into()),
         ("POST", "/identity/accounts/prelogin") => {
-            ("200 OK", serde_json::json!({ "kdf": 0, "kdfIterations": ITERATIONS, "kdfMemory": null, "kdfParallelism": null }).to_string())
+            let answer = st.prelogin.clone().unwrap_or_else(
+                || serde_json::json!({ "kdf": 0, "kdfIterations": ITERATIONS, "kdfMemory": null, "kdfParallelism": null }),
+            );
+            ("200 OK", answer.to_string())
         }
         ("POST", "/identity/connect/token") => {
             let f = form(&req.body);

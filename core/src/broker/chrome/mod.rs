@@ -102,16 +102,32 @@ impl ChromeBrowser {
     }
 }
 
-/// A pipe with both ends close-on-exec.
+/// Held from the creation of a login's pipes until its browser is started,
+/// so where `pipe` and `fcntl` are two steps (macOS), no other login's
+/// browser can inherit these pipe ends in between (review L2).
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A pipe with both ends close-on-exec (atomically where the system has
+/// `pipe2`; under [`SPAWN`] elsewhere).
 fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    // SAFETY: pipe writes two descriptors into the array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pipe2 writes two descriptors into the array.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
-    for fd in fds {
-        // SAFETY: fcntl on descriptors just created.
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: pipe writes two descriptors into the array.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: fcntl on descriptors just created.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
     }
     // SAFETY: the descriptors are new and owned here.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
@@ -124,6 +140,7 @@ impl LoginBrowser for ChromeBrowser {
         let e = |m: &str, x: std::io::Error| BrowserError(format!("{m}: {x}"));
         let profile = tempfile::Builder::new().prefix("nucleus-broker-chrome-").tempdir().map_err(|x| e("profile directory", x))?;
         let proxy = proxy::Proxy::start().await.map_err(|x| e("egress proxy", x))?;
+        let spawning = SPAWN.lock().unwrap_or_else(|p| p.into_inner());
         let (cmd_r, cmd_w) = pipe().map_err(|x| e("pipe", x))?;
         let (out_r, out_w) = pipe().map_err(|x| e("pipe", x))?;
         let (child_in, child_out) = (cmd_r.as_raw_fd(), out_w.as_raw_fd());
@@ -135,7 +152,7 @@ impl LoginBrowser for ChromeBrowser {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork
+        // SAFETY: only async-signal-safe calls (fcntl, dup2, close) between fork
         // and exec. The descriptors are first copied above 9 so that dup2
         // onto 3 and 4 cannot clobber one with the other; dup2 clears
         // close-on-exec on the copies the browser keeps.
@@ -146,12 +163,16 @@ impl LoginBrowser for ChromeBrowser {
                 if a < 0 || b < 0 || libc::dup2(a, 3) < 0 || libc::dup2(b, 4) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // The copies are not needed past dup2 (review L2).
+                libc::close(a);
+                libc::close(b);
                 Ok(())
             });
         }
         let mut child = cmd.spawn().map_err(|x| e("starting the browser", x))?;
         drop(cmd_r);
         drop(out_w);
+        drop(spawning);
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(cmd_w).map_err(|x| e("pipe", x))?;
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(out_r).map_err(|x| e("pipe", x))?;
         let (conn, events) = cdp::Cdp::start(reader, writer);

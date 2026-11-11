@@ -345,8 +345,10 @@ workspace user cannot write.
    the submit navigation and the final URL.
 6. A one-time-code field after the submit is `needs_operator`; a password
    field still present is `login_rejected`.
-7. Return the context's storage state limited to the permitted origins.
-   The context is closed on every path.
+7. Return the context's storage state limited to the permitted origins,
+   unless the context's state holds the password in any common encoding
+   (`secret_in_state`, nothing returned). The context is closed on every
+   path.
 
 `nucleus broker login <reference>` merges that state into
 `~/.nucleus/playwright-storage.json` (ADR-022): cookies and origin storage
@@ -414,7 +416,11 @@ url = "https://vault.example.com"      # https only, no credentials, no query
 email = "machine-a@example.com"        # the machine's operational account
 organization_id = "<uuid>"             # the organization of §2
 device_id = "<uuid>"                   # optional, stable device id
-ca_file = "/etc/nucleus-broker/ca.pem" # optional extra CA, protected
+ca_file = "/etc/nucleus-broker/ca.pem" # optional CA, protected; replaces the public roots
+kdf = "argon2id"                       # required: the account's KDF, "pbkdf2" or "argon2id"
+kdf_iterations = 3                     # required minimum (PBKDF2: at least 600000)
+kdf_memory_mib = 64                    # argon2id only, required minimum
+kdf_parallelism = 4                    # argon2id only, required minimum
 ```
 
 Without `[store]` the broker runs with `NotBuiltStore` (always
@@ -434,9 +440,19 @@ unreachable).
 - **Cipher strings.** Type 2 (AES-256-CBC + HMAC-SHA256): the MAC is checked
   in constant time before decryption. Types 0 and 1 are refused. Type 4 is
   RSA-OAEP-SHA1.
-- **KDF bounds.** PBKDF2 5 000–2 000 000 rounds; Argon2id 2–10 passes,
-  15–1 024 MiB, 1–16 lanes. A server cannot make the broker spin or
-  allocate without limit, or lower the work below the minimum.
+- **KDF pin and bounds.** The prelogin answer is refused before anything
+  is derived unless it is the pinned kind with at least the pinned
+  iterations, memory and lanes, so a hostile server or a man in the middle
+  cannot get a server hash computed with weaker work (review M2). A missing
+  or incomplete pin is an allowlist error. Built-in bounds: PBKDF2
+  600 000–2 000 000 rounds; Argon2id 2–10 passes, 15–1 024 MiB, 1–16 lanes.
+  A server cannot make the broker spin or allocate without limit.
+- **Trust.** With `ca_file`, only those authorities are trusted (the
+  built-in public roots are off), so a public CA cannot issue for the
+  store's name (review L7). Without it, the public roots apply.
+- **Bounded answers.** Prelogin, token and profile answers are read up to
+  64 KiB, an item up to 1 MiB, into zeroed buffers; a larger answer is an
+  error (review L6).
 - **Collections (§2).** Only an item whose `organizationId` is the
   configured organization is accepted; the server's 400/403/404, an item of
   another organization and the account's own items are `not_found`. The id
@@ -523,21 +539,58 @@ frames in other processes (their own session's frame tree). A field's
 **Storage state.** `Storage.getCookies` for the browser context (Playwright
 cookie format; session cookies get `expires: -1`) and `localStorage` of
 every frame on a permitted origin; then `limited_to` the reference's
-origins as before.
+origins as before. Before that, the whole state (every cookie name, value,
+domain and path, every storage key and value) is searched for the password
+as it is, in any letter case, percent-encoded (both encodings), JSON-escaped,
+base64 or base64url at any alignment inside a longer encoded text, and hex.
+A hit fails the login with `secret_in_state` and nothing is handed over
+(review M1: a page that copies the typed value into a cookie or
+`localStorage` would otherwise put it into the session's storage-state
+file). The username is not searched: sites keep it in cookies routinely.
+
+**Targets that cannot be armed.** Pages, frames and the three worker types
+get interception and their own paused auto-attach (workers start nested
+workers) before they run. A target whose `Fetch.enable` or auto-attach
+fails, and a target of any other type (worklets, `other`), is never let run
+(review L3). Downloads are denied for the context
+(`Browser.setDownloadBehavior`, review L4). A context dropped without
+`close` (a panic) still kills its browser, stops its proxy and removes its
+profile (`Drop`, review L1). The CDP pipes are created close-on-exec
+atomically on Linux (`pipe2`); on macOS pipe creation and the spawn run
+under one lock, and the copies made for `dup2` are closed in the child
+(review L2). The egress proxy drops a client that sends no request head
+within 5 s and accepts at most 64 connections at once (review L8).
 
 **Tests.** No Chrome or Chromium is installed on this Linux machine, so the
 driver is tested against `fake_cdp`, a scripted protocol peer over an
 in-memory pipe that behaves as Chrome does for the parts used (paused
 auto-attach, request pauses that wait for the decision, redirect hops,
 out-of-process frames, isolated worlds). Removing the origin check in the
-guard makes three of its tests fail. `real_tests.rs` runs the same login
-against two local HTTPS servers (a site with hostile scripts and a collector
-that must receive nothing) and runs only with `NUCLEUS_TEST_CHROME` set; it
-**has not been run** and must run on the Mac:
+guard makes three of its tests fail. The fake applies the fill's origin
+check and the submit's destination comparison only when the page
+function's text still contains them, so deleting either line from
+`scripts.rs` fails `destination_binding_on_the_real_driver` or
+`the_fill_refuses_a_frame_that_moved_after_the_check` (review T2). That is a
+tripwire on the text, not an execution of the JavaScript: what the
+functions do in a page (isolated world, prototype getters against clobbered
+forms, `location.origin` from the frame) is checked by real Chrome only.
+
+`real_tests.rs` runs the login against two local HTTPS servers (a site with
+hostile scripts and a collector that must receive nothing). Its tests are
+`#[ignore]`d, so `cargo test` lists them as ignored, never as passed, and
+with `--ignored` they fail when `NUCLEUS_TEST_CHROME` is unset (review T1).
+Each case expects one exact failure: `/framed` (a frame of another origin,
+blocked before it loads) is `no_login_form`; a form in an `about:srcdoc`
+frame and in a `data:` frame, which do load, is `destination_refused`; a
+page that copies the typed value into a cookie and `localStorage` is
+`secret_in_state`. They **have not been run** and must run on the Mac;
+that run also confirms that Chrome accepts `Target.setAutoAttach` on worker
+sessions (if not, workers stay paused and the logins that need one fail
+closed):
 
 ```sh
 NUCLEUS_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  cargo test -p nucleus-core broker::chrome::real_tests -- --test-threads=1
+  cargo test -p nucleus-core broker::chrome::real_tests -- --ignored --test-threads=1
 ```
 
 ## Part 5 — the locked-broker item and alert
@@ -600,6 +653,16 @@ Code: `core/src/credential_scan/redact.rs`; `nucleus secrets cleanup
   file for another scan, an unmarked or unknown group, another fingerprint
   key, other stores than the scan read, an agent session in the caller's
   ancestry, and no `--bots-stopped`. The dry-run plan is written first.
+- **Stopped, checked (review M5):** after the plan and before any write,
+  `require_quiet` refuses while any process of the operator's OS user has
+  a store file open (a transcript, a file below a store directory, a
+  database or its `-wal`/`-shm`/`-journal`; `/proc/<pid>/fd` on Linux,
+  `lsof` elsewhere, and a failing `lsof` refuses), while any `claude` or
+  `codex` process of that user runs (executable name or the npm package in
+  the command line), or while a `nucleus*` tmux session exists.
+  `--bots-stopped` stays as the operator's confirmation. A process that
+  opens a store after the check is not seen; the size, modification time
+  and inode check per file remains.
 - **Targets:** the fingerprints of groups marked `important` or
   `unimportant`. The detector is the scan's own pass-2 detector
   (`scan::second_pass_detector`, the same promotion pass), so the cleanup
@@ -621,15 +684,29 @@ Code: `core/src/credential_scan/redact.rs`; `nucleus secrets cleanup
   transaction, then `INSERT INTO t(t) VALUES('optimize')` for every FTS5
   table so old index segments holding the terms are rewritten, `wal_checkpoint(TRUNCATE)`,
   `VACUUM`, and another truncate. The test checks the raw bytes of every
-  database and WAL file, the FTS terms included.
+  database and WAL file, the FTS terms included. Every checkpoint reads its
+  result row: it must report no busy reader and every frame checkpointed,
+  and the WAL must be empty at the end, else the command fails with "in
+  use" (review M4: SQLite reports a blocking reader in that row, not as an
+  error, and the old pages would stay in the main file). One checkpoint
+  runs before the transaction, so a reader that holds a snapshot is found
+  before anything is written; one that appears later fails the run after
+  the commit, and a second run completes the cleanup.
 - **Vault:** unimportant values stay. Important values are removed from a
   note only with `--vault-important` (after storing and rotating them);
   `.git/` is not touched.
-- **Check:** the stores are scanned again; `remaining` counts values of
-  target groups still found outside the vault (inside it for important
-  ones with `--vault-important`). The command writes
-  `cleanup-applied-<scan>-<time>.json` (counts only) and fails when
-  anything remains.
+- **Check:** the stores are searched again with the detector built before
+  the writes (review M3: a new scan would rebuild its search list from the
+  redacted stores, and a value whose only labeled copy was removed would no
+  longer be searched for). `remaining` counts values of target groups still
+  found outside the vault (inside it for important ones with
+  `--vault-important`), and `remaining_at` lists where (no values, at most
+  200), so a JSONL file the redaction skipped because it is not UTF-8 is
+  named. The command writes `cleanup-applied-<scan>-<time>.json` (counts and
+  locations only) and fails when anything remains.
+- Replacement files get a random temporary name, so a file left by a
+  crashed run does not block the next one, and the directory is synced
+  after each rename (review L10).
 - The rename leaves the old file's blocks to the file system; the old
   contents are not overwritten on disk (nor in backups and snapshots made
   before the cleanup).
@@ -735,18 +812,18 @@ operator unlocks from an SSH session of the operator's own account.
 
 | ADR-045 item | Test |
 |---|---|
-| Destination binding (real driver) | `broker::chrome::tests::destination_binding_on_the_real_driver` (HTTP redirect, script redirect, form posting elsewhere, destination rewritten after the fill, 307 from the permitted endpoint, form in a same-process and an out-of-process frame of another origin: refused, nothing typed into another origin, no request sent outside, every target armed before it ran); `requests_fail_closed_until_the_restriction_is_set`; `a_page_script_cannot_send_the_password_out`; `proxy::tests::only_connect_to_a_permitted_origin_passes`. Real Chrome: `chrome::real_tests::*` (not run here) |
+| Destination binding (real driver) | `broker::chrome::tests::destination_binding_on_the_real_driver` (HTTP redirect, script redirect, form posting elsewhere, destination rewritten after the fill, 307 from the permitted endpoint, form in a same-process and an out-of-process frame of another origin: refused, nothing typed into another origin, no request sent outside, every target armed before it ran); `requests_fail_closed_until_the_restriction_is_set`; `a_page_script_cannot_send_the_password_out`; `the_fill_refuses_a_frame_that_moved_after_the_check`; `a_target_whose_interception_fails_never_runs`; `workers_are_armed_and_other_targets_stay_paused`; `proxy::tests::only_connect_to_a_permitted_origin_passes`, `idle_clients_time_out_and_connections_are_capped`. Real Chrome: `chrome::real_tests::*` (ignored here, run on the Mac with `--ignored`) |
 | Destination binding | `broker::testing::tests::destination_binding_refuses_and_sends_nothing_outside`: redirect at entry, form in a frame of another origin, a permitted frame inside a frame of another origin, a form that posts to another origin (nothing typed), a script that changes the form's destination after the fill (nothing sent), a 307 from the permitted endpoint (the hop is blocked before it is sent); no request with or without the password leaves for another origin; a request with a URL or origin field is refused. `a_page_script_cannot_send_the_password_out`. Both fail with the old order (fill, submit, check afterwards). |
 | Value verb refusal | `value_verb_serves_only_the_consumer_user`: the consumer user's launchd job passes; the workspace user running the registered executable from launchd, a tmux window or a reminder condition, the operator, another uid, the consumer under a claude or node ancestor, an unregistered executable, an incomplete chain, and a registered executable owned by the workspace user are refused. `allowlist::tests::*` (consumer uid never a client or the operator; ancestors of a protected file). |
-| Collections | `collections_limit_what_a_machine_fetches`; adapter: `vaultwarden::tests::collections_and_organization_limit_what_this_machine_fetches` (not shared to the collection, another organization, the account's own item, no such item, a non-id) |
+| Collections | `collections_limit_what_a_machine_fetches`; adapter: `vaultwarden::tests::the_server_limits_collections_and_the_adapter_organizations` (another organization, the account's own item and a non-id are refused by the adapter; an item not shared to the collection is the server's 404, which the fake models, so the collection limit itself is the server's) |
 | Nothing on disk | `hardening_sets_no_core_dumps` (runs `harden()` in a child process: core limit 0 soft and hard, not dumpable on Linux). `socket_round_trip_with_peer_credentials` shows only the socket in the socket's directory with the fake store and browser; the real store and browser are not built and need their own check. |
 | Outage | `unreachable_store_refuses_everything`; adapter: `vaultwarden::tests::wrong_password_wrong_org_and_outage` |
-| Store adapter | `vaultwarden::tests::unlocks_fetches_by_reference_and_keeps_nothing_but_memory` (each fetch hits the server, the master password never leaves the process), `an_expiring_token_is_renewed_with_the_refresh_token`, `the_broker_runs_on_the_adapter`, `the_store_section_is_validated`; `vaultwarden::crypto::tests::*` |
+| Store adapter | `vaultwarden::tests::unlocks_fetches_by_reference_and_never_sends_the_master_password` (request bodies and headers: each fetch hits the server, the master password is never sent; what stays in memory is not observable here), `an_expiring_token_is_renewed_with_the_refresh_token`, `the_broker_runs_on_the_adapter`, `the_store_section_is_validated`, `a_prelogin_downgrade_is_refused_before_the_hash_is_sent`, `an_oversized_answer_is_refused`; `vaultwarden::crypto::tests::*` (`kdf_pin_refuses_weaker_or_other_answers`); `allowlist::tests::store_needs_a_kdf_pin` |
 | Dashboard confirmation | `operator_confirmation::tests::fails_closed_until_adr040`; dashboard `handlers::broker::tests::both_routes_refuse_without_the_confirmation` |
 | Locked start: item and alert | `broker::alert::tests::one_item_and_one_alert_per_locked_period` (one row and one DM alert per locked period, closed on unlock, new on a new period), `without_whatsapp_the_item_is_still_listed_and_alerted_later`, `the_broker_reports_its_locked_period` |
 | Locked start | `starts_locked_and_the_operator_unlocks` (refusal while locked, counters, the workspace user and sessions cannot unlock or lock, login only for clients); `failed_unlocks_back_off_and_the_back_off_grows`; `the_unlock_client_sends_nothing_to_a_socket_that_is_not_the_brokers` |
-| No value in context | `login_hands_back_only_storage_state_for_the_reference_origins` (exact cookie and origin lists with other sites and subdomains present in the context); `store_and_browser_errors_reach_the_caller_as_codes_only` |
-| Cleanup: redaction | `credential_scan::redact::tests::removes_marked_values_from_transcripts_index_and_databases` (raw bytes of every store file, FTS terms and WAL included; changed lines differ only where the value was; not_secret left; unimportant left in the vault; a new scan finds none), `important_values_leave_the_vault_only_when_asked`, `refuses_without_a_complete_marks_file_and_writes_nothing` (no file, template, another scan, another key: every file byte-identical), `a_file_that_changed_meanwhile_is_not_replaced`, `json_tokens_keep_the_rest_of_the_line` |
+| No value in context | `login_hands_back_only_storage_state_for_the_reference_origins` (exact cookie and origin lists with other sites and subdomains present in the context); `store_and_browser_errors_reach_the_caller_as_codes_only`; `storage_state::tests::finds_the_password_in_any_common_encoding`, `chrome::tests::a_site_that_stores_the_password_hands_back_nothing` (review M1) |
+| Cleanup: redaction | `credential_scan::redact::tests::removes_marked_values_from_transcripts_index_and_databases` (raw bytes of every store file, FTS terms and WAL included; changed lines differ only where the value was; not_secret left; unimportant left in the vault; a new scan finds none), `important_values_leave_the_vault_only_when_asked`, `refuses_without_a_complete_marks_file_and_writes_nothing` (no file, template, another scan, another key: every file byte-identical), `a_file_that_changed_meanwhile_is_not_replaced`, `an_mtime_or_inode_change_alone_is_a_change`, `the_check_after_the_writes_searches_with_the_original_list` (review M3: fails with a check that rescans), `a_database_in_use_fails_the_redaction` (review M4: fails with checkpoint results ignored), `open_store_files_and_agent_processes_are_found`, `a_held_transcript_is_seen_through_proc` (review M5), `json_tokens_keep_the_rest_of_the_line` |
 | Cleanup | `credential_scan::scan::tests::*` (every store kind, `.env` values named, promotion, auto reasons and tiers, public repository, JSON keys, scan ids, no store modified); `detect::tests::*` (whole tokens, no merged ranges, labels); `cleanup::tests::*` (refusal without complete marks, dry-run plan across stores, `not_secret` left everywhere, another key or other stores refused) |
 
 Not tested here: hostile page scripts against a real browser (written in
@@ -778,3 +855,32 @@ fallback, and the "what needs you" page itself (ADR-046 branch).
 | L9 frame ancestry | `FieldHandle::frames`, every frame checked | `destination_binding…` (`nested-frame`) |
 | L10 usage text, test flag | `value` removed from the usage; `--same-user-for-testing` only in debug builds | — |
 | T1–T6 | `harden()` in a child process; `submit-out` now expects nothing typed and nothing sent; exact storage-state lists; consumer owned by the workspace user refused and broker uid distinct from the client; the socket test's claim narrowed; `.env` values in the scan tests | as above |
+
+## Review fixes, part 3
+
+Review of the adapter, the browser, the alert and the redaction.
+
+| Finding | Change | Test |
+|---|---|---|
+| M1 password in the returned storage state | the whole context state is searched for the password in common encodings before anything is handed over; `secret_in_state` | `finds_the_password_in_any_common_encoding`, `a_site_that_stores_the_password_hands_back_nothing`; real Chrome: `real_browser_refuses_a_state_that_holds_the_password` |
+| M2 server-chosen KDF | required `[store]` KDF pin (kind and minimums); weaker or other answers refused before deriving; PBKDF2 floor 600 000 | `kdf_pin_refuses_weaker_or_other_answers`, `kdf_bounds`, `store_needs_a_kdf_pin`, `a_prelogin_downgrade_is_refused_before_the_hash_is_sent` (no token request after a downgrade) |
+| M3 check rebuilt from redacted stores | check with the pre-write detector; `remaining_at` names the places | `the_check_after_the_writes_searches_with_the_original_list` |
+| M4 checkpoint results ignored | result rows checked, retried, WAL empty at the end, a checkpoint before the transaction; "in use" otherwise | `a_database_in_use_fails_the_redaction` |
+| M5 `--bots-stopped` only a promise | `require_quiet`: open store files, `claude`/`codex` processes, `nucleus*` tmux sessions | `open_store_files_and_agent_processes_are_found`, `a_held_transcript_is_seen_through_proc` |
+| L1 Chrome outlives a dropped context | `Drop for CdpContext` runs the close hook | — (needs a real browser) |
+| L2 descriptor hygiene | `pipe2(O_CLOEXEC)` on Linux; a lock around pipe creation and spawn; `dup2` copies closed | — |
+| L3 targets run unarmed | workers get auto-attach; other types stay paused; a failed arm never runs | `workers_are_armed_and_other_targets_stay_paused`, `a_target_whose_interception_fails_never_runs` |
+| L4 downloads | denied for the context | — (real Chrome) |
+| L5 unzeroed copies | `argon2` built with `zeroize`; store answers read chunk by chunk into a zeroed buffer, each chunk zeroed when not shared. **Not changed:** the CDP fill argument (a `serde_json::Value` copy), `Token`'s plain `String` fields and the copy in `access_token.clone()`, cookie values in the state | — (memory) |
+| L6 unbounded store answers | 64 KiB / 1 MiB limits | `an_oversized_answer_is_refused` |
+| L7 `ca_file` adds a root | with `ca_file`, built-in roots are off | — |
+| L8 proxy without limits | 5 s head timeout, 64 connections | `idle_clients_time_out_and_connections_are_capped` |
+| L9 parse mismatches | partly: a skipped non-UTF-8 file now shows in `remaining_at` and fails the run; such files are still not rewritten, and the `IgnoredAny`/`Value` parse difference is unchanged | `the_check_after_the_writes_searches_with_the_original_list` |
+| L10 `replace_file` details | random temporary name, directory fsync. **Not changed:** the window between the check and the rename (narrowed by M5), owner and xattrs | `an_mtime_or_inode_change_alone_is_a_change` |
+| L11 direct writes to every `memory/*.db` | **not changed**: JSON in TEXT cells is redacted as text, and `vault_index.db` keeps disagreeing with the vault for unimportant values until the note changes or the vault is reindexed | — |
+| L12 alert per restart | **not changed**: a rate limit must still let a new period after an unlock alert at once, which needs the store to record unlocks; the minute tick's `status` audit line also stays | — |
+| T1 real-Chrome tests report ok | `#[ignore]`, fail without `NUCLEUS_TEST_CHROME`, one exact failure per case, loading srcdoc and data frames | run on the Mac |
+| T2 page functions never executed | the fake applies the scripts' own checks only when their text has them (a tripwire); the JavaScript itself is checked by real Chrome only | `the_fill_refuses_a_frame_that_moved_after_the_check`, `destination_binding_on_the_real_driver` (`action-after-fill`: no request at all) |
+| T3 names overclaim | renamed; the collection limit described as the server's | — |
+| T4 untested fail-closed claims | failing `Fetch.enable`, workers and unknown target types, storage holding the password, prelogin downgrade | as above |
+| T5 redaction fixture | a value whose labeled copies are all removed, a concurrent reader, mtime-only and inode-only changes | as above; a writer holding a file open is covered by `require_quiet`, not by the per-file check |

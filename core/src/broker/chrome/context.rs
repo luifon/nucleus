@@ -9,7 +9,10 @@
 //!   before it runs (`waitForDebuggerOnStart`). The guard enables request
 //!   interception (`Fetch.enable`, every URL, request stage) in that target,
 //!   asks it to auto-attach its own children the same way, and only then
-//!   lets it run. No target runs a request before its interception is on.
+//!   lets it run. No target runs a request before its interception is on: a
+//!   target whose interception fails, and a target of a type that cannot be
+//!   armed (worklets, `other`), stays paused. The egress proxy
+//!   ([`super::proxy`]) is a second layer under all of them.
 //! - `Fetch.requestPaused`: every request of every attached target, every
 //!   redirect hop included, stops here. A URL whose origin is not one of the
 //!   reference's permitted origins is failed (`Fetch.failRequest`) before it
@@ -63,6 +66,8 @@ struct Guard {
     last_activity: Option<Instant>,
     /// The broker's own commands that failed in the guard (shown in errors).
     errors: Vec<String>,
+    /// Types of targets kept paused because they cannot be armed.
+    held: Vec<String>,
 }
 
 impl Guard {
@@ -88,20 +93,29 @@ fn fetch_patterns() -> Value {
 }
 
 /// Set up one auto-attached target: interception first, then its own
-/// auto-attach, then let it run.
+/// auto-attach, then let it run. A target of a type that cannot be armed
+/// (worklets, `other`, anything not listed) is never let run (review L3):
+/// it stays paused until the context closes.
 async fn arm(cdp: Arc<Cdp>, guard: Arc<Mutex<Guard>>, session: String, ty: String, waiting: bool) {
-    let mut errs = Vec::new();
-    if matches!(ty.as_str(), "page" | "iframe" | "worker" | "shared_worker" | "service_worker") {
-        if let Err(e) = cdp.send("Fetch.enable", fetch_patterns(), Some(&session)).await {
-            errs.push(format!("Fetch.enable on a {ty}: {e}"));
-        }
+    let frame = matches!(ty.as_str(), "page" | "iframe");
+    let worker = matches!(ty.as_str(), "worker" | "shared_worker" | "service_worker");
+    if !frame && !worker {
+        guard.lock().unwrap().held.push(ty);
+        return;
     }
-    if matches!(ty.as_str(), "page" | "iframe") {
-        for (m, p) in [
-            ("Page.enable", json!({})),
-            ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
-            ("Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
-        ] {
+    let mut errs = Vec::new();
+    if let Err(e) = cdp.send("Fetch.enable", fetch_patterns(), Some(&session)).await {
+        errs.push(format!("Fetch.enable on a {ty}: {e}"));
+    }
+    let mut steps = Vec::new();
+    if frame {
+        steps.push(("Page.enable", json!({})));
+        steps.push(("Page.setLifecycleEventsEnabled", json!({ "enabled": true })));
+    }
+    // Workers start nested workers too: those are attached paused the same way.
+    steps.push(("Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })));
+    if errs.is_empty() {
+        for (m, p) in steps {
             if let Err(e) = cdp.send(m, p, Some(&session)).await {
                 errs.push(format!("{m} on a {ty}: {e}"));
             }
@@ -251,6 +265,10 @@ impl CdpContext {
             .map_err(err)?;
             let bc = cdp.send("Target.createBrowserContext", json!({ "disposeOnDetach": true }), None).await.map_err(err)?;
             ctx.browser_context = bc["browserContextId"].as_str().ok_or_else(|| err("no browser context id"))?.to_string();
+            // No page of the login can save a file (review L4).
+            cdp.send("Browser.setDownloadBehavior", json!({ "behavior": "deny", "browserContextId": ctx.browser_context }), None)
+                .await
+                .map_err(err)?;
             let t = cdp
                 .send("Target.createTarget", json!({ "url": "about:blank", "browserContextId": ctx.browser_context }), None)
                 .await
@@ -562,6 +580,17 @@ impl BrowserContext for CdpContext {
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Browser.close", json!({}), None)).await;
         let f = self.on_close.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
+/// A context dropped without [`BrowserContext::close`] (a panic in the
+/// login) still ends its browser, its proxy and its profile (review L1).
+impl Drop for CdpContext {
+    fn drop(&mut self) {
+        let f = self.on_close.get_mut().ok().and_then(Option::take);
         if let Some(f) = f {
             f();
         }

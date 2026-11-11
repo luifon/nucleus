@@ -43,6 +43,12 @@ pub struct FPage {
     /// A cookie this page sets: (domain, name).
     pub cookies: Vec<(String, String)>,
     pub local_storage: Vec<(String, String)>,
+    /// Targets the page starts after its load, by type (`worker`,
+    /// `worklet`, `other`), each attached paused on its own session.
+    pub targets: Vec<&'static str>,
+    /// The child frame navigates here right after the broker read the
+    /// form's destination (a race between the check and the fill).
+    pub frame_after_check: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -53,6 +59,8 @@ pub struct Log {
     pub requests: Vec<(String, Vec<String>, bool)>,
     /// For each `runIfWaitingForDebugger`: (session, interception was on).
     pub runs: Vec<(String, bool)>,
+    /// Sessions on which `Target.setAutoAttach` was sent.
+    pub auto_attach: Vec<String>,
     pub closed: bool,
 }
 
@@ -60,6 +68,8 @@ pub struct Log {
 pub struct FakeChrome {
     pub pages: HashMap<String, FPage>,
     pub log: Arc<Mutex<Log>>,
+    /// Sessions whose `Fetch.enable` fails.
+    pub fail_fetch_enable: Vec<String>,
 }
 
 impl FakeChrome {
@@ -77,7 +87,7 @@ impl FakeChrome {
         let (a, b) = tokio::io::duplex(1 << 20);
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
-        let peer = Peer { pages: self.pages.clone(), log: self.log.clone(), ..Default::default() };
+        let peer = Peer { pages: self.pages.clone(), log: self.log.clone(), fail_fetch: self.fail_fetch_enable.clone(), ..Default::default() };
         tokio::spawn(peer.run(br, bw));
         Cdp::start(ar, aw)
     }
@@ -117,6 +127,8 @@ struct Peer {
     worlds: HashMap<i64, String>,
     filled: Vec<String>,
     action_override: Option<String>,
+    fail_fetch: Vec<String>,
+    frame_override: Option<String>,
 }
 
 fn frame_of(object: &str) -> String {
@@ -191,11 +203,19 @@ impl Peer {
                 self.current = nav.url.clone();
                 self.filled.clear();
                 self.action_override = None;
+                self.frame_override = None;
                 self.event("Page.frameNavigated", json!({ "frame": { "id": "main", "url": nav.url } }), Some("s-main"));
                 if let Some((_, true)) = &page.frame {
                     self.event(
                         "Target.attachedToTarget",
                         json!({ "sessionId": "s-child", "targetInfo": { "targetId": "oopif", "type": "iframe" }, "waitingForDebugger": true }),
+                        Some("s-main"),
+                    );
+                }
+                for (i, ty) in page.targets.iter().enumerate() {
+                    self.event(
+                        "Target.attachedToTarget",
+                        json!({ "sessionId": format!("s-t{i}-{ty}"), "targetInfo": { "targetId": format!("t{i}"), "type": ty }, "waitingForDebugger": true }),
                         Some("s-main"),
                     );
                 }
@@ -228,7 +248,7 @@ impl Peer {
     fn frame_url(&self, frame: &str) -> String {
         match frame {
             "main" => self.current.clone(),
-            _ => self.page().frame.map(|f| f.0).unwrap_or_default(),
+            _ => self.frame_override.clone().or_else(|| self.page().frame.map(|f| f.0)).unwrap_or_default(),
         }
     }
 
@@ -250,7 +270,18 @@ impl Peer {
                 );
             }
             "Fetch.enable" => {
-                self.fetch_on.push(session.unwrap_or_default().to_string());
+                let s = session.unwrap_or_default().to_string();
+                if self.fail_fetch.contains(&s) {
+                    self.out.push(json!({ "id": id, "error": { "code": -32000, "message": "Fetch.enable failed" } }));
+                    return;
+                }
+                self.fetch_on.push(s);
+                self.reply(id, json!({}));
+            }
+            "Target.setAutoAttach" => {
+                if let Some(s) = session {
+                    self.log.lock().unwrap().auto_attach.push(s.to_string());
+                }
                 self.reply(id, json!({}));
             }
             "Runtime.runIfWaitingForDebugger" => {
@@ -303,8 +334,11 @@ impl Peer {
                 let furl = self.frame_url(&frame);
                 let args = p["arguments"].as_array().cloned().unwrap_or_default();
                 if f.starts_with("/*nucleus:fill*/") {
+                    // Review T2: the origin check is the script's; the fake
+                    // applies it only when the script still has it.
+                    let checks = f.contains(r#"if (!permitted.includes(location.origin)) return "origin";"#);
                     let permitted: Vec<String> = serde_json::from_value(args[1]["value"].clone()).unwrap_or_default();
-                    if !permitted.contains(&origin(&furl)) {
+                    if checks && !permitted.contains(&origin(&furl)) {
                         return self.reply(id, json!({ "result": { "value": "origin" } }));
                     }
                     let v = args[0]["value"].as_str().unwrap_or_default().to_string();
@@ -322,10 +356,14 @@ impl Peer {
                     self.reply(id, json!({ "result": { "value": "ok" } }));
                 } else if f.starts_with("/*nucleus:submit_target*/") {
                     let t = self.target();
+                    if let Some(u) = self.page().frame_after_check {
+                        self.frame_override = Some(u);
+                    }
                     self.reply(id, json!({ "result": { "value": t } }));
                 } else if f.starts_with("/*nucleus:submit*/") {
                     let t = self.target();
-                    if Some(t.as_str()) != args[0]["value"].as_str() {
+                    let checks = f.contains("if (dest !== expected) return { changed: dest };");
+                    if checks && Some(t.as_str()) != args[0]["value"].as_str() {
                         return self.reply(id, json!({ "result": { "value": { "changed": t } } }));
                     }
                     self.reply(id, json!({ "result": { "value": { "sent": true } } }));

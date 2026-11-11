@@ -10,6 +10,7 @@ use super::origin::HttpsOrigin;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StorageState {
@@ -61,6 +62,119 @@ impl StorageState {
             .collect();
         Self { cookies, origins: origins_state }
     }
+
+    /// Whether any text of the state (cookie names, values, domains and
+    /// paths, every per-origin storage key and value) holds `value` in a
+    /// form a page script can produce cheaply: as it is, in another letter
+    /// case, percent-encoded (`encodeURIComponent` or form encoding),
+    /// JSON-escaped, base64 or base64url (at any byte alignment inside a
+    /// longer encoded text), or hex (review M1: a page that copies the typed
+    /// password into a cookie or `localStorage` must not hand it to the
+    /// session). An empty value is never found.
+    pub fn holds(&self, value: &str) -> bool {
+        if value.is_empty() {
+            return false;
+        }
+        let needles = Needles::new(value);
+        let mut texts: Vec<&str> = Vec::new();
+        for c in &self.cookies {
+            texts.extend([c.name.as_str(), c.value.as_str(), c.domain.as_str(), c.path.as_str()]);
+            json_texts(&c.rest, &mut texts);
+        }
+        for o in &self.origins {
+            texts.push(o.origin.as_str());
+            json_texts(&o.rest, &mut texts);
+        }
+        texts.into_iter().any(|t| needles.found_in(t))
+    }
+}
+
+fn json_texts<'a>(m: &'a serde_json::Map<String, serde_json::Value>, out: &mut Vec<&'a str>) {
+    fn walk<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => json_texts(o, out),
+            _ => {}
+        }
+    }
+    for (k, v) in m {
+        out.push(k);
+        walk(v, out);
+    }
+}
+
+/// The encoded forms of one secret value, zeroed on drop.
+struct Needles {
+    /// Compared as they are: the value, its JSON escape, base64 forms.
+    exact: Vec<Zeroizing<String>>,
+    /// Compared with a lowercased text: the lowercased value and its hex.
+    folded: Vec<Zeroizing<String>>,
+}
+
+impl Needles {
+    fn new(value: &str) -> Self {
+        use base64::Engine;
+        let mut exact = vec![Zeroizing::new(value.to_string())];
+        let json = Zeroizing::new(serde_json::to_string(value).unwrap_or_default());
+        exact.push(Zeroizing::new(json.trim_matches('"').to_string()));
+        // base64 of the value at each alignment inside a longer text: only
+        // the characters every bit of which comes from the value.
+        let bytes = value.as_bytes();
+        for k in 0..3usize {
+            let mut buf = Zeroizing::new(vec![0u8; k]);
+            buf.extend_from_slice(bytes);
+            for engine in [&base64::engine::general_purpose::STANDARD, &base64::engine::general_purpose::URL_SAFE] {
+                let enc = Zeroizing::new(engine.encode(&*buf));
+                let start = (k * 8).div_ceil(6);
+                let end = (buf.len() * 8) / 6;
+                if end >= start + 4 {
+                    exact.push(Zeroizing::new(enc[start..end].to_string()));
+                }
+            }
+        }
+        let mut hex = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+        for b in bytes {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let folded = vec![Zeroizing::new(value.to_lowercase()), hex];
+        exact.retain(|n| !n.is_empty());
+        exact.dedup();
+        Self { exact, folded }
+    }
+
+    fn found_in(&self, text: &str) -> bool {
+        let variants = [Zeroizing::new(text.to_string()), percent_decoded(text, false), percent_decoded(text, true)];
+        variants.iter().any(|t| {
+            let lower = Zeroizing::new(t.to_lowercase());
+            self.exact.iter().any(|n| t.contains(n.as_str())) || self.folded.iter().any(|n| lower.contains(n.as_str()))
+        })
+    }
+}
+
+/// `text` with every `%XX` decoded (and `+` as a space with `plus`); bytes
+/// that are not UTF-8 after decoding become U+FFFD.
+fn percent_decoded(text: &str, plus: bool) -> Zeroizing<String> {
+    let b = text.as_bytes();
+    let mut out = Zeroizing::new(Vec::with_capacity(b.len()));
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                    out.push(h * 16 + l);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+            }
+            b'+' if plus => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Merge `new` (already limited to `origins`) into the storage-state file
@@ -116,6 +230,51 @@ mod tests {
     fn origin_state(o: &str) -> OriginState {
         let rest = serde_json::json!({"localStorage": [{"name": "k", "value": "v"}]});
         OriginState { origin: o.into(), rest: rest.as_object().unwrap().clone() }
+    }
+
+    /// Review M1: the password copied into a cookie or `localStorage` by
+    /// a page script is found in every common encoding; other values are not.
+    #[test]
+    fn finds_the_password_in_any_common_encoding() {
+        use base64::Engine;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        let pw = "S1te pass/Qx9+é";
+        let b64 = |s: &str| STANDARD.encode(s);
+        let hex: String = pw.bytes().map(|b| format!("{b:02X}")).collect();
+        let pct: String = url::form_urlencoded::byte_serialize(pw.as_bytes()).collect();
+        let uri = pct.replace('+', "%20");
+        let forms = [
+            pw.to_string(),
+            pw.to_uppercase(),
+            format!("pw={uri}; path=/"),
+            pct.clone(),
+            b64(pw),
+            URL_SAFE_NO_PAD.encode(pw),
+            // Inside a longer encoded text, at each byte alignment.
+            b64(&format!("{{\"u\":\"a\",\"p\":\"{pw}\"}}")),
+            b64(&format!("x{pw}")),
+            b64(&format!("xy{pw}")),
+            // base64 then percent-encoded (a cookie value).
+            url::form_urlencoded::byte_serialize(b64(pw).as_bytes()).collect(),
+            hex.clone(),
+            hex.to_lowercase(),
+            serde_json::json!({ "draft": { "password": pw } }).to_string(),
+        ];
+        for (i, f) in forms.iter().enumerate() {
+            let mut c = cookie("c", "login.example.com");
+            c.value = f.clone();
+            assert!(StorageState { cookies: vec![c], origins: vec![] }.holds(pw), "cookie form {i}: {f}");
+            let rest = serde_json::json!({"localStorage": [{"name": "autosave", "value": f}]});
+            let o = OriginState { origin: "https://login.example.com".into(), rest: rest.as_object().unwrap().clone() };
+            assert!(StorageState { cookies: vec![], origins: vec![o] }.holds(pw), "storage form {i}: {f}");
+            // In a storage key.
+            let rest = serde_json::json!({"localStorage": [{"name": f, "value": "1"}]});
+            let o = OriginState { origin: "https://login.example.com".into(), rest: rest.as_object().unwrap().clone() };
+            assert!(StorageState { cookies: vec![], origins: vec![o] }.holds(pw), "storage key form {i}: {f}");
+        }
+        let clean = StorageState { cookies: vec![cookie("sid", "login.example.com")], origins: vec![origin_state("https://login.example.com")] };
+        assert!(!clean.holds(pw));
+        assert!(!clean.holds(""));
     }
 
     #[test]

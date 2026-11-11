@@ -134,6 +134,11 @@ async fn destination_binding_on_the_real_driver() {
         if matches!(name, "form-elsewhere" | "frame" | "oopif") {
             assert!(log.fills.iter().all(|(_, v)| v != PASS), "{name}: password typed");
         }
+        // Review T2: the submit function compares the destination in the
+        // same call, so a changed destination is never even requested.
+        if name == "action-after-fill" {
+            assert!(!log.requests.iter().any(|r| r.0 == EVIL), "{name}: the submit went out: {:?}", log.requests);
+        }
         assert!(log.runs.iter().all(|(_, armed)| *armed), "{name}: a target ran unarmed");
         assert!(log.closed, "{name}");
     }
@@ -170,4 +175,69 @@ async fn username_alone_first_then_password() {
         .page(HOME, home());
     login(&b, &reference(), &item()).await.unwrap();
     assert_eq!(b.log().fills.len(), 2);
+}
+
+/// Review M1: a site that copies the typed password into its storage (an
+/// autosave library, an old "remember me" cookie) gets the login refused and
+/// nothing is handed back, whatever the encoding.
+#[tokio::test]
+async fn a_site_that_stores_the_password_hands_back_nothing() {
+    use base64::Engine;
+    for stored in [PASS.to_string(), base64::engine::general_purpose::STANDARD.encode(format!("{{\"pw\":\"{PASS}\"}}"))] {
+        let mut h = home();
+        h.local_storage.push(("form-autosave".into(), stored.clone()));
+        let b = FakeChrome::default().page(LOGIN, form()).page(POST, after_login()).page(HOME, h);
+        assert_eq!(login(&b, &reference(), &item()).await.err(), Some(LoginFailure::SecretInState), "{stored}");
+        assert!(b.log().closed);
+    }
+}
+
+/// Review T2: the frame navigates to another origin between the broker's
+/// check and the fill; the fill function's own origin check refuses.
+#[tokio::test]
+async fn the_fill_refuses_a_frame_that_moved_after_the_check() {
+    let frame = "https://login.example.com/frame";
+    let b = FakeChrome::default().page(
+        LOGIN,
+        FPage {
+            fields: vec![("password", frame.into())],
+            frame: Some((frame.into(), false)),
+            action: Some(POST.into()),
+            frame_after_check: Some(EVIL.into()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(login(&b, &reference(), &item()).await.err(), Some(LoginFailure::Browser(_))));
+    assert!(b.log().fills.is_empty(), "{:?}", b.log().fills);
+}
+
+/// Review T4: a target whose interception cannot be turned on is never let
+/// run, and the login fails.
+#[tokio::test]
+async fn a_target_whose_interception_fails_never_runs() {
+    let b = FakeChrome { fail_fetch_enable: vec!["s-main".into()], ..site() };
+    assert!(matches!(login(&b, &reference(), &item()).await.err(), Some(LoginFailure::Browser(_))));
+    let log = b.log();
+    assert!(!log.runs.iter().any(|(s, _)| s == "s-main"), "{:?}", log.runs);
+    assert!(log.fills.is_empty());
+}
+
+/// Review L3 and T4: a worker is armed (interception and its own
+/// auto-attach) before it runs; a target of a type that cannot be armed
+/// stays paused.
+#[tokio::test]
+async fn workers_are_armed_and_other_targets_stay_paused() {
+    let b = FakeChrome::default()
+        .page(LOGIN, FPage { targets: vec!["worker", "service_worker", "worklet", "other"], ..form() })
+        .page(POST, after_login())
+        .page(HOME, home());
+    login(&b, &reference(), &item()).await.unwrap();
+    let log = b.log();
+    for s in ["s-t0-worker", "s-t1-service_worker"] {
+        assert!(log.runs.iter().any(|(r, armed)| r == s && *armed), "{s}: {:?}", log.runs);
+        assert!(log.auto_attach.iter().any(|a| a == s), "{s}: {:?}", log.auto_attach);
+    }
+    for s in ["s-t2-worklet", "s-t3-other"] {
+        assert!(!log.runs.iter().any(|(r, _)| r == s), "{s} ran: {:?}", log.runs);
+    }
 }
