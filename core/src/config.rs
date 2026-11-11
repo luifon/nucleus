@@ -30,6 +30,7 @@ pub struct Settings {
     pub backup: BackupConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
+    pub needs_you: NeedsYouConfig,
     pub ports: PortsConfig,
 }
 
@@ -204,36 +205,10 @@ pub struct SkillLearnerConfig {
     /// rest wait for the next run.
     #[serde(default = "default_promotions_per_night")]
     pub promotions_per_night: u32,
-    /// After a nightly run that filed or revised suggestions still pending
-    /// at its end, queue one WhatsApp notice to the operator's DM (ADR-038).
-    #[serde(default = "default_true_bool")]
-    pub notify: bool,
-    /// The notice texts (`[skill_learner.texts]`).
-    #[serde(default)]
-    pub texts: SkillLearnerTexts,
-}
-
-/// The WhatsApp notice after a nightly skill-gap-learner run (ADR-038).
-/// `{count}` is the number of new pending suggestions, `{link}` the
-/// dashboard's Skills page (or the one suggestion's page), empty when
-/// `NUCLEUS_PUBLIC_URL` is unset. Code fills only these two values; no
-/// suggestion text goes into the notice.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct SkillLearnerTexts {
-    /// One new pending suggestion.
-    pub notice_one: String,
-    /// More than one.
-    pub notice_many: String,
-}
-
-impl Default for SkillLearnerTexts {
-    fn default() -> Self {
-        Self {
-            notice_one: "🧩 1 new skill suggestion to review on the dashboard. {link}".into(),
-            notice_many: "🧩 {count} new skill suggestions to review on the dashboard. {link}".into(),
-        }
-    }
+    // The nightly WhatsApp notice (`notify`, `[skill_learner.texts]`) was
+    // removed by ADR-046: pending suggestions are reported in the daily
+    // "what needs you" message. Serde ignores the old keys, so a
+    // nucleus.toml that still sets them loads.
 }
 
 impl Default for SkillLearnerConfig {
@@ -256,8 +231,6 @@ impl Default for SkillLearnerConfig {
             candidate_min_days: default_candidate_min_days(),
             candidate_expire_days: default_candidate_expire_days(),
             promotions_per_night: default_promotions_per_night(),
-            notify: true,
-            texts: SkillLearnerTexts::default(),
         }
     }
 }
@@ -592,6 +565,58 @@ fn default_vault_exclude() -> Vec<String> {
         "**/_attachments/**".to_string(),
         "**/assets/**".to_string(),
     ]
+}
+
+/// ADR-046 "what needs you": when the daily WhatsApp message is due. All
+/// defaulted, so a nucleus.toml without a `[needs_you]` table loads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NeedsYouConfig {
+    /// Queue the daily message (only on a day whose list is not empty).
+    pub daily: bool,
+    /// Local time (`HH:MM`, in `NUCLEUS_TZ`) from which the day's message
+    /// is due. A tick after it (the machine was asleep) still sends it the
+    /// same day; a day that passed is not sent late.
+    pub time: String,
+    /// The days the message is sent: `mon` … `sun`.
+    pub days: Vec<String>,
+    /// The code-owned texts (`[needs_you.texts]`).
+    pub texts: NeedsYouTexts,
+}
+
+impl Default for NeedsYouConfig {
+    fn default() -> Self {
+        Self {
+            daily: true,
+            time: "09:00".into(),
+            days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].into_iter().map(String::from).collect(),
+            texts: NeedsYouTexts::default(),
+        }
+    }
+}
+
+/// The daily message's own lines. `{count}` is the number of items; code
+/// fills only that. The item lines are code-written per item kind and are
+/// not configurable.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NeedsYouTexts {
+    /// The first message's first line.
+    pub header: String,
+    /// The first line of each further message of a split list.
+    pub continued: String,
+    /// A line for a source that could not be read (`{source}`).
+    pub unreadable: String,
+}
+
+impl Default for NeedsYouTexts {
+    fn default() -> Self {
+        Self {
+            header: "📋 What needs you ({count}):".into(),
+            continued: "📋 What needs you (continued):".into(),
+            unreadable: "⚠️ Could not read {source}; check the dashboard.".into(),
+        }
+    }
 }
 
 /// ADR-035 weekly vault check. All defaulted, so a nucleus.toml without a
@@ -1526,6 +1551,8 @@ struct TomlConfig {
     tasks: TasksConfig,
     #[serde(default)]
     work: WorkConfig,
+    #[serde(default)]
+    needs_you: NeedsYouConfig,
     ports: PortsConfig,
 }
 
@@ -1640,6 +1667,7 @@ impl Settings {
             backup,
             tasks: toml.tasks,
             work: toml.work,
+            needs_you: toml.needs_you,
             ports: toml.ports,
         })
     }
@@ -1999,14 +2027,41 @@ mod skill_learner_config_tests {
         let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
         let cfg: SkillLearnerConfig = example["skill_learner"].clone().try_into().unwrap();
         let d = SkillLearnerConfig::default();
-        assert_eq!((cfg.notify, &cfg.texts), (d.notify, &d.texts));
         assert_eq!(cfg.backfill_max_new_per_night, d.backfill_max_new_per_night);
         assert_eq!(
             (cfg.candidate_min_days, cfg.candidate_expire_days, cfg.promotions_per_night),
             (d.candidate_min_days, d.candidate_expire_days, d.promotions_per_night)
         );
         let empty: SkillLearnerConfig = toml::from_str("").unwrap();
-        assert!(empty.notify && empty.texts == d.texts);
+        assert_eq!(empty.promotions_per_night, d.promotions_per_night);
+    }
+
+    /// ADR-046 removed the nightly notice; a nucleus.toml that still sets
+    /// its keys loads.
+    #[test]
+    fn the_removed_notice_keys_still_load() {
+        let cfg: SkillLearnerConfig = toml::from_str(
+            "notify = true\n[texts]\nnotice_one = \"x {link}\"\nnotice_many = \"{count} {link}\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.promotions_per_night, SkillLearnerConfig::default().promotions_per_night);
+    }
+}
+
+#[cfg(test)]
+mod needs_you_config_tests {
+    use super::*;
+
+    /// The documented example and the code defaults must not drift.
+    #[test]
+    fn example_needs_you_table_matches_defaults() {
+        let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+        let cfg: NeedsYouConfig = example["needs_you"].clone().try_into().unwrap();
+        assert_eq!(cfg, NeedsYouConfig::default());
+        let empty: NeedsYouConfig = toml::from_str("").unwrap();
+        assert_eq!(empty, NeedsYouConfig::default());
+        assert_eq!(empty.time, "09:00");
+        assert_eq!(empty.days.len(), 7, "every day, weekends included");
     }
 }
 

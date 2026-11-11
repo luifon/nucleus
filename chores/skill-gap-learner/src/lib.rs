@@ -16,10 +16,9 @@
 //!
 //! Every model pass files skill suggestions for the operator; none writes a
 //! skill. The operator accepts or rejects them (`nucleus skills
-//! suggestions`, the dashboard). At the end of the run, when any pass filed
-//! or revised suggestions that are still pending, one WhatsApp notice goes
-//! to the operator's DM with their count and the dashboard link
-//! ([`notice`]).
+//! suggestions`, the dashboard). Pending suggestions reach WhatsApp only in
+//! the daily "what needs you" message (ADR-046), which replaced the nightly
+//! notice of ADR-038.
 //!
 //! `sweep`, `backfill` and `promote` run steps 1, 2 and 3 alone, with
 //! `--limit` and `--dry-run` for a manual check (a dry run works on a
@@ -27,7 +26,6 @@
 //! sessions whose completed turns have waited too long for review, for the
 //! heartbeat; it writes nothing.
 
-mod notice;
 mod parts;
 mod prefilter;
 mod promote;
@@ -390,7 +388,7 @@ async fn backlog(workspace_root: &Path, settings: &Settings, hours: u32) -> Resu
 }
 
 /// What the nightly run's passes did: their summary lines, the first error,
-/// and every suggestion they filed or revised (the notice counts them).
+/// and every suggestion they filed or revised (the run logs their count).
 #[derive(Default)]
 struct Nightly {
     lines: Vec<String>,
@@ -429,7 +427,7 @@ async fn nightly_sweep(workspace_root: &Path, settings: &Settings, out: &mut Nig
             }
             Err(e) => {
                 // The suggestions filed before the error are stored: they
-                // still get their notice.
+                // are still counted.
                 if let Some(failed) = e.downcast_ref::<sweep::PassFailed>() {
                     out.filed.extend(failed.report.created.iter().map(|(id, _)| *id));
                     out.filed.extend(&failed.report.revised);
@@ -437,34 +435,6 @@ async fn nightly_sweep(workspace_root: &Path, settings: &Settings, out: &mut Nig
                 out.fail(format!("{} pass failed: {e:#}", pass.as_str()));
             }
         }
-    }
-}
-
-/// Queue the WhatsApp notice for the suggestions the run filed or revised
-/// that are still pending (none when there are none). A failure is logged;
-/// it does not stop the run.
-async fn notify_suggestions(workspace_root: &Path, settings: &Settings, filed: &[i64]) {
-    let cfg = &settings.skill_learner;
-    if !cfg.notify || filed.is_empty() {
-        return;
-    }
-    let result = async {
-        let pool = skill_learner::open(workspace_root).await?;
-        let pending = notice::new_pending(&pool, filed).await?;
-        if pending.is_empty() {
-            return Ok(None);
-        }
-        let store = skill_learner::store_id(&pool).await?;
-        let wa = nucleus_core::whatsapp_queue::open(workspace_root).await?;
-        notice::queue(&wa, &store, &cfg.texts, settings.public_urls.nucleus.as_deref(), &pending)
-            .await
-            .map(|row| row.map(|r| (r, pending.len())))
-    }
-    .await;
-    match result {
-        Ok(Some((row, n))) => tracing::info!("learn: queued the WhatsApp notice for {n} new suggestion(s) (outbound #{row})"),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("learn: the WhatsApp notice for new suggestions was not queued: {e:#}"),
     }
 }
 
@@ -532,7 +502,7 @@ async fn library_review(
     let lib = review::Library::load(&pool, &roots, summary_fn(workspace_root)()).await?;
     match review::review(&backend, &pool, workspace_root, &roots, &lib, task, origin).await {
         Ok(o) => {
-            // The suggestions are stored: they are returned (for the notice)
+            // The suggestions are stored: they are returned (and counted)
             // even when the run row cannot be closed.
             let mut filed: Vec<i64> = o.created.iter().map(|(id, _, _)| *id).collect();
             filed.extend(o.revised.iter().map(|(_, new)| *new));
@@ -567,8 +537,9 @@ async fn library_review(
 /// (ADR-038), the candidate workflows, then the ADR-017 periodic arm: pure
 /// auto-archive of stale agent-created skills, the gap pass over recent
 /// diaries and the curator, both as suggestions. A step that fails does not
-/// stop the later ones; the run reports the first failure at the end, after
-/// the one WhatsApp notice for everything the run filed.
+/// stop the later ones; the run reports the first failure at the end.
+/// Pending suggestions are reported in the daily "what needs you" message
+/// (ADR-046), not by this run.
 async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     let operator_root = skills::personal_skills_root(workspace_root);
     let cfg = &settings.skill_learner;
@@ -613,8 +584,7 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     // run when nights were missed (ADR-029 watermark).
     let today = chrono::Local::now().date_naive();
     let floor = today - chrono::Duration::days(GAP_WINDOW_DAYS - 1);
-    // No `?` before the notice: the suggestions filed above get it whatever
-    // fails here.
+    // No `?` here: a failure is recorded and the later steps still run.
     let from = match chore_state::resume_date_after(workspace_root, LEARN_WATERMARK_KEY, GAP_WINDOW_DAYS - 1).await {
         Ok(d) => d.min(floor),
         Err(e) => {
@@ -667,8 +637,14 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         }
     };
 
-    // One notice for the whole run.
-    notify_suggestions(workspace_root, settings, &run.filed).await;
+    // The operator hears about pending suggestions in the daily "what
+    // needs you" message (ADR-046); the run only logs how many it filed.
+    let mut filed = run.filed.clone();
+    filed.sort_unstable();
+    filed.dedup();
+    if !filed.is_empty() {
+        tracing::info!("learn: {} suggestion(s) filed or revised this run", filed.len());
+    }
 
     let summary = format!("stale={stale} archived={} · {gap_summary} · {curate_summary}", archived.len());
     let nothing_happened = archived.is_empty()

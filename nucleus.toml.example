@@ -91,17 +91,23 @@ backfill_max_new_per_night = 5  # stop the backfill for the night above this man
 candidate_min_days = 2
 candidate_expire_days = 14
 promotions_per_night = 5     # promotion reviews per run
-# After a nightly run that filed or revised suggestions (any pass), one WhatsApp message to
-# the operator's DM with the count and the dashboard link (NUCLEUS_PUBLIC_URL +
-# /skills; no link when unset). Never carries suggestion text.
-notify = true
+# Pending suggestions are reported in the daily "what needs you" message
+# ([needs_you], ADR-046); the nightly notice (notify, [skill_learner.texts]) was removed.
 
-# {count} = new pending suggestions, {link} = the dashboard page (empty when
-# NUCLEUS_PUBLIC_URL is unset). Keep {link} bare: WhatsApp breaks a URL inside
-# `*` bold markers.
-[skill_learner.texts]
-notice_one = "🧩 1 new skill suggestion to review on the dashboard. {link}"
-notice_many = "🧩 {count} new skill suggestions to review on the dashboard. {link}"
+[needs_you]
+# ADR-046: one WhatsApp message to the operator's DM listing what waits on him
+# (work items, approvals, logins, suggestions, reviews, failed reminder fires),
+# sent only on a day whose list is not empty. Code-owned lines only; split at
+# 1 500 characters. The dashboard page /needs-you shows the same list.
+daily = true
+time = "09:00"   # local time in NUCLEUS_TZ; a later tick the same day still sends it
+days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+# {count} = number of items, {source} = a source that could not be read.
+[needs_you.texts]
+header = "📋 What needs you ({count}):"
+continued = "📋 What needs you (continued):"
+unreadable = "⚠️ Could not read {source}; check the dashboard."
 
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.

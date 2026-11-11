@@ -1,7 +1,8 @@
 # ADR-046 — "What needs you" view
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted (2026-11-11, starting version) — built; see
+[ADR-046-implementation-notes.md](ADR-046-implementation-notes.md)
 
 **Relates to:**
 - [ADR-015](ADR-015-nucleus-dashboard-unified-operator-app.md) — the

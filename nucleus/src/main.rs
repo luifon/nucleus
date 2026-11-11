@@ -37,6 +37,7 @@ Operator tools:
   skills <sub>          skill suggestions (suggestions list|show|accept|…, suggest)
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
+  needs-you <sub>       what waits on you (list|preview)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
 
@@ -97,6 +98,7 @@ async fn main() -> Result<()> {
             nucleus_dashboard::run(sub).await
         }
         "reminders" => reminders::run(sub).await,
+        "needs-you" => reminders::needs_you::run(sub).await,
         "skill-gap-learner" => skill_gap_learner::run(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "session-search" => nucleus_core::cmd::session_search::run(sub).await,

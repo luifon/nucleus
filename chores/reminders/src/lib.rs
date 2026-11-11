@@ -15,6 +15,7 @@
 //!   history  query the per-fire audit log
 //!   due      polling tick — run from launchd every minute
 
+pub mod needs_you;
 pub mod store;
 
 
@@ -30,7 +31,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const AGENT_NAME: &str = "reminders";
-const DB_PATH: &str = "memory/reminders.db";
+pub const DB_PATH: &str = "memory/reminders.db";
 
 #[derive(Parser)]
 #[command(name = "reminders", about = "Nucleus scheduled reminders")]
@@ -568,6 +569,9 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     if resumed > 0 {
         tracing::info!(count = resumed, "auto-resumed paused reminders");
     }
+
+    // ADR-046: the daily "what needs you" message, when it is due.
+    needs_you::daily_tick(settings, workspace_root, &pool).await;
 
     let work = store::pending_due_with_channels(&pool, now).await?;
     if work.is_empty() {
