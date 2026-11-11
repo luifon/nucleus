@@ -50,6 +50,7 @@ Operator tools:
   engineers <sub>       per-repository engineers (list|add|resolve|show)
   agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
+  sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
   broker <sub>          login broker (serve|status|unlock|lock|login)
 
 Updates (ADR-043):
@@ -131,6 +132,7 @@ async fn main() -> Result<()> {
             | "engineers"
             | "agents"
             | "secrets"
+            | "sandbox"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -181,6 +183,7 @@ async fn main() -> Result<()> {
         "agents" => nucleus_core::cmd::agents::run(sub).await,
         "node" => nucleus_core::cmd::node::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
+        "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "broker" => nucleus_core::cmd::broker::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
         "-h" | "--help" | "help" => {

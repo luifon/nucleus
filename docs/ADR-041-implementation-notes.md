@@ -1,8 +1,10 @@
-# ADR-041 implementation notes — layer 1, the delete guard hook
+# ADR-041 implementation notes
 
-Status: built, not installed. These notes are merged into ADR-041
-("Implementation notes" and "Verification") when the ADR is accepted.
-Layer 2 (the write sandbox) is not part of this change.
+Layer 1, the delete guard hook: built, not installed (this part of the
+notes, up to "Layer 2 — the write sandbox"). Layer 2: built and tested,
+turned on nowhere (the section "Layer 2 — the write sandbox" at the end).
+These notes are merged into ADR-041 ("Implementation notes" and
+"Verification") when the ADR is accepted.
 
 The second revision follows an adversarial review of the first commit. The
 design rules it applies, and the findings each one answers, are in "Design
@@ -596,3 +598,316 @@ git at `/usr/bin/git`, bash) on 2026-11-11. What was Linux-specific:
 - The ADR-040 escalation in a real Claude Code session (it is tested with
   the real `nucleus delete-guard hook` and `nucleus approvals request`
   binaries in `nucleus/tests/delete_approval_it.rs`, with a temporary home).
+
+## Layer 2 — the write sandbox
+
+Status: built and tested; the sandbox is turned on nowhere. The installer
+has run only against temporary settings files, no session has run
+sandboxed, and nothing was installed on any machine.
+
+### What was built
+
+| Part | Path |
+|---|---|
+| Write profiles, the two lists, the settings object, `[sandbox]` | `core/src/sandbox/mod.rs` |
+| Violation reader and `allowWrite` proposals | `core/src/sandbox/collect.rs` |
+| Machine check | `core/src/sandbox/doctor.rs` |
+| `nucleus sandbox settings\|show\|collect\|doctor` | `core/src/cmd/sandbox.rs` |
+| `--settings` at spawn (Rust) | `build_claude_args` in `core/src/claude_session.rs`; `core/src/session_profile.rs`; `WorkerProfile::write_profile` in `core/src/tasks.rs` |
+| `--settings` at spawn (WhatsApp) | `messaging/whatsapp/src/sandbox.ts`, `launchWindow` in `messaging/whatsapp/src/claude_session.ts` |
+| Installer for the interactive sessions | `tools/sandbox/install-sandbox-settings.sh` |
+| Installer tests (temporary files only) | `tools/tests/test-install-sandbox-settings.sh` |
+| Configuration | `[sandbox]` in `nucleus.toml.example` |
+
+### What Claude Code does
+
+Source: code.claude.com/docs/en/sandboxing, /settings and
+/settings-reference (read 2026-11-11 from the `.md` pages; Claude Code
+2.1.322 on this Mac). Facts the design depends on:
+
+- A sandboxed command can write to the working folder, the per-user temp
+  folder, the `--add-dir` folders and `sandbox.filesystem.allowWrite`.
+  `<workspace>/.nucleus` is therefore already writable in every Nucleus
+  session (it is added with `--add-dir`); it is in the lists anyway, for
+  sessions whose working folder is elsewhere.
+- Array settings (`allowWrite`, `denyWrite`) are merged across every
+  settings scope a session loads; a Boolean such as `enabled` comes from the
+  scope with the highest precedence, and `--settings` is above the user
+  settings file.
+- `allowUnsandboxedCommands: false` given through `--settings` makes the
+  sandbox admin-required: repository settings that loosen it are ignored.
+- In the write lists only a trailing `/**` wildcard works on Linux; a
+  relative entry in the user settings file resolves under `~/.claude`.
+- Claude Code denies its protected paths whatever the lists say: most of
+  `~/.claude`, the `.claude` settings files, skills, agents, commands and
+  hooks in the working folder and the folders above it, and `.git/hooks`
+  and `.git/config` of the working folder.
+- The sandbox covers Bash, PowerShell and Monitor commands and their child
+  processes. Read, Edit and Write follow permission rules; hooks, MCP
+  servers and status line commands run outside the sandbox (the ADR-040 and
+  ADR-041 hooks therefore keep writing their own files).
+- Turning the sandbox on also confines the network: no direct route out,
+  allowed domains start empty; in auto mode a command names the hosts it
+  needs and the classifier reviews them; `dontAsk` refuses.
+- Violations. On macOS Claude Code reads the Seatbelt denials from the
+  system log (`log stream`, the text after `Sandbox:`) and appends them to
+  the Bash tool result:
+
+  ```text
+  <sandbox_violations>
+  touch(4242) deny(1) file-write-create /Users/u/sandbox-probe
+  </sandbox_violations>
+  ```
+
+  Network denials of the sandbox proxy read `deny network-outbound
+  host:port (reason)`. This format was read from the 2.1.322 binary (the
+  function that appends the block and its log predicate), not from the
+  documentation. On Linux bubblewrap reports nothing: a denied write is
+  only the command's own `Read-only file system` error.
+
+### Write profiles and lists
+
+`nucleus_core::sandbox::WriteProfile` names what a session writes. Each
+session constructor picks one:
+
+| Write profile | Sessions | `allowWrite` |
+|---|---|---|
+| `interactive` | the operator's sessions (user settings file) | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, the build tool folders, `npm_global`, `extra_write.interactive` |
+| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, `extra_write.agentic` |
+| `utility` | `one_shot_utility` | `extra_write.utility` only |
+| `code` | `WorkerProfile::Code` (the issue pipeline's implementation worker, working folder = its clone) | the build tool folders, `extra_write.code` |
+| `no-bash` | `one_shot_no_tools`, `WorkerProfile::ReadOnly` | nothing (these sessions have no Bash) |
+
+The build tool folders are `toolchain_write`: `~/.cargo`, `~/.rustup`,
+`~/.npm` and sccache's cache (`~/Library/Caches/Mozilla.sccache` on macOS,
+`~/.cache/sccache` on Linux). Every path comes from the configuration at run
+time: the workspace root (`NUCLEUS_WORKSPACE_ROOT`), `[obsidian]
+vault_path`, `NUCLEUS_TIER2_DIR`, `$HOME`, and `[sandbox]`. No committed
+file holds a path of a machine; the defaults are `~/` entries.
+
+`denyWrite` is the same for every profile. Each entry is a file whose
+change would undo a protection or make the operator's own unsandboxed
+programs run code later:
+
+- `~/.claude/settings.json`, `~/.claude/settings.local.json` and the
+  workspace's `.claude/settings.json` and `.claude/settings.local.json`
+  (the hooks of ADR-040 and ADR-041, and these sandbox settings);
+- `~/.config/nucleus` (ADR-040's key, seal and approved copies, the delete
+  guard's configuration), the delete guard's token store (resolved as the
+  guard resolves it: `NUCLEUS_DELETE_GUARD_STATE`, `$XDG_STATE_HOME`, else
+  `~/.local/state/nucleus/delete-guard`) and `~/.local/share/nucleus/hooks`;
+- `memory/approvals.db` with its `-wal`, `-shm` and `-journal` files, and
+  `memory/authorization-epoch.json`;
+- `nucleus.toml` and `.env` of the workspace (ADR-040 refuses writes to them
+  until the settings are sealed);
+- `~/.config/commit-guard`, `~/.config/git` and `~/.gitconfig`;
+- `.git/hooks` and `.git/config` of the workspace, of `.nucleus/` and of the
+  vault, when each is a git repository;
+- `extra_deny`.
+
+Configured entries are checked when the table is read: an absolute or `~/`
+path, no `..`, no wildcard except a trailing `/**`, and an `allowWrite`
+entry may not be `/`, the home folder or a folder above it. `nucleus sandbox
+show` prints every list.
+
+### Session spawning
+
+- `SpawnOptions::sandbox` and `PoolConfig::sandbox` hold the shared
+  `Sandbox` (from `Settings`, through `ClaudeConfig::sandbox`, so every
+  `ProfileContext` already carries it) and the write profile.
+  `build_claude_args` passes `--settings <compact JSON>` in the argument
+  list, for the no-tools session too. No file is used: a settings file under
+  `memory/` would be writable by the session itself, and Claude Code reads a
+  changed settings file during the session.
+- With `[sandbox] enabled = false` (the default) every Nucleus session gets
+  `{"sandbox":{"enabled":false}}`. Without it, stage 1 would sandbox the
+  bots too, with the interactive lists, because they read the user settings
+  file. Today, with no sandbox anywhere, the argument changes nothing.
+- With the switch on, each session gets `enabled`, `failIfUnavailable`,
+  `allowUnsandboxedCommands` (false by default for Nucleus sessions) and its
+  two lists.
+- `Settings::load`: with the switch on, an invalid `[sandbox]` or a missing
+  `HOME` fails the load; with it off, the error is logged and the sessions
+  stay off, so a mistake in the table does not stop the services. `nucleus
+  sandbox …` reports the error either way.
+- The WhatsApp sessions (TypeScript) get the same text while the switch is
+  off without running anything; with it on they run `nucleus sandbox
+  settings --profile agentic` at each spawn, and the spawn fails when the
+  binary is missing, fails, or prints settings that do not turn the sandbox
+  on.
+- `SpawnOptions` written as literals (examples, integration tests) have
+  `sandbox: None` and pass no `--settings`.
+
+### Constraint for stage 2: the user-level lists reach every session
+
+Because array settings are merged across scopes, once stage 1 writes the
+interactive lists into the user settings file, a Nucleus session with the
+switch on gets the interactive `allowWrite` entries plus its own profile's
+entries. The per-profile lists can then only add to the interactive list: a
+`code` worker could write the vault, `memory/` and Tier-2 memory. `denyWrite`
+merges the same way, which is what is wanted there.
+
+The documentation names one way to keep a scope's filesystem entries out:
+`--setting-sources` without `user`. That also drops the user-level hooks
+(ADR-040 approvals, the ADR-041 delete guard) and every other user setting.
+Options, for the operator to decide before stage 2:
+
+1. Accept the union: the narrow `code`, `utility` and `no-bash` lists lose
+   their effect for paths the interactive list opens.
+2. Start Nucleus sessions with `--setting-sources project,local` and a
+   `--settings` object built at each spawn from the current user settings
+   file with its `sandbox` replaced by the profile's (hooks and every other
+   key kept). The copy follows later changes because it is read at spawn.
+3. Keep the interactive lists out of the user settings file and pass them
+   with `--settings` from `tools/claude-wrapper.zsh`: covers sessions started
+   from a shell only, not those another program starts.
+
+Recommendation: option 2, built and tested in a bot session before stage 2.
+Nothing of it is built in this change.
+
+### Installer (stage 1)
+
+`tools/sandbox/install-sandbox-settings.sh [--settings FILE] [--workspace
+DIR] [--binary FILE] [--uninstall]` runs `nucleus sandbox settings
+--profile interactive` and writes the result into the user settings file.
+It owns five keys (`sandbox.enabled`, `failIfUnavailable`,
+`allowUnsandboxedCommands`, `filesystem.allowWrite`,
+`filesystem.denyWrite`) and keeps every other key, other sandbox keys
+included. It replaces list entries added by hand and names each one. The
+settings file handling is the one of the ADR-040 installer: a symlink is
+followed, a file that is not a JSON object is not changed, the change is
+made under a lock, through a temporary file and a rename, only if the file
+did not change since it was read, and the file mode is kept. Generated
+settings that do not turn the sandbox on with both lists are refused.
+
+The steps of stage 1, none of them run:
+
+1. Deploy this build and restart the Rust services and the WhatsApp bot, so
+   every Nucleus session passes `{"sandbox":{"enabled":false}}`; check one
+   bot window's command line for `--settings`.
+2. `nucleus sandbox doctor`.
+3. `tools/sandbox/install-sandbox-settings.sh` on the real settings file;
+   in a new session, `/sandbox` (Config tab) and the probe commands of the
+   documentation (`touch ~/sandbox-probe` fails).
+4. During the week: `nucleus sandbox collect --days 7`, put the accepted
+   entries into `[sandbox.extra_write] interactive`, and run the installer
+   again.
+
+### Collect helper
+
+`nucleus sandbox collect [--days N] [--profile P] [--projects-dir D]
+[--include-bots] [--error-text] [--json]` reads only. It reads the
+transcripts under `~/.claude/projects` changed in the last N days (7 by
+default), skips the sessions listed in Nucleus's run logs
+(`memory/logs/<agent>/runs.jsonl`) unless `--include-bots`, pairs each Bash
+tool result with its command, and parses every `<sandbox_violations>` line.
+`Read-only file system` errors are read too on Linux (or with
+`--error-text`); proposals that rest only on them are marked.
+
+For the write denials of the chosen profile it reports:
+
+- proposals: the denied path's folder, widened to one folder below the home
+  folder (`~/.cargo`, `~/nucleus-wt-target`), or one below a folder that
+  holds many tools' folders (`~/.config/X`, `~/.local/share/X`,
+  `~/Library/Caches/X`, `~/Development/X` …); never `/` or the home folder,
+  and never a folder that contains a `denyWrite` entry (then the denied
+  path's own folder);
+- denials inside `denyWrite` entries (expected, not proposed);
+- denials already covered by the list or inside Claude Code's protected
+  paths;
+- other denials (network, Unix sockets, reads), for information;
+- the `[sandbox.extra_write]` line with the proposals added to the current
+  entries, to paste into `nucleus.toml`.
+
+macOS reports real paths (`/private/var/…`); both forms are matched.
+
+### Linux (the homelab, stage 3)
+
+Requirements (documentation): `bubblewrap` and `socat` from the
+distribution's packages (`apt-get install bubblewrap socat`), unprivileged
+user namespaces, and on Ubuntu with
+`kernel.apparmor_restrict_unprivileged_userns = 1` an AppArmor profile for
+`/usr/bin/bwrap` (`/etc/apparmor.d/bwrap`, text in the documentation) or the
+restriction lifted. ripgrep is bundled; the seccomp filter (Unix socket
+blocking, `npm install -g @anthropic-ai/sandbox-runtime`) is optional. In an
+unprivileged container bubblewrap cannot mount a fresh `/proc`.
+
+`nucleus sandbox doctor [--json]` checks, without installing or changing
+anything: `bwrap` and `socat` on `PATH` and their versions;
+`kernel.unprivileged_userns_clone` and `user.max_user_namespaces` not 0;
+the AppArmor restriction and the profile for `/usr/bin/bwrap`; a container
+marker; and starts `bwrap --ro-bind / / --dev /dev --unshare-user
+--unshare-net --die-with-parent true` as a probe. On macOS it runs
+`/usr/bin/sandbox-exec` with an allow-all profile. It also prints the
+switch and the configured paths missing on the machine. A missing
+requirement prints the fix (not run) and exits 1. The doctor has not run on
+the homelab yet.
+
+### Open questions
+
+1. The union of the user-level and per-profile lists (above).
+2. The network side is not configured: with the sandbox on, a bot command
+   that uses tmux (`nucleus session-send`), the docker socket, or a local
+   HTTP server may be refused. Stage 2 needs per-profile
+   `network.allowUnixSockets` / `allowedDomains` decisions; `collect`
+   reports these denials under "other".
+3. Whether a `denyWrite` path that does not exist when the session starts
+   (`memory/approvals.db` before the first request) is still denied when it
+   is created later, on macOS and on Linux.
+4. Tier-2 memory is under `~/.claude/projects/`, which Claude Code's own
+   protection of `~/.claude` may deny whatever `allowWrite` says; stage 1
+   shows it.
+5. The vault's `.obsidian/plugins` holds code Obsidian runs; it is writable
+   with the vault. Not denied without an operator decision.
+6. The remote worker posture digest (ADR-047, `tasks::worker_posture`) does
+   not include the sandbox profile or the switch.
+7. `nucleus sandbox` is not in the restore gate's exempt list: while a
+   rollback restores databases, a WhatsApp spawn with the switch on fails.
+
+### Verification done
+
+- `cargo test -p nucleus-core --lib sandbox`: 22 tests. Lists of each
+  profile (the `code` profile has no Nucleus state, the `interactive` one
+  has everything), the deny entries in every profile, git hooks and config
+  of each writable repository, off settings while the switch is off and for
+  a missing configuration, the checks on configured entries, unknown keys
+  refused, `nucleus.toml.example` parsed and off, the workspace file read
+  for the CLI, an invalid table failing the load only with the switch on,
+  `--settings` from every session constructor and from the worker mapping,
+  no `--settings` without a sandbox, violation lines (Seatbelt, proxy,
+  socket, read), several blocks in one result, `Read-only file system`
+  forms, a synthetic transcript (command pairing, a bot session skipped, an
+  old line skipped, error text), bot session ids from the run log,
+  proposals (grouping, `~/Library/Caches/X`, error-text-only marking, never
+  the home folder, denied and covered paths, the TOML line), and the doctor
+  with a fake machine (Linux without bwrap/socat, the AppArmor restriction
+  with and without a profile, a failing probe, namespaces off; macOS with
+  and without `sandbox-exec`; missing configured paths).
+- `cargo test -p nucleus-core --lib` for `claude_session`, `config`,
+  `tasks` and `session_profile`: passing. `cargo check --workspace --tests
+  --examples`: passing.
+- WhatsApp: `src/sandbox.test.ts` (4 tests: the off text equals the Rust
+  text, the binary is not run while off, the binary's settings with the
+  switch on, every failure refuses the spawn); `claude_session.test.ts`,
+  `config.test.ts`, `model_fallback.test.ts` still pass; `tsc --noEmit`
+  passes.
+- `tools/tests/test-install-sandbox-settings.sh`: 13 cases against
+  temporary settings files (new file, second run, other keys and sandbox
+  keys kept, hand-added entries reported, mode kept, uninstall twice, a
+  symlinked file, invalid JSON, generated settings that are off or not
+  JSON, a failing and a missing binary, a held lock, a relative workspace,
+  and the built `nucleus` binary with a temporary workspace and HOME).
+- On this Mac, read-only: `nucleus sandbox doctor` (Seatbelt ok),
+  `nucleus sandbox show`, `nucleus sandbox settings --profile agentic`
+  (prints the off settings), and `nucleus sandbox collect --days 7` over the
+  real transcripts (0 violations, 5 s with a debug build).
+
+### Verification not done yet
+
+- A sandboxed session: Claude Code reading the generated `--settings`, the
+  probes of ADR-041's verification (a write outside the lists fails, a write
+  into an `allowWrite` path succeeds, a Python script that deletes outside
+  them fails), and a real `<sandbox_violations>` block read by `collect`.
+- The installer on the real settings file, and the stage-1 week.
+- A bot session with the switch on (`nucleus-test-*`), per profile.
+- `nucleus sandbox doctor` and the tests on Linux (the homelab).

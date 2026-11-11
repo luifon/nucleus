@@ -310,6 +310,12 @@ pub struct SpawnOptions {
     /// `--add-dir` (the operator-private tree included) and no
     /// `--allowed-tools`, whatever `add_dirs` and `allowed_tools` hold.
     pub no_tools: bool,
+    /// The write sandbox of the session's profile (ADR-041 layer 2), passed
+    /// as `--settings`. `None` passes nothing, so the session follows the
+    /// settings files alone (examples and tests). Every profile sets it:
+    /// while `[sandbox] enabled` is false it renders
+    /// `{"sandbox":{"enabled":false}}`.
+    pub sandbox: Option<crate::sandbox::SandboxSpec>,
 }
 
 // NOTE (ADR-020): `Default` is deliberately NOT implemented for
@@ -917,6 +923,8 @@ pub struct PoolConfig {
     /// Registry agent name for the run-log (ADR-016); threaded into every
     /// session this pool spawns. `None` = no run-log.
     pub agent_label: Option<String>,
+    /// The write sandbox every session of the pool gets (ADR-041 layer 2).
+    pub sandbox: Option<crate::sandbox::SandboxSpec>,
 }
 
 impl Default for PoolConfig {
@@ -931,6 +939,7 @@ impl Default for PoolConfig {
             tmux_session: "nucleus".into(),
             idle_timeout: Duration::from_secs(60 * 60 * 4), // 4h
             agent_label: None,
+            sandbox: None,
         }
     }
 }
@@ -1040,6 +1049,7 @@ impl SessionPool {
             env: vec![],
             state_root: None,
             no_tools: false,
+            sandbox: self.config.sandbox.clone(),
         }
     }
 
@@ -1582,6 +1592,12 @@ pub(crate) fn build_claude_args(
     if let Some(ref prompt) = opts.append_system_prompt {
         args.push("--append-system-prompt".into());
         args.push(prompt.clone());
+    }
+    // ADR-041 layer 2: the profile's write sandbox. It only narrows (or
+    // keeps the sandbox off), so the no-tools session gets it too.
+    if let Some(spec) = &opts.sandbox {
+        args.push("--settings".into());
+        args.push(spec.settings_arg());
     }
     if opts.no_tools {
         // Nothing that grants a tool, a directory or a skill: the denylist
@@ -3195,6 +3211,7 @@ mod tests {
             env: vec![],
             state_root: None,
             no_tools: false,
+            sandbox: None,
         }
     }
 

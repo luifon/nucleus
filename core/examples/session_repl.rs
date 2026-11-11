@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
         env: vec![],
         state_root: None,
         no_tools: false,
+        sandbox: None,
     })
     .await?;
     println!(

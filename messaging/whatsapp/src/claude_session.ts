@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import * as runlog from "./runlog.js";
+import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 
 const execAsync = promisify(exec);
 
@@ -47,6 +48,9 @@ export interface SpawnOptions {
    *  the default `agent`. The operator CLIs and the send scripts decide
    *  what a caller may do from it. */
   sessionKind?: string;
+  /** The write sandbox profile (ADR-041 layer 2); default `agentic`. The
+   *  `--settings` value comes from `sandboxSettings` (sandbox.ts). */
+  sandboxProfile?: WriteProfile;
 }
 
 /** `env K='v' … ` for the launch command, or "" when there is nothing to
@@ -580,6 +584,9 @@ async function launchWindow(
   if (modelOverride) args.push("--model", modelOverride);
   if (opts.permissionMode) args.push("--permission-mode", opts.permissionMode);
   if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
+  // ADR-041 layer 2: off while `[sandbox] enabled` is false; throws (no
+  // window is created) when it is on and the settings cannot be produced.
+  args.push("--settings", sandboxSettings(opts.workspaceRoot, opts.sandboxProfile ?? "agentic"));
   for (const d of addDirsWithPrivateSkills(opts.workspaceRoot, opts.addDirs)) {
     args.push("--add-dir", d);
   }
