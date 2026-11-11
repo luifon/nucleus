@@ -80,6 +80,11 @@ export interface InboxRow {
   /** Set when the producer wants the session's reply sent (a task result's
    *  digest request): the outbound dedup key of that reply. */
   replyKey: string | null;
+  /** ADR-044: note lines to add below that reply; null for none. */
+  replyNotes: string | null;
+  /** ADR-044: RFC 3339 time the reply's statements are checked from (the
+   *  task's start); null: the reply's turn start. */
+  replyCheckSince: string | null;
 }
 
 /** One note the boot sweep (or a stopped session) queued. */
@@ -663,7 +668,7 @@ export class TurnStore {
     return (
       this.db
         .prepare(
-          `SELECT id, chat, sender, payload, attempts, enqueued_at, reply_key FROM session_inbox
+          `SELECT id, chat, sender, payload, attempts, enqueued_at, reply_key, reply_notes, reply_check_since FROM session_inbox
             WHERE status = 'pending' ORDER BY id LIMIT ?`,
         )
         .all(limit) as any[]
@@ -675,6 +680,8 @@ export class TurnStore {
       attempts: r.attempts,
       enqueuedAt: r.enqueued_at,
       replyKey: r.reply_key ?? null,
+      replyNotes: r.reply_notes ?? null,
+      replyCheckSince: r.reply_check_since ?? null,
     }));
   }
 

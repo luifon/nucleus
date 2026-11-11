@@ -110,6 +110,8 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
             ("reply_status", "reply_status TEXT"),
             ("reply_outbound_id", "reply_outbound_id INTEGER"),
             ("reply_error", "reply_error TEXT"),
+            ("reply_notes", "reply_notes TEXT"),
+            ("reply_check_since", "reply_check_since TEXT"),
         ],
     )
     .await?;
@@ -183,7 +185,7 @@ pub async fn enqueue_inbox(
     dedup_key: Option<&str>,
 ) -> Result<i64> {
     let mut conn = pool.acquire().await?;
-    inbox_insert(&mut conn, chat, sender, body, source, dedup_key, None).await
+    inbox_insert(&mut conn, chat, sender, body, source, dedup_key, None, None).await
 }
 
 /// Queue a context message whose answer the operator gets (ADR-033, task
@@ -193,6 +195,15 @@ pub async fn enqueue_inbox(
 /// message instead queues it under the same `reply_key`, so the chat gets
 /// one of the two, never both under that key. `dedup_key` makes the request
 /// itself idempotent. Returns the inbox row id.
+///
+/// ADR-044: `check.notes` are code-written note lines the bot adds below
+/// the session's reply before it queues it (a task result's failure and
+/// statement notes); `check.since` is when the checked work started (the
+/// task's claim): the reply's own statements are checked from then, so a
+/// statement the reply restates from the result finds its record and a new
+/// one is checked too. Both are written by the same `INSERT` that makes the
+/// request visible, so the bot never claims a request without them.
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_reply_request(
     pool: &SqlitePool,
     chat: &str,
@@ -201,9 +212,19 @@ pub async fn enqueue_reply_request(
     source: &str,
     dedup_key: &str,
     reply_key: &str,
+    check: ReplyCheck<'_>,
 ) -> Result<i64> {
     let mut conn = pool.acquire().await?;
-    inbox_insert(&mut conn, chat, sender, body, source, Some(dedup_key), Some(reply_key)).await
+    inbox_insert(&mut conn, chat, sender, body, source, Some(dedup_key), Some(reply_key), Some(check)).await
+}
+
+/// What a reply request carries for the check of its reply (ADR-044).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplyCheck<'a> {
+    /// Note lines, one per line; `None` or blank for none.
+    pub notes: Option<&'a str>,
+    /// RFC 3339; `None`: the reply's turn start.
+    pub since: Option<&'a str>,
 }
 
 /// What a producer reads of a reply request (ADR-033). The bot writes
@@ -238,6 +259,7 @@ pub async fn outbound_by_dedup(pool: &SqlitePool, dedup_key: &str) -> Result<Opt
         .await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn inbox_insert(
     conn: &mut sqlx::SqliteConnection,
     chat: &str,
@@ -246,11 +268,16 @@ async fn inbox_insert(
     source: &str,
     dedup_key: Option<&str>,
     reply_key: Option<&str>,
+    check: Option<ReplyCheck<'_>>,
 ) -> Result<i64> {
+    let check = check.unwrap_or_default();
+    // One statement: the row is visible (claimable by the bot) only with
+    // its notes and check time (ADR-044).
     sqlx::query(
         "INSERT OR IGNORE INTO session_inbox
-           (chat, sender, payload, source, enqueued_at, status, attempts, dedup_key, reply_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7)",
+           (chat, sender, payload, source, enqueued_at, status, attempts, dedup_key, reply_key,
+            reply_notes, reply_check_since)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7, ?8, ?9)",
     )
     .bind(chat)
     .bind(sender)
@@ -259,6 +286,8 @@ async fn inbox_insert(
     .bind(crate::timestamp::now())
     .bind(dedup_key)
     .bind(reply_key)
+    .bind(check.notes.filter(|n| !n.trim().is_empty()))
+    .bind(check.since)
     .execute(&mut *conn)
     .await
     .context("enqueue whatsapp session inbox")?;
@@ -714,12 +743,46 @@ mod tests {
         assert_eq!(status, "pending");
     }
 
+    /// M7: a reply request is never visible without its notes and check
+    /// time. A trigger aborts any insert that would publish the row without
+    /// them (the old code inserted the row, then updated its notes in a
+    /// second statement, so the bot could claim it in between); a second
+    /// connection, like the bot's, then reads the complete row.
+    #[tokio::test]
+    async fn a_reply_request_is_published_with_its_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let pool = open(dir.path()).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER published_complete AFTER INSERT ON session_inbox
+               WHEN NEW.reply_key IS NOT NULL AND (NEW.reply_notes IS NULL OR NEW.reply_check_since IS NULL)
+             BEGIN SELECT RAISE(ABORT, 'reply request published without its notes'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let check = ReplyCheck { notes: Some("⚠️ A step failed: Bash"), since: Some("2026-11-11T10:00:00.000Z") };
+        let id = enqueue_reply_request(&pool, "dm", "task:ab12cd34", "result", "task:ab12cd34", "k:c", "k:m", check)
+            .await
+            .unwrap();
+        let reader = crate::db::open_read_only(&dir.path().join(WHATSAPP_DB_PATH)).await.unwrap();
+        let (status, notes, since): (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT status, reply_notes, reply_check_since FROM session_inbox WHERE id = ?1")
+                .bind(id)
+                .fetch_one(&reader)
+                .await
+                .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(notes.as_deref(), Some("⚠️ A step failed: Bash"));
+        assert_eq!(since.as_deref(), Some("2026-11-11T10:00:00.000Z"));
+    }
+
     #[tokio::test]
     async fn a_reply_request_is_idempotent_and_shares_its_reply_key() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
         let pool = open(dir.path()).await.unwrap();
-        let req = || enqueue_reply_request(&pool, "dm", "task:ab12cd34", "result", "task:ab12cd34", "k:context", "k:message");
+        let req = || enqueue_reply_request(&pool, "dm", "task:ab12cd34", "result", "task:ab12cd34", "k:context", "k:message", ReplyCheck::default());
         let first = req().await.unwrap();
         assert_eq!(req().await.unwrap(), first, "a retried request returns the same row");
         let m: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_inbox").fetch_one(&pool).await.unwrap();

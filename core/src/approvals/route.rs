@@ -270,7 +270,9 @@ pub async fn needs_you(pool: &SqlitePool, epoch: &str) -> Result<Vec<NeedsYouLin
 pub enum SessionWait {
     /// Keep the session: the request is open, or its decision message is
     /// still to be typed or was just typed (the next turn is coming).
-    Waiting(i64),
+    /// `tool` is the tool whose call the hook refused (the call the session
+    /// runs again after the answer).
+    Waiting { request: i64, tool: String },
     /// The request closed without a way forward: fail the step.
     Closed { request: i64, why: String },
 }
@@ -296,9 +298,9 @@ pub async fn session_wait(workspace_root: &Path, session_id: &str, final_text: &
         && r.expires_at.as_deref().is_some_and(|e| crate::timestamp::to_sortable(e) <= crate::timestamp::to_sortable(&crate::timestamp::now()));
     Ok(Some(match r.state.as_str() {
         "pending" if expired_by_clock => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
-        "pending" => SessionWait::Waiting(n),
+        "pending" => SessionWait::Waiting { request: n, tool: r.tool.clone() },
         "expired" => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
-        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting(n),
+        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting { request: n, tool: r.tool.clone() },
         "used" => return Ok(None),
         other => SessionWait::Closed {
             request: n,
@@ -341,14 +343,14 @@ mod tests {
         let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::Pane("%7".into(), None), operator: false, automation: None, tree_session: None, terminal: false };
         crate::approvals::hook::submit(d.path(), &cfg, &id, None, None, &ctx).await.unwrap();
         let text = "waiting for approval #1";
-        assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting(1)));
+        assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting { request: 1, tool: id.tool.clone() }));
         assert_eq!(session_wait(d.path(), "another-session", text).await.unwrap(), None);
         let pool = store::open(d.path()).await.unwrap();
         // Approved: the decision message is due, the next turn is coming.
         let ep = crate::approvals::epoch::current(d.path()).unwrap();
         let dec = store::Decision { allow: true, expected_hash: None, via: "terminal", cause: "t", notify: true, chat_session: None };
         store::decide(&pool, &ep.token, &cfg, 1, &dec).await.unwrap().unwrap();
-        assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting(1)));
+        assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting { request: 1, tool: id.tool.clone() }));
         // A second request that expires.
         let mut id2 = id.clone();
         id2.input = serde_json::json!({"command": "git push other"});

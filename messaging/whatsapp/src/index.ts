@@ -84,6 +84,7 @@ async function discordAlert(body: string): Promise<void> {
   }
 }
 import { alertDiscordHome } from "./discord_alert.js";
+import { nucleusActionStores } from "./checked_output.js";
 import { formatReply as sharedFormatReply } from "./format.js";
 import { DRAIN_WATCHDOG_MS, sweepOutboundStaging } from "./outbound.js";
 import { handleInboundMedia, type MediaDeps } from "./inbound_media_flow.js";
@@ -526,6 +527,15 @@ async function main() {
       // ADR-033: a task digest that will not come; the sweep queues the
       // code-owned notice now instead of at its next interval.
       onReplyFailed: () => runNucleus(config, ["tasks", "sweep"]),
+      // ADR-044: replies are checked against the stores of Nucleus's own
+      // actions, and the DM session starts with the list of them.
+      actions: nucleusActionStores(config.nucleusBin, config.workspaceRoot, {
+        warn: (o, m) => log.warn(o, `whatsapp: ${m}`),
+      }),
+      // ADR-044: only the operator's own DM (the one identity rule, with the
+      // live LID mapping) reads every recorded action; any other chat, also
+      // another allowed contact's DM in the same pool, reads only its own.
+      isOperatorChat: (chatId) => isOperatorId(chatId, botOperatorIds(config), pnForLid),
     },
     {
       group: {
@@ -544,6 +554,7 @@ async function main() {
       dm: {
         name: "dm",
         taskScope: true,
+        actionList: true,
         workspaceRoot: config.workspaceRoot,
         tmuxSession: DM_TMUX_SESSION,
         appendSystemPrompt: `${config.appendSystemPromptDm}\n\n${TURNS_CAPABILITY_PROMPT}\n\n${DOCS_CAPABILITY_PROMPT}\n\n${TASKS_CAPABILITY_PROMPT}\n\n${WORK_CAPABILITY_PROMPT}`,
@@ -722,7 +733,14 @@ function drainSessionInbox(
       continue;
     }
     turnStore.markInboxClaimed(row.id);
-    const msg = { sender: row.sender, enqueuedAt: row.enqueuedAt, body: row.payload, replyKey: row.replyKey };
+    const msg = {
+      sender: row.sender,
+      enqueuedAt: row.enqueuedAt,
+      body: row.payload,
+      replyKey: row.replyKey,
+      replyNotes: row.replyNotes,
+      replyCheckSince: row.replyCheckSince,
+    };
     engine.injectContext(chatId, role === "dm" ? "dm" : "group", msg, row.id, (ok, err) => {
       if (ok) {
         turnStore.markInboxDelivered(row.id);

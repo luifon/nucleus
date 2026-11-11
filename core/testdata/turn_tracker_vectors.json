@@ -207,6 +207,26 @@
         {"type": "turn_end", "final_text": "The full sync was refused; the small one runs.", "pending_bg": 1}
       ],
       "turns_since_compaction": 1
+    },
+    {
+      "name": "a failed tool call is reported with its turn's end, and the next turn starts clean",
+      "records": [
+        {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "fetch the page and summarize it"}},
+        {"type": "assistant", "message": {"id": "m1", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_f1", "name": "WebFetch", "input": {"url": "https://example.com"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_f1", "is_error": true, "content": "timeout"}]}},
+        {"type": "assistant", "message": {"id": "m2", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Here is the summary."}]}},
+        {"type": "system", "subtype": "turn_duration"},
+        {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "thanks"}},
+        {"type": "assistant", "message": {"id": "m3", "stop_reason": "end_turn", "content": [{"type": "text", "text": "You are welcome."}]}},
+        {"type": "system", "subtype": "turn_duration"}
+      ],
+      "events": [
+        {"type": "prompt", "origin": "human", "text": "fetch the page and summarize it", "starts_turn": true},
+        {"type": "turn_end", "final_text": "Here is the summary.", "pending_bg": 0, "tool_failures": ["WebFetch"]},
+        {"type": "prompt", "origin": "human", "text": "thanks", "starts_turn": true},
+        {"type": "turn_end", "final_text": "You are welcome.", "pending_bg": 0}
+      ],
+      "turns_since_compaction": 2
     }
   ]
 }

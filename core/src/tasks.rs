@@ -93,6 +93,65 @@ const DELIVERY_RETRY_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 const DELIVERY_MAX_CHARS: usize = 12_000;
 const INJECT_MAX_CHARS: usize = 6_000;
 const DISCORD_MAX_CHARS: usize = 1_900;
+/// Discord's own limit for one message; the body after redaction must fit.
+const DISCORD_HARD_LIMIT: usize = 2_000;
+/// ADR-044: the most note lines and characters of notes a delivered result
+/// message carries; the rest are counted in one line that names
+/// `nucleus tasks output`, which prints them all.
+const DELIVERED_NOTES_MAX_LINES: usize = 6;
+const DELIVERED_NOTES_MAX_CHARS: usize = 600;
+/// The most note lines stored with a result.
+const STORED_NOTES_MAX_LINES: usize = 60;
+
+/// The first lines of `lines` that fit `max_lines` and `max_chars`, and how
+/// many were left out (a line that does not fit is left out whole, never
+/// cut).
+fn fit_lines(lines: &[String], max_lines: usize, max_chars: usize) -> (Vec<String>, usize) {
+    let mut kept = Vec::new();
+    let mut chars = 0;
+    for l in lines {
+        let n = l.chars().count() + 1;
+        if kept.len() < max_lines && chars + n <= max_chars {
+            chars += n;
+            kept.push(l.clone());
+        }
+    }
+    let left = lines.len() - kept.len();
+    (kept, left)
+}
+
+/// The notes of a result as stored: at most `STORED_NOTES_MAX_LINES`, then
+/// one line counting the rest.
+fn stored_notes(lines: &[String], texts: &crate::config::TaskTexts) -> Vec<String> {
+    let (mut kept, left) = fit_lines(lines, STORED_NOTES_MAX_LINES - 1, usize::MAX);
+    if left > 0 {
+        kept.push(texts.notes_dropped.replace("{n}", &left.to_string()));
+    }
+    kept
+}
+
+/// The notes a delivered result message carries: bounded by
+/// `DELIVERED_NOTES_MAX_*`, so a result can always be delivered; the rest
+/// are counted in a line that names `nucleus tasks output {id}`.
+fn delivered_notes(stored: Option<&str>, t: &Task, texts: &crate::config::TaskTexts) -> Vec<String> {
+    let lines: Vec<String> =
+        stored.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+    let more = |n: usize| texts.notes_more.replace("{n}", &n.to_string()).replace("{id}", t.short_id());
+    let (mut kept, left) = fit_lines(&lines, DELIVERED_NOTES_MAX_LINES, DELIVERED_NOTES_MAX_CHARS);
+    if left > 0 {
+        // Room for the count line: drop kept lines until it fits.
+        let budget = DELIVERED_NOTES_MAX_CHARS.saturating_sub(more(lines.len()).chars().count() + 1);
+        while kept.len() >= DELIVERED_NOTES_MAX_LINES
+            || kept.iter().map(|l| l.chars().count() + 1).sum::<usize>() > budget
+        {
+            if kept.pop().is_none() {
+                break;
+            }
+        }
+        kept.push(more(lines.len() - kept.len()));
+    }
+    kept
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -441,6 +500,13 @@ ALTER TABLE tasks ADD COLUMN profile TEXT NOT NULL DEFAULT 'agentic'";
 const SCHEMA_V6: &str = "
 ALTER TABLE tasks ADD COLUMN delivery_inbox_ref INTEGER";
 
+/// v7: code-written notes on a result (ADR-044): tool failures the result
+/// does not mention and statements about Nucleus's actions no store
+/// confirms. One note per line; NULL for none. Delivered with the result
+/// (below the WhatsApp digest, the notice and the Discord message).
+const SCHEMA_V7: &str = "
+ALTER TABLE tasks ADD COLUMN result_notes TEXT";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
@@ -485,6 +551,11 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
                 name: "result digest by the chat session",
                 step: crate::migrate::Step::Sql(SCHEMA_V6),
             },
+            crate::migrate::Migration {
+                version: 7,
+                name: "checked result notes",
+                step: crate::migrate::Step::Sql(SCHEMA_V7),
+            },
         ],
     )
     .await
@@ -516,6 +587,26 @@ async fn add_event_on(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Store a running task's result notes (ADR-044), before its terminal
+/// transition.
+async fn set_result_notes(pool: &SqlitePool, task_id: &str, notes: &str) -> Result<()> {
+    sqlx::query("UPDATE tasks SET result_notes = ?2 WHERE id = ?1 AND status = 'running'")
+        .bind(task_id)
+        .bind(notes)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A task's result notes (ADR-044), one per line; `None` for none.
+pub async fn result_notes(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
+    let v: Option<Option<String>> = sqlx::query_scalar("SELECT result_notes FROM tasks WHERE id = ?1")
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(v.flatten().filter(|n| !n.trim().is_empty()))
 }
 
 pub async fn add_event(pool: &SqlitePool, task_id: &str, kind: &str, message: &str) -> Result<()> {
@@ -1173,7 +1264,25 @@ pub async fn run_worker(
             tracing::info!(task = task.short_id(), "task finished by another process — worker exits");
             return Ok(());
         }
-        Ok(Outcome::Done(text)) => (TaskStatus::Done, Some(text), None),
+        Ok(Outcome::Done { text, tool_failures }) => {
+            // ADR-044: check the result before it is delivered; the notes
+            // are stored before the terminal transition, so every delivery
+            // (the worker's or a sweep's) carries them.
+            let notes = crate::checked_output::reply_notes(
+                workspace_root,
+                &settings.checked_output,
+                &crate::checked_output::ListScope::Operator,
+                &text,
+                &tool_failures,
+                sup.claimed_at,
+            )
+            .await;
+            if !notes.is_empty() {
+                let notes = stored_notes(&notes, &settings.tasks.texts);
+                set_result_notes(&pool, &task.id, &notes.join("\n")).await?;
+            }
+            (TaskStatus::Done, Some(text), None)
+        }
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
         Err(e) => (TaskStatus::Failed, None, Some(format!("{e:#}"))),
     };
@@ -1185,7 +1294,9 @@ pub async fn run_worker(
 }
 
 enum Outcome {
-    Done(String),
+    /// The final text, and the tools whose failed calls in the task's turns
+    /// no later success answered (ADR-044).
+    Done { text: String, tool_failures: Vec<String> },
     Failed(String),
     /// Another process finished the task (cancel, sweep): stop, write nothing.
     Superseded,
@@ -1198,6 +1309,9 @@ struct Supervisor {
     task_id: String,
     pid: u32,
     started: Instant,
+    /// Wall-clock time of the claim: the ADR-044 statement check matches
+    /// the result's statements with rows recorded since then.
+    claimed_at: chrono::DateTime<chrono::Utc>,
     limit: Duration,
     limit_hours: u32,
     last_beat: Instant,
@@ -1209,6 +1323,7 @@ impl Supervisor {
             task_id: task_id.to_string(),
             pid,
             started: Instant::now(),
+            claimed_at: chrono::Utc::now(),
             limit: Duration::from_secs(cfg.max_runtime_hours.max(1) as u64 * 3600),
             limit_hours: cfg.max_runtime_hours.max(1),
             last_beat: Instant::now(),
@@ -1330,6 +1445,15 @@ async fn drive_session(
     result
 }
 
+/// Adds the tool names of `new` to `failures`, each once (ADR-044).
+fn collect_failures<'a>(failures: &mut Vec<String>, new: impl Iterator<Item = &'a String>) {
+    for f in new {
+        if !failures.contains(f) {
+            failures.push(f.clone());
+        }
+    }
+}
+
 async fn follow(
     workspace_root: &Path,
     pool: &SqlitePool,
@@ -1348,15 +1472,23 @@ async fn follow(
     let mut waiting: Option<String> = None;
     let mut last_wait_check = Instant::now();
     let session_id = session.session_id().to_string();
+    // ADR-044: the task's result answers the brief across all its turns, so
+    // the failures of every turn count.
+    let mut failures: Vec<String> = Vec::new();
     loop {
         // Read what the session appended.
         match read_from(&transcript, offset, identity).await {
             Read::Data(chunk, end) => {
                 offset = end;
                 for ev in tracker.feed(&chunk) {
-                    if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0 } = &ev {
+                    if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0, tool_failures } = &ev {
                         match crate::approvals::route::session_wait(workspace_root, &session_id, text).await {
-                            Ok(Some(crate::approvals::route::SessionWait::Waiting(n))) => {
+                            Ok(Some(crate::approvals::route::SessionWait::Waiting { request: n, tool })) => {
+                                // The hook's refusal of the call that waits is
+                                // not a failure: the session runs that call
+                                // again after the answer (ADR-040). The turn's
+                                // other failures count (ADR-044).
+                                collect_failures(&mut failures, tool_failures.iter().filter(|f| **f != tool));
                                 add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}")).await?;
                                 waiting = Some(text.clone());
                                 continue;
@@ -1371,8 +1503,14 @@ async fn follow(
                         }
                     }
                     waiting = None;
+                    if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
+                        collect_failures(&mut failures, tool_failures.iter());
+                    }
                     if let Some(o) = on_event(pool, task, ev).await? {
-                        return Ok(o);
+                        return Ok(match o {
+                            Outcome::Done { text, .. } => Outcome::Done { text, tool_failures: failures },
+                            o => o,
+                        });
                     }
                 }
             }
@@ -1421,7 +1559,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
             add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started"))
                 .await?;
         }
-        TrackEvent::TurnEnd { final_text, pending_bg } if pending_bg > 0 => {
+        TrackEvent::TurnEnd { final_text, pending_bg, .. } if pending_bg > 0 => {
             // The model ended its turn while background work runs; the next
             // turn continues the task.
             let note = final_text.unwrap_or_default();
@@ -1437,7 +1575,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
             if let Some(what) = infra_failure_description(&text) {
                 return Ok(Some(Outcome::Failed(format!("{what}: {}", clip(&text, 300)))));
             }
-            return Ok(Some(Outcome::Done(text)));
+            return Ok(Some(Outcome::Done { text, tool_failures: Vec::new() }));
         }
         _ => {}
     }
@@ -1497,6 +1635,23 @@ fn clip(s: &str, max: usize) -> String {
 
 // ── delivery ─────────────────────────────────────────────────────────────
 
+/// The Discord message of a result: the result, cut to leave room for the
+/// (bounded) notes, then redacted. Redaction can lengthen the text, so the
+/// length is checked after it and the result cut further until the message
+/// fits Discord's limit; the notes are never cut.
+fn discord_body(outcome: &str, notes: &[String], redact: impl Fn(&str) -> String) -> String {
+    let note_chars = notes.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+    let mut room = DISCORD_MAX_CHARS.saturating_sub(note_chars + 1);
+    loop {
+        let body = redact(&crate::checked_output::notes::with_notes(&clip(outcome, room), notes));
+        let len = body.chars().count();
+        if len <= DISCORD_HARD_LIMIT || room == 0 {
+            return body;
+        }
+        room = room.saturating_sub(len - DISCORD_HARD_LIMIT + 16);
+    }
+}
+
 /// The operator-facing status line of a finished task.
 fn status_line(t: &Task, texts: &crate::config::TaskTexts) -> String {
     let template = match t.status() {
@@ -1537,7 +1692,7 @@ fn public_url() -> Option<String> {
 /// `task:<id>`, marked as not written by the operator, every line prefixed)
 /// with its code-owned note that tells the session to write the digest; the
 /// session's reply is what the operator gets.
-fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
+fn digest_request_body(t: &Task, public_url: Option<&str>, notes: &[String]) -> String {
     let mut out = format!(
         "Background task {} ({:?}) ended with status {}.\nFull result: ./target/release/nucleus tasks output {}",
         t.short_id(),
@@ -1564,6 +1719,13 @@ fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
         }
         (_, _, Some(e)) => out.push_str(&format!("\nReason: {}", clip(e, 1_000))),
         _ => {}
+    }
+    if !notes.is_empty() {
+        out.push_str(&format!(
+            "\nChecks by Nucleus on this result (code-written; Nucleus adds them below your reply, so do not \
+             repeat them):\n{}",
+            notes.join("\n")
+        ));
     }
     out
 }
@@ -1834,7 +1996,11 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let Some(reason) = reason else { return Ok(()) };
                     let chat = whatsapp_chat(workspace_root, &t).await?;
                     let sender = format!("task:{}", t.short_id());
-                    let body = result_notice(&t, &cfg.texts, public_url().as_deref());
+                    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), &t, &cfg.texts);
+                    let body = crate::checked_output::notes::with_notes(
+                        &result_notice(&t, &cfg.texts, public_url().as_deref()),
+                        &notes,
+                    );
                     // A digest that arrives between the read above and this
                     // insert keeps the key; the notice is then not queued.
                     let o = crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key).await?;
@@ -2136,6 +2302,9 @@ async fn deliver_inner(
 ) -> Result<Delivered> {
     let key = format!("task:{}:{}", t.id, t.status);
     let sender = format!("task:{}", t.short_id());
+    // ADR-044: code-written notes on the result go out with every message
+    // that carries or replaces it.
+    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), t, &cfg.texts);
     match t.origin.as_str() {
         "whatsapp-dm" => {
             let chat = whatsapp_chat(workspace_root, t).await?;
@@ -2150,7 +2319,8 @@ async fn deliver_inner(
                 // key. The session is not asked again; it already has the
                 // result.
                 let key = format!("{key}:message:r{redrives}");
-                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &result_notice(t, &cfg.texts, public_url().as_deref()), &sender, &key)
+                let body = crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, public_url().as_deref()), &notes);
+                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key)
                     .await
                     .map(|q| Delivered::Queued { outbound_id: q, note: format!("whatsapp outbound #{q} (notice)") })
             } else {
@@ -2158,10 +2328,16 @@ async fn deliver_inner(
                     &wa,
                     &chat,
                     &sender,
-                    &digest_request_body(t, public_url().as_deref()),
+                    &digest_request_body(t, public_url().as_deref(), &notes),
                     &sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
+                    crate::whatsapp_queue::ReplyCheck {
+                        notes: Some(notes.join("\n").as_str()),
+                        // The digest's own statements are checked from the
+                        // task's start (ADR-044, M1 of the review).
+                        since: Some(t.started_at.as_deref().unwrap_or(&t.created_at)),
+                    },
                 )
                 .await
                 .map(|i| Delivered::Requested { inbox_id: i, note: format!("chat-session inbox #{i}: digest requested") })
@@ -2175,7 +2351,7 @@ async fn deliver_inner(
                 .filter(|c| !c.trim().is_empty())
                 .context("DISCORD_HOME_CHANNEL_ID is not set")?;
             let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
-            let body = rules.redact(&clip(&outcome_message(t, &cfg.texts), DISCORD_MAX_CHARS)).text;
+            let body = discord_body(&outcome_message(t, &cfg.texts), &notes, |b| rules.redact(b).text);
             let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
                 let channel = channel.clone();
                 async move { crate::discord_sdk::send_message_once(&channel, &b, true, &nonce).await }
@@ -2204,6 +2380,38 @@ mod tests {
 
     fn cfg() -> TasksConfig {
         TasksConfig { tmux_session: "nucleus-test-tasks-unit".into(), ..TasksConfig::default() }
+    }
+
+    /// M8: however many notes a result has, its message fits the
+    /// transport. A worker with many failed tools stores at most
+    /// `STORED_NOTES_MAX_LINES`; a delivery carries a bounded part and counts
+    /// the rest; the Discord body fits 2 000 characters after a redaction
+    /// that lengthens the text.
+    #[test]
+    fn result_notes_never_make_a_result_undeliverable() {
+        let texts = crate::config::TaskTexts::default();
+        let many: Vec<String> = (0..500).map(|i| format!("⚠️ A step failed: mcp__server_{i}__a_rather_long_tool_name")).collect();
+        let stored = stored_notes(&many, &texts);
+        assert_eq!(stored.len(), STORED_NOTES_MAX_LINES);
+        assert_eq!(stored.last().unwrap(), &format!("ℹ️ {} more checks by Nucleus were not kept", 500 - (STORED_NOTES_MAX_LINES - 1)));
+
+        let mut t = sample_task();
+        t.id = "ab12cd34ef567890".into();
+        let delivered = delivered_notes(Some(&stored.join("\n")), &t, &texts);
+        let chars: usize = delivered.iter().map(|l| l.chars().count() + 1).sum();
+        assert!(delivered.len() <= DELIVERED_NOTES_MAX_LINES && chars <= DELIVERED_NOTES_MAX_CHARS, "{delivered:?}");
+        let left = STORED_NOTES_MAX_LINES - (delivered.len() - 1);
+        assert_eq!(delivered.last().unwrap(), &format!("ℹ️ {left} more checks by Nucleus: `nucleus tasks output ab12cd34`"));
+        // A few notes go out whole, without a count line.
+        let few = vec!["⚠️ A step failed: Bash".to_string()];
+        assert_eq!(delivered_notes(Some(&few.join("\n")), &t, &texts), few);
+
+        // A long result, a redaction that lengthens every `x` to 10
+        // characters: the body still fits, with every note whole.
+        let outcome = "x".repeat(10_000);
+        let body = discord_body(&outcome, &delivered, |b| b.replace('x', "[REDACTED]"));
+        assert!(body.chars().count() <= DISCORD_HARD_LIMIT, "{}", body.chars().count());
+        assert!(body.ends_with(&delivered.join("\n")), "{body}");
     }
 
     fn new_task(title: &str) -> NewTask {
@@ -2509,6 +2717,43 @@ mod tests {
         let t = get(pool, &t.id, &Scope::Operator).await.unwrap();
         deliver(d.path(), pool, &cfg(), &t).await;
         get(pool, &t.id, &Scope::Operator).await.unwrap()
+    }
+
+    /// ADR-044: a result's notes go with the digest request (a section the
+    /// session is told not to repeat), as the request's reply notes (the bot
+    /// adds them below the digest), and into the notice that replaces a
+    /// missing digest.
+    #[tokio::test]
+    async fn result_notes_travel_with_every_whatsapp_message_of_the_result() {
+        let (d, pool) = temp_pool().await;
+        let t = create(&pool, dm_task("report", "5511999999999@s.whatsapp.net"), &Scope::Operator).await.unwrap();
+        claim(&pool, &t.id, 1, 6).await.unwrap();
+        let notes = "⚠️ A step failed: Bash\n⚠️ Not found in the records: a reminder scheduled";
+        set_result_notes(&pool, &t.id, notes).await.unwrap();
+        finish(&pool, &t.id, TaskStatus::Done, Some("All done."), None).await.unwrap();
+        assert_eq!(result_notes(&pool, &t.id).await.unwrap().as_deref(), Some(notes));
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        deliver(d.path(), &pool, &cfg(), &t).await;
+        let wa = crate::whatsapp_queue::open(d.path()).await.unwrap();
+        let (payload, reply_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
+        assert!(payload.contains("Checks by Nucleus") && payload.ends_with(notes), "{payload}");
+        assert_eq!(reply_notes.as_deref(), Some(notes));
+        // The session could not take the request: the notice carries them.
+        sqlx::query("UPDATE session_inbox SET status = 'failed'").execute(&wa).await.unwrap();
+        wa.close().await;
+        sweep(d.path(), &pool, &cfg()).await.unwrap();
+        let rows = outbound_rows(d.path()).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(format!("{rows:?}").contains("A step failed: Bash"), "{rows:?}");
+        // A task without notes has none anywhere.
+        let (d2, pool2) = temp_pool().await;
+        let t2 = finished_dm_task(&d2, &pool2, "42 lines").await;
+        assert_eq!(result_notes(&pool2, &t2.id).await.unwrap(), None);
+        let wa = crate::whatsapp_queue::open(d2.path()).await.unwrap();
+        let (payload, reply_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
+        assert!(!payload.contains("Checks by Nucleus") && reply_notes.is_none(), "{payload}");
     }
 
     /// The result goes to the origin chat session only; the operator's
@@ -2942,9 +3187,8 @@ mod tests {
         assert!(matches!(read_from(&p, end, id).await, Read::Replaced));
     }
 
-    #[test]
-    fn outcome_message_shapes() {
-        let mut t = Task {
+    fn sample_task() -> Task {
+        Task {
             id: "0123456789abcdef".into(),
             kind: "general".into(),
             title: "T".into(),
@@ -2972,7 +3216,12 @@ mod tests {
             delivery_error: None,
             workdir: None,
             profile: "agentic".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn outcome_message_shapes() {
+        let mut t = sample_task();
         let texts = crate::config::TaskTexts::default();
         assert_eq!(outcome_message(&t, &texts), "⚠️ Task 01234567 failed — T\nboom");
         t.status = "done".into();
@@ -2986,16 +3235,16 @@ mod tests {
         );
         assert!(result_notice(&t, &texts, Some("https://dash.example.invalid/"))
             .ends_with("in the terminal.\nhttps://dash.example.invalid/tasks?task=0123456789abcdef"));
-        let body = digest_request_body(&t, Some("https://dash.example.invalid"));
+        let body = digest_request_body(&t, Some("https://dash.example.invalid"), &[]);
         assert_eq!(
             body,
             "Background task 01234567 (\"T\") ended with status done.\nFull result: ./target/release/nucleus tasks \
              output 01234567\nDashboard: https://dash.example.invalid/tasks?task=0123456789abcdef\nResult:\nr"
         );
         t.result = Some("x".repeat(INJECT_MAX_CHARS + 10));
-        let body = digest_request_body(&t, None);
+        let body = digest_request_body(&t, None, &[]);
         assert!(body.contains("cut at 6000 characters") && !body.contains("Dashboard:"), "{body}");
         t.status = "failed".into();
-        assert!(digest_request_body(&t, None).ends_with("\nReason: boom"));
+        assert!(digest_request_body(&t, None, &[]).ends_with("\nReason: boom"));
     }
 }

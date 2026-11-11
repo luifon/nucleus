@@ -21,6 +21,7 @@ pub mod agent_msg;
 pub mod approvals;
 pub mod agents;
 pub mod caller;
+pub mod checked_output;
 pub mod chore_state;
 pub mod claude;
 pub mod claude_session;

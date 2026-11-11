@@ -41,6 +41,7 @@ Operator tools:
   events <sub>          report and list pipeline events (emit|list)
   approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
+  actions <sub>         Nucleus's own actions from its stores (list|check)
 
 Every command accepts --help.
 ";
@@ -82,7 +83,7 @@ async fn main() -> Result<()> {
     }
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills" | "approvals") {
+    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills" | "approvals" | "actions") {
         nucleus_core::init_tracing_stderr();
     } else {
         nucleus_core::init_tracing();
@@ -119,6 +120,7 @@ async fn main() -> Result<()> {
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
         "approvals" => nucleus_core::cmd::approvals::run(sub).await,
+        "actions" => nucleus_core::cmd::actions::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

@@ -414,6 +414,7 @@ async fn init_chat(
         sessions,
         ask_options,
         claude: settings.claude.clone(),
+        checked_output: settings.checked_output.clone(),
         background: Default::default(),
         commit_gate: Default::default(),
     })
@@ -448,7 +449,14 @@ fn spawn_daily_compaction(state: Arc<handlers::chat::ChatState>) {
                 .collect();
             let stats = state
                 .sessions
-                .daily_compact("chat", stored, nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET)
+                .daily_compact(
+                    "chat",
+                    stored,
+                    nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET,
+                    nucleus_core::checked_output::operator_action_list(&state.workspace_root, &state.checked_output)
+                        .await
+                        .as_deref(),
+                )
                 .await;
             tracing::info!(
                 "chat: daily compaction — considered={} compacted={} skipped={} failed={}",

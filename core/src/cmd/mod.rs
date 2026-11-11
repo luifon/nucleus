@@ -5,6 +5,7 @@
 //! suggestions) rather than on a service's state.
 
 pub mod approvals;
+pub mod actions;
 pub mod events;
 pub mod work;
 pub mod session_search;
