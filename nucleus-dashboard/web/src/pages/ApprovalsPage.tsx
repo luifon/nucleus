@@ -177,7 +177,8 @@ function UnlockPanel({ status, onChange }: { status: UnlockStatus | null; onChan
 }
 
 function RequestDetail({ id, unlocked, onDecided }: { id: number; unlocked: boolean; onDecided: () => void }) {
-  const detail = useFetch((signal) => getApproval(id, signal), [id]);
+  // Read again on unlock: without it the server hides the request's contents.
+  const detail = useFetch((signal) => getApproval(id, signal), [id, unlocked]);
   const [saveRule, setSaveRule] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -198,6 +199,14 @@ function RequestDetail({ id, unlocked, onDecided }: { id: number; unlocked: bool
       setBusy(false);
     }
   };
+  if (detail.data.redacted) {
+    return (
+      <div className={`border-t border-[var(--color-nucleus-border)] px-3 py-3 text-xs ${muted}`}>
+        {r.what} · {r.agent} · {r.state}. Unlock this browser above to see the recipients, the command and the files
+        (they are the operator&apos;s data).
+      </div>
+    );
+  }
   return (
     <div className="border-t border-[var(--color-nucleus-border)] px-3 py-3 text-xs">
       <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
@@ -254,7 +263,7 @@ function RequestDetail({ id, unlocked, onDecided }: { id: number; unlocked: bool
           {detail.data.can_save_rule && (
             <label className={`flex items-center gap-1 ${muted}`}>
               <input type="checkbox" checked={saveRule} onChange={(e) => setSaveRule(e.target.checked)} />
-              always allow {r.agent} on this site
+              always allow {r.automation ?? r.agent} on this site
             </label>
           )}
           {!unlocked && <span className={muted}>unlock this browser above first</span>}

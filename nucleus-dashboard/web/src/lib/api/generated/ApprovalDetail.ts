@@ -5,6 +5,10 @@ import type { ApprovalRequest } from "./ApprovalRequest";
 export type ApprovalDetail = { request: ApprovalRequest, events: Array<ApprovalEvent>,
 /**
  * A saved rule can be made from this request (a form submission on a
- * site).
+ * site, from a named automation).
  */
-can_save_rule: boolean, };
+can_save_rule: boolean,
+/**
+ * The request's contents are hidden: this browser is not unlocked.
+ */
+redacted: boolean, };

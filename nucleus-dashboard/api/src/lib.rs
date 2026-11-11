@@ -205,7 +205,9 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // skill a live reminder references.
     // ADR-040 §6: one operator gate for every route that approves, accepts
     // or unlocks.
-    let operator_gate = Arc::new(handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()));
+    let operator_gate = Arc::new(
+        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
+    );
     let mut skills_state = handlers::skills::SkillsState::new(&workspace_root, reminders_pool.clone());
     skills_state.gate = operator_gate.clone();
     let skills_state = Arc::new(skills_state);

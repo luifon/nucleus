@@ -4,4 +4,8 @@ import type { ApprovalRequest } from "./ApprovalRequest";
 /**
  * The list: open requests, or the newest 100 of every state.
  */
-export type ApprovalList = { requests: Array<ApprovalRequest>, open: number, };
+export type ApprovalList = { requests: Array<ApprovalRequest>, open: number,
+/**
+ * The rows' contents are hidden: this browser is not unlocked.
+ */
+redacted: boolean, };

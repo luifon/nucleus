@@ -33,4 +33,13 @@ manifest_json: string | null, manifest_hash: string | null, site: string | null,
 /**
  * The typed decision message: `none`, `pending`, `sent` or `failed`.
  */
-notify: string, notify_attempts: number, notified_at: string | null, notify_error: string | null, };
+notify: string, notify_attempts: number, notified_at: string | null, notify_error: string | null,
+/**
+ * The automation that made the request (`reminder:<id>`, `task:<id>`),
+ * from its spawn environment; what a saved rule binds to.
+ */
+automation: string | null,
+/**
+ * HMAC of the row under the approvals key ([`super::seal`]).
+ */
+mac: string | null, };

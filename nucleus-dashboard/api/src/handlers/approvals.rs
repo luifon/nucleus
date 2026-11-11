@@ -1,10 +1,14 @@
 //! `/approvals/api` — "ask me first" approval requests (ADR-040).
 //!
-//! Reading (the list, a request, the ADR-046 lines, the rules) keeps
-//! ADR-015's tailnet-only model. Allow, Deny and revoking a rule need the
-//! operator confirmation of ADR-040 §6 ([`super::operator_gate`]): an
+//! Reading the ADR-046 lines and the counts keeps ADR-015's tailnet-only
+//! model. The list and a request's detail are redacted without the unlock
+//! (review M7): the resolved action (recipients, commands, bodies), the
+//! manifest and the working folder are the operator's data, and any tailnet
+//! device or session could read them. Allow, Deny and revoking a rule need
+//! the operator confirmation of ADR-040 §6 ([`super::operator_gate`]): an
 //! unlock cookie this browser got from a fresh TOTP code. A decision binds
-//! to the action hash the page showed.
+//! to the action hash the page showed. Locking is refused cross-site
+//! (review L1).
 
 use super::operator_gate::{GateError, OperatorGate};
 use axum::{
@@ -46,6 +50,8 @@ pub struct ApprovalList {
     pub requests: Vec<store::Request>,
     #[ts(type = "number")]
     pub open: i64,
+    /// The rows' contents are hidden: this browser is not unlocked.
+    pub redacted: bool,
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -54,8 +60,24 @@ pub struct ApprovalDetail {
     pub request: store::Request,
     pub events: Vec<store::Event>,
     /// A saved rule can be made from this request (a form submission on a
-    /// site).
+    /// site, from a named automation).
     pub can_save_rule: bool,
+    /// The request's contents are hidden: this browser is not unlocked.
+    pub redacted: bool,
+}
+
+/// What a request shows to a browser that is not unlocked: the kind, the
+/// counts, the agent, the state and the hash; never the resolved action.
+fn redact(mut r: store::Request) -> store::Request {
+    r.identity_json = String::new();
+    r.manifest_json = None;
+    r.cwd = String::new();
+    r.session_id = String::new();
+    r.site = r.site.map(|_| "(unlock to see)".into());
+    r.delivery = None;
+    r.decided_ref = None;
+    r.mac = None;
+    r
 }
 
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -146,26 +168,35 @@ impl IntoResponse for ApprovalsError {
     }
 }
 
-async fn list(State(s): State<Arc<ApprovalsState>>, Query(q): Query<ListQ>) -> Result<Json<ApprovalList>, ApprovalsError> {
+async fn list(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap, Query(q): Query<ListQ>) -> Result<Json<ApprovalList>, ApprovalsError> {
+    let redacted = s.gate.check(&headers).is_err();
     let Some(pool) = store::open_read_only(&s.workspace_root).await.map_err(ApprovalsError::other)? else {
-        return Ok(Json(ApprovalList { requests: vec![], open: 0 }));
+        return Ok(Json(ApprovalList { requests: vec![], open: 0, redacted }));
     };
     let ep = epoch::current(&s.workspace_root).map_err(ApprovalsError::other)?;
     let open = store::open_requests(&pool, &ep.token).await.map_err(ApprovalsError::other)?;
     let n = open.len() as i64;
     let requests = if q.all.unwrap_or(false) { store::recent(&pool, 100).await.map_err(ApprovalsError::other)? } else { open };
-    Ok(Json(ApprovalList { requests, open: n }))
+    let requests = if redacted { requests.into_iter().map(redact).collect() } else { requests };
+    Ok(Json(ApprovalList { requests, open: n, redacted }))
 }
 
-async fn detail(State(s): State<Arc<ApprovalsState>>, Query(q): Query<IdQ>) -> Result<Json<ApprovalDetail>, ApprovalsError> {
+async fn detail(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap, Query(q): Query<IdQ>) -> Result<Json<ApprovalDetail>, ApprovalsError> {
+    let redacted = s.gate.check(&headers).is_err();
     let pool = store::open_read_only(&s.workspace_root)
         .await
         .map_err(ApprovalsError::other)?
         .ok_or_else(|| ApprovalsError::NotFound(format!("no request #{}", q.id)))?;
     let request = store::get(&pool, q.id).await.map_err(ApprovalsError::other)?.ok_or_else(|| ApprovalsError::NotFound(format!("no request #{}", q.id)))?;
     let events = store::events(&pool, q.id).await.map_err(ApprovalsError::other)?;
-    let can_save_rule = request.kind == approvals::ActionKind::FormSubmit.as_str() && request.site.is_some();
-    Ok(Json(ApprovalDetail { request, events, can_save_rule }))
+    let can_save_rule =
+        request.kind == approvals::ActionKind::FormSubmit.as_str() && request.site.is_some() && request.automation.is_some();
+    let (request, events) = if redacted {
+        (redact(request), events.into_iter().map(|mut e| { e.detail = String::new(); e }).collect())
+    } else {
+        (request, events)
+    };
+    Ok(Json(ApprovalDetail { request, events, can_save_rule, redacted }))
 }
 
 async fn needs_you(State(s): State<Arc<ApprovalsState>>) -> Result<Json<Vec<route::NeedsYouLine>>, ApprovalsError> {
@@ -186,15 +217,22 @@ async fn decide(
     let ep = epoch::current(&s.workspace_root).map_err(ApprovalsError::other)?;
     let pool = store::open(&s.workspace_root).await.map_err(ApprovalsError::other)?;
     let cause = format!("dashboard:{}:{}", req.id, approvals::random_hex(6).map_err(ApprovalsError::other)?);
-    let d = store::Decision { allow: req.allow, expected_hash: Some(&req.action_hash), via: "dashboard", cause: &cause, notify: true };
+    let d = store::Decision {
+        allow: req.allow,
+        expected_hash: Some(&req.action_hash),
+        via: "dashboard",
+        cause: &cause,
+        notify: true,
+        chat_session: None,
+    };
     let r = match store::decide(&pool, &ep.token, &s.cfg, req.id, &d).await.map_err(ApprovalsError::other)? {
         Ok(r) => r,
         Err(store::NotDecided::Unknown) => return Err(ApprovalsError::NotFound(format!("no request #{}", req.id))),
         Err(e) => return Err(ApprovalsError::Conflict(format!("request #{}: {e}; nothing was done", req.id))),
     };
     if req.allow && req.save_rule {
-        if let (Some(approvals::ActionKind::FormSubmit), Some(site)) = (r.kind(), r.site.as_deref()) {
-            store::add_rule(&pool, &r.agent, site, approvals::ActionKind::FormSubmit, "dashboard", Some(r.id))
+        if let (Some(approvals::ActionKind::FormSubmit), Some(site), Some(auto)) = (r.kind(), r.site.as_deref(), r.automation.as_deref()) {
+            store::add_rule(&pool, auto, site, approvals::ActionKind::FormSubmit, "dashboard", Some(r.id))
                 .await
                 .map_err(ApprovalsError::other)?;
         }
@@ -255,6 +293,9 @@ async fn unlock(
 }
 
 async fn lock(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap) -> Response {
+    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+        return ApprovalsError::Gate(GateError::CrossSite(why)).into_response();
+    }
     let cookie = s.gate.lock(&headers);
     ([(header::SET_COOKIE, cookie)], Json(status(&s, &HeaderMap::new()))).into_response()
 }

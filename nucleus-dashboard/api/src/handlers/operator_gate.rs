@@ -16,20 +16,28 @@
 //! in this build: it needs the dashboard's public origin as its relying-party
 //! id, which is not decided (`docs/ADR-040-implementation-notes.md`). With
 //! no usable method every covered route is refused: the confirmation fails
-//! closed. Five wrong codes in five minutes lock the unlock route for five
-//! minutes.
+//! closed.
+//!
+//! **Wrong codes (review M6).** The code check shares its state with the
+//! terminal's (`nucleus_core::approvals::totp::check_code`, a file next to
+//! the secret): a code is accepted once on either path. Five wrong codes in
+//! five minutes lock code checks for five minutes; each further lockout lasts
+//! twice as long; the fourth in a row holds until the operator runs
+//! `nucleus approvals totp-unlock` in a terminal. Every lockout sends the
+//! operator a WhatsApp notice. The counter is global, so a device that keeps
+//! sending wrong codes can keep the dashboard locked: the notice tells the
+//! operator, and WhatsApp, the session chat and the terminal still work.
 //!
 //! A dashboard restart drops every unlock (they live in memory only).
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use nucleus_core::config::ApprovalsDashboardConfig;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const COOKIE: &str = "nucleus_operator_unlock";
-const MAX_FAILURES: usize = 5;
-const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 
 /// Why a covered route was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,9 +61,8 @@ impl std::fmt::Display for GateError {
 pub struct OperatorGate {
     cfg: ApprovalsDashboardConfig,
     tokens: Mutex<HashMap<String, Instant>>,
-    /// The newest TOTP time step accepted: an older or equal one is refused.
-    last_step: Mutex<Option<u64>>,
-    failures: Mutex<VecDeque<Instant>>,
+    /// Where lockout notices are queued (the workspace), when known.
+    workspace_root: Option<PathBuf>,
     #[cfg(test)]
     open_for_tests: bool,
 }
@@ -65,11 +72,16 @@ impl OperatorGate {
         OperatorGate {
             cfg,
             tokens: Mutex::new(HashMap::new()),
-            last_step: Mutex::new(None),
-            failures: Mutex::new(VecDeque::new()),
+            workspace_root: None,
             #[cfg(test)]
             open_for_tests: false,
         }
+    }
+
+    /// Queue lockout notices through this workspace's outbound queue.
+    pub fn with_workspace(mut self, ws: PathBuf) -> OperatorGate {
+        self.workspace_root = Some(ws);
+        self
     }
 
     /// A gate that lets every request pass, for handler tests that are not
@@ -144,38 +156,32 @@ impl OperatorGate {
             return Err(GateError::CrossSite(why));
         }
         let method = self.method().map_err(GateError::Unavailable)?;
-        {
-            let mut f = self.failures.lock().unwrap();
-            let now = Instant::now();
-            while f.front().is_some_and(|t| now.duration_since(*t) > FAILURE_WINDOW) {
-                f.pop_front();
-            }
-            if f.len() >= MAX_FAILURES {
-                return Err(GateError::Locked("too many wrong codes; wait five minutes".into()));
-            }
+        if method != "totp" {
+            return Err(GateError::Unavailable(format!("unknown method {method}")));
         }
-        let ok = match method {
-            "totp" => {
-                let path = nucleus_core::approvals::totp::expand(&self.cfg.totp_secret_file);
-                let secret = nucleus_core::approvals::totp::read_secret(&path).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
-                match nucleus_core::approvals::totp::verify(&secret, code, unix_now) {
-                    Some(step) => {
-                        let mut last = self.last_step.lock().unwrap();
-                        if last.is_some_and(|l| step <= l) {
-                            false // a code (or an older one) used before
-                        } else {
-                            *last = Some(step);
-                            true
-                        }
-                    }
-                    None => false,
-                }
+        use nucleus_core::approvals::totp::{self, CodeCheck};
+        let path = totp::expand(&self.cfg.totp_secret_file);
+        match totp::check_code(&path, code, unix_now).map_err(|e| GateError::Unavailable(format!("{e:#}")))? {
+            CodeCheck::Accepted => {}
+            CodeCheck::Wrong => return Err(GateError::Locked("the code is not valid (or was used already)".into())),
+            CodeCheck::Locked { .. } => return Err(GateError::Locked("too many wrong codes; code checks are locked for now".into())),
+            CodeCheck::HardLocked => {
+                return Err(GateError::Locked(
+                    "too many wrong codes; code checks stay locked until `nucleus approvals totp-unlock` runs in your terminal".into(),
+                ))
             }
-            _ => false,
-        };
-        if !ok {
-            self.failures.lock().unwrap().push_back(Instant::now());
-            return Err(GateError::Locked("the code is not valid (or was used already)".into()));
+            CodeCheck::LockedNow { until, lockout, hard } => {
+                if let Some(ws) = self.workspace_root.clone() {
+                    let body = nucleus_core::approvals::route::lockout_text("dashboard", lockout, hard, until);
+                    tokio::spawn(async move {
+                        let key = format!("approvals:lockout:dashboard:{lockout}:{until}");
+                        if let Err(e) = nucleus_core::approvals::route::notify_operator(&ws, &body, &key).await {
+                            tracing::warn!(err = %format!("{e:#}"), "approvals: queuing the lockout notice failed");
+                        }
+                    });
+                }
+                return Err(GateError::Locked("the code is not valid; too many wrong codes, code checks are locked".into()));
+            }
         }
         let token = nucleus_core::approvals::random_hex(32).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
         let until = Instant::now() + self.lifetime();

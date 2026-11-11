@@ -184,7 +184,7 @@ impl Request {
     }
 }
 
-/// A saved rule (ADR-040 §3): one agent, one site, one kind.
+/// A saved rule (ADR-040 §3): one automation, one site, one kind.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, ts_rs::TS)]
 #[ts(export, rename = "ApprovalRule")]
 pub struct Rule {
