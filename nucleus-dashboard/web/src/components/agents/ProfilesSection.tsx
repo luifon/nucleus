@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   acceptKnowledge,
   getKnowledge,
@@ -10,6 +10,7 @@ import {
 } from "@/lib/api/agents";
 import { useFetch } from "@/lib/hooks";
 import { cost, count, kindCells, knowledgeSize, sortProfiles } from "@/lib/profiles";
+import { FOCUS_RING, focusId, useScrollIntoView, type AgentsFocus } from "@/lib/focus";
 
 // ADR-042 on the agents page: every profile (venue, engineer, area) with
 // its track record, counted by the server from the stores, this month's
@@ -24,7 +25,7 @@ const FAINT = "text-[var(--color-nucleus-faint)]";
 const BUTTON =
   "rounded border border-[var(--color-nucleus-border)] px-2 py-0.5 text-[11px] hover:text-[var(--color-nucleus-accent)] disabled:opacity-50";
 
-export default function ProfilesSection() {
+export default function ProfilesSection({ focus }: { focus?: Pick<AgentsFocus, "knowledge" | "review"> }) {
   const profiles = useFetch(() => listProfiles());
   const knowledge = useFetch(() => listKnowledge());
   const refresh = () => {
@@ -32,6 +33,20 @@ export default function ProfilesSection() {
     knowledge.refetch();
   };
   const pending = (knowledge.data ?? []).filter((k) => k.status === "pending");
+  // ADR-046 links: the linked suggestion opens, the linked review's profile
+  // is marked; either is scrolled to.
+  const knowledgeFound = focus?.knowledge != null && pending.some((k) => k.id === focus.knowledge);
+  const reviewFound = focus?.review != null && (profiles.data ?? []).some((v) => v.review?.id === focus.review);
+  useScrollIntoView(
+    knowledgeFound ? focusId("knowledge", focus!.knowledge!) : reviewFound ? focusId("review", focus!.review!) : null,
+  );
+  const notes: string[] = [];
+  if (focus?.knowledge != null && knowledge.data && !knowledgeFound) {
+    notes.push(`knowledge suggestion #${focus.knowledge} is not waiting for you any more`);
+  }
+  if (focus?.review != null && profiles.data && !reviewFound) {
+    notes.push(`review item #${focus.review} is not the current review of any profile`);
+  }
 
   return (
     <section className="space-y-3">
@@ -41,6 +56,11 @@ export default function ProfilesSection() {
           venue, engineer and area agents with their track record (ADR-042)
         </span>
       </div>
+      {notes.map((n) => (
+        <div key={n} className={`${BOX} ${FAINT}`}>
+          {n}
+        </div>
+      ))}
       {profiles.error ? (
         <div className={`${BOX} text-[var(--color-status-down)]`}>{profiles.error}</div>
       ) : !profiles.data ? (
@@ -48,7 +68,7 @@ export default function ProfilesSection() {
       ) : (
         <div className="space-y-2">
           {sortProfiles(profiles.data).map((v) => (
-            <ProfileRow key={v.profile.name} view={v} />
+            <ProfileRow key={v.profile.name} view={v} focused={v.review != null && v.review.id === focus?.review} />
           ))}
         </div>
       )}
@@ -56,7 +76,13 @@ export default function ProfilesSection() {
         <div className="space-y-2">
           <h3 className={`text-xs ${FAINT}`}>knowledge suggestions waiting for you</h3>
           {pending.map((k) => (
-            <KnowledgeItem key={k.id} id={k.id} title={`#${k.id} ${k.kind} for ${k.profile}: ${k.rationale}`} onDone={refresh} />
+            <KnowledgeItem
+              key={k.id}
+              id={k.id}
+              title={`#${k.id} ${k.kind} for ${k.profile}: ${k.rationale}`}
+              onDone={refresh}
+              focused={k.id === focus?.knowledge}
+            />
           ))}
         </div>
       )}
@@ -64,11 +90,11 @@ export default function ProfilesSection() {
   );
 }
 
-function ProfileRow({ view }: { view: ProfileView }) {
+function ProfileRow({ view, focused }: { view: ProfileView; focused: boolean }) {
   const t = view.track;
   const p = view.profile;
   return (
-    <div className={BOX}>
+    <div className={focused ? `${BOX} ${FOCUS_RING}` : BOX} id={view.review ? focusId("review", view.review.id) : undefined}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="text-[var(--color-nucleus-accent)]">{p.name}</span>
         <span className={FAINT}>{p.kind}</span>
@@ -94,22 +120,30 @@ function ProfileRow({ view }: { view: ProfileView }) {
   );
 }
 
-function KnowledgeItem({ id, title, onDone }: { id: number; title: string; onDone: () => void }) {
-  const [open, setOpen] = useState(false);
+function KnowledgeItem({ id, title, onDone, focused = false }: { id: number; title: string; onDone: () => void; focused?: boolean }) {
+  const [open, setOpen] = useState(focused);
   const [review, setReview] = useState<KnowledgeReview | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  const load = async () => {
+    try {
+      setReview(await getKnowledge(id));
+    } catch (e) {
+      setMessage(String(e));
+    }
+  };
+  // A linked suggestion opens with its review.
+  useEffect(() => {
+    if (focused) {
+      setOpen(true);
+      void load();
+    }
+  }, [focused, id]);
   const toggle = async () => {
     setOpen(!open);
-    if (!open && !review) {
-      try {
-        setReview(await getKnowledge(id));
-      } catch (e) {
-        setMessage(String(e));
-      }
-    }
+    if (!open && !review) await load();
   };
   const act = async (f: () => Promise<unknown>, done: string) => {
     setBusy(true);
@@ -125,7 +159,7 @@ function KnowledgeItem({ id, title, onDone }: { id: number; title: string; onDon
   };
 
   return (
-    <div className={BOX}>
+    <div className={focused ? `${BOX} ${FOCUS_RING}` : BOX} id={focusId("knowledge", id)}>
       <button onClick={toggle} className="text-left hover:text-[var(--color-nucleus-accent)]">
         {open ? "▾" : "▸"} {title}
       </button>

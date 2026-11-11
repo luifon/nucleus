@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { RefreshCw, Bell, History } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import Tabs from "@/components/Tabs";
@@ -12,6 +13,7 @@ import {
   type ReminderStatus,
   type RecentFire,
 } from "@/lib/api";
+import { FOCUS_RING, focusId, reminderFocus, useScrollIntoView, type ReminderFocus } from "@/lib/focus";
 
 const STATUSES: ReminderStatus[] = ["active", "pending", "paused", "fired", "cancelled"];
 const DEFAULT_VISIBLE: ReminderStatus[] = ["active", "pending"];
@@ -20,6 +22,7 @@ const HISTORY_POLL_MS = 30_000;
 type TabValue = "manage" | "history";
 
 export default function RemindersPage() {
+  const [params] = useSearchParams();
   const [tab, setTab] = useState<TabValue>("manage");
   const [visible, setVisible] = useState<Set<ReminderStatus>>(new Set(DEFAULT_VISIBLE));
 
@@ -47,6 +50,20 @@ export default function RemindersPage() {
       .filter((r) => visible.has(r.status as ReminderStatus))
       .sort((a, b) => (a.next_fire_at ?? "~").localeCompare(b.next_fire_at ?? "~"));
   }, [merged, visible]);
+
+  // ADR-046: `?reminder=N` opens the manage tab on reminder N, turning on
+  // its status (or every status while it is not in the list) and scrolling
+  // to it.
+  const focus = reminderFocus(params.get("reminder"), reminders.data ? merged : null, visible, STATUSES);
+  const showKey = focus?.show.join(",") ?? "";
+  useEffect(() => {
+    if (!focus) return;
+    setTab("manage");
+    if (focus.show.length > 0) {
+      setVisible((prev) => new Set([...prev, ...(focus.show as ReminderStatus[])]));
+    }
+  }, [focus?.id, showKey]);
+  useScrollIntoView(focus?.found && tab === "manage" ? focusId("reminder", focus.id) : null);
 
   const counts = useMemo(() => {
     const acc: Record<string, number> = {};
@@ -93,6 +110,7 @@ export default function RemindersPage() {
           visible={visible}
           setVisible={setVisible}
           onChange={onChange}
+          focus={focus}
         />
       ) : (
         <HistoryTab history={history} />
@@ -109,6 +127,7 @@ function ManageTab({
   visible,
   setVisible,
   onChange,
+  focus,
 }: {
   reminders: FetchState<ReminderView[]>;
   filtered: ReminderView[];
@@ -117,9 +136,16 @@ function ManageTab({
   visible: Set<ReminderStatus>;
   setVisible: React.Dispatch<React.SetStateAction<Set<ReminderStatus>>>;
   onChange: (r: ReminderView) => void;
+  focus: ReminderFocus | null;
 }) {
+  const missing = focus && !focus.found && focus.show.length === 0 && reminders.data;
   return (
     <>
+      {missing && (
+        <div className="mb-3 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-2 text-xs text-[var(--color-nucleus-faint)]">
+          reminder #{focus.id} is not in the list
+        </div>
+      )}
       <div className="mb-5 flex flex-wrap items-center gap-2">
         {STATUSES.map((s) => {
           const active = visible.has(s);
@@ -168,7 +194,11 @@ function ManageTab({
       ) : (
         <ul className="space-y-2">
           {filtered.map((r) => (
-            <li key={r.id}>
+            <li
+              key={r.id}
+              id={focusId("reminder", r.id)}
+              className={focus?.id === r.id ? `rounded ${FOCUS_RING}` : undefined}
+            >
               <ReminderRow reminder={r} onChange={onChange} />
             </li>
           ))}

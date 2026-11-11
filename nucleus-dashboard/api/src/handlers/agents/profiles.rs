@@ -125,6 +125,20 @@ pub(super) async fn list_knowledge(State(s): State<Arc<AgentsState>>) -> Result<
     Ok(Json(knowledge::list(&pool, &[]).await.map_err(io)?))
 }
 
+/// How many automatic edits the agents page lists.
+pub const AUTO_EDITS_LISTED: i64 = 50;
+
+/// The newest automatic edits of ADR-042 §6 (read-only; the ADR-046 link
+/// `/agents?auto_edit=N` points into this list).
+pub(super) async fn list_auto_edits(
+    State(s): State<Arc<AgentsState>>,
+) -> Result<Json<Vec<skill_learner::auto_edit::AutoEdit>>, ProfilesError> {
+    let Some(pool) = skill_learner::open_read_only(&s.workspace_root).await.map_err(io)? else { return Ok(Json(vec![])) };
+    let out = skill_learner::auto_edit::list_edits(&pool, AUTO_EDITS_LISTED).await;
+    pool.close().await;
+    Ok(Json(out.map_err(io)?))
+}
+
 async fn review_of(s: &AgentsState, pool: &sqlx::SqlitePool, id: i64) -> Result<KnowledgeReview, ProfilesError> {
     let all = load(s)?;
     let profile = knowledge::get(pool, id).await.map_err(io)?.and_then(|k| all.iter().find(|p| p.name == k.profile).cloned());
