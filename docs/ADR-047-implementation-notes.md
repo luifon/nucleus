@@ -738,11 +738,12 @@ fakes.
 | Linux service check (also the heartbeat's watcher and `[generations] service_check`) | `tools/systemd/check.sh` |
 | Role filter of the launchd installer | `tools/launchd/install.sh` (`NUCLEUS_MACHINE_ROLE`) |
 | The bot recycle on Linux | `tools/restart-bots.sh` (`systemctl --user restart`) |
-| The control-plane move (export, import, reopen, status) | `chores/deploy/src/moving.rs`; `nucleus deploy move …` |
+| The control-plane move (export, import, reopen, retire, status, live) | `chores/deploy/src/moving.rs`; `nucleus deploy move …` |
 | Open-file detection (`/proc/<pid>/fd`, `lsof`) | `chores/deploy/src/holders.rs` |
 | Stopping and starting the control plane's jobs for a move | `chores/deploy/src/services.rs` |
-| The restore gate as the source's fence; `deploy` exempt from the early check | `core/src/restore_gate.rs` (`EXEMPT`) |
-| The WhatsApp bot and send script refuse to start while the gate is closed | `messaging/whatsapp/src/restore_gate.ts` |
+| The gate's owner check and the move fence (`memory/move-fence.json`); `deploy move` exempt from the early check | `core/src/restore_gate.rs` (`close`, `open`, `acquire_exclusive`, `set_fence`, `clear_fence`, `EXEMPT`) |
+| The WhatsApp bot and scripts refuse to start, and every database open is refused, while the gate or the fence is closed | `messaging/whatsapp/src/restore_gate.ts` (`openGatedDb`) |
+| Control units in standby before the import | `tools/systemd/install.sh`, `tools/launchd/install.sh` (`nucleus deploy move live`); `tools/systemd/check.sh`; generations' `restart()` |
 | Caddy on Linux (system unit, render, `--apply`); a node's Caddy without the dashboard | `tools/caddy/caddy.service.example`, `tools/caddy/install.sh` |
 | The DNS record that moves the dashboard | `tools/caddy/dns-point.sh` |
 | The Mac's tunnel route removal; the homelab's tunnel base | `tools/cloudflared/remove-route.sh`, `tools/cloudflared/homelab.yaml.example` |
@@ -768,7 +769,8 @@ bot-restart, generations-supervisor, plus the two jobs the end state adds,
   resident job (`WantedBy=default.target`); `Type=oneshot` +
   `TimeoutStartSec=infinity` and a timer for a scheduled one
   (`OnBootSec`/`OnUnitActiveSec` for an interval, `OnCalendar=… __TZ__` with
-  `Persistent=true` for clock times, so the schedule follows `NUCLEUS_TZ`
+  `Persistent=true` for clock times except bot-restart's (it must never
+  run at start; `persistent = false`), so the schedule follows `NUCLEUS_TZ`
   like launchd's). `ExecStart` words are quoted, `$` and `%` escaped
   (systemd would expand `${…}` and specifiers). `PATH` and
   `NUCLEUS_CLAUDE_BIN` are set (Rule 5); logs append to the same
@@ -794,7 +796,12 @@ daemon; both — backup, vault-sync, generations-supervisor.
 `tools/systemd/install.sh` renders into `~/.config/systemd/user`, enables a
 scheduled job through its timer and a resident one through its service,
 restarts resident ones so a changed unit takes effect, and warns (does not
-run) `loginctl enable-linger` when linger is off. `tools/systemd/check.sh`
+run) `loginctl enable-linger` when linger is off. With role `control` on a
+machine that does not hold the control plane by its move records
+(`nucleus deploy move live` fails: no finished import, or fenced), both
+install scripts write the control-only jobs but leave them disabled
+(standby, review H4); `--first-control-plane` is for a control plane that
+never moved. `tools/systemd/check.sh`
 checks the installed units (a resident job active; a timer active and its
 last run not failed), the system units the control plane needs
 (`tailscaled.service`, `nucleus-caddy.service`, plus
@@ -813,74 +820,160 @@ A bundle carries the control plane from one machine to another.
   WhatsApp login state (`messaging/whatsapp/auth`). Each file's SHA-256 and
   size, and each database's row counts, are in `manifest.json`, written last.
 - **What stays.** This machine's own state: the writer registry and locks,
-  the restore gate file, the authorization epoch (sealed with this machine's
-  approvals key), the generations location, the node daemon's state
-  (`memory/node/`), the vault-sync gate's state (`memory/vault_sync/`), the
-  compaction locks, logs (`*.log`), SQLite sidecars, and the move's own
-  records. A symbolic link or a special file in the state is a refusal, not
-  a silent skip.
+  the restore gate and the move fence, the authorization epoch (sealed with
+  this machine's approvals key), the generations location, the node
+  daemon's state (`memory/node/`), the vault-sync gate's state
+  (`memory/vault_sync/`) and ledger (`vault_sync.db`), the vault search
+  index (`vault_index.db`, derived from this machine's vault copy), the
+  off-site backup observations (`backup_offsite.db`, this machine's backup
+  job), the compaction locks, logs (`*.log`), SQLite sidecars, and the
+  move's own records. A symbolic link or a special file in the state is a
+  refusal, not a silent skip. A file with a `-wal` sibling is a database
+  even before its main file has a header.
 - **Refused while anything is in flight:** an outbound WhatsApp message in
   `in_flight` (sent, not yet marked: it would be sent again or lost), a chat
   turn `running`, a session inbox row `claimed`, a document job `running`,
-  a task `queued` or `running`, a reminders tick (its lock younger than
-  10 minutes), a session compaction; any process registered as an ADR-043
-  writer; any other process with a file under `memory/` or the login state
-  open (the WhatsApp bot opens its databases with its own driver, so the
-  move reads the open files: `/proc/<pid>/fd` on Linux, `lsof +D` on
-  macOS); a closed restore gate (a rollback, or a machine already moved
-  out); a bundle inside the workspace or one that exists.
+  a task `queued` or `running`, a task result delivery claimed and not
+  finished or a `task_outbox` row `pending` (it would be delivered again), a
+  reminders tick (its lock younger than 10 minutes), a session compaction;
+  any process registered as an ADR-043 writer; any other process with a
+  file under `memory/` or the login state open (the WhatsApp bot opens its
+  databases with its own driver, so the move reads the open files:
+  `/proc/<pid>/fd` on Linux, `lsof +D` on macOS; a scan that cannot run is
+  an error); an open ADR-043 update window or an unfinished install or
+  rollback; a closed restore gate or a fence (checked first, and then no
+  database is opened); a bundle inside the workspace or one that exists.
 - **No lost or duplicated messages.** Pending outbound rows move and are
   sent once, by the target; a row being sent stops the move. WhatsApp holds
   messages for a login while none of its devices is connected and delivers
   them when the target connects with the same login state. The source can
   neither send nor connect after the export (below).
-- **Export** (`--stop` first stops the control plane's jobs through
-  launchd `bootout` or `systemctl --user stop`; `generations-supervisor` is
-  not stopped): the checks; the restore gate closed with a `move-out-<id>`
-  transaction and the writers lock taken; the checks again; the copy; the
-  check of open files again; `manifest.json`; then the source is fenced: the
-  gate stays closed (every `nucleus` command but the exempt ones refuses to
-  run there, and the WhatsApp bot and `send.ts` exit with 75), and the login
-  state is moved aside to `memory/moved-out/<id>/whatsapp-auth`. A failure
-  before that removes the partial bundle and opens the gate: nothing
-  changed.
+- **Export** (`--stop` first stops and disables every job of the control
+  role, including the update window supervisor, backup and vault sync,
+  through `launchctl disable` + `bootout` or `systemctl --user disable
+  --now`, and ends the tmux sessions of the bots and fires; `--target` names
+  the machine the bundle is for): the checks; the restore gate closed with a
+  `move-out-<id>` transaction and the writers lock taken; the checks again;
+  a read-only connection held to every database, the copy, the check of open
+  files, of `PRAGMA data_version` (another connection committed) and of
+  every copied file again; `manifest.json`; then the source is fenced: the
+  records in `memory/moved-out/<id>/`, the fence file, the login state moved
+  to `memory/moved-out/<id>/whatsapp-auth`, then the transient gate opens.
+  A failure undoes these in reverse order (the login state comes back) and
+  removes the partial bundle: nothing changed. On a fenced machine every
+  `nucleus` command but `deploy move` refuses to run, and the WhatsApp bot
+  and scripts exit with 75 (`openGatedDb` checks after opening a database).
 - **Import**: the manifest's paths are validated (relative, no `..`, only
   `memory/` outside the machine-local parts, or the login state), every file
-  is hashed and every database checked before anything changes; a target
-  with databases or a login state of its own is refused unless
-  `--set-aside-existing` (they go to `memory/moved-aside/<time>/`, with
-  their sidecars); a target busy with writers or open files is refused. The
-  gate closes (`move-in-<id>`), files are written to temporary names and
-  renamed (mode 0600, the login state's folder 0700), checked again, a new
-  authorization epoch starts (ADR-043 §4: no grant or confirmation of the
-  source is usable again; approval requests from the source do not verify
-  under the homelab's key anyway), the gate opens. An import that stops half
-  way leaves the gate closed; running the same import again finishes it.
-  `--start` starts the control plane's jobs.
-- **Rollback.** `reopen --move-id <id> --target-never-started` on the
-  source brings the login state back and opens the gate (only when the
-  target never ran; it refuses another move's id). Once the target ran, the
-  rollback is the reverse move: `export` on the target, `import` on the
-  source, which accepts a machine fenced by a move and sets its stale copy
-  aside.
+  is hashed and every database checked before anything changes; the bundle
+  must be the newest move for this machine (below) and be named with
+  `--move-id`; a target with databases or a login state of its own is
+  refused unless `--set-aside-existing` (they go to
+  `memory/moved-aside/<time>/`, with their sidecars); a target busy with
+  writers, open files or an update window is refused. The target fences
+  itself (`in`) under the writers lock, files are written to temporary
+  names and renamed (mode 0600, the login state's folder 0700; a replaced
+  database's POSIX ACL is kept on Linux), checked again, the saved approval
+  rules that no longer verify are counted, a new authorization epoch starts
+  (ADR-043 §4), `memory/moved-in/<id>.json` is written, the fence is
+  lifted. An import that stops half way leaves the machine fenced; running
+  the same import again finishes it. `--start` enables and starts the
+  control role's jobs.
+- **Rollback.** `reopen --move-id <id> --target-checked <host>` on the
+  source brings the login state back and lifts the fence, only when the
+  target the export recorded is named (after `deploy move status` there
+  shows no import of the move); `--start` enables the jobs again. Once the
+  target imported, the rollback is the reverse move: `export` on the
+  target, `import` on the source, which takes it because the bundle follows
+  the move that fenced it, and sets its stale copy aside.
 - **Retire.** The source does not stay fenced: the Mac becomes a node, and
   its node jobs (the daemon, vault sync, its backup) are Nucleus commands
-  that the closed gate refuses. Once the target runs, `retire --move-id
-  <id> --target-runs` moves every file the bundle carried (the export keeps
-  a copy of the manifest in `memory/moved-out/<id>/`), with SQLite
-  sidecars, to `memory/moved-out/<id>/state/` and opens the gate; the login
-  state stays aside. The stale databases can then not be used by mistake
-  (a control job started there by mistake would find no state and no
-  login). After a retire there is no `reopen`; the rollback is the reverse
-  move, imported with `--set-aside-existing` (the node's own small
-  databases are set aside).
+  that the fence refuses. Once the target runs and the Mac's node install
+  removed the control plists, `retire --move-id <id> --target-runs` (with a
+  `--dry-run`) moves every file the bundle carried, with SQLite sidecars,
+  to `memory/moved-out/<id>/state/`, deletes the stale copy of the login
+  state and lifts the fence. It refuses while `NUCLEUS_MACHINE_ROLE` is not
+  `node` or a control job's plist or unit is installed or loaded. After a
+  retire there is no `reopen`; the rollback is the reverse move, imported
+  with `--set-aside-existing` (the node's own small databases are set
+  aside).
 - **Before the import on the homelab** stop what runs there and writes
-  `memory/` (`systemctl --user stop nucleus-vault-sync.service`): the import
-  refuses a target with writers; `--start` starts every control job again.
-- **Who.** `export`, `import`, `reopen` and `retire` run from the operator's terminal
-  only; `plan`, `status` and the dry runs from any session; `units write`
-  from the operator's terminal or session (decided from the process tree,
-  Rule 13).
+  `memory/` (vault sync, the backup timer, the supervisor): the import
+  refuses a target with writers; `--start` enables and starts them again
+  with the control jobs.
+- **Who.** `export`, `import`, `reopen` and `retire` run from the
+  operator's terminal only; `plan`, `status`, `live` and the dry runs from
+  any session; `units write` from the operator's terminal or session
+  (decided from the process tree, Rule 13).
+
+### Review r1: design choices (fail closed)
+
+- **The fence is its own file (H1).** `memory/move-fence.json`, not the
+  restore gate file. `restore_gate::open(root, txn)` removes only the gate
+  its own transaction closed and never the fence; `close` and
+  `acquire_exclusive` refuse a gate held by another transaction (the gate
+  file is created by a hard link of a synced temporary file, so two callers
+  cannot both win); `acquire_exclusive` refuses while the machine is fenced,
+  so an ADR-043 rollback cannot restore snapshots on a fenced machine (it
+  fails before it changes anything and keeps the window's jobs as they
+  are); only `clear_fence(root, move_id)`, called by `deploy move` with the
+  fence's own id, removes it. Every writer sees the fence as a closed gate
+  (`closed`, `check`, `admit`, the WhatsApp reader). The export also stops
+  and disables the update window supervisor and refuses while a window or a
+  transaction is open, checked again under the writers lock; the import
+  refuses the same way, so a window opened before an import can never roll
+  back over the imported state.
+- **The move sequence (H2).** Each bundle carries `seq` (one more than every
+  move the source took part in) and `parent` (the move that brought the
+  control plane to the source, its latest import). A machine fenced by move
+  X takes only a bundle whose parent is X and whose sequence is higher; an
+  unfenced machine only a bundle with a higher sequence than all its
+  records, and, when its last record is an export that was not reopened,
+  only the bundle that follows that export; a move id already imported is
+  refused; an unfinished import of the same move resumes. The operator
+  confirms the bundle with `--move-id` (the dry run prints the id, source,
+  creation time and sequence). What this cannot see: a bundle copied to a
+  third machine that took part in no move, and a bundle whose export was
+  reopened on its source. Both are prevented by deleting the bundle (the
+  runbook) and by `reopen` requiring the target's name (M2).
+- **Retire (H3).** `retire` reads the role from the environment or `.env`
+  and the installed control jobs from the service manager (the plist or
+  unit file, or `launchctl print` / `systemctl --user is-active`); the
+  runbook installs the node role first. `--stop` disables the jobs, so a
+  login or a reboot between the export and the node install loads none.
+- **Standby before the import (H4).** The install scripts ask `nucleus
+  deploy move live` (exit 0 only when not fenced and the latest move record
+  is an import) and, when it fails or the binary is missing, write the
+  control-only units without enabling them. `import --start` enables them.
+  generations' `restart()` skips a unit that is not enabled (systemd) or
+  not loaded (launchd), and `check.sh` reports such a unit as WARN.
+- **Writers outside the writers lock (M1).** The WhatsApp package checks
+  the gate after it opens a database (`openGatedDb`) and its scripts check
+  it at start, and the export compares `PRAGMA data_version` of a connection
+  held across the copy, and every file's hash, after its last look for open
+  files. A writer either held the file when the gate closed (seen) or never
+  writes. The TS side does not take the writers lock (Node has no `flock`);
+  the post-copy check is the barrier for it.
+- **Reopen (M2).** The export records the target the operator names
+  (`--target`); `reopen` requires the same name (`--target-checked`) and
+  tells the operator to check `deploy move status` there first. There is no
+  network check of the target: the move tools never contact the other
+  machine.
+- **Per-machine databases (M6).** `vault_sync.db`, `vault_index.db` and
+  `backup_offsite.db` stay. `session_index.db` and `usage.db` move: the
+  session index keeps turns whose transcripts are gone (not rebuildable),
+  and usage history is the control plane's accounting.
+- **The signer (M7).** Its `.env` holds only `NUCLEUS_USER_NAME`,
+  `NUCLEUS_WORKSPACE_ROOT`, `NUCLEUS_TIER2_DIR` and `NUCLEUS_TZ` (what
+  `Settings::load` needs), written from stdin. The import keeps the ACL of
+  the `tasks.db` it replaces (Linux); the runbook reruns the signer set-up
+  after the import for the sidecars.
+- **Left (L12).** A keep-alive unit or agent on a fenced machine restarts
+  every 10–15 s and exits 75. `RestartPreventExitStatus=75` would also keep
+  a bot down after a restore that a start raced (the rollback starts only
+  the jobs it stopped), so the noise stays; on the Mac the export disables
+  the jobs and on the homelab they are not enabled before the import, so
+  it only happens to a job started by hand.
 
 ### The dashboard on the homelab
 
@@ -1011,22 +1104,40 @@ not serve a node daemon in this layout, so nothing opens 7787 towards it.
   a damaged bundle, a crafted manifest path and a missing manifest refused;
   a target with its own state refused, then set aside; `reopen`; the
   reverse move bringing the target's newer rows and login state back; an
-  interrupted import finished by running it again; `retire` setting the
-  stale state aside and opening the gate (no `reopen` after it), and the
-  reverse move into a retired machine with `--set-aside-existing`.
+  interrupted import finished by running it again (its first set-aside
+  kept); `retire` setting the stale state aside, deleting the stale login
+  copy and lifting the fence (no `reopen` after it), refused for role
+  `control` or an installed control job, and the reverse move into a
+  retired machine with `--set-aside-existing`. Review r1: the fence
+  surviving a rollback's take-over and `open()`, and the move refused while
+  an update window or transaction is open (H1); an older, already imported
+  or unrelated bundle refused, the import without `--move-id` refused (H2);
+  `live` following the records (H4); a row written during the copy failing
+  the export (M1); a failure while fencing putting the login back (M3); no
+  database opened while the gate is closed (M4); per-machine databases
+  staying, delivery claims refusing, a WAL-only database moving (M6, L2,
+  L3); the stop list, the installed-job detection, the role reader;
+  `Persistent=false` (L11); the open-file scan failing closed (L4). Core:
+  the gate's owner checks and the fence (`restore_gate` tests). generations:
+  `restart()` leaving a disabled unit down.
 - `tools/tests/test-deploy-scripts.sh` (fakes for systemctl, loginctl,
   launchctl, curl, sudo, tailscale and nucleus, a copy of the repository and
   a fake home): the systemd installer per role, the switch to role node,
-  dry run and linger; the service check passing, failing and in `--alert`
-  mode; the launchd role filter; Caddy on a node (exit 3) and on Linux (the
-  token only in the 0600 file); `dns-point.sh` refusing a public address and
-  patching only with `--apply`; `remove-route.sh`; the signer set-up's dry
-  run; Syncthing's dry run and the order "stignore, then share".
+  dry run (no directory created) and linger; standby of the control units
+  before the import, `--first-control-plane`, and their enabling once live
+  (systemd and launchd); the service check passing, failing, warning on a
+  unit in standby, and in `--alert` mode; the launchd role filter and its
+  dry run listing the Caddy removal; Caddy on a node (exit 3, `--dry-run`)
+  and on Linux (no token in the workspace); `dns-point.sh` refusing a
+  public address, a CGNAT address that is no tailnet device and an AAAA
+  record, patching only with `--apply`, the token never in curl's argv;
+  `remove-route.sh`; the signer set-up's dry run and minimal `.env`;
+  Syncthing's dry run, the feed folder outside `~/Sync`, the key never in
+  curl's argv, and the order "stignore, then share".
 - Core: the two machine examples load over the base example. Backup: local
   repositories, the password file checks and arguments, the local probe on
   the root filesystem. Reminders: the two system seeds. WhatsApp: the gate
-  reader (run here with Node's type stripping; the package's `npm test`
-  needs `node_modules`, absent in this worktree).
+  and fence reader and `openGatedDb` (the package's `npm test`).
 
 ### Open
 

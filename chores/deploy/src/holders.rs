@@ -30,18 +30,44 @@ fn canonical_set(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// Every other process with a file under one of `dirs` open.
 #[cfg(target_os = "linux")]
 pub fn under(dirs: &[PathBuf]) -> Result<Vec<Holder>> {
+    under_in(Path::new("/proc"), dirs)
+}
+
+/// [`under`] with the proc file system at `proc` (tests). Fails closed
+/// (review L4): an unreadable `proc`, or a process of this user whose open
+/// files cannot be listed for another reason than permissions, is an
+/// error, not "nothing open". Processes of other users, and non-dumpable
+/// ones, are skipped: they cannot be read without root, and the files moved
+/// are this user's, 0600.
+#[cfg(target_os = "linux")]
+pub fn under_in(proc: &Path, dirs: &[PathBuf]) -> Result<Vec<Holder>> {
+    use anyhow::Context;
+    use std::os::unix::fs::MetadataExt;
     let dirs = canonical_set(dirs);
     let me = std::process::id() as i32;
+    // SAFETY: getuid never fails.
+    let uid = unsafe { libc::getuid() };
     let mut out = BTreeSet::new();
-    let Ok(procs) = std::fs::read_dir("/proc") else { return Ok(Vec::new()) };
+    let procs = std::fs::read_dir(proc).with_context(|| format!("listing {} to find open files", proc.display()))?;
     for p in procs.flatten() {
         let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
         if pid == me {
             continue;
         }
-        // Processes of other users cannot be read; they cannot hold this
-        // user's files open either, short of root.
-        let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else { continue };
+        let fds = match std::fs::read_dir(p.path().join("fd")) {
+            Ok(f) => f,
+            // Exited meanwhile.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // A non-dumpable process of this user (the user manager's
+            // `(sd-pam)`, setuid helpers): unreadable without root, like
+            // another user's. Nucleus writers (nucleus, node) are dumpable.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(e) => match std::fs::metadata(p.path()) {
+                Err(_) => continue,
+                Ok(m) if m.uid() != uid => continue,
+                Ok(_) => return Err(e).with_context(|| format!("listing the open files of pid {pid}")),
+            },
+        };
         for fd in fds.flatten() {
             let Ok(target) = std::fs::read_link(fd.path()) else { continue };
             if dirs.iter().any(|d| target.starts_with(d)) {
@@ -67,7 +93,13 @@ pub fn under(dirs: &[PathBuf]) -> Result<Vec<Holder>> {
             .arg(&d)
             .output()
             .context("running lsof")?;
-        // lsof exits 1 when nothing is open.
+        // lsof exits 1 when nothing is open; anything else, or an error
+        // other than a warning, fails closed (review L4).
+        let err = String::from_utf8_lossy(&o.stderr);
+        let real_error = err.lines().any(|l| !l.trim().is_empty() && !l.contains("WARNING"));
+        if !matches!(o.status.code(), Some(0) | Some(1)) || (o.status.code() == Some(1) && real_error) {
+            anyhow::bail!("lsof could not list the open files under {}: {}", d.display(), err.trim());
+        }
         let text = String::from_utf8_lossy(&o.stdout);
         let (mut pid, mut cmd) = (0, String::new());
         for line in text.lines() {
@@ -126,5 +158,7 @@ mod tests {
         // Its own open files never count.
         let _own = std::fs::File::open(&f).unwrap();
         assert!(under(&[t.path().to_path_buf()]).unwrap().is_empty());
+        // Review L4: a scan that cannot run is an error, not "nothing open".
+        assert!(under_in(&t.path().join("no-proc"), &[t.path().to_path_buf()]).is_err());
     }
 }

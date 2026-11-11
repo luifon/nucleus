@@ -56,7 +56,7 @@ In the final layout the homelab serves the dashboard and the Mac does not.
 
 ```bash
 # On the homelab (Linux): render; then install the system unit with sudo.
-./tools/caddy/install.sh            # Caddyfile, nucleus-caddy.service, caddy.env (0600)
+./tools/caddy/install.sh            # Caddyfile, nucleus-caddy.service (the token is never written here)
 ./tools/caddy/install.sh --apply    # install to /etc/nucleus-caddy and start
 curl -sI --resolve <host>:443:<homelab tailnet IP> https://<host>/   # before the DNS moves
 

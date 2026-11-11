@@ -38,8 +38,18 @@ install -m 600 /dev/stdin ~/.config/nucleus/restic-password   # the repository p
 curl -sI --resolve <host>:443:<homelab> https://<host>/
 
 ./tools/systemd/install.sh --dry-run
-./tools/systemd/install.sh --no-start          # installed and enabled, not started yet
+./tools/systemd/install.sh                     # control jobs in standby (see below)
 ```
+
+With `NUCLEUS_MACHINE_ROLE=control` and no import recorded here yet, the
+install script writes the control-only units (bots, ticks, dashboard,
+chores) but does **not** enable or start them: `nucleus deploy move live`
+says this machine does not hold the control plane. A reboot, a restart of
+the user manager or an update window's restart starts none of them, and
+`tools/systemd/check.sh` reports them as WARN "standby". The jobs of both
+roles (backup, vault sync, the update supervisor) run as usual. The import's
+`--start` enables the control units (step 2). Never pass
+`--first-control-plane` here: it is for a control plane that never moved.
 
 Gate before the move: `./tools/systemd/check.sh` passes for what runs
 (Caddy, Tailscale, Syncthing, the signer, vault-sync), the heartbeat's
@@ -49,30 +59,67 @@ run on both machines at once: they start with the import.
 
 ## 2. The move
 
+Before it, on the Mac: no update window open (`nucleus generations status`;
+accept or end it), and copy what the bundle does not carry (below).
+
 On the Mac:
 
 ```bash
 ./target/release/nucleus deploy move plan                         # what moves, what blocks it
-./target/release/nucleus deploy move export --to <dir> --stop --dry-run
-./target/release/nucleus deploy move export --to <dir> --stop
+./target/release/nucleus deploy move export --to <dir> --target <homelab host> --stop --dry-run
+./target/release/nucleus deploy move export --to <dir> --target <homelab host> --stop
 rsync -a <dir>/ <homelab>:<dir>/                                  # over the tailnet
 ```
 
-On the homelab (stop what already runs there and writes `memory/`, e.g.
-`systemctl --user stop nucleus-vault-sync.service`; `--start` starts every
-control job):
+`--stop` stops **and disables** the control jobs and the update window
+supervisor (they do not load again at the next login) and ends the bots'
+tmux sessions. If the export then refuses because a stopped bot left a row
+in flight (an outbound message `in_flight`, a turn `running`, a claimed
+delivery): start the jobs again (nothing was fenced, so no `reopen`:
+`tools/launchd/install.sh`, with `--first-control-plane` if the Mac's role
+is set to `control`), let the bot finish the row (`deploy move plan`
+until nothing is listed), and run the export again.
+
+On the homelab (stop what already runs there and writes `memory/`:
+`systemctl --user stop nucleus-vault-sync.service nucleus-backup.timer
+nucleus-generations-supervisor.timer`; `--start` enables and starts every
+control job, and those again):
 
 ```bash
-./target/release/nucleus deploy move import --from <dir> --dry-run
-./target/release/nucleus deploy move import --from <dir> --start [--set-aside-existing]
+./target/release/nucleus deploy move import --from <dir> --dry-run   # prints the move id, source, time
+./target/release/nucleus deploy move import --from <dir> --move-id <id> --start [--set-aside-existing]
+./tools/deploy/setup-signer-user.sh --apply     # the signer's read access to the new tasks.db
 ./tools/systemd/check.sh
 ```
 
+The import refuses a bundle that is not the newest move for this machine
+(an older bundle, one already imported, one that does not follow the move
+that fenced it), and without `--move-id` naming the bundle the dry run
+showed. It prints how many saved approval rules no longer verify (their MAC
+is under the Mac's approvals key): add them again on the homelab.
+
 Delete the bundle on both machines afterwards (it holds the WhatsApp login).
-Rollback before the homelab started: `nucleus deploy move reopen --move-id
-<id> --target-never-started` on the Mac. After it started: export on the
-homelab, import on the Mac (with `--set-aside-existing` once the Mac was
-retired, step 4).
+Rollback before the homelab imported the bundle: on the homelab
+`nucleus deploy move status` must show no import of the move, then on the
+Mac `nucleus deploy move reopen --move-id <id> --target-checked <homelab
+host> --start`. After the import: export on the homelab, import on the Mac
+(with `--set-aside-existing` once the Mac was retired, step 4).
+
+### Not in the bundle: copy or recreate before `import --start`
+
+- **Tier 2 memory** (`NUCLEUS_TIER2_DIR`, `~/.claude/projects/<cwd>/memory/`):
+  every bot session loads it and the distiller writes it. Copy the folder
+  to the homelab's `NUCLEUS_TIER2_DIR` (the path differs per machine).
+- **`.nucleus/`** (operator skills, its own git repository): clone or
+  copy it into the homelab's checkout, or skill-fire reminders that name a
+  personal skill fail.
+- **Browser logins** (`~/.nucleus/playwright-profile`,
+  `playwright-storage.json`): log in again on the homelab
+  (`tools/playwright-auth`, skill `browser-auth-recovery`).
+- **Approval rules** (`memory/approvals.db` moves, but each rule's MAC is
+  under the Mac's key): add them again (`nucleus approvals rules add`);
+  the import prints how many no longer verify. Seal the homelab's settings
+  with its own key.
 
 ## 3. The dashboard moves off the Mac
 
@@ -81,19 +128,31 @@ retired, step 4).
 ./tools/caddy/dns-point.sh --to <homelab> --apply    # prints the rollback
 ```
 
+It accepts only an address of a device in this tailnet and refuses while
+the hostname has an AAAA record (remove it first).
+
 ## 4. The Mac
+
+The control jobs must be gone from the Mac before its fence is lifted:
+`retire` refuses while the role is not `node` or any control job's plist is
+installed or loaded.
 
 ```bash
 # nucleus.toml = nucleus.toml.example with the tables of nucleus.mac.toml.example;
 # .env: NUCLEUS_MACHINE_ROLE=node
-./target/release/nucleus deploy move retire --move-id <id> --target-runs   # lifts the fence
-./tools/deploy/install-node-binary.sh --apply
 ./tools/launchd/install.sh --dry-run
 ./tools/launchd/install.sh            # node jobs only; removes the bots, ticks, dashboard, Caddy
+                                      # (the node jobs wait at the fence until the retire)
+./target/release/nucleus deploy move retire --move-id <id> --dry-run
+./target/release/nucleus deploy move retire --move-id <id> --target-runs   # lifts the fence
+./tools/deploy/install-node-binary.sh --apply
 ./tools/cloudflared/remove-route.sh   # then --apply if it finds the dashboard's rule
 ./tools/syncthing/setup.sh --tailnet-ip <mac> --peer-name homelab --peer-id <homelab id> --peer-ip <homelab> --apply
 ./tools/launchd/check.sh
 ```
+
+`retire` sets the Mac's stale state aside in `memory/moved-out/<id>/state/`
+and deletes the stale copy of the WhatsApp login.
 
 The tailnet policy needs the daemon and Syncthing rules
 (`docs/ADR-047-implementation-notes.md`, "Tailnet policy"). Gate: a task

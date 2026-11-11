@@ -35,7 +35,7 @@ the install order is §8.
   reports a stopped homelab service.
 - [[ADR-041]] — the delete guard and sandbox roll out to the homelab as
   their third step.
-- [[ADR-043]] — the restore gate is also the fence of a machine the control
+- [[ADR-043]] — the restore gate's writers lock and early check also hold the fence of a machine the control
   plane moved out of (§8); the move starts a new authorization epoch.
 - [[ADR-045]] — each node has its own broker and operational account;
   browser logins run on the Mac until their collections are shared to the
@@ -221,28 +221,31 @@ new one is proven (the ADR-011 rule).
    sync gate passing; the backup's password file and a first manual backup
    and restore test; Caddy rendered and started on the homelab's tailnet
    address, checked with the hostname pinned to that address. The jobs are
-   installed but the bots, the ticks and the dashboard are not started while
-   the Mac still runs them. Gate: `tools/systemd/check.sh` passes, the
+   installed but the bots, the ticks and the dashboard are not enabled (a
+   reboot starts none of them) until the import. Gate: `tools/systemd/check.sh` passes, the
    heartbeat's service watcher fires on a stopped test unit and stops firing
    when it is back, a restore from the homelab's own repository succeeds.
 2. **The move.** On the Mac, `nucleus deploy move export --stop` stops the
-   control plane's jobs, refuses while anything is in flight, copies the
-   databases with the SQLite backup API and the WhatsApp login state into a
-   bundle, and fences the Mac (the restore gate stays closed; the login
-   state leaves the workspace). The bundle is copied to the homelab over the
-   tailnet; `nucleus deploy move import --from <bundle> --start` verifies it,
-   installs it, starts a new authorization epoch and starts the jobs there.
-   Rollback before the homelab started: `nucleus deploy move reopen` on the
-   Mac. After it started: the same move in reverse.
+   control plane's jobs and disables them, refuses while anything is in
+   flight, copies the databases with the SQLite backup API and the WhatsApp
+   login state into a bundle, and fences the Mac (a fence file that no
+   rollback removes; the login state leaves the workspace). The bundle is
+   copied to the homelab over the tailnet; `nucleus deploy move import
+   --from <bundle> --move-id <id> --start` verifies it, takes it only if it
+   is the newest move, installs it, starts a new authorization epoch and
+   enables and starts the jobs there. Rollback before the homelab imported
+   it: `nucleus deploy move reopen` on the Mac. After it: the same move in
+   reverse.
 3. **The dashboard moves off the Mac.** The hostname's DNS record is pointed
    at the homelab's tailnet address (`tools/caddy/dns-point.sh`, dry run
    first). Rollback: the same script with the Mac's address.
 4. **The Mac.** `NUCLEUS_MACHINE_ROLE=node` and the Mac's final
-   `nucleus.toml`; once the homelab runs, `nucleus deploy move retire` sets
-   the Mac's stale copy of the state aside and lifts the fence, so the
-   node's own jobs can start; `tools/launchd/install.sh` installs them and
+   `nucleus.toml`; `tools/launchd/install.sh` installs the node jobs and
    removes the bots, the ticks and the dashboard, and removes the Mac's
-   Caddy when it serves nothing else; `tools/cloudflared/remove-route.sh`
+   Caddy when it serves nothing else; then, once the homelab runs, `nucleus
+   deploy move retire` (refused while a control job is still installed)
+   sets the Mac's stale copy of the state aside and lifts the fence, so the
+   node's own jobs can start; `tools/cloudflared/remove-route.sh`
    removes any route to the dashboard left in the Mac's tunnel config; the
    node daemon is installed root-owned and its `[[nodes.callers]]` names the
    homelab's key. Gate: a placed Mac-only task runs on the Mac and its

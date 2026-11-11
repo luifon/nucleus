@@ -8,24 +8,31 @@
 //! **export** (source):
 //! 1. refuses while anything is in flight (an outbound WhatsApp message
 //!    being sent, a chat turn running, a claimed inbox row, a running
-//!    document job, a queued or running task, a reminders tick, a session
-//!    compaction), while any process is registered as a writer (ADR-043) or
-//!    has a file under `memory/` or the login state open, and while a
-//!    restore or another move holds the restore gate;
-//! 2. closes the ADR-043 restore gate with a `move-out-<id>` transaction and
-//!    takes the writers lock exclusively, so no Nucleus command can start
-//!    writing (the WhatsApp bot checks the gate at start too);
-//! 3. copies every SQLite database with SQLite's online backup API
-//!    (`backup::sqlite::snapshot`: one read transaction, WAL content
-//!    included, `quick_check` on the copy) and checks that every table has
-//!    the same row count in the copy; copies every other file under
-//!    `memory/` and the login state as plain files; records a SHA-256 of
-//!    each in `manifest.json`, written last;
-//! 4. checks again that no process opened a file meanwhile;
-//! 5. leaves the gate closed (the source is fenced: every Nucleus command
-//!    but the exempt ones refuses to run) and moves the login state aside
-//!    to `memory/moved-out/<id>/whatsapp-auth`, so a WhatsApp bot started
-//!    here by mistake has no login and cannot send.
+//!    document job, a queued or running task, a task result delivery
+//!    claimed and not finished, a reminders tick, a session compaction),
+//!    while any process is registered as a writer (ADR-043) or has a file
+//!    under `memory/` or the login state open, while an ADR-043 update
+//!    window or transaction is open, and while a restore holds the gate or
+//!    the machine is fenced (checked first: then no database is opened);
+//! 2. closes the ADR-043 restore gate with a `move-out-<id>` transaction
+//!    (refused while another transaction holds it) and takes the writers
+//!    lock exclusively, so no Nucleus command can start writing (the
+//!    WhatsApp bot and scripts check the gate after opening a database);
+//! 3. holds a read-only connection to every database, copies each with
+//!    SQLite's online backup API (`backup::sqlite::snapshot`: one read
+//!    transaction, WAL content included, `quick_check` on the copy) and
+//!    checks that every table has the same row count in the copy; copies
+//!    every other file under `memory/` and the login state as plain files;
+//! 4. checks again that no process opened a file, that no other connection
+//!    committed to a database (`PRAGMA data_version`) and that no file
+//!    changed or appeared, then writes `manifest.json` (with the move's
+//!    sequence number, its parent move and the named target);
+//! 5. fences the source: the move records in `memory/moved-out/<id>/`, then
+//!    the fence file (`memory/move-fence.json`, which no rollback and no
+//!    `open()` of the gate removes), then the login state moves to
+//!    `memory/moved-out/<id>/whatsapp-auth`. A failure in this step is
+//!    undone in reverse order. The transient gate then opens; the fence
+//!    keeps every Nucleus command but `deploy move` refusing.
 //!
 //! Every message waiting in the outbound queue moves with the database and
 //! is sent once, by the target. WhatsApp keeps messages that arrive while
@@ -33,26 +40,30 @@
 //! connects with the same login state.
 //!
 //! **import** (target): verifies every file of the bundle (hash, database
-//! `quick_check` and row counts), refuses a target that has databases or a
-//! login state of its own (unless `--set-aside-existing`, which moves them
-//! to `memory/moved-aside/<time>/`), or any writer or open file; closes its
-//! own gate (`move-in-<id>`), installs the files through renames (mode
-//! 0600), verifies them, starts a new authorization epoch (ADR-043 §4: no
-//! grant or confirmation of the source is usable again), opens the gate and
-//! optionally starts the control plane's jobs.
+//! `quick_check` and row counts); takes only the bundle of the newest move
+//! (a machine fenced by move X takes only a bundle whose parent is X; any
+//! other machine only a bundle with a higher sequence number than every
+//! move it took part in; a bundle once), confirmed with `--move-id`;
+//! refuses a target that has databases or a login state of its own (unless
+//! `--set-aside-existing`, which moves them to `memory/moved-aside/<time>/`),
+//! any writer or open file, and an open update window; fences itself
+//! (`in`), installs the files through renames (mode 0600, the ACL of a
+//! replaced database kept), verifies them, starts a new authorization epoch
+//! (ADR-043 §4), records the import, lifts its fence and optionally enables
+//! and starts the control plane's jobs.
 //!
-//! **Rollback.** Before the target ever ran: `reopen` on the source brings
-//! the login state back and opens the gate. After the target ran (it has
-//! new messages, reminders, tasks): the same move in reverse, `export` on
-//! the target and `import` on the source; a source fenced by a move takes
-//! the import and sets its own stale copy aside.
+//! **Rollback.** Before the target imported the bundle: `reopen` on the
+//! source (naming the target the export recorded) brings the login state
+//! back and lifts the fence. After it: the same move in reverse, `export`
+//! on the target and `import` on the source.
 //!
 //! **retire** (source, once the target runs): the source stays a machine of
 //! its own (the Mac becomes a node), so its node jobs must be able to start.
-//! `retire` moves every file the bundle carried (the stale databases and
-//! files) to `memory/moved-out/<id>/state/` and opens the gate. The stale
-//! state can then never be used by mistake, and a rollback after it is the
-//! reverse move with `--set-aside-existing`.
+//! Refused unless this machine's role is `node` and no control job is
+//! installed or loaded here. `retire` moves every file the bundle carried
+//! (the stale databases and files) to `memory/moved-out/<id>/state/`,
+//! deletes the stale copy of the login state and lifts the fence. A
+//! rollback after it is the reverse move with `--set-aside-existing`.
 
 use crate::holders;
 use anyhow::{Context, Result, bail};
