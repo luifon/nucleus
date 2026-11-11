@@ -24,6 +24,7 @@ pub mod emulate;
 pub mod find;
 pub mod fsx;
 pub mod gitro;
+pub mod guarded;
 pub mod glob;
 pub mod guard;
 pub mod inline;

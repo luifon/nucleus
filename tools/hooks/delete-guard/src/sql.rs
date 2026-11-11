@@ -57,6 +57,53 @@ impl Statement {
         })
     }
 
+    /// The SQLite functions and keywords whose value changes between two runs
+    /// of the same statement (`random()`, `'now'`, `changes()`, …). A delete
+    /// that uses one deletes rows its dry run did not list (R2-M4).
+    pub fn nondeterministic(&self) -> Option<String> {
+        for (i, t) in self.tokens.iter().enumerate() {
+            match t.tok {
+                Tok::Word => {
+                    let w = self.word(i).unwrap_or_default();
+                    let call = self.tokens.get(i + 1).map(|n| &n.tok) == Some(&Tok::Punct('('));
+                    let is_fn = call
+                        && matches!(
+                            w.as_str(),
+                            "RANDOM" | "RANDOMBLOB" | "CHANGES" | "TOTAL_CHANGES" | "LAST_INSERT_ROWID"
+                        );
+                    let is_kw = matches!(w.as_str(), "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME");
+                    if is_fn || is_kw {
+                        return Some(w);
+                    }
+                }
+                Tok::Str => {
+                    let v = self.text[t.start..t.end].trim_matches('\'').trim().to_ascii_lowercase();
+                    if v == "now" {
+                        return Some("'now'".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The table of an `INSERT` (also `WITH … INSERT`), as written.
+    pub fn insert_table(&self) -> Option<String> {
+        let ins = (0..self.tokens.len()).find(|&i| self.is_word(i, "INSERT"))?;
+        let into = (ins..self.tokens.len()).find(|&i| self.is_word(i, "INTO"))?;
+        let start = into + 1;
+        let end = if self.tokens.get(start + 1).map(|t| &t.tok) == Some(&Tok::Punct('.')) {
+            start + 3
+        } else {
+            start + 1
+        };
+        if end > self.tokens.len() {
+            return None;
+        }
+        Some(self.slice(start, end).to_string())
+    }
+
     /// True when the statement holds `word` as a keyword.
     pub fn has_word(&self, word: &str) -> bool {
         (0..self.tokens.len()).any(|i| self.is_word(i, word))
@@ -239,12 +286,26 @@ pub enum SqliteDelete {
         name: String,
         if_exists: bool,
     },
+    /// A plain `INSERT` into `table`: it deletes rows only through a
+    /// trigger, a `REPLACE` conflict clause of the table, or a foreign-key
+    /// action, which the dry run looks for in the schema (R2-M4).
+    Insert { table: String },
     /// A deleting statement the dry run cannot list exactly, and why.
     Unlisted(String),
 }
 
 pub fn sqlite_delete(st: &Statement) -> SqliteDelete {
     let first = st.word(0).unwrap_or_default();
+    if st.deletes() {
+        if let Some(f) = st.nondeterministic() {
+            return SqliteDelete::Unlisted(format!(
+                "the statement uses {f}, so a second run deletes other rows than the list: {}",
+                st.text.trim()
+            ));
+        }
+    } else if let Some(table) = st.insert_table() {
+        return SqliteDelete::Insert { table };
+    }
     let n = st.tokens.len();
     if first == "DELETE" {
         if !st.is_word(1, "FROM") {

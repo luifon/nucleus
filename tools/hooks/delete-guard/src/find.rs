@@ -239,7 +239,7 @@ impl Parser<'_> {
             "-empty" => Expr::Empty,
             "-newer" => {
                 let f = self.value(&p)?;
-                let m = std::fs::metadata(crate::fsx::lexical(self.cwd, &f))
+                let m = std::fs::metadata(crate::fsx::opened(self.cwd, &f))
                     .and_then(|m| m.modified())
                     .map_err(|e| format!("-newer {f}: {e}"))?;
                 Expr::Newer(m)

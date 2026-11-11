@@ -103,7 +103,13 @@ ends with `))` and is an arithmetic expression; otherwise nested subshells
 - **Store**: `tokens.json` in `$NUCLEUS_DELETE_GUARD_STATE`, else
   `$XDG_STATE_HOME/nucleus/delete-guard`, else
   `~/.local/state/nucleus/delete-guard` (mode 700 folder, 600 files),
-  changed under an exclusive `flock` and replaced through a rename.
+  changed under an exclusive `flock` and replaced through a rename. The
+  guard refuses to use a state folder that is a symlink, is not owned by the
+  user that runs it, or does not have mode 700. Every file in it is opened
+  with `O_NOFOLLOW`; the new store is written to a file with a random name
+  created with `O_EXCL` and then renamed over `tokens.json` (R2-M1), so the
+  guard never writes through a symlink. A store entry whose `issued_at` is
+  in the future is dropped (R2-M2).
 - **Second attempt**: the session sends the command again with
   `# delete-guard: <token>` at its end (same line or its own line). The guard
   lists again, computes the binding, and passes only if the store holds that
@@ -119,9 +125,14 @@ ends with `))` and is an arithmetic expression; otherwise nested subshells
   with each matched path written out, and the token is bound to that form, so
   a file that matches the glob later is not deleted unlisted.
 - A session id is required for a token; without one the delete is refused.
-- The store stops a session from passing a token the guard did not issue. It
-  does not stop a process that writes the store file itself; the write
-  sandbox (layer 2) is the layer that keeps sessions out of that folder.
+- The store stops a session from passing a token the guard did not issue.
+  The binding formula is public and the session id is the name of the
+  session's transcript file, so a session that can write the store can
+  forge an entry. The guard refuses commands that name the store (see
+  "Commands the guard refuses", item 12). It does not stop a program that
+  writes the store without naming it in the command (a script, inline code
+  that builds the path); the write sandbox (layer 2) is the layer that keeps
+  programs out of that folder.
 - **Action hash** (the ADR-040 request record): SHA-256 over the tool name,
   the working folder, the session id and the command.
 
@@ -138,19 +149,23 @@ ends with `))` and is an arithmetic expression; otherwise nested subshells
 | `git reset --hard [<commit>]` | Index against the target (`diff-index --cached`), working-tree changes found by the guard hashing each tracked file itself (no clean filter runs; a filtered file counts as changed, never as unchanged), untracked files the target tree overwrites, and commits that leave the branch (`rev-list`). |
 | `git checkout -f [<branch>]`, `git switch -f|--discard-changes`, `git checkout [<tree>] -- <paths>`, `git checkout <paths>`, `git restore <paths>` | Local changes lost in those files (`discard <path>`), staged ones too when the index is reset; untracked files a branch switch overwrites. |
 | `git branch -D`, `-d -f`, `-f <name> [<start>]`, `-M`/`-C <old> <new>`, `git checkout -B`, `git switch -C`, `git tag -d`, `git tag -f`, `git update-ref [-d]` | Each ref with its commit; a moved ref lists the commits that leave it. |
-| `git reflog expire|delete`, `git gc --prune=now|all`, `git prune`, `git update-ref --stdin` | The operator (not listed). |
+| `git reset --soft|--mixed|--keep|--merge <commit>`, `git reset <commit>` (R2-M3) | Like `git branch -f`: `HEAD at <sha> moves to <sha>` and each commit that leaves it. A first operand that is not a commit is a path (unstaging) and passes. |
+| `git reflog expire|delete`, `git gc --prune=<any date other than 2.weeks.ago>`, `git gc --prune`, `git prune`, `git update-ref --stdin` | The operator (not listed). |
+| `git filter-branch`, `git filter-repo`, `git read-tree -u` with `-m` or `--reset`, `git checkout-index -f`, `git submodule deinit -f`, `git merge|rebase|am|cherry-pick|revert --abort`, `git stash drop|clear` (R2-M3) | The operator (not listed). |
 | `git worktree remove` | The worktree folder, as `rm -r`. |
 | git aliases (`git <alias>`) | Looked up with read-only `git config --get alias.<name>`; a `!` alias is walked as shell code at the top of the work tree, other aliases as git arguments. |
 | `git push --force`, `-f`, `--force-with-lease`, `+ref`, `--delete`, `:ref`, `--mirror`, `--prune` | The target is a remote repository: always the operator. |
 | `docker rm`, `container rm`, `rmi`, `image rm`, `volume rm`, `network rm` | Docker Engine API `GET …/json` per name. Volumes (also the anonymous volumes of `rm -v`) are outside every folder: always the operator. |
-| `docker container|image|network|volume prune`, `system prune` | The API's list endpoints with the prune's filters (label filters only; volumes: anonymous only on API 1.42 and later unless `-a`). `image prune -a`, `builder prune` and build cache: the operator. |
+| `docker container|image|network|volume prune`, `system prune` | The API's list endpoints with the prune's filters (label filters only; volumes: anonymous only on API 1.42 and later unless `-a`). `image prune -a` (also inside a cluster such as `-af`, R2-M5), `builder prune` and build cache: the operator. |
+| `podman system reset`, `podman machine rm|remove|reset` (R2-M5) | The operator (not listed). |
 | `docker exec|run`, `docker compose exec|run`, `kubectl exec … --`, `ssh <host> <command>` | The command is walked; if it deletes anything, the operator (files in a container or on another machine). |
 | `docker compose down -v|--rmi`, `docker compose rm`, `kubectl delete|drain`, `dropdb`, `dropuser` | The operator. |
 | `rsync --delete*`, both ends local | The guard compares the source and destination trees itself, for the options listed in `walk.rs` (`-a -r -l -v -z -P …`, the `--delete-*` timings); dest entries missing from the source and type changes are listed. Filters (`--exclude`, `--filter`, `-C`, …), `--remove-source-files`, other options, and no `-r`/`-a`: the operator. A remote end: the operator. |
 | `truncate`, `tee` without `-a` | Each existing file with content (followed through a link). |
 | `>`, `>|`, `&>`, `n>`, `>&file`, `<>` onto an existing file | The file, when it is a regular file with content. `>>`, `/dev/*` and new or empty files pass. |
 | `script <file> <command>` | The transcript file, as `>` (unless `-a`). |
-| `sqlite3` with `DELETE`, `DROP`, `TRUNCATE`, `UPDATE`, `REPLACE`, `MERGE` (argument, `-cmd`, `-init`, heredoc, here-string, `< file`, a computed pipe) | The database opened read-only by the guard's SQLite library (`query_only`, a progress handler that stops at the time limit): the rowid of every row a simple `DELETE … WHERE …` deletes or an `UPDATE … WHERE …` overwrites; `DROP TABLE` with its row count; `DROP INDEX|VIEW|TRIGGER`. Tables with triggers or foreign-key actions, `ORDER BY`/`LIMIT`/`FROM`/`WITH`, `INSERT OR REPLACE` and other forms: the operator. |
+| `sqlite3` with `DELETE`, `DROP`, `TRUNCATE`, `UPDATE`, `REPLACE`, `MERGE` (argument, `-cmd`, `-init`, heredoc, here-string, `< file`, a computed pipe) | The database opened read-only by the guard's SQLite library (`query_only`, a progress handler that stops at the time limit): the rowid of every row a simple `DELETE … WHERE …` deletes or an `UPDATE … WHERE …` overwrites; `DROP TABLE` with its row count; `DROP INDEX|VIEW|TRIGGER`. Tables with triggers or foreign-key actions, `ORDER BY`/`LIMIT`/`FROM`/`WITH`, `INSERT OR REPLACE`, `REPLACE`, `INSERT … ON CONFLICT … DO UPDATE` and other forms: the operator. A deleting statement that uses `random()`, `randomblob()`, `changes()`, `total_changes()`, `last_insert_rowid()`, `CURRENT_TIMESTAMP|DATE|TIME` or the string `'now'` deletes other rows on each run: the operator (R2-M4). |
+| `sqlite3` with a plain `INSERT` (R2-M4) | The guard reads the schema read-only: an `INSERT` into a table that has a trigger or a `REPLACE` conflict clause in its definition can delete rows (a `REPLACE` conflict also fires foreign-key actions): the operator. Otherwise it passes. |
 | `psql`, `mysql`, `mariadb` with those keywords, or `DO`/`EXECUTE`/`CALL`/`COPY` | Not connected: always the operator. |
 | `mongosh --eval` with a delete or update call, `redis-cli` with `FLUSHALL`, `DEL`, `UNLINK`, `SET` and the other key-changing commands | Always the operator. |
 
@@ -174,6 +189,13 @@ with a deleting command are refused (H7).
 
 `TRUNCATE`, `UPDATE` and `REPLACE` are not in the ADR's list; they are
 included because they delete or overwrite rows.
+
+Files the guard reads in place of the command (`< file`, `xargs -a`,
+`source`/`.`, `sqlite3 -init`, `psql -f`, the files of its own `cat`,
+`grep`, `ls` and `find -newer`) and the folder of `git -C` are resolved the
+way open(2) and chdir(2) resolve them: through symlinks, with `..` taken
+from the real folder (R2-H6). `git clean` and `git reset --hard` after
+`git -C link/..` therefore list the repository git actually changes.
 
 ## Commands the guard refuses
 
@@ -232,6 +254,25 @@ tools pass. Refused, with a request to rewrite the command:
     after a delete started with `&`, is refused too. A writer after the
     delete is fine (`rm -rf node_modules && npm install`).
 11. `find -fprint` and similar next to a delete, `find -ok`, `git clean -i`.
+12. **The guard's own files** (R2-M2): any command whose words, or the
+    path after `=` in a word (`of=…`, `--file=…`), or an output
+    redirection target resolve (as written, through symlinks, and with the
+    last component followed) into the state folder, the hook folder
+    (`~/.local/share/nucleus/hooks`, and the folder of the running binary
+    when it is the installed `delete-guard`), the configuration file, or a
+    Claude Code settings file (`…/.claude/settings*.json`, the user's and
+    every project's). A glob is checked by its folder. A folder operand plus
+    a file name that together name one of those files (`cp settings.json
+    ~/.claude/`) counts too. Programs on the read-only list, and git
+    read-only subcommands, `diff`, `add` and `commit`, may name them. The
+    program's own name is not checked (running the installed hook changes
+    nothing).
+13. `hash -p` and `hash name=path` (part of R2-H4): they map a command name
+    to another program.
+14. GNU `xargs -d` / `--delimiter` with a value that is not one ASCII
+    character or an escape GNU xargs decodes (`\a \b \f \n \r \t \v \\`,
+    `\NNN` octal, `\xHH` hex; R2-M6). Decoded values are split on the
+    decoded character.
 
 Also refused: a command the bash grammar cannot parse, `xargs` whose names
 come from the caller's input. Every refusal asks for a plain form and
@@ -263,13 +304,44 @@ without a token, and the text names each case.
 
 ## Time limits
 
-Claude Code's hooks reference (checked 2026-11-11, Claude Code 2.1.322 on
-this machine): a command hook's default timeout is 600 seconds; a PreToolUse
-command hook that times out, cannot start, or exits with a status other than
-0 or 2 does **not** block the tool call unless the hook entry sets
-`"onFailure": "block"` (Claude Code 2.1.295 or later), in which case a
-failure does what exit 2 does. So a hook timeout alone would let the command
-run. The guard has four layers so that no timeout leads to a pass:
+### What Claude Code does when the hook fails
+
+Source: https://code.claude.com/docs/en/hooks (read 2026-11-11 from
+`https://code.claude.com/docs/en/hooks.md`; Claude Code 2.1.322 on this
+machine). The documented behaviour, quoted:
+
+- Field table: "`onFailure` … What happens to the action when the hook
+  fails: `"continue"`, the default, or `"block"`. … Requires Claude Code
+  v2.1.295 or later".
+- Section "Block the action when a hook fails": "On most events, when a hook
+  fails or times out, Claude Code still carries out the action. … To block
+  the action instead, set `"onFailure": "block"` on a `command` or `http`
+  hook."
+- What counts as a failure: "**Can't start**: a command hook fails to
+  start, for example because the script or executable doesn't exist";
+  "**Exit code other than 0 or 2**"; "**Timeout**: the hook reaches its
+  `timeout`"; "**Invalid output**: the JSON output can't be parsed or fails
+  schema validation".
+- "With `"block"` set, a failure does what exit code 2 does on that event
+  … For example, a `PreToolUse` failure blocks the tool call".
+- "On `PreToolUse`, a timed-out `command`, `http`, or `mcp_tool` hook
+  doesn't block the tool call, except for hooks whose failure blocks the
+  action. … To block the call when a `command` or `http` hook times out,
+  set `onFailure: "block"`."
+- The field has no effect on `async`/`asyncRewake` command hooks (the guard's
+  entry sets neither).
+
+So the documentation confirms that, with `"onFailure": "block"`, a
+PreToolUse command hook that times out, cannot start, crashes (exit status
+other than 0 or 2) or prints invalid JSON blocks the Bash call, and that
+without the field each of these lets the call run. This was read in the
+documentation only; it has not been observed in a live Claude Code session
+on this machine (see "Verification not done yet").
+
+### The guard's own limits
+
+A command hook's default timeout is 600 seconds. The guard has four layers
+so that no timeout leads to a pass, also if `onFailure` were ignored:
 
 1. `guard::decide` has 15 seconds. Every walk, hash loop, git run, docker
    request and SQLite query checks the limit; past it, the part being listed
@@ -315,11 +387,20 @@ yet):
   shell snapshot) are not resolved; an `rm` alias there is not seen.
 - The hook process's environment is Claude Code's; variables exported by the
   shell snapshot (for example `GIT_DIR`) are not seen by the guard.
-- Forms not detected: `mv` and `cp` onto existing files, `dd`, `shred`,
-  `sed -i`, `git rm`, `git stash drop|clear`, `podman` beyond the docker
-  forms, `find -fprint` truncating its file (refused next to a delete,
-  otherwise a writer), SQL functions that delete when called from a
-  `SELECT` on a server.
+- Forms not detected (each is a writer, so a later delete in the same
+  command is refused, but the form itself passes): `mv` and `cp` onto
+  existing files, `dd`, `shred`, `sed -i`, `git rm`, `podman` beyond the
+  docker forms and `system reset`/`machine rm`, `find -fprint` truncating
+  its file (refused next to a delete, otherwise a writer), SQL functions
+  that delete when called from a `SELECT` on a server, and (R2-M7):
+  `ln -sf <src> <file>` and `ln -f <src> <file>` (an existing regular file
+  is replaced), `install <src> <file>`, `tar xf <archive>` and
+  `unzip -o <archive>` over existing files, `sed -n 'w <file>'` (BSD sed
+  opens `w` files for writing at start, so the file is emptied), `sed
+  's/x/rm victim/e'` (GNU sed runs the result as a command), `ex -sc '!rm
+  victim' -cx <file>`, `vim -es -c '!rm victim' -c q`, `expect -c 'spawn
+  rm victim'`, `tclsh <<< 'file delete victim'`, `node --import
+  'data:text/javascript,…rmSync…'`, `python3 -c "f=open; f('victim','w')"`.
 - The inline-code check is a list of names, not a parser of each language.
   Script files and build tools are not covered until the sandbox.
 - The guard's `find`, `grep` and rsync read the subsets listed above;
@@ -330,8 +411,13 @@ yet):
 - Non-UTF-8 file names (Linux only; APFS refuses them) are shown with
   replacement characters in the list lines; the paths used for the checks
   are exact, but `xargs` input is split as text.
-- The token store protects against a session passing tokens it computed; a
-  process that writes the store file directly is not stopped (layer 2).
+- The guard's own files (token store, hook folder, configuration, Claude
+  Code settings files) are protected only against commands that name them
+  (item 12 of the refusals). A program that writes them without naming them
+  in the command (a script, inline code that builds the path, a variable)
+  is not stopped; they depend on the write sandbox (layer 2). A command
+  that moves or deletes a folder above them (`mv ~/.claude x`) is not
+  refused by that rule; `rm` of such a folder is listed like any delete.
 - Each docker daemon other than a local Unix socket (TCP, SSH, a context
   with another endpoint) goes to the operator.
 - Not tested on Linux yet (the homelab); the Trash hint names
@@ -339,9 +425,37 @@ yet):
 - ADR-041 open question 1 (whether ADR-003's `Bash(rm:*)` denylist entry
   stays) is not decided by this change.
 
+## Not covered by the hook (layer-2 sandbox territory)
+
+The round-2 review (`/tmp/review-041-r2.md`) found these forms. Under the
+threat model of this round, the hook stops deletes caused by a mistaken or
+badly formed command and refuses what it cannot read; a session that
+constructs a bypass on purpose is the write sandbox's case (layer 2), which
+ADR-041 records as the boundary for programs. Each form below passes the
+hook today.
+
+- R2-H1: `rg --pre rm -l valuable .` (also `rg --pre=rm`, `fd victim -x rm {}`, `fd -t f victim -X rm`, `git grep -Orm valuable`, `git grep --open-files-in-pager=rm valuable`): programs on the read-only list that run another program.
+- R2-H2: `git -c core.fsmonitor='rm victim' status` (also `GIT_EDITOR='rm victim' git commit --allow-empty`, `EDITOR=…`, `GIT_EXTERNAL_DIFF='rm victim' git diff`, `GIT_SSH_COMMAND='rm victim' git fetch`): git settings and variables that run a program, next to a non-deleting subcommand.
+- R2-H3: `uv run rm victim` (also `uv run python3 -c "import os; os.remove('victim')"`, `poetry run`, `bundle exec`, `pnpm exec`, `npx -c 'rm victim'`, `npx -y rimraf victim`, `mise exec -- rm victim`, `direnv exec . rm victim`, `ssh-agent rm victim`, `nix-shell --run 'rm victim'`, `sudo -nu root rm victim`): launchers whose arguments are a command.
+- R2-H4: `functions[ls]='rm victim'; ls` (also `zmodload zsh/files; zf_rm victim`): command names remapped in the same command. `hash ls=/bin/rm` and `hash -p` are refused (item 13).
+- R2-H5: `ls *(e:'rm victim':)` (also `x='$(rm victim)'; echo ${(e)x}`, `typeset -A a; x='a[$(rm victim)]'; (( x ))`, `[[ x -eq 1 ]]`, `let x`, `echo $(( x ))`, `trap -- 'rm victim' EXIT`): zsh and shell constructs that run text as code.
+- R2-H7: `sqlite3 t.db -init init.sql 'SELECT 1'` (options after the database name), `sqlite3 :memory: "SELECT edit('x','rm victim')"`, `sqlite3 :memory: "SELECT writefile('victim','')"`, `sqlite3 t.db "SELECT load_extension('./evil')"`.
+- R2-H8: `ssh host <<'EOF'` / `rm -rf /srv/x` / `EOF` (also `echo 'rm -rf /srv/x' | ssh host`, `ssh host 'bash -s' <<'EOF' …`, `ssh -o RemoteCommand='rm -rf /srv/x' host`): ssh with the remote code on standard input or in an option.
+
 ## Verification done
 
-- `cargo test -p delete-guard`: 55 tests. A regression test for each High
+- Round 2: `cargo test -p delete-guard`: 66 tests. The `r2_…` tests in
+  `src/tests.rs` use the round-2 review's demonstrating commands for R2-M1
+  (links at the old temporary names, at `tokens.json` and at `lock`; a
+  state folder of mode 755 and one that is a symlink), R2-M2 (the guard's
+  own files; a future `issued_at`), R2-H6 (`git -C olink/..`, `xargs rm <
+  olink/../names`, `xargs -a`, `cat … | xargs rm`, `source olink/../…`),
+  R2-M3, R2-M4, R2-M5, R2-M6 and the `hash` part of R2-H4, and they fix the
+  two tests the review found did not test what they claimed (the token
+  marker as the last text of an `echo` word, and a token computed with the
+  public binding formula). Their state folders are under the scratch
+  folder, and no test runs a command it decides.
+- Round 1: `cargo test -p delete-guard`: 55 tests. A regression test for each High
   and Medium review finding uses the review's demonstrating commands
   (`h1_…` to `h14_…`, `m1_…` to `m6_…` in `src/tests.rs`), plus the earlier
   detection, list, escalation and refusal tests, and unit tests of the glob
@@ -367,5 +481,8 @@ yet):
 - The bot-session test (`nucleus-test-*`) before installation, with the
   operator present.
 - A real installation (the installer has run only against temporary files).
+- A live check that Claude Code 2.1.322 blocks a Bash call when the hook
+  entry has `"onFailure": "block"` and the hook fails or times out; only the
+  documentation was read (see "What Claude Code does when the hook fails").
 - Linux (the homelab).
 - Everything that depends on ADR-040.

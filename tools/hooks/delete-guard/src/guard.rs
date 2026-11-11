@@ -130,6 +130,7 @@ fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
     let env = Env {
         home: input.home.to_path_buf(),
         cwd: input.cwd.to_path_buf(),
+        guarded: crate::guarded::Guarded::for_user(input.home, input.state_dir),
     };
     let found = match walk::analyze(command, &env) {
         Ok(f) => f,

@@ -44,7 +44,7 @@ fn input_or_files(argv: &[String], files: &[String], cwd: &Path, input: Option<O
     }
     let mut bytes = Vec::new();
     for f in files {
-        bytes.extend(fsx::read_regular(&fsx::lexical(cwd, f))?);
+        bytes.extend(fsx::read_regular(&fsx::opened(cwd, f))?);
     }
     Ok(Output {
         bytes,
@@ -274,7 +274,7 @@ fn ls(argv: &[String], args: &[String], cwd: &Path) -> R<Output> {
         return refuse(argv, "ls with several operands prints headers");
     }
     let target = operands.first().cloned().unwrap_or_else(|| ".".into());
-    let p = fsx::lexical(cwd, &target);
+    let p = fsx::opened(cwd, &target);
     let meta = std::fs::metadata(&p).map_err(|e| format!("ls {target}: {e}"))?;
     let mut names: Vec<String> = Vec::new();
     if meta.is_dir() {
@@ -501,7 +501,7 @@ fn grep(argv: &[String], cwd: &Path, input: Option<Output>) -> R<Output> {
     // Files, folders with -r.
     let mut files: Vec<String> = Vec::new();
     for op in &operands {
-        let p = fsx::lexical(cwd, op);
+        let p = fsx::opened(cwd, op);
         if p.is_dir() {
             if !recursive {
                 continue;
@@ -523,7 +523,7 @@ fn grep(argv: &[String], cwd: &Path, input: Option<Output>) -> R<Output> {
     let mut out = Vec::new();
     for f in &filtered {
         crate::deadline::check()?;
-        let data = match fsx::read_regular(&fsx::lexical(cwd, f)) {
+        let data = match fsx::read_regular(&fsx::opened(cwd, f)) {
             Ok(d) => d,
             Err(e) => return Err(format!("grep: {e}")),
         };

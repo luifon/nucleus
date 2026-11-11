@@ -780,7 +780,10 @@ fn docker_list(api: &dyn Api, kind: &DockerKind) -> Listing {
 type Get<'a> = dyn Fn(&str) -> Result<Option<Value>, String> + 'a;
 
 fn docker_prune(get: &Get, what: &str, args: &[String], l: &mut Listing) {
-    let all = args.iter().any(|a| a == "-a" || a == "--all");
+    // `-a` also inside a short cluster such as `-af` (R2-M5).
+    let all = args.iter().any(|a| {
+        a == "--all" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('a'))
+    });
     let mut labels: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1083,6 +1086,24 @@ fn sqlite(db: &Target, statements: &[String]) -> Listing {
                             };
                             l.items.push(path_item(format!("{} {} {name}{detail}", kind.to_ascii_lowercase(), shown.display())));
                         }
+                        Err(e) => l.unlisted.push(e),
+                    }
+                }
+                SqliteDelete::Insert { table } => {
+                    // A plain INSERT deletes rows through a trigger on the
+                    // table, a REPLACE conflict clause in its definition, or
+                    // (through REPLACE) a foreign-key action (R2-M4).
+                    let t = quote(&bare(&table));
+                    let side = format!(
+                        "SELECT (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name={t}) + \
+                         (SELECT count(*) FROM sqlite_master WHERE type='table' AND name={t} AND upper(sql) LIKE '%REPLACE%')"
+                    );
+                    match query(&side) {
+                        Ok(n) if n.first().map(String::as_str) == Some("0") => {}
+                        Ok(_) => l.unlisted.push(format!(
+                            "{}: INSERT into {table} can delete rows (the table has a trigger or a REPLACE conflict clause)",
+                            shown.display()
+                        )),
                         Err(e) => l.unlisted.push(e),
                     }
                 }

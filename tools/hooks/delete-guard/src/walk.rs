@@ -25,6 +25,7 @@ use crate::emulate;
 use crate::find;
 use crate::fsx;
 use crate::gitro;
+use crate::guarded::Guarded;
 use crate::inline::{self, Lang, Source};
 use crate::model::{DockerKind, Op, RefChange, XargsSpec};
 use crate::sql;
@@ -37,6 +38,8 @@ pub struct Env {
     pub home: PathBuf,
     /// The session's working folder (the hook input's `cwd`).
     pub cwd: PathBuf,
+    /// The guard's own files, which no command may name (R2-M2).
+    pub guarded: Guarded,
 }
 
 /// The form a single `rm`/`unlink`/`rmdir` with globs is re-sent in, with
@@ -699,6 +702,9 @@ impl<'e> Walker<'e> {
         let Some(cwd) = scope.cwd.clone() else {
             return self.no_cwd(what);
         };
+        if let Some(why) = self.guarded_path(&cwd, &text) {
+            return self.refuse(what, format!("the redirection target {text} {why}; the guard refuses commands that write its own files"));
+        }
         let t = fsx::resolve(&cwd, &text);
         let existing = std::fs::metadata(t.followed())
             .map(|m| m.is_file() && m.len() > 0)
@@ -823,7 +829,7 @@ impl<'e> Walker<'e> {
                         }
                         R::File(None | Some(0), K::Read, T::Filename(w)) => {
                             match (words::literal(&w.value, self.home()), &scope.cwd) {
-                                (Ok(t), Some(cwd)) => stdin = Stdin::File(fsx::lexical(cwd, &t)),
+                                (Ok(t), Some(cwd)) => stdin = Stdin::File(fsx::opened(cwd, &t)),
                                 (Err(u), _) => stdin = Stdin::Text(Err(u.0)),
                                 (_, None) => stdin = Stdin::Text(Err("unknown folder".into())),
                             }
@@ -848,6 +854,7 @@ impl<'e> Walker<'e> {
             }
             return;
         }
+        self.guarded_words(&args, scope, &what);
         let saved = std::mem::take(&mut self.cmd_env);
         for name in &assigned {
             self.note_env(name, &what, false);
@@ -856,6 +863,109 @@ impl<'e> Walker<'e> {
         self.cmd_env = saved;
         self.noglob = false;
         self.skip_functions = false;
+    }
+
+    /// Why `text` (a path written in folder `cwd`) is one of the guard's own
+    /// files, checked as written, through symlinks, and with the last
+    /// component followed (R2-M2).
+    fn guarded_path(&self, cwd: &Path, text: &str) -> Option<&'static str> {
+        let g = &self.env.guarded;
+        let t = fsx::resolve(cwd, text);
+        g.hit(&t.lexical)
+            .or_else(|| g.hit(&t.real))
+            .or_else(|| g.hit(&t.followed()))
+    }
+
+    /// Refuse a command whose words name one of the guard's own files
+    /// (R2-M2). The program's own name is not checked (running the
+    /// installed hook changes nothing), and programs that only read files
+    /// may name them. A word `--opt=path` or `of=path` is checked after the
+    /// `=` too; a glob is checked by its folder.
+    fn guarded_words(&mut self, args: &[Arg], scope: &Scope, what: &str) {
+        let Some(first) = args.first() else { return };
+        let name = self.lit(first).map(|n| program_name(&n)).unwrap_or_default();
+        if READ_ONLY.contains(&name.as_str()) && name != "hash" {
+            return;
+        }
+        if name == "git" {
+            let sub = self.lits(&args[1..]).into_iter().flatten().find(|t| !t.starts_with('-'));
+            if sub.is_some_and(|s| GIT_READ_ONLY.contains(&s.as_str()) || matches!(s.as_str(), "diff" | "add" | "commit")) {
+                return;
+            }
+        }
+        let cwd = scope.cwd.clone();
+        // `cp settings.json ~/.claude/`: a folder operand and a file name
+        // that together name a guarded file.
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for a in &args[1..] {
+            if a.procsub {
+                continue;
+            }
+            let Ok(t) = self.lit(a) else { continue };
+            let base = match (&cwd, t.starts_with('/')) {
+                (Some(d), _) => d.clone(),
+                (None, true) => PathBuf::from("/"),
+                (None, false) => continue,
+            };
+            let f = fsx::resolve(&base, &t).followed();
+            if f.is_dir() {
+                folders.push(f);
+            }
+            if let Some(n) = Path::new(&t).file_name() {
+                names.push(n.to_string_lossy().into_owned());
+            }
+        }
+        for d in &folders {
+            for n in &names {
+                if let Some(why) = self.env.guarded.hit(&d.join(n)) {
+                    let p = d.join(n);
+                    return self.refuse(what, format!("{} {why}; the guard refuses commands that change its own files. Ask the operator to make this change", p.display()));
+                }
+            }
+        }
+        for a in &args[1..] {
+            if a.procsub {
+                continue;
+            }
+            let Ok(parsed) = words::parse(&a.raw, self.home()) else { continue };
+            let text = parsed.text();
+            let mut cands = vec![text.clone()];
+            if let Some((_, v)) = text.split_once('=') {
+                cands.push(v.to_string());
+            }
+            for c in cands {
+                if c.is_empty() {
+                    continue;
+                }
+                let base = match (&cwd, c.starts_with('/')) {
+                    (Some(d), _) => d.clone(),
+                    (None, true) => PathBuf::from("/"),
+                    (None, false) => continue,
+                };
+                let why = if parsed.has_glob() && !self.noglob {
+                    let dir = match c.rfind('/') {
+                        Some(0) => "/".to_string(),
+                        Some(i) => c[..i].to_string(),
+                        None => ".".to_string(),
+                    };
+                    if dir.contains(['*', '?', '[']) {
+                        None
+                    } else {
+                        let t = fsx::resolve(&base, &dir);
+                        self.env
+                            .guarded
+                            .hit_dir(&t.lexical)
+                            .or_else(|| self.env.guarded.hit_dir(&t.followed()))
+                    }
+                } else {
+                    self.guarded_path(&base, &c)
+                };
+                if let Some(why) = why {
+                    return self.refuse(what, format!("{c} {why}; the guard refuses commands that change its own files. Ask the operator to make this change"));
+                }
+            }
+        }
     }
 
     /// A variable assignment: `persistent` for `export`/plain assignments
@@ -1007,6 +1117,9 @@ impl<'e> Walker<'e> {
                     self.writer_step(what);
                 }
             }
+            "hash" if rest.iter().any(|a| self.lit(a).map(|t| t.starts_with("-p") || t.contains('=')).unwrap_or(true)) => {
+                self.refuse(what, "`hash -p` / `hash name=path` maps a command name to another program; run the program by its own name")
+            }
             n if READ_ONLY.contains(&n) => {}
             n => {
                 if let Some(lang) = Lang::for_program(n) {
@@ -1106,7 +1219,7 @@ impl<'e> Walker<'e> {
         let Some(cwd) = scope.cwd.clone() else {
             return self.no_cwd(what);
         };
-        let p = fsx::lexical(&cwd, &file);
+        let p = fsx::opened(&cwd, &file);
         if !file.contains('/') && !p.exists() {
             // The shell searches PATH for it.
             self.unknown = Some(format!("`{what}` reads a file from PATH"));
@@ -1725,7 +1838,10 @@ impl<'e> Walker<'e> {
                 }
                 "-0" | "--null" => spec.null = true,
                 "-d" => {
-                    spec.delimiter = next.as_deref().and_then(delimiter);
+                    match next.as_deref().map(delimiter) {
+                        Some(Some(c)) => spec.delimiter = Some(c),
+                        _ => return self.refuse(what, "the xargs -d delimiter is not one character or an escape the guard decodes"),
+                    }
                     i += 1;
                 }
                 "-I" => {
@@ -1744,7 +1860,10 @@ impl<'e> Walker<'e> {
                 "-n" | "-L" | "-P" | "-s" | "-l" => i += 1,
                 "-r" | "--no-run-if-empty" => spec.no_run_if_empty = true,
                 "-t" | "--verbose" | "-p" | "--interactive" | "-x" | "--exit" | "-o" | "--open-tty" => {}
-                _ if t.starts_with("--delimiter=") => spec.delimiter = delimiter(&t["--delimiter=".len()..]),
+                _ if t.starts_with("--delimiter=") => match delimiter(&t["--delimiter=".len()..]) {
+                    Some(c) => spec.delimiter = Some(c),
+                    None => return self.refuse(what, "the xargs --delimiter value is not one character or an escape the guard decodes"),
+                },
                 _ if t.starts_with("--replace=") => spec.replace = Some(t["--replace=".len()..].to_string()),
                 _ if t.starts_with("--arg-file=") => arg_file = Some(t["--arg-file=".len()..].to_string()),
                 _ if t.starts_with("--eof=") => spec.eof = Some(t["--eof=".len()..].to_string()),
@@ -1787,7 +1906,7 @@ impl<'e> Walker<'e> {
             return self.no_cwd(what);
         };
         let input = if let Some(f) = arg_file {
-            fsx::read_regular(&fsx::lexical(&cwd, &f)).map(Some)
+            fsx::read_regular(&fsx::opened(&cwd, &f)).map(Some)
         } else {
             self.input_text(&stdin, scope)
         };
@@ -1827,7 +1946,8 @@ impl<'e> Walker<'e> {
                     let Some(Ok(d)) = lits.get(i + 1) else {
                         return self.refuse(what, "git -C without a literal folder");
                     };
-                    cwd = fsx::lexical(&cwd, d);
+                    // chdir(2) resolves the folder physically (R2-H6).
+                    cwd = fsx::cd_target(&cwd, d, true);
                     i += 2;
                 }
                 "-c" => {
@@ -1900,6 +2020,22 @@ impl<'e> Walker<'e> {
                 }
                 if hard {
                     self.op(Op::GitResetHard { cwd, target: target.unwrap_or_else(|| "HEAD".into()) }, what);
+                } else if let Some(t) = target {
+                    // `reset --soft|--mixed|--keep|--merge <commit>` moves the
+                    // branch like `git branch -f` (R2-M3). A first operand
+                    // that is not a commit is a path (unstaging).
+                    let spec = format!("{t}^{{commit}}");
+                    match gitro::run_optional(&cwd, &["rev-parse", "--verify", "--quiet", "--end-of-options", &spec]) {
+                        Ok(Some(_)) => self.op(
+                            Op::GitRefs { cwd: cwd.clone(), changes: vec![RefChange::Set { refname: "HEAD".into(), shown: "HEAD".into(), to: t }] },
+                            what,
+                        ),
+                        Ok(None) => {}
+                        // Outside a repository git reset fails and changes
+                        // nothing.
+                        Err(_) if gitro::run(&cwd, &["rev-parse", "--git-dir"]).is_err() => {}
+                        Err(e) => return self.refuse(what, format!("cannot tell whether {t} is a commit ({e})")),
+                    }
                 }
                 self.writer_step(what);
             }
@@ -1950,7 +2086,10 @@ impl<'e> Walker<'e> {
             "gc" | "prune" => {
                 let words_: Vec<String> = self.lits(&args).into_iter().flatten().collect();
                 let dry = words_.iter().any(|w| w == "-n" || w == "--dry-run");
-                let prunes_now = sub == "prune" || words_.iter().any(|w| w.starts_with("--prune=now") || w.starts_with("--prune=all") || w == "--prune");
+                // Any `--prune=<date>` other than git's default deletes
+                // objects the default keeps (`--prune=1.second.ago` is
+                // `--prune=now`, R2-M3).
+                let prunes_now = sub == "prune" || words_.iter().any(|w| (w.starts_with("--prune=") && w != "--prune=2.weeks.ago") || w == "--prune");
                 if prunes_now && !dry {
                     self.op(Op::Unlisted { what: what.trim().into(), why: "unreachable git objects are deleted; the guard does not list them".into() }, what);
                 }
@@ -1973,6 +2112,29 @@ impl<'e> Walker<'e> {
                 }
             }
             "push" => self.git_push(&args, &cwd, what),
+            "filter-branch" | "filter-repo" => self.op(
+                Op::Unlisted { what: what.trim().into(), why: format!("git {sub} rewrites history and can delete commits and files; the guard does not list them") },
+                what,
+            ),
+            "read-tree" | "checkout-index" | "submodule" | "merge" | "rebase" | "am" | "cherry-pick" | "revert" | "stash" => {
+                let words_: Vec<String> = self.lits(&args).into_iter().flatten().collect();
+                let has = |long: &str, short: char| words_.iter().any(|w| w == long || (short != ' ' && w.starts_with('-') && !w.starts_with("--") && w.contains(short)));
+                let loses = match sub.as_str() {
+                    // `read-tree -u` updates the work tree from the index.
+                    "read-tree" => has("-u", 'u') && (has("--reset", ' ') || has("-m", 'm')),
+                    "checkout-index" => has("--force", 'f'),
+                    "submodule" => words_.first().is_some_and(|w| w == "deinit") && has("--force", 'f'),
+                    "stash" => words_.first().is_some_and(|w| w == "drop" || w == "clear"),
+                    _ => has("--abort", ' '),
+                };
+                if loses {
+                    self.op(
+                        Op::Unlisted { what: what.trim().into(), why: format!("git {sub} with these options discards local changes or history; the guard does not list them") },
+                        what,
+                    );
+                }
+                self.writer_step(what);
+            }
             s if !GIT_BUILTINS.contains(&s) => {
                 // An alias, or an external git-<name> program.
                 if alias_depth > 4 {
@@ -2258,7 +2420,7 @@ impl<'e> Walker<'e> {
             [a, tail @ ..] if a == "rmi" => ("image", "rm", tail),
             [a, tail @ ..] if a == "exec" || a == "run" => ("container", a.as_str(), tail),
             [a, tail @ ..] if a == "compose" => return self.compose(&tail.iter().map(|t| Arg::word(&shell_quote(t))).collect::<Vec<_>>(), what),
-            [g, a, tail @ ..] if matches!(g.as_str(), "container" | "image" | "volume" | "network" | "system" | "builder" | "buildx") => (g.as_str(), a.as_str(), tail),
+            [g, a, tail @ ..] if matches!(g.as_str(), "container" | "image" | "volume" | "network" | "system" | "builder" | "buildx" | "machine") => (g.as_str(), a.as_str(), tail),
             [a, ..] if matches!(a.as_str(), "ps" | "images" | "inspect" | "logs" | "version" | "info" | "stats" | "top" | "port" | "history" | "search" | "events" | "diff") => return,
             _ => return self.writer_step(what),
         };
@@ -2286,6 +2448,15 @@ impl<'e> Walker<'e> {
             ("volume", "rm" | "remove") => DockerKind::Volumes { names: names(tail) },
             ("network", "rm" | "remove") => DockerKind::Networks { names: names(tail) },
             (g, "prune") => DockerKind::Prune { what: g.to_string(), args: tail.to_vec() },
+            // `podman system reset` removes every container, image and
+            // volume; `podman machine rm|reset` removes virtual machines
+            // with their disks (R2-M5).
+            ("system", "reset") | ("machine", "rm" | "remove" | "reset") => {
+                return self.op(
+                    Op::Unlisted { what: what.trim().into(), why: format!("{group} {action} removes containers, images, volumes or machines the guard does not list") },
+                    what,
+                )
+            }
             _ => return self.writer_step(what),
         };
         let _ = scope;
@@ -2478,7 +2649,7 @@ impl<'e> Walker<'e> {
                     }
                     "init" => {
                         match value(k + 1) {
-                            Some(Ok(f)) => match fsx::read_regular_string(&fsx::lexical(&cwd, &f)) {
+                            Some(Ok(f)) => match fsx::read_regular_string(&fsx::opened(&cwd, &f)) {
                                 Ok(s) => inputs.push(s),
                                 Err(e) => return self.refuse(what, format!("sqlite3 -init {f}: {e}")),
                             },
@@ -2555,7 +2726,9 @@ impl<'e> Walker<'e> {
                         if !matches!(s.first_word().as_str(), "SELECT" | "PRAGMA" | "EXPLAIN" | "WITH" | "VALUES" | "BEGIN" | "COMMIT" | "END" | "ROLLBACK") {
                             writes = true;
                         }
-                        if s.deletes() {
+                        // A plain INSERT can delete rows through the schema
+                        // (R2-M4); the dry run reads the schema.
+                        if s.deletes() || s.insert_table().is_some() {
                             statements.push(s.text.trim().to_string());
                         }
                     }
@@ -2639,7 +2812,7 @@ impl<'e> Walker<'e> {
                         Err(why) => return self.refuse(what, format!("the SQL psql reads cannot be read: {why}")),
                     }
                 } else {
-                    match fsx::read_regular_string(&fsx::lexical(&cwd, &f)) {
+                    match fsx::read_regular_string(&fsx::opened(&cwd, &f)) {
                         Ok(s) => inputs.push(s),
                         Err(e) => return self.refuse(what, format!("psql -f {f}: {e}")),
                     }
@@ -2845,13 +3018,44 @@ impl<'e> Walker<'e> {
     }
 }
 
+/// The character of GNU xargs `-d`, decoded as GNU xargs does (R2-M6): one
+/// character, or a backslash escape `\a \b \f \n \r \t \v \\`, `\NNN`
+/// (octal) or `\xHH` (hex). Anything else is `None` (the guard refuses).
 fn delimiter(s: &str) -> Option<char> {
-    match s {
-        "\\n" => Some('\n'),
-        "\\t" => Some('\t'),
-        "\\0" => Some('\0'),
-        _ => s.chars().next(),
+    let cs: Vec<char> = s.chars().collect();
+    match cs.as_slice() {
+        [c] => return c.is_ascii().then_some(*c),
+        ['\\', c] => {
+            let v = match c {
+                'a' => '\u{7}',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'v' => '\u{b}',
+                '\\' => '\\',
+                '0'..='7' => char::from(c.to_digit(8)? as u8),
+                _ => return None,
+            };
+            return Some(v);
+        }
+        _ => {}
     }
+    let rest = s.strip_prefix('\\')?;
+    let n = if let Some(h) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+        if h.is_empty() || h.len() > 2 {
+            return None;
+        }
+        u32::from_str_radix(h, 16).ok()?
+    } else {
+        if rest.is_empty() || rest.len() > 3 {
+            return None;
+        }
+        u32::from_str_radix(rest, 8).ok()?
+    };
+    // Bytes above 0x7f are not one UTF-8 character; refuse them.
+    (n <= 0x7f).then(|| char::from(n as u8))
 }
 
 /// Quote a string for the shell (single quotes).

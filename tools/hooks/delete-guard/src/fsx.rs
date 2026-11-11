@@ -143,6 +143,15 @@ pub fn resolve(cwd: &Path, written: &str) -> Target {
     }
 }
 
+/// The path the kernel opens for `rel` written in `cwd`: every component,
+/// the last one too, resolved through symlinks, and `..` taken from the real
+/// folder (review finding R2-H6). Use it for every file the guard reads in
+/// place of the command (input redirections, `xargs -a`, sourced files, SQL
+/// files, the files of the emulated `cat`, `grep`, `ls`) and for `git -C`.
+pub fn opened(cwd: &Path, rel: &str) -> PathBuf {
+    resolve(cwd, rel).followed()
+}
+
 /// The folder a `cd` goes to: logical (`cd dir`, the shells' default) keeps
 /// `..` lexical; `-P` resolves it physically.
 pub fn cd_target(cwd: &Path, written: &str, physical_mode: bool) -> PathBuf {

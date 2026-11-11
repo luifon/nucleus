@@ -9,9 +9,12 @@
 //! the token is used. The store is a JSON file in the user's state folder,
 //! changed under an exclusive lock and replaced through a rename.
 //!
-//! The store keeps a session from passing a token the guard did not issue. It
-//! does not stop a process that writes the store file itself; the write
-//! sandbox (ADR-041 layer 2) is the layer that keeps sessions out of that
+//! The store keeps a session from passing a token the guard did not issue.
+//! The guard refuses commands that name the state folder (R2-M2), and it
+//! writes the store only into a real folder of mode 700 owned by the user,
+//! through a new file it creates itself (R2-M1). It does not stop a program
+//! that writes the store file without naming it in the command; the write
+//! sandbox (ADR-041 layer 2) is the layer that keeps programs out of that
 //! folder.
 
 use serde::{Deserialize, Serialize};
@@ -78,47 +81,123 @@ fn random_token() -> Result<String, String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// Create the state folder when it is missing, then check it (review
+/// finding R2-M1): it must be a real folder (not a symlink), owned by the
+/// user that runs the guard, with mode 700. The guard never writes into a
+/// folder that fails a check.
+fn checked_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if std::fs::symlink_metadata(dir).is_err() {
+        if let Some(parent) = dir.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if m.file_type().is_symlink() {
+        return Err(format!("{} is a symlink; the state folder must be a real folder", dir.display()));
+    }
+    if !m.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if m.uid() != uid {
+        return Err(format!("{} is not owned by the user that runs the guard", dir.display()));
+    }
+    if m.permissions().mode() & 0o7777 != 0o700 {
+        return Err(format!(
+            "{} has mode {:o}; the state folder must have mode 700",
+            dir.display(),
+            m.permissions().mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Open a file in the state folder without following a symlink.
+fn open_nofollow(path: &Path, opts: &mut std::fs::OpenOptions) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Read the store. A missing file is an empty store; a store that is not a
+/// regular file or not valid JSON reads as empty (no token passes).
+fn read_store(path: &Path) -> Store {
+    let Ok(mut f) = open_nofollow(path, std::fs::OpenOptions::new().read(true)) else {
+        return Store::default();
+    };
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Store::default();
+    }
+    let mut b = Vec::new();
+    if f.read_to_end(&mut b).is_err() {
+        return Store::default();
+    }
+    serde_json::from_slice(&b).unwrap_or_default()
+}
+
 /// Hold an exclusive lock on `<dir>/lock` while `f` runs.
 fn locked<T>(dir: &Path, f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("lock"))
-        .map_err(|e| format!("{}: {e}", dir.join("lock").display()))?;
+    checked_dir(dir)?;
+    let lock = open_nofollow(
+        &dir.join("lock"),
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600),
+    )?;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(format!("cannot lock {}", dir.display()));
     }
     let path = dir.join("tokens.json");
-    let mut store: Store = match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-        Err(_) => Store::default(),
-    };
+    let mut store = read_store(&path);
     let t = now();
+    // An entry issued in the future (a clock change, or a store written by
+    // something else) is dropped: it would never expire (R2-M2).
     store
         .tokens
-        .retain(|_, v| t.saturating_sub(v.issued_at) <= LIFETIME_SECS);
+        .retain(|_, v| v.issued_at <= t && t - v.issued_at <= LIFETIME_SECS);
     let out = f(&mut store)?;
-    let tmp = dir.join(format!("tokens.json.{}", std::process::id()));
     let text = serde_json::to_vec(&store).map_err(|e| e.to_string())?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, &text))
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A new file under a random name, created exclusively and never through
+    // a symlink (R2-M1); then renamed over the store. rename(2) replaces a
+    // symlink at the destination itself, not the file it points to.
+    let tmp = dir.join(format!("tokens.json.{}.tmp", random_token()?));
+    let written = open_nofollow(
+        &tmp,
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600),
+    )
+    .and_then(|mut f| {
+        std::io::Write::write_all(&mut f, &text)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("{}: {e}", tmp.display()))
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
     drop(lock);
     Ok(out)
 }
@@ -183,12 +262,14 @@ mod tests {
 
     #[test]
     fn issue_and_consume_once() {
-        let d = tempfile::tempdir().unwrap();
-        let t = issue(d.path(), "b1").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path().join("state");
+        let d = d.as_path();
+        let t = issue(d, "b1").unwrap();
         assert_eq!(t.len(), TOKEN_LEN);
-        assert_eq!(consume(d.path(), &t, "b2").unwrap(), Err(Rejected::Mismatch));
-        assert_eq!(consume(d.path(), &t, "b1").unwrap(), Ok(()));
-        assert_eq!(consume(d.path(), &t, "b1").unwrap(), Err(Rejected::Unknown));
-        assert_eq!(consume(d.path(), "0123456789abcdef", "b1").unwrap(), Err(Rejected::Unknown));
+        assert_eq!(consume(d, &t, "b2").unwrap(), Err(Rejected::Mismatch));
+        assert_eq!(consume(d, &t, "b1").unwrap(), Ok(()));
+        assert_eq!(consume(d, &t, "b1").unwrap(), Err(Rejected::Unknown));
+        assert_eq!(consume(d, "0123456789abcdef", "b1").unwrap(), Err(Rejected::Unknown));
     }
 }

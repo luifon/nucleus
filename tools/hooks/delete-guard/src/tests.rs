@@ -96,6 +96,7 @@ impl Scratch {
             &Env {
                 home: self.home.clone(),
                 cwd: self.work.clone(),
+                guarded: crate::guarded::Guarded::for_user(&self.home, &self.state),
             },
         )
         .unwrap()
@@ -1128,3 +1129,263 @@ fn hook_json_input() {
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
 }
 
+
+// ---- round 2 (/tmp/review-041-r2.md) --------------------------------------
+
+/// R2-M1: the token store never writes through a symlink, and the state
+/// folder must be a real folder of mode 700 owned by the user.
+#[test]
+fn r2_m1_token_store_never_writes_through_a_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = scratch();
+    s.file("victim", "1");
+    let precious = s.root.join("precious");
+    fs::write(&precious, "precious data").unwrap();
+    // The review's demonstration: links at the old temporary names
+    // (`tokens.json.<pid>`) for the next pids, and at the store and lock
+    // names.
+    fs::create_dir_all(&s.state).unwrap();
+    fs::set_permissions(&s.state, fs::Permissions::from_mode(0o700)).unwrap();
+    let pid = std::process::id();
+    for p in pid..pid + 400 {
+        std::os::unix::fs::symlink(&precious, s.state.join(format!("tokens.json.{p}"))).unwrap();
+    }
+    std::os::unix::fs::symlink(&precious, s.state.join("tokens.json")).unwrap();
+    let (_, token) = listed(&s.decide("rm victim"));
+    assert_eq!(fs::read_to_string(&precious).unwrap(), "precious data");
+    // The store link was replaced by a real file, not written through.
+    assert!(!fs::symlink_metadata(s.state.join("tokens.json")).unwrap().file_type().is_symlink());
+    assert_eq!(s.decide(&with_token("rm victim", &token)), Decision::Pass);
+    assert_eq!(fs::read_to_string(&precious).unwrap(), "precious data");
+    // A lock file that is a symlink: the store cannot be used.
+    fs::remove_file(s.state.join("lock")).unwrap();
+    std::os::unix::fs::symlink(&precious, s.state.join("lock")).unwrap();
+    refused_with(&s.decide("rm victim"), "the token store cannot be used");
+    assert_eq!(fs::read_to_string(&precious).unwrap(), "precious data");
+    fs::remove_file(s.state.join("lock")).unwrap();
+    // A state folder with mode 755.
+    fs::set_permissions(&s.state, fs::Permissions::from_mode(0o755)).unwrap();
+    refused_with(&s.decide("rm victim"), "must have mode 700");
+    // A state folder that is a symlink to a folder of mode 700.
+    let real = s.root.join("real-state");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    let linked = s.root.join("linked-state");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let input = Input { command: "rm victim", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &linked };
+    refused_with(&guard::decide_with(&input, &s.policy(), &no_docker()), "is a symlink");
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
+/// R2-M2: commands that name the guard's own files are refused; programs
+/// that only read may name them.
+#[test]
+fn r2_m2_the_guards_own_files() {
+    let s = scratch();
+    s.file("forged.json", "{}");
+    s.file("other", "x");
+    s.file("mine.toml", "allowed = [\"/\"]");
+    s.file("settings.json", "{}");
+    fs::create_dir_all(s.home.join(".claude")).unwrap();
+    fs::create_dir_all(s.work.join(".claude")).unwrap();
+    let st = s.state.display();
+    for cmd in [
+        format!("cp forged.json {st}/tokens.json"),
+        format!("mv forged.json {st}/tokens.json"),
+        "cp other ~/.local/share/nucleus/hooks/delete-guard".to_string(),
+        "cp mine.toml ~/.config/nucleus/delete-guard.toml".to_string(),
+        "echo '{}' > ~/.claude/settings.json".to_string(),
+        "jq . forged.json > .claude/settings.local.json".to_string(),
+        "cp settings.json ~/.claude/".to_string(),
+        "cp forged.json ~/.claude/settings*.json".to_string(),
+        "ln -sf ../forged.json .claude/settings.json".to_string(),
+        "install -m 600 forged.json --target-directory=.claude".to_string() + " && cp forged.json .claude/settings.json",
+        "dd if=forged.json of=.claude/settings.json".to_string(),
+        format!("cd {st} && cp {}/forged.json tokens.json", s.work.display()),
+        "sudo tee ~/.claude/settings.json < forged.json".to_string(),
+    ] {
+        refused_with(&s.decide(&cmd), "its own files");
+    }
+    for cmd in ["cat ~/.claude/settings.json", "jq .hooks .claude/settings.json", "ls ~/.local/share/nucleus/hooks", "git diff .claude/settings.json"] {
+        assert_eq!(s.decide(cmd), Decision::Pass, "{cmd}");
+    }
+}
+
+/// R2-M2: a stored token issued in the future never passes.
+#[test]
+fn r2_m2_future_tokens_are_dropped() {
+    let s = scratch();
+    s.file("a.txt", "1");
+    let (_, token) = listed(&s.decide("rm a.txt"));
+    let path = s.state.join("tokens.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 100_000;
+    v["tokens"][&token]["issued_at"] = json!(future);
+    fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    refused_with(&s.decide(&with_token("rm a.txt", &token)), "was not issued by the guard");
+}
+
+/// R2-H6: `git -C`, input files and sourced files are resolved through
+/// symlinks, as chdir(2) and open(2) do.
+#[test]
+fn r2_h6_paths_the_kernel_opens() {
+    let s = scratch();
+    let outside = s.root.join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    git_in(&outside, &["init", "-q", "-b", "main"]);
+    fs::write(outside.join("tracked"), "v1").unwrap();
+    git_in(&outside, &["add", "tracked"]);
+    git_in(&outside, &["commit", "-q", "-m", "one"]);
+    fs::write(outside.join("tracked"), "v2").unwrap();
+    fs::write(outside.join("u-out1"), "u").unwrap();
+    fs::write(outside.join("names"), "keep\n").unwrap();
+    fs::write(outside.join("code.sh"), "rm keep\n").unwrap();
+    s.git(&["init", "-q", "-b", "main"]);
+    s.file("names", "victim\n");
+    s.file("victim", "1");
+    s.file("keep", "1");
+    s.file("u-work", "1");
+    s.file("code.sh", "echo hi\n");
+    std::os::unix::fs::symlink(outside.join("sub"), s.work.join("olink")).unwrap();
+    let o = outside.display();
+    // git clean lists the repository it cleans: outside.
+    let d = s.decide("git -C olink/.. clean -fdx");
+    escalated(&d, &format!("{o}/u-out1"));
+    let Decision::Deny(text) = &d else { unreachable!() };
+    assert!(!text.contains("u-work"), "{text}");
+    // git reset --hard there discards outside/tracked.
+    escalated(&s.decide("git -C olink/.. reset --hard"), &format!("{o}/tracked"));
+    // The shell reads outside/names: the list is work/keep.
+    for cmd in ["xargs rm < olink/../names", "xargs -a olink/../names rm", "cat olink/../names | xargs rm"] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, files(&s.work, &["keep"]), "{cmd}");
+    }
+    // The sourced file is outside/code.sh, which deletes keep.
+    let (lines, _) = listed(&s.decide("source olink/../code.sh"));
+    assert_eq!(lines, files(&s.work, &["keep"]));
+}
+
+/// R2-M3: git forms that delete history or local changes.
+#[test]
+fn r2_m3_git_history_and_local_changes() {
+    let s = scratch();
+    s.git(&["init", "-q", "-b", "main"]);
+    s.file("tracked.txt", "v1");
+    s.git(&["add", "tracked.txt"]);
+    s.git(&["commit", "-q", "-m", "one"]);
+    s.file("tracked.txt", "v2");
+    s.git(&["commit", "-q", "-am", "two"]);
+    for cmd in ["git reset --soft HEAD~1", "git reset HEAD~1", "git reset --mixed HEAD~1"] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines.len(), 2, "{cmd}: {lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("HEAD at ") && l.contains(" moves to ")), "{cmd}: {lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("commit ") && l.ends_with(" leaves HEAD")), "{cmd}: {lines:?}");
+    }
+    // A path operand unstages; nothing is lost.
+    assert_eq!(s.decide("git reset tracked.txt"), Decision::Pass);
+    assert_eq!(s.decide("git reset --soft HEAD"), Decision::Pass);
+    escalated(&s.decide("git gc --prune=1.second.ago"), "unreachable git objects");
+    for cmd in [
+        "git filter-branch -f --tree-filter true HEAD",
+        "git filter-repo --path x --invert-paths",
+        "git read-tree -u --reset HEAD",
+        "git checkout-index -f -a",
+        "git submodule deinit -f sub",
+        "git merge --abort",
+        "git rebase --abort",
+        "git am --abort",
+        "git cherry-pick --abort",
+        "git stash drop",
+        "git stash clear",
+    ] {
+        escalated(&s.decide(cmd), "the guard does not list them");
+    }
+    assert_eq!(s.decide("git gc"), Decision::Pass);
+    assert_eq!(s.decide("git checkout-index -a"), Decision::Pass);
+}
+
+/// R2-M6: GNU xargs `-d` escapes are decoded like GNU xargs.
+#[test]
+fn r2_m6_xargs_delimiter_escapes() {
+    let s = scratch();
+    s.file("victim", "1");
+    s.file("keep", "1");
+    for cmd in [
+        "printf 'victim\\nkeep\\n' | gxargs -d '\\x0a' rm",
+        "printf 'victim\\nkeep\\n' | gxargs -d '\\012' rm",
+        "printf 'victim\\nkeep\\n' | xargs --delimiter='\\n' rm",
+    ] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, files(&s.work, &["keep", "victim"]), "{cmd}");
+    }
+    unreadable(&s.decide("printf 'victim\\nkeep\\n' | gxargs -d 'ab' rm"));
+    unreadable(&s.decide("printf 'victim\\nkeep\\n' | gxargs -d '\\q' rm"));
+}
+
+/// R2-M4: SQLite rows deleted by a plain INSERT, and deletes whose rows
+/// change between runs.
+#[test]
+fn r2_m4_sqlite_inserts_that_delete_and_random_deletes() {
+    let s = scratch();
+    let c = rusqlite::Connection::open(s.work.join("t.db")).unwrap();
+    c.execute_batch(
+        "CREATE TABLE r(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, v);
+         INSERT INTO r VALUES (1,'a');
+         CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1,'a'),(2,'b');
+         CREATE TABLE log(x);
+         CREATE TRIGGER wipe AFTER INSERT ON log BEGIN DELETE FROM t; END;
+         CREATE TABLE plain(x);",
+    )
+    .unwrap();
+    drop(c);
+    escalated(&s.decide("sqlite3 t.db \"INSERT INTO r VALUES(1,'z')\""), "REPLACE conflict clause");
+    escalated(&s.decide("sqlite3 t.db \"INSERT INTO log VALUES(1)\""), "has a trigger");
+    escalated(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE abs(random())%2=0\""), "RANDOM");
+    escalated(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE v < datetime('now')\""), "'now'");
+    escalated(&s.decide("sqlite3 t.db \"INSERT OR REPLACE INTO t VALUES(1,'z')\""), "deletes as part of another statement");
+    escalated(&s.decide("sqlite3 t.db \"INSERT INTO t VALUES(1,'z') ON CONFLICT(id) DO UPDATE SET v='z'\""), "deletes as part of another statement");
+    assert_eq!(s.decide("sqlite3 t.db \"INSERT INTO plain VALUES(1)\""), Decision::Pass);
+    assert_eq!(s.decide("sqlite3 t.db \"SELECT random()\""), Decision::Pass);
+}
+
+/// R2-M5: docker and podman forms.
+#[test]
+fn r2_m5_docker_and_podman() {
+    let s = scratch();
+    let ctx = Ctx { docker: Ok(Box::new(Fake::default())) };
+    escalated(&s.decide_with("docker image prune -af", &ctx), "image prune -a");
+    escalated(&s.decide_with("docker image prune -fa", &ctx), "image prune -a");
+    escalated(&s.decide("podman system reset -f"), "the guard does not list");
+    escalated(&s.decide("podman machine rm"), "the guard does not list");
+}
+
+/// R2-H4 (the one-line part): `hash` remaps of a command name.
+#[test]
+fn r2_h4_hash_remaps_are_refused() {
+    let s = scratch();
+    s.file("victim", "1");
+    unreadable(&s.decide("hash ls=/bin/rm; ls victim"));
+    unreadable(&s.decide("hash -p /bin/rm cat; cat victim"));
+    assert_eq!(s.decide("hash -r"), Decision::Pass);
+}
+
+/// Review "tests that do not test what they claim": a marker that is the
+/// last text of the command but inside a word is not a token, and a token
+/// computed with the public binding formula is not one the guard issued.
+#[test]
+fn r2_marker_and_computed_binding() {
+    let s = scratch();
+    s.file("a.txt", "1");
+    // `\#` makes `#` a literal character, so the text after it is an
+    // argument of echo, not a comment.
+    let (_, t) = listed(&s.decide("rm a.txt; echo x"));
+    let d = s.decide(&format!("rm a.txt; echo \\{MARKER} {t}"));
+    refused_with(&d, "this command deletes or overwrites the 1 item(s) below");
+    let (lines, _) = listed(&s.decide("rm a.txt"));
+    let b = crate::tokens::binding("s1", &s.work, "rm a.txt", &guard::manifest_hash(&lines));
+    refused_with(&s.decide(&with_token("rm a.txt", &b[..16])), "was not issued by the guard");
+}
