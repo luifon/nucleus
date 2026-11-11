@@ -163,45 +163,73 @@ key is. Nothing of a value or a claim reaches the report, the marks file,
 
 - **Supabase API keys** (`supabase_key`, on every value; recorded in
   `ValueFacts::public`). The JWT payload is decoded in memory (base64url,
-  at most 8 KiB, zeroed after) and read for `iss` and `role`. The issuer
-  must be `supabase`, `supabase-demo` (self-hosted defaults) or
-  `https://<ref>.supabase.co/…` (the host must end in `.supabase.co` with a
-  project part before it). Role `anon` → tier `auto`, reason
-  `supabase-anon`, whatever other reasons the group has (a `.env` credential
-  value, a credential note, a label): the key is in every web client of the
-  project and grants only what row-level security allows. Role
-  `service_role` → reason `supabase-service-role` added, confidence `high`.
-  Other roles (a user's session token, `authenticated`) and other issuers
-  stay as before (provider shape, `high`). The role claim is read without
-  the signature check: it is in the signed part, so a token whose role was
-  changed no longer verifies.
+  at most 8 KiB, zeroed after) and read for `iss` and `role`; other claims
+  are checked only for presence (`serde::de::IgnoredAny`, never copied).
+  Role `anon` → tier `auto`, reason `supabase-anon`, whatever other reasons
+  the group has (a `.env` credential value, a credential note, a label):
+  the key is in every web client of the project and grants only what
+  row-level security allows. Only an API key can be `anon` (fix round M3):
+  the issuer must be `supabase` with a `ref` claim, or `supabase-demo` (the
+  self-hosted defaults, which have no `ref`), and none of the session
+  claims `sub`, `session_id`, `email`, `phone`, `aud`, `amr`, `aal`,
+  `is_anonymous`, `user_metadata`, `app_metadata` may be present. The
+  project's auth URL (`https://<ref>.supabase.co/auth/v1`) issues users'
+  access tokens, and a custom access-token hook can give such a token the
+  role `anon`; it is a bearer secret for that user's rows, so that issuer
+  never makes a key `anon`. Role `service_role` → reason
+  `supabase-service-role` added, confidence `high`, with any of the three
+  issuers (the conservative direction). Other roles and issuers stay as
+  before (provider shape, `high`). The role claim is read without the
+  signature check: it is in the signed part, so a token whose role was
+  changed no longer verifies. Duplicate claims fail the parse (not
+  classified).
 - **Google browser keys** (`google_browser_context`, on each
-  `credential-google` finding; recorded in `Finding::browser_key`). The text
-  before the key, on the same line, shows a browser key when the key is the
-  `key=` parameter of a `maps.googleapis.com/maps/api/js` URL or its label
-  names maps (`GOOGLE_MAPS_API_KEY=`, `googleMapsApiKey:`) → `maps-js`; or
-  when its label is `apiKey`/`api_key` and an `authDomain` on
-  `firebaseapp.com` or `web.app` is within 400 bytes → `firebase-web`. When
-  any finding of a group has such a context, the reasons `provider-shape`,
-  `random-labeled` and `env-credential` are dropped and the group gets
-  `review = "google-browser-key:<context>"`: tier `review`, never
-  `not_secret`, because the HTTP referrer restriction that makes the key
-  safe is set in the Google Cloud console and the key does not show it. A
-  credential note or an older `.env` value keeps the group a decision. The
-  marks line says `# google-browser-key:<context> (public in web pages;
-  check its HTTP referrer restriction)`; the scan prints the count per
-  review reason.
+  `credential-google` finding; recorded in `Finding::browser_key`). Only
+  evidence a server key cannot have counts (fix round M1, M2):
+  - `maps-js`: the key is the `key=` parameter of a
+    `maps.googleapis.com/maps/api/js` URL on the same line, or its label is
+    a client-side Maps name: a bundler's public prefix (`NEXT_PUBLIC_`,
+    `VITE_`, `REACT_APP_`, `EXPO_PUBLIC_`) and a name ending in
+    `MAPS_API_KEY`, or `googleMapsApiKey`. A label with `server`,
+    `backend`, `geocod`, `places`, `routes`, `secret`, `private` or
+    `admin` never counts (Google documents separate, IP-restricted server
+    keys for the Maps web services; those are secrets).
+  - `firebase-web`: the key is the `apiKey` property of an object (inside
+    the same braces, up to 2000 bytes each side) that also has an
+    `authDomain` on `firebaseapp.com` or `web.app`; or it is a
+    `*FIREBASE_API_KEY=` line in a block of adjacent `*FIREBASE_*=` lines
+    (up to 12 each side) that holds a `*FIREBASE_AUTH_DOMAIN=` on those
+    domains. A `GEMINI_API_KEY=` line under a Firebase block, an `apiKey`
+    in another object, and `FIREBASE_ADMIN_API_KEY` are not browser keys.
+  A group gets `review = "google-browser-key:<context>"` only when every
+  finding of the group has a browser context: one occurrence never changes
+  the reasons of the other copies. Such a group drops `provider-shape` and
+  `random-labeled`, and drops `env-credential` only when the `.env` name
+  itself names a browser key (`browser_key_env_name`: a public Maps name,
+  or a name ending in `FIREBASE_API_KEY` without a server word). Tier
+  `review`, never `not_secret`, because the HTTP referrer restriction that
+  makes the key safe is set in the Google Cloud console and the key does
+  not show it. A credential note or an older `.env` value keeps the group a
+  decision. The marks line says `# google-browser-key:<context> (public in
+  web pages; check its HTTP referrer restriction)`; the scan prints the
+  count per review reason.
 - Every other provider shape is unchanged.
 
 Tests: `public_keys::tests::*` (roles and issuers, look-alike hosts, a
 session token, malformed tokens, each browser context and the contexts that
-are not one) and
+are not one; fix round: `user_tokens_with_the_anon_role_are_not_anon_keys`,
+`server_keys_near_browser_key_words_are_not_browser_keys`),
 `scan::tests::public_by_design_keys_are_classified_by_what_they_are`
 (synthetic tokens through a full scan: `anon` as a `.env` value and in a
 vault note is `auto`, `service_role` is a high decision, a session token
 stays a provider shape, the Maps and Firebase keys are `review`, a bare key
 stays a decision, and the report, the marks file and `show` hold no value,
-no token part and no claim).
+no token part and no claim) and
+`scan::tests::one_browser_context_does_not_change_the_other_copies` (a key
+in a Firebase configuration and alone elsewhere stays a decision; a key in
+a Firebase configuration whose `.env` name is `GEMINI_API_KEY` keeps
+`env-credential`; one whose `.env` name is
+`NEXT_PUBLIC_FIREBASE_API_KEY` is `review`).
 
 ### What the report holds
 
