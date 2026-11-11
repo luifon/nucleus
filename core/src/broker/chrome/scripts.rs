@@ -82,13 +82,18 @@ pub fn submit_target() -> String {
 
 /// Submit the field's form only when its destination, read in this same
 /// call, is still `expected` (argument 0). Returns `{changed: <url>}` and
-/// sends nothing otherwise; `{sent: true}` after the submit; `{sent:
-/// false}` when there is neither a form nor a button to press.
+/// sends nothing otherwise; `{invalid: true}` when the form's own
+/// constraint validation refuses the values (`requestSubmit` would cancel
+/// the submit without a request, e.g. a username that is not an e-mail in
+/// a `type=email` field); `{sent: true}` after the submit; `{sent: false}`
+/// when there is neither a form nor a button to press.
 pub fn submit() -> String {
     format!(
         r#"/*nucleus:submit*/function(expected) {{{DESTINATION}
   if (dest !== expected) return {{ changed: dest }};
   if (form) {{
+    if (!(submitter && submitter.formNoValidate) && !Element.prototype.hasAttribute.call(form, "novalidate")
+        && !HTMLFormElement.prototype.checkValidity.call(form)) return {{ invalid: true }};
     HTMLFormElement.prototype.requestSubmit.call(form, submitter || undefined);
     return {{ sent: true }};
   }}

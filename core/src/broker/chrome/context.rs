@@ -11,7 +11,13 @@
 //!   asks it to auto-attach its own children the same way, and only then
 //!   lets it run. No target runs a request before its interception is on: a
 //!   target whose interception fails, and a target of a type that cannot be
-//!   armed (worklets, `other`), stays paused. The egress proxy
+//!   armed (worklets, `other`), stays paused. One exception, checked on
+//!   Chrome on the Mac (`real_tests::real_browser_arms_and_runs_a_worker`):
+//!   a dedicated worker has no `Fetch` domain, and its requests are paused
+//!   by the interception of the frame that started it. A dedicated worker
+//!   attached from an armed page or frame session therefore runs without
+//!   its own `Fetch.enable`; one started by another worker (whose own
+//!   interception could not be turned on) stays paused. The egress proxy
 //!   ([`super::proxy`]) is a second layer under all of them.
 //! - `Fetch.requestPaused`: every request of every attached target, every
 //!   redirect hop included, stops here. A URL whose origin is not one of the
@@ -96,7 +102,10 @@ fn fetch_patterns() -> Value {
 /// auto-attach, then let it run. A target of a type that cannot be armed
 /// (worklets, `other`, anything not listed) is never let run (review L3):
 /// it stays paused until the context closes.
-async fn arm(cdp: Arc<Cdp>, guard: Arc<Mutex<Guard>>, session: String, ty: String, waiting: bool) {
+///
+/// `parent` is the session the target was attached from (`None` for a
+/// browser-level attach).
+async fn arm(cdp: Arc<Cdp>, guard: Arc<Mutex<Guard>>, session: String, ty: String, waiting: bool, parent: Option<String>) {
     let frame = matches!(ty.as_str(), "page" | "iframe");
     let worker = matches!(ty.as_str(), "worker" | "shared_worker" | "service_worker");
     if !frame && !worker {
@@ -105,7 +114,9 @@ async fn arm(cdp: Arc<Cdp>, guard: Arc<Mutex<Guard>>, session: String, ty: Strin
     }
     let mut errs = Vec::new();
     if let Err(e) = cdp.send("Fetch.enable", fetch_patterns(), Some(&session)).await {
-        errs.push(format!("Fetch.enable on a {ty}: {e}"));
+        if !(ty == "worker" && armed_frame(&guard, parent.as_deref())) {
+            errs.push(format!("Fetch.enable on a {ty}: {e}"));
+        }
     }
     let mut steps = Vec::new();
     if frame {
@@ -136,6 +147,13 @@ async fn arm(cdp: Arc<Cdp>, guard: Arc<Mutex<Guard>>, session: String, ty: Strin
     }
 }
 
+/// `session` is a page or frame session whose interception is on.
+fn armed_frame(guard: &Mutex<Guard>, session: Option<&str>) -> bool {
+    let Some(s) = session else { return false };
+    let g = guard.lock().unwrap();
+    g.ready.iter().any(|r| r == s) && g.sessions.get(s).is_some_and(|(_, t)| t == "page" || t == "iframe")
+}
+
 fn handle_event(cdp: &Arc<Cdp>, guard: &Arc<Mutex<Guard>>, ev: Event) {
     let p = &ev.params;
     match ev.method.as_str() {
@@ -145,7 +163,7 @@ fn handle_event(cdp: &Arc<Cdp>, guard: &Arc<Mutex<Guard>>, ev: Event) {
             let ty = p["targetInfo"]["type"].as_str().unwrap_or_default().to_string();
             let waiting = p["waitingForDebugger"].as_bool().unwrap_or(false);
             guard.lock().unwrap().sessions.insert(session.clone(), (target, ty.clone()));
-            tokio::spawn(arm(cdp.clone(), guard.clone(), session, ty, waiting));
+            tokio::spawn(arm(cdp.clone(), guard.clone(), session, ty, waiting, ev.session.clone()));
         }
         "Target.detachedFromTarget" => {
             if let Some(s) = p["sessionId"].as_str() {
@@ -507,6 +525,9 @@ impl BrowserContext for CdpContext {
         let v = self.call(h, &scripts::submit(), json!([ { "value": expected.as_str() } ])).await?;
         if let Some(changed) = v["changed"].as_str() {
             return Ok(Submitted::TargetChanged { target: Url::parse(changed).map_err(err)? });
+        }
+        if v["invalid"] == json!(true) {
+            return Err(err("the form's own validation refused the typed values; nothing was sent"));
         }
         if v["sent"] != json!(true) {
             return Err(err("there is no form or button to submit"));

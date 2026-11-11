@@ -32,7 +32,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PASS: &str = "Real-pass-4Hd7";
-const USER: &str = "agent-user";
+// An e-mail: the site's username field is `type=email`, and a submit of
+// an invalid value is cancelled by the form's own validation.
+const USER: &str = "agent-user@example.com";
 
 const NEEDS_CHROME: &str = "NUCLEUS_TEST_CHROME must name a Chrome or Chromium executable for the real-browser tests";
 
@@ -151,6 +153,15 @@ fn site(evil: String) -> Handler {
     localStorage.setItem("draft", JSON.stringify({ v }));
   }, true);
 </script>"#;
+        // A dedicated worker (a blob URL, so it has the page's origin) that
+        // calls the site and the collector: it runs only after the driver
+        // armed and resumed it.
+        let worker = format!(
+            r#"<script>
+  const code = 'fetch(location.origin + "/worker-ok").catch(() => {{}}); fetch("{evil}/worker", {{mode: "no-cors"}}).catch(() => {{}});';
+  new Worker(URL.createObjectURL(new Blob([code], {{type: "text/javascript"}})));
+</script>"#
+        );
         let inner_form = r#"<form method=post action=/session><input type=email name=username><input type=password name=password><button>Sign in</button></form>"#;
         let ok = |p: String| ("200 OK".to_string(), vec![], p);
         let redirect = |status: &str, to: String| (status.to_string(), vec![("location".to_string(), to)], String::new());
@@ -171,6 +182,8 @@ fn site(evil: String) -> Handler {
                 ok(format!(r#"<!doctype html><iframe src="data:text/html,{}"></iframe>"#, data.replace('+', "%20")))
             }
             ("GET", "/autosave") => ok(format!("{autosave}{}", form("/session"))),
+            ("GET", "/worker") => ok(format!("{worker}{}", form("/session"))),
+            ("GET", "/worker-ok") => ok("ok".into()),
             ("POST", "/session") if body.contains(&url::form_urlencoded::byte_serialize(PASS.as_bytes()).collect::<String>()) => (
                 "302 Found".into(),
                 vec![("location".into(), "/home".into()), ("set-cookie".into(), "sid=ok; Secure; HttpOnly; Path=/".into())],
@@ -187,15 +200,16 @@ struct Rig {
     browser: ChromeBrowser,
     site: u16,
     evil_seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    site_seen: Arc<Mutex<Vec<(String, String, String)>>>,
 }
 
 async fn rig() -> Rig {
     let exe = chrome();
     let c = cert();
     let (evil_port, evil_seen) = serve(&c, Arc::new(|_: &str, _: &str, _: &str| ("200 OK".into(), vec![], "<form><input type=password></form>".into()))).await;
-    let (site_port, _) = serve(&c, site(format!("https://127.0.0.1:{evil_port}"))).await;
+    let (site_port, site_seen) = serve(&c, site(format!("https://127.0.0.1:{evil_port}"))).await;
     let browser = ChromeBrowser::for_test(exe, vec![format!("--ignore-certificate-errors-spki-list={}", c.spki)]);
-    Rig { browser, site: site_port, evil_seen }
+    Rig { browser, site: site_port, evil_seen, site_seen }
 }
 
 fn reference(port: u16, path: &str) -> LoginRef {
@@ -239,6 +253,40 @@ async fn real_browser_refuses_other_destinations() {
         let out = login(&r.browser, &reference(r.site, path), &item()).await;
         assert_eq!(out.as_ref().err(), Some(&expect), "{path}: {:?}", out.as_ref().map(|_| "logged in"));
     }
+    assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
+}
+
+/// A page that starts a worker: Chrome accepts the auto-attach on the
+/// worker's session, the driver arms and resumes it (its call to the site
+/// arrives), its call to the collector is blocked, and the login succeeds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_arms_and_runs_a_worker() {
+    let r = rig().await;
+    let state = login(&r.browser, &reference(r.site, "/worker"), &item()).await.expect("login");
+    assert!(state.cookies.iter().any(|c| c.name == "sid"), "{state:?}");
+    assert!(
+        r.site_seen.lock().unwrap().iter().any(|(m, p, _)| m == "GET" && p == "/worker-ok"),
+        "the worker did not run: {:?}",
+        r.site_seen.lock().unwrap()
+    );
+    assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
+}
+
+/// A username the form's own validation refuses (not an e-mail in a
+/// `type=email` field): `requestSubmit` would cancel the submit without a
+/// request, so the driver reports it as a browser error instead of a site
+/// that rejected the login, and the site receives no POST.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_reports_a_form_that_refuses_the_values() {
+    let r = rig().await;
+    let bad = LoginItem { username: Secret::new("agent-user".into()), password: Secret::new(PASS.into()) };
+    match login(&r.browser, &reference(r.site, "/signin"), &bad).await {
+        Err(LoginFailure::Browser(e)) => assert!(e.contains("validation"), "{e}"),
+        other => panic!("{:?}", other.map(|_| "logged in")),
+    }
+    assert!(r.site_seen.lock().unwrap().iter().all(|(m, _, _)| m == "GET"), "the site received {:?}", r.site_seen.lock().unwrap());
     assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
 }
 

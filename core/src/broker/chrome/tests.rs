@@ -224,20 +224,23 @@ async fn a_target_whose_interception_fails_never_runs() {
 
 /// Review L3 and T4: a worker is armed (interception and its own
 /// auto-attach) before it runs; a target of a type that cannot be armed
-/// stays paused.
+/// stays paused. A dedicated worker has no `Fetch` domain (as on Chrome):
+/// started by the armed page it runs under the page's interception, with
+/// its own auto-attach; started by a worker it stays paused.
 #[tokio::test]
 async fn workers_are_armed_and_other_targets_stay_paused() {
     let b = FakeChrome::default()
-        .page(LOGIN, FPage { targets: vec!["worker", "service_worker", "worklet", "other"], ..form() })
+        .page(LOGIN, FPage { targets: vec!["worker", "service_worker", "worklet", "other", "nested_worker"], ..form() })
         .page(POST, after_login())
         .page(HOME, home());
     login(&b, &reference(), &item()).await.unwrap();
     let log = b.log();
+    assert!(log.runs.iter().any(|(r, armed)| r == "s-t1-service_worker" && *armed), "{:?}", log.runs);
+    assert!(log.runs.iter().any(|(r, armed)| r == "s-t0-worker" && !*armed), "{:?}", log.runs);
     for s in ["s-t0-worker", "s-t1-service_worker"] {
-        assert!(log.runs.iter().any(|(r, armed)| r == s && *armed), "{s}: {:?}", log.runs);
         assert!(log.auto_attach.iter().any(|a| a == s), "{s}: {:?}", log.auto_attach);
     }
-    for s in ["s-t2-worklet", "s-t3-other"] {
+    for s in ["s-t2-worklet", "s-t3-other", "s-t4-nested_worker"] {
         assert!(!log.runs.iter().any(|(r, _)| r == s), "{s} ran: {:?}", log.runs);
     }
 }

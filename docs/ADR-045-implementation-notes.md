@@ -587,15 +587,43 @@ Each case expects one exact failure: `/framed` (a frame of another origin,
 blocked before it loads) is `no_login_form`; a form in an `about:srcdoc`
 frame and in a `data:` frame, which do load, is `destination_refused`; a
 page that copies the typed value into a cookie and `localStorage` is
-`secret_in_state`. They **have not been run** and must run on the Mac;
-that run also confirms that Chrome accepts `Target.setAutoAttach` on worker
-sessions (if not, workers stay paused and the logins that need one fail
-closed):
+`secret_in_state`. Two more cases: a page that starts a dedicated worker
+logs in, the worker runs (its request to the site arrives) and its request
+to the collector is blocked; a username that the form's own validation
+refuses is reported as a browser error and the site receives no POST.
 
 ```sh
 NUCLEUS_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
   cargo test -p nucleus-core broker::chrome::real_tests -- --ignored --test-threads=1
 ```
+
+**Run on the Mac, 2026-11-11 (Google Chrome 157.0.8103.50): 5 passed.** The first run failed
+all three original tests with `login_rejected`, and found two faults:
+
+- **The test username was not an e-mail.** The site's username field is
+  `type=email`; `requestSubmit` runs the form's constraint validation and
+  cancels the submit of `agent-user` without a request, so the page still
+  showed the password field. The fixture now uses an `example.com`
+  address. The driver also reported this as `login_rejected`, which names
+  the wrong cause: the submit function now checks the form's validity
+  first (unless the form or the submitter disables validation) and
+  returns `{invalid: true}`, which the driver reports as a browser error
+  ("the form's own validation refused the typed values; nothing was
+  sent"). Test: `real_browser_reports_a_form_that_refuses_the_values`.
+- **Dedicated workers never ran.** Chrome accepts `Target.setAutoAttach`
+  on a worker session, but a dedicated worker has no `Fetch` domain
+  (`'Fetch.enable' wasn't found`), so the guard recorded an error and left
+  every dedicated worker paused: a login page that needs one would have
+  failed. The run showed that a dedicated worker's requests are paused by
+  the interception of the page that started it (the worker's request to
+  the collector arrived as `Fetch.requestPaused` on the page's session).
+  The guard now lets a dedicated worker run without its own `Fetch.enable`
+  when it was attached from an armed page or frame session; a dedicated
+  worker started by another worker, and every other target whose
+  interception fails, still stays paused. The fake browser models this
+  (`Fetch.enable` fails on dedicated worker sessions;
+  `workers_are_armed_and_other_targets_stay_paused` adds a nested worker
+  that must stay paused). Test: `real_browser_arms_and_runs_a_worker`.
 
 ## Part 5 — the locked-broker item and alert
 

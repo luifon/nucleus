@@ -44,7 +44,9 @@ pub struct FPage {
     pub cookies: Vec<(String, String)>,
     pub local_storage: Vec<(String, String)>,
     /// Targets the page starts after its load, by type (`worker`,
-    /// `worklet`, `other`), each attached paused on its own session.
+    /// `worklet`, `other`), each attached paused on its own session from the
+    /// page's session. `nested_worker` is a dedicated worker started by the
+    /// first target (a worker): attached from that target's session.
     pub targets: Vec<&'static str>,
     /// The child frame navigates here right after the broker read the
     /// form's destination (a race between the check and the fill).
@@ -213,10 +215,11 @@ impl Peer {
                     );
                 }
                 for (i, ty) in page.targets.iter().enumerate() {
+                    let (kind, parent) = if *ty == "nested_worker" { ("worker", format!("s-t0-{}", page.targets[0])) } else { (*ty, "s-main".to_string()) };
                     self.event(
                         "Target.attachedToTarget",
-                        json!({ "sessionId": format!("s-t{i}-{ty}"), "targetInfo": { "targetId": format!("t{i}"), "type": ty }, "waitingForDebugger": true }),
-                        Some("s-main"),
+                        json!({ "sessionId": format!("s-t{i}-{ty}"), "targetInfo": { "targetId": format!("t{i}"), "type": kind }, "waitingForDebugger": true }),
+                        Some(&parent),
                     );
                 }
                 self.event("Page.loadEventFired", json!({}), Some("s-main"));
@@ -273,6 +276,12 @@ impl Peer {
                 let s = session.unwrap_or_default().to_string();
                 if self.fail_fetch.contains(&s) {
                     self.out.push(json!({ "id": id, "error": { "code": -32000, "message": "Fetch.enable failed" } }));
+                    return;
+                }
+                // As Chrome: a dedicated worker has no Fetch domain; its
+                // requests are paused by its frame's interception.
+                if s.ends_with("-worker") || s.ends_with("-nested_worker") {
+                    self.out.push(json!({ "id": id, "error": { "code": -32601, "message": "'Fetch.enable' wasn't found" } }));
                     return;
                 }
                 self.fetch_on.push(s);
