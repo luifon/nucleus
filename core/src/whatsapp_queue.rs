@@ -365,6 +365,37 @@ pub async fn enqueue_text_once(pool: &SqlitePool, target: &str, body: &str, sour
     outbound_insert(&mut conn, target, body, source, dedup_key).await
 }
 
+/// Queue a set of text messages under `key_prefix` as one unit: in one
+/// `BEGIN IMMEDIATE` transaction, either every body is queued (body `i`
+/// under `<key_prefix>:<i>`) or, when any row of the prefix exists already,
+/// nothing is and the existing rows' ids come back. A retry never mixes the
+/// parts of two versions of the set.
+pub async fn enqueue_texts_once(
+    pool: &SqlitePool,
+    target: &str,
+    bodies: &[String],
+    source: &str,
+    key_prefix: &str,
+) -> Result<Vec<i64>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let like = format!("{}:%", key_prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let existing: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM outbound_queue WHERE dedup_key LIKE ?1 ESCAPE '\\' ORDER BY id")
+            .bind(&like)
+            .fetch_all(&mut *tx)
+            .await?;
+    if !existing.is_empty() {
+        tx.rollback().await?;
+        return Ok(existing);
+    }
+    let mut ids = Vec::with_capacity(bodies.len());
+    for (i, body) in bodies.iter().enumerate() {
+        ids.push(outbound_insert(&mut tx, target, body, source, &format!("{key_prefix}:{i}")).await?);
+    }
+    tx.commit().await?;
+    Ok(ids)
+}
+
 // ── issue pipeline (ADR-036) ─────────────────────────────────────────────
 //
 // Operator messages the bot routes to a pipeline item land in the bot's

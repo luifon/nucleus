@@ -38,7 +38,7 @@ const EXCERPTS_BUDGET: usize = review::MAX_WINDOW_BYTES;
 pub struct PromoteReport {
     /// (candidate id, suggestion id).
     pub promoted: Vec<(i64, i64)>,
-    /// Suggestions filed or revised (the notice counts them).
+    /// Suggestions filed or revised (the nightly run counts them).
     pub filed: Vec<i64>,
     /// Candidates whose promotion failed this run.
     pub failed: Vec<i64>,
@@ -161,7 +161,7 @@ pub async fn run(env: &Env<'_>, limit: u32, dry_run: bool, backend: &dyn Backend
             continue;
         }
         // An error part-way keeps the report: the suggestions filed before
-        // it are stored and still need their notice.
+        // it are stored and still counted.
         let stop = match promote_one(env, c, backend, &mut report).await {
             Ok(Step::Done) => None,
             Ok(Step::Stop(e)) => Some(e),

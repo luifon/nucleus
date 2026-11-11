@@ -28,7 +28,7 @@ it writes nothing, or it refuses.
 
 The nightly skill-gap learner (`nucleus skill-gap-learner learn`) runs the
 due knowledge reviews, this month's agent review items, the automatic
-edits, and queues the automatic-edit digest.
+edits; the automatic edits reach the operator through the ADR-046 list.
 
 ## Open questions decided
 
@@ -55,10 +55,13 @@ edits, and queues the automatic-edit digest.
   set. Every Rust and TypeScript Nucleus spawn sets it (venue bots, task
   workers, reminder fires). Pipeline workers get the knowledge from
   Nucleus itself.
-- **Footnote 6.** The digest is its own WhatsApp message to the operator's
-  DM (outbound queue, operator-only target), queued by the nightly learner.
-  It carries only the automatic-edit ids and the revert command; no target
-  name or model text.
+- **Footnote 6.** The digest is delivered through ADR-046 (integration,
+  2026-11-11): each automatic edit of the last 24 hours that was not
+  reverted is an `automatic edit` line of the "what needs you" view and its
+  daily WhatsApp message, with the edit id, whether a skill or an agent's
+  knowledge changed, and `nucleus skills revert <id>`; no target name or
+  model text. The nightly learner queues no message of its own.
+  `nucleus agents auto digest` still prints the terminal digest.
 - **Footnote 7.** A `CLAUDE.local.md` that the base commit tracks keeps its
   base version: the import puts the base entry back after `git add`, so the
   item's commit neither changes nor deletes it.

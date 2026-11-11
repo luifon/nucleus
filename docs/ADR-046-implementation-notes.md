@@ -1,0 +1,221 @@
+# ADR-046 — implementation notes
+
+Notes on how the "what needs you" view was built (2026-11-11), the
+decisions ADR-046 left to build time, and what the other designs' branches
+plug in.
+
+## Where the code is
+
+| Part | Place |
+|---|---|
+| Item kinds, lines, recommendations, the builder | `core/src/needs_you/mod.rs` |
+| Sources whose stores core owns (work items, skill suggestions) | `core/src/needs_you/sources.rs` |
+| Daily message: schedule, split, queue | `core/src/needs_you/daily.rs` |
+| Failed-fire source, the full source set, the tick step, the CLI | `chores/reminders/src/needs_you.rs` |
+| Dashboard route `GET /needs-you/api/list` | `nucleus-dashboard/api/src/handlers/needs_you.rs` |
+| Dashboard page, sidebar entry and top-bar count | `nucleus-dashboard/web/src/pages/NeedsYouPage.tsx`, `App.tsx`, `lib/needsYou.ts` |
+| Settings | `[needs_you]` in `nucleus.toml` (`NeedsYouConfig`) |
+
+`reminders.db` belongs to the reminders crate, so the failed-fire source
+and the set of all sources (`reminders::needs_you::sources`) live there;
+the reminders tick and the dashboard both depend on that crate.
+
+## Lines are code-written
+
+A source reports `Pending` values: the item kind, its number, and the few
+code-owned fields its line needs (a plan version, a finding count, a
+failure count, a review verdict). `Pending::text()` writes the line,
+`<kind> #<n> · <state> → <recommendation>`, and `Pending::line()` adds the
+dashboard route. A source has no field through which text reaches a line.
+
+A source may attach the text its store already holds as a recommendation
+(`Entry::with_source_text`). Only kinds that carry one (skill and knowledge
+suggestions, agent reviews) show it, on the dashboard only, under a
+code-owned label, after `secret_filter::CredentialRules` and a cap of 280
+characters (`SOURCE_TEXT_CHARS`, ADR-046 footnote 3). The daily message
+never includes it.
+
+## Sources
+
+| Kind | Source on main | Listed when |
+|---|---|---|
+| work item | `WorkItems` (work.db, read-only) | refinement with a plan to approve while the item waits for the operator (below); held; failed; blocked |
+| session question | `WorkItems` | refinement, no plan, and the item waits for the operator (below): the refinement agent asked and waits for his reply |
+| skill suggestion | `SkillSuggestions` (skill_learner.db, read-only) | status `pending` |
+| failed reminder fire | `FailedFires` (reminders.db) | the fire log shows the last occurrence failed (below), not cancelled, latest counted failure within 7 days |
+| approval request | `ApprovalRequests` (approvals.db, read-only; ADR-040) | pending in the current authorization epoch, not expired, row MAC verifies (`approvals::store::open_requests`); an ADR-041 delete escalation is marked as such. A marker that does not verify makes the source unreadable |
+| login step | not built (ADR-045) | — |
+| knowledge suggestion | `KnowledgeSuggestions` (skill_learner.db, read-only; ADR-042) | status `pending`; the rationale is the dashboard-only source text |
+| agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
+| automatic edit | `AutoEdits` (skill_learner.db, read-only; ADR-042 §6) | applied in the last 24 hours (`AUTO_EDIT_HOURS`) and not reverted; the line names only the edit id, whether a skill or an agent's knowledge changed, and `nucleus skills revert <id>` |
+| job application | not built (no store on main) | — |
+
+A refinement item waits for the operator only when no turn runs, the
+agent has answered at least once, and no operator message or Nucleus note
+waits for the agent's next turn (`store::refinement_waits_for_operator`,
+the same predicate the pipeline's refinement step uses). An item whose
+operator reply is not read yet, one before its first refinement turn, and
+one whose plan the agent is asked to shorten wait on the agent, so neither
+its plan line nor a question line is listed.
+
+`WorkItems` reads only the stages that can wait (`refinement`, `held`,
+`failed`, `blocked`), with no cap, and opens `work.db` (or the legacy
+`intake.db` before its rename) read-only without renaming anything.
+
+A store that does not exist yet is an empty source, never created by a
+read. A store that cannot be read is named in `unreadable`; the dashboard
+shows a warning and the daily message gets a code-owned line
+(`[needs_you.texts] unreadable`).
+
+Footnote 2 (unanswered questions from sessions): the only store on main
+that records a session's open question to the operator is the work item
+thread (ADR-036), so the refinement agent's wait for a reply is the
+session-question source. Other sessions' questions need a store before
+they can be listed.
+
+Failed fires are derived from the fire log (`reminder_fires`), not from
+the alert ladder's `consecutive_failures` (which the body path never
+touches and only a skill-fire success clears):
+
+- a channel's occurrence failed when its delivery used up the retry budget
+  (`MAX_ATTEMPTS` failed attempts in a row on that channel); an attempt
+  that will still be retried is not a failure yet, and failures on several
+  channels at the same tick are one occurrence;
+- a broken watcher (`condition` row) counts until a later success or a
+  later healthy watcher evaluation (`condition_checked_at`), so a reminder
+  whose watcher recovered and is merely gated drops off;
+- a success on a channel clears that channel's failures.
+
+The line's count is the failed occurrences in a row. Rows older than the
+7-day window plus a day are not read. A failed one-shot reminder cannot
+be cancelled once it has fired, so a failed fire drops off the list 7 days
+after its latest failure (`FAILED_FIRE_DAYS`); a delivered occurrence
+clears it at once.
+
+## Plugging in a source from another branch
+
+1. Read your store in a type that implements `needs_you::Source`
+   (`name()`, `pending() -> Vec<Entry>`); return an empty list when the
+   store does not exist.
+2. Report the existing `Pending` variant for your kind:
+   - ADR-040: `Pending::Approval { request, delete }` (`delete` for an
+     ADR-041 escalation);
+   - ADR-045: `Pending::Login { request, need: LoginNeed::BrokerLocked |
+     LoginNeed::OperatorStep }`;
+   - ADR-042: `Pending::KnowledgeSuggestion { id }` and
+     `Pending::AgentReview { id, verdict }`, with the reviewer's text through
+     `Entry::with_source_text`;
+   - job applications: `Pending::JobApplication { id }`.
+3. Replace the matching `NotBuilt { name: … }` entry in
+   `needs_you::core_sources` (or, for a store owned by another crate, add
+   the source in that crate the way `reminders::needs_you::sources` adds
+   `FailedFires`).
+4. Each variant's route is a placeholder for the page that branch builds
+   (`/approvals?request=N`, `/logins?request=N`, `/agents?knowledge=N`,
+   `/agents?review=N`, `/jobs?application=N`); change it in
+   `Pending::written` together with that page. A new kind needs a new
+   `Kind` and `Pending` variant, its line in `written`, its label in
+   `web/src/lib/needsYou.ts`, and regenerated wire types (Rule 12).
+
+## Dashboard
+
+Route `/needs-you`, first entry after the dashboard in the sidebar's daily
+group (footnote 1). "Always visible": the sidebar entry and the top bar
+show the number of waiting items on every page, refreshed every minute.
+The page groups lines by kind; each line links to the item's page
+(`safeRoute` follows only same-origin paths).
+
+The view takes no action, so no route of this change approves, accepts or
+unlocks. ADR-040 §6's confirmation belongs to the item pages that do; when
+the ADR-040 branch lands, it applies there and to any action added to this
+view later.
+
+## Daily message
+
+- The reminders tick (`nucleus reminders due`, every minute) runs
+  `needs_you::daily_tick` after the auto-resume step; a failure is logged
+  and never stops the reminder deliveries.
+- Due on a configured day (`days`, default every day) from the configured
+  local time (`time`, default `09:00`, in `NUCLEUS_TZ`). A tick later the
+  same day (the machine was asleep at 09:00) still sends it; a day that
+  passed is not sent late. `daily = false` turns it off.
+- The day is recorded in chore state (`needs-you:daily`) once handled,
+  sent or empty: a list that fills up later that day waits for the next
+  day's message. When a source cannot be read, the day stays open: later
+  ticks read the list again for 60 minutes from the first failed read
+  (`UNREADABLE_RETRY_MINUTES`, `needs-you:daily:unreadable-since`); after
+  that the message goes out with the warning line.
+- `[needs_you]` is checked when settings load: `time` must be `HH:MM`, each
+  day `mon` … `sun` or its full name, `days` not empty while `daily` is on,
+  and each `[needs_you.texts]` line at most 200 characters
+  (`NEEDS_YOU_TEXT_MAX`). A bad value refuses to start instead of failing
+  every tick.
+- Lines: the configured header (`{count}`), one `• <line>` per item, a
+  code-owned line per unreadable source, and the bare link
+  `NUCLEUS_PUBLIC_URL/needs-you` on its own line (none when unset).
+- Split like the ADR-036 reports: at most 1 500 characters per message, at
+  most 5 messages, the rest counted as "… and N more, see the dashboard"
+  in the last one, which also carries the link. Further messages start with
+  `[needs_you.texts] continued`.
+- The 1 500 limit is a hard bound: the header lines are cut at 200
+  characters, each item or warning line at 375 (`LINE_MAX`), and a link
+  over 500 characters is left out, so a first line always fits beside the
+  closing lines.
+- Queued to `outbound_queue` with target `dm` (operator-only in the target
+  policy; the bot's secret filter reads it), source `needs-you`, dedup key
+  `needs-you:daily:<date>:<part>`. All parts go in one `BEGIN IMMEDIATE`
+  transaction (`whatsapp_queue::enqueue_texts_once`), and none when a row
+  of that date exists already, so a retry never mixes two versions of the
+  list.
+- The reminders tick reads the time in `NUCLEUS_TZ`
+  (`reminders::store::nucleus_tz`, through `needs_you::daily_tick_at`).
+
+`nucleus needs-you list [--json]` prints the list and
+`nucleus needs-you preview` prints the day's message without queueing it.
+
+## ADR-038 notice removed
+
+`chores/skill-gap-learner/src/notice.rs`, its call at the end of the
+nightly `learn` run, `SkillLearnerTexts` and `[skill_learner] notify` are
+removed. The run only logs how many suggestions it filed. A `nucleus.toml`
+that still sets the old keys loads
+(`config::skill_learner_config_tests::the_removed_notice_keys_still_load`).
+
+## Integration with ADR-040 and ADR-042 (2026-11-11)
+
+The approval-request, knowledge-suggestion and agent-review slots read
+their stores (table above), each tested with its store
+(`needs_you::sources::connected_tests`). The automatic-edit digest of
+ADR-042 §6 is a new kind, `auto_edit` (`Kind::AutoEdit`,
+`Pending::AutoEdit`), instead of the nightly learner's own WhatsApp
+message: the operator gets one daily message, and the learner crate still
+queues no WhatsApp message (`the_learner_queues_no_whatsapp_message`).
+Each edit is listed for a day after it was applied, so the 09:00 message
+reports each edit once. The routes `/agents?knowledge=N`,
+`/agents?review=N` and `/agents?auto_edit=N` open the agents page, which
+lists all three; it does not read the parameter yet. ADR-045's slot is
+still `NotBuilt`.
+
+## Not done here
+
+- The reminders page does not yet scroll to `?reminder=N`; the link opens
+  the reminders page.
+- No end-to-end test runs the nightly `learn` run (it needs a review
+  session); `the_learner_queues_no_whatsapp_message` checks structurally
+  that no source file of the crate touches the outbound queue.
+- The approval, login, knowledge, review and job sources are `NotBuilt`
+  placeholders; their test checks that each is a named source reporting
+  nothing, and each kind's line is tested from a `Pending` fixture.
+
+## Review fixes (2026-11-11)
+
+The review of the first build found the session-question and plan lines
+listed while the item waited on the agent (M1), failed-fire lines that
+went stale or never appeared (M2), settings checked only at tick time,
+an unreadable source spending the day, a soft length limit, possible
+mixed parts on a retry, a legacy-DB rename and a silent cap in a read
+path, and tests that did not test their claim. Each is fixed above, with
+a regression test from the review's scenario; the dashboard page has a
+static-render test (`NeedsYouPage.test.tsx`, through `NeedsYouView`).
+- `TaskEvent.ts` was regenerated with this change: main's copy had drifted
+  from its Rust doc comment.

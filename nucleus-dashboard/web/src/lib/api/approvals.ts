@@ -29,7 +29,7 @@ export type ApprovalRequest = Omit<ApprovalRequestWire, "state" | "kind" | "rout
 };
 
 export type ApprovalList = { requests: ApprovalRequest[]; open: number };
-export type ApprovalDetail = { request: ApprovalRequest; events: ApprovalEvent[]; can_save_rule: boolean };
+export type ApprovalDetail = { request: ApprovalRequest; events: ApprovalEvent[]; can_save_rule: boolean; redacted: boolean };
 
 export const listApprovals = (all: boolean, signal?: AbortSignal) =>
   jsonGet<ApprovalList>(`/approvals/api/list${qs({ all })}`, signal);

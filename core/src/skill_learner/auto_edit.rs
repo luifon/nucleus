@@ -868,21 +868,5 @@ pub async fn digest(pool: &SqlitePool, mark: bool) -> Result<Option<(String, Vec
     Ok(Some((text, ids)))
 }
 
-/// The WhatsApp form of the digest (ADR-042 §6.4; delivered as its own
-/// message to the operator's DM): code-owned text with the edit ids and the
-/// revert command, no target names or model text.
-pub fn digest_notice(ids: &[i64]) -> Option<String> {
-    if ids.is_empty() {
-        return None;
-    }
-    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
-    Some(format!(
-        "Nucleus applied {} automatic edit(s) to skills or agent knowledge: {}. Undo one with `nucleus skills revert <id>`; \
-         `nucleus agents auto list` shows them.",
-        ids.len(),
-        list.join(", ")
-    ))
-}
-
 #[cfg(test)]
 mod tests;

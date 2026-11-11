@@ -2701,13 +2701,8 @@ async fn step_refinement(ctx: &Ctx, item: &Item) -> Result<()> {
             let thread = store::messages(&ctx.db, item.id).await?;
             // New operator messages, or a Nucleus note that asks the agent to
             // shorten a refused plan.
-            let pending = thread
-                .iter()
-                .filter(|m| m.pending_agent == 1 && matches!(m.author.as_str(), "operator" | "nucleus"))
-                .map(|m| m.id)
-                .max();
-            let answered_before = thread.iter().any(|m| m.author == "agent");
-            if pending.is_none() && answered_before {
+            let pending = store::pending_agent_message(&thread);
+            if store::refinement_waits_for_operator(&thread) {
                 return Ok(()); // waiting for the operator
             }
             let ev = store::event(&ctx.db, item.event_id).await?;

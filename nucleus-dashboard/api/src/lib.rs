@@ -254,6 +254,14 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         gate: operator_gate.clone(),
     });
     app = app.nest("/approvals/api", handlers::approvals::router(approvals_state));
+    // What needs you (ADR-046) — the code-built list of what waits on the
+    // operator, from every source's store. Read-only; always mounted (a
+    // missing store is an empty source).
+    let needs_you_state = Arc::new(handlers::needs_you::NeedsYouState {
+        workspace_root: workspace_root.clone(),
+        reminders: reminders_pool.clone(),
+    });
+    app = app.nest("/needs-you/api", handlers::needs_you::router(needs_you_state));
 
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.

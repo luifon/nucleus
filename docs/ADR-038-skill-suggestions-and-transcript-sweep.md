@@ -497,6 +497,12 @@ operator's own surface on the tailnet.
 
 ### WhatsApp notice
 
+**Removed by [[ADR-046]] (2026-11-11).** The nightly notice below, its
+`[skill_learner.texts]` and `[skill_learner] notify` are gone; pending
+suggestions are reported in ADR-046's daily "what needs you" message. A
+`nucleus.toml` that still sets those keys loads (serde ignores them). The
+text below records what the notice did.
+
 Once per nightly `learn` run, at its end, when its passes (sweep,
 backfill, candidate promotion, gap pass, curator) filed or revised
 suggestions that are still pending, one message is queued to the
