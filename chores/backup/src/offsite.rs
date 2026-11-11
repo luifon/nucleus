@@ -9,26 +9,42 @@
 //! 1. reads its configuration file, which must be owned by root or the
 //!    consumer user and not writable by anyone else, nor any directory
 //!    above it ([`load_config`]); the workspace's `nucleus.toml` and `.env`
-//!    are not read, so the workspace user cannot redirect the upload;
-//! 2. measures the source repositories (the bytes on disk; an upper bound of
-//!    what their off-site copies hold after retention). A missing source, or
-//!    a total above `limit_bytes`, stops the run before anything is
-//!    uploaded; a total at or above the warning level is reported;
+//!    are not read, so the workspace user cannot redirect the upload.
+//!    `restic_bin` must be an absolute path that only root can change;
+//! 2. checks each source repository without writing to it (restic
+//!    `--no-lock`, so no lock file ever lands in a source repository and
+//!    the ADR-039 backup is never blocked by this job): it exists, its
+//!    `config` id is the one recorded at the last good run, it lists at
+//!    least one snapshot, every snapshot file is readable, no snapshot is
+//!    dated in the future, and it did not lose the newest recorded snapshot
+//!    or more than half of the recorded ones ([`verify_source`]). Any of
+//!    these stops the run before anything is uploaded or pruned;
 //! 3. asks the broker for the bucket's key id and application key through
 //!    the value verb ([`BrokerKeys`]). A locked broker, an unreachable store
 //!    or a missing reference stops the run: there is no other source;
-//! 4. for each source repository: opens its off-site repository
-//!    (`<destination>/<name>`), creating it the first time with the source's
-//!    chunker parameters and password; `restic copy`; then forgets the
-//!    off-site snapshots whose source snapshot is gone and prunes, so the
-//!    copy keeps the source's retention;
-//! 5. writes the status file ([`nucleus_core::backup_offsite::Status`]):
+//! 4. reads the bucket's real usage from the provider with that key
+//!    ([`s3::bucket_usage`]: every object version, unfinished uploads),
+//!    opens each off-site repository (`<destination>/<name>`) and estimates
+//!    what the copy uploads (the source data of the snapshots it lacks). The
+//!    stored bytes plus the estimate above `limit_bytes` stop the run before
+//!    anything is uploaded; at or above the warning level it is reported;
+//! 5. for each source repository: creates the off-site repository the first
+//!    time (never again once it was created: the record in the state
+//!    directory turns a missing `config` into a failure), `restic copy
+//!    --no-lock`, then the off-site repository's own age-based retention
+//!    (`forget --keep-daily/weekly/monthly --prune`, repacking at most what
+//!    stays under the limit). The off-site retention never looks at what the
+//!    source still holds, so a source that loses snapshots cannot delete
+//!    them off-site;
+//! 6. writes the status file ([`nucleus_core::backup_offsite::Status`]):
 //!    code-owned fields only. Details (repository names, restic's stderr) go
 //!    to the journal.
 //!
 //! The key reaches restic only through the environment of its processes
-//! (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`); the restic passwords
-//! through `--password-file` / `--from-password-file`, read by restic.
+//! that talk to the bucket (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`),
+//! and the job's own usage requests only through their signature; the
+//! restic passwords through `--password-file` / `--from-password-file`, read
+//! by restic.
 //!
 //! `report` is the workspace side: it reads the status file (here or over
 //! SSH on the homelab) and applies it to `memory/backup_offsite.db`
@@ -37,13 +53,15 @@
 //! runs it.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use nucleus_core::backup_offsite::{Failure, KeyRefusal, SizeCheck, SizeLevel, Status, STATUS_VERSION};
 use nucleus_core::broker::secret::Secret;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+pub mod s3;
 
 pub const DEFAULT_CONFIG: &str = "/etc/nucleus-backup/offsite.toml";
 /// systemd's `StateDirectory=nucleus-backup-offsite`.
@@ -51,11 +69,18 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/nucleus-backup-offsite";
 pub const STATUS_FILE: &str = "status.json";
 const LOCK_FILE: &str = "run.lock";
 const CACHE_DIR: &str = "cache";
+/// Per-repository records: `<name>.source.json` (the accepted source) and
+/// `<name>.offsite.json` (the off-site repository was created).
+pub const RECORDS_DIR: &str = "repositories";
 /// 9 GB, below the provider's 10 GB free tier (decimal, as it bills).
 pub const DEFAULT_LIMIT_BYTES: u64 = 9_000_000_000;
 pub const DEFAULT_WARN_PERCENT: u8 = 80;
 pub const DEFAULT_KEY_ID_REFERENCE: &str = "backup-offsite-key-id";
 pub const DEFAULT_KEY_REFERENCE: &str = "backup-offsite-key";
+pub const DEFAULT_RESTIC: &str = "/usr/bin/restic";
+/// Bytes kept free of repacking for the index and snapshot files a prune
+/// and a copy write.
+const METADATA_RESERVE: u64 = 4_000_000;
 
 /// The homelab job's configuration file.
 #[derive(Debug, Clone, Deserialize)]
@@ -65,7 +90,8 @@ pub struct OffsiteConfig {
     /// `s3:https://<endpoint>/<bucket>[/<prefix>]`. Each source repository
     /// goes to `<destination>/<name>`.
     pub destination: String,
-    /// `s3.region` for restic, when the endpoint needs it.
+    /// `s3.region` for restic and the usage requests' signature (default
+    /// `us-east-1`).
     #[serde(default)]
     pub region: Option<String>,
     #[serde(default = "default_socket")]
@@ -76,25 +102,54 @@ pub struct OffsiteConfig {
     /// The broker's `[[value]]` reference of the application key.
     #[serde(default = "default_key_reference")]
     pub key_reference: String,
+    /// The limit of the bucket's usage (all versions, unfinished uploads)
+    /// plus one run's upload.
     #[serde(default = "default_limit")]
     pub limit_bytes: u64,
     /// The warning level, in percent of `limit_bytes`.
     #[serde(default = "default_warn_percent")]
     pub warn_percent: u8,
+    /// restic, as an absolute path that only root can change (it receives
+    /// the key).
     #[serde(default = "default_restic")]
-    pub restic_bin: String,
+    pub restic_bin: PathBuf,
     /// `PATH` for restic (its environment is cleared).
     #[serde(default = "default_path")]
     pub path_env: String,
-    /// Where the status file, the lock and restic's cache go. Default:
-    /// `$STATE_DIRECTORY` (systemd), else [`DEFAULT_STATE_DIR`].
+    /// Where the status file, the lock, the records and restic's cache go.
+    /// Default: `$STATE_DIRECTORY` (systemd), else [`DEFAULT_STATE_DIR`].
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
     /// `restic prune --max-unused` for the off-site repositories.
     #[serde(default = "default_max_unused")]
     pub prune_max_unused: String,
+    /// The off-site repositories' own retention.
+    #[serde(default)]
+    pub retention: Retention,
+    /// The listing page size of the usage requests (tests use a small one).
+    #[serde(default = "default_page")]
+    pub list_page_size: u32,
     #[serde(rename = "repository")]
     pub repositories: Vec<SourceRepo>,
+}
+
+/// The off-site retention: restic's `--keep-*`, by snapshot time, per host
+/// and paths. Independent of what the source still holds.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    #[serde(default = "default_keep_daily")]
+    pub keep_daily: u32,
+    #[serde(default = "default_keep_weekly")]
+    pub keep_weekly: u32,
+    #[serde(default = "default_keep_monthly")]
+    pub keep_monthly: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Retention { keep_daily: default_keep_daily(), keep_weekly: default_keep_weekly(), keep_monthly: default_keep_monthly() }
+    }
 }
 
 /// One source repository on the homelab.
@@ -126,14 +181,27 @@ fn default_limit() -> u64 {
 fn default_warn_percent() -> u8 {
     DEFAULT_WARN_PERCENT
 }
-fn default_restic() -> String {
-    "restic".into()
+fn default_restic() -> PathBuf {
+    PathBuf::from(DEFAULT_RESTIC)
 }
 fn default_path() -> String {
     "/usr/local/bin:/usr/bin:/bin".into()
 }
 fn default_max_unused() -> String {
-    "10%".into()
+    "5%".into()
+}
+fn default_page() -> u32 {
+    1000
+}
+// The ADR-039 repository's own defaults ([backup] keep_*).
+fn default_keep_daily() -> u32 {
+    7
+}
+fn default_keep_weekly() -> u32 {
+    4
+}
+fn default_keep_monthly() -> u32 {
+    12
 }
 
 fn plain(s: &str) -> bool {
@@ -152,6 +220,7 @@ impl OffsiteConfig {
         if !d.starts_with("s3:") || d.len() <= 3 || d.chars().any(char::is_whitespace) || d.ends_with('/') {
             bail!("destination must be `s3:<endpoint>/<bucket>` without spaces or a trailing `/`");
         }
+        s3::Endpoint::parse(d)?;
         if self.repositories.is_empty() {
             bail!("no [[repository]]");
         }
@@ -181,8 +250,18 @@ impl OffsiteConfig {
                 bail!("region may hold only letters, digits, '-', '_' and '.'");
             }
         }
-        if !self.prune_max_unused.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '%' | '.')) {
+        if self.prune_max_unused.is_empty() || !self.prune_max_unused.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '%' | '.')) {
             bail!("prune_max_unused is not a restic size or percentage");
+        }
+        if !self.restic_bin.is_absolute() {
+            bail!("restic_bin must be an absolute path");
+        }
+        let k = self.retention;
+        if k.keep_daily == 0 && k.keep_weekly == 0 && k.keep_monthly == 0 {
+            bail!("[retention] must keep something");
+        }
+        if self.list_page_size == 0 {
+            bail!("list_page_size must be above 0");
         }
         Ok(())
     }
@@ -193,6 +272,10 @@ impl OffsiteConfig {
 
     fn destination_of(&self, r: &SourceRepo) -> String {
         format!("{}/{}", self.destination, r.name)
+    }
+
+    fn region(&self) -> &str {
+        self.region.as_deref().unwrap_or("us-east-1")
     }
 }
 
@@ -238,6 +321,23 @@ pub struct BrokerKeys {
     pub key_reference: String,
 }
 
+/// A broker `value` response as this job reads it: a non-empty value, or a
+/// fixed refusal from its code. Logs only the reference and the code.
+fn value_of(reference: &str, resp: nucleus_core::broker::protocol::Response) -> std::result::Result<Secret, KeyRefusal> {
+    match resp.value {
+        Some(v) if resp.ok && !v.is_empty() => Ok(Secret::new(v)),
+        _ if resp.ok => {
+            tracing::warn!(reference, "offsite: the broker answered without a value");
+            Err(KeyRefusal::Missing)
+        }
+        _ => {
+            let code = resp.error.unwrap_or_default();
+            tracing::warn!(reference, code = %code, "offsite: the broker refused the value request");
+            Err(KeyRefusal::from_code(&code))
+        }
+    }
+}
+
 impl BrokerKeys {
     pub fn from_config(cfg: &OffsiteConfig) -> Self {
         Self { socket: cfg.broker_socket.clone(), id_reference: cfg.key_id_reference.clone(), key_reference: cfg.key_reference.clone() }
@@ -253,15 +353,7 @@ impl BrokerKeys {
             tracing::warn!("offsite: broker request: {e:#}");
             KeyRefusal::BrokerUnreachable
         })?;
-        match resp.value {
-            Some(v) if resp.ok && !v.is_empty() => Ok(Secret::new(v)),
-            Some(_) if resp.ok => Err(KeyRefusal::Missing),
-            _ => {
-                let code = resp.error.unwrap_or_default();
-                tracing::warn!(reference, code = %code, "offsite: the broker refused the value request");
-                Err(KeyRefusal::from_code(&code))
-            }
-        }
+        value_of(reference, resp)
     }
 }
 
@@ -296,7 +388,8 @@ pub fn dir_size(dir: &Path) -> Result<u64> {
 struct Restic<'a> {
     cfg: &'a OffsiteConfig,
     cache: PathBuf,
-    key: &'a StorageKey,
+    /// Only the processes that talk to the bucket get it.
+    key: Option<&'a StorageKey>,
 }
 
 struct Out {
@@ -305,44 +398,75 @@ struct Out {
     stderr: String,
 }
 
+impl Out {
+    fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
 impl Restic<'_> {
-    async fn run(&self, repo: &str, password_file: &Path, args: &[String]) -> Result<Out> {
+    /// restic against the bucket (`repo` is an off-site repository): the
+    /// key in its environment, the job's cache, `--retry-lock`.
+    async fn offsite(&self, repo: &str, password_file: &Path, args: &[String]) -> Result<Out> {
+        let key = self.key.context("no key for an off-site command")?;
+        let mut pre: Vec<String> = vec!["--repo".into(), repo.into(), "--password-file".into(), password_file.to_string_lossy().into_owned()];
+        pre.extend(["--cache-dir".into(), self.cache.to_string_lossy().into_owned(), "--retry-lock".into(), "10m".into()]);
+        pre.extend(["--option".into(), format!("s3.region={}", self.cfg.region())]);
+        self.exec(&pre, args, Some(key)).await
+    }
+
+    /// restic reading a source repository: no key, no cache, no lock (the
+    /// source is never written).
+    async fn source(&self, r: &SourceRepo, args: &[String]) -> Result<Out> {
+        let pre: Vec<String> = vec![
+            "--repo".into(),
+            r.path.to_string_lossy().into_owned(),
+            "--password-file".into(),
+            r.password_file.to_string_lossy().into_owned(),
+            "--no-lock".into(),
+            "--no-cache".into(),
+            "--quiet".into(),
+        ];
+        self.exec(&pre, args, None).await
+    }
+
+    async fn exec(&self, pre: &[String], args: &[String], key: Option<&StorageKey>) -> Result<Out> {
         let mut cmd = tokio::process::Command::new(&self.cfg.restic_bin);
-        cmd.env_clear()
-            .env("PATH", &self.cfg.path_env)
-            .env("HOME", self.cache.parent().unwrap_or(&self.cache))
-            .env("AWS_ACCESS_KEY_ID", self.key.id.expose())
-            .env("AWS_SECRET_ACCESS_KEY", self.key.secret.expose())
-            .arg("--repo")
-            .arg(repo)
-            .arg("--password-file")
-            .arg(password_file)
-            .arg("--cache-dir")
-            .arg(&self.cache)
-            .args(["--retry-lock", "10m"]);
-        if let Some(region) = &self.cfg.region {
-            cmd.arg("--option").arg(format!("s3.region={region}"));
+        cmd.env_clear().env("PATH", &self.cfg.path_env).env("HOME", self.cache.parent().unwrap_or(&self.cache));
+        if let Some(k) = key {
+            cmd.env("AWS_ACCESS_KEY_ID", k.id.expose()).env("AWS_SECRET_ACCESS_KEY", k.secret.expose());
         }
-        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-        let out = cmd.output().await.with_context(|| format!("starting {}", self.cfg.restic_bin))?;
+        cmd.args(pre).args(args).stdin(Stdio::null()).kill_on_drop(true);
+        let out = cmd.output().await.with_context(|| format!("starting {}", self.cfg.restic_bin.display()))?;
         Ok(Out {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
-}
 
-fn log_stderr(what: &str, name: &str, out: &Out) {
-    for line in out.stderr.lines().filter(|l| !l.trim().is_empty()).take(20) {
-        tracing::warn!(repository = name, "offsite {what}: restic: {line}");
+    /// restic's stderr to the journal, without the key (restic does not
+    /// print it; this keeps it so).
+    fn log_stderr(&self, what: &str, name: &str, out: &Out) {
+        for line in out.stderr.lines().filter(|l| !l.trim().is_empty()).take(20) {
+            let mut line = line.to_string();
+            if let Some(k) = self.key {
+                for s in [k.id.expose(), k.secret.expose()] {
+                    if !s.is_empty() {
+                        line = line.replace(s, "[key]");
+                    }
+                }
+            }
+            tracing::warn!(repository = name, "offsite {what}: restic: {line}");
+        }
     }
 }
 
 /// The parts of `restic snapshots --json` this job reads.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Snap {
     id: String,
+    time: DateTime<FixedOffset>,
     #[serde(default)]
     original: Option<String>,
 }
@@ -354,15 +478,224 @@ impl Snap {
     }
 }
 
-/// restic exit code for "the repository does not exist" (0.17 and later).
-const RESTIC_NO_REPOSITORY: i32 = 10;
-
-/// The off-site snapshots whose source snapshot is gone.
-fn to_forget(source: &[Snap], offsite: &[Snap]) -> Vec<String> {
-    let kept: BTreeSet<&str> = source.iter().map(Snap::origin).collect();
-    offsite.iter().filter(|s| !kept.contains(s.origin())).map(|s| s.id.clone()).collect()
+/// The parts of `restic cat config` this job reads.
+#[derive(Debug, Deserialize)]
+struct RepoConfig {
+    id: String,
 }
 
+/// restic exit code for "the repository does not exist" (0.17 and later).
+const RESTIC_NO_REPOSITORY: i32 = 10;
+/// restic exit code for a wrong password (0.17 and later).
+const RESTIC_WRONG_PASSWORD: i32 = 12;
+
+/// The accepted state of a source at the last good run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRecord {
+    /// The repository's `config` id: it changes when the repository is
+    /// re-initialised or replaced.
+    pub config_id: String,
+    /// The snapshot ids it listed.
+    pub snapshots: Vec<String>,
+    /// The newest of them (by time). A source's retention never forgets it.
+    pub newest: String,
+}
+
+/// The off-site repository was created (or found) with this `config` id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OffsiteRecord {
+    pub config_id: String,
+}
+
+fn record_path(state: &Path, name: &str, kind: &str) -> PathBuf {
+    state.join(RECORDS_DIR).join(format!("{name}.{kind}.json"))
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(Some(serde_json::from_str(&t).with_context(|| format!("{} is not valid", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn write_record<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path.parent().context("a record without a directory")?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Why a source is not accepted (journal only; the status counts them).
+#[derive(Debug, PartialEq, Eq)]
+enum SourceProblem {
+    Unreadable,
+    Replaced,
+    Empty,
+    FutureSnapshot,
+    LostNewest,
+    LostMany { lost: usize, of: usize },
+}
+
+/// A source that passed [`verify_source`].
+struct VerifiedSource {
+    record: SourceRecord,
+    snapshots: Vec<Snap>,
+}
+
+/// Check a source against its record, reading it without a lock. `Err` is a
+/// job error; `Ok(Err(_))` a source that must not be copied or pruned.
+async fn verify_source(restic: &Restic<'_>, r: &SourceRepo, record: Option<&SourceRecord>, now: DateTime<Utc>) -> Result<std::result::Result<VerifiedSource, SourceProblem>> {
+    let out = restic.source(r, &["cat".into(), "config".into()]).await?;
+    let config: RepoConfig = match (out.ok(), serde_json::from_str(&out.stdout)) {
+        (true, Ok(c)) => c,
+        _ => {
+            restic.log_stderr("source config", &r.name, &out);
+            return Ok(Err(SourceProblem::Unreadable));
+        }
+    };
+    let out = restic.source(r, &["snapshots".into(), "--json".into()]).await?;
+    // restic skips a snapshot file it cannot read with exit 0 and an
+    // `Ignoring "<id>"` line: any stderr output fails the source.
+    let snapshots: Vec<Snap> = match (out.ok() && out.stderr.trim().is_empty(), serde_json::from_str(&out.stdout)) {
+        (true, Ok(s)) => s,
+        _ => {
+            restic.log_stderr("source snapshots", &r.name, &out);
+            return Ok(Err(SourceProblem::Unreadable));
+        }
+    };
+    if let Some(rec) = record {
+        if rec.config_id != config.id {
+            return Ok(Err(SourceProblem::Replaced));
+        }
+    }
+    let Some(newest) = snapshots.iter().max_by_key(|s| s.time) else {
+        return Ok(Err(SourceProblem::Empty));
+    };
+    if newest.time.with_timezone(&Utc) > now + chrono::Duration::days(1) {
+        return Ok(Err(SourceProblem::FutureSnapshot));
+    }
+    let ids: BTreeSet<&str> = snapshots.iter().map(|s| s.id.as_str()).collect();
+    if let Some(rec) = record {
+        if !ids.contains(rec.newest.as_str()) {
+            return Ok(Err(SourceProblem::LostNewest));
+        }
+        let lost = rec.snapshots.iter().filter(|id| !ids.contains(id.as_str())).count();
+        if lost * 2 > rec.snapshots.len() {
+            return Ok(Err(SourceProblem::LostMany { lost, of: rec.snapshots.len() }));
+        }
+    }
+    let record = SourceRecord { config_id: config.id, snapshots: snapshots.iter().map(|s| s.id.clone()).collect(), newest: newest.id.clone() };
+    Ok(Ok(VerifiedSource { record, snapshots }))
+}
+
+/// One source repository's plan, made before anything is uploaded.
+struct Plan<'a> {
+    repo: &'a SourceRepo,
+    /// The off-site repository does not exist yet (and never did).
+    create: bool,
+    /// An upper bound of what its copy uploads.
+    upload: u64,
+}
+
+/// Why a repository's plan failed (counted into the status).
+enum PlanFailure {
+    Unreachable,
+    Init,
+    Source,
+}
+
+/// An upper bound of the copy's upload: the stored size of the source data
+/// of the snapshots the off-site repository lacks (deduplicated among them;
+/// blobs it already holds are counted again), plus a margin for pack
+/// headers, the index and the snapshot files.
+async fn upload_estimate(restic: &Restic<'_>, r: &SourceRepo, pending: &[&Snap]) -> Result<Option<u64>> {
+    if pending.is_empty() {
+        return Ok(Some(0));
+    }
+    #[derive(Deserialize)]
+    struct Stats {
+        total_size: u64,
+    }
+    let mut args: Vec<String> = vec!["stats".into(), "--mode".into(), "raw-data".into(), "--json".into(), "--".into()];
+    args.extend(pending.iter().map(|s| s.id.clone()));
+    let out = restic.source(r, &args).await?;
+    match (out.ok(), serde_json::from_str::<Stats>(&out.stdout)) {
+        (true, Ok(s)) => Ok(Some(s.total_size.saturating_add(s.total_size / 50).saturating_add(1_000_000))),
+        _ => {
+            restic.log_stderr("source stats", &r.name, &out);
+            Ok(None)
+        }
+    }
+}
+
+async fn plan_one<'a>(cfg: &OffsiteConfig, restic: &Restic<'_>, state: &Path, r: &'a SourceRepo, source: &VerifiedSource) -> Result<std::result::Result<Plan<'a>, PlanFailure>> {
+    let dest = cfg.destination_of(r);
+    let created: Option<OffsiteRecord> = read_record(&record_path(state, &r.name, "offsite"))?;
+    let probe = restic.offsite(&dest, &r.password_file, &["--no-lock".into(), "cat".into(), "config".into()]).await?;
+    let create = match probe.code {
+        Some(0) => {
+            let Ok(c) = serde_json::from_str::<RepoConfig>(&probe.stdout) else {
+                restic.log_stderr("open", &r.name, &probe);
+                return Ok(Err(PlanFailure::Init));
+            };
+            match &created {
+                Some(rec) if rec.config_id != c.id => {
+                    tracing::error!(repository = %r.name, "offsite: the off-site repository's config id changed since it was created; not touched");
+                    return Ok(Err(PlanFailure::Init));
+                }
+                Some(_) => {}
+                None => write_record(&record_path(state, &r.name, "offsite"), &OffsiteRecord { config_id: c.id })?,
+            }
+            false
+        }
+        Some(RESTIC_NO_REPOSITORY) if created.is_some() => {
+            // Created before, and its `config` is gone: an init would write a
+            // new config and key next to the old data.
+            tracing::error!(repository = %r.name, "offsite: the off-site repository was created before and its config is missing; not re-created");
+            return Ok(Err(PlanFailure::Init));
+        }
+        Some(RESTIC_NO_REPOSITORY) => true,
+        Some(RESTIC_WRONG_PASSWORD) => {
+            restic.log_stderr("open", &r.name, &probe);
+            return Ok(Err(PlanFailure::Init));
+        }
+        _ => {
+            restic.log_stderr("open", &r.name, &probe);
+            return Ok(Err(PlanFailure::Unreachable));
+        }
+    };
+    let have: BTreeSet<String> = if create {
+        BTreeSet::new()
+    } else {
+        // `--no-lock`: a listing needs no lock file in the bucket (the run
+        // lock keeps this job's own writes apart).
+        let out = restic.offsite(&dest, &r.password_file, &["--no-lock".into(), "snapshots".into(), "--json".into()]).await?;
+        match (out.ok(), serde_json::from_str::<Vec<Snap>>(&out.stdout)) {
+            (true, Ok(s)) => s.iter().map(|s| s.origin().to_string()).collect(),
+            _ => {
+                restic.log_stderr("off-site snapshots", &r.name, &out);
+                return Ok(Err(PlanFailure::Unreachable));
+            }
+        }
+    };
+    let pending: Vec<&Snap> = source.snapshots.iter().filter(|s| !have.contains(s.origin())).collect();
+    let Some(upload) = upload_estimate(restic, r, &pending).await? else {
+        return Ok(Err(PlanFailure::Source));
+    };
+    Ok(Ok(Plan { repo: r, create, upload }))
+}
+
+/// What happened to one repository in the upload phase.
 #[derive(Debug, PartialEq, Eq)]
 enum RepoResult {
     Done,
@@ -371,79 +704,73 @@ enum RepoResult {
     Retention,
 }
 
-async fn copy_one(cfg: &OffsiteConfig, restic: &Restic<'_>, r: &SourceRepo) -> Result<RepoResult> {
+/// Create (the first time) and copy one repository.
+async fn copy_one(cfg: &OffsiteConfig, restic: &Restic<'_>, state: &Path, plan: &Plan<'_>) -> Result<RepoResult> {
+    let r = plan.repo;
     let dest = cfg.destination_of(r);
-    let src = r.path.to_string_lossy().into_owned();
-    let pw = r.password_file.to_string_lossy().into_owned();
     let from = |extra: &[&str]| -> Vec<String> {
         let mut v: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-        v.extend(["--from-repo".into(), src.clone(), "--from-password-file".into(), pw.clone()]);
+        v.extend([
+            "--from-repo".into(),
+            r.path.to_string_lossy().into_owned(),
+            "--from-password-file".into(),
+            r.password_file.to_string_lossy().into_owned(),
+        ]);
         v
     };
 
-    // 1. Open the off-site repository, or create it the first time.
-    let probe = restic.run(&dest, &r.password_file, &["cat".into(), "config".into()]).await?;
-    match probe.code {
-        Some(0) => {}
-        Some(RESTIC_NO_REPOSITORY) => {
-            tracing::info!(repository = %r.name, "offsite: creating the off-site repository");
-            let out = restic.run(&dest, &r.password_file, &from(&["init", "--copy-chunker-params"])).await?;
-            if out.code != Some(0) {
-                log_stderr("init", &r.name, &out);
-                return Ok(RepoResult::Init);
-            }
-        }
-        _ => {
-            log_stderr("open", &r.name, &probe);
+    // 1. Create the off-site repository the first time, and record it.
+    if plan.create {
+        tracing::info!(repository = %r.name, "offsite: creating the off-site repository");
+        let out = restic.offsite(&dest, &r.password_file, &from(&["--no-lock", "init", "--copy-chunker-params"])).await?;
+        if !out.ok() {
+            restic.log_stderr("init", &r.name, &out);
             return Ok(RepoResult::Init);
         }
+        let probe = restic.offsite(&dest, &r.password_file, &["--no-lock".into(), "cat".into(), "config".into()]).await?;
+        let Ok(c) = serde_json::from_str::<RepoConfig>(&probe.stdout) else {
+            restic.log_stderr("open", &r.name, &probe);
+            return Ok(RepoResult::Init);
+        };
+        write_record(&record_path(state, &r.name, "offsite"), &OffsiteRecord { config_id: c.id })?;
     }
 
-    // 2. Copy the snapshots the off-site repository does not have.
-    let out = restic.run(&dest, &r.password_file, &from(&["copy", "--quiet"])).await?;
-    if out.code != Some(0) {
-        log_stderr("copy", &r.name, &out);
+    // 2. Copy the snapshots the off-site repository lacks. `--no-lock`: the
+    // source is read without a lock file (the job's own run lock keeps its
+    // off-site writes apart).
+    let out = restic.offsite(&dest, &r.password_file, &from(&["--no-lock", "copy", "--quiet"])).await?;
+    if !out.ok() || !out.stderr.trim().is_empty() {
+        restic.log_stderr("copy", &r.name, &out);
         return Ok(RepoResult::Copy);
     }
+    Ok(RepoResult::Done)
+}
 
-    // 3. Retention: forget the off-site snapshots whose source is gone.
-    let snaps = |out: &Out| -> Result<Vec<Snap>> {
-        if out.code != Some(0) {
-            bail!("restic snapshots exited with {:?}", out.code);
-        }
-        Ok(serde_json::from_str(&out.stdout)?)
-    };
-    let source_out = restic
-        .run(&src, &r.password_file, &["snapshots".into(), "--json".into(), "--no-lock".into()])
-        .await?;
-    let offsite_out = restic.run(&dest, &r.password_file, &["snapshots".into(), "--json".into()]).await?;
-    let (source, offsite) = match (snaps(&source_out), snaps(&offsite_out)) {
-        (Ok(s), Ok(o)) => (s, o),
-        (s, o) => {
-            tracing::warn!(repository = %r.name, "offsite retention: listing snapshots failed: {:?} / {:?}", s.err(), o.err());
-            log_stderr("snapshots", &r.name, &source_out);
-            log_stderr("snapshots", &r.name, &offsite_out);
-            return Ok(RepoResult::Retention);
-        }
-    };
-    if source.is_empty() {
-        // Never empty the off-site copy because the source shows nothing.
-        tracing::warn!(repository = %r.name, "offsite retention: the source has no snapshot; nothing forgotten");
-        return Ok(RepoResult::Done);
-    }
-    let forget = to_forget(&source, &offsite);
-    if forget.is_empty() {
-        return Ok(RepoResult::Done);
-    }
-    let mut args: Vec<String> =
-        vec!["forget".into(), "--quiet".into(), "--prune".into(), "--max-unused".into(), cfg.prune_max_unused.clone(), "--".into()];
-    args.extend(forget.iter().cloned());
-    let out = restic.run(&dest, &r.password_file, &args).await?;
-    if out.code != Some(0) {
-        log_stderr("forget", &r.name, &out);
+/// The off-site repository's own retention, repacking at most `room` bytes.
+async fn retain_one(cfg: &OffsiteConfig, restic: &Restic<'_>, r: &SourceRepo, room: u64) -> Result<RepoResult> {
+    let dest = cfg.destination_of(r);
+    let k = cfg.retention;
+    let args: Vec<String> = vec![
+        "forget".into(),
+        "--quiet".into(),
+        "--keep-daily".into(),
+        k.keep_daily.to_string(),
+        "--keep-weekly".into(),
+        k.keep_weekly.to_string(),
+        "--keep-monthly".into(),
+        k.keep_monthly.to_string(),
+        "--prune".into(),
+        "--max-unused".into(),
+        cfg.prune_max_unused.clone(),
+        "--max-repack-size".into(),
+        room.to_string(),
+    ];
+    let out = restic.offsite(&dest, &r.password_file, &args).await?;
+    if !out.ok() {
+        restic.log_stderr("forget", &r.name, &out);
         return Ok(RepoResult::Retention);
     }
-    tracing::info!(repository = %r.name, forgotten = forget.len(), "offsite: retention applied");
+    tracing::info!(repository = %r.name, repack_limit = room, "offsite: retention applied");
     Ok(RepoResult::Done)
 }
 
@@ -461,49 +788,75 @@ pub async fn run_with(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, s
     };
     if let Err(e) = steps(cfg, keys, state, &mut st).await {
         tracing::error!("offsite: internal error: {e:#}");
-        st.failures.push(Failure::Internal);
+        if !st.failures.contains(&Failure::Internal) {
+            st.failures.push(Failure::Internal);
+        }
     }
     st.finished_at = Utc::now().to_rfc3339();
     st
 }
 
-async fn steps(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, st: &mut Status) -> Result<()> {
-    // 1. The sources and their size.
-    let mut total = 0u64;
-    let mut missing = 0u32;
-    for r in &cfg.repositories {
-        // A restic repository has a `config` file; an unmounted disk leaves
-        // an empty mount point.
-        if !r.path.join("config").is_file() {
-            tracing::warn!(repository = %r.name, "offsite: the source repository is missing");
-            missing += 1;
-            continue;
+/// The bucket's usage (`None` when the provider could not be read).
+async fn bucket_total(cfg: &OffsiteConfig, key: &StorageKey) -> Result<Option<u64>> {
+    let endpoint = s3::Endpoint::parse(&cfg.destination)?;
+    let creds = s3::Credentials { id: key.id.expose(), secret: key.secret.expose(), region: cfg.region() };
+    Ok(match s3::bucket_usage(&endpoint, &creds, cfg.list_page_size).await {
+        Ok(u) => {
+            tracing::info!(versions = u.versions, uploads = u.uploads, "offsite: bucket usage");
+            Some(u.total())
         }
-        match dir_size(&r.path) {
-            Ok(n) => total += n,
-            Err(e) => {
-                tracing::warn!(repository = %r.name, "offsite: measuring the source: {e:#}");
-                missing += 1;
+        Err(e) => {
+            tracing::error!("offsite: reading the bucket's usage: {e:#}");
+            None
+        }
+    })
+}
+
+async fn steps(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, st: &mut Status) -> Result<()> {
+    // 0. restic receives the key: only root may be able to change it.
+    if let Err(e) = nucleus_core::broker::allowlist::check_protected_path(&cfg.restic_bin, &[0]) {
+        tracing::error!("offsite: restic_bin {} is not protected: {e:#}", cfg.restic_bin.display());
+        st.failures.push(Failure::Config);
+        return Ok(());
+    }
+
+    // 1. The sources exist (an unmounted disk leaves an empty mount point).
+    let missing = cfg.repositories.iter().filter(|r| !r.path.join("config").is_file()).inspect(|r| tracing::warn!(repository = %r.name, "offsite: the source repository is missing")).count();
+    if missing > 0 {
+        st.failures.push(Failure::SourceMissing { count: missing as u32 });
+        return Ok(());
+    }
+
+    // 2. Each source is the one accepted before, readable and complete,
+    // read without a lock and without the key.
+    let cache = state.join(CACHE_DIR);
+    std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+    let reader = Restic { cfg, cache: cache.clone(), key: None };
+    let now = Utc::now();
+    let mut verified = Vec::new();
+    let mut changed = 0u32;
+    for r in &cfg.repositories {
+        let record: Option<SourceRecord> = read_record(&record_path(state, &r.name, "source"))?;
+        match verify_source(&reader, r, record.as_ref(), now).await? {
+            Ok(v) => verified.push((r, v)),
+            Err(problem) => {
+                tracing::error!(repository = %r.name, ?problem, "offsite: the source is not the one accepted before; nothing uploaded or pruned");
+                changed += 1;
             }
         }
     }
-    if missing > 0 {
-        st.failures.push(Failure::SourceMissing { count: missing });
+    if changed > 0 {
+        st.failures.push(Failure::SourceChanged { count: changed });
         return Ok(());
     }
-    let size = SizeCheck { total_bytes: total, limit_bytes: cfg.limit_bytes, warn_bytes: cfg.warn_bytes() };
-    st.size = Some(size);
-    match size.level() {
-        SizeLevel::Over => {
-            tracing::error!(total, limit = cfg.limit_bytes, "offsite: the sources pass the limit; nothing uploaded");
-            st.failures.push(Failure::SizeLimit);
-            return Ok(());
-        }
-        SizeLevel::Warn => tracing::warn!(total, limit = cfg.limit_bytes, "offsite: the sources are near the limit"),
-        SizeLevel::Below => {}
+    // Each source as seen now is the one the next run compares with, even
+    // when this run stops later (a week without a copy must not make the
+    // source's own retention look like a loss).
+    for (r, v) in &verified {
+        write_record(&record_path(state, &r.name, "source"), &v.record)?;
     }
 
-    // 2. The key, only through the broker.
+    // 3. The key, only through the broker.
     let key = match keys.key().await {
         Ok(k) => k,
         Err(reason) => {
@@ -512,18 +865,78 @@ async fn steps(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, st: &mut
             return Ok(());
         }
     };
+    let restic = Restic { cfg, cache, key: Some(&key) };
 
-    // 3. Each repository.
-    let cache = state.join(CACHE_DIR);
-    std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
-    let restic = Restic { cfg, cache, key: &key };
-    let (mut init, mut copy, mut retention) = (0u32, 0u32, 0u32);
-    for r in &cfg.repositories {
-        match copy_one(cfg, &restic, r).await? {
-            RepoResult::Done => st.copied += 1,
-            RepoResult::Init => init += 1,
-            RepoResult::Copy => copy += 1,
-            RepoResult::Retention => retention += 1,
+    // 4. What the bucket holds, and what each copy would add.
+    let Some(stored) = bucket_total(cfg, &key).await? else {
+        st.failures.push(Failure::Unreachable);
+        return Ok(());
+    };
+    let mut plans = Vec::new();
+    let (mut unreachable, mut init, mut source) = (0u32, 0u32, 0u32);
+    for (r, v) in &verified {
+        match plan_one(cfg, &restic, state, r, v).await? {
+            Ok(p) => plans.push(p),
+            Err(PlanFailure::Unreachable) => unreachable += 1,
+            Err(PlanFailure::Init) => init += 1,
+            Err(PlanFailure::Source) => source += 1,
+        }
+    }
+    if unreachable > 0 {
+        st.failures.push(Failure::Unreachable);
+    }
+    if init > 0 {
+        st.failures.push(Failure::Init { count: init });
+    }
+    if source > 0 {
+        st.failures.push(Failure::SourceChanged { count: source });
+    }
+    if !st.failures.is_empty() {
+        // Without every repository's estimate the upload has no bound.
+        return Ok(());
+    }
+    let upload = plans.iter().fold(0u64, |a, p| a.saturating_add(p.upload));
+    let size = SizeCheck { stored_bytes: stored, upload_bytes: upload, total_bytes: stored.saturating_add(upload), limit_bytes: cfg.limit_bytes, warn_bytes: cfg.warn_bytes() };
+    st.size = Some(size);
+    match size.level() {
+        SizeLevel::Over => {
+            tracing::error!(stored, upload, limit = cfg.limit_bytes, "offsite: the bucket's usage plus the upload passes the limit; nothing uploaded");
+            st.failures.push(Failure::SizeLimit);
+            return Ok(());
+        }
+        SizeLevel::Warn => tracing::warn!(stored, upload, limit = cfg.limit_bytes, "offsite: the bucket is near the limit"),
+        SizeLevel::Below => {}
+    }
+
+    // 5. Each repository: create, copy, retention. A job error in one
+    // repository is counted and the others go on.
+    let (mut copy, mut retention, mut internal) = (0u32, 0u32, false);
+    for (i, plan) in plans.iter().enumerate() {
+        let later: u64 = plans[i + 1..].iter().fold(0u64, |a, p| a.saturating_add(p.upload));
+        let result = match copy_one(cfg, &restic, state, plan).await {
+            Ok(RepoResult::Done) => {
+                // What a prune may repack: the room left under the limit
+                // after the bucket's present usage and the later copies.
+                match bucket_total(cfg, &key).await {
+                    Ok(Some(now)) => {
+                        let room = cfg.limit_bytes.saturating_sub(now).saturating_sub(later).saturating_sub(METADATA_RESERVE);
+                        retain_one(cfg, &restic, plan.repo, room).await
+                    }
+                    Ok(None) => Ok(RepoResult::Retention),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        };
+        match result {
+            Ok(RepoResult::Done) => st.copied += 1,
+            Ok(RepoResult::Init) => init += 1,
+            Ok(RepoResult::Copy) => copy += 1,
+            Ok(RepoResult::Retention) => retention += 1,
+            Err(e) => {
+                tracing::error!(repository = %plan.repo.name, "offsite: internal error: {e:#}");
+                internal = true;
+            }
         }
     }
     if init > 0 {
@@ -534,6 +947,9 @@ async fn steps(cfg: &OffsiteConfig, keys: &dyn KeySource, state: &Path, st: &mut
     }
     if retention > 0 {
         st.failures.push(Failure::Retention { count: retention });
+    }
+    if internal {
+        st.failures.push(Failure::Internal);
     }
     Ok(())
 }
@@ -568,15 +984,25 @@ fn lock(state: &Path) -> Result<Option<std::fs::File>> {
 /// `nucleus backup offsite run`: the homelab job. Exits non-zero when the
 /// run failed, so systemd shows it.
 pub async fn run_job(config: &Path) -> Result<()> {
+    run_job_with(config, None, &|cfg| Box::new(BrokerKeys::from_config(cfg))).await.map(|_| ())
+}
+
+/// [`run_job`] with the state directory (when the configuration gives
+/// none) and the key source chosen by the caller (tests).
+async fn run_job_with(config: &Path, default_state: Option<&Path>, keys: &(dyn Fn(&OffsiteConfig) -> Box<dyn KeySource> + Sync)) -> Result<Status> {
     let started = Utc::now();
     let cfg = load_config(config);
-    let state = state_dir(cfg.as_ref().ok());
+    let state = match (cfg.as_ref().ok().and_then(|c| c.state_dir.clone()), default_state) {
+        (Some(d), _) => d,
+        (None, Some(d)) => d.to_path_buf(),
+        (None, None) => state_dir(None),
+    };
     let Some(_lock) = lock(&state)? else {
         // The running job writes its own status; this one writes none.
         bail!("another off-site run holds {}", state.join(LOCK_FILE).display());
     };
     let st = match &cfg {
-        Ok(cfg) => run_with(cfg, &BrokerKeys::from_config(cfg), &state, started).await,
+        Ok(cfg) => run_with(cfg, keys(cfg).as_ref(), &state, started).await,
         Err(e) => {
             tracing::error!("offsite: configuration: {e:#}");
             Status {
@@ -600,7 +1026,7 @@ pub async fn run_job(config: &Path) -> Result<()> {
         size.as_deref().unwrap_or("not measured"),
         if st.ok() { String::new() } else { format!(" — {}", st.reason()) }
     );
-    if st.ok() { Ok(()) } else { bail!("off-site backup failed: {}", st.reason()) }
+    if st.ok() { Ok(st) } else { bail!("off-site backup failed: {}", st.reason()) }
 }
 
 /// Where the workspace side reads the status file.

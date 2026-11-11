@@ -246,11 +246,23 @@ repositories.
    runs from a systemd timer on the homelab. For each repository listed in
    its configuration file it runs `restic copy` into its own repository
    under the bucket (a path prefix per source repository), creating it the
-   first time with the source's chunker parameters. After a successful copy
-   the off-site repository forgets the snapshots that the source repository
-   no longer has and prunes, so the off-site copy keeps the source's
-   retention (ADR-039 above for this repository, the homelab's own policy
-   for the other) and does not grow without limit.
+   first time with the source's chunker parameters. The sources are read
+   without a lock (`--no-lock`), so the job never writes into a source
+   repository and cannot block the backup that writes it; the timer runs
+   outside the ADR-039 backup's window. After a successful copy the
+   off-site repository applies its own age-based retention (`forget
+   --keep-daily/weekly/monthly --prune`, by default the ADR-039 policy
+   above) and does not grow without limit. It never mirrors what a source
+   still holds: the off-site copy must survive a source that was lost,
+   replaced or damaged.
+
+   **A changed source stops the run.** The job records each source's
+   repository id and snapshot list at every run. A source that was
+   re-initialised or replaced (another id), lists no snapshot, has an
+   unreadable snapshot file, a snapshot dated in the future, or lost its
+   newest recorded snapshot or more than half of the recorded ones, stops
+   the run before anything is uploaded or pruned, with a failed run and an
+   alert, until the operator checks it and accepts it.
 3. **Encrypted before upload.** restic encrypts the data before it leaves
    the homelab, so the provider stores only ciphertext. Each off-site
    repository uses the password of its source repository.
@@ -259,7 +271,8 @@ repositories.
    is a registered consumer of the broker's value verb (ADR-045 §3): a
    root-owned executable running as the reference's consumer OS user, never
    the workspace user. It fetches the key at the start of each run, passes
-   it only in the environment of its restic processes, and fails closed when
+   it only in the environment of the restic processes that reach the bucket
+   (and signs its own usage requests with it), and fails closed when
    the broker is locked, the store is unreachable or the key is missing: no
    upload happens without the key, and nothing falls back to another source.
 5. **The restic passwords do not move.** They stay where the Password
@@ -269,12 +282,16 @@ repositories.
    are recovery material: a restore may be needed when the secret store is
    unavailable, so they do not depend on the broker (ADR-045 §1). The job
    names the password files in its configuration; restic reads them.
-6. **Size limit.** Before uploading, the job adds up the bytes of the
-   source repositories (an upper bound of what the off-site copy holds after
-   its retention and prune). Above the configured limit (default 9 GB,
-   below the 10 GB free tier) it uploads nothing and the run fails. Above
-   the warning level (default 80 % of the limit) it uploads and raises a
-   warning, so the operator acts before the limit is reached.
+6. **Size limit.** Before uploading, the job reads what the bucket holds
+   from the provider's API with the same key (every version of every
+   object, so unused restic data and hidden versions count, and the parts of
+   unfinished uploads) and adds an upper bound of the run's upload (the
+   source data of the snapshots to copy). Above the configured limit
+   (default 9 GB, below the 10 GB free tier) it uploads nothing and the run
+   fails. Above the warning level (default 80 % of the limit) it uploads and
+   raises a warning, so the operator acts before the limit is reached. A
+   prune repacks at most what stays under the limit. The bucket's lifecycle
+   keeps only the latest version of each object.
 7. **Failures reach the operator twice.** The job runs as the consumer
    user and does not write the workspace's stores. It writes a code-owned
    status file (failure kinds, counts, sizes; no paths, names or command
@@ -337,8 +354,10 @@ repositories.
 - The application key is absent from `.env`, from tracked files and from
   logs; a locked broker makes the upload fail with an item and an alert, and
   nothing is uploaded.
-- A source repository whose size passes the limit makes the run fail
+- A source repository that is re-initialised, emptied or damaged makes the
+  run fail without a change to the bucket, and the off-site snapshots stay.
+- A bucket whose stored bytes plus the upload pass the limit makes the run fail
   without an upload; one above the warning level uploads and warns.
-- A snapshot forgotten in the source repository is forgotten in the
-  off-site copy after the next run.
+- A snapshot forgotten in the source repository stays off-site until the
+  off-site retention's own policy drops it by age.
 - The off-site usage reported by the provider stays under 10 GB.

@@ -17,15 +17,28 @@ destination = "s3:https://s3.<region>.example.com/<bucket>"
 # key_id_reference = "backup-offsite-key-id"
 # key_reference = "backup-offsite-key"
 
-# Stop uploading above this (bytes of the source repositories together);
-# warn from warn_percent of it. The provider's free tier is 10 GB.
+# The limit applies to what the bucket holds, read from the provider with the
+# key (every version of every object, unused restic data, unfinished
+# multipart uploads), plus an upper bound of this run's upload. Above it,
+# nothing is uploaded; from warn_percent of it, a warning. The provider's
+# free tier is 10 GB. The key needs list permission on the whole bucket
+# (object versions and multipart uploads).
 limit_bytes = 9000000000
 warn_percent = 80
 
-# restic_bin = "restic"
+# An absolute path that only root can change (it receives the key).
+# restic_bin = "/usr/bin/restic"
 # path_env = "/usr/local/bin:/usr/bin:/bin"
 # state_dir = "/var/lib/nucleus-backup-offsite"   # default: systemd's StateDirectory
-# prune_max_unused = "10%"
+# prune_max_unused = "5%"
+
+# The off-site repositories' own retention, by snapshot time (restic
+# --keep-*). It never follows what a source still holds: a source that loses
+# snapshots cannot delete them off-site.
+# [retention]
+# keep_daily = 7
+# keep_weekly = 4
+# keep_monthly = 12
 
 # One entry per restic repository on the homelab. The off-site copy uses the
 # same password, read by restic from password_file.

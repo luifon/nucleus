@@ -81,18 +81,26 @@ impl KeyRefusal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Failure {
-    /// The configuration file is missing, unprotected or invalid.
+    /// The configuration file is missing, unprotected or invalid, or
+    /// `restic_bin` is not a protected absolute path.
     Config,
-    /// Another run holds the lock.
-    Busy,
     /// The storage key could not be obtained; nothing was uploaded.
     KeyUnavailable { reason: KeyRefusal },
     /// Source repositories that do not exist or could not be measured.
     SourceMissing { count: u32 },
-    /// The source repositories together pass the limit; nothing was
-    /// uploaded.
+    /// Source repositories that were replaced or re-initialised, are empty,
+    /// lost snapshots since the last good run, or hold unreadable or
+    /// future-dated snapshots. Nothing was uploaded or pruned.
+    SourceChanged { count: u32 },
+    /// The bucket could not be reached, or it refused the key (the usage
+    /// listing or an off-site repository's check). Nothing was uploaded.
+    Unreachable,
+    /// The bucket's stored bytes plus the upload would pass the limit;
+    /// nothing was uploaded.
     SizeLimit,
-    /// Off-site repositories that could not be checked or created.
+    /// Off-site repositories that could not be opened (wrong password, a
+    /// missing or replaced `config` of a repository created before) or
+    /// created.
     Init { count: u32 },
     /// Repositories whose `restic copy` failed.
     Copy { count: u32 },
@@ -106,10 +114,14 @@ impl Failure {
     pub fn text(&self) -> String {
         match self {
             Failure::Config => "the off-site configuration is invalid".into(),
-            Failure::Busy => "another off-site run was still running".into(),
             Failure::KeyUnavailable { reason } => format!("no storage key: {}", reason.text()),
             Failure::SourceMissing { count } => format!("{count} source repositor{} missing", if *count == 1 { "y is" } else { "ies are" }),
-            Failure::SizeLimit => "the repositories together pass the size limit".into(),
+            Failure::SourceChanged { count } => format!(
+                "{count} source repositor{} replaced or emptied, or lost or damaged snapshots; nothing was uploaded or pruned. Check the source, then accept it as the notes describe",
+                if *count == 1 { "y was" } else { "ies were" }
+            ),
+            Failure::Unreachable => "the bucket could not be reached or refused the key".into(),
+            Failure::SizeLimit => "the bucket's usage plus this upload would pass the size limit".into(),
             Failure::Init { count } => format!("{count} off-site repositor{} could not be opened or created", if *count == 1 { "y" } else { "ies" }),
             Failure::Copy { count } => format!("restic copy failed for {count} repositor{}", if *count == 1 { "y" } else { "ies" }),
             Failure::Retention { count } => format!("the off-site retention failed for {count} repositor{}", if *count == 1 { "y" } else { "ies" }),
@@ -119,15 +131,30 @@ impl Failure {
 
     /// True when the failure stopped the run before anything was uploaded.
     pub fn blocks_upload(&self) -> bool {
-        matches!(self, Failure::Config | Failure::Busy | Failure::KeyUnavailable { .. } | Failure::SizeLimit | Failure::SourceMissing { .. })
+        matches!(
+            self,
+            Failure::Config
+                | Failure::KeyUnavailable { .. }
+                | Failure::SizeLimit
+                | Failure::SourceMissing { .. }
+                | Failure::SourceChanged { .. }
+                | Failure::Unreachable
+        )
     }
 }
 
-/// The size check of one run.
+/// The size check of one run, before anything is uploaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SizeCheck {
-    /// Bytes of the source repositories together.
+    /// What the bucket holds, read from the provider: every stored version
+    /// of every object (unused restic data included) and the parts of
+    /// unfinished multipart uploads.
+    pub stored_bytes: u64,
+    /// An upper bound of what this run uploads (the source data of the
+    /// snapshots to copy, plus a margin).
+    pub upload_bytes: u64,
+    /// `stored_bytes + upload_bytes`: what the limit applies to.
     pub total_bytes: u64,
     /// The configured limit.
     pub limit_bytes: u64,
@@ -287,10 +314,12 @@ fn failed_alert(status: &Status) -> String {
 
 fn size_alert(size: &SizeCheck) -> String {
     format!(
-        "⚠️ The off-site backup copy is at {}% of its size limit ({} of {}). Decide which repositories go off-site, or raise the limit, before it is reached.",
+        "⚠️ The off-site backup bucket is at {}% of its size limit ({} of {}: {} stored, up to {} to upload). Decide which repositories go off-site, or raise the limit, before it is reached.",
         size.percent(),
         bytes(size.total_bytes),
-        bytes(size.limit_bytes)
+        bytes(size.limit_bytes),
+        bytes(size.stored_bytes),
+        bytes(size.upload_bytes)
     )
 }
 
@@ -482,7 +511,7 @@ mod tests {
         assert_eq!(open_items(tmp.path()).await.unwrap()[0].problem, Problem::Failed { runs: 2 });
 
         // A good run closes it and sends one recovery note.
-        let ok = status("2026-11-13T03:30:00+00:00", vec![], Some(SizeCheck { total_bytes: 1, limit_bytes: 100, warn_bytes: 80 }));
+        let ok = status("2026-11-13T03:30:00+00:00", vec![], Some(SizeCheck { stored_bytes: 1, upload_bytes: 0, total_bytes: 1, limit_bytes: 100, warn_bytes: 80 }));
         let c = observe(&pool, Some(&ok), t("2026-11-13T04:00:00Z"), day()).await.unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].text, RECOVERED_TEXT);
@@ -495,10 +524,10 @@ mod tests {
     async fn a_size_near_the_limit_warns_once_until_it_drops() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = open(tmp.path()).await.unwrap();
-        let warn = SizeCheck { total_bytes: 8_000_000_000, limit_bytes: 9_000_000_000, warn_bytes: 7_200_000_000 };
+        let warn = SizeCheck { stored_bytes: 7_000_000_000, upload_bytes: 1_000_000_000, total_bytes: 8_000_000_000, limit_bytes: 9_000_000_000, warn_bytes: 7_200_000_000 };
         let a = observe(&pool, Some(&status("2026-11-11T03:30:00+00:00", vec![], Some(warn))), t("2026-11-11T04:00:00Z"), day()).await.unwrap();
         assert_eq!(a.len(), 1);
-        assert!(a[0].text.contains("88% of its size limit (8.0 GB of 9.0 GB)"), "{}", a[0].text);
+        assert!(a[0].text.contains("88% of its size limit (8.0 GB of 9.0 GB: 7.0 GB stored, up to 1.0 GB to upload)"), "{}", a[0].text);
         let b = observe(&pool, Some(&status("2026-11-12T03:30:00+00:00", vec![], Some(warn))), t("2026-11-12T04:00:00Z"), day()).await.unwrap();
         assert_eq!(b, a, "one alert per warning period");
         assert_eq!(open_items(tmp.path()).await.unwrap()[0].problem, Problem::NearLimit { percent: 88 });
@@ -535,6 +564,21 @@ mod tests {
         assert!(open_items(tmp.path()).await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_changed_source_or_an_unreachable_bucket_says_nothing_was_uploaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open(tmp.path()).await.unwrap();
+        let s = status("2026-11-11T03:30:00+00:00", vec![Failure::SourceChanged { count: 1 }], None);
+        let a = observe(&pool, Some(&s), t("2026-11-11T04:00:00Z"), day()).await.unwrap();
+        assert!(a[0].text.contains("1 source repository was replaced or emptied, or lost or damaged snapshots"), "{}", a[0].text);
+        assert!(a[0].text.contains("nothing was uploaded or pruned") && a[0].text.contains("Nothing was uploaded."));
+        assert!(Failure::Unreachable.blocks_upload() && Failure::SourceChanged { count: 2 }.blocks_upload());
+        assert!(!Failure::Copy { count: 1 }.blocks_upload());
+        assert_eq!(Failure::SourceChanged { count: 2 }.text().split(';').next().unwrap(), "2 source repositories were replaced or emptied, or lost or damaged snapshots");
+        let text = serde_json::to_string(&status("2026-11-12T03:30:00+00:00", vec![Failure::Unreachable], None)).unwrap();
+        assert!(text.contains(r#"{"kind":"unreachable"}"#), "{text}");
+    }
+
     #[test]
     fn the_status_parser_refuses_unknown_fields_and_versions() {
         let s = status("2026-11-11T03:30:00+00:00", vec![Failure::Init { count: 2 }], None);
@@ -543,6 +587,7 @@ mod tests {
         assert!(Status::parse(&text.replace("\"version\":1", "\"version\":2")).is_err());
         assert!(Status::parse(&text.replace("\"copied\":0", "\"copied\":0,\"note\":\"x\"")).is_err());
         assert!(Status::parse(&text.replace("init", "something_else")).is_err());
+        assert!(Status::parse(&text.replace("\"init\"", "\"busy\"")).is_err(), "the removed kind is refused");
         assert!(Status::parse(&text.replace("2026-11-11T03:30:00+00:00", "yesterday")).is_err());
     }
 }

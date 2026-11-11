@@ -23,9 +23,18 @@
 # backup-offsite-key-id and backup-offsite-key) with this user's uid as
 # consumer_uid and /usr/local/libexec/nucleus/nucleus as the consumer.
 #
-# The state directory (status file, lock, restic cache) is
+# Every source repository is read with restic --no-lock: the job never
+# writes a lock file (or anything else) into a source, so a run as root
+# cannot leave a root-only 0400 lock that blocks the Mac's SFTP backup.
+#
+# TimeoutStartSec ends a hung run (restic's backend retries and
+# --retry-lock can otherwise hold a oneshot unit for hours); with the timer
+# at 00:30 (+15 min) it ends before 04:45, ahead of the ADR-039 backup.
+#
+# The state directory (status file, lock, records, restic cache) is
 # /var/lib/nucleus-backup-offsite, readable by others so the workspace side
-# can read status.json; it holds no key and no password.
+# can read status.json; it holds no key and no password. The per-repository
+# records (repositories/, 0700) hold only repository and snapshot ids.
 #
 # PATH is set explicitly (CLAUDE.md Rule 5 applies to systemd too); the job
 # clears restic's environment and passes it config's path_env.
@@ -37,6 +46,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=4h
 User=__CONSUMER_USER__
 ExecStart=/usr/local/libexec/nucleus/nucleus backup offsite run --config /etc/nucleus-backup/offsite.toml
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
