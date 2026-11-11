@@ -22,6 +22,7 @@ import fs from "node:fs";
 import { loadConfig, normalizeSenderId, type Config } from "./config.js";
 import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction_lock.js";
 import { ChatEngine } from "./chat_engine.js";
+import { exitWhileGateClosed } from "./restore_gate.js";
 import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
@@ -361,6 +362,9 @@ async function main() {
   const workspaceRoot =
     process.env.NUCLEUS_WORKSPACE_ROOT ??
     path.resolve(import.meta.dirname, "..", "..", "..");
+  // ADR-043/047: no start while a restore holds the databases or after the
+  // control plane moved to another machine.
+  exitWhileGateClosed(workspaceRoot, "bot");
   const config = loadConfig(workspaceRoot, discover);
   baileysLogger = makeBaileysLogger(path.join(path.dirname(config.dbPath), "whatsapp-baileys.log"));
   supervisor = new ConnectionSupervisor(config.breaker);

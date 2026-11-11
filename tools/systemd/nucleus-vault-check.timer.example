@@ -1,0 +1,22 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus weekly vault check (ADR-035)
+#
+# ADR-035: the weekly vault check. The service manager wakes it hourly; the
+# command itself decides whether the [vault_check] cron in nucleus.toml
+# (default Sunday 20:00) is due, so the schedule is a nucleus.toml setting and
+# a missed slot runs at the next wake. Deterministic: no claude session, so no
+# NUCLEUS_CLAUDE_BIN.
+#
+# Starts nucleus-vault-check.service; enable the timer, not the service.
+
+[Unit]
+Description=Start: Nucleus weekly vault check (ADR-035)
+
+[Timer]
+OnBootSec=3600s
+OnUnitActiveSec=3600s
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -22,6 +22,11 @@
 # live lock is left: a lock whose pid is dead, or that is older than
 # COMPACTION_MAX_AGE_SECS, is stale and ignored. It waits at most that long.
 #
+# On Linux (ADR-047: the homelab runs the bots as systemd user units
+# generated from tools/jobs.toml) the same targets are restarted with
+# `systemctl --user restart nucleus-<service>` (the label dev.nucleus.<service>
+# maps to that unit; nucleus-dashboard stays nucleus-dashboard).
+#
 # Usage:  ./tools/restart-bots.sh [--dry-run] [--force]
 #   --dry-run  print what would happen, change nothing
 #   --force    restart even when a delivery queue is mid-drain or a bot is
@@ -36,6 +41,15 @@ if [ -f .env ]; then set -a; . ./.env; set +a; fi
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 DOMAIN="gui/$(id -u)"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
+OS="$(uname -s)"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+UNITS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+# The systemd unit of a launchd label: <prefix>.<service> → nucleus-<service>.
+unit_of() {
+  local svc="${1#"$PREFIX".}"
+  case "$svc" in nucleus-*) echo "$svc" ;; *) echo "nucleus-$svc" ;; esac
+}
 
 DRY_RUN=0; FORCE=0
 for a in "$@"; do
@@ -127,8 +141,14 @@ rc=0 done_n=0 skipped_n=0
 for label in $TARGETS; do
   [ -n "$label" ] || continue
   plist="$AGENTS_DIR/$label.plist"
+  unit="$(unit_of "$label")"
 
-  if [ ! -f "$plist" ]; then
+  if [ "$OS" = Linux ]; then
+    if [ ! -f "$UNITS_DIR/$unit.service" ]; then
+      log "SKIP  $unit — no unit at $UNITS_DIR/$unit.service"
+      skipped_n=$((skipped_n+1)); continue
+    fi
+  elif [ ! -f "$plist" ]; then
     log "SKIP  $label — no plist at $plist"
     skipped_n=$((skipped_n+1)); continue
   fi
@@ -139,7 +159,24 @@ for label in $TARGETS; do
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "DRY   $label — would bootout + bootstrap"
+    if [ "$OS" = Linux ]; then log "DRY   $unit — would systemctl --user restart"; else log "DRY   $label — would bootout + bootstrap"; fi
+    continue
+  fi
+
+  if [ "$OS" = Linux ]; then
+    if "$SYSTEMCTL" --user restart "$unit.service" >/dev/null 2>&1; then
+      sleep 3
+      if [ "$("$SYSTEMCTL" --user show "$unit.service" -p ActiveState --value 2>/dev/null)" = active ]; then
+        log "OK    $unit — restarted"
+        done_n=$((done_n+1))
+      else
+        log "FAIL  $unit — restarted but not active"
+        rc=1
+      fi
+    else
+      log "FAIL  $unit — restart failed"
+      rc=1
+    fi
     continue
   fi
 

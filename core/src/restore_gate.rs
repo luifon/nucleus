@@ -61,9 +61,23 @@ pub const GATE_PATH: &str = "memory/restore-in-progress.json";
 pub const WRITERS_LOCK: &str = "memory/writers.lock";
 
 /// Commands that run while the gate is closed: the generations commands
-/// (the rollback and its recovery), the checks of a build, and help.
-pub const EXEMPT: &[&str] =
-    &["generations", "rollback", "self-test", "schema-versions", "sandbox", "--version", "-V", "version", "-h", "--help", "help"];
+/// (the rollback and its recovery), the checks of a build, help, and
+/// `deploy` (ADR-047: a machine the control plane moved out of keeps the
+/// gate closed as its fence; `deploy move` checks the gate's owner itself).
+pub const EXEMPT: &[&str] = &[
+    "generations",
+    "rollback",
+    "self-test",
+    "schema-versions",
+    "sandbox",
+    "deploy",
+    "--version",
+    "-V",
+    "version",
+    "-h",
+    "--help",
+    "help",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Gate {

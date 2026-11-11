@@ -1,0 +1,28 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus daily recycle of the resident bots
+#
+# Daily recycle of the resident bots at 04:00 local. Resident workers
+# accumulate in-process state (wedged handlers, stale session-pool entries,
+# spawn-day date anchor); periodic jobs are excluded by the script since they
+# already spawn fresh per fire. One-shot per fire: never run at load
+# (installing must not bounce every bot mid-day) and never kept alive (the
+# script exits by design).
+#
+# Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
+# PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
+
+[Unit]
+Description=Nucleus daily recycle of the resident bots
+
+[Service]
+Type=oneshot
+WorkingDirectory=__USER_HOME__/Development/nucleus
+ExecStart=/bin/bash -lc "exec __USER_HOME__/Development/nucleus/tools/restart-bots.sh"
+Environment=TZ=__TZ__
+Environment=NUCLEUS_LOG=info
+Environment=NUCLEUS_WORKSPACE_ROOT=__USER_HOME__/Development/nucleus
+Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:__USER_HOME__/Development/nucleus/memory/bot-restart.log
+StandardError=append:__USER_HOME__/Development/nucleus/memory/bot-restart.log
+TimeoutStartSec=infinity

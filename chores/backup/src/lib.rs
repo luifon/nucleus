@@ -1,7 +1,10 @@
 //! `backup` — the daily encrypted backup of Nucleus's state to the homelab
 //! (ADR-039).
 //!
-//! restic on this Mac writes to an `sftp:` repository on the homelab's HDD.
+//! restic on this Mac writes to an `sftp:` repository on the homelab's HDD;
+//! on the homelab (ADR-047: the control plane runs there) it writes to a
+//! local repository on the same HDD, with the password from
+//! `[backup] password_file`.
 //! One run:
 //!
 //! 1. the HDD guard (`guard.rs`): over SSH, the repository path must be on
@@ -213,8 +216,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if report.ok() { Ok(()) } else { bail!("backup failed: {}", report.reason()) }
         }
         Cmd::Guard { path } => {
-            let path = path.unwrap_or_else(|| job.repo.path.clone());
-            match guard::check(&job.repo.host, &path, &job.hdd_uuid, job.cfg.ssh_connect_timeout_secs).await {
+            let path = path.unwrap_or_else(|| job.repo.path().to_string());
+            match guard::check(&job.repo, &path, &job.hdd_uuid, job.cfg.ssh_connect_timeout_secs).await {
                 Ok(v) => {
                     println!("{}: {} ({:?})", if v.passed() { "PASS" } else { "REFUSED" }, v.reason(), v);
                     if v.passed() { Ok(()) } else { std::process::exit(1) }
@@ -270,7 +273,7 @@ struct Job {
     ws: PathBuf,
     cfg: BackupConfig,
     ctx: ExpandContext,
-    repo: guard::SftpRepo,
+    repo: guard::Repo,
     hdd_uuid: String,
     restic: Restic,
     excludes: Excludes,
@@ -282,14 +285,21 @@ impl Job {
     fn new(cfg: &BackupConfig, ws: PathBuf, ctx: ExpandContext) -> Result<Self> {
         let repository = cfg.repository.clone().context("NUCLEUS_BACKUP_REPOSITORY is not set (.env)")?;
         let hdd_uuid = cfg.hdd_uuid.clone().context("NUCLEUS_BACKUP_HDD_UUID is not set (.env)")?;
-        let repo = guard::parse_sftp_repo(&repository)?;
-        let restic = Restic::new(
+        let repo = guard::parse_repo(&repository)?;
+        let mut restic = Restic::new(
             &cfg.restic_bin,
             &repository,
             &cfg.keychain_service,
             &cfg.keychain_account,
             cfg.ssh_connect_timeout_secs,
         )?;
+        // ADR-047: on the homelab there is no login Keychain; the password
+        // comes from a file only its owner can read.
+        if let Some(pf) = cfg.password_file.as_deref().filter(|p| !p.trim().is_empty()) {
+            restic = restic.with_password_file(nucleus_core::config::expand_home(pf))?;
+        } else if !cfg!(target_os = "macos") {
+            bail!("[backup] password_file is required on this system (the login Keychain is macOS only)");
+        }
         let staging = nucleus_core::config::expand_home(&cfg.staging_dir);
         validate_staging(&staging, &cfg.paths, &ctx)?;
         Ok(Self { excludes: Excludes::new(&cfg.exclude)?, ws, cfg: cfg.clone(), ctx, repo, hdd_uuid, restic, staging })
@@ -311,7 +321,7 @@ impl Job {
     }
 
     async fn require_guard(&self) -> Result<()> {
-        match guard::check(&self.repo.host, &self.repo.path, &self.hdd_uuid, self.cfg.ssh_connect_timeout_secs).await {
+        match guard::check(&self.repo, self.repo.path(), &self.hdd_uuid, self.cfg.ssh_connect_timeout_secs).await {
             Ok(v) if v.passed() => Ok(()),
             Ok(v) => bail!("HDD guard refused: {} ({v:?})", v.reason()),
             Err(e) => bail!("HDD guard could not decide: {e:?}"),
@@ -495,7 +505,7 @@ async fn run_backup(job: &Job, run_check: bool) -> RunReport {
 
 /// Run the HDD guard; record a refusal or an SSH failure in the report.
 async fn guard_step(job: &Job, r: &mut RunReport, stage: &str) -> bool {
-    match guard::check(&job.repo.host, &job.repo.path, &job.hdd_uuid, job.cfg.ssh_connect_timeout_secs).await {
+    match guard::check(&job.repo, job.repo.path(), &job.hdd_uuid, job.cfg.ssh_connect_timeout_secs).await {
         Ok(v) if v.passed() => true,
         Ok(v) => {
             r.details.push(format!("guard ({stage}): {v:?}"));

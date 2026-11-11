@@ -30,19 +30,37 @@ NUCLEUS_LAUNCHD_PREFIX=tech.mycompany ./tools/launchd/install.sh
 
 ## Services
 
-| Template | Purpose | Trigger |
-|----------|---------|---------|
-| `discord.plist.example` | Discord bot | KeepAlive (always running) |
-| `whatsapp.plist.example` | WhatsApp bot | KeepAlive (always running) |
-| `news-api.plist.example` | News HTTP server | KeepAlive |
-| `dashboard.plist.example` | Dashboard HTTP server | KeepAlive |
-| `news-fetcher.plist.example` | Twice-daily news pull | StartCalendarInterval array (09:00 + 19:00) |
-| `distiller-hourly.plist.example` | Diary metabolism | StartInterval 3600 |
-| `distiller-weekly.plist.example` | Sunday 04:00 contemplation | StartCalendarInterval |
-| `preference-learner.plist.example` | Weekly news preference learning | StartCalendarInterval |
-| `reminders-tick.plist.example` | Reminders polling worker | StartInterval 60 |
-| `vault-check.plist.example` | Weekly vault check (ADR-035); runs when `[vault_check] cron` is due | StartInterval 3600 |
-| `backup.plist.example` | Daily encrypted backup to the homelab HDD (ADR-039); runs when `[backup] cron` is due | StartCalendarInterval :00/:15/:30/:45 |
+The plists are generated from `tools/jobs.toml` (ADR-047), the one source of
+truth for every background job on both platforms; the systemd units in
+`tools/systemd/` come from the same entries. Edit the manifest, then
+`./target/release/nucleus deploy units write`; never edit a plist template by
+hand (`nucleus deploy units check` and `cargo test -p deploy` fail on drift).
+`./target/release/nucleus deploy units list --role control` lists the jobs.
+
+Each template names its roles on a `nucleus-roles:` line. With
+`NUCLEUS_MACHINE_ROLE` in `.env` (`control` or `node`), `install.sh` installs
+only that role's jobs and boots out and removes an installed job of another
+role; `install.sh --dry-run` shows what a full run would do. On the Mac in
+the final layout (role `node`) that removes the bots, the ticks and the
+dashboard, and the Caddy daemon when it serves nothing else.
+
+| Job | Roles | Trigger |
+|-----|-------|---------|
+| `discord` | control | KeepAlive |
+| `whatsapp` | control | KeepAlive |
+| `nucleus-dashboard` | control | KeepAlive |
+| `reminders-tick` | control | StartInterval 60 |
+| `work-tick` | control | StartInterval 60 |
+| `distiller` | control | 04:00 |
+| `skill-gap-learner` | control | 04:30 |
+| `gmail-metabolism` | control | StartInterval 3600 |
+| `news-fetcher` | control | 09:00 and 19:00 |
+| `vault-check` | control | StartInterval 3600 (runs when `[vault_check] cron` is due) |
+| `bot-restart` | control | 04:00 |
+| `backup` | control, node | :00/:15/:30/:45 (runs when `[backup] cron` is due) |
+| `generations-supervisor` | control, node | StartInterval 60, at load |
+| `vault-sync` | control, node | KeepAlive |
+| `node` | node | KeepAlive (root-owned binary in `/usr/local/lib/nucleus-node`) |
 
 ## Checking the jobs: `check.sh`
 

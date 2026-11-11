@@ -1,0 +1,267 @@
+# The Nucleus background jobs: the one source of truth for the launchd plists
+# (tools/launchd/<name>.plist.example) and the systemd user units
+# (tools/systemd/nucleus-<name>.service.example and .timer.example).
+#
+# Both sets of templates are GENERATED from this file:
+#
+#   ./target/release/nucleus deploy units write    # regenerate the templates
+#   ./target/release/nucleus deploy units check    # exit 1 when a template drifted
+#
+# `cargo test -p deploy` runs the check too, so a hand edit of a generated
+# template (or of this file without regenerating) fails the tests. Edit this
+# file, never the generated templates.
+#
+# Placeholders (substituted at install time by tools/launchd/install.sh and
+# tools/systemd/install.sh): __USER_HOME__, __LAUNCHD_PREFIX__ (launchd
+# only), __TZ__. `{bin}` below is the workspace's nucleus binary,
+# `{root}` the workspace root (__USER_HOME__/Development/nucleus).
+#
+# roles (ADR-047 final state): which machine runs the job.
+#   control  the control plane (the homelab): the databases, the bots, the
+#            reminder tick, the work pipeline, the dashboard and the chores.
+#   node     a node (the Mac): Mac-only work and the operator's sessions.
+# The install scripts read NUCLEUS_MACHINE_ROLE from .env and install only
+# the jobs of that role; an installed job of another role is removed. With no
+# role set, every job with a template for the platform is installed (the
+# single-machine layout).
+#
+# schedule: exactly one of
+#   keep_alive = true                 always running (launchd KeepAlive,
+#                                     systemd Restart=always)
+#   interval = <secs>                 every <secs> (StartInterval, a timer
+#                                     with OnUnitActiveSec)
+#   calendar = [{hour, minute}, …]    at these local times (an hour may be
+#                                     omitted: every hour at that minute)
+#
+# Other keys: command (argv) or shell (a login-shell command line), workdir
+# (default {root}), claude (sets NUCLEUS_CLAUDE_BIN), workspace_env (sets
+# NUCLEUS_WORKSPACE_ROOT), log (file under {root}/memory/), run_at_load,
+# throttle (seconds between restarts), launchd / systemd (false: no
+# template for that platform), systemd_service (extra [Service] lines),
+# notes (comment text in both templates).
+
+[[job]]
+name = "discord"
+description = "Nucleus Discord bot"
+roles = ["control"]
+command = ["{bin}", "discord"]
+claude = true
+keep_alive = true
+run_at_load = true
+log = "discord.log"
+
+[[job]]
+name = "whatsapp"
+description = "Nucleus WhatsApp bot"
+roles = ["control"]
+notes = """
+Run through a login shell so the node version manager's PATH is set up;
+exec npm so the service manager tracks the right pid. Update the node path
+if you switch node versions or move to a system node."""
+shell = "cd {root}/messaging/whatsapp && exec npm start"
+workdir = "{root}/messaging/whatsapp"
+claude = true
+workspace_env = true
+keep_alive = true
+run_at_load = true
+throttle = 15
+log = "whatsapp.log"
+
+[[job]]
+name = "nucleus-dashboard"
+description = "Nucleus dashboard and API"
+roles = ["control"]
+command = ["{bin}", "dashboard"]
+claude = true
+workspace_env = true
+keep_alive = true
+run_at_load = true
+throttle = 15
+log = "nucleus-dashboard.log"
+
+[[job]]
+name = "reminders-tick"
+description = "Nucleus reminders tick (ADR-006)"
+roles = ["control"]
+command = ["{bin}", "reminders", "due"]
+interval = 60
+log = "reminders.log"
+
+[[job]]
+name = "work-tick"
+description = "Nucleus issue pipeline tick (ADR-036)"
+roles = ["control"]
+notes = """
+ADR-036 issue pipeline driver: `nucleus work tick` once a minute. It polls
+each configured repo when its poll interval has passed, reads operator
+replies, and advances every open item. A no-op while [work] enabled is
+false. Needs PATH for git, gh and claude (Rule 5): the tick runs git and gh,
+and the task workers it starts run claude."""
+command = ["{bin}", "work", "tick"]
+claude = true
+interval = 60
+log = "work.log"
+
+[[job]]
+name = "distiller"
+description = "Nucleus daily diary distillation"
+roles = ["control"]
+notes = """
+ADR-016: consolidated single daily pass (was distiller-hourly +
+distiller-weekly). One invocation extracts diary candidates, judges them
+(promote to T2 / merge / archive to vault / drop), and prunes."""
+command = ["{bin}", "distiller"]
+claude = true
+calendar = [{ hour = 4, minute = 0 }]
+log = "distiller.log"
+
+[[job]]
+name = "skill-gap-learner"
+description = "Nucleus skill-gap learner (ADR-017)"
+roles = ["control"]
+notes = """
+ADR-017: the periodic arm. `learn` proposes missing skills across all agent
+diaries, then curates (stale/archive + consolidate). The on-the-fly arm runs
+inside the conversational agents, not here."""
+command = ["{bin}", "skill-gap-learner", "learn"]
+claude = true
+calendar = [{ hour = 4, minute = 30 }]
+log = "skill-gap-learner.log"
+
+[[job]]
+name = "gmail-metabolism"
+description = "Nucleus inbox sweep"
+roles = ["control"]
+command = ["{bin}", "gmail-metabolism"]
+claude = true
+interval = 3600
+log = "gmail-metabolism.log"
+
+[[job]]
+name = "news-fetcher"
+description = "Nucleus news fetcher (ADR-031)"
+roles = ["control"]
+notes = """
+Two runs a day (ADR-031). The widget shows a rolling 24h window, so the
+evening run refreshes it without discarding the morning's. On the control
+plane the widget feed directory ([news] widget_feed_dir) is a Syncthing
+folder shared with the Mac, where the notch widget reads it (ADR-047)."""
+command = ["{bin}", "news-fetcher"]
+claude = true
+calendar = [{ hour = 9, minute = 0 }, { hour = 19, minute = 0 }]
+log = "news-fetcher.log"
+
+[[job]]
+name = "vault-check"
+description = "Nucleus weekly vault check (ADR-035)"
+roles = ["control"]
+notes = """
+ADR-035: the weekly vault check. The service manager wakes it hourly; the
+command itself decides whether the [vault_check] cron in nucleus.toml
+(default Sunday 20:00) is due, so the schedule is a nucleus.toml setting and
+a missed slot runs at the next wake. Deterministic: no claude session, so no
+NUCLEUS_CLAUDE_BIN."""
+command = ["{bin}", "vault-check", "--scheduled"]
+interval = 3600
+log = "vault-check.log"
+
+[[job]]
+name = "backup"
+description = "Nucleus daily encrypted backup (ADR-039)"
+roles = ["control", "node"]
+notes = """
+ADR-039: the daily encrypted backup. The service manager wakes it every 15
+minutes (at :00, :15, :30, :45); the command itself decides whether the
+[backup] cron in nucleus.toml (default 05:30) is due, so a missed slot runs
+at the next wake. On the Mac restic writes to the homelab over SFTP with the
+password from the login Keychain; on the homelab it writes to the local HDD
+with the password from [backup] password_file (ADR-047). No claude session."""
+command = ["{bin}", "backup", "run", "--scheduled"]
+calendar = [{ minute = 0 }, { minute = 15 }, { minute = 30 }, { minute = 45 }]
+log = "backup.log"
+
+[[job]]
+name = "bot-restart"
+description = "Nucleus daily recycle of the resident bots"
+roles = ["control"]
+notes = """
+Daily recycle of the resident bots at 04:00 local. Resident workers
+accumulate in-process state (wedged handlers, stale session-pool entries,
+spawn-day date anchor); periodic jobs are excluded by the script since they
+already spawn fresh per fire. One-shot per fire: never run at load
+(installing must not bounce every bot mid-day) and never kept alive (the
+script exits by design)."""
+shell = "exec {root}/tools/restart-bots.sh"
+workspace_env = true
+calendar = [{ hour = 4, minute = 0 }]
+log = "bot-restart.log"
+
+[[job]]
+name = "generations-supervisor"
+description = "Nucleus update window supervisor (ADR-043)"
+roles = ["control", "node"]
+notes = """
+ADR-043 window supervisor. The install starts the supervisor itself; this
+job starts it again every minute and at load, so an open check window, and
+an install or rollback that a crash or a reboot interrupted (txn.json), are
+continued. The generations directory is read from
+memory/generations-location, which every install writes with the configured
+[generations] dir, so the job needs neither nucleus.toml nor the default
+path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
+binary, never target/release/nucleus (the build under check). A second
+supervisor exits at once (supervisor.lock); with no open window and no
+transaction the supervisor exits 0. Before the first install there is no
+location file and the job exits 0. KillMode=process: when the job ends,
+systemd does not kill a supervisor the install started."""
+command = ["/bin/sh", "-c", "root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; exec \"$sup\" generations supervise --root \"$root\" --dir \"$dir\""]
+interval = 60
+run_at_load = true
+claude = true
+systemd_service = ["KillMode=process"]
+log = "generations-supervisor.log"
+
+[[job]]
+name = "vault-sync"
+description = "Nucleus vault sync gate, monitor and resolver (ADR-047 §5)"
+roles = ["control", "node"]
+notes = """
+ADR-047 §5: `nucleus vault-sync run`, the sync gate and the monitor on every
+machine; on the primary (the homelab) also the conflict resolver and the
+vault's git history. It reads Syncthing's REST API on loopback; Syncthing
+itself is set up by tools/syncthing/setup.sh. Refuses to start unless
+[nodes] enabled and [vault_sync] enabled are both true."""
+command = ["{bin}", "vault-sync", "run"]
+keep_alive = true
+run_at_load = true
+throttle = 30
+log = "vault-sync.log"
+
+[[job]]
+name = "node"
+description = "Nucleus node daemon (ADR-047)"
+roles = ["node"]
+notes = """
+ADR-047 node daemon: `nucleus node serve` on this machine's tailnet address.
+The daemon's remote workers run as the same user as the daemon, so that user
+must not be able to change the daemon's binary or configuration (the daemon
+refuses to start otherwise): the binary is installed root-owned at
+/usr/local/lib/nucleus-node/nucleus and run from the root-owned
+/etc/nucleus-node, whose .env sets NUCLEUS_WORKSPACE_ROOT to the writable
+workspace (tools/deploy/install-node-binary.sh). The daemon refuses to start
+unless nucleus.toml has [nodes] enabled = true and [nodes] bind is this
+machine's tailnet address. A user unit cannot order itself after tailscaled
+(a system unit), so on boot the bind fails until Tailscale is up and the
+restart retries it. KillMode=process: a stop signals the daemon only; it
+closes its sessions itself within [nodes] shutdown_grace_secs (default 10 s,
+below TimeoutStopSec). The tmux server is not killed with the daemon: it may
+host other sessions of this user, and if the daemon dies without closing its
+windows the next start adopts or ends every window in [nodes] tmux_session
+and logs which (memory/node/reconcile.jsonl)."""
+command = ["/usr/local/lib/nucleus-node/nucleus", "node", "serve"]
+workdir = "/etc/nucleus-node"
+claude = true
+keep_alive = true
+run_at_load = true
+throttle = 10
+systemd_service = ["KillMode=process", "TimeoutStopSec=30", "NoNewPrivileges=yes", "PrivateTmp=no"]
+log = "node.log"

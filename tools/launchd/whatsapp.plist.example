@@ -1,17 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control
+  Nucleus WhatsApp bot
+
+  Run through a login shell so the node version manager's PATH is set up;
+  exec npm so the service manager tracks the right pid. Update the node path
+  if you switch node versions or move to a system node.
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>__LAUNCHD_PREFIX__.whatsapp</string>
-    <!-- Run via a login shell so nvm's PATH is set up; exec npm so launchctl
-         tracks the right pid. Update the node path if you switch nvm versions
-         or move to system node. -->
     <key>ProgramArguments</key>
     <array>
         <string>/bin/zsh</string>
         <string>-lc</string>
-        <string>cd __USER_HOME__/Development/nucleus/messaging/whatsapp && exec npm start</string>
+        <string>cd __USER_HOME__/Development/nucleus/messaging/whatsapp &amp;&amp; exec npm start</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__USER_HOME__/Development/nucleus/messaging/whatsapp</string>

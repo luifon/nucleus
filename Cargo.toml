@@ -11,6 +11,7 @@ members = [
     "chores/vault-check",
     "chores/backup",
     "chores/generations",
+    "chores/deploy",
     "nucleus-dashboard/api",
     "nucleus",
     "tools/hooks/delete-guard",

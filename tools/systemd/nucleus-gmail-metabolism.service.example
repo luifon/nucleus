@@ -1,0 +1,21 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus inbox sweep
+#
+# Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
+# PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
+
+[Unit]
+Description=Nucleus inbox sweep
+
+[Service]
+Type=oneshot
+WorkingDirectory=__USER_HOME__/Development/nucleus
+ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus gmail-metabolism
+Environment=TZ=__TZ__
+Environment=NUCLEUS_LOG=info
+Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
+Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:__USER_HOME__/Development/nucleus/memory/gmail-metabolism.log
+StandardError=append:__USER_HOME__/Development/nucleus/memory/gmail-metabolism.log
+TimeoutStartSec=infinity

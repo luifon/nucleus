@@ -1,10 +1,14 @@
-# ADR-047 — implementation notes (stage 2: the node daemon; §5: vault sync)
+# ADR-047 — implementation notes (the node daemon, vault sync, the final-state deployment)
 
 Date: 2026-11-11 (review fixes the same day: see "Review fixes")
-Scope: the stage-2 build of [[ADR-047-multi-machine-nodes]]: `nucleus node`,
-caller authentication, capabilities, placement and the task `host`; and the
-Nucleus side of the vault sync (§5), in "Vault sync" below. Syncthing itself is
-not installed or configured by this build.
+Scope: [[ADR-047-multi-machine-nodes]]: `nucleus node`, caller
+authentication, capabilities, placement and the task `host`; the Nucleus
+side of the vault sync (§5), in "Vault sync"; and the final-state deployment
+(§4, §8): the jobs manifest and the systemd units, the control-plane move,
+the dashboard on the homelab, the machine configurations, the signer user,
+Syncthing, the heartbeat and backups of the homelab, in "Final-state
+deployment" at the end. Nothing here is installed by the build: every
+script is run by the operator, and every one has a dry run.
 
 ## Switch
 
@@ -320,10 +324,10 @@ root-owned binary and configuration directory, `KillMode=process` (a stop
 signals the daemon only; the tmux server, which may hold other sessions of
 the user, survives, and the next start reconciles), and no ordering on
 `tailscaled.service` (a user unit cannot order on a system unit; the
-10 s restart retries the bind until Tailscale is up). No launchd
-template was added for the daemon, because `tools/launchd/install.sh`
-installs every template it finds and the Mac does not need a daemon in
-stage 2.
+10 s restart retries the bind until Tailscale is up). The unit and a
+launchd plist are now generated from `tools/jobs.toml` (job `node`, role
+`node`); the install scripts install it only on a machine of that role (see
+"Final-state deployment").
 
 ## Tests
 
@@ -373,18 +377,17 @@ compiled here.
 
 ## Not in this build / open
 
-- Installing and configuring Syncthing, the folder and device pairing, the
-  service units for `nucleus vault-sync run`, and the tailnet rules for the
-  Syncthing port (§7). The §5 code is built (see "Vault sync").
-- Per-machine `git`/`gh` pins (§3) and pipeline tasks on the homelab: a
-  pipeline task runs where its clone is, which is still the control plane.
-  Moving clones to nodes is the next step for "pipeline → homelab".
-- The tailnet ACL rules for the daemon port (§7) are not changed here.
+- Syncthing set-up, the `vault-sync run` service and the tailnet rules for
+  the daemon and Syncthing ports are now built (scripts and templates; see
+  "Final-state deployment"); none is installed.
+- Per-machine `git`/`gh` pins (§3): a pipeline task runs where its clone
+  is, the control plane; with the control plane on the homelab, pipeline
+  tasks run on the homelab.
 - The macOS Tailscale app has no plain LocalAPI socket; use
   `identity = "cli"` there. The `tailscale` binary is not hash-pinned.
 - The dashboard shows `host` only through the wire type; no UI change.
-- The signer broker's OS user and service templates are not created here
-  (see "Signing"); without them no node is called. Its residual: it trusts
+- The signer broker's OS user and service templates are built as a set-up
+  script (see "Final-state deployment"), not run. Its residual: it trusts
   tasks.db, which the workspace user can write.
 - An adopted session takes no new prompt; a worker that needs to type into
   it again after a daemon restart fails.
@@ -705,8 +708,8 @@ dashboard's web tests were updated for the new count but not run here (no
   only protection against a bad change from another machine.
 - The ADR-046 view and its daily message (the conflicts table is ready as a
   source).
-- No service template for `nucleus vault-sync run` (`tools/launchd/install.sh`
-  installs every template it finds; add one with the Syncthing set-up).
+- The service template for `nucleus vault-sync run` is generated from
+  `tools/jobs.toml` (job `vault-sync`, both roles).
 - Session file tools and the TypeScript brain-dump writer do not pass the
   read guard.
 - Review fixes (2026-11-11, review of f2e9b42): H1, H2, M1–M6 and L1–L11
@@ -715,3 +718,325 @@ dashboard's web tests were updated for the new count but not run here (no
   values and `startedAt` follow its REST documentation; the settle time is
   a heuristic for "the peer's index has arrived" (a `RemoteIndexUpdated`
   event would be exact but needs the event API).
+
+## Final-state deployment (§4, §8)
+
+Built 2026-11-11 on the integration branch (ADR-039 … ADR-047 merged). The
+operator's decision: no staged rollout; the end state is built and installed
+directly. This build is code, templates, scripts and tests only: nothing is
+installed, started, moved or pushed, and the tests use temporary folders and
+fakes.
+
+### Code map
+
+| Piece | Where |
+|---|---|
+| The jobs manifest (one entry per background job: command, schedule, roles) | `tools/jobs.toml` |
+| Generator and drift check of the launchd plists and systemd units | `chores/deploy/src/units.rs`; `nucleus deploy units check\|write\|list` |
+| Generated templates | `tools/launchd/<job>.plist.example`, `tools/systemd/nucleus-<job>.service.example` (+ `.timer.example`) |
+| systemd user-unit installer (role filter, prune, linger check) | `tools/systemd/install.sh` |
+| Linux service check (also the heartbeat's watcher and `[generations] service_check`) | `tools/systemd/check.sh` |
+| Role filter of the launchd installer | `tools/launchd/install.sh` (`NUCLEUS_MACHINE_ROLE`) |
+| The bot recycle on Linux | `tools/restart-bots.sh` (`systemctl --user restart`) |
+| The control-plane move (export, import, reopen, status) | `chores/deploy/src/moving.rs`; `nucleus deploy move …` |
+| Open-file detection (`/proc/<pid>/fd`, `lsof`) | `chores/deploy/src/holders.rs` |
+| Stopping and starting the control plane's jobs for a move | `chores/deploy/src/services.rs` |
+| The restore gate as the source's fence; `deploy` exempt from the early check | `core/src/restore_gate.rs` (`EXEMPT`) |
+| The WhatsApp bot and send script refuse to start while the gate is closed | `messaging/whatsapp/src/restore_gate.ts` |
+| Caddy on Linux (system unit, render, `--apply`); a node's Caddy without the dashboard | `tools/caddy/caddy.service.example`, `tools/caddy/install.sh` |
+| The DNS record that moves the dashboard | `tools/caddy/dns-point.sh` |
+| The Mac's tunnel route removal; the homelab's tunnel base | `tools/cloudflared/remove-route.sh`, `tools/cloudflared/homelab.yaml.example` |
+| The machines' final `nucleus.toml` sections | `tools/deploy/nucleus.homelab.toml.example`, `tools/deploy/nucleus.mac.toml.example` |
+| The signer broker's OS user and service | `tools/deploy/setup-signer-user.sh`, `nucleus-signer.service.example` (Linux), `signer.plist.example` (macOS) |
+| Syncthing set-up (vault and news feed folders, tailnet-only) | `tools/syncthing/setup.sh` |
+| The homelab's backup: a local repository, the password from a file | `chores/backup/src/guard.rs` (`Repo`), `restic.rs` (`password_file`), `[backup] password_file` in `core/src/config.rs` |
+| The heartbeat's service watcher | `chores/reminders/src/store.rs` (system seed `homelab-services`) |
+
+### The jobs manifest
+
+Every job that launchd runs today has one entry in `tools/jobs.toml`:
+discord, whatsapp, nucleus-dashboard, reminders-tick, work-tick, distiller,
+skill-gap-learner, gmail-metabolism, news-fetcher, vault-check, backup,
+bot-restart, generations-supervisor, plus the two jobs the end state adds,
+`vault-sync` (`nucleus vault-sync run`) and `node` (`nucleus node serve`).
+`nucleus deploy units write` renders both platforms from each entry:
+
+- launchd: the plist as before (`__USER_HOME__`, `__LAUNCHD_PREFIX__`,
+  `__TZ__`), `KeepAlive`, `StartInterval` or `StartCalendarInterval`;
+  strings are XML-escaped (the WhatsApp plist's `&&` was raw before).
+- systemd: `Type=simple` + `Restart=always` + `RestartSec=<throttle>` for a
+  resident job (`WantedBy=default.target`); `Type=oneshot` +
+  `TimeoutStartSec=infinity` and a timer for a scheduled one
+  (`OnBootSec`/`OnUnitActiveSec` for an interval, `OnCalendar=… __TZ__` with
+  `Persistent=true` for clock times, so the schedule follows `NUCLEUS_TZ`
+  like launchd's). `ExecStart` words are quoted, `$` and `%` escaped
+  (systemd would expand `${…}` and specifiers). `PATH` and
+  `NUCLEUS_CLAUDE_BIN` are set (Rule 5); logs append to the same
+  `memory/<job>.log` files.
+- Each template's header names its roles (`nucleus-roles: control node`).
+
+`check` reports a template that is missing, differs from the manifest, or is
+a generated template whose job is gone; `cargo test -p deploy` runs it on the
+checkout, so a hand edit fails the tests. The hand-written system units in
+`tools/systemd/` (the off-site backup) carry no generated tag and are left
+alone. The ADR-043 supervisor's `SystemdServices` already manages every
+`nucleus-*` user unit with a template here, so an update window on the
+homelab restarts and checks the generated units.
+
+**Roles.** `NUCLEUS_MACHINE_ROLE` in `.env`: `control` (the homelab) or
+`node` (the Mac); unset installs every job (one machine runs everything, as
+today). `tools/launchd/install.sh` and `tools/systemd/install.sh` install
+only the jobs of that role and remove an installed job of another role (and
+one whose template is gone), with `--dry-run`. Placement: control — the
+bots, the dashboard, the ticks, the chores, bot-restart; node — the node
+daemon; both — backup, vault-sync, generations-supervisor.
+
+`tools/systemd/install.sh` renders into `~/.config/systemd/user`, enables a
+scheduled job through its timer and a resident one through its service,
+restarts resident ones so a changed unit takes effect, and warns (does not
+run) `loginctl enable-linger` when linger is off. `tools/systemd/check.sh`
+checks the installed units (a resident job active; a timer active and its
+last run not failed), the system units the control plane needs
+(`tailscaled.service`, `nucleus-caddy.service`, plus
+`NUCLEUS_SYSTEM_UNITS`), Syncthing when vault sync is set up, and linger.
+
+### The move (`nucleus deploy move`)
+
+A bundle carries the control plane from one machine to another.
+
+- **What moves.** Every SQLite database under `memory/` (found by its
+  header, not its name), copied with the online backup API
+  (`backup::sqlite::snapshot`: one read transaction, the WAL's content
+  included, `quick_check` on the copy), with the row count of every table
+  compared between the database and the copy; every other file under
+  `memory/` (diaries, task transcripts, the vault's git history); and the
+  WhatsApp login state (`messaging/whatsapp/auth`). Each file's SHA-256 and
+  size, and each database's row counts, are in `manifest.json`, written last.
+- **What stays.** This machine's own state: the writer registry and locks,
+  the restore gate file, the authorization epoch (sealed with this machine's
+  approvals key), the generations location, the node daemon's state
+  (`memory/node/`), the vault-sync gate's state (`memory/vault_sync/`), the
+  compaction locks, logs (`*.log`), SQLite sidecars, and the move's own
+  records. A symbolic link or a special file in the state is a refusal, not
+  a silent skip.
+- **Refused while anything is in flight:** an outbound WhatsApp message in
+  `in_flight` (sent, not yet marked: it would be sent again or lost), a chat
+  turn `running`, a session inbox row `claimed`, a document job `running`,
+  a task `queued` or `running`, a reminders tick (its lock younger than
+  10 minutes), a session compaction; any process registered as an ADR-043
+  writer; any other process with a file under `memory/` or the login state
+  open (the WhatsApp bot opens its databases with its own driver, so the
+  move reads the open files: `/proc/<pid>/fd` on Linux, `lsof +D` on
+  macOS); a closed restore gate (a rollback, or a machine already moved
+  out); a bundle inside the workspace or one that exists.
+- **No lost or duplicated messages.** Pending outbound rows move and are
+  sent once, by the target; a row being sent stops the move. WhatsApp holds
+  messages for a login while none of its devices is connected and delivers
+  them when the target connects with the same login state. The source can
+  neither send nor connect after the export (below).
+- **Export** (`--stop` first stops the control plane's jobs through
+  launchd `bootout` or `systemctl --user stop`; `generations-supervisor` is
+  not stopped): the checks; the restore gate closed with a `move-out-<id>`
+  transaction and the writers lock taken; the checks again; the copy; the
+  check of open files again; `manifest.json`; then the source is fenced: the
+  gate stays closed (every `nucleus` command but the exempt ones refuses to
+  run there, and the WhatsApp bot and `send.ts` exit with 75), and the login
+  state is moved aside to `memory/moved-out/<id>/whatsapp-auth`. A failure
+  before that removes the partial bundle and opens the gate: nothing
+  changed.
+- **Import**: the manifest's paths are validated (relative, no `..`, only
+  `memory/` outside the machine-local parts, or the login state), every file
+  is hashed and every database checked before anything changes; a target
+  with databases or a login state of its own is refused unless
+  `--set-aside-existing` (they go to `memory/moved-aside/<time>/`, with
+  their sidecars); a target busy with writers or open files is refused. The
+  gate closes (`move-in-<id>`), files are written to temporary names and
+  renamed (mode 0600, the login state's folder 0700), checked again, a new
+  authorization epoch starts (ADR-043 §4: no grant or confirmation of the
+  source is usable again; approval requests from the source do not verify
+  under the homelab's key anyway), the gate opens. An import that stops half
+  way leaves the gate closed; running the same import again finishes it.
+  `--start` starts the control plane's jobs.
+- **Rollback.** `reopen --move-id <id> --target-never-started` on the
+  source brings the login state back and opens the gate (only when the
+  target never ran; it refuses another move's id). Once the target ran, the
+  rollback is the reverse move: `export` on the target, `import` on the
+  source, which accepts a machine fenced by a move and sets its stale copy
+  aside.
+- **Retire.** The source does not stay fenced: the Mac becomes a node, and
+  its node jobs (the daemon, vault sync, its backup) are Nucleus commands
+  that the closed gate refuses. Once the target runs, `retire --move-id
+  <id> --target-runs` moves every file the bundle carried (the export keeps
+  a copy of the manifest in `memory/moved-out/<id>/`), with SQLite
+  sidecars, to `memory/moved-out/<id>/state/` and opens the gate; the login
+  state stays aside. The stale databases can then not be used by mistake
+  (a control job started there by mistake would find no state and no
+  login). After a retire there is no `reopen`; the rollback is the reverse
+  move, imported with `--set-aside-existing` (the node's own small
+  databases are set aside).
+- **Before the import on the homelab** stop what runs there and writes
+  `memory/` (`systemctl --user stop nucleus-vault-sync.service`): the import
+  refuses a target with writers; `--start` starts every control job again.
+- **Who.** `export`, `import`, `reopen` and `retire` run from the operator's terminal
+  only; `plan`, `status` and the dry runs from any session; `units write`
+  from the operator's terminal or session (decided from the process tree,
+  Rule 13).
+
+### The dashboard on the homelab
+
+ADR-011 is unchanged: the dashboard has no public route. It moves with the
+control plane by three steps: the homelab's Caddy serves the hostname on the
+homelab's tailnet address (`tools/caddy/install.sh` on Linux renders the
+Caddyfile and `nucleus-caddy.service`, a system unit with a dynamic user,
+`CAP_NET_BIND_SERVICE` only and the token in a root-only environment file;
+`--apply` installs it with sudo); `tools/caddy/dns-point.sh --to <homelab
+address>` points the DNS record there (dry run by default; refuses an
+address outside 100.64.0.0/10; prints the rollback); on the Mac with
+`NUCLEUS_MACHINE_ROLE=node`, `tools/caddy/install.sh` leaves the dashboard
+out and exits 3 when nothing else is served, and `tools/launchd/install.sh`
+then boots out and deletes the Mac's Caddy daemon. `remove-route.sh` removes
+the dashboard's rule from a cloudflared config if one is left (backup copy,
+`ingress validate`, restore on failure). The homelab's tunnel starts from
+`homelab.yaml.example`, which has no Nucleus route; `install.sh --homelab`
+refuses to render one that names the dashboard's hostname.
+
+### Machine configurations
+
+`tools/deploy/nucleus.homelab.toml.example` and `nucleus.mac.toml.example`
+hold the tables that differ from `nucleus.toml.example` on each machine:
+`[nodes]` on with each machine's capabilities (the homelab: toolchains,
+repos, `gh`, no Mac apps, the signer socket, the Mac as its peer; the Mac:
+`identity = "cli"`, Mail/Calendar/Hammerspoon, `login:browser`,
+`max_sessions = 2`, the homelab as its caller), `[vault_sync]` on with the
+homelab as primary, `[news] widget_feed_dir` on the synced folder,
+`[backup]` per machine, `[generations] service_check` per platform. Their
+`.env` lines are in the headers. A core test merges each over the base
+example and loads the result.
+
+### Signer broker user
+
+`tools/deploy/setup-signer-user.sh` (dry run unless `--apply`): Linux — a
+system user `nucleus-signer` (no login, no home), a root-owned binary in
+`/usr/local/lib/nucleus-signer`, a root-owned `/etc/nucleus-signer` with
+copies of `nucleus.toml` and `.env` (group-readable by the signer), the key
+directory `/var/lib/nucleus-signer` (0700, the unit's `StateDirectory`), the
+socket in `/run/nucleus-signer` (`RuntimeDirectory`), ACLs giving the signer
+search on the directories down to `memory/` and read on `tasks.db` and its
+sidecars, and `nucleus-signer.service`. macOS — a hidden user
+`_nucleussigner` (`dscl`, first free id from 250), the same layout under
+`/usr/local/etc` and `/var/db`, the socket in `/var/db/nucleus-signer-run`
+(outside the 0700 key folder), `chmod +a` ACLs and a LaunchDaemon with
+`UserName`. It refuses to run as root or as the signer user, prints the
+`[nodes]` lines and the `keygen` command. The broker runs on the control
+plane; the Mac variant is for a Mac that is the control plane (before the
+move, or after a rollback).
+
+### Syncthing
+
+`tools/syncthing/setup.sh` (dry run unless `--apply`) configures a running
+Syncthing through its REST API on loopback: the GUI on 127.0.0.1:8384;
+listening on this machine's tailnet address only, no discovery, relays,
+NAT traversal, usage or crash reporting; the peer at its tailnet address
+(no auto-accept, no introducer); `nucleus vault-sync stignore` before the
+vault folder is shared (and a refusal when the block is not there); the
+folders `nucleus-vault` and `nucleus-news-feed` (send-receive, trash-can
+versions for 30 days). It refuses addresses outside 100.64.0.0/10 and a
+non-loopback API URL. Installing Syncthing and its service stays the
+operator's (the commands are in the header).
+
+### Heartbeat and backups of the homelab
+
+- **Heartbeat.** A second system seed, `homelab-services`: a `--body`
+  reminder every 5 minutes gated by `tools/systemd/check.sh --alert` in
+  `change` mode (ADR-024), so it fires once when a service goes down, with
+  the failing checks as evidence, and again only after a passing check. To
+  WhatsApp, and to ntfy when it is configured (an alert about the WhatsApp
+  bot must not need it). No claude session. On a machine without systemd
+  the check exits 1 and nothing fires. The ADR-026 sweep is unchanged.
+- **Backups.** `NUCLEUS_BACKUP_REPOSITORY` may be an absolute local path
+  (the homelab backs itself up to its own HDD); the HDD guard then runs the
+  same `findmnt` probe locally. `[backup] password_file` (owner-only,
+  absolute, not a link) replaces the Keychain on a machine without one; on
+  Linux it is required. The off-site report reads a local status file there
+  (`ssh:` with a local repository is refused). The homelab's paths include
+  the moved state, the WhatsApp login, the vault and its user units; the
+  Mac's keep what only it holds, under a separate `snapshot_host`. The
+  off-site copy (ADR-039 amendment) already runs on the homelab.
+
+### Tailnet policy
+
+Add to the tailnet policy file (HuJSON). The addresses are the machines'
+tailnet addresses (placeholders here; the real ones stay in the admin
+console); the ports are the node daemon's (`[nodes] bind`) and Syncthing's.
+
+```jsonc
+{
+  "hosts": {
+    "homelab": "100.64.0.20",
+    "mac":     "100.64.0.10",
+  },
+  "acls": [
+    // ADR-047: the control plane calls the Mac's node daemon. The daemon
+    // also checks the caller's tailnet identity and a signed request.
+    {"action": "accept", "src": ["homelab"], "dst": ["mac:7787"]},
+    // Syncthing between the two machines, both directions (TCP and QUIC/UDP).
+    {"action": "accept", "src": ["homelab"], "dst": ["mac:22000"]},
+    {"action": "accept", "src": ["mac"],     "dst": ["homelab:22000"]},
+  ],
+  "tests": [
+    {"src": "homelab", "accept": ["mac:7787", "mac:22000"]},
+    {"src": "mac",     "accept": ["homelab:22000", "homelab:443"], "deny": ["homelab:7787"]},
+  ],
+}
+```
+
+No other device reaches either port: no rule names them. The homelab does
+not serve a node daemon in this layout, so nothing opens 7787 towards it.
+
+### Tests
+
+- `chores/deploy` (Rust): the committed templates equal the manifest's
+  output; every launchd job has a systemd unit; rendering of each schedule
+  kind and of the shell, quoting and escaping cases; refused manifests;
+  drift detection (missing, differing, stale) and repair; the open-file
+  finder against a child process holding a file; the CLI's authorization.
+  The move against temporary workspaces with SQLite databases made in the
+  test (WhatsApp in WAL mode with uncheckpointed rows) and a fake login
+  state folder: dry runs change nothing; every outbound row arrives once
+  with pending ones still pending; the source is fenced (gate, early check,
+  login state aside) and a second export refused; machine-local files stay;
+  refusals for an in-flight message, a running turn, a claimed inbox row, a
+  running task, a reminders tick, a link, a bundle inside the workspace, and
+  a process holding a database open on the source or a file on the target;
+  a damaged bundle, a crafted manifest path and a missing manifest refused;
+  a target with its own state refused, then set aside; `reopen`; the
+  reverse move bringing the target's newer rows and login state back; an
+  interrupted import finished by running it again; `retire` setting the
+  stale state aside and opening the gate (no `reopen` after it), and the
+  reverse move into a retired machine with `--set-aside-existing`.
+- `tools/tests/test-deploy-scripts.sh` (fakes for systemctl, loginctl,
+  launchctl, curl, sudo, tailscale and nucleus, a copy of the repository and
+  a fake home): the systemd installer per role, the switch to role node,
+  dry run and linger; the service check passing, failing and in `--alert`
+  mode; the launchd role filter; Caddy on a node (exit 3) and on Linux (the
+  token only in the 0600 file); `dns-point.sh` refusing a public address and
+  patching only with `--apply`; `remove-route.sh`; the signer set-up's dry
+  run; Syncthing's dry run and the order "stignore, then share".
+- Core: the two machine examples load over the base example. Backup: local
+  repositories, the password file checks and arguments, the local probe on
+  the root filesystem. Reminders: the two system seeds. WhatsApp: the gate
+  reader (run here with Node's type stripping; the package's `npm test`
+  needs `node_modules`, absent in this worktree).
+
+### Open
+
+- Nothing is installed: the §8 order is the operator's, step by step.
+- The skill-gap learner and session search on the homelab see the
+  homelab's sessions; the operator's sessions on the Mac keep their
+  transcripts there.
+- The ADR-041 delete guard and sandbox on the homelab follow their own
+  rollout.
+- `tools/healthcheck.sh` is still the Mac's; on Linux,
+  `tools/systemd/check.sh` is the check.
+- The move needs the operator to copy the bundle (it holds the login state:
+  copy it over the tailnet, delete it after the import).

@@ -1,17 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control node
+  Nucleus update window supervisor (ADR-043)
+
   ADR-043 window supervisor. The install starts the supervisor itself; this
-  job starts it again every minute and at login, so an open check window, and
+  job starts it again every minute and at load, so an open check window, and
   an install or rollback that a crash or a reboot interrupted (txn.json), are
   continued. The generations directory is read from
-  memory/generations-location, which every install writes with the
-  configured [generations] dir, so the job needs neither nucleus.toml nor the
-  default path. It runs <dir>/supervisor/nucleus, the copy of the rollback
-  target's binary, never target/release/nucleus (the build under check). A
-  second supervisor exits at once (supervisor.lock); with no open window and
-  no transaction the supervisor exits 0. Before the first install there is no
-  location file and the job exits 0.
+  memory/generations-location, which every install writes with the configured
+  [generations] dir, so the job needs neither nucleus.toml nor the default
+  path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
+  binary, never target/release/nucleus (the build under check). A second
+  supervisor exits at once (supervisor.lock); with no open window and no
+  transaction the supervisor exits 0. Before the first install there is no
+  location file and the job exits 0. KillMode=process: when the job ends,
+  systemd does not kill a supervisor the install started.
 -->
 <plist version="1.0">
 <dict>
@@ -31,6 +36,8 @@
         <string>__TZ__</string>
         <key>NUCLEUS_LOG</key>
         <string>info</string>
+        <key>NUCLEUS_CLAUDE_BIN</key>
+        <string>__USER_HOME__/.local/bin/claude</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>

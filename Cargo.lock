@@ -791,6 +791,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "deploy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backup",
+ "chrono",
+ "clap",
+ "libc",
+ "nucleus-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1958,6 +1976,7 @@ dependencies = [
  "anyhow",
  "backup",
  "delete-guard",
+ "deploy",
  "discord",
  "distiller",
  "generations",

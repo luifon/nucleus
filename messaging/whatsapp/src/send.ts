@@ -18,6 +18,7 @@ import {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
+import { exitWhileGateClosed } from "./restore_gate.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
 import { SentMessageStore } from "./sent_store.js";
@@ -59,6 +60,7 @@ async function main() {
   // Direct sends are for the operator's own terminal only (ADR-033).
   refuseUnlessAllowed("send", "send", config.dbPath);
 
+  exitWhileGateClosed(workspaceRoot, "send");
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), maxAgeMs: config.link.waVersionMaxAgeMs, log });

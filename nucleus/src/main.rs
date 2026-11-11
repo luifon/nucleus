@@ -33,6 +33,7 @@ Services (run by launchd):
   dashboard             web dashboard + API
   node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)
   vault-sync <sub>      the vault on every node (run|gate|status|resolve|conflicts|stignore|commit)
+  deploy <sub>          job templates from tools/jobs.toml and the control-plane move (units|move)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -133,6 +134,7 @@ async fn main() -> Result<()> {
             | "agents"
             | "secrets"
             | "sandbox"
+            | "deploy"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -186,6 +188,7 @@ async fn main() -> Result<()> {
         "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
         "broker" => nucleus_core::cmd::broker::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
+        "deploy" => deploy::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

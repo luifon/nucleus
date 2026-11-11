@@ -42,6 +42,8 @@ tools/caddy/Caddyfile
 tools/caddy/*.plist
 !tools/caddy/*.plist.example
 tools/caddy/data/
+tools/caddy/caddy.env
+tools/caddy/nucleus-caddy.service
 
 __pycache__/
 *.pyc

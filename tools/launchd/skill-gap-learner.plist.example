@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control
+  Nucleus skill-gap learner (ADR-017)
+
+  ADR-017: the periodic arm. `learn` proposes missing skills across all agent
+  diaries, then curates (stale/archive + consolidate). The on-the-fly arm runs
+  inside the conversational agents, not here.
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>__LAUNCHD_PREFIX__.skill-gap-learner</string>
-    <!-- ADR-017: the periodic arm. `learn` proposes missing skills across all
-         agent diaries, then curates (stale/archive + consolidate). The
-         on-the-fly arm runs inside the conversational agents, not here. -->
     <key>ProgramArguments</key>
     <array>
         <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
@@ -27,12 +33,9 @@
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
     <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>4</integer>
-        <key>Minute</key>
-        <integer>30</integer>
-    </dict>
+    <array>
+        <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>
+    </array>
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>

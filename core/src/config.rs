@@ -1118,8 +1118,14 @@ pub struct BackupConfig {
     /// No off-site run reported for this long is an item and an alert.
     #[serde(default = "default_offsite_overdue_hours")]
     pub offsite_overdue_hours: i64,
+    /// The repository password as a file (owner-only, absolute or `~/`),
+    /// for a machine without the login Keychain: the homelab, where the
+    /// control plane runs in the ADR-047 final state. Unset: the Keychain
+    /// item `keychain_service` / `keychain_account` (macOS).
+    #[serde(default)]
+    pub password_file: Option<String>,
     /// `NUCLEUS_BACKUP_REPOSITORY`: an `sftp:[user@]host:/absolute/path`
-    /// restic repository.
+    /// restic repository, or an absolute local path (the homelab).
     #[serde(skip)]
     pub repository: Option<String>,
     /// `NUCLEUS_BACKUP_HDD_UUID`: the UUID of the filesystem the repository
@@ -1149,6 +1155,7 @@ impl Default for BackupConfig {
             notify: true,
             offsite_status: None,
             offsite_overdue_hours: default_offsite_overdue_hours(),
+            password_file: None,
             repository: None,
             hdd_uuid: None,
         }
@@ -3017,6 +3024,63 @@ mod work_rename_tests {
         assert!(e.contains("Rename [intake] to [work]") && e.contains("[intake.*] table to [work.*]") && e.contains("work_dir to clones_dir"), "{e}");
         let e = reject_pre_rename_work_config("[work]\nenabled = true\nwork_dir = \"~/w\"\n").unwrap_err().to_string();
         assert!(e.contains("work.work_dir"), "{e}");
+    }
+
+    #[test]
+    fn the_final_machine_examples_parse_over_the_base_example() {
+        // ADR-047: tools/deploy/nucleus.{homelab,mac}.toml.example replace
+        // tables of nucleus.toml.example; the result must load.
+        fn merge(base: &mut toml::Value, over: toml::Value) {
+            match (base, over) {
+                (toml::Value::Table(b), toml::Value::Table(o)) => {
+                    for (k, v) in o {
+                        match b.get_mut(&k) {
+                            Some(slot @ toml::Value::Table(_)) if v.is_table() => merge(slot, v),
+                            _ => {
+                                b.insert(k, v);
+                            }
+                        }
+                    }
+                }
+                (b, o) => *b = o,
+            }
+        }
+        let cases = [
+            ("homelab", include_str!("../../tools/deploy/nucleus.homelab.toml.example"), true),
+            ("mac", include_str!("../../tools/deploy/nucleus.mac.toml.example"), false),
+        ];
+        for (name, text, control) in cases {
+            let mut base: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+            let over: toml::Value = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            merge(&mut base, over);
+            let merged = toml::to_string(&base).unwrap();
+            reject_pre_rename_work_config(&merged).unwrap();
+            let cfg: TomlConfig = toml::from_str(&merged).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(cfg.nodes.enabled, "{name}: placement and nodes on");
+            assert!(cfg.vault_sync.enabled, "{name}: vault sync on");
+            assert_eq!(cfg.vault_sync.primary, control, "{name}: the homelab is the vault primary");
+            assert_eq!(cfg.nodes.name, name);
+            assert!(cfg.nodes.bind.as_deref().is_some_and(|b| b.starts_with("100.")), "{name}: a tailnet bind");
+            assert!(!cfg.nodes.repos.is_empty() && !cfg.nodes.toolchains.is_empty(), "{name}: capabilities declared");
+            if control {
+                assert_eq!(cfg.nodes.peers.len(), 1, "the control plane places on the Mac");
+                assert!(cfg.nodes.callers.is_empty());
+                assert!(cfg.nodes.mac_apps.is_empty());
+                assert!(cfg.nodes.signer_socket.is_some());
+                assert!(cfg.backup.password_file.is_some(), "no Keychain on Linux");
+                assert_eq!(cfg.generations.service_check[0], "tools/systemd/check.sh");
+            } else {
+                assert_eq!(cfg.nodes.callers.len(), 1, "the Mac answers the control plane");
+                assert!(cfg.nodes.peers.is_empty());
+                assert!(cfg.nodes.mac_apps.iter().any(|a| a == "Mail"));
+                assert_eq!(cfg.nodes.identity, "cli");
+                assert!(cfg.vault_sync.peers.iter().any(|p| p.primary));
+                assert_eq!(cfg.generations.service_check[0], "tools/launchd/check.sh");
+            }
+            for c in &cfg.nodes.callers {
+                assert!(c.tailscale_node.contains('.') && (c.tailscale_tag.is_some() || c.tailscale_login.is_some()));
+            }
+        }
     }
 
     #[test]

@@ -24,8 +24,17 @@
 # ~/.local/bin/caddy present), so installs on non-perimeter hosts are
 # unaffected.
 #
+# Machine role (ADR-047): every template is generated from tools/jobs.toml
+# and names its roles on a `nucleus-roles:` line. With NUCLEUS_MACHINE_ROLE
+# set in .env (control or node), only the jobs of that role are installed,
+# and an installed job of another role is booted out and removed like an
+# orphan: on the Mac in the final layout (role node) the next full install
+# removes the bots, the ticks and the dashboard that moved to the homelab.
+# Unset: every template is installed (the single-machine layout).
+#
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
+#   ./tools/launchd/install.sh --dry-run         # print what a full install would do
 #   ./tools/launchd/install.sh discord           # install one (substring match)
 #   ./tools/launchd/install.sh caddy             # just the caddy perimeter daemon
 #   ./tools/launchd/install.sh newsyslog         # just the log-rotation config
@@ -49,6 +58,23 @@ if [ -f "$WORKSPACE_ROOT/.env" ]; then
 fi
 
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
+ROLE="${NUCLEUS_MACHINE_ROLE:-}"
+case "$ROLE" in
+  ""|control|node) ;;
+  *) echo "NUCLEUS_MACHINE_ROLE must be control or node, got '$ROLE'" >&2; exit 2 ;;
+esac
+
+# Does the template at $1 belong on this machine? Templates name their roles
+# on a `nucleus-roles:` line (tools/jobs.toml); one without the line, or no
+# role set, belongs everywhere.
+for_this_role() {
+  [ -z "$ROLE" ] && return 0
+  local roles
+  roles="$(sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1)"
+  [ -z "$roles" ] && return 0
+  case " $roles " in *" $ROLE "*) return 0 ;; esac
+  return 1
+}
 
 # Resolve the timezone for plists' StartCalendarInterval scheduling.
 # launchd locks in the timezone when it loads a plist — if you change
@@ -87,7 +113,18 @@ install_caddy() {
   fi
   echo "installing caddy perimeter (root LaunchDaemon on :443 — sudo required)"
   # Re-render Caddyfile + plist from current .env + live tailnet IP.
-  if ! "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null; then
+  local rc=0
+  "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null || rc=$?
+  if [ "$rc" = 3 ]; then
+    # ADR-047: the dashboard moved to the control plane and nothing else is
+    # served here — this machine's route is removed.
+    if [ -f "$CADDY_SYS" ]; then
+      echo "removing ${PREFIX}.caddy: the dashboard is served by the control plane (NUCLEUS_MACHINE_ROLE=node) — sudo required"
+      sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true
+      sudo rm -f "$CADDY_SYS"
+    fi
+    return 0
+  elif [ "$rc" != 0 ]; then
     echo "  caddy config generation failed (is tailscale up?) — perimeter not reloaded"
     return 1
   fi
@@ -132,10 +169,18 @@ prune_orphans() {
     [ "$service" = "caddy" ] && continue
     if [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; then
       echo "pruning orphan $base (no template — removed service)"
-      launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
-      rm -f "$plist"
-      removed=$((removed + 1))
+    elif ! for_this_role "$SCRIPT_DIR/$service.plist.example"; then
+      echo "removing $base (not a job of role $ROLE on this machine — ADR-047)"
+    else
+      continue
     fi
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "  (dry run: not removed)"
+      continue
+    fi
+    launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
+    rm -f "$plist"
+    removed=$((removed + 1))
   done
   [ "$removed" -gt 0 ] && echo "pruned $removed orphan plist(s)"
   return 0
@@ -164,6 +209,12 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 
+DRY_RUN=0
+if [ "${1:-}" = "--dry-run" ]; then
+  DRY_RUN=1
+  shift
+fi
+
 FILTER="${1:-}"
 [ -z "$FILTER" ] && prune_orphans
 
@@ -172,7 +223,14 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
   if [ -n "$FILTER" ] && [[ "$service" != *"$FILTER"* ]]; then
     continue
   fi
+  if ! for_this_role "$template"; then
+    continue
+  fi
   dest="$DEST/${PREFIX}.${service}.plist"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would install ${PREFIX}.${service}"
+    continue
+  fi
   sed \
     -e "s|__USER_HOME__|$HOME|g" \
     -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
@@ -195,6 +253,8 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     || { sleep 1; launchctl bootstrap "$DOMAIN" "$dest"; }
   echo "installed ${PREFIX}.${service}"
 done
+
+[ "$DRY_RUN" = 1 ] && { echo "dry run: nothing changed"; exit 0; }
 
 # Log rotation (ADR-020) — when no filter, or when the filter matches.
 if [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; then
