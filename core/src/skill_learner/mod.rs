@@ -30,6 +30,7 @@
 //! review every session again. It is not rebuilt from anything.
 
 pub mod auto;
+pub mod auto_edit;
 pub mod candidates;
 pub mod knowledge;
 pub mod ledger;

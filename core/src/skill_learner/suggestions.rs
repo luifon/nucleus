@@ -1063,6 +1063,8 @@ pub async fn reject(pool: &SqlitePool, id: i64, reason: Option<&str>) -> Result<
         bail!("suggestion #{id} is not pending");
     }
     tx.commit().await?;
+    let name: String = sqlx::query_scalar("SELECT name FROM suggestions WHERE id = ?1").bind(id).fetch_one(pool).await?;
+    super::auto::record_decision(pool, super::auto::TargetKind::Skill, &name, false, false).await?;
     Ok(())
 }
 
@@ -1202,6 +1204,34 @@ pub async fn accept(
 /// keep it past the write (the dashboard holds it through its `.nucleus`
 /// commit, so the commit holds no other writer's change).
 pub async fn accept_locked(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    id: i64,
+    draft_hash: &str,
+    library: &super::LibraryLock,
+) -> Result<AcceptOutcome> {
+    let edited = get(pool, id).await?.map(|s| s.edited).unwrap_or(false);
+    let out = accept_inner(pool, workspace_root, roots, id, draft_hash, library).await?;
+    // The operator's decision counts toward automatic mode (ADR-042 §6.5).
+    super::auto::record_decision(pool, super::auto::TargetKind::Skill, &out.name, true, edited).await?;
+    Ok(out)
+}
+
+/// [`accept_locked`] for an automatic edit (ADR-042 §6): the same checks
+/// and write, without counting as an operator decision.
+pub async fn accept_locked_auto(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    id: i64,
+    draft_hash: &str,
+    library: &super::LibraryLock,
+) -> Result<AcceptOutcome> {
+    accept_inner(pool, workspace_root, roots, id, draft_hash, library).await
+}
+
+async fn accept_inner(
     pool: &SqlitePool,
     workspace_root: &Path,
     roots: &LibraryRoots,

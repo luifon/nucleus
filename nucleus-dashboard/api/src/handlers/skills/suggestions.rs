@@ -106,6 +106,8 @@ pub(super) async fn accept(
     payload: Result<Json<AcceptSuggestionReq>, JsonRejection>,
 ) -> Result<Json<SuggestionAcceptResp>, SkillsError> {
     same_origin(&headers)?;
+    super::super::operator_confirmation::require_fresh_operator_confirmation(&*s.confirm, &headers)
+        .map_err(SkillsError::Forbidden)?;
     let Json(req) = payload?;
     let pool = writable(&s, req.id).await?;
     // Both locks are held through the `.nucleus` commit, as for a move or

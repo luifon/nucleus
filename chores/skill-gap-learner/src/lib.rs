@@ -723,6 +723,46 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         tracing::info!("learn: {line}");
         run.lines.push(line);
     }
+
+    // ADR-042 §6: pending suggestions of targets in automatic mode, after
+    // the second review and the code checks; then the digest of the edits.
+    use nucleus_core::skill_learner::auto_edit;
+    let codex = auto_edit::CodexReviewer {
+        bin: settings.agents.codex_bin.clone(),
+        timeout: Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
+    };
+    let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
+    let roots = skills::LibraryRoots::for_workspace(workspace_root);
+    let reviewers = auto_edit::Reviewers { primary: &codex, fallback: &claude };
+    for line in auto_edit::process_pending(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, &reviewers).await {
+        tracing::info!("learn: {line}");
+        run.lines.push(line);
+    }
+    if settings.skill_learner.notify {
+        let sent = async {
+            let Some((_, ids)) = auto_edit::digest(&pool, false).await? else { return anyhow::Ok(None) };
+            let Some(body) = auto_edit::digest_notice(&ids) else { return Ok(None) };
+            let store = skill_learner::store_id(&pool).await?;
+            let wa = nucleus_core::whatsapp_queue::open(workspace_root).await?;
+            let key = format!("agents-auto:digest:{store}:{}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+            let row = nucleus_core::whatsapp_queue::enqueue_text_once(
+                &wa,
+                nucleus_core::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+                &body,
+                "agents-auto",
+                &key,
+            )
+            .await?;
+            auto_edit::digest(&pool, true).await?;
+            Ok(Some(row))
+        }
+        .await;
+        match sent {
+            Ok(Some(row)) => tracing::info!("learn: queued the automatic-edit digest (outbound #{row})"),
+            Ok(None) => {}
+            Err(e) => run.fail(format!("the automatic-edit digest was not queued: {e:#}")),
+        }
+    }
 }
 
 /// Archive agent-created, unpinned skills whose last activity is older than

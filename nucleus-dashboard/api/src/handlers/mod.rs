@@ -5,6 +5,7 @@ pub mod diary;
 pub mod documents;
 pub mod work;
 pub mod news;
+pub mod operator_confirmation;
 pub mod reminders;
 pub mod skills;
 pub mod usage;

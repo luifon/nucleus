@@ -24,12 +24,17 @@ impl Fixture {
         Self { _tmp: tmp, ws, home, roots, pool }
     }
 
+    /// A state whose ADR-040 confirmation passes (the routes behind it are
+    /// tested here; the refusal in `accept_needs_the_adr_040_confirmation`).
     fn state(&self) -> Arc<SkillsState> {
-        Arc::new(SkillsState::with_roots(
-            self.roots.clone(),
-            private_dir(&self.ws),
-            Some(self.pool.clone()),
-        ))
+        let mut s = SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone()));
+        s.confirm = Arc::new(crate::handlers::operator_confirmation::ConfirmedForTest);
+        Arc::new(s)
+    }
+
+    /// The production state: no ADR-040 yet.
+    fn production_state(&self) -> Arc<SkillsState> {
+        Arc::new(SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone())))
     }
 
     fn global(&self) -> PathBuf {
@@ -646,6 +651,22 @@ mod suggestion_routes {
         assert!(!f.roots.repo.exists(), "the committed tree is never written");
         let (_, review) = call(&app, "GET", &format!("/suggestions/detail?id={a}"), None).await;
         assert_eq!(review["suggestion"]["status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn accept_needs_the_adr_040_confirmation() {
+        let f = Fixture::new().await;
+        f.init_private_repo();
+        let app = router(f.production_state());
+        let a = file(&f, SuggestionKind::Create, "service-deploy").await;
+        let (_, review) = call(&app, "GET", &format!("/suggestions/detail?id={a}"), None).await;
+        let (code, err) =
+            call(&app, "POST", "/suggestions/accept", Some(serde_json::json!({"id": a, "draft_hash": review["draft_hash"]}))).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{err}");
+        assert!(err["error"].as_str().unwrap().contains("ADR-040"), "{err}");
+        let (_, review) = call(&app, "GET", &format!("/suggestions/detail?id={a}"), None).await;
+        assert_eq!(review["suggestion"]["status"], "pending");
+        assert!(!f.roots.personal.join("service-deploy").exists());
     }
 
     #[tokio::test]

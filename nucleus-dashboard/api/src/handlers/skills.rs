@@ -62,6 +62,8 @@ pub struct SkillsState {
     /// cannot check which reminders reference a skill.
     pub reminders: Option<SqlitePool>,
     write_lock: tokio::sync::Mutex<()>,
+    /// The ADR-040 confirmation an accept needs (ADR-042 §4.2).
+    pub(crate) confirm: Arc<dyn super::operator_confirmation::OperatorConfirmation>,
 }
 
 impl SkillsState {
@@ -74,7 +76,13 @@ impl SkillsState {
     }
 
     pub fn with_roots(roots: LibraryRoots, private_repo: PathBuf, reminders: Option<SqlitePool>) -> Self {
-        Self { roots, private_repo, reminders, write_lock: tokio::sync::Mutex::new(()) }
+        Self {
+            roots,
+            private_repo,
+            reminders,
+            write_lock: tokio::sync::Mutex::new(()),
+            confirm: Arc::new(super::operator_confirmation::Adr040NotBuilt),
+        }
     }
 
     /// The workspace root (the parent of `.nucleus`).
