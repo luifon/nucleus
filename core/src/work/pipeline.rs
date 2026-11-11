@@ -210,6 +210,8 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     // A PR closed without a merge is read again for a while (reopened or
     // merged later).
     ids.extend(store::not_merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
+    // A merged item whose work-log entry failed is tried again.
+    ids.extend(store::work_log_pending_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
@@ -229,6 +231,9 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             }
         }
         let item = store::item(&ctx.db, id).await?;
+        if let Err(e) = record_work_log(ctx, &item).await {
+            r.errors.push(format!("#{id} work log: {e:#}"));
+        }
         if let Err(e) = flush_whatsapp(ctx, &item).await {
             r.errors.push(format!("#{id} WhatsApp delivery: {e:#}"));
         }
@@ -2202,6 +2207,7 @@ async fn start_task(
     if ev.source == "github" {
         links.push(("issue".to_string(), ev.external_id.clone()));
     }
+    let agent = engineer_agent(ctx, item)?;
     let task = tasks::create(
         &ctx.tasks_db,
         NewTask {
@@ -2225,6 +2231,7 @@ async fn start_task(
             links,
             workdir: Some(workdir.to_path_buf()),
             profile,
+            agent,
         },
         &Scope::Operator,
     )
@@ -2237,6 +2244,92 @@ async fn start_task(
     ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
     tracing::info!(item = item.id, task = task.short_id(), kind, "work: stage task started");
     Ok(task.id)
+}
+
+// ── engineers (ADR-042) ───────────────────────────────────────────────────
+
+/// Every agent profile, with this pipeline's repositories as engineers.
+/// `agents.toml` is read when the workspace has one.
+fn agent_profiles(ctx: &Ctx) -> Result<Vec<crate::agents::profiles::Profile>> {
+    let path = ctx.ws.join("agents.toml");
+    let registry =
+        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
+    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
+    crate::agents::profiles::load(&ctx.ws, &registry, &repos)
+}
+
+/// The engineer of the item's repository.
+fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
+    let profiles = agent_profiles(ctx).context("loading the agent profiles (ADR-042)")?;
+    Ok(crate::agents::profiles::engineer_for_repo(&profiles, &item.repo).cloned())
+}
+
+/// The agent a stage task runs as: the engineer of the item's repository,
+/// with its knowledge appended to the worker's system prompt (ADR-042
+/// §3.6). Every pipeline repository has an engineer; an error (a broken
+/// private registry, an unreadable knowledge file) fails the step.
+fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
+    let Some(p) = item_engineer(ctx, item)? else { return Ok(None) };
+    let knowledge = crate::agents::profiles::read_knowledge(&ctx.ws, &p.name)?;
+    let context = crate::agents::profiles::knowledge_context(&p, &knowledge).unwrap_or_default();
+    Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
+}
+
+/// Append the item's result to its engineer's work log once (ADR-042
+/// §3.5): item, plan version, result, and the review comments of
+/// collaborators on its pull request. The entry is recorded in work.db's
+/// meta so it is written once per result, and retried on the next tick
+/// when it fails.
+async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
+    let result = match item.stage() {
+        Stage::Merged => "merged",
+        Stage::NotMerged => "not_merged",
+        _ => return Ok(()),
+    };
+    let key = format!("worklog:{}:{result}", item.id);
+    if store::meta(&ctx.db, &key).await?.is_some() {
+        return Ok(());
+    }
+    let Some(profile) = item_engineer(ctx, item)? else {
+        store::set_meta(&ctx.db, &key, "no-engineer").await?;
+        return Ok(());
+    };
+    let mut comments = Vec::new();
+    if let Some(url) = &item.pr_url {
+        let number: u64 = pr_number(url).parse().with_context(|| format!("no pull request number in {url}"))?;
+        let viewer = ctx.viewer().await?.to_string();
+        let gate = ctx.cfg.repo(&item.repo).map(|r| github_adapter(ctx, r)).context("the item's repository is not configured")?;
+        for c in github::pr_comments(&*ctx.gh, &item.repo, number).await? {
+            // Nucleus's own comments are code-owned text; anyone who is not
+            // a collaborator never reaches a profile (ADR-042 §3.7).
+            if c.author.eq_ignore_ascii_case(&viewer) || !gate.is_collaborator(&c.author, true).await.unwrap_or(false) {
+                continue;
+            }
+            comments.push(crate::agents::worklog::ReviewComment {
+                author: c.author,
+                body: c.body,
+                kind: c.kind.to_string(),
+                url: c.url,
+                at: c.at,
+            });
+        }
+    }
+    let entry = crate::agents::worklog::WorkLogEntry {
+        key: crate::agents::worklog::WorkLogEntry::key_for(item.id, result),
+        at: crate::timestamp::now(),
+        item: item.id,
+        repo: item.repo.clone(),
+        plan_version: item.approved_version,
+        result: result.into(),
+        pr_url: item.pr_url.clone(),
+        tests: item.tests_status.clone(),
+        classification: item.classification.clone(),
+        review_comments: comments,
+    };
+    let ws = ctx.ws.clone();
+    tokio::task::spawn_blocking(move || crate::agents::worklog::append(&ws, &profile, entry)).await??;
+    store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
+    Ok(())
 }
 
 fn worktree(item: &Item) -> Result<PathBuf> {

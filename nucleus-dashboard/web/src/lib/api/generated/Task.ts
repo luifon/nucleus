@@ -50,4 +50,10 @@ workdir: string | null,
  * The worker's tool posture ([`WorkerProfile`]): `agentic`,
  * `read-only` or `code`.
  */
-profile: string, };
+profile: string,
+/**
+ * The agent profile the worker session runs as (ADR-042): its label
+ * for the run log and usage attribution (ADR-016, ADR-034). `None`:
+ * the generic `tasks` label.
+ */
+agent_label: string | null, };

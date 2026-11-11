@@ -17,6 +17,7 @@
 pub mod private_git;
 pub mod profiles;
 pub mod repo_key;
+pub mod worklog;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

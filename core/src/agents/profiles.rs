@@ -496,6 +496,51 @@ pub fn engineer_for_repo<'a>(profiles: &'a [Profile], repo: &str) -> Option<&'a 
     profiles.iter().find(|p| p.engineer.as_ref().is_some_and(|e| e.github.as_deref() == Some(g.as_str())))
 }
 
+/// Tool rules a worker that runs as a profile gets (ADR-042 §6.6): no file
+/// tool may write under `.nucleus/agents/` (registries, knowledge files,
+/// work logs). Knowledge changes only through suggestions, and the work log
+/// only through code. Claude Code reads `//` as the file-system root.
+pub fn worker_denied_paths(workspace_root: &Path) -> Vec<String> {
+    let dir = agents_dir(workspace_root);
+    let abs = dir.to_string_lossy();
+    let rel = abs.trim_start_matches('/');
+    ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+        .iter()
+        .map(|t| format!("{t}(//{rel}/**)"))
+        .collect()
+}
+
+/// The text a pipeline step's session gets appended to its system prompt:
+/// the engineer's accepted knowledge, introduced by code. `None` when the
+/// profile has no knowledge yet and no skills.
+pub fn knowledge_context(profile: &Profile, knowledge: &str) -> Option<String> {
+    let knowledge = knowledge.trim();
+    if knowledge.is_empty() && profile.skills.is_empty() {
+        return None;
+    }
+    let what = match (&profile.kind, profile.engineer.as_ref().and_then(|e| e.github.as_deref())) {
+        (ProfileKind::Engineer, Some(g)) => format!("the engineer of the repository {g}"),
+        (ProfileKind::Engineer, None) => "the engineer of this repository".to_string(),
+        (ProfileKind::Area, _) => format!("the area agent `{}`", profile.name),
+        (ProfileKind::Venue, _) => format!("the venue agent `{}`", profile.name),
+    };
+    let mut out = format!(
+        "# Agent profile: {name}\n\nYou run as {what} (profile `{name}`). The text below is this \
+         profile's knowledge, accepted by the operator from earlier work. Use it as background. \
+         When it disagrees with the repository or with your brief, the repository and the brief \
+         are right; say so in your reply. You cannot change this knowledge or the profile's work \
+         log: changes are filed as suggestions.\n",
+        name = profile.name
+    );
+    if !profile.skills.is_empty() {
+        out.push_str(&format!("\nSkills of this profile: {}.\n", profile.skills.join(", ")));
+    }
+    if !knowledge.is_empty() {
+        out.push_str(&format!("\n<profile-knowledge>\n{knowledge}\n</profile-knowledge>\n"));
+    }
+    Some(out)
+}
+
 /// A TOML string literal.
 fn toml_str(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()

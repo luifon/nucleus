@@ -185,6 +185,10 @@ pub struct Task {
     /// The worker's tool posture ([`WorkerProfile`]): `agentic`,
     /// `read-only` or `code`.
     pub profile: String,
+    /// The agent profile the worker session runs as (ADR-042): its label
+    /// for the run log and usage attribution (ADR-016, ADR-034). `None`:
+    /// the generic `tasks` label.
+    pub agent_label: Option<String>,
 }
 
 /// What a worker session may do. The Settings denylist always applies; a
@@ -330,7 +334,25 @@ pub struct NewTask {
     /// Must be an existing absolute directory.
     pub workdir: Option<PathBuf>,
     pub profile: WorkerProfile,
+    /// The agent profile the worker runs as (ADR-042). Set only by
+    /// in-process producers (the issue pipeline), never from the CLI.
+    pub agent: Option<TaskAgent>,
 }
+
+/// The agent profile of a task's worker (ADR-042 §3.6, §7).
+#[derive(Debug, Clone)]
+pub struct TaskAgent {
+    /// The run-log and usage label (`engineer-<name>`): a lowercase
+    /// kebab-case name.
+    pub label: String,
+    /// Text appended to the worker's system prompt (the profile's
+    /// knowledge, wrapped by code). At most [`MAX_AGENT_CONTEXT_CHARS`].
+    pub context: String,
+}
+
+/// Longest agent context a task carries. The knowledge file's own limit
+/// (`[agents] knowledge_max_chars`) is lower; this bounds the column.
+pub const MAX_AGENT_CONTEXT_CHARS: usize = 64_000;
 
 /// Which tasks a caller may see and act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,13 +463,19 @@ ALTER TABLE tasks ADD COLUMN profile TEXT NOT NULL DEFAULT 'agentic'";
 const SCHEMA_V6: &str = "
 ALTER TABLE tasks ADD COLUMN delivery_inbox_ref INTEGER";
 
+/// v7: the agent profile a worker runs as (ADR-042): its label, and the
+/// text appended to its system prompt (an engineer's knowledge).
+const SCHEMA_V7: &str = "
+ALTER TABLE tasks ADD COLUMN agent_label TEXT;
+ALTER TABLE tasks ADD COLUMN agent_context TEXT";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
 const TASK_COLUMNS: &str = "id, kind, title, brief, origin, origin_ref, parent_id, requested_by, \
     status, created_at, started_at, finished_at, heartbeat_at, cancel_requested_at, runner_pid, \
     session_id, tmux_window, transcript_path, result, error, delivered_at, delivery_claimed_at, \
-    delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile";
+    delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile, agent_label";
 
 /// Open (creating and migrating) tasks.db. Writers only.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
@@ -484,6 +512,11 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
                 version: 6,
                 name: "result digest by the chat session",
                 step: crate::migrate::Step::Sql(SCHEMA_V6),
+            },
+            crate::migrate::Migration {
+                version: 7,
+                name: "agent profile of a worker",
+                step: crate::migrate::Step::Sql(SCHEMA_V7),
             },
         ],
     )
@@ -555,6 +588,14 @@ fn validate(t: &mut NewTask) -> Result<()> {
     if t.brief.is_empty() {
         bail!("a task needs a brief");
     }
+    if let Some(a) = &t.agent {
+        if !crate::agents::profiles::valid_name(&a.label) {
+            bail!("the agent label {:?} is not lowercase kebab-case", a.label);
+        }
+        if a.context.chars().count() > MAX_AGENT_CONTEXT_CHARS {
+            bail!("the agent context is longer than {MAX_AGENT_CONTEXT_CHARS} characters");
+        }
+    }
     let n = t.brief.chars().count();
     if n > MAX_BRIEF_CHARS {
         bail!(
@@ -602,8 +643,8 @@ pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO tasks (id, kind, title, brief, origin, origin_ref, parent_id, requested_by,
-                            status, created_at, workdir, profile)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11)",
+                            status, created_at, workdir, profile, agent_label, agent_context)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13)",
     )
     .bind(&id)
     .bind(&t.kind)
@@ -616,6 +657,8 @@ pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<
     .bind(&now)
     .bind(t.workdir.as_ref().map(|d| d.to_string_lossy().into_owned()))
     .bind(t.profile.as_str())
+    .bind(t.agent.as_ref().map(|a| a.label.clone()))
+    .bind(t.agent.as_ref().map(|a| a.context.clone()))
     .execute(&mut *tx)
     .await?;
     for (rel, target) in &t.links {
@@ -1267,16 +1310,25 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
+    let agent_context: Option<String> =
+        sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
     let ctx = ProfileContext {
         workspace_root: &workdir,
         claude: &settings.claude,
         tmux_session: &settings.tasks.tmux_session,
-        agent_label: TASKS_AGENT_LABEL,
+        agent_label: task.agent_label.as_deref().unwrap_or(TASKS_AGENT_LABEL),
     };
     let mut denied = worker_denylist();
     denied.extend(worker_profile.disallowed_tools());
+    if task.agent_label.is_some() {
+        denied.extend(crate::agents::profiles::worker_denied_paths(workspace_root));
+    }
     let profile = SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!("{WORKER_PROMPT}{}", worker_profile.prompt()))
+        .system_prompt(format!(
+            "{WORKER_PROMPT}{}{}",
+            worker_profile.prompt(),
+            agent_context.as_deref().map(|c| format!("\n\n{c}")).unwrap_or_default()
+        ))
         .window_name(format!("task-{}", task.short_id()))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task.id.clone())
@@ -2184,6 +2236,7 @@ mod tests {
             links: vec![("issue".into(), "example#1".into())],
             workdir: None,
             profile: WorkerProfile::Agentic,
+            agent: None,
         }
     }
 
@@ -2938,6 +2991,7 @@ mod tests {
             delivery_error: None,
             workdir: None,
             profile: "agentic".into(),
+            agent_label: None,
         };
         let texts = crate::config::TaskTexts::default();
         assert_eq!(outcome_message(&t, &texts), "⚠️ Task 01234567 failed — T\nboom");

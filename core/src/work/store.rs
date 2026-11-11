@@ -1090,6 +1090,21 @@ pub async fn not_merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i6
         .await?)
 }
 
+/// Items that reached `merged` or `not_merged` in the last `days` days and
+/// have no ADR-042 work-log entry for that result yet.
+pub async fn work_log_pending_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Ok(sqlx::query_scalar(
+        "SELECT i.id FROM items i
+          WHERE i.stage IN ('merged', 'not_merged') AND i.closed_at > ?1
+            AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'worklog:' || i.id || ':' || i.stage)
+          ORDER BY i.id",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Record that notice `message_id` waits: `hold` names why and what it was
 /// about (`viewed:<stage>:<plan version>`).
 pub async fn set_wa_hold(pool: &SqlitePool, message_id: i64, hold: &str) -> Result<()> {

@@ -622,6 +622,7 @@ async fn import_in(
     if !out.ok {
         bail!("git add failed: {}", out.stderr);
     }
+    keep_base_local_md(mirror, &base_listing, &env).await?;
     let staged = mirror_git(mirror, &pre, &["ls-files", "--stage", "-z"], &env).await?;
     let staged_links = gitlinks(&staged.stdout, false);
     for link in &staged_links {
@@ -777,6 +778,46 @@ impl BaseTree {
     }
 }
 
+/// The file name Claude Code reads as the operator's local instructions.
+pub const LOCAL_MD: &str = "CLAUDE.local.md";
+
+/// True when the last component of `rel` is `CLAUDE.local.md` in any
+/// letter case (on a case-insensitive file system every variant is the
+/// same file; on a case-sensitive one a variant is skipped too, which only
+/// leaves out more).
+pub fn is_local_md(rel: &[u8]) -> bool {
+    let name = rel.rsplit(|b| *b == b'/').next().unwrap_or(rel);
+    name.eq_ignore_ascii_case(LOCAL_MD.as_bytes())
+}
+
+/// Put every `CLAUDE.local.md` of the base tree back into the import's
+/// index with its base mode and object, so the item's commit neither
+/// changes nor deletes one (ADR-042 §3.4, footnote 7: the base version is
+/// kept). A path that is not UTF-8 refuses the import.
+async fn keep_base_local_md(mirror: &Path, base_listing: &[u8], env: &[(&str, &str)]) -> Result<()> {
+    for rec in base_listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = rec.iter().position(|b| *b == b'\t') else { continue };
+        let (head, path) = (&rec[..tab], &rec[tab + 1..]);
+        if !is_local_md(path) {
+            continue;
+        }
+        let head = String::from_utf8_lossy(head);
+        let mut parts = head.split(' ');
+        let (Some(mode), Some(_kind), Some(sha)) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("unexpected ls-tree record for a CLAUDE.local.md");
+        };
+        let Ok(path) = std::str::from_utf8(path) else {
+            refuse!("the base tracks a CLAUDE.local.md whose path is not UTF-8; nothing was imported");
+        };
+        let info = format!("{mode},{sha},{path}");
+        let out = mirror_git(mirror, &[], &["update-index", "--add", "--cacheinfo", &info], env).await?;
+        if !out.ok {
+            bail!("keeping the base {path} failed: {}", out.stderr);
+        }
+    }
+    Ok(())
+}
+
 fn join_rel(parent: &[u8], name: &[u8]) -> Vec<u8> {
     if parent.is_empty() {
         name.to_vec()
@@ -850,6 +891,14 @@ async fn walk_clone(
                     next.push((rel, is_ignored));
                 }
                 Kind::File | Kind::Symlink => {
+                    // A CLAUDE.local.md is never imported (ADR-042 §3.4):
+                    // an engineer may write one into a checkout, excluded
+                    // only through `.git/info/exclude`, which this walk does
+                    // not read. A tracked one keeps its base version
+                    // (restored after `git add`, see `keep_base_local_md`).
+                    if is_local_md(&rel) {
+                        continue;
+                    }
                     if !is_ignored || tracked {
                         out.push((rel, false));
                     }
@@ -1505,6 +1554,35 @@ mod tests {
         assert!(out(&mirror, &["--git-dir=.", "ls-tree", &sha, "dir"]).starts_with("120000 "));
         let all = out(&mirror, &["--git-dir=.", "ls-tree", "-r", "--name-only", &sha]);
         assert!(!all.contains("dir/"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn claude_local_md_is_never_imported_and_a_tracked_one_keeps_its_base() {
+        let (_d, root, remote) = fixture();
+        let seed = root.join("seed");
+        sh(&seed, "mkdir -p sub && echo base > sub/CLAUDE.local.md && git add sub && git commit -qm local && git push -q origin HEAD:main");
+        let work = root.join("work");
+        let mirror = sync_mirror(&work, "acme/widget", &remote).await.unwrap();
+        let wt = worktree_path(&work, "acme/widget", 9);
+        let (base, _) = prepare_clone(&mirror, &wt, "main", 9, Some("nucleus/item-9")).await.unwrap();
+        // An engineer's local file (untracked), a letter-case variant in
+        // another directory, a change to the tracked one, and a real change.
+        std::fs::write(wt.join("CLAUDE.local.md"), "private notes\n").unwrap();
+        std::fs::create_dir_all(wt.join("other")).unwrap();
+        std::fs::write(wt.join("other/claude.LOCAL.md"), "variant\n").unwrap();
+        std::fs::write(wt.join("sub/CLAUDE.local.md"), "changed\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "real change\n").unwrap();
+        let sha = import(&mirror, &remote, &wt, &base, 9, &spec(), &LIMITS).await.unwrap().unwrap();
+        assert_eq!(changed_files(&mirror, &base, &sha).await.unwrap(), ["a.txt"]);
+        assert_eq!(out(&mirror, &["--git-dir=.", "show", &format!("{sha}:sub/CLAUDE.local.md")]), "base\n");
+        // A deleted tracked one is kept too.
+        std::fs::remove_file(wt.join("sub/CLAUDE.local.md")).unwrap();
+        let sha = import(&mirror, &remote, &wt, &base, 9, &spec(), &LIMITS).await.unwrap().unwrap();
+        assert_eq!(changed_files(&mirror, &base, &sha).await.unwrap(), ["a.txt"]);
+        // Only a CLAUDE.local.md changed: no commit at all.
+        std::fs::write(wt.join("a.txt"), std::fs::read(seed.join("a.txt")).unwrap()).unwrap();
+        assert_eq!(import(&mirror, &remote, &wt, &base, 9, &spec(), &LIMITS).await.unwrap(), None);
+        assert!(is_local_md(b"x/Claude.Local.MD") && !is_local_md(b"CLAUDE.md") && !is_local_md(b"CLAUDE.local.md.bak"));
     }
 
     #[tokio::test]

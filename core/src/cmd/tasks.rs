@@ -219,6 +219,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     // choose where a worker runs or relax its posture.
                     workdir: None,
                     profile: tasks::WorkerProfile::Agentic,
+                    agent: None,
                 },
                 &scope,
             )
