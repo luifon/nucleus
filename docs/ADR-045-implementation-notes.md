@@ -956,26 +956,66 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
   once.
 - The request restriction and the egress proxy of Part 4 stay on while the
   operator acts: a click that leads to another origin is blocked.
-- **No filled password in a frame** (review M3). Before the screencast
-  starts, `live_view(password)` runs `scripts::CLEAR_PASSWORDS` in every
-  frame's isolated world (`Runtime.callFunctionOn` with the execution
-  context and the item's password as its argument; the Rust copy is zeroed
-  after). It empties every `type="password"` field and every `input` or
-  `textarea` whose value holds the password, whatever its type, with
-  `input` and `change` events so a framework forgets its copy, and counts
-  the ones still filled plus one when the frame's rendered text
-  (`innerText`) shows the password. A frame that cannot be checked, a page
-  that puts the password back, or page text that shows it refuses the live
-  view: the login answers `needs_operator` without a step and the page
-  closes. The broker keeps the store item until the live view has started
-  (`hold_step` gets its password) and drops it then. A "show password"
-  toggle then shows an empty field.
-  The Mac check found that the first version selected fields by
-  `type="password"` only: a page that had switched the field to
-  `type="text"` ("show password" already on) kept the password in the
-  screencast (`real_browser_live_view_empties_a_shown_password` failed with
-  the password in the posted form). Fields in a closed shadow root and a
-  password drawn into a canvas or an image are not covered.
+- **No filled password in a frame** (review M3, fix round H1, H2, L5,
+  L6). The password must never be readable in a frame for the whole life
+  of the live view:
+  - **Where it looks.** `scripts::CLEAR_PASSWORDS` runs in the broker's
+    isolated world of every frame (`Runtime.callFunctionOn`), which the
+    page's scripts cannot reach. It walks the frame's composed tree: the
+    document, every open shadow root found while walking, and every closed
+    shadow root, which a script cannot reach: the broker finds those with
+    `DOM.getDocument` (`depth: -1`, `pierce: true`) per session, resolves
+    them into that frame's isolated world (`DOM.resolveNode`) and passes
+    them as arguments. Each frame (same-origin, `srcdoc`, out-of-process)
+    is checked on its own session; a frame or closed root that cannot be
+    reached is an error and fails closed.
+  - **What counts as shown** (compared without letter case): an `input` or
+    `textarea` value, or a field's `value` attribute, that holds the
+    password or is a prefix of it of 4 or more characters (a `maxlength`
+    field keeps a prefix); a textarea's default text; any other attribute
+    that holds it; the document's rendered text (`innerText`) or a shadow
+    root's text. Field values and `value` attributes are emptied (the
+    attribute too, so `form.reset()` brings back nothing); attributes and
+    text cannot be emptied.
+  - **Start.** Before the screencast, mode `start` also empties every
+    non-empty password field and fires `input` and `change` so a framework
+    forgets its copy, then installs a guard in each frame: a mutation
+    observer and `input`/`change`/`reset` listeners on every root, and a
+    pass before every rendered frame (`requestAnimationFrame`). A second
+    pass that still finds the password (a field the page fills again at
+    once, or text) refuses the live view: the login answers
+    `needs_operator` without a step and the page closes.
+  - **For the life of the live view.** Every sighting by the guard after
+    the start is emptied where it can be and counted. Before
+    `CdpLiveView::frame` returns a screencast frame, the broker runs mode
+    `check` in every frame (installing the guard in a new frame or
+    document), and every 250 ms between frames (a guard that emptied a
+    field before the paint produces no new frame). The frame was taken
+    before the check, so a page that showed the password when it was taken
+    still shows it or its guard counted it. Any count above 0, or a check
+    that fails twice, stops the live view: the kept frame is dropped, the
+    screencast stops, no frame or input is accepted after it, and the step
+    ends with `password_shown` (`LiveView::failure`, read by the step's
+    watch task). A framework that renders the password again from its own
+    state, a late autofill and a re-render after the operator's click all
+    end the live view; the operator typing the item's password into the
+    live view ends it too.
+  - **Where the password is kept.** The live view keeps a zeroizing copy
+    of the item's password for these checks and wipes it when the live
+    view stops or fails (a lock ends the step and stops it at once). This
+    replaces "nothing is kept while the step waits" for the live view only:
+    the checks need the value, and refetching the item from the store for
+    every frame would put the store on the frame path. The page's guard
+    holds it in the isolated world of the broker's own browser, which
+    already received it for the fill. The value reaches the browser only
+    in zeroed message bytes (`Cdp::send_secret` with `SECRET_SLOT`; the
+    fill uses it too, review L5).
+  - **Not covered.** A value the page writes and removes again between two
+    passes without a DOM change (no mutation; a property write) can be in
+    one frame; a password drawn into a canvas or an image, or put into a
+    stylesheet's `content`, is not read.
+  The Mac check of the first round found that the first version selected
+  fields by `type="password"` only (`real_browser_live_view_empties_a_shown_password`).
 - **The step ends at once for frames and input** (review M4). Each step has
   an `ended` flag, set by a lock (before it answers), by the watch task as
   soon as `step_check` returns anything but "waiting" (before the state is
@@ -1040,10 +1080,13 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
 | Real Chrome | `chrome::real_tests::real_browser_live_view_finishes_a_second_step` (`#[ignore]`, fails without `NUCLEUS_TEST_CHROME`) |
 
 | Real Chrome, M3 | `chrome::real_tests::real_browser_live_view_empties_a_shown_password` (the server writes the password back into the code page's field and a script switches it to `type="text"`: the live view empties it, the code is posted with an empty password field), `real_browser_refuses_a_live_view_whose_text_shows_the_password` (`#[ignore]`, run on the Mac) |
+| Real Chrome, H1, H2 (fix round) | `real_browser_live_view_empties_shadow_root_fields` (password and shown fields in an open and a closed shadow root: all four empty, the live view stays up), `real_browser_refuses_a_live_view_whose_shadow_text_shows_the_password`, `real_browser_live_view_stops_on_a_rerender_that_shows_the_password` (the page renders the password from its state on the operator's click: no frame after it, input refused, `failure` set), `real_browser_live_view_survives_a_form_reset` (the server wrote the password into the `value` attribute; the click resets the form: the field stays empty), `real_browser_live_view_stops_on_a_late_autofill` (the field is filled 4 s after the load without events: the live view stops). All five fail with the first-round script. |
+| H2 (fake) | `live_tests::the_live_view_stops_when_the_page_shows_the_password_again` (the page writes the password back on the operator's input: no frame shows it, the screencast stops, input answers `step_ended`, the step ends with `password_shown`); fails without the check before each frame |
+| L5 | `chrome::cdp::tests::a_secret_is_written_only_into_the_message_bytes` |
 | macOS peer path | `peer::tests::macos_peer_of_another_process_on_a_scratch_socket` (`nc` connects to a scratch socket; the server side reads its uid with `getpeereid`, its pid with `LOCAL_PEERPID`, and its chain with `proc_pidinfo`/`proc_pidpath` up to launchd, the test process as its parent; an exited peer reads as an incomplete chain) |
 
-Run on this Mac (macOS, Chrome stable) on 2026-11-11: the eight real-Chrome
-tests, the macOS peer test, `socket_round_trip_with_peer_credentials`, the
+Run on this Mac (macOS, Chrome stable) on 2026-11-11: the real-Chrome
+tests (13 after the fix round), the macOS peer test, `socket_round_trip_with_peer_credentials`, the
 dashboard's `the_proxy_socket_reports_its_peer_uid` and the cleanup's
 `lsof` check (`open_store_files_and_agent_processes_are_found`) pass. The
 broker has no `lsof` path any more (the loopback resolver that used it was
@@ -1252,8 +1295,10 @@ values refused).
   and the operator confirmation cookie") overstated the old design and no
   longer applies.
 - The site's own page may keep the filled password in its script state and
-  show it again after the broker emptied the field; the step is then still
-  shown. Such a page already has the password (see the last residual).
+  show it again after the broker emptied the field; the live view then
+  stops and the step ends (fix round H2). A page that writes the value and
+  removes it again between two guard passes without a DOM change is not
+  detected for that frame (see Part 7).
 
 - The value verb no longer has the same-user residual of ADR-028 §2 and
   ADR-045 Consequences: no process of the workspace user can receive a

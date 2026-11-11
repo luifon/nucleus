@@ -131,33 +131,135 @@ pub const LOCAL_STORAGE: &str = r#"/*nucleus:local_storage*/(() => {
   } catch (e) { return null; }
 })()"#;
 
-/// Empty, before the live view shows the page (review M3), every password
-/// field of this frame and every `input` or `textarea` whose value holds
-/// `secret` whatever its type (a "show password" toggle switches the field
-/// to `type="text"`; a server can write the value back into a field), and
-/// tell the page (`input` and `change` events) so a framework that keeps
-/// the value in its own state forgets it too. Run with
-/// `Runtime.callFunctionOn` in the broker's isolated world. Returns the
-/// number of such fields that are still not empty (the page put the value
-/// back), plus one when the frame's rendered text shows `secret`: the
-/// broker then refuses to show the page.
-pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret) {
-  const getAttr = (el, a) => Element.prototype.getAttribute.call(el, a);
-  const all = sel => Array.prototype.slice.call(Document.prototype.querySelectorAll.call(document, sel));
-  const inputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-  const areaValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
-  const holds = v => typeof secret === "string" && secret !== "" && typeof v === "string" && v.includes(secret);
-  const fields = all("input").map(el => [el, inputValue, (getAttr(el, "type") || "").toLowerCase() === "password"])
-    .concat(all("textarea").map(el => [el, areaValue, false]));
-  const shown = ([el, d, pw]) => { const v = d.get.call(el); return v !== "" && (pw || holds(v)); };
-  for (const f of fields) {
-    if (!shown(f)) continue;
-    f[1].set.call(f[0], "");
-    EventTarget.prototype.dispatchEvent.call(f[0], new Event("input", { bubbles: true }));
-    EventTarget.prototype.dispatchEvent.call(f[0], new Event("change", { bubbles: true }));
+/// The live view's guard of one frame (ADR-045 §6, review M3, H1, H2).
+/// Run with `Runtime.callFunctionOn` in the broker's isolated world, which
+/// the page's own scripts cannot reach; arguments: the item's password,
+/// the mode, then every closed shadow root of the frame (found by the
+/// broker through `DOM.getDocument` with `pierce`, since a script cannot
+/// reach them).
+///
+/// It walks the frame's composed tree: the document and every shadow root,
+/// open ones found while walking and the closed ones passed in. A place
+/// "shows" the password when, compared without letter case:
+/// - an `input` or `textarea` value, or a field's `value` attribute, holds
+///   it or is a prefix of it of 4 or more characters (review L6: a
+///   `maxlength` field keeps a prefix); a textarea's default text holds
+///   it (`form.reset()` would put either back);
+/// - any other attribute holds it;
+/// - the rendered text of the document, or the text of a shadow root,
+///   holds it.
+/// Field values and `value` attributes are emptied; the rest cannot be.
+///
+/// Mode `start` (before the first frame): every non-empty password field
+/// is emptied as well, the page is told through `input` and `change`
+/// events (a framework that keeps the value forgets it), and a monitor is
+/// installed: a mutation observer and `input`/`change`/`reset` listeners
+/// on every root, and a check before every rendered frame
+/// (`requestAnimationFrame`). Each later sighting is counted (and emptied
+/// where it can be). Returns what a second pass still finds: the page put
+/// a value back at once, or text shows it.
+///
+/// Mode `check` (before each frame the broker sends): installs the monitor
+/// in a frame that has none (a new frame or document), empties what shows
+/// the password, and returns that count plus every sighting since
+/// `start`. Any number above 0 ends the live view.
+pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret, mode, ...closed) {
+  const K = "__nucleusLiveGuard";
+  let g = globalThis[K];
+  if (!g) {
+    g = globalThis[K] = { secret: "", sightings: 0, closed: [], watched: new WeakSet() };
+    const low = s => String(s).toLowerCase();
+    g.matches = (v, prefix) => {
+      if (typeof v !== "string" || v === "" || typeof g.secret !== "string" || g.secret === "") return false;
+      const a = low(v), s = low(g.secret);
+      return a.includes(s) || (prefix && a.length >= 4 && s.startsWith(a));
+    };
+    g.watch = root => {
+      if (g.watched.has(root)) return;
+      g.watched.add(root);
+      new MutationObserver(() => g.sight()).observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+      for (const t of ["input", "change", "reset"]) {
+        root.addEventListener(t, () => { g.sight(); setTimeout(() => g.sight(), 0); }, true);
+      }
+    };
+    g.roots = () => {
+      const out = [document], seen = new Set(out);
+      const add = r => { if (r && !seen.has(r)) { seen.add(r); out.push(r); } };
+      for (const r of g.closed) add(r);
+      for (let i = 0; i < out.length; i++) {
+        const w = document.createTreeWalker(out[i], NodeFilter.SHOW_ELEMENT);
+        for (let n = w.nextNode(); n; n = w.nextNode()) add(n.shadowRoot);
+      }
+      for (const r of out) g.watch(r);
+      return out;
+    };
+    // One pass over every root: { cleared, left }. `all`: empty every
+    // non-empty password field too; `events`: tell the page.
+    g.scan = (all, events) => {
+      let cleared = 0, left = 0;
+      g.busy = true;
+      try {
+      for (const root of g.roots()) {
+        const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        for (let el = w.nextNode(); el; el = w.nextNode()) {
+          const isInput = el instanceof HTMLInputElement, isArea = el instanceof HTMLTextAreaElement;
+          if (isInput || isArea) {
+            const v = el.value;
+            const hit = g.matches(v, true);
+            if (v !== "" && (hit || (all && isInput && el.type === "password"))) {
+              el.value = "";
+              if (hit) cleared++;
+              if (events) {
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+              if (g.matches(el.value, true)) left++;
+            }
+            if (isArea && g.matches(el.defaultValue, true)) {
+              el.defaultValue = "";
+              cleared++;
+            }
+          }
+          for (const a of Array.from(el.attributes)) {
+            const valueAttr = (isInput || isArea) && a.name === "value";
+            if (!g.matches(a.value, valueAttr)) continue;
+            if (valueAttr) {
+              el.removeAttribute("value");
+              cleared++;
+            } else {
+              left++;
+            }
+          }
+        }
+        let text = "";
+        if (root === document) {
+          if (document.body) text = document.body.innerText;
+          else if (document.documentElement) text = document.documentElement.textContent;
+        } else {
+          text = root.textContent;
+        }
+        if (g.matches(text, false)) left++;
+      }
+      } finally { g.busy = false; }
+      return { cleared, left };
+    };
+    g.sight = () => {
+      // Not inside a pass: its own events and changes are part of it.
+      if (!g.secret || g.busy) return;
+      const r = g.scan(false, false);
+      g.sightings += r.cleared + r.left;
+    };
+    const tick = () => { g.sight(); requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
   }
-  let left = fields.filter(shown).length;
-  const body = document.body;
-  if (body && holds(Object.getOwnPropertyDescriptor(HTMLElement.prototype, "innerText").get.call(body))) left++;
-  return left;
+  g.secret = secret;
+  g.closed = closed;
+  if (mode === "start") {
+    g.scan(true, true);
+    const r = g.scan(false, false);
+    g.sightings = 0;
+    return r.cleared + r.left;
+  }
+  const r = g.scan(false, false);
+  return r.cleared + r.left + g.sightings;
 }"#;

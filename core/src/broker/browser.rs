@@ -104,12 +104,15 @@ pub trait BrowserContext: Send {
     /// (ADR-045 §6) and return the handle that reads its frames and sends
     /// the operator's input to that page only. Before the first frame every
     /// password field of every frame, and every field whose value holds
-    /// `password` whatever its type, is emptied; a page where one stays
-    /// filled, or whose text shows `password`, is refused (review M3: the
-    /// store's password must never show in a frame, for example through a
-    /// "show password" toggle that switched the field to `type="text"`). A
-    /// context that cannot show its page answers an error (the step is
-    /// then not offered).
+    /// `password` whatever its type, in the document and in every shadow
+    /// root, is emptied; a page where one stays filled, or whose text shows
+    /// `password`, is refused (review M3, H1: the store's password must
+    /// never show in a frame, for example through a "show password" toggle
+    /// that switched the field to `type="text"`). Every later frame is sent
+    /// only after a new check; a page that shows the password again ends
+    /// the live view ([`LiveView::failure`], review H2). A context that
+    /// cannot show its page answers an error (the step is then not
+    /// offered).
     async fn live_view(&mut self, password: &super::secret::Secret) -> Result<std::sync::Arc<dyn LiveView>, BrowserError> {
         let _ = password;
         Err(BrowserError("this browser has no live view".into()))
@@ -135,6 +138,12 @@ pub trait LiveView: Send + Sync {
     /// (review M4).
     fn on_held_page(&self) -> bool {
         true
+    }
+    /// Why the live view ended early (review H2: the page showed the
+    /// password after it started, or could not be checked); the step then
+    /// ends with this reason.
+    fn failure(&self) -> Option<String> {
+        None
     }
 }
 

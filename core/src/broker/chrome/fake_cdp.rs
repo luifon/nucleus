@@ -64,6 +64,10 @@ pub struct FPage {
     /// A page script puts the password back into its field after the broker
     /// empties it.
     pub refills_password: bool,
+    /// The page keeps the password in its own state and writes it back into
+    /// the field on its next render, which the operator's first input in
+    /// the live view causes (review H2).
+    pub refills_on_input: bool,
 }
 
 #[derive(Default, Debug)]
@@ -156,6 +160,8 @@ struct Peer {
     casting: bool,
     frames_sent: u64,
     typed: String,
+    /// The password the live view's guard was given (`start`).
+    guarded: String,
 }
 
 fn frame_of(object: &str) -> String {
@@ -392,9 +398,16 @@ impl Peer {
                 let frame = self.worlds.get(&p["executionContextId"].as_i64().unwrap_or(0)).cloned().unwrap_or_default();
                 let furl = self.frame_url(&frame);
                 let secret = p["arguments"][0]["value"].as_str().unwrap_or_default().to_string();
+                let mode = p["arguments"][1]["value"].as_str().unwrap_or_default().to_string();
                 let page = self.page();
                 let has = page.fields.iter().any(|(k, f)| *k == "password" && *f == furl);
-                let left = if has && !self.filled.is_empty() {
+                if mode == "start" {
+                    self.guarded = secret.clone();
+                }
+                let left = if mode == "check" {
+                    // The guard reports the password wherever it shows now.
+                    i64::from(has && self.filled.contains(&secret))
+                } else if has && !self.filled.is_empty() {
                     if page.refills_password {
                         1
                     } else if self.filled.contains(&secret) {
@@ -487,6 +500,10 @@ impl Peer {
                 self.reply(id, json!({}));
                 if session != Some("s-main") {
                     return;
+                }
+                if self.page().refills_on_input && !self.guarded.is_empty() && !self.filled.contains(&self.guarded) {
+                    let v = self.guarded.clone();
+                    self.filled.push(v);
                 }
                 match method {
                     "Input.insertText" => self.typed.push_str(p["text"].as_str().unwrap_or_default()),

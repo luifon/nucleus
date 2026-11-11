@@ -237,10 +237,97 @@ fn site(evil: String) -> Handler {
                 vec![("location".into(), "/home".into()), ("set-cookie".into(), "sid=shown-ok; Secure; HttpOnly; Path=/".into())],
                 String::new(),
             ),
+            // Review H1, H2: held code pages that keep or bring back the
+            // password where the first clear did not reach. Each reports
+            // what its fields hold to `/report?…` every 100 ms.
+            ("GET", "/signin-guard") => ok(form("/session-guard")),
+            ("POST", "/session-guard") if body.contains(&url::form_urlencoded::byte_serialize(PASS.as_bytes()).collect::<String>()) => {
+                ok(guard_page(path_query(body)))
+            }
+            ("GET", p) if p.starts_with("/report?") => ok("ok".into()),
             ("GET", "/home") => ok("<!doctype html><script>localStorage.setItem('seen','1')</script>home".into()),
             _ => ("404 Not Found".into(), vec![], String::new()),
         }
     })
+}
+
+/// Which held page `/session-guard` serves: the `case=` field the test's
+/// login form posts is not there, so the case comes from the username's
+/// local part (`agent-user+<case>@example.com`).
+fn path_query(body: &str) -> String {
+    let user: String = url::form_urlencoded::parse(body.as_bytes()).find(|(k, _)| k == "username").map(|(_, v)| v.into_owned()).unwrap_or_default();
+    user.split('+').nth(1).and_then(|r| r.split('@').next()).unwrap_or_default().to_string()
+}
+
+/// The held page of one guard case. Every page has the code field that
+/// makes the login stop for the operator, and a reporter that sends the
+/// values its own script can read to the site.
+fn guard_page(case: String) -> String {
+    let report = r#"<script>
+  const report = () => fetch("/report?" + new URLSearchParams({ v: JSON.stringify(window.readFields()) }), { cache: "no-store" }).catch(() => {});
+  setInterval(report, 100);
+</script>"#;
+    let code = r#"<form method="post" action="/verify" style="margin:40px"><input type="text" name="code" autocomplete="one-time-code" style="width:300px;height:40px"><button>Verify</button></form>"#;
+    let body = match case.as_str() {
+        // Open and closed shadow roots, each with a password field and a
+        // shown (type=text) field that hold the password.
+        "shadow" => format!(
+            r#"<div id="open"></div><div id="closed"></div>
+<script>
+  const P = {PASS:?};
+  const fill = root => {{
+    root.innerHTML = '<input type="password" style="width:300px"><input type="text" style="width:300px">';
+    for (const i of root.querySelectorAll("input")) i.value = P;
+    return root;
+  }};
+  const openRoot = fill(document.getElementById("open").attachShadow({{ mode: "open" }}));
+  const closedRoot = fill(document.getElementById("closed").attachShadow({{ mode: "closed" }}));
+  window.readFields = () => [...openRoot.querySelectorAll("input"), ...closedRoot.querySelectorAll("input")].map(i => i.value);
+</script>"#
+        ),
+        // An open shadow root whose text shows the password.
+        "shadow-text" => format!(
+            r#"<div id="host"></div>
+<script>
+  document.getElementById("host").attachShadow({{ mode: "open" }}).innerHTML = "<span>Your password: " + {PASS:?} + "</span>";
+  window.readFields = () => [];
+</script>"#
+        ),
+        // A framework that keeps the password in its state and renders it
+        // into the shown field on any click, without events.
+        "rerender" => format!(
+            r#"<input id="pw" type="text" style="width:300px">
+<script>
+  const state = {{ pw: {PASS:?} }};
+  const pw = document.getElementById("pw");
+  pw.value = state.pw;
+  document.addEventListener("mousedown", () => {{ pw.value = state.pw; }}, true);
+  window.readFields = () => [pw.value];
+</script>"#
+        ),
+        // The server wrote the password into the field's value attribute;
+        // a click resets the form.
+        "reset" => format!(
+            r#"<form id="f"><input id="pw" type="text" name="password" value="{PASS}" style="width:300px"></form>
+<script>
+  const pw = document.getElementById("pw");
+  document.addEventListener("mousedown", () => document.getElementById("f").reset(), true);
+  window.readFields = () => [pw.value];
+</script>"#
+        ),
+        // A password manager fills the password field 4 s after the load,
+        // without events.
+        "late" => format!(
+            r#"<input id="pw" type="password" autocomplete="current-password" style="width:300px">
+<script>
+  const pw = document.getElementById("pw");
+  setTimeout(() => {{ pw.value = {PASS:?}; }}, 4000);
+  window.readFields = () => [pw.value];
+</script>"#
+        ),
+        _ => String::new(),
+    };
+    format!("<!doctype html><title>verify</title>{body}{code}{report}")
 }
 
 struct Rig {
@@ -469,5 +556,141 @@ async fn real_browser_refuses_a_live_view_whose_text_shows_the_password() {
     let e = ctx.live_view(&item().password).await.err().expect("refused");
     assert!(e.0.contains("still shows the password"), "{}", e.0);
     assert!(!e.0.contains(PASS));
+    ctx.close().await;
+}
+
+/// Hold the login of guard case `case` at its code page.
+async fn held_guard(r: &Rig, case: &str) -> Box<dyn crate::broker::browser::BrowserContext> {
+    let item = LoginItem { username: Secret::new(format!("agent-user+{case}@example.com")), password: Secret::new(PASS.into()) };
+    match login_or_hold(&r.browser, &reference(r.site, "/signin-guard"), &item, true).await {
+        Ok(Outcome::Held(ctx)) => ctx,
+        Ok(Outcome::Done(_)) => panic!("{case}: the login did not stop at the code page"),
+        Err(e) => panic!("{case}: {e:?}"),
+    }
+}
+
+/// The values the held page's own script last reported, after `after`
+/// reports were seen.
+async fn reported_after(r: &Rig, after: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let reports: Vec<String> = r.site_seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/report?")).map(|(_, p, _)| p.clone()).collect();
+        if reports.len() > after + 2 {
+            let q = reports.last().unwrap().trim_start_matches("/report?").to_string();
+            let v = url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()).unwrap_or_default();
+            return serde_json::from_str(&v).unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline, "no report from the page");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+fn report_count(r: &Rig) -> usize {
+    r.site_seen.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with("/report?")).count()
+}
+
+fn click(action: &str) -> crate::broker::protocol::InputEvent {
+    crate::broker::protocol::InputEvent::Mouse {
+        action: action.into(),
+        x: 600.0,
+        y: 400.0,
+        button: Some("left".into()),
+        clicks: 1,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        modifiers: 0,
+    }
+}
+
+/// Review H1 on Chrome: password and shown fields inside an open and a
+/// closed shadow root hold the password; the live view empties all four
+/// before its first frame, and stays up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_empties_shadow_root_fields() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "shadow").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame");
+    let values = reported_after(&r, report_count(&r)).await;
+    assert_eq!(values, vec![""; 4], "the shadow-root fields kept a value");
+    assert!(live.failure().is_none(), "{:?}", live.failure());
+    let _ = frame;
+    live.stop().await;
+    ctx.close().await;
+}
+
+/// Review H1 on Chrome: text inside an open shadow root shows the password;
+/// the live view is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_refuses_a_live_view_whose_shadow_text_shows_the_password() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "shadow-text").await;
+    let e = ctx.live_view(&item().password).await.err().expect("refused");
+    assert!(e.0.contains("still shows the password"), "{}", e.0);
+    ctx.close().await;
+}
+
+/// Review H2 on Chrome: the page renders the password from its own state
+/// again when the operator clicks. The live view stops: no frame after
+/// the click, no more input.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_stops_on_a_rerender_that_shows_the_password() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "rerender").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame");
+    live.input(&[click("down"), click("up")]).await.expect("input");
+    assert!(live.frame(frame.seq, std::time::Duration::from_secs(5)).await.is_none(), "a frame after the re-render was sent");
+    assert!(live.failure().is_some_and(|f| f.contains("showed the password")), "{:?}", live.failure());
+    assert!(live.input(&[click("down")]).await.is_err());
+    live.stop().await;
+    ctx.close().await;
+}
+
+/// Review H2 on Chrome: the server wrote the password into the field's
+/// `value` attribute; the operator's click resets the form. The attribute
+/// was removed with the value, so the reset brings back nothing and the
+/// live view stays up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_survives_a_form_reset() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "reset").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame");
+    live.input(&[click("down"), click("up")]).await.expect("input");
+    let values = reported_after(&r, report_count(&r)).await;
+    assert_eq!(values, vec![String::new()], "form.reset() put the password back");
+    let _ = live.frame(frame.seq, std::time::Duration::from_secs(2)).await;
+    assert!(live.failure().is_none(), "{:?}", live.failure());
+    live.stop().await;
+    ctx.close().await;
+}
+
+/// Review H2 on Chrome: a password manager fills the password field after
+/// the live view started, without events. The live view stops before a
+/// frame of the filled field is sent.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_stops_on_a_late_autofill() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "late").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let mut after = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame before the fill").seq;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Some(f) = live.frame(after, std::time::Duration::from_secs(1)).await {
+        after = f.seq;
+        assert!(std::time::Instant::now() < deadline, "frames kept coming after the fill");
+    }
+    if live.failure().is_none() {
+        // No new frame yet: one more wait covers the fill's own frame.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(live.frame(after, std::time::Duration::from_secs(3)).await.is_none());
+    }
+    assert!(live.failure().is_some_and(|f| f.contains("showed the password")), "{:?}", live.failure());
+    live.stop().await;
     ctx.close().await;
 }
