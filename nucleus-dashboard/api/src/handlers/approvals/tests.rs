@@ -5,6 +5,9 @@ use nucleus_core::approvals::{hook::CallerContext, ActionIdentity, ActionKind, D
 use nucleus_core::config::ApprovalsDashboardConfig;
 use tower::ServiceExt;
 
+const PASSKEY_ORIGIN: &str = "https://dash.example.test";
+const PASSKEY_RP: &str = "dash.example.test";
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     ws: PathBuf,
@@ -28,7 +31,15 @@ impl Fixture {
             unlock_minutes: minutes,
             totp_secret_file: self.secret_file.to_string_lossy().to_string(),
             secure_cookie: false,
+            // Never the operator's real passkey store.
+            passkey_file: self.passkey_file().to_string_lossy().to_string(),
+            passkey_origin: PASSKEY_ORIGIN.into(),
+            passkey_rp_id: PASSKEY_RP.into(),
         }
+    }
+
+    fn passkey_file(&self) -> PathBuf {
+        self.secret_file.with_file_name("operator-passkeys")
     }
 
     fn app(&self, dash: ApprovalsDashboardConfig) -> (Router, Arc<OperatorGate>) {
@@ -134,7 +145,7 @@ async fn without_a_confirmation_method_every_decision_is_refused() {
     let r = call(&app, "POST", "/decide", Some(serde_json::json!({"id": n, "allow": true, "action_hash": hash})), None, "same-origin").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
     assert_eq!(r.json["needs_confirmation"], true);
-    // A passkey is not available in this build: also closed.
+    // Passkeys configured but none registered: also closed.
     let (app, _) = f.app(f.dashboard_cfg("passkey", 15));
     let r = call(&app, "POST", "/decide", Some(serde_json::json!({"id": n, "allow": true, "action_hash": hash})), None, "same-origin").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -250,4 +261,188 @@ async fn wrong_codes_lock_out_with_growing_delays_and_the_right_code_waits() {
     assert!(st.locked_until.is_some());
     // The terminal clears it.
     nucleus_core::approvals::totp::clear_lock(&f.secret_file).unwrap();
+}
+
+// ── passkeys (ADR-040 §6) ───────────────────────────────────────────────
+
+use nucleus_core::approvals::passkey::{self, soft::{Alg, SoftAuthenticator}};
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+impl Fixture {
+    /// The terminal's `passkey-enroll`, then the page's registration with a
+    /// software authenticator.
+    async fn register_passkey(&self, app: &Router, a: &mut SoftAuthenticator) -> Resp {
+        let code = passkey::start_enrollment(&passkey::Store::new(self.passkey_file()), unix_now()).unwrap();
+        let opts = call(app, "POST", "/passkey/register/options", Some(serde_json::json!({"code": code})), None, "same-origin").await;
+        assert_eq!(opts.status, StatusCode::OK, "{}", opts.json);
+        let cred = a.register(PASSKEY_ORIGIN, &opts.json);
+        call(
+            app,
+            "POST",
+            "/passkey/register",
+            Some(serde_json::json!({"code": code, "label": "laptop", "credential": cred})),
+            None,
+            "same-origin",
+        )
+        .await
+    }
+
+    async fn passkey_unlock(&self, app: &Router, a: &mut SoftAuthenticator) -> Resp {
+        let opts = call(app, "POST", "/passkey/options", None, None, "same-origin").await;
+        assert_eq!(opts.status, StatusCode::OK, "{}", opts.json);
+        let assertion = a.assert(PASSKEY_ORIGIN, &opts.json);
+        call(app, "POST", "/passkey/unlock", Some(serde_json::to_value(&assertion).unwrap()), None, "same-origin").await
+    }
+}
+
+#[tokio::test]
+async fn a_passkey_unlocks_this_browser_like_a_code_and_totp_stays() {
+    let f = Fixture::new();
+    nucleus_core::approvals::totp::write_new_secret(&f.secret_file, false).unwrap();
+    let (app, gate) = f.app(f.dashboard_cfg("totp,passkey", 15));
+    // Before a registration: TOTP works, a passkey can be registered.
+    let st = call(&app, "GET", "/unlock", None, None, "same-origin").await;
+    assert_eq!(st.json["methods"], serde_json::json!(["totp"]));
+    assert_eq!(st.json["passkey_registration"], true);
+    assert_eq!(call(&app, "POST", "/passkey/options", None, None, "same-origin").await.status, StatusCode::FORBIDDEN);
+
+    let mut a = SoftAuthenticator::new(Alg::Es256, PASSKEY_RP);
+    let r = f.register_passkey(&app, &mut a).await;
+    assert_eq!((r.status, r.json["label"].clone()), (StatusCode::OK, serde_json::json!("laptop")), "{}", r.json);
+    assert!(r.set_cookie.is_none(), "registering does not unlock");
+    let st = call(&app, "GET", "/unlock", None, None, "same-origin").await;
+    assert_eq!(st.json["methods"], serde_json::json!(["totp", "passkey"]));
+
+    let n = f.request("git push").await;
+    let hash = call(&app, "GET", &format!("/detail?id={n}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
+    let body = serde_json::json!({"id": n, "allow": true, "action_hash": hash});
+    assert_eq!(call(&app, "POST", "/decide", Some(body.clone()), None, "same-origin").await.status, StatusCode::UNAUTHORIZED);
+
+    // The passkey: the same HttpOnly, same-site cookie for 15 minutes.
+    let r = f.passkey_unlock(&app, &mut a).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let set = r.set_cookie.unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Max-Age=900"), "{set}");
+    assert_eq!(r.json["remaining_secs"], 900);
+    let cookie = cookie_pair(&set);
+    let r = call(&app, "POST", "/decide", Some(body), Some(&cookie), "same-origin").await;
+    assert_eq!((r.status, r.json["state"].clone()), (StatusCode::OK, serde_json::json!("granted")), "{}", r.json);
+    gate.expire_all_for_tests();
+    let m = f.request("git push other").await;
+    let hash2 = call(&app, "GET", &format!("/detail?id={m}"), None, None, "same-origin").await.json["request"]["action_hash"].clone();
+    let body2 = serde_json::json!({"id": m, "allow": false, "action_hash": hash2});
+    assert_eq!(call(&app, "POST", "/decide", Some(body2.clone()), Some(&cookie), "same-origin").await.status, StatusCode::UNAUTHORIZED);
+
+    // TOTP still unlocks next to the passkey.
+    let r = call(&app, "POST", "/unlock", Some(serde_json::json!({"code": code_now(&f.secret_file)})), None, "same-origin").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let cookie = cookie_pair(&r.set_cookie.unwrap());
+    assert_eq!(call(&app, "POST", "/decide", Some(body2), Some(&cookie), "same-origin").await.status, StatusCode::OK);
+
+    // A replayed assertion and a cross-site one are refused.
+    let opts = call(&app, "POST", "/passkey/options", None, None, "same-origin").await;
+    let assertion = serde_json::to_value(a.assert(PASSKEY_ORIGIN, &opts.json)).unwrap();
+    assert_eq!(call(&app, "POST", "/passkey/unlock", Some(assertion.clone()), None, "cross-site").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "POST", "/passkey/unlock", Some(assertion.clone()), None, "same-origin").await.status, StatusCode::OK);
+    let r = call(&app, "POST", "/passkey/unlock", Some(assertion), None, "same-origin").await;
+    assert_eq!((r.status, r.set_cookie.is_none()), (StatusCode::UNAUTHORIZED, true));
+}
+
+#[tokio::test]
+async fn a_passkey_alone_confirms_and_its_options_name_the_relying_party() {
+    let f = Fixture::new();
+    let (app, _) = f.app(f.dashboard_cfg("passkey", 15));
+    let st = call(&app, "GET", "/unlock", None, None, "same-origin").await;
+    assert_eq!((st.json["method"].clone(), st.json["passkey_registration"].clone()), (serde_json::Value::Null, serde_json::json!(true)));
+    assert!(st.json["reason"].as_str().unwrap().contains("passkey-enroll"), "{}", st.json);
+    let mut a = SoftAuthenticator::new(Alg::Ed25519, PASSKEY_RP);
+    assert_eq!(f.register_passkey(&app, &mut a).await.status, StatusCode::OK);
+    let opts = call(&app, "POST", "/passkey/options", None, None, "same-origin").await;
+    assert_eq!(opts.json["rpId"], PASSKEY_RP);
+    assert_eq!(opts.json["userVerification"], "required");
+    assert_eq!(opts.json["allowCredentials"].as_array().unwrap().len(), 1);
+    // TOTP is not configured here: the code route is refused.
+    assert_eq!(call(&app, "POST", "/unlock", Some(serde_json::json!({"code": "123456"})), None, "same-origin").await.status, StatusCode::FORBIDDEN);
+    let r = f.passkey_unlock(&app, &mut a).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["method"], "passkey");
+}
+
+#[tokio::test]
+async fn registration_needs_the_enrollment_code_the_configured_origin_and_the_same_site() {
+    let f = Fixture::new();
+    let (app, _) = f.app(f.dashboard_cfg("passkey", 15));
+    let store = passkey::Store::new(f.passkey_file());
+    // No enrollment open.
+    let r = call(&app, "POST", "/passkey/register/options", Some(serde_json::json!({"code": "AAAA-BBBB"})), None, "same-origin").await;
+    assert_eq!((r.status, r.json["needs_confirmation"].clone()), (StatusCode::UNAUTHORIZED, serde_json::json!(true)));
+    let code = passkey::start_enrollment(&store, unix_now()).unwrap();
+    // A wrong code counts; cross-site is refused before the code is read.
+    assert_eq!(
+        call(&app, "POST", "/passkey/register/options", Some(serde_json::json!({"code": "WRONG"})), None, "same-origin").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(store.read().unwrap().enrollment.unwrap().failures, 1);
+    assert_eq!(
+        call(&app, "POST", "/passkey/register/options", Some(serde_json::json!({"code": code})), None, "cross-site").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(store.read().unwrap().enrollment.unwrap().failures, 1);
+    // A ceremony from another origin: refused, nothing stored, the code stays.
+    let opts = call(&app, "POST", "/passkey/register/options", Some(serde_json::json!({"code": code})), None, "same-origin").await;
+    let mut a = SoftAuthenticator::new(Alg::Es256, PASSKEY_RP);
+    let cred = a.register("https://evil.example.test", &opts.json);
+    let r = call(&app, "POST", "/passkey/register", Some(serde_json::json!({"code": code, "label": "x", "credential": cred})), None, "same-origin").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.json);
+    assert!(store.read().unwrap().credentials.is_empty());
+    assert!(store.read().unwrap().enrollment.is_some());
+    // Without a relying party (no origin): passkeys cannot be registered.
+    let mut no_rp = f.dashboard_cfg("passkey", 15);
+    no_rp.passkey_origin.clear();
+    no_rp.passkey_rp_id.clear();
+    let (app2, _) = f.app(no_rp);
+    let r = call(&app2, "POST", "/passkey/register/options", Some(serde_json::json!({"code": code})), None, "same-origin").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+    assert_eq!(call(&app2, "GET", "/unlock", None, None, "same-origin").await.json["passkey_registration"], false);
+    // TOTP only: no passkey routes.
+    let (app3, _) = f.app(f.dashboard_cfg("totp", 15));
+    assert_eq!(
+        call(&app3, "POST", "/passkey/register/options", Some(serde_json::json!({"code": code})), None, "same-origin").await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn a_new_passkey_and_a_counter_that_went_back_are_reported_on_whatsapp() {
+    let f = Fixture::new();
+    // The bot's queue exists on a machine that runs it.
+    nucleus_core::whatsapp_queue::open(&f.ws).await.unwrap().close().await;
+    let gate = Arc::new(OperatorGate::new(f.dashboard_cfg("passkey", 15)).with_workspace(f.ws.clone()));
+    let cfg = ApprovalsConfig { dashboard: f.dashboard_cfg("passkey", 15), ..Default::default() };
+    let app = router(Arc::new(ApprovalsState { workspace_root: f.ws.clone(), cfg, gate }));
+    let mut a = SoftAuthenticator::new(Alg::Es256, PASSKEY_RP);
+    assert_eq!(f.register_passkey(&app, &mut a).await.status, StatusCode::OK);
+    assert_eq!(f.passkey_unlock(&app, &mut a).await.status, StatusCode::OK);
+    assert_eq!(f.passkey_unlock(&app, &mut a).await.status, StatusCode::OK);
+    // A copy of the key with an older counter.
+    a.sign_count = 0;
+    let r = f.passkey_unlock(&app, &mut a).await;
+    assert_eq!((r.status, r.set_cookie.is_none()), (StatusCode::UNAUTHORIZED, true));
+    assert!(r.json["error"].as_str().unwrap().contains("copied"), "{}", r.json);
+    // Both notices reach the outbound queue (queued by a spawned task).
+    let mut bodies: Vec<String> = Vec::new();
+    for _ in 0..500 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if let Ok(wa) = nucleus_core::whatsapp_queue::open(&f.ws).await {
+            bodies = sqlx::query_scalar("SELECT body FROM outbound_queue ORDER BY id").fetch_all(&wa).await.unwrap_or_default();
+            wa.close().await;
+        }
+        if bodies.len() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(bodies, vec![super::super::operator_gate::PASSKEY_REGISTERED_TEXT.to_string(), super::super::operator_gate::PASSKEY_COUNTER_TEXT.to_string()]);
 }

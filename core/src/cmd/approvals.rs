@@ -6,7 +6,8 @@
 //! - `request --kind delete` is the delete guard's entry point (ADR-041
 //!   §1.5): JSON in on stdin, JSON out.
 //! - `list`, `show` read the requests (the operator only).
-//! - `allow`, `rules add`, `seal`, `totp-setup --force` act on the
+//! - `allow`, `rules add`, `seal`, `totp-setup --force` and
+//!   `passkey-enroll` (once a TOTP secret exists) act on the
 //!   operator's behalf. They run only from a terminal (no Claude session among
 //!   the process's ancestors) **and** with a TOTP code typed on that
 //!   terminal (`/dev/tty`, never an argument, which other processes can
@@ -14,8 +15,8 @@
 //!   start a process outside its tree (a new tmux server or window, review
 //!   H2). Without a TOTP secret set up these commands refuse (fail closed);
 //!   the operator answers in the session's chat, on WhatsApp or on the
-//!   dashboard instead. `deny`, `rules revoke` and `totp-unlock` only stop
-//!   things and need the terminal only.
+//!   dashboard instead. `deny`, `rules revoke`, `totp-unlock` and
+//!   `passkey-remove` only stop things and need the terminal only.
 //! - `seal` stores the approval settings outside the workspace
 //!   (`crate::approvals::seal`); `pre-push` is git's pre-push check
 //!   (`crate::approvals::prepush`).
@@ -81,6 +82,15 @@ enum Cmd {
     },
     /// End a code lockout (terminal only).
     TotpUnlock,
+    /// Open a passkey enrollment and print its one-time code, which the
+    /// dashboard asks for when a passkey is registered (terminal; with a
+    /// TOTP code once a TOTP secret exists).
+    PasskeyEnroll,
+    /// The registered passkeys.
+    PasskeyList,
+    /// Remove a registered passkey by its id (or the start of it) or its
+    /// label (terminal only).
+    PasskeyRemove { which: String },
     /// Seal the approval settings of nucleus.toml and .env (terminal, with a
     /// TOTP code once one is set up): from then on they come from the seal.
     Seal,
@@ -199,6 +209,61 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("sealed the approval settings in {}:", path.display());
             println!("{}", serde_json::to_string_pretty(&sealed)?);
             println!("From now on these values come from the seal; edits of nucleus.toml and .env change them only after another `nucleus approvals seal`.");
+            Ok(())
+        }
+        Cmd::PasskeyEnroll => {
+            require_terminal("approvals passkey-enroll").await?;
+            let store = approvals::passkey::Store::from_config(&cfg.dashboard);
+            let rp = approvals::passkey::RelyingParty::from_config(&cfg.dashboard)
+                .context("a passkey needs the dashboard's origin")?;
+            if approvals::totp::expand(&cfg.dashboard.totp_secret_file).exists() {
+                require_operator(&ws, cfg, "approvals passkey-enroll").await?;
+            } else if !store.read()?.credentials.is_empty() {
+                bail!(
+                    "passkeys are registered and no TOTP secret is set up, so this terminal cannot prove it is the operator: \
+                     run `nucleus approvals totp-setup` first, or remove the passkeys with `nucleus approvals passkey-remove`"
+                );
+            } else {
+                println!("No TOTP secret and no passkey yet: this first enrollment is trust on first use.");
+            }
+            if !cfg.dashboard.confirmation.split([',', '+', ' ']).any(|m| m.trim() == "passkey") {
+                println!(
+                    "Note: [approvals.dashboard] confirmation is {:?}; add \"passkey\" (and seal again) before a passkey can confirm.",
+                    cfg.dashboard.confirmation
+                );
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let code = approvals::passkey::start_enrollment(&store, now)?;
+            println!("Enrollment code (single use, valid {} minutes): {code}", approvals::passkey::ENROLL_MINUTES);
+            println!("Open {}/approvals, choose \"register a passkey\" and enter the code.", rp.origin);
+            Ok(())
+        }
+        Cmd::PasskeyList => {
+            let file = approvals::passkey::Store::from_config(&cfg.dashboard).read()?;
+            if file.credentials.is_empty() {
+                println!("no passkeys registered");
+            }
+            for c in &file.credentials {
+                println!(
+                    "{}  {:<20} {:<5} rp {}  counter {}  added {}  last used {}",
+                    &c.id[..c.id.len().min(12)],
+                    c.label,
+                    approvals::passkey::alg_name(c),
+                    c.rp_id,
+                    c.sign_count,
+                    c.created_at,
+                    c.last_used_at.as_deref().unwrap_or("never")
+                );
+            }
+            if let Some(e) = &file.enrollment {
+                println!("an enrollment is open until unix time {}", e.expires);
+            }
+            Ok(())
+        }
+        Cmd::PasskeyRemove { which } => {
+            require_terminal("approvals passkey-remove").await?;
+            let c = approvals::passkey::remove(&approvals::passkey::Store::from_config(&cfg.dashboard), &which)?;
+            println!("removed passkey {:?} ({})", c.label, c.id);
             Ok(())
         }
         Cmd::TotpUnlock => {

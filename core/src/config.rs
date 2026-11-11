@@ -1982,9 +1982,11 @@ impl Default for ApprovalsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ApprovalsDashboardConfig {
-    /// `totp` or `none`. With `none` (or a TOTP secret that is not set up)
-    /// every covered route is refused: the confirmation fails closed. A
-    /// passkey (WebAuthn) is not available in this build.
+    /// The methods the operator may confirm with: `totp`, `passkey`, both
+    /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
+    /// secret, no registered passkey, no valid relying party) does not
+    /// count; with none left every covered route is refused: the
+    /// confirmation fails closed.
     pub confirmation: String,
     /// One confirmation unlocks that browser for this many minutes.
     pub unlock_minutes: u32,
@@ -1994,6 +1996,15 @@ pub struct ApprovalsDashboardConfig {
     /// Mark the unlock cookie `Secure` (set it when the dashboard is served
     /// over HTTPS).
     pub secure_cookie: bool,
+    /// The registered passkeys (WebAuthn public keys and counters) and the
+    /// open enrollment, mode 0600, outside the workspace; `~/` is expanded.
+    pub passkey_file: String,
+    /// The page origin the browser reports for the dashboard
+    /// (`https://host[:port]`). Empty: taken from `NUCLEUS_PUBLIC_URL`.
+    pub passkey_origin: String,
+    /// The WebAuthn relying-party id (the origin's host or a parent domain
+    /// of it). Empty: the origin's host.
+    pub passkey_rp_id: String,
 }
 
 impl Default for ApprovalsDashboardConfig {
@@ -2003,6 +2014,9 @@ impl Default for ApprovalsDashboardConfig {
             unlock_minutes: 15,
             totp_secret_file: "~/.config/nucleus/operator-totp".into(),
             secure_cookie: false,
+            passkey_file: crate::approvals::passkey::DEFAULT_FILE.into(),
+            passkey_origin: String::new(),
+            passkey_rp_id: String::new(),
         }
     }
 }
@@ -2667,6 +2681,9 @@ impl Settings {
             emails.sort();
             emails.dedup();
             a.operator_emails = emails;
+            // The passkey relying party defaults to the dashboard's public
+            // URL; resolved before the seal so a seal records it.
+            crate::approvals::passkey::fill_from_public_url(&mut a.dashboard, public_urls.nucleus.as_deref());
             // Sealed values replace the workspace's (review H3).
             crate::approvals::seal::overlay(&mut a);
             a

@@ -139,6 +139,9 @@ impl Fixture {
             unlock_minutes: 15,
             totp_secret_file: self.secret_file.to_string_lossy().to_string(),
             secure_cookie: false,
+            // Never the operator's real passkey store.
+            passkey_file: self.secret_file.with_file_name("operator-passkeys").to_string_lossy().to_string(),
+            ..Default::default()
         }))
     }
 

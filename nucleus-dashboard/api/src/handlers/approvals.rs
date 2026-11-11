@@ -6,7 +6,9 @@
 //! manifest and the working folder are the operator's data, and any tailnet
 //! device or session could read them. Allow, Deny and revoking a rule need
 //! the operator confirmation of ADR-040 §6 ([`super::operator_gate`]): an
-//! unlock cookie this browser got from a fresh TOTP code. A decision binds
+//! unlock cookie this browser got from a fresh TOTP code or passkey. The
+//! passkey routes (`/passkey/*`) hand out WebAuthn challenges, check
+//! assertions and register passkeys with the terminal's enrollment code. A decision binds
 //! to the action hash the page showed. Locking is refused cross-site
 //! (review L1).
 
@@ -39,6 +41,10 @@ pub fn router(state: Arc<ApprovalsState>) -> Router {
         .route("/rules/revoke", post(revoke_rule))
         .route("/unlock", get(unlock_status).post(unlock))
         .route("/lock", post(lock))
+        .route("/passkey/options", post(passkey_options))
+        .route("/passkey/unlock", post(passkey_unlock))
+        .route("/passkey/register/options", post(passkey_register_options))
+        .route("/passkey/register", post(passkey_register))
         .with_state(state)
 }
 
@@ -113,12 +119,44 @@ pub struct UnlockStatus {
     /// Seconds left on the unlock.
     #[ts(type = "number | null")]
     pub remaining_secs: Option<u64>,
-    /// `totp`, or null when no method is set up (covered routes refuse).
+    /// The first usable method (`totp` or `passkey`), or null when none is
+    /// set up (covered routes refuse).
     pub method: Option<String>,
-    /// Why there is no method, when there is none.
+    /// Every method that can unlock now.
+    pub methods: Vec<String>,
+    /// A passkey can be registered here (with the terminal's enrollment
+    /// code).
+    pub passkey_registration: bool,
+    /// Why there is no method, or why a configured one is not usable.
     pub reason: Option<String>,
     #[ts(type = "number")]
     pub unlock_minutes: u32,
+}
+
+/// Start a passkey registration: the enrollment code from
+/// `nucleus approvals passkey-enroll`.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct PasskeyRegisterOptionsReq {
+    pub code: String,
+}
+
+/// Finish a passkey registration.
+#[derive(Debug, Deserialize, ts_rs::TS)]
+#[ts(export)]
+pub struct PasskeyRegisterReq {
+    pub code: String,
+    /// A name for the passkey (at most 40 characters are kept).
+    pub label: String,
+    pub credential: approvals::passkey::RegistrationResponse,
+}
+
+/// A registered passkey (what the page shows).
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct PasskeyRegistered {
+    pub label: String,
+    pub created_at: String,
 }
 
 #[derive(Deserialize)]
@@ -257,12 +295,76 @@ async fn revoke_rule(
 }
 
 fn status(s: &ApprovalsState, headers: &HeaderMap) -> UnlockStatus {
-    let (method, reason) = match s.gate.method() {
-        Ok(m) => (Some(m.to_string()), None),
-        Err(why) => (None, Some(why)),
-    };
+    let m = s.gate.methods();
+    let method = m.usable.first().map(|x| x.to_string());
+    let reason = (!m.reasons.is_empty()).then(|| m.reasons.join("; "));
     let remaining = if method.is_some() { s.gate.remaining(headers) } else { None };
-    UnlockStatus { unlocked: remaining.is_some(), remaining_secs: remaining, method, reason, unlock_minutes: s.cfg.dashboard.unlock_minutes }
+    UnlockStatus {
+        unlocked: remaining.is_some(),
+        remaining_secs: remaining,
+        method,
+        methods: m.usable.iter().map(|x| x.to_string()).collect(),
+        passkey_registration: m.passkey_registration,
+        reason,
+        unlock_minutes: s.cfg.dashboard.unlock_minutes,
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn unlocked_response(s: &ApprovalsState, headers: &HeaderMap, cookie: header::HeaderValue) -> Response {
+    let mut st = status(s, headers);
+    st.unlocked = true;
+    st.remaining_secs = Some(s.cfg.dashboard.unlock_minutes.max(1) as u64 * 60);
+    ([(header::SET_COOKIE, cookie)], Json(st)).into_response()
+}
+
+async fn passkey_options(
+    State(s): State<Arc<ApprovalsState>>,
+    headers: HeaderMap,
+) -> Result<Json<approvals::passkey::RequestOptions>, ApprovalsError> {
+    Ok(Json(s.gate.passkey_request_options(&headers).map_err(ApprovalsError::Gate)?))
+}
+
+async fn passkey_unlock(
+    State(s): State<Arc<ApprovalsState>>,
+    headers: HeaderMap,
+    payload: Result<Json<approvals::passkey::AssertionResponse>, JsonRejection>,
+) -> Result<Response, ApprovalsError> {
+    // Cross-site and method checks before the body is read.
+    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+        return Err(ApprovalsError::Gate(GateError::CrossSite(why)));
+    }
+    let Json(req) = payload?;
+    let cookie = s.gate.unlock_passkey(&headers, &req).map_err(ApprovalsError::Gate)?;
+    Ok(unlocked_response(&s, &headers, cookie))
+}
+
+async fn passkey_register_options(
+    State(s): State<Arc<ApprovalsState>>,
+    headers: HeaderMap,
+    payload: Result<Json<PasskeyRegisterOptionsReq>, JsonRejection>,
+) -> Result<Json<approvals::passkey::CreationOptions>, ApprovalsError> {
+    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+        return Err(ApprovalsError::Gate(GateError::CrossSite(why)));
+    }
+    let Json(req) = payload?;
+    Ok(Json(s.gate.passkey_creation_options(&headers, &req.code, unix_now()).map_err(ApprovalsError::Gate)?))
+}
+
+async fn passkey_register(
+    State(s): State<Arc<ApprovalsState>>,
+    headers: HeaderMap,
+    payload: Result<Json<PasskeyRegisterReq>, JsonRejection>,
+) -> Result<Json<PasskeyRegistered>, ApprovalsError> {
+    if let Some(why) = super::tasks::cross_site_reason(&headers) {
+        return Err(ApprovalsError::Gate(GateError::CrossSite(why)));
+    }
+    let Json(req) = payload?;
+    let c = s.gate.register_passkey(&headers, &req.code, &req.credential, &req.label, unix_now()).map_err(ApprovalsError::Gate)?;
+    Ok(Json(PasskeyRegistered { label: c.label, created_at: c.created_at }))
 }
 
 async fn unlock_status(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap) -> Json<UnlockStatus> {
@@ -275,12 +377,8 @@ async fn unlock(
     payload: Result<Json<UnlockReq>, JsonRejection>,
 ) -> Result<Response, ApprovalsError> {
     let Json(req) = payload?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let cookie = s.gate.unlock(&headers, &req.code, now).map_err(ApprovalsError::Gate)?;
-    let mut st = status(&s, &headers);
-    st.unlocked = true;
-    st.remaining_secs = Some(s.cfg.dashboard.unlock_minutes as u64 * 60);
-    Ok(([(header::SET_COOKIE, cookie)], Json(st)).into_response())
+    let cookie = s.gate.unlock(&headers, &req.code, unix_now()).map_err(ApprovalsError::Gate)?;
+    Ok(unlocked_response(&s, &headers, cookie))
 }
 
 async fn lock(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap) -> Response {

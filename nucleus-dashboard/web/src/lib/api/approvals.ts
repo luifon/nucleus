@@ -49,3 +49,30 @@ export const getUnlockStatus = (signal?: AbortSignal) => jsonGet<UnlockStatus>("
 export const unlockBrowser = (code: string) => jsonPost<UnlockStatus, UnlockReq>("/approvals/api/unlock", { code });
 
 export const lockBrowser = () => jsonPost<UnlockStatus, Record<string, never>>("/approvals/api/lock", {});
+
+// ── passkeys (ADR-040 §6) ────────────────────────────────────────────────
+// The browser ceremony itself lives in lib/passkey.ts; these are the routes.
+
+import type { AssertionResponse } from "./generated/AssertionResponse";
+import type { CreationOptions } from "./generated/CreationOptions";
+import type { PasskeyRegisterOptionsReq } from "./generated/PasskeyRegisterOptionsReq";
+import type { PasskeyRegisterReq } from "./generated/PasskeyRegisterReq";
+import type { PasskeyRegistered } from "./generated/PasskeyRegistered";
+import type { RequestOptions } from "./generated/RequestOptions";
+
+export type { AssertionResponse } from "./generated/AssertionResponse";
+export type { CreationOptions } from "./generated/CreationOptions";
+export type { RegistrationResponse } from "./generated/RegistrationResponse";
+export type { RequestOptions } from "./generated/RequestOptions";
+export type { PasskeyRegistered } from "./generated/PasskeyRegistered";
+
+export const passkeyRequestOptions = () => jsonPost<RequestOptions, Record<string, never>>("/approvals/api/passkey/options", {});
+
+export const passkeyUnlock = (assertion: AssertionResponse) =>
+  jsonPost<UnlockStatus, AssertionResponse>("/approvals/api/passkey/unlock", assertion);
+
+export const passkeyCreationOptions = (code: string) =>
+  jsonPost<CreationOptions, PasskeyRegisterOptionsReq>("/approvals/api/passkey/register/options", { code });
+
+export const passkeyRegister = (req: PasskeyRegisterReq) =>
+  jsonPost<PasskeyRegistered, PasskeyRegisterReq>("/approvals/api/passkey/register", req);
