@@ -724,6 +724,22 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         run.lines.push(line);
     }
 
+    // ADR-042 §8: this month's track-record review items (once a month:
+    // a month that has them is left as it is).
+    match nucleus_core::agents::track_record::monthly_review(
+        workspace_root,
+        &pool,
+        &settings.agents,
+        &registry.profiles,
+        &nucleus_core::agents::track_record::this_month(),
+    )
+    .await
+    {
+        Ok(ids) if !ids.is_empty() => run.lines.push(format!("agent review: {} item(s) for this month", ids.len())),
+        Ok(_) => {}
+        Err(e) => run.fail(format!("the monthly agent review failed: {e:#}")),
+    }
+
     // ADR-042 §6: pending suggestions of targets in automatic mode, after
     // the second review and the code checks; then the digest of the edits.
     use nucleus_core::skill_learner::auto_edit;

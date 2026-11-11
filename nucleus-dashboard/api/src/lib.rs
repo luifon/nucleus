@@ -107,6 +107,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 workspace_root: workspace_root.clone(),
                 registry,
                 identity: settings.identity.clone(),
+                pipeline_repos: nucleus_core::agents::pipeline_repos(&settings),
+                agents: settings.agents.clone(),
+                confirm: Arc::new(handlers::operator_confirmation::Adr040NotBuilt),
+                write_lock: tokio::sync::Mutex::new(()),
             });
             app = app.nest("/agents/api", handlers::agents::router(agents_state));
         }

@@ -1,0 +1,118 @@
+use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use nucleus_core::skill_learner::knowledge::{KnowledgeKind, KnowledgeOrigin, KnowledgeSource, NewKnowledgeEvidence, NewKnowledgeSuggestion};
+use tower::ServiceExt;
+
+async fn call(app: &Router, method: &str, path: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder().method(method).uri(path).header("sec-fetch-site", "same-origin");
+    if body.is_some() {
+        req = req.header("content-type", "application/json");
+    }
+    let req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+async fn state(ws: &std::path::Path, confirmed: bool) -> Arc<AgentsState> {
+    let toml_path = ws.join("agents.toml");
+    std::fs::write(
+        &toml_path,
+        "[[agent]]\nname = \"whatsapp\"\nclass = \"conversational\"\nlaunch = \"in-process\"\npersona_venue = \"whatsapp\"\n",
+    )
+    .unwrap();
+    let registry = Registry::load_from(&toml_path).unwrap();
+    let confirm: Arc<dyn crate::handlers::operator_confirmation::OperatorConfirmation> = if confirmed {
+        Arc::new(crate::handlers::operator_confirmation::ConfirmedForTest)
+    } else {
+        Arc::new(crate::handlers::operator_confirmation::Adr040NotBuilt)
+    };
+    Arc::new(AgentsState {
+        workspace_root: ws.to_path_buf(),
+        registry,
+        identity: Identity { user_name: "op".into(), workspace_root: ws.to_path_buf(), tier2_dir: ws.to_path_buf() },
+        pipeline_repos: vec!["acme/widget".into()],
+        agents: nucleus_core::config::AgentsConfig::default(),
+        confirm,
+        write_lock: tokio::sync::Mutex::new(()),
+    })
+}
+
+async fn fixture() -> (tempfile::TempDir, i64) {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path();
+    std::fs::create_dir_all(ws.join("memory")).unwrap();
+    let private = ws.join(".nucleus");
+    std::fs::create_dir_all(&private).unwrap();
+    git(&private, &["init", "-q"]);
+    git(&private, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let pool = nucleus_core::skill_learner::open(ws).await.unwrap();
+    let profiles = nucleus_core::agents::profiles::load(ws, &Registry::default(), &["acme/widget".into()]).unwrap();
+    let p = profiles.iter().find(|p| p.name == "widget").unwrap();
+    let id = nucleus_core::skill_learner::knowledge::create(
+        &pool,
+        ws,
+        12_000,
+        p,
+        &NewKnowledgeSuggestion {
+            profile: "widget".into(),
+            kind: KnowledgeKind::First,
+            draft: "Run `make check`.\n".into(),
+            rationale: "first".into(),
+            origin: KnowledgeOrigin::Manual,
+            expected_base: None,
+            evidence: vec![NewKnowledgeEvidence { source: KnowledgeSource::Manual, reference: None, note: String::new(), quotes: vec![] }],
+        },
+    )
+    .await
+    .unwrap();
+    (d, id)
+}
+
+#[tokio::test]
+async fn the_page_lists_profiles_with_their_track_record() {
+    let (d, id) = fixture().await;
+    let app = router(state(d.path(), false).await);
+    let (code, list) = call(&app, "GET", "/profiles", None).await;
+    assert_eq!(code, StatusCode::OK, "{list}");
+    let names: Vec<&str> = list.as_array().unwrap().iter().map(|v| v["profile"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["whatsapp", "widget"]);
+    let widget = &list[1];
+    assert_eq!(widget["profile"]["kind"], "engineer");
+    assert_eq!(widget["pending_knowledge"], id);
+    assert_eq!(widget["track"]["knowledge_limit"], 12_000);
+    assert!(widget["track"]["not_counted"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("reverted")));
+}
+
+#[tokio::test]
+async fn knowledge_accept_needs_the_adr_040_confirmation_and_reject_works() {
+    let (d, id) = fixture().await;
+    let app = router(state(d.path(), false).await);
+    let (code, review) = call(&app, "GET", &format!("/knowledge/detail?id={id}"), None).await;
+    assert_eq!(code, StatusCode::OK);
+    let hash = review["draft_hash"].clone();
+    let (code, err) = call(&app, "POST", "/knowledge/accept", Some(serde_json::json!({"id": id, "draft_hash": hash}))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{err}");
+    assert!(!d.path().join(".nucleus/agents/widget/knowledge.md").exists());
+    // With a confirmation (ADR-040, once built) the accept writes.
+    let confirmed = router(state(d.path(), true).await);
+    let (code, out) = call(&confirmed, "POST", "/knowledge/accept", Some(serde_json::json!({"id": id, "draft_hash": hash}))).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(std::fs::read_to_string(d.path().join(".nucleus/agents/widget/knowledge.md")).unwrap(), "Run `make check`.\n");
+    let (code, _) = call(&app, "POST", "/knowledge/reject", Some(serde_json::json!({"id": id, "reason": "late"}))).await;
+    assert_eq!(code, StatusCode::CONFLICT, "already decided");
+}

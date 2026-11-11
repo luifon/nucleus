@@ -273,6 +273,30 @@ crate::migrate::Migration {
             created_at    TEXT NOT NULL
         )",
     ),
+},
+// ADR-042 §8: the monthly track-record review, one item per agent per
+// month with code's recommendation and the numbers it used, until the
+// operator decides it.
+crate::migrate::Migration {
+    version: 8,
+    name: "adr042-agent-review-items",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS agent_review_items (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            month          TEXT NOT NULL,
+            profile        TEXT NOT NULL,
+            kind           TEXT NOT NULL,
+            recommendation TEXT NOT NULL CHECK (recommendation IN ('keep','split','merge','retire')),
+            reasons        TEXT NOT NULL DEFAULT '[]',
+            numbers        TEXT NOT NULL,
+            status         TEXT NOT NULL DEFAULT 'pending'
+                           CHECK (status IN ('pending','kept','split','merged','retired','dismissed')),
+            decided_at     TEXT,
+            detail         TEXT,
+            created_at     TEXT NOT NULL,
+            UNIQUE (month, profile)
+        )",
+    ),
 }];
 
 /// The v4 tables. Each is created under a temporary name, filled from the

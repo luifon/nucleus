@@ -3,6 +3,7 @@
 
 use super::agents::{Env, require_operator};
 use crate::caller;
+use crate::agents::{pipeline_repos, track_record};
 use crate::skill_learner::{self, auto::{self, TargetKind}, auto_edit};
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
@@ -14,6 +15,42 @@ pub enum MoreCmd {
         #[command(subcommand)]
         cmd: AutoCmd,
     },
+    /// Each agent's track record, counted from the stores (ADR-042 §8).
+    TrackRecord {
+        #[arg(long)]
+        json: bool,
+    },
+    /// The monthly keep/split/merge/retire review.
+    Review {
+        #[command(subcommand)]
+        cmd: ReviewCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ReviewCmd {
+    /// File this month's items (one per agent; a month that has them is
+    /// left as it is).
+    Run,
+    /// List the items (pending by default).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Decide an item. `retire` archives the profile; nothing is deleted.
+    Decide {
+        id: i64,
+        #[arg(value_enum)]
+        decision: DecisionArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum DecisionArg {
+    Keep,
+    Split,
+    Merge,
+    Retire,
 }
 
 #[derive(Subcommand)]
@@ -67,6 +104,59 @@ pub fn reviewers(e: &Env) -> (auto_edit::CodexReviewer, auto_edit::ClaudeReviewe
 pub(super) async fn run(e: &Env, cmd: MoreCmd) -> Result<()> {
     match cmd {
         MoreCmd::Auto { cmd } => auto_cmd(e, cmd).await,
+        MoreCmd::TrackRecord { json } => {
+            let src = track_record::Sources::open(&e.ws).await;
+            let mut all = Vec::new();
+            for p in &e.registry.profiles {
+                all.push(track_record::compute(&e.ws, &src, &e.settings.agents, p).await);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&all)?);
+                return Ok(());
+            }
+            let n = |v: Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+            for t in &all {
+                println!(
+                    "{:<22} {:<9} sessions30d {:<4} cost30d ${:<8.2} last {:<10} items {:<4} merged {:<4} not_merged {:<4} turns {:<5} failed_turns {}",
+                    t.name,
+                    t.kind.map(|k| k.as_str()).unwrap_or("-"),
+                    n(t.sessions_30d),
+                    t.cost_30d_usd.unwrap_or(0.0),
+                    t.last_use.as_deref().unwrap_or("-"),
+                    n(t.items),
+                    n(t.merged),
+                    n(t.not_merged),
+                    n(t.turns),
+                    n(t.failed_turns),
+                );
+            }
+            Ok(())
+        }
+        MoreCmd::Review { cmd } => {
+            let pool = skill_learner::open(&e.ws).await?;
+            match cmd {
+                ReviewCmd::Run => {
+                    let ids = track_record::monthly_review(&e.ws, &pool, &e.settings.agents, &e.registry.profiles, &track_record::this_month()).await?;
+                    println!("filed {} review item(s)", ids.len());
+                }
+                ReviewCmd::List { all } => {
+                    for i in track_record::items(&pool, !all).await? {
+                        println!("{:<4} {} {:<22} {:<8} {:<7} {}", i.id, i.month, i.profile, i.status, i.recommendation.as_str(), i.reasons.join("; "));
+                    }
+                }
+                ReviewCmd::Decide { id, decision } => {
+                    require_operator(&caller::detect(&e.ws).await?, "decide a review item")?;
+                    let d = match decision {
+                        DecisionArg::Keep => track_record::Recommendation::Keep,
+                        DecisionArg::Split => track_record::Recommendation::Split,
+                        DecisionArg::Merge => track_record::Recommendation::Merge,
+                        DecisionArg::Retire => track_record::Recommendation::Retire,
+                    };
+                    println!("{}", track_record::decide(&e.ws, &pool, &e.registry, &pipeline_repos(&e.settings), id, d).await?);
+                }
+            }
+            Ok(())
+        }
     }
 }
 

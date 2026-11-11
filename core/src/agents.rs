@@ -19,6 +19,7 @@ pub mod profiles;
 pub mod knowledge_review;
 pub mod refs;
 pub mod repo_key;
+pub mod track_record;
 pub mod worklog;
 
 use anyhow::{Context, Result};
