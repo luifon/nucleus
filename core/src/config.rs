@@ -933,6 +933,13 @@ pub struct TaskTexts {
     /// (empty when `NUCLEUS_PUBLIC_URL` is unset). It never carries result
     /// text.
     pub result_notice: String,
+    /// ADR-044: the last note line of a delivered result when its checks
+    /// do not all fit the message. `{n}` is how many were left out, `{id}`
+    /// the short task id; `nucleus tasks output` prints them all.
+    pub notes_more: String,
+    /// ADR-044: the last stored note line when a result had more checks
+    /// than are kept. `{n}` is how many were dropped.
+    pub notes_dropped: String,
 }
 
 impl Default for TaskTexts {
@@ -949,6 +956,8 @@ impl Default for TaskTexts {
             result_notice: "{status}\nThe chat could not summarize the result. Ask for it here, or run \
                             `nucleus tasks output {id}` in the terminal.{link}"
                 .into(),
+            notes_more: "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`".into(),
+            notes_dropped: "ℹ️ {n} more checks by Nucleus were not kept".into(),
         }
     }
 }

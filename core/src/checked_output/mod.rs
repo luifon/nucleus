@@ -86,8 +86,9 @@ pub async fn action_list(
 ) -> anyhow::Result<String> {
     let since = now - chrono::Duration::hours(cfg.list_hours as i64);
     let stores = ActionStores::in_workspace(workspace_root);
-    let list = actions::list(&stores, scope, since).await?;
     let limits = actions::ListLimits { max_entries: cfg.list_max_entries, ..actions::ListLimits::default() };
+    // Each store query reads at most the entries the list can hold.
+    let list = actions::list(&stores, scope, since, limits.max_entries).await?;
     Ok(actions::render_list(&list, since, limits))
 }
 

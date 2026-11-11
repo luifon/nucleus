@@ -532,6 +532,10 @@ async function main() {
       actions: nucleusActionStores(config.nucleusBin, config.workspaceRoot, {
         warn: (o, m) => log.warn(o, `whatsapp: ${m}`),
       }),
+      // ADR-044: only the operator's own DM (the one identity rule, with the
+      // live LID mapping) reads every recorded action; any other chat, also
+      // another allowed contact's DM in the same pool, reads only its own.
+      isOperatorChat: (chatId) => isOperatorId(chatId, botOperatorIds(config), pnForLid),
     },
     {
       group: {
@@ -550,7 +554,7 @@ async function main() {
       dm: {
         name: "dm",
         taskScope: true,
-        operatorActions: true,
+        actionList: true,
         workspaceRoot: config.workspaceRoot,
         tmuxSession: DM_TMUX_SESSION,
         appendSystemPrompt: `${config.appendSystemPromptDm}\n\n${TURNS_CAPABILITY_PROMPT}\n\n${DOCS_CAPABILITY_PROMPT}\n\n${TASKS_CAPABILITY_PROMPT}\n\n${WORK_CAPABILITY_PROMPT}`,
@@ -735,6 +739,7 @@ function drainSessionInbox(
       body: row.payload,
       replyKey: row.replyKey,
       replyNotes: row.replyNotes,
+      replyCheckSince: row.replyCheckSince,
     };
     engine.injectContext(chatId, role === "dm" ? "dm" : "group", msg, row.id, (ok, err) => {
       if (ok) {

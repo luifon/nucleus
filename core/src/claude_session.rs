@@ -802,12 +802,15 @@ impl Session {
     /// The tool failures of the most recent `ask`'s turn that no later
     /// success of the same tool answered (ADR-044 §1). Empty before the
     /// first ask or when the transcript cannot be read.
-    pub fn last_turn_tool_failures(&self) -> Vec<String> {
+    /// Reads only the turn's part of the transcript, off the async worker.
+    pub async fn last_turn_tool_failures(&self) -> Vec<String> {
         let Some((from, _)) = self.last_turn else { return Vec::new() };
-        crate::checked_output::tool_failures_in_transcript(&self.transcript_path, from, None).unwrap_or_else(|e| {
-            tracing::warn!(err = %e, "reading the turn's tool failures failed");
-            Vec::new()
-        })
+        crate::checked_output::failures::tool_failures_in_transcript_async(&self.transcript_path, from, None)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(err = %e, "reading the turn's tool failures failed");
+                Vec::new()
+            })
     }
 
     /// Send one Escape (stop the running turn or compaction) and wait until
@@ -1092,7 +1095,7 @@ impl SessionPool {
         let reply = session.ask(message, ask_opts).await?;
         let session_id = session.session_id().to_string();
         let turn_started = session.last_turn_started().unwrap_or(started);
-        let tool_failures = session.last_turn_tool_failures();
+        let tool_failures = session.last_turn_tool_failures().await;
         guard.last_active = Instant::now();
 
         Ok(AskResult {

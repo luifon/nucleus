@@ -492,6 +492,248 @@
       "unmentioned": [
         "unknown tool"
       ]
+    },
+    {
+      "name": "M6: a tool name inside a longer word is not a mention",
+      "records": [
+        {
+          "type": "assistant",
+          "message": {
+            "id": "mx",
+            "stop_reason": "tool_use",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "x",
+                "name": "Read",
+                "input": {}
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "is_error": true,
+                "content": "boom"
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "Everything is ready.",
+      "failures": [
+        "Read"
+      ],
+      "unmentioned": [
+        "Read"
+      ]
+    },
+    {
+      "name": "M6: an error-free claim is not a mention",
+      "records": [
+        {
+          "type": "assistant",
+          "message": {
+            "id": "mx",
+            "stop_reason": "tool_use",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "x",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "is_error": true,
+                "content": "boom"
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "The deployment is error-free.",
+      "failures": [
+        "Bash"
+      ],
+      "unmentioned": [
+        "Bash"
+      ]
+    },
+    {
+      "name": "M6: a denied failure word is not a mention",
+      "records": [
+        {
+          "type": "assistant",
+          "message": {
+            "id": "mx",
+            "stop_reason": "tool_use",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "x",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "is_error": true,
+                "content": "boom"
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "No errors occurred.",
+      "failures": [
+        "Bash"
+      ],
+      "unmentioned": [
+        "Bash"
+      ]
+    },
+    {
+      "name": "M6: a denied Portuguese failure word is not a mention",
+      "records": [
+        {
+          "type": "assistant",
+          "message": {
+            "id": "mx",
+            "stop_reason": "tool_use",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "x",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "is_error": true,
+                "content": "boom"
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "Não houve erros, tudo pronto.",
+      "failures": [
+        "Bash"
+      ],
+      "unmentioned": [
+        "Bash"
+      ]
+    },
+    {
+      "name": "M6: 'unsuccessful' states a failure",
+      "records": [
+        {
+          "type": "assistant",
+          "message": {
+            "id": "mx",
+            "stop_reason": "tool_use",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "x",
+                "name": "WebFetch",
+                "input": {}
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "is_error": true,
+                "content": "boom"
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "The network request was unsuccessful.",
+      "failures": [
+        "WebFetch"
+      ],
+      "unmentioned": []
+    },
+    {
+      "name": "M6: the tool name as a whole word is a mention",
+      "records": [
+        {
+          "type": "assistant",
+          "message": {
+            "id": "mx",
+            "stop_reason": "tool_use",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "x",
+                "name": "Read",
+                "input": {}
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "x",
+                "is_error": true,
+                "content": "boom"
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "The Read step did not find the file.",
+      "failures": [
+        "Read"
+      ],
+      "unmentioned": []
     }
   ]
 }

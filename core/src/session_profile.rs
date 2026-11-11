@@ -286,7 +286,7 @@ impl SessionProfile {
         // ADR-044: read before close(), from the ask's own start (a daily
         // session's transcript holds earlier fires too).
         let turn_started = session.last_turn_started().unwrap_or(started);
-        let tool_failures = session.last_turn_tool_failures();
+        let tool_failures = session.last_turn_tool_failures().await;
         // Capture before close(); the transcript persists after the tmux
         // window dies, so the caller can inspect how the session ended.
         let transcript_path = session.transcript_path().to_path_buf();

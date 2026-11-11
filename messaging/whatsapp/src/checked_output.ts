@@ -12,7 +12,7 @@
 //   the one implementation of the patterns and the store reads.
 // The note texts are code-owned (texts.ts, `[whatsapp.texts]`).
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 
 /** Tool calls and failures of one turn. The turn tracker keeps one per open
  *  turn. Recovery rule: a later success of the same tool answers its
@@ -76,20 +76,53 @@ export function toolFailuresInJsonl(text: string): string[] {
 /** Statements of failure, English and Portuguese. Must match FAILURE_WORDS
  *  in core/src/checked_output/failures.rs. */
 export const FAILURE_WORDS =
-  /\b(fail\w*|error\w*|couldn't|could not|can't|cannot|unable|didn't work|did not work|wasn't able|was not able|refus\w*|denied|blocked|not possible|falh\w*|erro\w*|não consegu\w*|nao consegu\w*|não foi possível|nao foi possivel|não deu|nao deu|não funcionou|nao funcionou|bloquead\w*|negad\w*|recusad\w*)/u;
+  /\b(fail\w*|error\w*|unsuccessful\w*|did not succeed|didn't succeed|went wrong|timed out|couldn't|could not|can't|cannot|unable|didn't work|did not work|wasn't able|was not able|refus\w*|denied|blocked|not possible|falh\w*|erro\w*|deu errado|não deu certo|nao deu certo|sem sucesso|malsucedid\w*|não consegu\w*|nao consegu\w*|não foi possível|nao foi possivel|não deu|nao deu|não funcionou|nao funcionou|bloquead\w*|negad\w*|recusad\w*)/gu;
+
+/** A negation right before a failure word ("no errors", "didn't fail",
+ *  "não falhou"). Must match NEGATED_BEFORE in failures.rs. JavaScript's
+ *  `\b` is ASCII-only, so the start is written as "not preceded by a
+ *  letter or digit". */
+const NEGATED_BEFORE =
+  /(?<![\p{L}\p{N}_])(no|not|never|without|zero|didn't|don't|doesn't|wasn't|weren't|isn't|aren't|hasn't|haven't|sem|nenhum|nenhuma|não|nao|nunca)\s+(\S+\s+)?$/u;
+
+/** A word right after a failure word that denies it ("error-free"). Must
+ *  match NEGATED_AFTER in failures.rs. */
+const NEGATED_AFTER = /^[-\s]?free(?![\p{L}\p{N}_])/u;
 
 const fold = (s: string) => s.toLowerCase().replace(/’/g, "'");
 
-/** True when `reply` mentions the failure of `tool`: a statement of failure,
- *  the tool's name, or the last part of an MCP tool's name. */
+/** True when the folded reply states that something failed: a failure word
+ *  that no negation denies. */
+function statesFailure(r: string): boolean {
+  for (const m of r.matchAll(FAILURE_WORDS)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (m[0].endsWith("less") || NEGATED_BEFORE.test(r.slice(0, start)) || NEGATED_AFTER.test(r.slice(end))) continue;
+    return true;
+  }
+  return false;
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** True when `name` appears in `r` as a whole token ("read" is not in
+ *  "ready"). */
+function namesTool(r: string, name: string): boolean {
+  if (Array.from(name).length < 3) return false;
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escapeRe(name)}(?:$|[^\\p{L}\\p{N}_])`, "u").test(r);
+}
+
+/** True when `reply` mentions the failure of `tool`: a statement of failure
+ *  that is not denied, the tool's name as a whole token, or the last part of
+ *  an MCP tool's name. */
 export function mentionsFailure(reply: string, tool: string): boolean {
   const r = fold(reply);
-  if (FAILURE_WORDS.test(r)) return true;
+  if (statesFailure(r)) return true;
   const t = fold(tool);
-  if (Array.from(t).length >= 3 && r.includes(t)) return true;
+  if (namesTool(r, t)) return true;
   const parts = t.split("__");
   const last = parts[parts.length - 1];
-  return last !== t && Array.from(last).length >= 3 && r.includes(last);
+  return last !== t && namesTool(r, last);
 }
 
 /** The failures `reply` does not mention: each needs a note. */
@@ -121,52 +154,63 @@ export interface Finding {
  *  run (logged; the reply gets the `actionCheckFailed` note). */
 export type CheckResult = { findings: Finding[] } | { error: string };
 
-/** The store-backed half of ADR-044 the engine uses. `chat` limits a
- *  check or a list to one chat's messages (a group); null = the operator's
- *  scope (everything). */
+/** The store-backed half of ADR-044 the engine uses. `chat` limits a check
+ *  or a list to one chat's actions (a group, another contact's DM); null =
+ *  the operator's scope (everything). The engine passes null only for the
+ *  operator's own DM, decided by `isOperatorId`. */
 export interface ActionStores {
-  check(reply: string, turnStartedMs: number, chat: string | null): CheckResult;
+  check(reply: string, turnStartedMs: number, chat: string | null): Promise<CheckResult>;
   /** The code-built action list, or null when it could not be built. */
-  list(chat: string | null): string | null;
+  list(chat: string | null): Promise<string | null>;
 }
 
-/** ActionStores backed by the `nucleus actions` command. Synchronous: the
- *  reply path is synchronous, and the command only reads four SQLite files.
- *  A missing binary is an error for `check` (the note says the statements
- *  were not checked) and no list for `list`. */
+/** How long one `nucleus actions` call may take before it is stopped. Only
+ *  the reply it checks waits for it; other chats go on. */
+export const ACTIONS_TIMEOUT_MS = 15_000;
+
+/** ActionStores backed by the `nucleus actions` command. Asynchronous: the
+ *  command runs as a child process while the event loop serves every other
+ *  chat, the queue drain and the socket. The command reads at most a fixed
+ *  number of rows per store and checks at most a fixed number of
+ *  statements, and is stopped after `timeoutMs`. A missing binary is an
+ *  error for `check` (the note says the statements were not checked) and no
+ *  list for `list`. */
 export function nucleusActionStores(
   bin: string | null,
   cwd: string,
   log: { warn(obj: object, msg: string): void },
+  timeoutMs = ACTIONS_TIMEOUT_MS,
 ): ActionStores {
-  const run = (args: string[], input: string): string =>
-    execFileSync(bin!, ["actions", ...args], {
-      cwd,
-      input,
-      encoding: "utf8",
-      timeout: 15_000,
-      maxBuffer: 4 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "pipe"],
+  const run = (args: string[], input: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        bin!,
+        ["actions", ...args],
+        { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => (err ? reject(err) : resolve(stdout)),
+      );
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input);
     });
   return {
-    check(reply, turnStartedMs, chat) {
+    async check(reply, turnStartedMs, chat) {
       if (!bin) return { error: "the nucleus binary is not built" };
       try {
         const args = ["check", "--turn-started", new Date(turnStartedMs).toISOString()];
         if (chat) args.push("--chat", chat);
-        const out = JSON.parse(run(args, reply)) as { findings?: Finding[] };
+        const out = JSON.parse(await run(args, reply)) as { findings?: Finding[] };
         return { findings: Array.isArray(out.findings) ? out.findings : [] };
       } catch (err) {
         log.warn({ err: (err as Error).message }, "checked output: `nucleus actions check` failed");
         return { error: "a store could not be read" };
       }
     },
-    list(chat) {
+    async list(chat) {
       if (!bin) return null;
       try {
         const args = ["list"];
         if (chat) args.push("--chat", chat);
-        const out = run(args, "").trim();
+        const out = (await run(args, "")).trim();
         return out || null;
       } catch (err) {
         log.warn({ err: (err as Error).message }, "checked output: `nucleus actions list` failed");

@@ -58,9 +58,12 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// An outbound row; a session's `enqueue-media` row is a document, as
+    /// the send-document path queues it.
     async fn outbound(&self, target: &str, source: &str, status: &str, at: DateTime<Utc>) {
         sqlx::query(
-            "INSERT INTO outbound_queue (target, body, source, enqueued_at, status, attempts) VALUES (?1, 'BODY-TEXT', ?2, ?3, ?4, 0)",
+            "INSERT INTO outbound_queue (target, body, source, enqueued_at, status, attempts, kind)
+             VALUES (?1, 'BODY-TEXT', ?2, ?3, ?4, 0, CASE ?2 WHEN 'enqueue-media' THEN 'document' ELSE 'text' END)",
         )
         .bind(target)
         .bind(source)
@@ -72,17 +75,45 @@ impl Fixture {
     }
 
     async fn reminder(&self, status: &str, created: DateTime<Utc>, cancelled: Option<DateTime<Utc>>) -> i64 {
+        self.reminder_titled("dentist", status, created, cancelled).await
+    }
+
+    async fn reminder_titled(&self, title: &str, status: &str, created: DateTime<Utc>, cancelled: Option<DateTime<Utc>>) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO reminders (body, title, cron, status, next_fire_at, created_at, cancel_recorded_at)
-             VALUES ('BODY-TEXT', 'dentist', NULL, ?1, ?2, ?3, ?4) RETURNING id",
+             VALUES ('BODY-TEXT', ?5, NULL, ?1, ?2, ?3, ?4) RETURNING id",
         )
         .bind(status)
         .bind((created + Duration::hours(3)).to_rfc3339())
         .bind(created.to_rfc3339())
         .bind(cancelled.map(|c| c.to_rfc3339()))
+        .bind(title)
         .fetch_one(&self.rm)
         .await
         .unwrap()
+    }
+
+    async fn fire(&self, reminder: i64, at: DateTime<Utc>) {
+        sqlx::query("INSERT INTO reminder_fires (reminder_id, fired_at, channel, success) VALUES (?1, ?2, 'whatsapp-dm', 1)")
+            .bind(reminder)
+            .bind(at.to_rfc3339())
+            .execute(&self.rm)
+            .await
+            .unwrap();
+    }
+
+    async fn task_in(&self, id: &str, chat: Option<&str>, created: DateTime<Utc>, delivered: Option<DateTime<Utc>>) {
+        sqlx::query(
+            "INSERT INTO tasks (id, kind, title, brief, origin, origin_ref, requested_by, status, created_at, delivered_at)
+             VALUES (?1, 'general', 'contact errand', 'BRIEF-TEXT', 'whatsapp-dm', ?2, 'model', 'running', ?3, ?4)",
+        )
+        .bind(id)
+        .bind(chat)
+        .bind(ts(created))
+        .bind(delivered.map(ts))
+        .execute(&self.tk)
+        .await
+        .unwrap();
     }
 
     async fn task(&self, id: &str, created: DateTime<Utc>, finished: Option<DateTime<Utc>>) {
@@ -122,7 +153,7 @@ impl Fixture {
         .unwrap();
         for (col, at) in set {
             sqlx::query(&format!(
-                "UPDATE items SET {col} = ?2, pushed_sha = 'abcdef1234567890', pr_url = 'https://example.invalid/pr/1' WHERE id = ?1"
+                "UPDATE items SET {col} = ?2, pushed_sha = 'abcdef1234567890', pr_url = 'https://example.invalid/acme/widget/pull/' || ?1 WHERE id = ?1"
             ))
             .bind(id)
             .bind(ts(*at))
@@ -158,18 +189,126 @@ async fn whatsapp_sends_are_checked_against_the_outbound_queue() {
     // Recorded and done: the session queued a document in this turn.
     f.outbound("dm", "enqueue-media", "pending", started + Duration::seconds(30)).await;
     assert_eq!(verdicts(&f, &op, "I sent the PDF to your DM.", started).await, one(ActionKind::WhatsappMessage, Verdict::Confirmed));
-    // A group session sees only its own chat's rows.
+    // A group session sees only its own chat's rows, and only a session's
+    // own sends: a reminder posted to the group is not one.
     let group = ListScope::WhatsappChat(group_chat());
     assert_eq!(verdicts(&f, &group, "Mensagem enviada.", started).await, one(ActionKind::WhatsappMessage, Verdict::NotFound));
-    f.outbound(&group_chat(), "reminder", "sent", started + Duration::seconds(31)).await;
+    f.outbound(&group_chat(), "reminders", "sent", started + Duration::seconds(31)).await;
+    assert_eq!(verdicts(&f, &group, "Mensagem enviada.", started).await, one(ActionKind::WhatsappMessage, Verdict::NotFound));
+    f.outbound(&group_chat(), "enqueue-media", "sent", started + Duration::seconds(32)).await;
     assert_eq!(verdicts(&f, &group, "Mensagem enviada.", started).await, one(ActionKind::WhatsappMessage, Verdict::Confirmed));
+}
+
+/// M5: an unrelated row never confirms a specific claim. A reminder sent to
+/// another chat is not the session's send; a document claim is not bound
+/// by a text row; a claim about a third party cannot be bound at all.
+#[tokio::test]
+async fn unrelated_records_do_not_confirm_specific_claims() {
+    let f = fixture().await;
+    let started = Utc::now();
+    let op = ListScope::Operator;
+    let claim = "I sent the confidential PDF to your DM.";
+    // The review's scenario: a reminder message to a different chat in the
+    // lookback.
+    f.outbound(&group_chat(), "reminders", "sent", started + Duration::seconds(5)).await;
+    assert_eq!(verdicts(&f, &op, claim, started).await, one(ActionKind::WhatsappMessage, Verdict::NotFound));
+    // A session's image to the group: a send exists, but not one that
+    // binds "PDF to your DM".
+    sqlx::query(
+        "INSERT INTO outbound_queue (target, body, source, enqueued_at, status, attempts, kind) VALUES (?1, 'B', 'enqueue-media', ?2, 'sent', 0, 'image')",
+    )
+    .bind(group_chat())
+    .bind(ts(started + Duration::seconds(6)))
+    .execute(&f.wa)
+    .await
+    .unwrap();
+    assert_eq!(verdicts(&f, &op, claim, started).await, one(ActionKind::WhatsappMessage, Verdict::NotCheckable));
+    // The document to the DM binds it.
+    sqlx::query(
+        "INSERT INTO outbound_queue (target, body, source, enqueued_at, status, attempts, kind) VALUES ('dm', 'B', 'enqueue-media', ?1, 'sent', 0, 'document')",
+    )
+    .bind(ts(started + Duration::seconds(7)))
+    .execute(&f.wa)
+    .await
+    .unwrap();
+    assert_eq!(verdicts(&f, &op, claim, started).await, one(ActionKind::WhatsappMessage, Verdict::Confirmed));
+    // A named third party: no store maps it to a chat.
+    assert_eq!(
+        verdicts(&f, &op, "I sent the PDF to the accountant.", started).await,
+        one(ActionKind::WhatsappMessage, Verdict::NotCheckable)
+    );
+
+    // An unrelated reminder does not confirm "the dentist reminder".
+    f.reminder_titled("standup", "active", started + Duration::seconds(8), None).await;
+    let dentist = "I scheduled the dentist reminder.";
+    assert_eq!(verdicts(&f, &op, dentist, started).await, one(ActionKind::ReminderScheduled, Verdict::NotCheckable));
+    f.reminder_titled("Dentist appointment", "active", started + Duration::seconds(9), None).await;
+    assert_eq!(verdicts(&f, &op, dentist, started).await, one(ActionKind::ReminderScheduled, Verdict::Confirmed));
+
+    // A pipeline push of item A does not confirm a push of another repo or
+    // an unnamed push; the pipeline's own PR URL does confirm its PR.
+    let at = started + Duration::seconds(10);
+    let item = f.item(&[("pushed_at", at), ("pr_opened_at", at)]).await;
+    assert_eq!(
+        verdicts(&f, &op, "I pushed the fix to acme/other.", started).await,
+        one(ActionKind::Push, Verdict::NotCheckable)
+    );
+    assert_eq!(
+        verdicts(&f, &op, &format!("I opened a draft PR: https://example.invalid/acme/widget/pull/{item}."), started).await,
+        one(ActionKind::DraftPr, Verdict::Confirmed)
+    );
+    assert_eq!(
+        verdicts(&f, &op, "I opened a draft PR: https://example.invalid/acme/other/pull/9.", started).await,
+        one(ActionKind::DraftPr, Verdict::NotCheckable)
+    );
+    assert_eq!(
+        verdicts(&f, &op, &format!("I pushed nucleus/item-{item}."), started).await,
+        vec![Finding { kind: ActionKind::Push, reference: Some(item.to_string()), verdict: Verdict::Confirmed }]
+    );
+}
+
+/// H1 at the store level: another contact's DM scope holds only its own
+/// messages and the tasks it started; the operator's reminders, other
+/// chats' tasks and the pipeline are out of it, in the list and in a check.
+#[tokio::test]
+async fn a_contact_scope_holds_only_its_own_records() {
+    let f = fixture().await;
+    let now = Utc::now();
+    let contact = "5511900000002@s.whatsapp.net".to_string();
+    f.outbound(&contact, "enqueue-media", "sent", now - Duration::minutes(5)).await;
+    f.outbound("5511900000002", "chat-reply", "sent", now - Duration::minutes(4)).await;
+    f.outbound("dm", "enqueue-media", "sent", now - Duration::minutes(3)).await;
+    f.reminder("active", now - Duration::minutes(2), None).await;
+    f.task_in("aaaaaaaa11111111", Some(&contact), now - Duration::minutes(6), None).await;
+    f.task_in("bbbbbbbb22222222", Some("5511900000001@s.whatsapp.net"), now - Duration::minutes(6), None).await;
+    f.item(&[("pushed_at", now - Duration::minutes(1))]).await;
+    let scope = ListScope::WhatsappChat(contact.clone());
+    let list = actions::list(&f.stores, &scope, now - Duration::hours(1), 150).await.unwrap();
+    let ids: Vec<&str> = list.actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["task aaaaaaaa \"contact errand\"", "outbound #1", "outbound #2"], "{ids:?}");
+    let text = actions::render_list(&list, now - Duration::hours(1), ListLimits::default());
+    assert!(!text.contains("bbbbbbbb") && !text.contains("reminder #") && !text.contains("item #"), "{text}");
+    // Checks: its own task binds; the operator's reminders are not
+    // readable from this scope.
+    assert_eq!(
+        verdicts(&f, &scope, "Task aaaaaaaa is running.", now - Duration::minutes(7)).await,
+        vec![Finding { kind: ActionKind::TaskStarted, reference: Some("aaaaaaaa".into()), verdict: Verdict::Confirmed }]
+    );
+    assert_eq!(
+        verdicts(&f, &scope, "Task bbbbbbbb is running.", now - Duration::minutes(7)).await,
+        vec![Finding { kind: ActionKind::TaskStarted, reference: Some("bbbbbbbb".into()), verdict: Verdict::NotFound }]
+    );
+    assert_eq!(
+        verdicts(&f, &scope, "I've scheduled a reminder.", now - Duration::minutes(7)).await,
+        one(ActionKind::ReminderScheduled, Verdict::NotCheckable)
+    );
 }
 
 #[tokio::test]
 async fn an_earlier_time_widens_the_window() {
     let f = fixture().await;
     let started = Utc::now();
-    f.outbound("dm", "reminder", "sent", started - Duration::hours(20)).await;
+    f.outbound("dm", "enqueue-media", "sent", started - Duration::hours(20)).await;
     let op = ListScope::Operator;
     assert_eq!(verdicts(&f, &op, "I sent it.", started).await, one(ActionKind::WhatsappMessage, Verdict::NotFound));
     assert_eq!(
@@ -223,6 +362,46 @@ async fn task_statements_are_checked_against_tasks_db() {
     );
 }
 
+/// M3: task finished, task delivered and reminder fired are found and
+/// checked; a named task confirms only the action its row records.
+#[tokio::test]
+async fn finished_delivered_and_fired_are_checked() {
+    let f = fixture().await;
+    let started = Utc::now();
+    let op = ListScope::Operator;
+    let named = |kind, verdict| vec![Finding { kind, reference: Some("ab12cd34".into()), verdict }];
+    // The task exists but has not finished and was not delivered.
+    f.task("ab12cd34ef567890", started - Duration::minutes(1), None).await;
+    assert_eq!(verdicts(&f, &op, "I completed task ab12cd34.", started).await, named(ActionKind::TaskFinished, Verdict::NotFound));
+    assert_eq!(
+        verdicts(&f, &op, "I delivered the result of task ab12cd34.", started).await,
+        named(ActionKind::TaskDelivered, Verdict::NotFound)
+    );
+    sqlx::query("UPDATE tasks SET finished_at = ?1, delivered_at = ?1, status = 'done' WHERE id = 'ab12cd34ef567890'")
+        .bind(ts(started + Duration::seconds(5)))
+        .execute(&f.tk)
+        .await
+        .unwrap();
+    assert_eq!(verdicts(&f, &op, "I completed task ab12cd34.", started).await, named(ActionKind::TaskFinished, Verdict::Confirmed));
+    assert_eq!(
+        verdicts(&f, &op, "Entreguei o resultado da tarefa ab12cd34.", started).await,
+        named(ActionKind::TaskDelivered, Verdict::Confirmed)
+    );
+    // Reminder fires.
+    assert_eq!(verdicts(&f, &op, "The reminder fired.", started).await, one(ActionKind::ReminderFired, Verdict::NotFound));
+    let id = f.reminder("active", started - Duration::days(2), None).await;
+    f.fire(id, started - Duration::hours(3)).await;
+    assert_eq!(verdicts(&f, &op, "The reminder fired.", started).await, one(ActionKind::ReminderFired, Verdict::Confirmed));
+    assert_eq!(
+        verdicts(&f, &op, &format!("O lembrete #{id} disparou."), started).await,
+        vec![Finding { kind: ActionKind::ReminderFired, reference: Some(id.to_string()), verdict: Verdict::Confirmed }]
+    );
+    assert_eq!(
+        verdicts(&f, &op, "Reminder #999 fired.", started).await,
+        vec![Finding { kind: ActionKind::ReminderFired, reference: Some("999".into()), verdict: Verdict::NotFound }]
+    );
+}
+
 #[tokio::test]
 async fn pipeline_kinds_are_confirmed_by_work_db_or_not_checkable() {
     let f = fixture().await;
@@ -244,11 +423,17 @@ async fn pipeline_kinds_are_confirmed_by_work_db_or_not_checkable() {
         verdicts(&f, &op, &format!("Pushed the fix for item #{bare}."), started).await,
         vec![Finding { kind: ActionKind::Push, reference: Some(bare.to_string()), verdict: Verdict::NotFound }]
     );
-    // Recorded and done.
+    // Recorded and done for a named item.
     let at = started + Duration::seconds(40);
-    f.item(&[("pushed_at", at), ("pr_opened_at", at), ("comment_posted_at", at)]).await;
+    let done = f.item(&[("pushed_at", at), ("pr_opened_at", at), ("comment_posted_at", at)]).await;
+    assert_eq!(
+        verdicts(&f, &op, &format!("Pushed the fix for item #{done}."), started).await,
+        vec![Finding { kind: ActionKind::Push, reference: Some(done.to_string()), verdict: Verdict::Confirmed }]
+    );
+    // An unnamed statement is not bound to that item's row (M5): still
+    // not checkable.
     for (reply, kind) in replies {
-        assert_eq!(verdicts(&f, &op, reply, started).await, one(kind, Verdict::Confirmed), "{reply}");
+        assert_eq!(verdicts(&f, &op, reply, started).await, one(kind, Verdict::NotCheckable), "{reply}");
     }
 }
 
@@ -289,8 +474,9 @@ async fn the_action_list_holds_exactly_the_recorded_actions() {
     f.task("ab12cd34ef567890", now - Duration::hours(4), Some(now - Duration::hours(3) + Duration::minutes(1))).await;
     f.item(&[("pushed_at", now - Duration::minutes(30))]).await;
 
-    let list = actions::list(&f.stores, &ListScope::Operator, since).await.unwrap();
-    let kinds: Vec<ActionKind> = list.iter().map(|a| a.kind).collect();
+    let list = actions::list(&f.stores, &ListScope::Operator, since, 150).await.unwrap();
+    assert_eq!(list.total, 5);
+    let kinds: Vec<ActionKind> = list.actions.iter().map(|a| a.kind).collect();
     assert_eq!(
         kinds,
         vec![
@@ -315,13 +501,56 @@ async fn the_action_list_holds_exactly_the_recorded_actions() {
     assert_eq!(text.lines().filter(|l| l.starts_with("- ")).count(), 5, "{text}");
 
     // A group chat's list has only that chat's messages.
-    let group = actions::list(&f.stores, &ListScope::WhatsappChat(group_chat()), since).await.unwrap();
-    assert!(group.is_empty());
+    let group = actions::list(&f.stores, &ListScope::WhatsappChat(group_chat()), since, 150).await.unwrap();
+    assert!(group.actions.is_empty() && group.total == 0);
+    assert!(text.contains("so one that is not listed was not recorded"), "{text}");
 
     // The list keeps the newest entries within its limits.
     let cut = actions::render_list(&list, since, ListLimits { max_entries: 2, max_bytes: 64 * 1024 });
-    assert!(cut.contains("(3 older entries omitted)"), "{cut}");
     assert!(cut.contains("push (issue pipeline)") && !cut.contains("task started"), "{cut}");
+}
+
+/// L1: a cut list says how many recorded actions it does not show and that
+/// a missing action may still have been recorded; never that it was not.
+/// The byte limit holds for the whole text, header included.
+#[tokio::test]
+async fn a_cut_list_says_what_it_left_out() {
+    let f = fixture().await;
+    let now = Utc::now();
+    let since = now - Duration::hours(24);
+    for i in 0..5 {
+        f.outbound("dm", "enqueue-media", "sent", now - Duration::minutes(10 + i)).await;
+    }
+    let list = actions::list(&f.stores, &ListScope::Operator, since, 150).await.unwrap();
+    let cut = actions::render_list(&list, since, ListLimits { max_entries: 2, max_bytes: 64 * 1024 });
+    assert!(cut.contains("3 older recorded actions are not shown"), "{cut}");
+    assert!(cut.contains("may still have been recorded"), "{cut}");
+    assert!(!cut.contains("was not recorded"), "{cut}");
+    assert_eq!(cut.lines().filter(|l| l.starts_with("- ")).count(), 2);
+    // The byte limit includes the header and the omission statement.
+    let header_only = actions::render_list(&list, since, ListLimits { max_entries: 150, max_bytes: 0 }).len();
+    for max_bytes in [header_only, header_only + 60, header_only + 200] {
+        let out = actions::render_list(&list, since, ListLimits { max_entries: 150, max_bytes });
+        assert!(out.len() <= max_bytes.max(header_only), "{max_bytes}: {}", out.len());
+    }
+}
+
+/// M10: each store query reads at most the list's entry cap (the newest
+/// rows), and the total still counts every recorded action.
+#[tokio::test]
+async fn the_list_reads_at_most_its_cap_per_query() {
+    let f = fixture().await;
+    let now = Utc::now();
+    for i in 0..40 {
+        f.outbound("dm", "enqueue-media", "sent", now - Duration::minutes(i)).await;
+    }
+    let list = actions::list(&f.stores, &ListScope::Operator, now - Duration::hours(2), 5).await.unwrap();
+    assert_eq!(list.actions.len(), 5);
+    assert_eq!(list.total, 40);
+    // The five read are the newest.
+    assert!(list.actions.iter().all(|a| a.at >= now - Duration::minutes(5)), "{:?}", list.actions);
+    let text = actions::render_list(&list, now - Duration::hours(2), ListLimits { max_entries: 5, max_bytes: 64 * 1024 });
+    assert!(text.contains("35 older recorded actions are not shown"), "{text}");
 }
 
 #[tokio::test]
@@ -342,11 +571,14 @@ async fn a_reply_gets_failure_and_statement_notes() {
     let f = fixture().await;
     let cfg = crate::config::CheckedOutputConfig::default();
     let started = Utc::now();
+    // M2: both clauses of the mixed sentence are checked.
     let reply = "Done. I sent the PDF and posted the summary on Discord.";
     let out = check_reply(&f.root, &cfg, &ListScope::Operator, reply, &["Bash".into()], started).await;
     assert_eq!(
         out,
-        format!("{reply}\n\n⚠️ A step failed: Bash\nℹ️ Not checkable: a Discord message sent")
+        format!(
+            "{reply}\n\n⚠️ A step failed: Bash\n⚠️ Not found in the records: a WhatsApp message sent\nℹ️ Not checkable: a Discord message sent"
+        )
     );
     let reply = "Done. I sent you the PDF.";
     let out = check_reply(&f.root, &cfg, &ListScope::Operator, reply, &[], started).await;

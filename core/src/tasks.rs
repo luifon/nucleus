@@ -93,6 +93,65 @@ const DELIVERY_RETRY_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 const DELIVERY_MAX_CHARS: usize = 12_000;
 const INJECT_MAX_CHARS: usize = 6_000;
 const DISCORD_MAX_CHARS: usize = 1_900;
+/// Discord's own limit for one message; the body after redaction must fit.
+const DISCORD_HARD_LIMIT: usize = 2_000;
+/// ADR-044: the most note lines and characters of notes a delivered result
+/// message carries; the rest are counted in one line that names
+/// `nucleus tasks output`, which prints them all.
+const DELIVERED_NOTES_MAX_LINES: usize = 6;
+const DELIVERED_NOTES_MAX_CHARS: usize = 600;
+/// The most note lines stored with a result.
+const STORED_NOTES_MAX_LINES: usize = 60;
+
+/// The first lines of `lines` that fit `max_lines` and `max_chars`, and how
+/// many were left out (a line that does not fit is left out whole, never
+/// cut).
+fn fit_lines(lines: &[String], max_lines: usize, max_chars: usize) -> (Vec<String>, usize) {
+    let mut kept = Vec::new();
+    let mut chars = 0;
+    for l in lines {
+        let n = l.chars().count() + 1;
+        if kept.len() < max_lines && chars + n <= max_chars {
+            chars += n;
+            kept.push(l.clone());
+        }
+    }
+    let left = lines.len() - kept.len();
+    (kept, left)
+}
+
+/// The notes of a result as stored: at most `STORED_NOTES_MAX_LINES`, then
+/// one line counting the rest.
+fn stored_notes(lines: &[String], texts: &crate::config::TaskTexts) -> Vec<String> {
+    let (mut kept, left) = fit_lines(lines, STORED_NOTES_MAX_LINES - 1, usize::MAX);
+    if left > 0 {
+        kept.push(texts.notes_dropped.replace("{n}", &left.to_string()));
+    }
+    kept
+}
+
+/// The notes a delivered result message carries: bounded by
+/// `DELIVERED_NOTES_MAX_*`, so a result can always be delivered; the rest
+/// are counted in a line that names `nucleus tasks output {id}`.
+fn delivered_notes(stored: Option<&str>, t: &Task, texts: &crate::config::TaskTexts) -> Vec<String> {
+    let lines: Vec<String> =
+        stored.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+    let more = |n: usize| texts.notes_more.replace("{n}", &n.to_string()).replace("{id}", t.short_id());
+    let (mut kept, left) = fit_lines(&lines, DELIVERED_NOTES_MAX_LINES, DELIVERED_NOTES_MAX_CHARS);
+    if left > 0 {
+        // Room for the count line: drop kept lines until it fits.
+        let budget = DELIVERED_NOTES_MAX_CHARS.saturating_sub(more(lines.len()).chars().count() + 1);
+        while kept.len() >= DELIVERED_NOTES_MAX_LINES
+            || kept.iter().map(|l| l.chars().count() + 1).sum::<usize>() > budget
+        {
+            if kept.pop().is_none() {
+                break;
+            }
+        }
+        kept.push(more(lines.len() - kept.len()));
+    }
+    kept
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -1219,6 +1278,7 @@ pub async fn run_worker(
             )
             .await;
             if !notes.is_empty() {
+                let notes = stored_notes(&notes, &settings.tasks.texts);
                 set_result_notes(&pool, &task.id, &notes.join("\n")).await?;
             }
             (TaskStatus::Done, Some(text), None)
@@ -1530,6 +1590,23 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 // ── delivery ─────────────────────────────────────────────────────────────
+
+/// The Discord message of a result: the result, cut to leave room for the
+/// (bounded) notes, then redacted. Redaction can lengthen the text, so the
+/// length is checked after it and the result cut further until the message
+/// fits Discord's limit; the notes are never cut.
+fn discord_body(outcome: &str, notes: &[String], redact: impl Fn(&str) -> String) -> String {
+    let note_chars = notes.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+    let mut room = DISCORD_MAX_CHARS.saturating_sub(note_chars + 1);
+    loop {
+        let body = redact(&crate::checked_output::notes::with_notes(&clip(outcome, room), notes));
+        let len = body.chars().count();
+        if len <= DISCORD_HARD_LIMIT || room == 0 {
+            return body;
+        }
+        room = room.saturating_sub(len - DISCORD_HARD_LIMIT + 16);
+    }
+}
 
 /// The operator-facing status line of a finished task.
 fn status_line(t: &Task, texts: &crate::config::TaskTexts) -> String {
@@ -1875,7 +1952,7 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let Some(reason) = reason else { return Ok(()) };
                     let chat = whatsapp_chat(workspace_root, &t).await?;
                     let sender = format!("task:{}", t.short_id());
-                    let notes = result_notes(pool, &t.id).await?.into_iter().collect::<Vec<_>>();
+                    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), &t, &cfg.texts);
                     let body = crate::checked_output::notes::with_notes(
                         &result_notice(&t, &cfg.texts, public_url().as_deref()),
                         &notes,
@@ -2183,7 +2260,7 @@ async fn deliver_inner(
     let sender = format!("task:{}", t.short_id());
     // ADR-044: code-written notes on the result go out with every message
     // that carries or replaces it.
-    let notes: Vec<String> = result_notes(pool, &t.id).await?.into_iter().collect();
+    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), t, &cfg.texts);
     match t.origin.as_str() {
         "whatsapp-dm" => {
             let chat = whatsapp_chat(workspace_root, t).await?;
@@ -2211,7 +2288,12 @@ async fn deliver_inner(
                     &sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
-                    Some(notes.join("\n").as_str()),
+                    crate::whatsapp_queue::ReplyCheck {
+                        notes: Some(notes.join("\n").as_str()),
+                        // The digest's own statements are checked from the
+                        // task's start (ADR-044, M1 of the review).
+                        since: Some(t.started_at.as_deref().unwrap_or(&t.created_at)),
+                    },
                 )
                 .await
                 .map(|i| Delivered::Requested { inbox_id: i, note: format!("chat-session inbox #{i}: digest requested") })
@@ -2225,11 +2307,7 @@ async fn deliver_inner(
                 .filter(|c| !c.trim().is_empty())
                 .context("DISCORD_HOME_CHANNEL_ID is not set")?;
             let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
-            // The notes stay whole; the result is cut to leave room for them.
-            let note_text = notes.join("\n");
-            let room = if note_text.is_empty() { DISCORD_MAX_CHARS } else { DISCORD_MAX_CHARS.saturating_sub(note_text.chars().count() + 2) };
-            let body = crate::checked_output::notes::with_notes(&clip(&outcome_message(t, &cfg.texts), room), &notes);
-            let body = rules.redact(&body).text;
+            let body = discord_body(&outcome_message(t, &cfg.texts), &notes, |b| rules.redact(b).text);
             let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
                 let channel = channel.clone();
                 async move { crate::discord_sdk::send_message_once(&channel, &b, true, &nonce).await }
@@ -2258,6 +2336,38 @@ mod tests {
 
     fn cfg() -> TasksConfig {
         TasksConfig { tmux_session: "nucleus-test-tasks-unit".into(), ..TasksConfig::default() }
+    }
+
+    /// M8: however many notes a result has, its message fits the
+    /// transport. A worker with many failed tools stores at most
+    /// `STORED_NOTES_MAX_LINES`; a delivery carries a bounded part and counts
+    /// the rest; the Discord body fits 2 000 characters after a redaction
+    /// that lengthens the text.
+    #[test]
+    fn result_notes_never_make_a_result_undeliverable() {
+        let texts = crate::config::TaskTexts::default();
+        let many: Vec<String> = (0..500).map(|i| format!("⚠️ A step failed: mcp__server_{i}__a_rather_long_tool_name")).collect();
+        let stored = stored_notes(&many, &texts);
+        assert_eq!(stored.len(), STORED_NOTES_MAX_LINES);
+        assert_eq!(stored.last().unwrap(), &format!("ℹ️ {} more checks by Nucleus were not kept", 500 - (STORED_NOTES_MAX_LINES - 1)));
+
+        let mut t = sample_task();
+        t.id = "ab12cd34ef567890".into();
+        let delivered = delivered_notes(Some(&stored.join("\n")), &t, &texts);
+        let chars: usize = delivered.iter().map(|l| l.chars().count() + 1).sum();
+        assert!(delivered.len() <= DELIVERED_NOTES_MAX_LINES && chars <= DELIVERED_NOTES_MAX_CHARS, "{delivered:?}");
+        let left = STORED_NOTES_MAX_LINES - (delivered.len() - 1);
+        assert_eq!(delivered.last().unwrap(), &format!("ℹ️ {left} more checks by Nucleus: `nucleus tasks output ab12cd34`"));
+        // A few notes go out whole, without a count line.
+        let few = vec!["⚠️ A step failed: Bash".to_string()];
+        assert_eq!(delivered_notes(Some(&few.join("\n")), &t, &texts), few);
+
+        // A long result, a redaction that lengthens every `x` to 10
+        // characters: the body still fits, with every note whole.
+        let outcome = "x".repeat(10_000);
+        let body = discord_body(&outcome, &delivered, |b| b.replace('x', "[REDACTED]"));
+        assert!(body.chars().count() <= DISCORD_HARD_LIMIT, "{}", body.chars().count());
+        assert!(body.ends_with(&delivered.join("\n")), "{body}");
     }
 
     fn new_task(title: &str) -> NewTask {
@@ -3033,9 +3143,8 @@ mod tests {
         assert!(matches!(read_from(&p, end, id).await, Read::Replaced));
     }
 
-    #[test]
-    fn outcome_message_shapes() {
-        let mut t = Task {
+    fn sample_task() -> Task {
+        Task {
             id: "0123456789abcdef".into(),
             kind: "general".into(),
             title: "T".into(),
@@ -3063,7 +3172,12 @@ mod tests {
             delivery_error: None,
             workdir: None,
             profile: "agentic".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn outcome_message_shapes() {
+        let mut t = sample_task();
         let texts = crate::config::TaskTexts::default();
         assert_eq!(outcome_message(&t, &texts), "⚠️ Task 01234567 failed — T\nboom");
         t.status = "done".into();

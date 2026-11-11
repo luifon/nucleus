@@ -307,6 +307,11 @@ max_runtime_hours = 12
 # result text. {status} = the status line, {link} = a new line with the task's
 # dashboard page (empty without NUCLEUS_PUBLIC_URL).
 # result_notice = "{status}\nThe chat could not summarize the result. Ask for it here, or run `nucleus tasks output {id}` in the terminal.{link}"
+# ADR-044: a delivered result carries at most 6 note lines (600 characters);
+# the rest are counted in notes_more ({n} = how many, {id} = short task id).
+# A result keeps at most 60 note lines; notes_dropped counts the rest.
+# notes_more = "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`"
+# notes_dropped = "ℹ️ {n} more checks by Nucleus were not kept"
 
 # ADR-044 checked session output. Before a session's reply is sent (Discord,
 # dashboard chat, skill-fires, task results; WhatsApp uses [whatsapp.texts]),
@@ -315,7 +320,12 @@ max_runtime_hours = 12
 # confirms or that no store can confirm. A statement is matched with rows
 # recorded since lookback_mins before its turn started (earlier_lookback_hours
 # when it names an earlier time, "yesterday"). The action list given to the
-# daily summary turn and the WhatsApp DM session covers list_hours.
+# daily summary turn and the WhatsApp DM session covers list_hours. A
+# statement is confirmed only by a record bound to it (its named reminder,
+# task, item or pull request URL; a send's source, medium and recipient; a
+# reminder's or task's title words); one that no record can be bound to is
+# "not checkable". The operator's DM gets every action; any other chat only
+# its own.
 # [checked_output]
 # lookback_mins = 10
 # earlier_lookback_hours = 168

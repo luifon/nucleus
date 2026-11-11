@@ -9,20 +9,29 @@
 //! | push, draft pull request, issue comment | `memory/work.db` | the issue pipeline's only |
 //! | Discord message | none | not checkable |
 //!
-//! Every store is opened read-only; a store file that does not exist has
-//! recorded nothing. A push, a pull request or an issue comment can also be
-//! made outside the issue pipeline, which records nothing, so a statement
-//! about one that no work.db row confirms is "not checkable", unless it
-//! names a work item: then the item's own row decides.
+//! Every store is opened read-only, once per check; a store file that does
+//! not exist has recorded nothing. Every query reads at most a fixed number
+//! of the newest rows.
+//!
+//! A statement is bound to a record before a record confirms it
+//! (ADR-044 footnote 3): a named record (reminder `#n`, task id, work item,
+//! a pipeline URL) decides by its own row; otherwise the candidate rows of
+//! the window are filtered by the statement's details (a send's source,
+//! medium and recipient; a reminder's or task's words). No candidate → "not
+//! found"; candidates none of which can be bound → "not checkable", never a
+//! confirmation by an unrelated row. A push, a pull request or an issue
+//! comment that names no pipeline item can have been made outside the issue
+//! pipeline, which records nothing: "not checkable".
 
 use crate::claude_session::nucleus_tz;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
 
-use super::statements::{self, Statement};
+use super::statements::{self, Medium, Recipient, Statement};
 
 /// An action kind (ADR-044 §2 table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -154,11 +163,13 @@ impl ActionStores {
 /// Whose actions a list or a check covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListScope {
-    /// Everything (the operator's DM session, Discord home, the dashboard
-    /// chat, skill-fires, task workers).
+    /// Everything: the operator's own sessions (his WhatsApp DM, Discord
+    /// home, the dashboard chat, skill-fires, task workers).
     Operator,
-    /// A WhatsApp chat that is not the operator's DM (a group): only the
-    /// messages queued to that chat.
+    /// One WhatsApp chat that is not the operator's (a group, another
+    /// allowed contact's DM): only the messages queued to that chat and the
+    /// tasks that chat started. Reminders and the issue pipeline are the
+    /// operator's and are not in this scope.
     WhatsappChat(String),
 }
 
@@ -172,10 +183,17 @@ impl ListScope {
 /// acknowledgements and progress messages.
 const LIST_SKIP_SOURCES: &[&str] = &["chat-ack", "chat-progress"];
 
-/// Outbound sources that cannot confirm a "sent" statement: the chat
-/// engine's own conversational messages (a reply, a note), which are not
-/// the send a session reports.
-const CONFIRM_SKIP_SOURCES: &[&str] = &["chat-ack", "chat-progress", "chat-note", "chat-reply", "chat-interrupted"];
+/// Outbound sources a session's own send produces: media and documents a
+/// session queues (`enqueue-media.ts`, also the `send-document` skill) and
+/// the brain-dump acknowledgement (`ack.ts`). Only these confirm a "sent"
+/// statement. Rows of other producers (reminders, task results, the
+/// pipeline, the engine's own replies and notes) are not the send a session
+/// reports, so a reminder that went to another chat cannot confirm "I sent
+/// you the PDF".
+const SESSION_SEND_SOURCES: &[&str] = &["enqueue-media", "braindump-ack"];
+
+/// The most candidate rows one statement reads from a store.
+const MAX_CANDIDATES: usize = 200;
 
 async fn open_ro(path: &Path) -> Result<Option<SqlitePool>> {
     if !path.exists() {
@@ -205,11 +223,13 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s.trim()).ok().map(|d| d.with_timezone(&Utc))
 }
 
-/// A date bound for a coarse SQL filter on ISO text columns: the day before
-/// `since` (stores mix offsets and precisions; the exact comparison is done
-/// after parsing).
-fn coarse(since: DateTime<Utc>) -> String {
-    (since - Duration::days(1)).format("%Y-%m-%d").to_string()
+/// The SQL lower bound for a time column: `since` to the second, in UTC.
+/// Every store writes its action times in UTC RFC 3339 (`Z` or `+00:00`),
+/// so a text comparison with this prefix selects the rows at or after the
+/// second of `since` (an index on the column serves it); the exact
+/// comparison is done after parsing.
+fn bound(since: DateTime<Utc>) -> String {
+    since.format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -229,178 +249,267 @@ fn target_class(target: &str) -> &'static str {
     }
 }
 
-/// Every action the stores recorded at or after `since`, oldest first.
-pub async fn list(stores: &ActionStores, scope: &ListScope, since: DateTime<Utc>) -> Result<Vec<Action>> {
-    let mut out = Vec::new();
+/// The `target` values of `outbound_queue` that address `chat`: the chat id
+/// itself and, for a phone-number DM, its bare digits.
+fn chat_targets(chat: &str) -> (String, String) {
+    let digits = chat.strip_suffix("@s.whatsapp.net").filter(|d| d.chars().all(|c| c.is_ascii_digit())).unwrap_or(chat);
+    (chat.to_string(), digits.to_string())
+}
+
+/// Rows of `table` whose `time_col` is at or after `since`, newest first,
+/// at most `cap`, and how many rows match in total (counted only when the
+/// cap was reached). `extra` is more SQL conditions with parameters `?2…`,
+/// bound from `args`.
+#[allow(clippy::too_many_arguments)]
+async fn newest(
+    pool: &SqlitePool,
+    table: &str,
+    cols: &str,
+    time_col: &str,
+    extra: &str,
+    args: &[&str],
+    since: DateTime<Utc>,
+    cap: usize,
+) -> Result<(Vec<SqliteRow>, usize)> {
+    let cond = format!("{time_col} IS NOT NULL AND {time_col} >= ?1{extra}");
+    let sql = format!("SELECT {cols} FROM {table} WHERE {cond} ORDER BY {time_col} DESC LIMIT {cap}");
+    let mut q = sqlx::query(&sql).bind(bound(since));
+    for a in args {
+        q = q.bind(*a);
+    }
+    let rows = q.fetch_all(pool).await?;
+    let total = if rows.len() >= cap {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE {cond}");
+        let mut q = sqlx::query_scalar::<_, i64>(&sql).bind(bound(since));
+        for a in args {
+            q = q.bind(*a);
+        }
+        q.fetch_one(pool).await?.max(0) as usize
+    } else {
+        rows.len()
+    };
+    Ok((rows, total))
+}
+
+/// The actions of a list and how many the stores recorded in its range.
+#[derive(Debug, Clone, Default)]
+pub struct ActionList {
+    /// At most the cap per store query, oldest first.
+    pub actions: Vec<Action>,
+    /// Every action the stores recorded in the range, also the ones not
+    /// read.
+    pub total: usize,
+}
+
+/// The actions the stores recorded at or after `since`, oldest first. Each
+/// store query reads at most `cap` rows (the newest); [`ActionList::total`]
+/// counts all of them.
+pub async fn list(stores: &ActionStores, scope: &ListScope, since: DateTime<Utc>, cap: usize) -> Result<ActionList> {
+    let cap = cap.max(1);
+    let mut out = ActionList::default();
+    let add = |out: &mut ActionList, read: usize, total: usize, kept: Vec<Action>| {
+        // Rows within the second before `since` are read but not kept.
+        out.total += total.saturating_sub(read - kept.len());
+        out.actions.extend(kept);
+    };
     let keep = |at: Option<DateTime<Utc>>| at.filter(|t| *t >= since);
 
     if let Some(wa) = open_ro(&stores.whatsapp).await? {
         if has_table(&wa, "outbound_queue").await? {
-            let rows = sqlx::query(
-                "SELECT id, target, source, status, kind, enqueued_at, sent_at FROM outbound_queue
-                  WHERE substr(enqueued_at, 1, 10) >= ?1 ORDER BY id",
+            let skip = LIST_SKIP_SOURCES.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+            let (extra, args) = match scope {
+                ListScope::Operator => (format!(" AND source NOT IN ({skip})"), Vec::new()),
+                ListScope::WhatsappChat(chat) => {
+                    let (a, b) = chat_targets(chat);
+                    (format!(" AND source NOT IN ({skip}) AND target IN (?2, ?3)"), vec![a, b])
+                }
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (rows, total) = newest(
+                &wa,
+                "outbound_queue",
+                "id, target, source, status, kind, enqueued_at, sent_at",
+                "enqueued_at",
+                &extra,
+                &args,
+                since,
+                cap,
             )
-            .bind(coarse(since))
-            .fetch_all(&wa)
             .await?;
+            let read = rows.len();
+            let mut kept = Vec::new();
             for r in rows {
+                let Some(at) = keep(parse_time(&r.get::<String, _>("enqueued_at"))) else { continue };
                 let target: String = r.get("target");
                 let source: String = r.get("source");
-                if LIST_SKIP_SOURCES.contains(&source.as_str()) {
-                    continue;
-                }
-                if let ListScope::WhatsappChat(chat) = scope {
-                    if &target != chat {
-                        continue;
-                    }
-                }
-                let Some(at) = keep(parse_time(&r.get::<String, _>("enqueued_at"))) else { continue };
                 let status: String = r.get("status");
                 let kind: String = r.get("kind");
                 let sent_at: Option<String> = r.get("sent_at");
-                let when_sent = sent_at
-                    .as_deref()
-                    .and_then(parse_time)
-                    .map(|t| format!(" at {}", local(t)))
-                    .unwrap_or_default();
-                out.push(Action {
+                let when_sent =
+                    sent_at.as_deref().and_then(parse_time).map(|t| format!(" at {}", local(t))).unwrap_or_default();
+                kept.push(Action {
                     kind: ActionKind::WhatsappMessage,
                     at,
                     id: format!("outbound #{}", r.get::<i64, _>("id")),
                     detail: format!("{kind} to {} · source {source} · {status}{when_sent}", target_class(&target)),
                 });
             }
+            add(&mut out, read, total, kept);
         }
         wa.close().await;
-    }
-    if !scope.operator() {
-        out.sort_by_key(|a| a.at);
-        return Ok(out);
-    }
-
-    if let Some(rm) = open_ro(&stores.reminders).await? {
-        if has_table(&rm, "reminders").await? {
-            let has_title = has_column(&rm, "reminders", "title").await?;
-            let has_cancel = has_column(&rm, "reminders", "cancel_recorded_at").await?;
-            let sql = format!(
-                "SELECT id, {title}, cron, next_fire_at, status, created_at, {cancel} FROM reminders
-                  WHERE substr(created_at, 1, 10) >= ?1 OR substr({cancel_col}, 1, 10) >= ?1 ORDER BY id",
-                title = if has_title { "title" } else { "NULL AS title" },
-                cancel = if has_cancel { "cancel_recorded_at" } else { "NULL AS cancel_recorded_at" },
-                cancel_col = if has_cancel { "cancel_recorded_at" } else { "NULL" },
-            );
-            for r in sqlx::query(&sql).bind(coarse(since)).fetch_all(&rm).await? {
-                let id: i64 = r.get("id");
-                let title: Option<String> = r.get("title");
-                let name = title.filter(|t| !t.trim().is_empty()).map(|t| format!(" \"{}\"", short(&t, 60))).unwrap_or_default();
-                let cron: Option<String> = r.get("cron");
-                let next: Option<String> = r.get("next_fire_at");
-                let status: String = r.get("status");
-                if let Some(at) = keep(parse_time(&r.get::<String, _>("created_at"))) {
-                    let when = match (cron.as_deref(), next.as_deref().and_then(parse_time)) {
-                        (Some(c), _) if !c.trim().is_empty() && !c.starts_with("0 0 1 1") => format!("cron \"{c}\""),
-                        (_, Some(n)) => format!("due {}", local(n)),
-                        _ => String::new(),
-                    };
-                    out.push(Action {
-                        kind: ActionKind::ReminderScheduled,
-                        at,
-                        id: format!("reminder #{id}{name}"),
-                        detail: [when, format!("now {status}")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
-                    });
-                }
-                if let Some(at) = keep(r.get::<Option<String>, _>("cancel_recorded_at").as_deref().and_then(parse_time)) {
-                    out.push(Action { kind: ActionKind::ReminderCancelled, at, id: format!("reminder #{id}{name}"), detail: String::new() });
-                }
-            }
-        }
-        if has_table(&rm, "reminder_fires").await? {
-            let rows = sqlx::query(
-                "SELECT reminder_id, fired_at, channel, success FROM reminder_fires
-                  WHERE substr(fired_at, 1, 10) >= ?1 ORDER BY id",
-            )
-            .bind(coarse(since))
-            .fetch_all(&rm)
-            .await?;
-            for r in rows {
-                let Some(at) = keep(parse_time(&r.get::<String, _>("fired_at"))) else { continue };
-                let ok: i64 = r.get("success");
-                out.push(Action {
-                    kind: ActionKind::ReminderFired,
-                    at,
-                    id: format!("reminder #{}", r.get::<i64, _>("reminder_id")),
-                    detail: format!("channel {} · {}", r.get::<String, _>("channel"), if ok != 0 { "delivered" } else { "failed" }),
-                });
-            }
-        }
-        rm.close().await;
     }
 
     if let Some(tk) = open_ro(&stores.tasks).await? {
         if has_table(&tk, "tasks").await? {
-            let rows = sqlx::query(
-                "SELECT id, title, origin, status, created_at, finished_at, delivered_at FROM tasks
-                  WHERE substr(created_at, 1, 10) >= ?1 OR substr(finished_at, 1, 10) >= ?1
-                     OR substr(delivered_at, 1, 10) >= ?1
-                  ORDER BY created_at",
-            )
-            .bind(coarse(since))
-            .fetch_all(&tk)
-            .await?;
-            for r in rows {
-                let id: String = r.get("id");
-                let short_id: String = id.chars().take(8).collect();
-                let title = short(&r.get::<String, _>("title"), 60);
-                let status: String = r.get("status");
-                let origin: String = r.get("origin");
-                let ident = format!("task {short_id} \"{title}\"");
-                if let Some(at) = keep(parse_time(&r.get::<String, _>("created_at"))) {
-                    out.push(Action { kind: ActionKind::TaskStarted, at, id: ident.clone(), detail: format!("origin {origin}") });
+            let (extra, args): (&str, Vec<&str>) = match scope {
+                ListScope::Operator => ("", Vec::new()),
+                ListScope::WhatsappChat(chat) => (" AND origin = 'whatsapp-dm' AND origin_ref = ?2", vec![chat.as_str()]),
+            };
+            for (col, kind) in [
+                ("created_at", ActionKind::TaskStarted),
+                ("finished_at", ActionKind::TaskFinished),
+                ("delivered_at", ActionKind::TaskDelivered),
+            ] {
+                let (rows, total) =
+                    newest(&tk, "tasks", &format!("id, title, origin, status, {col} AS at"), col, extra, &args, since, cap)
+                        .await?;
+                let read = rows.len();
+                let mut kept = Vec::new();
+                for r in rows {
+                    let Some(at) = keep(r.get::<Option<String>, _>("at").as_deref().and_then(parse_time)) else { continue };
+                    let id: String = r.get("id");
+                    let short_id: String = id.chars().take(8).collect();
+                    let title = short(&r.get::<String, _>("title"), 60);
+                    let origin: String = r.get("origin");
+                    let detail = match kind {
+                        ActionKind::TaskStarted => format!("origin {origin}"),
+                        ActionKind::TaskFinished => r.get::<String, _>("status"),
+                        _ => format!("to {origin}"),
+                    };
+                    kept.push(Action { kind, at, id: format!("task {short_id} \"{title}\""), detail });
                 }
-                if let Some(at) = keep(r.get::<Option<String>, _>("finished_at").as_deref().and_then(parse_time)) {
-                    out.push(Action { kind: ActionKind::TaskFinished, at, id: ident.clone(), detail: status.clone() });
-                }
-                if let Some(at) = keep(r.get::<Option<String>, _>("delivered_at").as_deref().and_then(parse_time)) {
-                    out.push(Action { kind: ActionKind::TaskDelivered, at, id: ident, detail: format!("to {origin}") });
-                }
+                add(&mut out, read, total, kept);
             }
         }
         tk.close().await;
     }
 
+    if !scope.operator() {
+        out.actions.sort_by_key(|a| a.at);
+        return Ok(out);
+    }
+
+    if let Some(rm) = open_ro(&stores.reminders).await? {
+        if has_table(&rm, "reminders").await? {
+            let title = if has_column(&rm, "reminders", "title").await? { "title" } else { "NULL AS title" };
+            let mut cols: Vec<(&str, ActionKind)> = vec![("created_at", ActionKind::ReminderScheduled)];
+            if has_column(&rm, "reminders", "cancel_recorded_at").await? {
+                cols.push(("cancel_recorded_at", ActionKind::ReminderCancelled));
+            }
+            for (col, kind) in cols {
+                let (rows, total) = newest(
+                    &rm,
+                    "reminders",
+                    &format!("id, {title}, cron, next_fire_at, status, {col} AS at"),
+                    col,
+                    "",
+                    &[],
+                    since,
+                    cap,
+                )
+                .await?;
+                let read = rows.len();
+                let mut kept = Vec::new();
+                for r in rows {
+                    let Some(at) = keep(r.get::<Option<String>, _>("at").as_deref().and_then(parse_time)) else { continue };
+                    let id: i64 = r.get("id");
+                    let title: Option<String> = r.get("title");
+                    let name =
+                        title.filter(|t| !t.trim().is_empty()).map(|t| format!(" \"{}\"", short(&t, 60))).unwrap_or_default();
+                    let detail = if kind == ActionKind::ReminderScheduled {
+                        let cron: Option<String> = r.get("cron");
+                        let next: Option<String> = r.get("next_fire_at");
+                        let status: String = r.get("status");
+                        let when = match (cron.as_deref(), next.as_deref().and_then(parse_time)) {
+                            (Some(c), _) if !c.trim().is_empty() && !c.starts_with("0 0 1 1") => format!("cron \"{c}\""),
+                            (_, Some(n)) => format!("due {}", local(n)),
+                            _ => String::new(),
+                        };
+                        [when, format!("now {status}")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+                    } else {
+                        String::new()
+                    };
+                    kept.push(Action { kind, at, id: format!("reminder #{id}{name}"), detail });
+                }
+                add(&mut out, read, total, kept);
+            }
+        }
+        if has_table(&rm, "reminder_fires").await? {
+            let (rows, total) =
+                newest(&rm, "reminder_fires", "reminder_id, fired_at, channel, success", "fired_at", "", &[], since, cap)
+                    .await?;
+            let read = rows.len();
+            let mut kept = Vec::new();
+            for r in rows {
+                let Some(at) = keep(parse_time(&r.get::<String, _>("fired_at"))) else { continue };
+                let ok: i64 = r.get("success");
+                kept.push(Action {
+                    kind: ActionKind::ReminderFired,
+                    at,
+                    id: format!("reminder #{}", r.get::<i64, _>("reminder_id")),
+                    detail: format!(
+                        "channel {} · {}",
+                        r.get::<String, _>("channel"),
+                        if ok != 0 { "delivered" } else { "failed" }
+                    ),
+                });
+            }
+            add(&mut out, read, total, kept);
+        }
+        rm.close().await;
+    }
+
     if let Some(wk) = open_ro(&stores.work).await? {
         if has_table(&wk, "items").await? && has_column(&wk, "items", "pushed_at").await? {
-            let rows = sqlx::query(
-                "SELECT id, repo, pushed_sha, pushed_at, pr_url, pr_opened_at, comment_url, comment_posted_at FROM items
-                  WHERE substr(pushed_at, 1, 10) >= ?1 OR substr(pr_opened_at, 1, 10) >= ?1
-                     OR substr(comment_posted_at, 1, 10) >= ?1
-                  ORDER BY id",
-            )
-            .bind(coarse(since))
-            .fetch_all(&wk)
-            .await?;
-            for r in rows {
-                let item = format!("item #{}", r.get::<i64, _>("id"));
-                let repo: String = r.get("repo");
-                let t = |c: &str| keep(r.get::<Option<String>, _>(c).as_deref().and_then(parse_time));
-                if let Some(at) = t("pushed_at") {
-                    let sha: Option<String> = r.get("pushed_sha");
-                    let sha: String = sha.unwrap_or_default().chars().take(12).collect();
-                    out.push(Action { kind: ActionKind::Push, at, id: item.clone(), detail: format!("{repo} · commit {sha}") });
+            for (col, kind) in [
+                ("pushed_at", ActionKind::Push),
+                ("pr_opened_at", ActionKind::DraftPr),
+                ("comment_posted_at", ActionKind::IssueComment),
+            ] {
+                let (rows, total) = newest(
+                    &wk,
+                    "items",
+                    &format!("id, repo, pushed_sha, pr_url, comment_url, {col} AS at"),
+                    col,
+                    "",
+                    &[],
+                    since,
+                    cap,
+                )
+                .await?;
+                let read = rows.len();
+                let mut kept = Vec::new();
+                for r in rows {
+                    let Some(at) = keep(r.get::<Option<String>, _>("at").as_deref().and_then(parse_time)) else { continue };
+                    let item = format!("item #{}", r.get::<i64, _>("id"));
+                    let detail = match kind {
+                        ActionKind::Push => {
+                            let repo: String = r.get("repo");
+                            let sha: String =
+                                r.get::<Option<String>, _>("pushed_sha").unwrap_or_default().chars().take(12).collect();
+                            format!("{repo} · commit {sha}")
+                        }
+                        ActionKind::DraftPr => r.get::<Option<String>, _>("pr_url").unwrap_or_default(),
+                        _ => r.get::<Option<String>, _>("comment_url").unwrap_or_default(),
+                    };
+                    kept.push(Action { kind, at, id: item, detail });
                 }
-                if let Some(at) = t("pr_opened_at") {
-                    let url: Option<String> = r.get("pr_url");
-                    out.push(Action { kind: ActionKind::DraftPr, at, id: item.clone(), detail: url.unwrap_or_default() });
-                }
-                if let Some(at) = t("comment_posted_at") {
-                    let url: Option<String> = r.get("comment_url");
-                    out.push(Action { kind: ActionKind::IssueComment, at, id: item.clone(), detail: url.unwrap_or_default() });
-                }
+                add(&mut out, read, total, kept);
             }
         }
         wk.close().await;
     }
-    out.sort_by_key(|a| a.at);
+    out.actions.sort_by_key(|a| a.at);
     Ok(out)
 }
 
@@ -410,7 +519,7 @@ fn local(t: DateTime<Utc>) -> String {
 
 /// Limits of a rendered action list. The list goes into a typed prompt (the
 /// ADR-025 summary turn, 64 KiB) or a system prompt; the newest entries
-/// are kept.
+/// are kept. `max_bytes` bounds the whole text, header included.
 #[derive(Debug, Clone, Copy)]
 pub struct ListLimits {
     pub max_entries: usize,
@@ -423,22 +532,41 @@ impl Default for ListLimits {
     }
 }
 
-/// The code-built text block of an action list. Every line comes from a
-/// store row; the header says so and names the kinds that have no record.
-pub fn render_list(actions: &[Action], since: DateTime<Utc>, limits: ListLimits) -> String {
-    let header = format!(
+fn list_header(since: DateTime<Utc>, omitted: usize) -> String {
+    let lead = format!(
         "[nucleus: actions recorded]\nActions Nucleus recorded in its stores since {} ({}), built by code from \
          the stores, not from a summary. Use it to answer whether something was sent, scheduled, started or \
-         pushed. An action of these kinds that is not listed was not recorded. Discord messages and pushes, \
-         pull requests or issue comments made outside the issue pipeline are never recorded, so their \
-         absence here says nothing.",
+         pushed.",
         local(since),
         nucleus_tz().name(),
     );
-    if actions.is_empty() {
-        return format!("{header}\n(none)");
+    let completeness = if omitted == 0 {
+        " Every action of these kinds recorded since then is listed, so one that is not listed was not recorded."
+            .to_string()
+    } else {
+        format!(
+            " The list holds only the newest entries: {omitted} older recorded actions are not shown, so an action \
+             missing from this list may still have been recorded. Do not say it was not done; say this list \
+             cannot tell."
+        )
+    };
+    format!(
+        "{lead}{completeness} Discord messages and pushes, pull requests or issue comments made outside the issue \
+         pipeline are never recorded, so their absence here says nothing."
+    )
+}
+
+/// The code-built text block of an action list. Every line comes from a
+/// store row; the header says so, names the kinds that have no record and,
+/// when entries were left out, how many and that absence then proves
+/// nothing.
+pub fn render_list(list: &ActionList, since: DateTime<Utc>, limits: ListLimits) -> String {
+    let total = list.total.max(list.actions.len());
+    if total == 0 {
+        return format!("{}\n(none)", list_header(since, 0));
     }
-    let lines: Vec<String> = actions
+    let lines: Vec<String> = list
+        .actions
         .iter()
         .map(|a| {
             let detail = if a.detail.is_empty() { String::new() } else { format!(" · {}", a.detail) };
@@ -446,21 +574,27 @@ pub fn render_list(actions: &[Action], since: DateTime<Utc>, limits: ListLimits)
         })
         .collect();
     // Newest first while sizing, so the most recent entries survive a cut.
-    let mut kept: Vec<&String> = Vec::new();
-    let mut bytes = header.len();
-    for l in lines.iter().rev() {
-        if kept.len() >= limits.max_entries || bytes + l.len() + 1 > limits.max_bytes {
-            break;
+    let fit = |header_len: usize| -> Vec<&String> {
+        let mut kept: Vec<&String> = Vec::new();
+        let mut bytes = header_len;
+        for l in lines.iter().rev() {
+            if kept.len() >= limits.max_entries || bytes + l.len() + 1 > limits.max_bytes {
+                break;
+            }
+            bytes += l.len() + 1;
+            kept.push(l);
         }
-        bytes += l.len() + 1;
-        kept.push(l);
+        kept.reverse();
+        kept
+    };
+    let mut kept = fit(list_header(since, 0).len());
+    if kept.len() < total {
+        // The header with the omission is longer; the count it holds is at
+        // most `total`, so size with that.
+        kept = fit(list_header(since, total).len());
     }
-    kept.reverse();
-    let omitted = lines.len() - kept.len();
-    let mut out = header;
-    if omitted > 0 {
-        out.push_str(&format!("\n({omitted} older entries omitted)"));
-    }
+    let omitted = total - kept.len();
+    let mut out = list_header(since, omitted);
     for l in kept {
         out.push('\n');
         out.push_str(l);
@@ -471,11 +605,13 @@ pub fn render_list(actions: &[Action], since: DateTime<Utc>, limits: ListLimits)
 /// The window a check looks at.
 #[derive(Debug, Clone, Copy)]
 pub struct CheckWindow {
-    /// When the turn that wrote the reply started.
+    /// When the turn that wrote the reply started (for a task result or its
+    /// digest: when the task was claimed).
     pub turn_started: DateTime<Utc>,
     /// How far before the turn's start a statement may refer to.
     pub lookback: Duration,
-    /// The same for a statement that names an earlier time ("yesterday").
+    /// The same for a statement that names an earlier time ("yesterday")
+    /// and for a reminder fire, which the turn does not carry out itself.
     pub earlier_lookback: Duration,
 }
 
@@ -489,39 +625,128 @@ impl CheckWindow {
     }
 
     fn since(&self, st: &Statement) -> DateTime<Utc> {
-        self.turn_started - if st.earlier { self.earlier_lookback } else { self.lookback }
+        let wide = st.earlier || st.kind == ActionKind::ReminderFired;
+        self.turn_started - if wide { self.earlier_lookback } else { self.lookback }
+    }
+}
+
+/// The four stores of one check, each opened read-only at most once.
+struct Snapshot<'a> {
+    stores: &'a ActionStores,
+    open: [Option<Option<SqlitePool>>; 4],
+}
+
+#[derive(Clone, Copy)]
+enum Store {
+    Whatsapp = 0,
+    Reminders = 1,
+    Tasks = 2,
+    Work = 3,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(stores: &'a ActionStores) -> Self {
+        Self { stores, open: [None, None, None, None] }
+    }
+
+    async fn get(&mut self, which: Store) -> Result<Option<SqlitePool>> {
+        let i = which as usize;
+        if self.open[i].is_none() {
+            let path = match which {
+                Store::Whatsapp => &self.stores.whatsapp,
+                Store::Reminders => &self.stores.reminders,
+                Store::Tasks => &self.stores.tasks,
+                Store::Work => &self.stores.work,
+            };
+            self.open[i] = Some(open_ro(path).await?);
+        }
+        Ok(self.open[i].clone().flatten())
+    }
+
+    async fn close(self) {
+        for p in self.open.into_iter().flatten().flatten() {
+            p.close().await;
+        }
     }
 }
 
 /// Check every statement about Nucleus's own actions in `reply` against
-/// the stores. A statement without a durable record is `NotCheckable`,
-/// never `NotFound`.
+/// the stores. A statement without a durable record, or one that names
+/// details no recorded row can be bound to, is `NotCheckable`, never
+/// `NotFound`. The first [`statements::MAX_CHECKED_STATEMENTS`] statements
+/// are checked; the rest are `NotCheckable` per kind, without store reads.
 pub async fn check(stores: &ActionStores, scope: &ListScope, reply: &str, window: CheckWindow) -> Result<Vec<Finding>> {
     let found = statements::find(reply);
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    for st in found {
-        let verdict = verdict(stores, scope, &st, window.since(&st)).await?;
-        let f = Finding { kind: st.kind, reference: st.reference.clone(), verdict };
+    let mut snap = Snapshot::new(stores);
+    let mut out: Vec<Finding> = Vec::new();
+    let mut result = Ok(());
+    for (i, st) in found.into_iter().enumerate() {
+        let f = if i < statements::MAX_CHECKED_STATEMENTS {
+            match verdict(&mut snap, scope, &st, window.since(&st)).await {
+                Ok(v) => Finding { kind: st.kind, reference: st.reference.clone(), verdict: v },
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        } else {
+            Finding { kind: st.kind, reference: None, verdict: Verdict::NotCheckable }
+        };
         if !out.contains(&f) {
             out.push(f);
         }
     }
-    Ok(out)
+    snap.close().await;
+    result.map(|_| out)
 }
 
-async fn verdict(stores: &ActionStores, scope: &ListScope, st: &Statement, since: DateTime<Utc>) -> Result<Verdict> {
+/// How the candidate rows of a statement decide it: none → not found; one
+/// bound to the statement's details → confirmed; rows that cannot be bound
+/// → not checkable.
+fn decide(candidates: usize, bound: bool) -> Verdict {
+    if candidates == 0 {
+        Verdict::NotFound
+    } else if bound {
+        Verdict::Confirmed
+    } else {
+        Verdict::NotCheckable
+    }
+}
+
+/// True when `words` is empty (the statement names nothing to compare) or
+/// one of them is in `text` (lowercased).
+fn words_match(words: &[String], text: &str) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let t = text.to_lowercase();
+    words.iter().any(|w| t.contains(w.as_str()))
+}
+
+async fn verdict(snap: &mut Snapshot<'_>, scope: &ListScope, st: &Statement, since: DateTime<Utc>) -> Result<Verdict> {
     let yes = |b: bool| if b { Verdict::Confirmed } else { Verdict::NotFound };
     match st.kind {
         ActionKind::DiscordMessage => Ok(Verdict::NotCheckable),
-        ActionKind::WhatsappMessage => Ok(yes(whatsapp_sent(stores, scope, since).await?)),
+        ActionKind::WhatsappMessage => whatsapp_sent(snap, scope, st, since).await,
+        // Reminders and the issue pipeline are the operator's: a chat's
+        // scope cannot read them, so its statements about them stay
+        // unchecked.
+        ActionKind::ReminderScheduled | ActionKind::ReminderFired | ActionKind::ReminderCancelled
+            if !scope.operator() =>
+        {
+            Ok(Verdict::NotCheckable)
+        }
+        ActionKind::Push | ActionKind::DraftPr | ActionKind::IssueComment if !scope.operator() => {
+            Ok(Verdict::NotCheckable)
+        }
         ActionKind::ReminderScheduled | ActionKind::ReminderFired | ActionKind::ReminderCancelled => {
-            Ok(yes(reminder(stores, st, since).await?))
+            reminder(snap, st, since).await
         }
         ActionKind::TaskStarted | ActionKind::TaskFinished | ActionKind::TaskDelivered => {
-            Ok(yes(task(stores, st, since).await?))
+            task(snap, scope, st, since).await
         }
         ActionKind::Push | ActionKind::DraftPr | ActionKind::IssueComment => {
             let col = match st.kind {
@@ -529,159 +754,216 @@ async fn verdict(stores: &ActionStores, scope: &ListScope, st: &Statement, since
                 ActionKind::DraftPr => "pr_opened_at",
                 _ => "comment_posted_at",
             };
-            match work(stores, col, st.reference.as_deref(), since).await? {
-                // A named item decides: its row has the action or not.
-                (true, found) => Ok(yes(found)),
-                // No item named: a pipeline row confirms; without one the
-                // action may have been made outside the pipeline.
-                (false, true) => Ok(Verdict::Confirmed),
-                (false, false) => Ok(Verdict::NotCheckable),
+            let Some(wk) = snap.get(Store::Work).await? else {
+                return Ok(if st.reference.is_some() { Verdict::NotFound } else { Verdict::NotCheckable });
+            };
+            if !has_table(&wk, "items").await? || !has_column(&wk, "items", col).await? {
+                return Ok(if st.reference.is_some() { Verdict::NotFound } else { Verdict::NotCheckable });
             }
+            // A named item decides: its row has the action or not.
+            if let Some(id) = st.reference.as_deref().and_then(|r| r.parse::<i64>().ok()) {
+                let v: Option<Option<String>> = sqlx::query_scalar(&format!("SELECT {col} FROM items WHERE id = ?1"))
+                    .bind(id)
+                    .fetch_optional(&wk)
+                    .await?;
+                return Ok(yes(v.flatten().is_some()));
+            }
+            // A URL of a pipeline pull request or comment names its item.
+            let url_col = match st.kind {
+                ActionKind::DraftPr => Some("pr_url"),
+                ActionKind::IssueComment => Some("comment_url"),
+                _ => None,
+            };
+            if let (Some(url), Some(url_col)) = (st.detail.url.as_deref(), url_col) {
+                let url = url.trim_end_matches('/').to_lowercase();
+                let v: Option<Option<String>> = sqlx::query_scalar(&format!(
+                    "SELECT {col} FROM items WHERE lower(rtrim({url_col}, '/')) = ?1 LIMIT 1"
+                ))
+                .bind(&url)
+                .fetch_optional(&wk)
+                .await?;
+                return Ok(match v {
+                    Some(at) => yes(at.is_some()),
+                    // Not a pipeline URL: made outside the pipeline.
+                    None => Verdict::NotCheckable,
+                });
+            }
+            // Nothing binds the statement to a pipeline item: the action may
+            // have been made outside the pipeline, which records nothing,
+            // and a pipeline row of another item must not confirm it.
+            Ok(Verdict::NotCheckable)
         }
     }
 }
 
-async fn whatsapp_sent(stores: &ActionStores, scope: &ListScope, since: DateTime<Utc>) -> Result<bool> {
-    let Some(wa) = open_ro(&stores.whatsapp).await? else { return Ok(false) };
+async fn whatsapp_sent(snap: &mut Snapshot<'_>, scope: &ListScope, st: &Statement, since: DateTime<Utc>) -> Result<Verdict> {
+    let Some(wa) = snap.get(Store::Whatsapp).await? else { return Ok(Verdict::NotFound) };
     if !has_table(&wa, "outbound_queue").await? {
-        wa.close().await;
-        return Ok(false);
+        return Ok(Verdict::NotFound);
     }
-    let rows = sqlx::query(
-        "SELECT target, source, status, enqueued_at FROM outbound_queue WHERE substr(enqueued_at, 1, 10) >= ?1",
-    )
-    .bind(coarse(since))
-    .fetch_all(&wa)
-    .await?;
-    wa.close().await;
-    Ok(rows.iter().any(|r| {
-        let source: String = r.get("source");
-        let target: String = r.get("target");
-        let status: String = r.get("status");
-        !CONFIRM_SKIP_SOURCES.contains(&source.as_str())
-            && status != "failed"
-            && match scope {
-                ListScope::Operator => true,
-                ListScope::WhatsappChat(c) => &target == c,
-            }
-            && parse_time(&r.get::<String, _>("enqueued_at")).is_some_and(|t| t >= since)
-    }))
+    let sources = SESSION_SEND_SOURCES.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+    let (extra, args) = match scope {
+        ListScope::Operator => (format!(" AND status != 'failed' AND source IN ({sources})"), Vec::new()),
+        ListScope::WhatsappChat(chat) => {
+            let (a, b) = chat_targets(chat);
+            (format!(" AND status != 'failed' AND source IN ({sources}) AND target IN (?2, ?3)"), vec![a, b])
+        }
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (rows, _) =
+        newest(&wa, "outbound_queue", "target, kind, enqueued_at", "enqueued_at", &extra, &args, since, MAX_CANDIDATES)
+            .await?;
+    let rows: Vec<(String, String)> = rows
+        .iter()
+        .filter(|r| parse_time(&r.get::<String, _>("enqueued_at")).is_some_and(|t| t >= since))
+        .map(|r| (r.get::<String, _>("target"), r.get::<String, _>("kind")))
+        .collect();
+    let d = &st.detail;
+    if d.recipient == Some(Recipient::Other) {
+        // A third party by name: no store maps it to a chat.
+        return Ok(decide(rows.len(), false));
+    }
+    let bound = rows.iter().any(|(target, kind)| {
+        let medium_ok = match d.medium {
+            Some(Medium::Document) => kind == "document",
+            Some(Medium::Image) => kind == "image",
+            None => true,
+        };
+        let to_ok = match d.recipient {
+            Some(Recipient::Group) => target.ends_with("@g.us"),
+            Some(Recipient::Operator) => !target.ends_with("@g.us"),
+            _ => true,
+        };
+        medium_ok && to_ok
+    });
+    Ok(decide(rows.len(), bound))
 }
 
-async fn reminder(stores: &ActionStores, st: &Statement, since: DateTime<Utc>) -> Result<bool> {
-    let Some(rm) = open_ro(&stores.reminders).await? else { return Ok(false) };
-    let r = reminder_inner(&rm, st, since).await;
-    rm.close().await;
-    r
-}
-
-async fn reminder_inner(rm: &SqlitePool, st: &Statement, since: DateTime<Utc>) -> Result<bool> {
-    if !has_table(rm, "reminders").await? {
-        return Ok(false);
+async fn reminder(snap: &mut Snapshot<'_>, st: &Statement, since: DateTime<Utc>) -> Result<Verdict> {
+    let yes = |b: bool| if b { Verdict::Confirmed } else { Verdict::NotFound };
+    let Some(rm) = snap.get(Store::Reminders).await? else { return Ok(Verdict::NotFound) };
+    if !has_table(&rm, "reminders").await? {
+        return Ok(Verdict::NotFound);
     }
     let id: Option<i64> = st.reference.as_deref().and_then(|r| r.parse().ok());
+    let title = if has_column(&rm, "reminders", "title").await? { "coalesce(title, '')" } else { "''" };
+    let text_cols = format!("{title} || ' ' || coalesce(body, '')");
     match st.kind {
         ActionKind::ReminderCancelled => {
             if let Some(id) = id {
                 let status: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM reminders WHERE id = ?1").bind(id).fetch_optional(rm).await?;
-                return Ok(status.as_deref() == Some("cancelled"));
+                    sqlx::query_scalar("SELECT status FROM reminders WHERE id = ?1").bind(id).fetch_optional(&rm).await?;
+                return Ok(yes(status.as_deref() == Some("cancelled")));
             }
-            if !has_column(rm, "reminders", "cancel_recorded_at").await? {
-                return Ok(false);
+            if !has_column(&rm, "reminders", "cancel_recorded_at").await? {
+                return Ok(Verdict::NotFound);
             }
-            let times: Vec<String> = sqlx::query_scalar(
-                "SELECT cancel_recorded_at FROM reminders WHERE cancel_recorded_at IS NOT NULL AND substr(cancel_recorded_at, 1, 10) >= ?1",
+            let (rows, _) = newest(
+                &rm,
+                "reminders",
+                &format!("cancel_recorded_at AS at, {text_cols} AS text"),
+                "cancel_recorded_at",
+                "",
+                &[],
+                since,
+                MAX_CANDIDATES,
             )
-            .bind(coarse(since))
-            .fetch_all(rm)
             .await?;
-            Ok(times.iter().filter_map(|t| parse_time(t)).any(|t| t >= since))
+            Ok(decide_rows(&rows, since, &st.detail.words))
         }
         ActionKind::ReminderFired => {
-            if !has_table(rm, "reminder_fires").await? {
-                return Ok(false);
+            if !has_table(&rm, "reminder_fires").await? {
+                return Ok(Verdict::NotFound);
             }
-            let times: Vec<String> = sqlx::query_scalar(
-                "SELECT fired_at FROM reminder_fires WHERE success = 1 AND (?2 IS NULL OR reminder_id = ?2) AND substr(fired_at, 1, 10) >= ?1",
+            let id_s = id.map(|i| i.to_string());
+            let (extra, args): (&str, Vec<&str>) = match &id_s {
+                Some(i) => (" AND f.success = 1 AND f.reminder_id = ?2", vec![i.as_str()]),
+                None => (" AND f.success = 1", Vec::new()),
+            };
+            let (rows, _) = newest(
+                &rm,
+                "reminder_fires f LEFT JOIN reminders r ON r.id = f.reminder_id",
+                &format!("f.fired_at AS at, {} AS text", text_cols.replace("title", "r.title").replace("body", "r.body")),
+                "f.fired_at",
+                extra,
+                &args,
+                since,
+                MAX_CANDIDATES,
             )
-            .bind(coarse(since))
-            .bind(id)
-            .fetch_all(rm)
             .await?;
-            Ok(times.iter().filter_map(|t| parse_time(t)).any(|t| t >= since))
+            if id.is_some() {
+                return Ok(yes(rows.iter().any(|r| row_at(r).is_some_and(|t| t >= since))));
+            }
+            Ok(decide_rows(&rows, since, &st.detail.words))
         }
         _ => {
             if let Some(id) = id {
-                let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reminders WHERE id = ?1").bind(id).fetch_one(rm).await?;
-                return Ok(n > 0);
+                let n: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM reminders WHERE id = ?1").bind(id).fetch_one(&rm).await?;
+                return Ok(yes(n > 0));
             }
-            let times: Vec<String> =
-                sqlx::query_scalar("SELECT created_at FROM reminders WHERE substr(created_at, 1, 10) >= ?1")
-                    .bind(coarse(since))
-                    .fetch_all(rm)
-                    .await?;
-            Ok(times.iter().filter_map(|t| parse_time(t)).any(|t| t >= since))
+            // Reminders the system seeds (the heartbeat) are not a
+            // session's.
+            let extra = if has_column(&rm, "reminders", "created_by").await? { " AND created_by != 'system'" } else { "" };
+            let (rows, _) = newest(
+                &rm,
+                "reminders",
+                &format!("created_at AS at, {text_cols} AS text"),
+                "created_at",
+                extra,
+                &[],
+                since,
+                MAX_CANDIDATES,
+            )
+            .await?;
+            Ok(decide_rows(&rows, since, &st.detail.words))
         }
     }
 }
 
-async fn task(stores: &ActionStores, st: &Statement, since: DateTime<Utc>) -> Result<bool> {
-    let Some(tk) = open_ro(&stores.tasks).await? else { return Ok(false) };
-    let r = async {
-        if !has_table(&tk, "tasks").await? {
-            return Ok(false);
-        }
-        if let Some(prefix) = st.reference.as_deref() {
-            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE id LIKE ?1 || '%'")
-                .bind(prefix)
-                .fetch_one(&tk)
-                .await?;
-            return Ok(n > 0);
-        }
-        let col = match st.kind {
-            ActionKind::TaskFinished => "finished_at",
-            ActionKind::TaskDelivered => "delivered_at",
-            _ => "created_at",
-        };
-        let times: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT {col} FROM tasks WHERE {col} IS NOT NULL AND substr({col}, 1, 10) >= ?1"
-        ))
-        .bind(coarse(since))
-        .fetch_all(&tk)
-        .await?;
-        Ok::<bool, anyhow::Error>(times.iter().filter_map(|t| parse_time(t)).any(|t| t >= since))
-    }
-    .await;
-    tk.close().await;
-    r
+fn row_at(r: &SqliteRow) -> Option<DateTime<Utc>> {
+    r.get::<Option<String>, _>("at").as_deref().and_then(parse_time)
 }
 
-/// `(item named, found)`: with an item number, whether that item's row has
-/// the action; without, whether any item recorded it since `since`.
-async fn work(stores: &ActionStores, col: &str, item: Option<&str>, since: DateTime<Utc>) -> Result<(bool, bool)> {
-    let item: Option<i64> = item.and_then(|i| i.parse().ok());
-    let Some(wk) = open_ro(&stores.work).await? else { return Ok((item.is_some(), false)) };
-    let r = async {
-        if !has_table(&wk, "items").await? || !has_column(&wk, "items", col).await? {
-            return Ok((item.is_some(), false));
-        }
-        if let Some(id) = item {
-            let v: Option<Option<String>> = sqlx::query_scalar(&format!("SELECT {col} FROM items WHERE id = ?1"))
-                .bind(id)
-                .fetch_optional(&wk)
-                .await?;
-            return Ok((true, v.flatten().is_some()));
-        }
-        let times: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT {col} FROM items WHERE {col} IS NOT NULL AND substr({col}, 1, 10) >= ?1"
-        ))
-        .bind(coarse(since))
-        .fetch_all(&wk)
-        .await?;
-        Ok::<(bool, bool), anyhow::Error>((false, times.iter().filter_map(|t| parse_time(t)).any(|t| t >= since)))
+/// [`decide`] over rows with an `at` and a `text` column: the rows at or
+/// after `since` are the candidates; one whose text holds a content word of
+/// the statement binds it.
+fn decide_rows(rows: &[SqliteRow], since: DateTime<Utc>, words: &[String]) -> Verdict {
+    let candidates: Vec<&SqliteRow> = rows.iter().filter(|r| row_at(r).is_some_and(|t| t >= since)).collect();
+    let bound = candidates.iter().any(|r| words_match(words, &r.get::<Option<String>, _>("text").unwrap_or_default()));
+    decide(candidates.len(), bound)
+}
+
+async fn task(snap: &mut Snapshot<'_>, scope: &ListScope, st: &Statement, since: DateTime<Utc>) -> Result<Verdict> {
+    let Some(tk) = snap.get(Store::Tasks).await? else { return Ok(Verdict::NotFound) };
+    if !has_table(&tk, "tasks").await? {
+        return Ok(Verdict::NotFound);
     }
-    .await;
-    wk.close().await;
-    r
+    let col = match st.kind {
+        ActionKind::TaskFinished => "finished_at",
+        ActionKind::TaskDelivered => "delivered_at",
+        _ => "created_at",
+    };
+    let (scope_sql, chat) = match scope {
+        ListScope::Operator => ("", None),
+        ListScope::WhatsappChat(c) => (" AND origin = 'whatsapp-dm' AND origin_ref = ?2", Some(c.as_str())),
+    };
+    if let Some(prefix) = st.reference.as_deref() {
+        // A named task decides by its own row: started when it exists,
+        // finished or delivered when that time is recorded.
+        let sql = format!(
+            "SELECT COUNT(*) FROM tasks WHERE id LIKE ?1 || '%' AND {col} IS NOT NULL{}",
+            scope_sql
+        );
+        let mut q = sqlx::query_scalar::<_, i64>(&sql).bind(prefix);
+        if let Some(c) = chat {
+            q = q.bind(c);
+        }
+        let n = q.fetch_one(&tk).await?;
+        return Ok(if n > 0 { Verdict::Confirmed } else { Verdict::NotFound });
+    }
+    let args: Vec<&str> = chat.into_iter().collect();
+    let (rows, _) =
+        newest(&tk, "tasks", &format!("{col} AS at, title AS text"), col, scope_sql, &args, since, MAX_CANDIDATES).await?;
+    Ok(decide_rows(&rows, since, &st.detail.words))
 }
