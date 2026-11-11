@@ -175,16 +175,18 @@ Low finding) changed these rules.
    sweep still reads only this workspace's transcripts. Knowledge
    suggestions come from the work-log review, the first draft, the size
    review and `nucleus agents knowledge suggest`.
-4. **ADR-040.** The dashboard's accept routes (skill and knowledge
-   suggestions) call `require_fresh_operator_confirmation`, which refuses
-   every request until ADR-040 replaces `Adr040NotBuilt` with its cookie
-   check. Until then the dashboard cannot accept a skill suggestion either
-   (it could before this build); the operator accepts from the terminal.
+4. **ADR-040 (done at integration, 2026-11-11).** The dashboard's accept
+   routes (skill and knowledge suggestions) check ADR-040's `OperatorGate`,
+   the same gate as the approvals page: a browser unlocked with a TOTP code
+   accepts; without the unlock (401) or without a confirmation method set
+   up (403) the accept is refused, and the operator accepts from the
+   terminal. The `Adr040NotBuilt` placeholder is removed.
 5. **ADR-046.** The review items (`track_record::items`) and the pending
    knowledge suggestions (`knowledge::list`) are stored for the "what needs
    you" view; the view does not exist yet. The agents page lists both.
 6. **Track-record counters without a source** are `null` and listed as not
-   counted: reverted pull requests, approvals denied (ADR-040), the
+   counted: reverted pull requests (approvals denied are counted from
+   `approvals.db` since the integration with ADR-040), the
    operator's corrections (the learner does not record them per agent),
    and the turns of the Discord and dashboard-chat venues.
 7. **Area agents** load and appear in the track record, but nothing spawns

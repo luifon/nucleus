@@ -13,9 +13,10 @@ import { cost, count, kindCells, knowledgeSize, sortProfiles } from "@/lib/profi
 
 // ADR-042 on the agents page: every profile (venue, engineer, area) with
 // its track record, counted by the server from the stores, this month's
-// review recommendation, and the pending knowledge suggestions. Accept is
-// refused by the server until ADR-040's operator confirmation exists; the
-// page shows the server's refusal.
+// review recommendation, and the pending knowledge suggestions. Accept needs
+// ADR-040's operator confirmation: a browser unlocked on the approvals page
+// (the unlock cookie covers every route). Otherwise the page shows the
+// server's refusal.
 
 const BOX =
   "rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-2 text-xs";

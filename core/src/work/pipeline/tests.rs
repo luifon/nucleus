@@ -3601,3 +3601,88 @@ async fn a_not_merged_result_is_logged_and_a_failed_write_is_retried() {
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].result, "not_merged");
 }
+
+// ── one authorization epoch for ADR-040 and ADR-043 ──────────────────────
+
+/// ADR-043 §4 with ADR-040: the epoch a restore starts (the same
+/// `authz_epoch::bump` the rollback calls) ends every outstanding approval
+/// grant, approval request and confirmation at once. Nothing from before the
+/// restore can run, and the operator is asked again.
+#[tokio::test]
+async fn a_restore_invalidates_every_approval_grant_request_and_confirmation() {
+    use crate::approvals::{hook::CallerContext, Delivery, Outcome as AOut, Route};
+    let f = fixture().await;
+    // An ADR-036 item question open.
+    accept_with_body(&f, 1, HIDDEN_BODY).await;
+    tick(&f).await;
+    inbound(&f, 1, "r1", "release").await;
+    tick(&f).await;
+    assert_eq!(confirmation_states(&f).await, ["pending"]);
+    // A granted request, not used yet.
+    let granted = approval_request(&f, "git push a").await;
+    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
+    let before = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
+    let dec = crate::approvals::store::Decision {
+        allow: true,
+        expected_hash: None,
+        via: "terminal",
+        cause: "t",
+        notify: false,
+        chat_session: None,
+    };
+    crate::approvals::store::decide(&pool, &before.token, &f.ctx.approvals, granted, &dec).await.unwrap().unwrap();
+    // A pending request with a confirmation question open (a voice note).
+    let pending = approval_request(&f, "git push b").await;
+    f.interp.answer(approval_reading(pending, "allow"));
+    inbound_row(&f, "dm", "chat", "v1", "yes let it push", "voice", "operator").await;
+    tick(&f).await;
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM confirmations WHERE state = 'pending' AND approval_id = ?1")
+        .bind(pending)
+        .fetch_one(&f.ctx.db)
+        .await
+        .unwrap();
+    assert_eq!(open, 1, "{:?}", confirmation_states(&f).await);
+
+    // The restore.
+    let n = crate::authz_epoch::bump(&f.ctx.ws, "restore of the snapshots taken before generation 2 (rollback to 1)").unwrap();
+    let after = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
+    assert_ne!(after.token, before.token, "one marker: the rollback's bump is the approvals' new epoch");
+    assert_eq!(crate::authz_epoch::current(&f.ctx.ws).unwrap(), n);
+
+    // The grant is not used: the same action asks again.
+    let id = crate::approvals::ActionIdentity {
+        kind: crate::approvals::ActionKind::GitPush,
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": "git push a" }),
+        destinations: vec!["remote origin".into(), "url https://secret-host.example.invalid/x.git".into()],
+        payload: vec![],
+        cwd: "/w".into(),
+        session_id: "s".into(),
+        agent: "tasks".into(),
+        site: None,
+        fields_hash: None,
+        notes: vec![],
+        automation: None,
+    };
+    let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::None, operator: false, automation: None, tree_session: None, terminal: false };
+    match crate::approvals::hook::submit(&f.ctx.ws, &f.ctx.approvals, &id, None, None, &ctx).await.unwrap() {
+        AOut::Pending { request, created: true } => assert!(request > pending, "a new request"),
+        o => panic!("a grant from before the restore was used: {o:?}"),
+    }
+    assert_eq!(approval_state(&f, granted).await, "revoked");
+    assert_eq!(approval_state(&f, pending).await, "revoked");
+
+    // The open questions are not open in the new epoch, and a "yes" to them
+    // does nothing.
+    assert!(store::open_confirmation(&f.ctx.db, "dm", "", &crate::timestamp::now(), n).await.unwrap().is_none());
+    assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none());
+    f.interp.answer(reading("confirm", None, None, None));
+    inbound_dm(&f, "v2", "yes").await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, pending).await, "revoked", "the old confirmation granted nothing");
+    assert_eq!(item1(&f).await.stage(), Stage::Held, "the old item question released nothing");
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM confirmations ORDER BY id").fetch_all(&f.ctx.db).await.unwrap();
+    for c in ids {
+        assert!(!store::claim_confirmation(&f.ctx.db, c, "v1", n).await.unwrap(), "confirmation {c} claimable after the restore");
+    }
+}

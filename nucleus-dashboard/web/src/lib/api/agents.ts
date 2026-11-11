@@ -64,6 +64,6 @@ export const getKnowledge = (id: number) =>
 export const rejectKnowledge = (id: number, reason: string | null) =>
   jsonPost<KnowledgeReview, KnowledgeRejectReq>("/agents/api/knowledge/reject", { id, reason });
 
-/** Refused by the server until ADR-040's operator confirmation exists. */
+/** Needs ADR-040's operator confirmation (a browser unlocked on the approvals page). */
 export const acceptKnowledge = (id: number, draft_hash: string) =>
   jsonPost<KnowledgeAccepted, KnowledgeAcceptReq>("/agents/api/knowledge/accept", { id, draft_hash });

@@ -764,8 +764,11 @@ JSON-parsed numbers.
   (`tools/hooks/approvals-pre-push.sh`): never push with `--no-verify`, a
   changed `core.hooksPath` or `GIT_*` variables.
 - `memory/approvals.db` is written only through `nucleus_core::approvals`;
-  its rows carry a MAC under a key outside the workspace. A restore of
-  database snapshots runs `nucleus approvals epoch bump` (ADR-043 §4).
+  its rows carry a MAC under a key outside the workspace. ADR-040 and
+  ADR-043 share one authorization epoch (`memory/authorization-epoch.json`,
+  written only by `nucleus_core::authz_epoch`): a restore of database
+  snapshots starts a new one, which ends every outstanding grant, request
+  and confirmation (ADR-043 §4).
   Details: `docs/ADR-040-implementation-notes.md`.
 
 ## When in doubt

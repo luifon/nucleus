@@ -171,6 +171,10 @@ struct Root {
 
 impl Root {
     fn new(window: &str) -> Self {
+        // A restore starts a new authorization epoch, whose marker carries a
+        // MAC under the approvals key (ADR-040): a fixed key, never the
+        // operator's.
+        nucleus_core::approvals::seal::use_key_for_tests(b"generations flow test approvals key");
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("ws");
         std::fs::create_dir_all(root.join("memory")).unwrap();
@@ -409,6 +413,8 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
     r.make_db("a.db", &[1]);
     r.make_db("b.db", &[1]);
     r.install(&rec, &r.build("good", &[("memory/a.db", &[1]), ("memory/b.db", &[1])], PASS));
+    // The ADR-040 epoch token every approval request records.
+    let token_before = nucleus_core::approvals::epoch::current(&r.root).unwrap().token;
     // An approval grant from epoch 0, not consumed when the snapshot is taken.
     r.db("a.db").execute("INSERT INTO grants VALUES (1, 0, 0)", []).unwrap();
     r.install(&rec, &r.build("bad", &[("memory/a.db", &[1, 2]), ("memory/b.db", &[1])], FAIL));
@@ -438,6 +444,9 @@ fn a_failing_build_with_a_migration_restores_the_snapshot_lists_lost_writes_and_
         "but it is from an earlier epoch and is refused"
     );
     assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 1);
+    // One marker: the ADR-040 grants of the epoch before the restore are
+    // refused too (their token is no longer the current one).
+    assert_ne!(nucleus_core::approvals::epoch::current(&r.root).unwrap().token, token_before);
     let b: i64 = r.db("b.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
     assert_eq!(b, 1, "a database the build did not change keeps its writes");
     let replaced = r.layout().gen_dir(2).join("replaced-dbs");
@@ -520,17 +529,44 @@ async fn nucleus_rollback_after_the_window() {
     generations::run_rollback(args(&r.root)).await.unwrap();
     assert!(r.installed_text().contains("build one"), "no schema change: the binary only");
 
-    // A build with a schema change that migrated the database: refused,
-    // nothing changed.
+    // A build with a schema change that migrated the database: the restore
+    // needs the operator's approval (ADR-043 §5, an ADR-040 request);
+    // nothing changes until he gives it.
     r.install(&rec, &r.build("three", &[("memory/a.db", &[1, 2])], PASS));
     r.keep(&rec);
     r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES (2, 'm', 'now'); INSERT INTO items (v) VALUES ('new');").unwrap();
     let err = generations::run_rollback(args(&r.root)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("approvals (ADR-040) are not built yet"), "{err:#}");
+    assert!(format!("{err:#}").contains("waiting for approval #1"), "{err:#}");
     assert!(r.installed_text().contains("build three"));
     let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
     assert_eq!(n, 1);
     assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0);
+    // Asking again before an answer records no second request.
+    let err = generations::run_rollback(args(&r.root)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("waiting for approval #1"), "{err:#}");
+    let approvals = nucleus_core::approvals::store::open(&r.root).await.unwrap();
+    let req = nucleus_core::approvals::store::get(&approvals, 1).await.unwrap().unwrap();
+    assert_eq!(req.kind, "delete");
+    assert!(req.manifest_json.as_deref().unwrap().contains("restore memory/a.db from "), "{:?}", req.manifest_json);
+    // The operator allows it; the next `nucleus rollback` restores, once.
+    let ep = nucleus_core::approvals::epoch::current(&r.root).unwrap();
+    let cfg = nucleus_core::config::load_approvals(&r.root);
+    let dec = nucleus_core::approvals::store::Decision {
+        allow: true,
+        expected_hash: Some(&req.action_hash),
+        via: "terminal",
+        cause: "test",
+        notify: false,
+        chat_session: None,
+    };
+    nucleus_core::approvals::store::decide(&approvals, &ep.token, &cfg, 1, &dec).await.unwrap().unwrap();
+    generations::run_rollback(args(&r.root)).await.unwrap();
+    assert!(r.installed_text().contains("build one"), "{}", r.installed_text());
+    let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 0, "the snapshot taken before generation three is back");
+    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 1, "the restore started a new epoch");
+    let used = nucleus_core::approvals::store::get(&approvals, 1).await.unwrap().unwrap();
+    assert_eq!(used.state, "used", "the grant ran once");
 }
 
 // ── regression tests for the review of ADR-043 (/tmp/review-043.md) ─────────

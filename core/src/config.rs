@@ -817,6 +817,26 @@ fn default_rehearse_max_bytes() -> u64 {
     512 * 1024 * 1024
 }
 
+/// `[approvals]` of `<workspace_root>/nucleus.toml` alone, with the sealed
+/// values over it (ADR-040 review H3), for commands that must work when the
+/// rest of the settings do not load (`nucleus rollback`, ADR-043 review M3).
+/// A missing or unreadable file gives the defaults (approvals on). The
+/// operator addresses are not read: the callers decide deletes only.
+pub fn load_approvals(workspace_root: &Path) -> ApprovalsConfig {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        approvals: Option<ApprovalsConfig>,
+    }
+    let mut cfg = std::fs::read_to_string(workspace_root.join("nucleus.toml"))
+        .ok()
+        .and_then(|t| toml::from_str::<Partial>(&t).ok())
+        .and_then(|p| p.approvals)
+        .unwrap_or_default();
+    crate::approvals::seal::overlay(&mut cfg);
+    cfg
+}
+
 /// `[generations]` from `<workspace_root>/nucleus.toml`, read on its own:
 /// the install, the window supervisor and `nucleus rollback` need it
 /// without the rest of the settings (a window supervisor must work while

@@ -15,6 +15,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// A home folder for every binary these tests start: a restore starts a new
+/// authorization epoch, whose marker carries a MAC under the approvals key in
+/// `$HOME/.config/nucleus` (ADR-040). The operator's own key is never
+/// created or read by a test.
+fn test_home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let h = std::env::temp_dir().join(format!("nucleus-generations-it-home-{}", std::process::id()));
+        std::fs::create_dir_all(&h).unwrap();
+        h
+    })
+}
+
+/// `Command::new(program)` with the test home.
+fn bin_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(program);
+    c.env("HOME", test_home());
+    c
+}
+
 fn real_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nucleus"))
 }
@@ -51,7 +71,7 @@ fn setup(window: &str, timeout: &str, service_body: &str) -> (Root, PathBuf) {
     // The installed, known-good build: the real binary.
     std::fs::copy(real_bin(), root.join("target/release/nucleus")).unwrap();
 
-    let schemas = Command::new(real_bin()).arg("schema-versions").output().unwrap();
+    let schemas = bin_cmd(real_bin()).arg("schema-versions").output().unwrap();
     assert!(schemas.status.success());
     let json = String::from_utf8(schemas.stdout).unwrap();
     let cand = t.path().join("candidate");
@@ -88,7 +108,7 @@ fn run_case(window: &str, timeout: &str, service_body: &str) {
     let root = &r.root;
     let known_good = sha(&root.join("target/release/nucleus"));
 
-    let out = Command::new(real_bin())
+    let out = bin_cmd(real_bin())
         .args(["generations", "install", "--binary"])
         .arg(&cand)
         .arg("--root")
@@ -157,7 +177,7 @@ fn r3_h1_the_real_target_reads_this_builds_state_and_refuses_newer_state() {
     let cfg = nucleus_core::config::GenerationsConfig::default();
     let files = generations::protocol::samples(t.path(), &cfg);
     let accepts = |dir: &Path| {
-        let out = Command::new(real_bin()).args(["generations", "accepts-state", "--dir"]).arg(dir).output().unwrap();
+        let out = bin_cmd(real_bin()).args(["generations", "accepts-state", "--dir"]).arg(dir).output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).to_string())
     };
     let ok = t.path().join("ok");
@@ -220,7 +240,7 @@ fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
 
     let sup = l.supervisor_bin();
     assert_eq!(sha(&sup), known_good, "the supervisor copy is the target");
-    let out = Command::new(&sup).args(["generations", "supervise", "--root"]).arg(root).output().unwrap();
+    let out = bin_cmd(&sup).args(["generations", "supervise", "--root"]).arg(root).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!l.txn_path().exists(), "the target completed this build's journal");
     assert_eq!(window_status(root).as_deref(), Some("rolled_back"));
@@ -239,12 +259,12 @@ fn r3_h1_install_over_a_real_previous_build() {
     let root = &r.root;
     std::fs::copy(&prev, root.join("target/release/nucleus")).unwrap();
     let before = sha(&root.join("target/release/nucleus"));
-    let accepts = Command::new(&prev)
+    let accepts = bin_cmd(&prev)
         .args(["generations", "protocol"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == generations::store::PROTOCOL.to_string())
         .unwrap_or(false);
-    let out = Command::new(real_bin()).args(["generations", "install", "--binary"]).arg(real_bin()).arg("--root").arg(root).output().unwrap();
+    let out = bin_cmd(real_bin()).args(["generations", "install", "--binary"]).arg(real_bin()).arg("--root").arg(root).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     if accepts {
         assert!(out.status.success(), "{stderr}");
@@ -253,7 +273,7 @@ fn r3_h1_install_over_a_real_previous_build() {
         assert!(stderr.contains("--without-window"), "{stderr}");
         assert_eq!(sha(&root.join("target/release/nucleus")), before, "nothing was installed");
         assert!(window_status(root).is_none());
-        let out = Command::new(real_bin())
+        let out = bin_cmd(real_bin())
             .args(["generations", "install", "--without-window", "--binary"])
             .arg(real_bin())
             .arg("--root")

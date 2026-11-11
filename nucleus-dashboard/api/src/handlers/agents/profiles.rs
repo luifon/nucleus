@@ -10,8 +10,8 @@
 //!
 //! Every count comes from `nucleus_core::agents::track_record`; every
 //! decision goes through `nucleus_core::skill_learner::knowledge`. Accept
-//! is an operator-mutation route: it calls the ADR-040 confirmation check
-//! first, which refuses every request until ADR-040 exists. Writes take a
+//! is an operator-mutation route: it checks ADR-040's operator gate first
+//! (a browser unlocked with a TOTP code; refused otherwise). Writes take a
 //! JSON body and refuse a request a browser marks as cross-site.
 
 use super::AgentsState;

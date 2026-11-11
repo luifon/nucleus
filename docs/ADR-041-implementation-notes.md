@@ -318,9 +318,22 @@ recommends moving files to the Trash.
 
 Every case below goes to `approval::operator_approval`, the one integration
 point for ADR-040. It receives the shared request record (session, working
-folder, command, action hash, manifest, manifest hash, reasons). It grants
-nothing until ADR-040 is built: the guard refuses the command, with or
-without a token, and the text names each case.
+folder, command, manifest, reasons) and runs `<program> approvals request
+--kind delete` in the Nucleus workspace, both named in the `[approvals]`
+table of the configuration (the installer writes it: the installed
+`nucleus-approvals` and the `--nucleus-root` folder). The answer decides:
+
+- `granted`: the operator approved exactly this command, folder, session and
+  dry-run list (the store computes the action and manifest hashes); the
+  command passes, and the grant is used, once.
+- `pending`: the request is recorded and routed (the session's chat, or
+  WhatsApp and the dashboard for background work); the guard refuses with
+  the reasons, the list and the approval message, which ends with "waiting
+  for approval #N". After the approval the session sends the same command
+  again, without a token comment.
+- `refused`, no `[approvals]` table, or a program that fails, does not
+  answer within 10 seconds (or the guard's own limit), or answers anything
+  else: refused, the text names each case.
 
 - **More than 20 items.** Every entry counts, the contents of a deleted
   folder included.
@@ -424,9 +437,8 @@ yet):
 - The hook process's environment is Claude Code's; variables exported by the
   shell snapshot (for example `GIT_DIR`) are not seen by the guard.
 - Overwrites are gated like deletes, so an overwrite outside the allowed
-  folders goes to the operator, which refuses it until ADR-040 is built:
-  `cp target/release/x ~/.local/bin/x` onto an existing file is refused
-  today, as `rm ~/.local/bin/x` is. An overwrite after a writer in the same
+  folders goes to the operator: `cp target/release/x ~/.local/bin/x` onto an
+  existing file waits for an approval, as `rm ~/.local/bin/x` does. An overwrite after a writer in the same
   command is refused (rule 10): `cargo build && cp a b` with an existing
   `b` must run as two commands. A destination an earlier step of the same
   command creates is overwritten unlisted (the check sees it missing).
@@ -581,4 +593,6 @@ git at `/usr/bin/git`, bash) on 2026-11-11. What was Linux-specific:
   `install` on macOS) have not run; the next macOS run of `cargo test -p
   delete-guard` covers the shared code, and the BSD `sed` case in
   `ow_in_place_edits`.
-- Everything that depends on ADR-040.
+- The ADR-040 escalation in a real Claude Code session (it is tested with
+  the real `nucleus delete-guard hook` and `nucleus approvals request`
+  binaries in `nucleus/tests/delete_approval_it.rs`, with a temporary home).

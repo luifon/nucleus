@@ -16,7 +16,7 @@ changes made after the three adversarial reviews (`/tmp/review-043.md`,
 | Schema registry | `nucleus_core::migrate::Schema`; one `pub const SCHEMA` next to each database's migrations, passed to `migrate::migrate`; the list in `nucleus/src/schemas.rs`, installed by `main` as the process's registry (`migrate::install_registry`) |
 | Supervisor protocol and state probe | `chores/generations/src/protocol.rs`, `nucleus generations accepts-state`, the pinned format manifest `chores/generations/tests/protocol/3.txt` |
 | Unfinished Rust migration steps | `schema_migration_attempts` in every database that ran a Rust step (`nucleus_core::migrate::ATTEMPTS_TABLE`) |
-| Authorization epoch | `core/src/authz_epoch.rs` (`memory/authorization-epoch.json`) |
+| Authorization epoch | `core/src/authz_epoch.rs` (`memory/authorization-epoch.json`), shared with ADR-040 since the integration: counter, random token, start, MAC under the approvals key |
 | Restore gate, writers lock and writer registry | `core/src/restore_gate.rs` (`memory/restore-in-progress.json`, `memory/writers.lock`, `memory/writers.d/<pid>.lock`); every pool of `nucleus_core::db` and every `backup::sqlite::snapshot` is admitted through it; the early check in `nucleus/src/main.rs` |
 | Reminder attempt marks | `reminders.db` migration 10 (`reminder_channels.attempt_started_at`), `chores/reminders` |
 | Confirmations bound to an epoch | `work.db` migration 15 (`confirmations.epoch`); `open_confirmation` and `claim_confirmation` take the current epoch |
@@ -397,7 +397,8 @@ space reserve is dropped.
   undone after an interruption.
 - Window length, interval, fix inside the window, operator answers: as
   before. `nucleus rollback` with snapshots still previews and refuses
-  (approvals of ADR-040 do not exist).
+  (that refusal was replaced at the integration with ADR-040; see "Open
+  items").
 
 ## Signature check (M8)
 
@@ -479,9 +480,18 @@ A–F still pass; B now keeps the write made with the unchanged schema.
 
 ## Open items
 
-- **ADR-040 approvals.** `nucleus rollback` with snapshots refuses until the
-  approval store exists. Grants must record their epoch as confirmations now
-  do.
+- **ADR-040 approvals (done at integration, 2026-11-11).** `nucleus
+  rollback` with snapshots prints the writes that would be lost and asks for
+  the operator's approval: an ADR-040 delete request whose manifest names
+  every database the rollback may restore or move aside. It exits with
+  "waiting for approval #N"; after the approval the next `nucleus rollback`
+  restores, and the grant is used once (`flow_it::nucleus_rollback_after_the_window`).
+  A grant used by a rollback that then does not start (the writers do not
+  stop) is spent; the operator approves again. ADR-040 and this ADR share
+  one epoch marker: the restore's bump ends every approval grant and request
+  (by token) and every confirmation (by counter). `memory/approvals.db` is
+  in the schema registry; its rows need no reconciliation rule, because the
+  new epoch makes every restored row unusable.
 - **Reconciliation coverage.** The rules cover the queues that exist today.
   A new queue table in a registered database needs a rule in
   `reconcile::RULES`; nothing enforces that. Work items rely on ADR-036's own

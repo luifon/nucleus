@@ -7,8 +7,9 @@
 //! runs only when the list computed again is the same. Lists that need the
 //! operator (more than 20 items, paths outside the allowed folders, protected
 //! top-level folders, targets that cannot be listed) go to the ADR-040
-//! integration point in `approval`, which grants nothing until ADR-040 is
-//! built.
+//! integration point in `approval`, which records an approval request with
+//! `nucleus approvals request --kind delete` and lets the command run once
+//! the operator approved exactly that command, folder, session and list.
 //!
 //! Entry points: the `delete-guard` binary of this crate (installed with the
 //! wrapper under `~/.local/share/nucleus/hooks/`) and `nucleus delete-guard`,

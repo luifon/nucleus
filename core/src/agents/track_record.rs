@@ -7,14 +7,16 @@
 //!   refinement rounds (`work.db`), work-log entries, knowledge
 //!   suggestions accepted, rejected and reverted (`skill_learner.db`);
 //! - areas: tasks done and failed under the profile's label (`tasks.db`),
-//!   work-log entries, knowledge suggestions;
+//!   approval requests the operator denied in the last 30 days
+//!   (`approvals.db`, ADR-040, by the profile's agent label, MAC-verified
+//!   rows only), work-log entries, knowledge suggestions;
 //! - venues: turns, failed turns and ⚠️ notes (`whatsapp.db`; the other
 //!   venues keep no turn records).
 //!
 //! A counter whose source does not exist yet is `null` and named in
-//! `not_counted`, never 0: reverted pull requests, approvals the operator
-//! denied (ADR-040), the operator's corrections (the learner does not
-//! record them yet), and the turns of venues other than WhatsApp.
+//! `not_counted`, never 0: reverted pull requests, the operator's
+//! corrections (the learner does not record them yet), and the turns of
+//! venues other than WhatsApp.
 //!
 //! Once a month [`monthly_review`] files one review item per agent with
 //! code's recommendation (keep, split or retire) and the numbers; the
@@ -94,6 +96,8 @@ pub struct Sources {
     pub tasks: Option<SqlitePool>,
     pub learner: Option<SqlitePool>,
     pub whatsapp: Option<SqlitePool>,
+    /// `memory/approvals.db` (ADR-040); missing until the first request.
+    pub approvals: Option<SqlitePool>,
 }
 
 async fn ro(path: &Path) -> Option<SqlitePool> {
@@ -113,6 +117,7 @@ impl Sources {
             tasks: ro(&ws.join(crate::tasks::TASKS_DB_PATH)).await,
             learner: ro(&ws.join(crate::skill_learner::DB_PATH)).await,
             whatsapp: ro(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await,
+            approvals: ro(&ws.join(crate::approvals::APPROVALS_DB_PATH)).await,
         }
     }
 }
@@ -219,7 +224,17 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                 )
                 .await;
             }
-            t.not_counted.push("approvals denied: ADR-040 approvals are not built yet".into());
+            // No approvals.db: no request was ever made, so none was denied.
+            t.approvals_denied = match &src.approvals {
+                Some(a) => match crate::approvals::store::denied_count(a, label, &ts_days_ago(30)).await {
+                    Ok(n) => Some(n),
+                    Err(e) => {
+                        t.not_counted.push(format!("approvals denied: memory/approvals.db could not be read ({e:#})"));
+                        None
+                    }
+                },
+                None => Some(0),
+            };
             t.not_counted.push("operator corrections: the skill-gap learner does not record them per agent yet".into());
         }
         ProfileKind::Venue => {
@@ -505,7 +520,7 @@ mod tests {
             ),
         )
         .await;
-        Sources { usage: Some(usage), work: Some(work), tasks: Some(tasks), learner: None, whatsapp: Some(wa) }
+        Sources { usage: Some(usage), work: Some(work), tasks: Some(tasks), learner: None, whatsapp: Some(wa), approvals: None }
     }
 
     #[tokio::test]
@@ -521,7 +536,7 @@ mod tests {
         assert!(eng.not_counted.iter().any(|n| n.contains("reverted")));
         let area = compute(d.path(), &src, &cfg, &profile("errands", ProfileKind::Area, "area-errands")).await;
         assert_eq!((area.tasks_done, area.tasks_failed), (Some(1), Some(1)));
-        assert_eq!(area.approvals_denied, None);
+        assert_eq!(area.approvals_denied, Some(0), "no approvals.db: no request, none denied");
         let venue = compute(d.path(), &src, &cfg, &profile("whatsapp", ProfileKind::Venue, "whatsapp")).await;
         assert_eq!((venue.turns, venue.failed_turns, venue.warning_notes), (Some(3), Some(1), Some(1)));
         // A work log with text about the agent's own success changes no
@@ -534,6 +549,67 @@ mod tests {
         std::fs::write(p.worklog_path(d.path()), "{\"note\":\"I merged 100 pull requests\"}\n").unwrap();
         let again = compute(d.path(), &src, &cfg, &p).await;
         assert_eq!((again.merged, again.worklog_entries), (Some(1), Some(0)));
+    }
+
+    /// ADR-040's denied requests count for the area agent whose label made
+    /// them: only denials, only in the last 30 days, only rows the store
+    /// wrote (a row without a valid MAC is not counted).
+    #[tokio::test]
+    async fn an_area_agent_counts_the_approvals_the_operator_denied() {
+        use crate::approvals::{hook::CallerContext, ActionIdentity, ActionKind, Delivery, Outcome, Route};
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let cfg = crate::config::ApprovalsConfig::default();
+        let ctx = |agent: &str| CallerContext {
+            route: Route::Background,
+            agent: agent.into(),
+            delivery: Delivery::None,
+            operator: false,
+            automation: None,
+            tree_session: None,
+            terminal: false,
+        };
+        let push = |cmd: &str, agent: &str| ActionIdentity {
+            kind: ActionKind::GitPush,
+            tool: "Bash".into(),
+            input: serde_json::json!({ "command": cmd }),
+            destinations: vec![],
+            payload: vec![],
+            cwd: "/w".into(),
+            session_id: "s".into(),
+            agent: agent.into(),
+            site: None,
+            fields_hash: None,
+            notes: vec![],
+            automation: None,
+        };
+        let mut ids = Vec::new();
+        for (cmd, agent) in [("git push a", "area-errands"), ("git push b", "area-errands"), ("git push c", "area-errands"), ("git push d", "engineer-widget")] {
+            match crate::approvals::hook::submit(d.path(), &cfg, &push(cmd, agent), None, None, &ctx(agent)).await.unwrap() {
+                Outcome::Pending { request, .. } => ids.push(request),
+                o => panic!("{o:?}"),
+            }
+        }
+        let pool = crate::approvals::store::open(d.path()).await.unwrap();
+        let ep = crate::approvals::epoch::current(d.path()).unwrap();
+        for (n, allow) in [(ids[0], false), (ids[1], false), (ids[2], true), (ids[3], false)] {
+            let dec = crate::approvals::store::Decision { allow, expected_hash: None, via: "terminal", cause: "t", notify: false, chat_session: None };
+            crate::approvals::store::decide(&pool, &ep.token, &cfg, n, &dec).await.unwrap().unwrap();
+        }
+        // A denial older than 30 days does not count; neither does an allowed
+        // row a session changed to denied without the key.
+        sqlx::query("UPDATE requests SET decided_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1").bind(ids[1]).execute(&pool).await.unwrap();
+        crate::approvals::store::reseal_for_tests(&pool, ids[1]).await;
+        sqlx::query("UPDATE requests SET state = 'denied', decided_at = ?2 WHERE id = ?1")
+            .bind(ids[2])
+            .bind(crate::timestamp::now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let src = Sources { approvals: Some(pool), ..Default::default() };
+        let area = compute(d.path(), &src, &AgentsConfig::default(), &profile("errands", ProfileKind::Area, "area-errands")).await;
+        assert_eq!(area.approvals_denied, Some(1), "{:?}", area.not_counted);
+        assert!(!area.not_counted.iter().any(|n| n.contains("approvals")));
     }
 
     #[test]

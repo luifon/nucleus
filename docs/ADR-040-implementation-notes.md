@@ -16,7 +16,7 @@ the authority on behaviour.
 |---|---|
 | Request store (`memory/approvals.db`) | `core/src/approvals/store.rs` |
 | Resolved action and hashes | `core/src/approvals/identity.rs` |
-| Authorization epoch marker | `core/src/approvals/epoch.rs` |
+| Authorization epoch marker | `core/src/authz_epoch.rs` (one marker with ADR-043), read through `core/src/approvals/epoch.rs` |
 | Approvals key, row MACs, sealed settings, protected paths | `core/src/approvals/seal.rs` |
 | git's pre-push check | `core/src/approvals/prepush.rs`, `tools/hooks/approvals-pre-push.sh` |
 | Recognising and resolving actions | `core/src/approvals/resolve.rs`, `core/src/approvals/shell.rs` |
@@ -58,8 +58,9 @@ decide, and every row listed to the operator (the interpreter's list, the
 dashboard, the WhatsApp escalation). A row that does not verify grants
 nothing and is not shown; a decision on it is refused (`Tampered`). The MAC
 covers every field that decides what a row allows and where its answer
-goes (not the notice bookkeeping). The epoch line is `<token> <start>
-<mac>`; one that does not verify fails closed until `epoch bump`.
+goes (not the notice bookkeeping). The epoch marker carries a MAC over its
+counter, token and start; one that does not verify fails closed until
+`epoch bump`.
 
 A key that is deleted is created again: every earlier row stops verifying
 (denial of service only). A session that can read the key can forge MACs:
@@ -124,20 +125,29 @@ folder), not by the request number. An attempt that carries a number
 
 ### The authorization epoch (ADR-043 §4)
 
-No epoch marker existed on main. It is defined here: the plain file
-`memory/authorization-epoch` with one line `<64 hex random> <RFC 3339 start>`.
-It is not a database, so ADR-043's snapshots never contain it. Every request
-records the epoch it was created in; a grant from another epoch is never
-used and a pending request from another epoch is closed as `revoked` (its
-session gets a typed note). ADR-036 confirmations created before the epoch
-started are closed by the work pipeline at the next operator message.
+ADR-040 and ADR-043 share one marker, `memory/authorization-epoch.json`,
+written only by `nucleus_core::authz_epoch` (integration of 2026-11-11). It
+holds a counter, a 64-hex random token, the start time, a MAC under the
+approvals key over the three, and the history of changes. It is not a
+database, so ADR-043's snapshots never contain it.
 
-`nucleus approvals epoch bump` (or `approvals::epoch::bump` in process)
-starts a new epoch with a fresh random token. **ADR-043's restore must call
-it after restoring any database snapshot and before queued work resumes.**
-Because the token is random, a bump never yields an earlier value, even when
-the marker file itself came back from a backup. A missing marker is created
-on first use; a damaged one fails closed (every check errors until bumped).
+- Every approval request records the token; a grant from another epoch is
+  never used and a pending or granted request from another epoch is closed
+  as `revoked` (its session gets a typed note).
+- ADR-036 confirmations, approval confirmations included, record the counter
+  (`work.db` migration 15) and are open and claimable only in that epoch;
+  the work pipeline also closes those created before the epoch started.
+- `authz_epoch::bump` is the one way to start an epoch. ADR-043's restore
+  calls it before it writes a database (journalled; a recovery repeats it),
+  and `nucleus approvals epoch bump` calls it for the operator. A restore
+  therefore ends every outstanding grant, request and confirmation at once
+  (`work::pipeline::tests::a_restore_invalidates_every_approval_grant_request_and_confirmation`,
+  and the rollback flow test that compares the token before and after).
+- The token is random, so a bump never yields an earlier token, even when
+  the marker file came back from a backup. A missing marker is epoch 0
+  (created with a token on the first approval request); one that does not
+  parse or verify fails closed until a bump, which then continues the
+  counter above the wall clock so no earlier counter value comes back.
 
 ### Recognising the actions
 
@@ -340,9 +350,14 @@ on first use; a damaged one fails closed (every check errors until bumped).
 
 ## The delete guard integration point (ADR-041 §1.5)
 
-The delete guard is a separate hook binary (`tools/hooks/delete-guard`,
-branch of its own) whose `approval::operator_approval` grants nothing until
-ADR-040 exists. Its replacement calls:
+The delete guard is a separate hook binary (`tools/hooks/delete-guard`)
+that does not link the store. Its `approval::operator_approval` runs the
+program named in the `[approvals]` table of `delete-guard.toml` (`program`,
+by default the installed `nucleus-approvals`; `workspace`, the Nucleus
+checkout) as below, within 10 seconds and the guard's own time limit. A
+missing table, a program that fails, times out or answers anything else
+grants nothing. Tested end to end with the real binaries in
+`nucleus/tests/delete_approval_it.rs`. The call:
 
 ```sh
 nucleus approvals request --kind delete <<'EOF'
@@ -440,8 +455,11 @@ Nothing was installed on any machine. To enable:
   `nucleus approvals rules add reminder:<id> SITE`; not from WhatsApp.
 - **ADR-046's view and daily message** are not built; the request lines and
   the endpoint exist.
-- **ADR-043's restore** does not exist yet; it must call
-  `nucleus approvals epoch bump`.
+- **ADR-043's restore** starts the new epoch through the shared marker
+  (above). `nucleus rollback` with snapshots asks for the operator's
+  approval as a delete request whose manifest names every database it may
+  restore or move aside (`generations::restore_request`); the grant is used
+  by the next `nucleus rollback`, once.
 - **Footnotes 1 and 2** (contacts, ntfy buttons) are not built.
 - **The real-session test** of ADR-040's verification list (a
   `nucleus-test-*` tmux session that is refused, ends its turn, receives the

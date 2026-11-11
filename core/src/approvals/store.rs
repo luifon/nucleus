@@ -828,6 +828,22 @@ pub async fn open_requests(pool: &SqlitePool, epoch: &str) -> Result<Vec<Request
     .await?)
 }
 
+/// How many requests of `agent` the operator denied since `since` (a
+/// canonical timestamp), counting only rows whose MAC verifies (ADR-042 §8's
+/// track record). Read-only: works on a read-only pool.
+pub async fn denied_count(pool: &SqlitePool, agent: &str, since: &str) -> Result<i64> {
+    let rows = only_valid(
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM requests WHERE agent = ?1 AND state = 'denied' AND decided_at >= ?2"
+        ))
+        .bind(agent)
+        .bind(since)
+        .fetch_all(pool)
+        .await?,
+    )?;
+    Ok(rows.len() as i64)
+}
+
 /// The newest requests (all states), newest first.
 pub async fn recent(pool: &SqlitePool, limit: i64) -> Result<Vec<Request>> {
     Ok(sqlx::query_as(&format!("SELECT {COLUMNS} FROM requests ORDER BY id DESC LIMIT ?1")).bind(limit).fetch_all(pool).await?)

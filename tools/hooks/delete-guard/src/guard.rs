@@ -5,8 +5,9 @@
 //!    a request to rewrite it.
 //! 3. No delete action, or an empty list: the command passes untouched.
 //! 4. List each action (the dry run) and build one sorted list.
-//! 5. A list that needs the operator goes to ADR-040 (`approval`), which
-//!    grants nothing yet: refused.
+//! 5. A list that needs the operator goes to ADR-040 (`approval`): it runs
+//!    once the operator approved exactly this command, folder, session and
+//!    list; otherwise it is refused, and the request waits for him.
 //! 6. Otherwise the first attempt is refused with the list and a token. An
 //!    attempt that carries a token passes only when the guard issued that
 //!    token for the same session, folder, command and list, less than ten
@@ -179,8 +180,11 @@ fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
             manifest_hash: mhash.clone(),
             cases: &cases,
         };
-        return match approval::operator_approval(&req) {
+        return match approval::operator_approval(&req, &policy.approvals) {
             OperatorDecision::Granted => Decision::Pass,
+            OperatorDecision::Pending(message) => {
+                Decision::Deny(pending_text(&message, &cases, &lines))
+            }
             OperatorDecision::NotGranted(why) => {
                 Decision::Deny(escalated_text(&why, &cases, &lines, input.home))
             }
@@ -261,7 +265,8 @@ fn list_text(head: &str, lines: &[String], token: &str, send: Option<&str>, home
     )
 }
 
-fn escalated_text(why: &str, cases: &[Case], lines: &[String], home: &Path) -> String {
+/// The list of an escalated delete.
+fn escalated_list(cases: &[Case], lines: &[String]) -> String {
     let shown: Vec<String> = lines
         .iter()
         .take(SHOWN_ESCALATED)
@@ -273,10 +278,27 @@ fn escalated_text(why: &str, cases: &[Case], lines: &[String], home: &Path) -> S
         String::new()
     };
     format!(
-        "Delete guard (ADR-041): this delete goes to the operator: {why}. The guard refuses it, with or without a token. The command has not run.\nReasons:\n{}\nList ({} item(s)):\n{}{more}\nAsk the operator, or change the command so that it deletes at most 20 items inside the working folder or /tmp. {}",
+        "Reasons:\n{}\nList ({} item(s)):\n{}{more}",
         cases.iter().map(|c| format!("  - {}", c.describe())).collect::<Vec<_>>().join("\n"),
         lines.len(),
         shown.join("\n"),
+    )
+}
+
+/// A delete recorded as an ADR-040 request: the approval program's message
+/// comes last, so the session's turn ends with its "waiting for approval
+/// #N" line.
+fn pending_text(message: &str, cases: &[Case], lines: &[String]) -> String {
+    format!(
+        "Delete guard (ADR-041): this delete needs the operator's approval. The command has not run.\n{}\nAfter the approval, send exactly the same command once, without a token comment.\n{message}",
+        escalated_list(cases, lines)
+    )
+}
+
+fn escalated_text(why: &str, cases: &[Case], lines: &[String], home: &Path) -> String {
+    format!(
+        "Delete guard (ADR-041): this delete goes to the operator: {why}. The guard refuses it, with or without a token. The command has not run.\n{}\nAsk the operator, or change the command so that it deletes at most 20 items inside the working folder or /tmp. {}",
+        escalated_list(cases, lines),
         trash_hint(home)
     )
 }

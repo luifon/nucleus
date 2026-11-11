@@ -11,6 +11,12 @@
 //! # Folders where deletes need no operator, besides the session's working
 //! # folder and /tmp: Nucleus memory/.
 //! allowed = ["~/<nucleus checkout>/memory"]
+//!
+//! # Where a delete that needs the operator is asked (ADR-040): a nucleus
+//! # binary with `approvals request`, run in the Nucleus workspace.
+//! [approvals]
+//! program = "~/.local/share/nucleus/hooks/nucleus-approvals"
+//! workspace = "~/<nucleus checkout>"
 //! ```
 
 use crate::model::Item;
@@ -28,6 +34,9 @@ pub struct Config {
     pub protected: Vec<String>,
     #[serde(default)]
     pub allowed: Vec<String>,
+    /// The ADR-040 request command; without it nothing is granted.
+    #[serde(default)]
+    pub approvals: Option<crate::approval::ApprovalsLink>,
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -61,6 +70,9 @@ pub struct Policy {
     /// `Err` when the machine has no valid configuration: every delete then
     /// goes to the operator.
     pub configured: Result<(), String>,
+    /// Where the operator is asked (ADR-040), with `~` expanded; `Err` says
+    /// why there is no such place, and nothing is granted.
+    pub approvals: Result<crate::approval::ApprovalsLink, String>,
 }
 
 impl Policy {
@@ -70,8 +82,15 @@ impl Policy {
             words::canonical_prefix(Path::new("/tmp")),
         ];
         let mut protected = vec![words::canonical_prefix(home)];
+        let mut approvals = Err("the configuration has no [approvals] table".to_string());
         let configured = match config {
             Ok(c) => {
+                if let Some(a) = &c.approvals {
+                    approvals = Ok(crate::approval::ApprovalsLink {
+                        program: expand_home(&a.program, home).to_string_lossy().into_owned(),
+                        workspace: expand_home(&a.workspace, home).to_string_lossy().into_owned(),
+                    });
+                }
                 allowed.extend(
                     c.allowed
                         .iter()
@@ -84,12 +103,16 @@ impl Policy {
                 );
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                approvals = Err(e.clone());
+                Err(e)
+            }
         };
         Policy {
             allowed,
             protected,
             configured,
+            approvals,
         }
     }
 
