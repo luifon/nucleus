@@ -5,21 +5,34 @@
 //! `<stem>.sync-conflict-<YYYYMMDD>-<HHMMSS>-<device>.<ext>`. On the primary,
 //! [`resolve`] looks at every conflict copy in the vault:
 //!
-//! - **Same text**, or one copy is the other plus more lines at the end: the
-//!   longer copy is kept.
+//! - **Contained**: one copy already holds every paragraph of the other
+//!   (the same text, an extension, or a note this resolver already merged
+//!   the copy into): the copy that holds everything is kept. A second pass
+//!   over a copy is therefore a no-op.
 //! - **Appends** (daily notes, brain-dump `append` ops): both copies are a
-//!   common earlier version plus lines added at the end. The earlier
-//!   version is found in the primary's git history ([`super::history`]):
-//!   the newest committed version of the note that both copies start with.
-//!   The note becomes that version plus both additions **in time order**:
-//!   by their `## HH:MM` headings when every added block has one, else the
-//!   addition of the copy changed earlier first (file modification times).
-//! - **Anything else** (an edit of the same paragraph, a note deleted on
-//!   one side, a non-note file, a copy over the size limit, no common
-//!   earlier version): reported. It becomes an open row in
+//!   common earlier version plus lines added at the end. The newest version
+//!   of the note in the primary's git history ([`super::history`]) that
+//!   either copy starts with must be a start of both; the merge point is
+//!   then the longest run of whole lines both copies share (text both got
+//!   after that commit is kept once), it must fall between paragraphs, and
+//!   the two additions must not overlap (a line of one that is the start of
+//!   a line of the other is an edit). The note becomes the shared text plus
+//!   both additions **in time order**: by their `## HH:MM` headings when
+//!   every added block has one, else the addition of the copy changed
+//!   earlier first (file modification times).
+//! - **Anything else** (an edit of the same paragraph, one copy no longer
+//!   starting with the last committed version, a note deleted on one side,
+//!   a non-note file, a copy over the size limit, no earlier version in the
+//!   history): reported. It becomes an open row in
 //!   `memory/vault_sync.db` (`conflicts`), the source of the ADR-046
 //!   "what needs you" item, and the weekly vault check (ADR-035) lists the
 //!   conflict file until the operator merges it by hand.
+//!
+//! The merge never rewrites or drops a line of either copy. A deliberate
+//! deletion on one machine is therefore not kept when the other copy still
+//! has the text: the copy that holds more wins, silently (see the notes).
+//! A pass holds [`ResolveLock`]; one failing conflict does not stop the
+//! others.
 //!
 //! A conflict copy that the resolver merged or found contained is moved out
 //! of the vault into `memory/vault_sync/resolved/<time>/` (never deleted),
@@ -31,7 +44,7 @@ use super::super::exclude::Exclusions;
 use super::super::fsx::{self, Ident};
 use super::super::scan;
 use super::history::History;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -114,6 +127,109 @@ fn is_blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
+/// Line endings as `\n` only.
+fn lf(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\r') {
+        std::borrow::Cow::Owned(s.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// The byte length of the longest run of whole lines (each ending in `\n`)
+/// that `a` and `b` both start with.
+fn common_line_prefix(a: &str, b: &str) -> usize {
+    let mut n = 0;
+    for (la, lb) in a.split_inclusive('\n').zip(b.split_inclusive('\n')) {
+        if la != lb || !la.ends_with('\n') {
+            break;
+        }
+        n += la.len();
+    }
+    n
+}
+
+/// The blank-line separated paragraphs of `s`, each with its lines' trailing
+/// whitespace removed; blank paragraphs dropped.
+fn paragraphs(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in s.lines() {
+        if line.trim().is_empty() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(line.trim_end());
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Every paragraph of `part` is also in `whole` (as many times).
+fn holds_every_paragraph(whole: &str, part: &str) -> bool {
+    let mut have: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for p in paragraphs(whole) {
+        *have.entry(p).or_default() += 1;
+    }
+    paragraphs(part).into_iter().all(|p| match have.get_mut(&p) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })
+}
+
+fn is_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    (1..=6).contains(&hashes) && t[hashes..].starts_with([' ', '\t'])
+}
+
+/// The lines of an addition that carry words: not blank, not only markup,
+/// not an HTML comment (the brain-dump `<!-- appended … -->` separators
+/// repeat in every append).
+fn content_lines(tail: &str) -> Vec<&str> {
+    tail.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("<!--") && l.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
+/// `long` starts with `short`, ending at a word boundary.
+fn starts_with_words(long: &str, short: &str) -> bool {
+    long.strip_prefix(short).is_some_and(|rest| rest.is_empty() || !rest.starts_with(char::is_alphanumeric))
+}
+
+/// A line of one addition is the same as, or the start of, a line of the
+/// other: the two additions overlap, which is what an edit of text that
+/// both copies had looks like (`paragraph A` on one side, `paragraph A
+/// edited` on the other). Merging them would keep both versions.
+///
+/// The first lines of the two additions are compared more closely: when
+/// they start with the same two words (`ship on monday` / `ship on
+/// thursday`), the divergence is read as two versions of one paragraph.
+fn additions_overlap(ta: &str, tb: &str) -> bool {
+    let (la, lb) = (content_lines(ta), content_lines(tb));
+    if la.iter().any(|a| lb.iter().any(|b| starts_with_words(a, b) || starts_with_words(b, a))) {
+        return true;
+    }
+    let words = |l: &str| -> Vec<String> {
+        l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    match (la.first(), lb.first()) {
+        (Some(a), Some(b)) => words(a).iter().zip(words(b).iter()).take_while(|(x, y)| x == y).count() >= 2,
+        _ => false,
+    }
+}
+
 static TIME_HEADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#{1,6}\s+(\d{1,2}):(\d{2})\b").expect("time heading"));
 
@@ -155,8 +271,27 @@ fn merge_tails(a: (&str, i128), b: (&str, i128)) -> String {
     format!("{}\n\n{}", clean(first.0), clean(second.0))
 }
 
+const EDITED: &str = "both copies changed the same part of the note (not only appends); merge by hand";
+
 /// Decide what to do with one conflict. `bases` are earlier versions of the
 /// note from the history, newest first.
+///
+/// The merge is only ever "the text both copies share, then each copy's
+/// addition": it never rewrites or drops a line. It is used only when that
+/// is certainly what happened; anything that could be an edit is reported:
+///
+/// 1. One copy already holds every paragraph of the other (the same text,
+///    an extension, or a note the resolver already merged the copy into):
+///    keep the copy that holds everything. This makes a second pass over a
+///    copy it already merged a no-op.
+/// 2. The base is the **newest** committed version that either copy starts
+///    with. If the other copy does not start with it too, one copy changed
+///    or removed text the history had: reported.
+/// 3. The merge point is the longest run of whole lines both copies start
+///    with (at least the base: text both received after the last commit is
+///    kept once), and it must fall between paragraphs.
+/// 4. The two additions must not overlap: a line of one that is the same
+///    as, or the start of, a line of the other is an edit, not an append.
 pub fn decide(note: Copy<'_>, conflict: Copy<'_>, bases: &[String]) -> Decision {
     if note.text == conflict.text || note.text.trim_end() == conflict.text.trim_end() {
         return Decision::KeepNote;
@@ -167,30 +302,47 @@ pub fn decide(note: Copy<'_>, conflict: Copy<'_>, bases: &[String]) -> Decision 
     if after_prefix(conflict.text, note.text).is_some() {
         return Decision::Write { text: conflict.text.to_string(), how: "the conflict copy extends the note" };
     }
-    for base in bases {
-        if is_blank(base) {
-            continue;
-        }
-        let (Some(ta), Some(tb)) = (after_prefix(note.text, base), after_prefix(conflict.text, base)) else {
-            continue;
-        };
-        if is_blank(ta) || is_blank(tb) {
-            // One side only added nothing; the other covers it (handled
-            // above unless whitespace differs).
-            let text = if is_blank(ta) { conflict.text } else { note.text };
-            return Decision::Write { text: text.to_string(), how: "one copy added nothing" };
-        }
-        let mut text = base.trim_end().to_string();
-        text.push_str("\n\n");
-        text.push_str(&merge_tails((ta, note.mtime_ns), (tb, conflict.mtime_ns)));
-        text.push('\n');
-        return Decision::Write { text, how: "appends merged in time order" };
+    let (a, b) = (lf(note.text), lf(conflict.text));
+    let p = common_line_prefix(&a, &b);
+    let (ta, tb) = (&a[p..], &b[p..]);
+    if holds_every_paragraph(ta, tb) {
+        return Decision::KeepNote;
     }
-    Decision::Report(if bases.iter().all(|b| is_blank(b)) {
-        "both copies changed the note and the history has no earlier version of it; merge by hand".into()
-    } else {
-        "both copies changed the same part of the note (not only appends); merge by hand".into()
-    })
+    if holds_every_paragraph(tb, ta) {
+        return Decision::Write { text: conflict.text.to_string(), how: "the conflict copy holds the note's additions" };
+    }
+    let Some(base) = bases.iter().filter(|s| !is_blank(s)).map(|s| lf(s)).find(|s| {
+        after_prefix(&a, s).is_some() || after_prefix(&b, s).is_some()
+    }) else {
+        return Decision::Report(if bases.iter().all(|b| is_blank(b)) {
+            "both copies changed the note and the history has no earlier version of it; merge by hand".into()
+        } else {
+            EDITED.into()
+        });
+    };
+    if after_prefix(&a, &base).is_none() || after_prefix(&b, &base).is_none() {
+        return Decision::Report(
+            "one copy no longer starts with the note's last committed version (an edit, or an append made \
+             before that version); merge by hand"
+                .into(),
+        );
+    }
+    if is_blank(ta) || is_blank(tb) {
+        let text = if is_blank(ta) { conflict.text } else { note.text };
+        return Decision::Write { text: text.to_string(), how: "one copy added nothing" };
+    }
+    let shared = &a[..p];
+    let at_boundary = shared.trim().is_empty()
+        || shared.lines().last().is_some_and(|l| l.trim().is_empty())
+        || [ta, tb].iter().all(|t| t.lines().next().is_some_and(|l| l.trim().is_empty() || is_heading(l)));
+    if !at_boundary || additions_overlap(ta, tb) {
+        return Decision::Report(EDITED.into());
+    }
+    let mut text = shared.trim_end().to_string();
+    text.push_str("\n\n");
+    text.push_str(&merge_tails((ta, note.mtime_ns), (tb, conflict.mtime_ns)));
+    text.push('\n');
+    Decision::Write { text, how: "appends merged in time order" }
 }
 
 // ─── the store ──────────────────────────────────────────────────────────────
@@ -323,9 +475,57 @@ pub struct ResolveReport {
     pub excluded: usize,
     /// Conflicts left for the next pass (the note changed while merging).
     pub retry: usize,
+    /// Conflicts whose handling failed (logged); tried again next pass.
+    pub failed: usize,
 }
 
-/// One resolver pass over the vault. Only the primary runs it.
+/// The resolver's lock: an exclusive `flock` on this file for the whole
+/// pass, so the monitor's pass and a manual `nucleus vault-sync resolve`
+/// never work on the same copy at once. The kernel releases it when the
+/// process dies.
+pub const LOCK_PATH: &str = "memory/vault_sync/resolve.lock";
+
+/// Held for one pass.
+pub struct ResolveLock {
+    _file: std::fs::File,
+}
+
+impl ResolveLock {
+    /// Take the lock, waiting up to `wait` for a pass that holds it.
+    pub async fn acquire(workspace_root: &Path, wait: std::time::Duration) -> Result<Self> {
+        let path = workspace_root.join(LOCK_PATH);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("another conflict-resolver pass is running; try again when it has finished")
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("locking {}", path.display()))
+                }
+            }
+        }
+    }
+}
+
+/// One resolver pass over the vault, under [`ResolveLock`]. Only the
+/// primary runs it. `ex` should be the floor and the content rules only
+/// (`Exclusions::new(&[], content_regex)`): a conflict copy under a
+/// `[vault_search] exclude` folder syncs like any file and is resolved too.
 pub async fn resolve(
     vault: &Path,
     workspace_root: &Path,
@@ -333,6 +533,7 @@ pub async fn resolve(
     history: Option<&History>,
     pool: &SqlitePool,
 ) -> Result<ResolveReport> {
+    let _lock = ResolveLock::acquire(workspace_root, std::time::Duration::from_secs(10)).await?;
     let walk = {
         let (vault, ex) = (vault.to_path_buf(), ex.clone());
         tokio::task::spawn_blocking(move || scan::walk(&vault, &ex)).await??
@@ -351,36 +552,51 @@ pub async fn resolve(
             report.excluded += 1;
             continue;
         }
-        let outcome = resolve_one(&walk.root, vault, f, &raw_original, &name, ex, history).await?;
-        match outcome {
-            One::Excluded => report.excluded += 1,
-            One::Retry => {
-                report.retry += 1;
-                present.push(f.rel.clone());
-            }
-            One::Report(reason) => {
-                report_open(pool, &name, &f.rel, &reason).await?;
-                tracing::warn!(conflict = %f.rel, %reason, "vault sync: conflict left for the operator");
-                report.reported.push(f.rel.clone());
-                present.push(f.rel.clone());
-            }
-            One::Done { merged, action } => {
-                let moved = move_out(vault, &f.raw_rel, &workspace_root.join(RESOLVED_DIR).join(&stamp))?;
-                sqlx::query(
-                    "INSERT INTO resolutions (conflict_path, note_path, action, moved_to, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .bind(&f.rel)
-                .bind(&name.original)
-                .bind(action)
-                .bind(moved.to_string_lossy().as_ref())
-                .bind(crate::timestamp::now())
-                .execute(pool)
-                .await?;
-                if merged {
-                    report.merged.push(name.original.clone());
-                } else {
-                    report.contained.push(f.rel.clone());
+        // One conflict that fails (an IO error, the database) does not stop
+        // the others; it is tried again at the next pass.
+        let one = async {
+            let outcome = resolve_one(&walk.root, vault, f, &raw_original, &name, ex, history).await?;
+            match outcome {
+                One::Excluded => report.excluded += 1,
+                One::Retry => {
+                    report.retry += 1;
+                    present.push(f.rel.clone());
                 }
+                One::Report(reason) => {
+                    present.push(f.rel.clone());
+                    report_open(pool, &name, &f.rel, &reason).await?;
+                    tracing::warn!(conflict = %f.rel, %reason, "vault sync: conflict left for the operator");
+                    report.reported.push(f.rel.clone());
+                }
+                One::Done { merged, action } => {
+                    // The note now holds the copy. If the move fails, the
+                    // next pass finds the copy contained and only moves it.
+                    let moved = move_out(vault, &f.raw_rel, &workspace_root.join(RESOLVED_DIR).join(&stamp))?;
+                    sqlx::query(
+                        "INSERT INTO resolutions (conflict_path, note_path, action, moved_to, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .bind(&f.rel)
+                    .bind(&name.original)
+                    .bind(action)
+                    .bind(moved.to_string_lossy().as_ref())
+                    .bind(crate::timestamp::now())
+                    .execute(pool)
+                    .await?;
+                    if merged {
+                        report.merged.push(name.original.clone());
+                    } else {
+                        report.contained.push(f.rel.clone());
+                    }
+                }
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(e) = one {
+            tracing::error!(conflict = %f.rel, "vault sync: resolving a conflict failed: {e:#}");
+            report.failed += 1;
+            if !present.contains(&f.rel) && vault.join(&f.raw_rel).exists() {
+                present.push(f.rel.clone());
             }
         }
     }
@@ -396,7 +612,7 @@ enum One {
 }
 
 /// The on-disk path of the note a conflict copy belongs to.
-fn original_raw(raw_rel: &Path) -> Option<PathBuf> {
+pub fn original_raw(raw_rel: &Path) -> Option<PathBuf> {
     let file = raw_rel.file_name()?.to_str()?;
     let c = parse_name(file)?;
     Some(match raw_rel.parent() {
@@ -474,7 +690,7 @@ fn replace_note(root: &fsx::Root, vault: &Path, raw: &Path, read: &Ident, text: 
         Ok(x) => x,
         Err(_) => return Ok(false),
     };
-    if now.dev != read.dev || now.ino != read.ino || now.size != read.size || now.mtime_ns != read.mtime_ns {
+    if !same_ident(&now, read) {
         return Ok(false);
     }
     let path = vault.join(raw);
@@ -484,8 +700,18 @@ fn replace_note(root: &fsx::Root, vault: &Path, raw: &Path, read: &Ident, text: 
     std::io::Write::write_all(&mut tmp, text.as_bytes())?;
     tmp.as_file().set_permissions(mode)?;
     tmp.as_file().sync_all()?;
+    // Checked again right before the rename: a write by Syncthing or
+    // Obsidian while the merge was written is not overwritten.
+    match root.open_file(raw) {
+        Ok((_f, again)) if same_ident(&again, read) => {}
+        _ => return Ok(false),
+    }
     tmp.persist(&path).map_err(|e| e.error)?;
     Ok(true)
+}
+
+fn same_ident(a: &Ident, b: &Ident) -> bool {
+    a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns
 }
 
 /// Move a conflict copy out of the vault, keeping its relative path.
@@ -496,8 +722,12 @@ fn move_out(vault: &Path, raw_rel: &Path, dest_root: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(p)?;
     }
     if std::fs::rename(&from, &to).is_err() {
-        // Another file system: copy, then remove.
+        // Another file system: copy, make the copy durable, then remove.
         std::fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
+        std::fs::File::open(&to).and_then(|f| f.sync_all()).with_context(|| format!("syncing {}", to.display()))?;
+        if let Some(p) = to.parent() {
+            std::fs::File::open(p).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", p.display()))?;
+        }
         std::fs::remove_file(&from).with_context(|| format!("removing {}", from.display()))?;
     }
     Ok(to)
@@ -578,6 +808,96 @@ mod tests {
         assert!(matches!(d, Decision::Report(ref r) if r.contains("no earlier version")), "{d:?}");
     }
 
+    /// Review H1: text that reached both machines after the last history
+    /// commit is in both copies; it is kept once.
+    #[test]
+    fn text_shared_after_the_last_commit_is_not_duplicated() {
+        let b = "# 2026-11-11\n\n## 08:00\nwoke up\n".to_string();
+        let shared = format!("{b}\n## 09:00\nsynced to both before the split\n");
+        let mac = format!("{shared}\n## 10:15\nfrom the mac\n");
+        let lab = format!("{shared}\n## 09:40\nfrom the homelab\n");
+        let d = decide(c(&mac, 1), c(&lab, 2), &[b.clone()]);
+        let Decision::Write { text, .. } = d else { panic!("{d:?}") };
+        assert_eq!(text.matches("synced to both").count(), 1, "{text}");
+        assert_eq!(text.matches("woke up").count(), 1, "{text}");
+        assert!(text.find("09:00").unwrap() < text.find("09:40").unwrap());
+        assert!(text.find("from the homelab").unwrap() < text.find("from the mac").unwrap(), "{text}");
+        // A truncated newer commit (Obsidian rewrote the note while it was
+        // committed) is no different.
+        let truncated = "# 2026-11-11\n".to_string();
+        let Decision::Write { text: t2, .. } = decide(c(&mac, 1), c(&lab, 2), &[truncated, b]) else { panic!() };
+        assert_eq!(t2, text);
+    }
+
+    /// Review H2: an older title-only commit is a start of both copies, but
+    /// the newest commit is a start of one only: one copy edited the
+    /// paragraph. Reported, never concatenated.
+    #[test]
+    fn an_edit_is_not_merged_as_an_append_with_a_realistic_history() {
+        let v1 = "# Title\n".to_string();
+        let v2 = "# Title\n\nparagraph A\n".to_string();
+        let edited = "# Title\n\nparagraph A edited\n";
+        let appended = "# Title\n\nparagraph A\n\nnew line\n";
+        for (x, y) in [(edited, appended), (appended, edited)] {
+            for (tx, ty) in [(1, 2), (2, 1)] {
+                let d = decide(c(x, tx), c(y, ty), &[v2.clone(), v1.clone()]);
+                assert!(matches!(d, Decision::Report(_)), "{d:?}");
+            }
+        }
+        // The same when the paragraph never reached the history: the
+        // additions overlap.
+        let d = decide(c(edited, 1), c(appended, 2), &[v1.clone()]);
+        assert!(matches!(d, Decision::Report(ref r) if r.contains("same part")), "{d:?}");
+        // A timed daily note: the 08:00 block edited on one side, 09:40
+        // appended on the other.
+        let day = "# 2026-11-11\n\n## 08:00\nwoke up\n";
+        let a = "# 2026-11-11\n\n## 08:00\nwoke up late\n";
+        let b = format!("{day}\n## 09:40\nfrom the homelab\n");
+        for bases in [vec![day.to_string(), "# 2026-11-11\n".into()], vec!["# 2026-11-11\n".to_string()]] {
+            let d = decide(c(a, 1), c(&b, 2), &bases);
+            assert!(matches!(d, Decision::Report(_)), "{bases:?}: {d:?}");
+        }
+        // Two machines edited the same paragraph with a title-only commit.
+        let plan = "# Plan\n".to_string();
+        let d = decide(c("# Plan\n\nship on monday\n", 1), c("# Plan\n\nship on thursday\n", 2), &[plan]);
+        assert!(matches!(d, Decision::Report(_)), "{d:?}");
+    }
+
+    /// Review M1: a second decision over a copy already merged keeps the
+    /// note, whichever way the blocks sorted.
+    #[test]
+    fn deciding_again_over_a_merged_copy_keeps_the_note() {
+        let base = "# 2026-11-11\n\n## 08:00\nwoke up\n".to_string();
+        let note = format!("{base}\n## 09:40\nfrom the mac\n");
+        let copy = format!("{base}\n## 10:15\nfrom the homelab\n");
+        let Decision::Write { text: merged, .. } = decide(c(&note, 1), c(&copy, 2), &[base.clone()]) else { panic!() };
+        assert!(merged.find("from the mac").unwrap() < merged.find("from the homelab").unwrap());
+        assert_eq!(decide(c(&merged, 3), c(&copy, 2), &[base.clone()]), Decision::KeepNote);
+        // Also after the history committed the merged note.
+        assert_eq!(decide(c(&merged, 3), c(&copy, 2), &[merged.clone(), base.clone()]), Decision::KeepNote);
+        // The untimed order too.
+        let a = format!("{base}\nalpha\n");
+        let b = format!("{base}\nbeta\n");
+        let Decision::Write { text: m2, .. } = decide(c(&a, 2), c(&b, 1), &[base.clone()]) else { panic!() };
+        assert_eq!(decide(c(&m2, 3), c(&a, 2), &[base.clone()]), Decision::KeepNote);
+        assert_eq!(decide(c(&m2, 3), c(&b, 1), &[base]), Decision::KeepNote);
+    }
+
+    /// The operator's appends via the brain dump repeat the same separator
+    /// comment; that is not an overlap.
+    #[test]
+    fn repeated_separator_comments_are_not_an_edit() {
+        let base = "# Inbox thoughts\n\nfirst\n".to_string();
+        let sep = "<!-- appended 2026-11-11 via whatsapp-braindump -->";
+        let a = format!("{base}\nalpha one\n\n{sep}\n\nalpha two\n");
+        let b = format!("{base}\nbeta one\n\n{sep}\n\nbeta two\n");
+        let d = decide(c(&a, 1), c(&b, 2), &[base]);
+        let Decision::Write { text, .. } = d else { panic!("{d:?}") };
+        for w in ["alpha one", "alpha two", "beta one", "beta two"] {
+            assert_eq!(text.matches(w).count(), 1, "{text}");
+        }
+    }
+
     fn write(root: &Path, rel: &str, text: &str) {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -637,6 +957,67 @@ mod tests {
         let r = resolve(vault, ws.path(), &ex, Some(&h), &pool).await.unwrap();
         assert_eq!(r.closed, 1);
         assert!(list_open(&pool).await.unwrap().is_empty());
+    }
+
+    /// Review M1 and L4: a pass whose move fails after the note was
+    /// written leaves the copy; the next pass finds it contained and does
+    /// not append it again. The failure does not stop the other conflicts.
+    /// Two passes at once are serialized by the lock.
+    #[tokio::test]
+    async fn repeated_and_concurrent_passes_do_not_duplicate() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("memory/vault_sync")).unwrap();
+        let v = tempfile::tempdir().unwrap();
+        let vault = v.path();
+        let base = "# 2026-11-11\n\n## 08:00\nwoke up\n";
+        let daily = "2-Daily-Notes/2026-11-11.md";
+        let copy = "2-Daily-Notes/2026-11-11.sync-conflict-20261111-101600-HOMELAB.md";
+        write(vault, daily, base);
+        write(vault, "3-Projects/Alpha/plan.md", "# Plan\n\nship on friday\n");
+        let ex = Exclusions::new(&[], "").unwrap();
+        let h = History::new("git", ws.path(), "memory/vault_history.git", vault).unwrap();
+        h.commit(&super::super::stignore::collect(vault, "").unwrap(), "vault history").await.unwrap();
+        // The note's block sorts before the copy's.
+        write(vault, daily, &format!("{base}\n## 09:40\nfrom the mac\n"));
+        write(vault, copy, &format!("{base}\n## 10:15\nfrom the homelab\n"));
+        write(vault, "3-Projects/Alpha/plan.md", "# Plan\n\nship on monday\n");
+        write(vault, "3-Projects/Alpha/plan.sync-conflict-20261111-101700-HOMELAB.md", "# Plan\n\nship on thursday\n");
+        let pool = open(ws.path()).await.unwrap();
+
+        // The move out of the vault fails: the resolved folder is a file.
+        std::fs::write(ws.path().join(RESOLVED_DIR), "in the way").unwrap();
+        let r = resolve(vault, ws.path(), &ex, Some(&h), &pool).await.unwrap();
+        assert_eq!(r.failed, 1, "{r:?}");
+        assert_eq!(r.reported.len(), 1, "the other conflict is still handled: {r:?}");
+        assert!(vault.join(copy).exists());
+        let once = std::fs::read_to_string(vault.join(daily)).unwrap();
+        assert_eq!(once.matches("from the homelab").count(), 1, "{once}");
+        assert_eq!(list_open(&pool).await.unwrap().len(), 1, "the failed copy is not closed or listed");
+
+        // Next pass: the copy is contained, only moved.
+        std::fs::remove_file(ws.path().join(RESOLVED_DIR)).unwrap();
+        let r = resolve(vault, ws.path(), &ex, Some(&h), &pool).await.unwrap();
+        assert_eq!(r.contained, vec![copy.to_string()], "{r:?}");
+        assert!(r.merged.is_empty());
+        assert_eq!(std::fs::read_to_string(vault.join(daily)).unwrap(), once);
+        assert!(!vault.join(copy).exists());
+
+        // Two passes at once over a fresh copy: one merges, one finds nothing.
+        write(vault, "2-Daily-Notes/2026-11-11.sync-conflict-20261111-111600-DESKTOP.md", &format!("{once}\n## 11:30\nfrom the desk\n"));
+        write(vault, daily, &format!("{once}\n## 11:05\nfrom the mac again\n"));
+        let (r1, r2) = tokio::join!(
+            resolve(vault, ws.path(), &ex, Some(&h), &pool),
+            resolve(vault, ws.path(), &ex, Some(&h), &pool)
+        );
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(r1.merged.len() + r2.merged.len(), 1, "{r1:?} {r2:?}");
+        let text = std::fs::read_to_string(vault.join(daily)).unwrap();
+        for w in ["from the mac\n", "from the homelab", "from the desk", "from the mac again"] {
+            assert_eq!(text.matches(w).count(), 1, "{w}: {text}");
+        }
+        // The lock is a real flock: held, a pass waits and then gives up.
+        let _held = ResolveLock::acquire(ws.path(), std::time::Duration::ZERO).await.unwrap();
+        assert!(ResolveLock::acquire(ws.path(), std::time::Duration::from_millis(100)).await.is_err());
     }
 
     fn walkdir(p: PathBuf) -> Vec<PathBuf> {

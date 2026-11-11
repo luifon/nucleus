@@ -309,7 +309,7 @@ Syncthing's REST API on loopback with `NUCLEUS_SYNCTHING_API_KEY` (`.env`).
 | Conflict resolver and `memory/vault_sync.db` | `core/src/vault/sync/conflict.rs` |
 | `.stignore` credential block | `core/src/vault/sync/stignore.rs` |
 | The primary's git history of the vault | `core/src/vault/sync/history.rs` |
-| CLI `nucleus vault-sync run\|gate\|status\|resolve\|conflicts\|stignore\|commit` | `core/src/cmd/vault_sync.rs` |
+| CLI `nucleus vault-sync run\|gate\|status\|resolve\|conflicts\|stignore\|commit\|history-purge` | `core/src/cmd/vault_sync.rs` |
 | Vault check `sync_conflict` finding (vault_check.db v3) | `core/src/vault/check.rs`, `chores/vault-check` |
 | Read guard on the vault reads | `core/src/cmd/vault_search.rs`, `chores/vault-check`, `nucleus-dashboard/api/src/handlers/vault.rs` |
 
@@ -319,12 +319,23 @@ Syncthing's REST API on loopback with `NUCLEUS_SYNCTHING_API_KEY` (`.env`).
 Claude Code session) writes `syncing` to `memory/vault_sync/state.json` at
 start and runs the gate. Every `poll_secs` (5 s) it reads
 `/rest/system/connections`, `/rest/db/status` and `/rest/db/completion`.
-The peer it syncs with is the first **connected** one in hierarchy order:
-the `[[vault_sync.peers]]` entry with `primary = true` first, then the
-others as listed (`gate_order`). The vault is synced when the folder state
-is `idle` with nothing left to pull and the completion against that peer is
-100% with no bytes or deletes left. If the primary connects while the gate
-waits on another peer, the gate switches to it.
+The peer it syncs with is the first **connected** one in hierarchy order
+that shares the folder: the `[[vault_sync.peers]]` entry with
+`primary = true` first, then the others as listed (`gate_order`). A
+connected peer whose completion cannot be read, or whose `remoteState` is
+`notSharing` or `paused`, is skipped for the next one. The vault is synced
+when **this machine** has nothing left to pull (`/rest/db/status`: `idle`,
+no needed files, deletes, folders or links) and there is evidence that the
+peer's index has arrived: its `remoteState` is `valid` (a Syncthing that
+does not report it counts as valid) and the connection has been up for at
+least 20 s (`gate::INDEX_SETTLE`, at least two polls; `startedAt` from
+`/rest/system/connections`). Right after a connection comes up local `need`
+is 0 only because the peer's changes are not known yet; the settle time
+covers that window. `/rest/db/completion` is the **peer's** completion
+(what the peer still needs), so it no longer holds this machine back: a
+primary that restarts while a laptop pulls a backlog is synced as soon as
+it has what it needs itself. If the primary connects while the gate waits
+on another peer, the gate switches to it.
 
 - No peer reachable within `reach_timeout_secs` (120 s), or Syncthing's API
   not answering for that long → `local`.
@@ -334,8 +345,14 @@ waits on another peer, the gate switches to it.
 
 After the gate the monitor keeps asking: synced and still in sync refreshes
 the time of the last confirmed sync; every peer gone (or the API silent)
-writes `local`; a peer back on a node in `local` runs the gate again
-("reconnect"). The state keeps the last confirmed sync across restarts.
+writes `local`; connected but not in sync for more than `sync_timeout_secs`
+(an `error` folder, a file that cannot be pulled, a long backlog) writes
+`local` too, naming the peer, so reads report the copy's age instead of
+nothing. A peer back on a node in `local` runs the gate again
+("reconnect"); the same stuck peer does not (the gate would only block
+reads for another `sync_timeout_secs`), until it is in sync again or
+another peer connects. The state keeps the last confirmed sync across
+restarts.
 
 Footnote 1 of the ADR (timeouts, order beyond the primary) is still open:
 the values above are defaults in `nucleus.toml`, and the order beyond the
@@ -355,7 +372,10 @@ The read guard (`vault::sync::state::read_guard`, deciding with the pure
 - the dashboard's `/vault/api/recent`, `/file`, `/buckets`, `/search`: no
   wait — 503 during the gate; on a local copy the answer is normal and
   carries the line in the `X-Nucleus-Vault-Copy` header. `/check/*` reads the
-  check database only and is not gated.
+  check database only and is not gated. A `nucleus.toml` that cannot be read
+  is a 503 with a generic text; the error (with the file's path) is logged,
+  not sent. The routes parse `[nodes]` and `[vault_sync]` on every request
+  (a small file; kept so a switch takes effect without a restart).
 
 A missing state file ("the sync gate has not run on this machine") and a
 state the monitor has not refreshed for `state_stale_secs` (300 s) are
@@ -367,34 +387,76 @@ owns.
 ### Conflict resolver (primary)
 
 `run` on the primary runs a pass every `resolve_every_secs` (60 s);
-`nucleus vault-sync resolve` runs one by hand. For every
-`<stem>.sync-conflict-<date>-<time>-<device>.<ext>` copy in the vault
-(through the ADR-035 walk, so excluded paths are never touched):
+`nucleus vault-sync resolve` runs one by hand. A pass holds an exclusive
+`flock` on `memory/vault_sync/resolve.lock`, so the monitor's pass and a
+manual one never run at once (a second waits up to 10 s, then reports that
+a pass is running). The walk uses the credential floor and the content rules
+only, not `[vault_search] exclude`: a conflict copy in an attachments folder
+syncs and is handled like any other. For every
+`<stem>.sync-conflict-<date>-<time>-<device>.<ext>` copy:
 
-1. Same text, or one copy is the other plus lines at the end → the longer
-   one is kept.
-2. Otherwise the resolver looks for the common earlier version in the
-   primary's git history: the newest committed version of the note (last
-   50 commits) that **both** copies start with, at a line boundary. Found →
-   the note becomes that version plus both additions in time order: by
-   their `## HH:MM` headings when every added block has one, else the
-   addition of the copy that was changed earlier (modification times) goes
-   first. An empty earlier version never counts.
-3. Anything else → reported: an open row in `memory/vault_sync.db`
-   `conflicts` (one per conflict file, re-detection does not duplicate it,
-   closed when the file is gone). `nucleus vault-sync conflicts` lists them;
-   the weekly vault check lists the files as `sync_conflict`. Also reported:
-   a non-note conflict file, a copy over the size limit, a note that is
-   gone.
+1. **Contained.** The copies share a run of whole lines (the merge point,
+   below); when every paragraph the copy adds after it is also in what the
+   note adds (as many times), the note already holds the copy: kept. The
+   reverse writes the copy. This covers the same text, an extension, and a
+   note the resolver already merged the copy into, so a **second pass over
+   a copy is a no-op** (a pass killed between the write and the move, a
+   move that failed, two passes before the lock existed).
+2. **The base.** The newest committed version of the note (last 50 commits)
+   that **either** copy starts with, at a line boundary, must be a start of
+   **both**. If only one copy still starts with it, the other changed or
+   removed text the history had → reported. This is what stops the review's
+   H2 case (an old title-only commit being a start of both while the newer
+   paragraph was edited on one side). It also reports "the primary appended
+   and committed, the laptop appended offline before that commit": the
+   resolver cannot tell that from an edit, so the operator merges it.
+3. **The merge point** is the longest run of whole lines both copies start
+   with: at least the base, plus any text both received after the last
+   commit, which is kept once (review H1: several appends an hour against
+   an hourly history; a newer commit that caught a truncated note). It must
+   fall between paragraphs (after a blank line, or before a heading on both
+   sides); inside a paragraph → reported.
+4. **No overlap.** A line of one addition that equals, or is the start of, a
+   line of the other (`paragraph A` / `paragraph A edited`), or first lines
+   that start with the same two words (`ship on monday` / `ship on
+   thursday`), is read as two versions of one paragraph → reported. HTML
+   comments (the brain-dump separators) and lines without words are not
+   compared.
+5. Otherwise the note becomes the shared text plus both additions in time
+   order: by their `## HH:MM` headings when every added block has one, else
+   the addition of the copy changed earlier (modification times) first.
+
+Anything else is reported: an open row in `memory/vault_sync.db`
+`conflicts` (one per conflict file, re-detection does not duplicate it,
+closed when the file is gone). `nucleus vault-sync conflicts` lists them;
+the weekly vault check lists the files as `sync_conflict`. Also reported: a
+non-note conflict file, a copy over the size limit, a note that is gone, no
+earlier version in the history.
 
 A merge rewrites the note through a temporary file in its folder and a
 rename, only when the note is still the file that was read (device, inode,
-size, nanosecond mtime; otherwise the next pass retries). Each resolved
-conflict copy is moved out of the vault to
-`memory/vault_sync/resolved/<time>/<path>` (never deleted) and recorded in
-`resolutions`; Syncthing propagates the removal. A conflict copy of a note
-whose content the credential detector flags is neither merged nor listed
-(counted only). `vault_sync.db` has one writer, this module.
+size, nanosecond mtime and ctime), checked when it is opened and again right
+before the rename; otherwise the next pass retries. Each resolved conflict
+copy is then moved out of the vault to
+`memory/vault_sync/resolved/<time>/<path>` (never deleted; across file
+systems the copy and its folder are fsynced before the source is removed)
+and recorded in `resolutions`; Syncthing propagates the removal. A conflict
+whose handling fails (an IO error, the database) is logged and counted
+(`failed`) and the pass goes on with the others; its row is not closed. A
+conflict where the note or the copy is a credential note (by the note's
+path or either one's content) is neither merged nor listed (counted only);
+the vault check makes the same decision and never names such a note.
+`vault_sync.db` has one writer, this module.
+
+**Limits.** The merge never rewrites or drops a line, so a deliberate
+deletion is not kept when the other copy still has the text: one machine
+removes the last paragraph while the other leaves the note unchanged → the
+longer copy wins, silently (the history has both). Without the true common
+ancestor (text written after the last commit and changed on one side
+before the split) the overlap rule is a heuristic: a rewrite that changes a
+paragraph's first words entirely, on a note whose last commit predates the
+paragraph, can still be merged as two appends (both versions kept, nothing
+lost). The window is at most one history interval.
 
 **ADR-046 (integration, 2026-11-11):** `needs_you::sources::VaultConflicts`
 lists every open row of `conflicts` as a `vault conflict` item with a
@@ -405,22 +467,33 @@ note's path and the reason stay out of the line and the daily message.
 
 ### Credential notes and `.stignore`
 
-`nucleus vault-sync stignore` (and `run`, at start and at every
-`history_cron` match, on every node) writes a block between
-`// BEGIN nucleus vault-sync` and `// END nucleus vault-sync` in the vault's
-`.stignore`; the operator's other lines are kept, unbalanced markers are
-refused, a non-regular `.stignore` is refused. The block holds the ADR-035
-credential name floor as `(?i)` patterns (without the dot-entry rule:
-`.obsidian/` syncs) and every note the content detector (plus
+`nucleus vault-sync stignore` (and `run`, at start and at every poll, on
+every node) writes a block between `// BEGIN nucleus vault-sync` and
+`// END nucleus vault-sync` in the vault's `.stignore`; the operator's other
+lines are kept, unbalanced markers are refused, a non-regular `.stignore` is
+refused, and the file is written only when the block changed. The block
+holds the ADR-035 credential name floor as `(?i)` patterns (without the
+dot-entry rule: `.obsidian/` syncs); every file or folder whose name the
+floor matches only once folded (full-width letters, an invisible character
+inside the word: `ｐａｓｓｗｏｒｄｓ.md`, `pass<U+200B>words.md`), as an escaped
+rooted path, since neither Syncthing nor git folds names (any non-ASCII
+excluded name is listed); and every note the content detector (plus
 `[vault_search] credential_content_regex`) flags, as an escaped rooted path.
 `[vault_search] exclude` (attachments) is a search setting and is not
-copied.
+copied. `run` keeps a `stignore::Collector` that remembers each note's
+identity and verdict, so a refresh at every poll reads only the notes that
+changed.
 
 **Limits:** the name floor stops a credential-named note before it ever
-syncs. A note that becomes a credential note by its content is synced as
-soon as it is written, before the next refresh; the refresh then stops
-further changes from leaving this machine, but peers keep the copy they
-have. Files under `.obsidian/` are not scanned.
+syncs. A note that becomes a credential note by its content, a credential
+note renamed or moved (its rooted path no longer matches), and a new note a
+credential is pasted into are listed at the next poll (`poll_secs`, 5 s);
+Syncthing may send the file in that window (its watcher waits about 10 s,
+so usually it does not), and peers keep a copy they already have. During
+the gate itself the block is not refreshed. To close the window entirely,
+keep credential notes in a folder the floor names (`Credentials/`,
+`Senhas/`): the floor's pattern covers every file in it, whatever its name
+or content. Files under `.obsidian/` are not scanned.
 
 ### Vault history (primary)
 
@@ -430,12 +503,34 @@ commits now. The repository is `history_git_dir` (default
 `memory/vault_history.git`, refused inside the vault) with the vault as its
 work tree. git is resolved from `git_bin` and pinned by SHA-256 for the run
 (`work::tools::Pin`), and runs with a cleared environment, no global or
-system config, hooks off, no prompt, a code-owned identity. Before every
-commit `info/exclude` is rewritten: Syncthing's own files, conflict copies,
-the credential floor and the content-flagged notes; a tracked note that
-became a credential note is removed from the index (its earlier commits
-still hold it: purge with `git filter-repo` if that matters). The schedule
+system config, hooks off, no prompt, a code-owned identity, and
+`GIT_LITERAL_PATHSPECS=1` (a note path with `*`, `[` or a leading `:` is a
+path). The git directory is checked against the canonical vault after its
+own existing part is canonicalized, so a path through a symlink into the
+vault is refused. Before every commit `info/exclude` is rewritten:
+Syncthing's own files, conflict copies, the credential floor, the folded
+credential names and the content-flagged notes. A tracked note that became
+a credential note is removed from the index **before** `git add -A`, so its
+new content is never written as an object (the first build added first and
+left an unreachable blob with the secret until a gc). The schedule
 watermark is `vault-sync.history` in chore_state.
+
+**Purge.** `nucleus vault-sync history-purge [--path <rel>]...` (primary,
+operator) removes credential content that reached the repository anyway: a
+version committed before the note was flagged, a folded name committed by
+the first build, or a file or folder the operator names. It rewrites every
+commit (plumbing only: `ls-tree`, a temporary index, `write-tree`,
+`commit-tree` with the original dates and messages) without the files the
+floor names (folded), the notes and names the current `.stignore` list has,
+any Markdown version whose content the detector flags, and the given paths;
+moves the branch; resets the index; then `reflog expire --expire=now` and
+`gc --prune=now` drop every unreachable object. Commit IDs change; the
+`.obsidian/` folder and every other file keep their history. Run it with
+the monitor stopped (it does not take the commit's lock); the commit right
+after works on the rewritten history. Remaining race: a credential pasted
+between the `.stignore` collect and `git add` (milliseconds) is committed;
+the next commit removes it from the index and `history-purge` removes it
+from the history.
 
 Restore: `git --git-dir memory/vault_history.git --work-tree <vault> log --
 <path>`, then `checkout <commit> -- <path>` (for a deleted note, the commit
@@ -444,25 +539,41 @@ before the deletion).
 ### Tests
 
 A fake Syncthing REST API (axum on 127.0.0.1, the same routes and JSON
-shapes, the API key checked) and temporary vaults and workspaces; no
-Syncthing, no real vault, no `memory/*.db`. Covered: loopback-only URL and
-key refusal; device ID matching; the gate syncing with the primary first,
-falling back to the next peer in order, timing out to the local copy with
-no peer, with a stuck peer and with the API down; the monitor going local
-on a disconnect and reporting a reconnect, after which the gate runs again;
-the read guard waiting, failing, going ahead and reporting the copy's age
-(also on the dashboard, with 503 during the gate); conflict-name parsing;
+shapes, the API key checked; `remoteState`, connection age and failing
+completion per device) and temporary vaults and workspaces; no Syncthing,
+no real vault, no `memory/*.db`. Covered: loopback-only URL and key
+refusal; no HTTP proxy from the environment; device ID matching; the gate
+syncing with the primary first, falling back to the next peer in order,
+skipping a peer whose completion fails or that does not share the folder,
+not synced right after the connection came up or before the peer's
+configuration arrived, not held back by the peer's own completion, timing
+out to the local copy with no peer, with a stuck peer and with the API
+down; the monitor going local on a disconnect and reporting a reconnect,
+going local when connected but out of sync past the timeout without
+re-running the gate for the same peer; the read guard waiting, failing,
+going ahead and reporting the copy's age (also on the dashboard, with 503
+during the gate and a generic 503 on a bad config); conflict-name parsing;
 two daily appends merged in time order; untimed appends in modification
-order; the newest common history version chosen; same-paragraph edits and
-diverging copies without history reported; a resolver pass merging,
+order; text shared after the last commit kept once (H1, also with a
+truncated newer commit); an edit with a realistic history (title-only
+commit, timed block, two edits of one paragraph) reported, never merged
+(H2); a second decision over a merged copy keeping the note; repeated
+separator comments not read as an edit; a resolver pass merging,
 reporting, skipping a credential copy, moving the copy out, not duplicating
-rows and closing a row when the file is gone; the `.stignore` block (floor,
-content-flagged notes, escaping, operator lines kept, idempotent, symlink
+rows and closing a row when the file is gone; a failing move not stopping
+the other conflict and the next pass only moving the contained copy; two
+concurrent passes merging once; the lock; the `.stignore` block (floor,
+folded names, content-flagged notes, a renamed and a new credential note at
+the next collect, escaping, operator lines kept, idempotent, symlink
 refused); the history committing a change and a deletion restorably,
 keeping out credentials, Syncthing files and conflict copies, dropping a
-note that became a credential note, and its schedule; the vault check's
-`sync_conflict` finding and count; command authorization. The dashboard's
-web tests were updated for the new count but not run here (no
+note that became a credential note without writing its content as an
+object, purging credential content from every commit and the object store
+while keeping the rest, literal pathspecs, a git dir through a symlink
+refused, and its schedule; the vault check's `sync_conflict` finding and
+count, a clean copy of a credential note not listed, an unreadable copy
+listed, a copy under a search exclude listed; command authorization. The
+dashboard's web tests were updated for the new count but not run here (no
 `node_modules` in this worktree).
 
 ### Open
@@ -475,3 +586,9 @@ web tests were updated for the new count but not run here (no
   installs every template it finds; add one with the Syncthing set-up).
 - Session file tools and the TypeScript brain-dump writer do not pass the
   read guard.
+- Review fixes (2026-11-11, review of f2e9b42): H1, H2, M1–M6 and L1–L11
+  are addressed above (L1 documented as a limit, L11's per-request config
+  parse kept). Not verified against a real Syncthing: the `remoteState`
+  values and `startedAt` follow its REST documentation; the settle time is
+  a heuristic for "the peer's index has arrived" (a `RemoteIndexUpdated`
+  event would be exact but needs the event API).

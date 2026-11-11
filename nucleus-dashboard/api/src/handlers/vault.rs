@@ -308,7 +308,15 @@ async fn sync_guard(
     next: axum::middleware::Next,
 ) -> Response {
     match nucleus_core::vault::sync::state::read_guard(&s.workspace_root, false).await {
-        Err(e) => VaultError::Unavailable(format!("{e:#}")).into_response(),
+        Err(e) => match e.downcast_ref::<nucleus_core::vault::sync::state::GateRunning>() {
+            Some(g) => VaultError::Unavailable(g.0.clone()).into_response(),
+            // A configuration error names files on this machine: logged,
+            // not sent.
+            None => {
+                tracing::error!("vault sync read guard: {e:#}");
+                VaultError::Unavailable("vault sync: the sync configuration cannot be read".into()).into_response()
+            }
+        },
         Ok(None) => next.run(req).await,
         Ok(Some(notice)) => {
             let mut r = next.run(req).await;
@@ -800,6 +808,13 @@ mod tests {
         assert!(body.contains("rocket engine hub"));
         let age = headers.get(VAULT_COPY_HEADER).unwrap().to_str().unwrap();
         assert!(age.contains("last synced 1 d 2 h ago with primary"), "{age}");
+
+        // Review L11: a configuration error is a generic 503, without the
+        // file's path.
+        write(&ws, "nucleus.toml", "[vault_sync]\nenabled = \"yes\"\n");
+        let (status, _, body) = get_raw(&app, "/file?path=3-Projects/Alpha/index.md").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("cannot be read") && !body.contains("nucleus.toml"), "{body}");
     }
 
     /// H1: excluded notes cannot be opened or listed; paths are relative.
