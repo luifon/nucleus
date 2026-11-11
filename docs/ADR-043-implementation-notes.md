@@ -414,6 +414,64 @@ has that shape, else the first verified build's. A replaced certificate with
 the same common name fails until the pin is removed. Not exercised against
 the real signing identity or Full Disk Access (by instruction).
 
+## Linux (ADR-047 nodes)
+
+The macOS parts are in `chores/generations/src/deps/macos.rs`, built only on
+macOS: `Codesign`, `LaunchdServices` and the boot time from `kern.boottime`.
+`deps::signature_verifier`, `deps::job_services` and `deps::boot_id` choose
+the implementation per operating system. macOS behaviour is unchanged.
+
+On Linux:
+
+- **No code signing.** `[generations] verify_signature = true` selects
+  `GenerationHash`: a file passes when its SHA-256 is the recorded hash of a
+  stored generation. It runs where `Codesign` runs: on the copy that is
+  renamed over the installed binary and on a rollback target, both made
+  from a stored generation, so a changed copy or a file that never was a
+  generation is refused. `tools/build.sh` skips the identity check and the
+  signing on Linux, prints the build's hash instead of a signature, fails
+  when the installed file does not have the build's hash after the install,
+  and skips the launchd job check.
+- **systemd user units.** `[generations] restart_services = true` selects
+  `SystemdServices` (`deps/systemd.rs`). A Nucleus job is a unit
+  `<name>.service` in `$XDG_CONFIG_HOME/systemd/user` (default
+  `~/.config/systemd/user`) whose template `tools/systemd/<name>.service.example`
+  exists. What it runs and its state come from `systemctl --user show`
+  (drop-ins included). Resident means not `Type=oneshot` and a `Restart=`
+  other than `no`; the install restarts the resident units that run the
+  installed binary (`systemctl --user restart`). A restore stops every
+  running Nucleus job except the supervisor's, a job with a `<name>.timer`
+  together with its timer, and starts them again (a timer job through its
+  timer only).
+- **The window's service check** reads the same fields as on macOS. `pid` is
+  `MainPID`; `last_exit` is `ExecMainStatus` after a normal exit and -1 after
+  a signal. The counter differs: for a resident unit it is `NRestarts` (the
+  automatic restarts; a manual restart sets it to 0), for any other unit it
+  is `ExecMainStartTimestampMonotonic`, which grows with every start. The
+  check uses the counter only to see a start since the baseline (any unit)
+  and two or more restarts (a resident unit), so both serve. One difference
+  remains: systemd resets `ExecMainStatus` when it restarts a resident unit,
+  so a single crash followed by an automatic restart passes on Linux, where
+  launchd reports the crash's exit code; two restarts fail on both.
+- **Boot identity** is `/proc/sys/kernel/random/boot_id`. The boot time in
+  `/proc/stat` (`btime`) was not used: the kernel computes it from the clock
+  at every read, so a clock correction would change it and the window would
+  treat it as a reboot and count every earlier run.
+- **Supervisor job:** `tools/systemd/nucleus-generations-supervisor.service.example`
+  and `.timer.example` (every minute and one minute after boot), the
+  counterpart of the launchd plist. `TimeoutStartSec=infinity` and
+  `KillMode=process`, so systemd neither stops a supervisor during its window
+  nor kills one the install started.
+- **Reserve files** are allocated with `posix_fallocate` instead of written
+  zeros.
+
+Tests: `deps::systemd` (show parsing, the window state of a unit, health and
+restart, stop and start with timers, against a fake `systemctl`; they run on
+macOS as well), `deps` (boot identifier file, the boot identifier of the
+running machine, `GenerationHash`, and on Linux that the verifier is the
+hash check), and `tools/tests/test-build.sh` (the Linux path with a fake
+`uname`). Not run against a real systemd user manager.
+
 ## Tests
 
 - `chores/generations` unit tests (27): the earlier ones, plus bounded output

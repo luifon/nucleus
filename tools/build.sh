@@ -31,6 +31,13 @@
 # file through its hard link to deps/nucleus-<hash>. Running processes of the
 # old binary keep the file they have open.
 #
+# Linux (ADR-047 nodes): there is no code signing and no Full Disk Access
+# grant. The script skips the identity check and the signing, and the
+# generations install checks the build by its SHA-256 instead (the copy moved
+# into place must be a stored generation's binary). After the install the
+# installed file must have the hash of the copy. The launchd job check is
+# skipped; the install's check window reads the systemd units.
+#
 # Job check: after the install, `tools/launchd/check.sh --since <build start>
 # --repair --start` checks the launchd jobs (tools/launchd/README.md). A failed
 # job check makes this script exit non-zero; the new binary stays installed.
@@ -55,10 +62,21 @@ IDENTIFIER="${NUCLEUS_CODESIGN_ID:-dev.nucleus}"
 BIN="target/release/nucleus"
 BUILT="target/install-build/nucleus"
 JOB_CHECK="$REPO/tools/launchd/check.sh"
+OS="$(uname -s)"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
 
 verify() {
   local path="${1:-$BIN}"
   [ -f "$path" ] || { echo "✖ $path not built" >&2; return 1; }
+  if [ "$OS" = Linux ]; then
+    [ -x "$path" ] || { echo "✖ $path is not executable" >&2; return 1; }
+    echo "✓ $path (Linux: no code signing; sha256 $(sha256_of "$path"))"
+    return 0
+  fi
   if ! codesign --verify --strict "$path" 2>/dev/null; then
     echo "✖ $path fails signature verification" >&2; return 1
   fi
@@ -126,7 +144,7 @@ fi
 # No -v: a self-signed certificate is untrusted by design and never appears in
 # the "valid identities" list. Trust is irrelevant here — the privacy grant
 # matches on the leaf certificate hash, not on a trust chain.
-if ! security find-identity -p codesigning | grep -qF "$CN"; then
+if [ "$OS" != Linux ] && ! security find-identity -p codesigning | grep -qF "$CN"; then
   echo "✖ no code-signing identity '$CN' in the keychain." >&2
   echo "  Run ./tools/codesign/create-identity.sh first (ADR-030)." >&2
   exit 1
@@ -149,8 +167,11 @@ cp "$BUILT" "$NEW"
 chmod 755 "$NEW"
 
 # --force because the linker already ad-hoc signed it; we replace that.
-codesign --force --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
+if [ "$OS" != Linux ]; then
+  codesign --force --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
+fi
 verify "$NEW"
+NEW_SHA="$(sha256_of "$NEW")"
 
 # ADR-043: the new build becomes a generation and is moved into place by the
 # install, which also opens the check window.
@@ -170,6 +191,12 @@ if ! "$NEW" generations install --binary "$REPO/$NEW" --root "$REPO" --built-at 
   exit 1
 fi
 verify "$BIN"
+if [ "$OS" = Linux ] && [ "$(sha256_of "$BIN")" != "$NEW_SHA" ]; then
+  # A build identical to the installed generation is reported unchanged and
+  # has the same hash; any other hash is not this build.
+  echo "✖ $BIN does not have the hash of the new build ($NEW_SHA)" >&2
+  exit 1
+fi
 
 # target/release/ holds only the installed binary.
 removed="$(find target/release -mindepth 1 -maxdepth 1 ! -name nucleus -print | sort)"
@@ -183,6 +210,11 @@ fi
 
 if [ "$JOB_CHECK_ON" = 0 ]; then
   echo "job check skipped (--no-job-check)"
+  exit 0
+fi
+
+if [ "$OS" = Linux ]; then
+  echo "job check skipped on Linux: tools/launchd/check.sh checks launchd jobs; the check window reads the systemd units"
   exit 0
 fi
 

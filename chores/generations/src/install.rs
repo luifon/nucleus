@@ -413,7 +413,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         return Err(e.context(format!(
             "generation {n} is installed but the install did not finish; the window supervisor completes it from the journal{}",
             match started {
-                Some(Err(se)) => format!(" (starting it failed: {se:#}; the generations-supervisor launchd job starts it within a minute)"),
+                Some(Err(se)) => format!(" (starting it failed: {se:#}; {} starts it within a minute)", crate::deps::SUPERVISOR_JOB),
                 _ => String::new(),
             }
         )));

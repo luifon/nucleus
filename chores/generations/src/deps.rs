@@ -1,12 +1,23 @@
 //! Effects outside the generations directory, behind traits so the install,
 //! window and rollback logic run in tests against a temporary root with no
-//! code signing, no launchd and no messages.
+//! code signing, no service manager and no messages.
 //!
-//! Production implementations: [`Codesign`] (ADR-030's check, by the
-//! designated requirement), [`LaunchdServices`] (stop, start, restart and
-//! health of the launchd jobs), [`ChannelAlerter`] (WhatsApp DM through the
-//! outbound queue, ntfy) and [`DetachedLauncher`] (the window supervisor as
-//! its own session).
+//! Production implementations, chosen per operating system by
+//! [`signature_verifier`], [`job_services`] and [`boot_id`]:
+//!
+//! - macOS: [`macos::Codesign`] (ADR-030's check, by the designated
+//!   requirement), [`macos::LaunchdServices`] (stop, start, restart and
+//!   health of the launchd jobs) and the boot time from `kern.boottime`.
+//! - Linux (ADR-047 nodes): no code signing, so [`GenerationHash`] checks
+//!   that a file is a stored generation's binary by its SHA-256;
+//!   [`systemd::SystemdServices`] manages the systemd user units; the boot is
+//!   identified by `/proc/sys/kernel/random/boot_id`.
+//! - Both: [`ChannelAlerter`] (WhatsApp DM through the outbound queue, ntfy)
+//!   and [`DetachedLauncher`] (the window supervisor as its own session).
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod systemd;
 
 use crate::store::{self, Layout};
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,21 +28,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub trait Verifier: Send + Sync {
-    /// Ok when `path` carries the signature its Full Disk Access grant
-    /// is tied to.
+    /// Ok when `path` may be moved into place: on macOS it carries the
+    /// signature its Full Disk Access grant is tied to; on Linux it is a
+    /// stored generation's binary, by hash.
     fn verify(&self, path: &Path) -> Result<()>;
 }
 
-/// One launchd job that runs the binary, as `launchctl print` shows it.
+/// One job that runs the binary, as `launchctl print` (macOS) or
+/// `systemctl --user show` (Linux) shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceState {
     pub label: String,
-    /// KeepAlive: a process should always run.
+    /// A process should always run: launchd's KeepAlive, or a systemd
+    /// service that is not `Type=oneshot` and has a `Restart=` policy.
     pub resident: bool,
     pub loaded: bool,
     pub pid: Option<i64>,
-    /// How many times launchd started it.
+    /// A counter that grows with every start since the boot. launchd: how
+    /// many times it started the job. systemd, resident unit: `NRestarts`,
+    /// the automatic restarts (a manual restart sets it to 0). systemd, other
+    /// unit: `ExecMainStartTimestampMonotonic`, the microseconds since boot
+    /// of its last start, which grows with every start. The window compares
+    /// it with its baseline only within one boot ([`Services::boot_id`]).
     pub runs: u64,
     /// The exit status of its last run, when it has exited at least once.
     pub last_exit: Option<i64>,
@@ -62,25 +81,86 @@ pub trait Services: Send + Sync {
     /// The state of every job that runs `installed_bin`.
     fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>>;
 
-    /// Identifies the current boot of the machine; launchd's run counters
-    /// start again at every boot (review M1).
+    /// Identifies the current boot of the machine; the run counters start
+    /// again at every boot (review M1).
     fn boot_id(&self) -> Result<String> {
-        boot_time()
+        boot_id()
     }
 }
 
-/// The time of the last boot (`kern.boottime`), as text.
-pub fn boot_time() -> Result<String> {
-    let mut tv: libc::timeval = libc::timeval { tv_sec: 0, tv_usec: 0 };
-    let mut len = std::mem::size_of::<libc::timeval>();
-    let name = std::ffi::CString::new("kern.boottime")?;
-    // SAFETY: sysctlbyname fills `tv` (its size is passed in `len`).
-    let rc = unsafe { libc::sysctlbyname(name.as_ptr(), &mut tv as *mut _ as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error()).context("sysctl kern.boottime");
-    }
-    Ok(format!("{}.{:06}", tv.tv_sec, tv.tv_usec))
+/// Identifies the current boot: `kern.boottime` on macOS.
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Result<String> {
+    macos::boot_time()
 }
+
+/// The kernel's random identifier of the current boot.
+pub const LINUX_BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+/// Identifies the current boot: the kernel's boot identifier on Linux. The
+/// boot time that `/proc/stat` shows (`btime`) is computed from the clock at
+/// every read and moves when the clock is corrected; a change there would
+/// look like a reboot and count every earlier run against the window.
+#[cfg(target_os = "linux")]
+pub fn boot_id() -> Result<String> {
+    read_boot_id(Path::new(LINUX_BOOT_ID))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn boot_id() -> Result<String> {
+    bail!("this operating system has no boot identifier the window supervisor can read")
+}
+
+/// The boot identifier in `path` (one line, a UUID on Linux).
+pub fn read_boot_id(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let id = text.trim();
+    if id.is_empty() {
+        bail!("{} is empty", path.display());
+    }
+    Ok(id.to_string())
+}
+
+/// The check that runs before a file is moved over the installed binary
+/// (`[generations] verify_signature = true`): the code signature on macOS,
+/// the generation hash on Linux.
+#[cfg(target_os = "macos")]
+pub fn signature_verifier(l: &Layout) -> Box<dyn Verifier> {
+    Box::new(macos::Codesign::from_env(l))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn signature_verifier(l: &Layout) -> Box<dyn Verifier> {
+    Box::new(GenerationHash { layout: l.clone() })
+}
+
+/// The service manager of the jobs that run the binary
+/// (`[generations] restart_services = true`): launchd on macOS, systemd user
+/// units on Linux.
+#[cfg(target_os = "macos")]
+pub fn job_services(root: &Path, stop_timeout: Duration) -> Result<Box<dyn Services>> {
+    Ok(Box::new(macos::LaunchdServices::from_env(root, stop_timeout)?))
+}
+
+#[cfg(target_os = "linux")]
+pub fn job_services(root: &Path, stop_timeout: Duration) -> Result<Box<dyn Services>> {
+    Ok(Box::new(systemd::SystemdServices::from_env(root, stop_timeout)?))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn job_services(_root: &Path, _stop_timeout: Duration) -> Result<Box<dyn Services>> {
+    bail!("[generations] restart_services = true needs launchd (macOS) or systemd (Linux); set it to false here")
+}
+
+/// The job that starts the window supervisor every minute, for messages.
+#[cfg(target_os = "macos")]
+pub const SUPERVISOR_JOB: &str = "the generations-supervisor launchd job";
+#[cfg(not(target_os = "macos"))]
+pub const SUPERVISOR_JOB: &str = "the nucleus-generations-supervisor systemd timer";
+
+/// Jobs never stopped by a restore: the proxy (it runs no Nucleus code) and
+/// the window supervisor's own job.
+pub const NOT_WRITERS: &[&str] = &["caddy", "generations-supervisor"];
 
 pub trait Alerter: Send + Sync {
     /// Deliver `text`. `key` is unique per event, so a supervisor restarted
@@ -218,112 +298,24 @@ pub fn last_chars(s: &str, n: usize) -> String {
     if count <= n { s.to_string() } else { s.chars().skip(count - n).collect() }
 }
 
-// ── code signing ───────────────────────────────────────────────────────────
-
-/// `codesign --verify --strict` plus the designated requirement that the
-/// Full Disk Access grant is tied to (ADR-030): the code identifier and the
-/// hash of the leaf certificate, not only the certificate's common name
-/// (review M8).
-///
-/// The expected requirement is `NUCLEUS_CODESIGN_REQUIREMENT` when set,
-/// else the one pinned in `<dir>/signing.json`. The first verification pins
-/// the requirement of the installed binary (the one the grant was given
-/// to) when it has the expected identifier and a certificate leaf hash, else
-/// the requirement of the first verified build.
-pub struct Codesign {
-    pub authority: String,
-    pub identifier: String,
-    pub requirement: Option<String>,
-    pub pin: PathBuf,
-    pub installed: PathBuf,
+/// The Linux check (no code signing, ADR-047 §4): the file's SHA-256 is the
+/// recorded hash of a generation in the generations directory. The callers
+/// verify the copy that is about to be renamed over the installed binary and
+/// a rollback target, both made from a stored generation, so a file changed
+/// after it was stored, or a file that never was a generation, is refused.
+pub struct GenerationHash {
+    pub layout: Layout,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SigningPin {
-    pub format: u32,
-    pub requirement: String,
-    pub pinned_at: String,
-    pub from: String,
-}
-
-impl Codesign {
-    pub fn from_env(l: &Layout) -> Self {
-        Self {
-            authority: std::env::var("NUCLEUS_CODESIGN_CN").unwrap_or_else(|_| "Nucleus Code Signing".to_string()),
-            identifier: std::env::var("NUCLEUS_CODESIGN_ID").unwrap_or_else(|_| "dev.nucleus".to_string()),
-            requirement: std::env::var("NUCLEUS_CODESIGN_REQUIREMENT").ok().filter(|r| !r.trim().is_empty()),
-            pin: l.signing_pin(),
-            installed: l.installed_bin(),
-        }
-    }
-
-    fn expected(&self, candidate_dr: &str) -> Result<String> {
-        if let Some(r) = &self.requirement {
-            return Ok(r.clone());
-        }
-        if let Some(p) = store::read_json::<SigningPin>(&self.pin)? {
-            return Ok(p.requirement);
-        }
-        let (requirement, from) = match designated_requirement(&self.installed) {
-            Ok(dr) if check_requirement_shape(&dr, &self.identifier).is_ok() => (dr, self.installed.display().to_string()),
-            _ => (candidate_dr.to_string(), "the first verified build".to_string()),
-        };
-        store::write_json(&self.pin, &SigningPin { format: store::FORMAT, requirement: requirement.clone(), pinned_at: store::now(), from })?;
-        Ok(requirement)
-    }
-}
-
-/// The designated requirement of a signed file (`codesign -d -r-`).
-pub fn designated_requirement(path: &Path) -> Result<String> {
-    let out = Command::new("codesign").args(["-d", "-r-"]).arg(path).output()?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    parse_designated(&text).ok_or_else(|| anyhow!("{} has no designated requirement", path.display()))
-}
-
-pub fn parse_designated(text: &str) -> Option<String> {
-    text.lines().find_map(|l| l.trim().strip_prefix("designated => ")).map(|s| s.trim().to_string())
-}
-
-/// A requirement the grant can rely on names the code identifier and the
-/// leaf certificate's hash.
-pub fn check_requirement_shape(dr: &str, identifier: &str) -> Result<()> {
-    if !dr.contains(&format!("identifier \"{identifier}\"")) && !dr.contains(&format!("identifier {identifier} ")) {
-        bail!("the designated requirement `{dr}` does not name the code identifier {identifier:?}");
-    }
-    if !dr.contains("certificate leaf = H\"") {
-        bail!("the designated requirement `{dr}` does not pin the leaf certificate hash");
-    }
-    Ok(())
-}
-
-/// `codesign --verify --strict -R=<requirement>`.
-pub fn verify_requirement(path: &Path, requirement: &str) -> Result<()> {
-    let out = Command::new("codesign").args(["--verify", "--strict"]).arg(format!("-R={requirement}")).arg(path).output()?;
-    if !out.status.success() {
-        bail!(
-            "{} does not satisfy the requirement its Full Disk Access grant is tied to ({requirement}): {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-impl Verifier for Codesign {
+impl Verifier for GenerationHash {
     fn verify(&self, path: &Path) -> Result<()> {
-        let ok = Command::new("codesign").args(["--verify", "--strict"]).arg(path).status()?.success();
-        if !ok {
-            bail!("{} fails signature verification", path.display());
+        let sha = store::sha256_file(path).with_context(|| format!("hashing {}", path.display()))?;
+        for n in self.layout.generations()? {
+            if store::load_record(&self.layout, n).is_ok_and(|r| r.sha256 == sha) {
+                return Ok(());
+            }
         }
-        let out = Command::new("codesign").arg("-dvvv").arg(path).output()?;
-        let text = String::from_utf8_lossy(&out.stderr);
-        let auth = text.lines().find_map(|l| l.strip_prefix("Authority=")).unwrap_or("adhoc");
-        if auth != self.authority {
-            bail!("{} is signed by '{auth}', expected '{}': its Full Disk Access grant does not apply", path.display(), self.authority);
-        }
-        let dr = designated_requirement(path)?;
-        check_requirement_shape(&dr, &self.identifier).with_context(|| format!("{}", path.display()))?;
-        verify_requirement(path, &self.expected(&dr)?)
+        bail!("{} matches the recorded hash of no stored generation (sha256 {sha})", path.display())
     }
 }
 
@@ -336,214 +328,6 @@ impl Verifier for NoVerify {
 }
 
 // ── services ───────────────────────────────────────────────────────────────
-
-/// The launchd jobs in `~/Library/LaunchAgents/<prefix>.*.plist` that have a
-/// template in `tools/launchd/` (Nucleus's own jobs, as
-/// `tools/launchd/check.sh` selects them).
-pub struct LaunchdServices {
-    pub agents_dir: PathBuf,
-    pub templates_dir: PathBuf,
-    pub prefix: String,
-    /// How long a stop waits for the jobs to unload.
-    pub stop_timeout: Duration,
-}
-
-/// Jobs never stopped by a restore: the proxy (it runs no Nucleus code) and
-/// the window supervisor's own job.
-const NOT_WRITERS: &[&str] = &["caddy", "generations-supervisor"];
-
-impl LaunchdServices {
-    pub fn from_env(root: &Path, stop_timeout: Duration) -> Result<Self> {
-        let home = std::env::var("HOME").context("HOME is not set")?;
-        Ok(Self {
-            agents_dir: Path::new(&home).join("Library/LaunchAgents"),
-            templates_dir: root.join("tools/launchd"),
-            prefix: std::env::var("NUCLEUS_LAUNCHD_PREFIX").unwrap_or_else(|_| "dev.nucleus".to_string()),
-            stop_timeout,
-        })
-    }
-
-    fn domain() -> String {
-        format!("gui/{}", unsafe { libc::getuid() })
-    }
-
-    /// (label, plist as JSON) of every Nucleus job.
-    fn jobs(&self) -> Result<Vec<(String, serde_json::Value)>> {
-        let mut out = Vec::new();
-        let entries = match std::fs::read_dir(&self.agents_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-            Err(e) => return Err(e.into()),
-        };
-        for e in entries {
-            let path = e?.path();
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let Some(service) = name.strip_prefix(&format!("{}.", self.prefix)).and_then(|n| n.strip_suffix(".plist")) else { continue };
-            if !self.templates_dir.join(format!("{service}.plist.example")).exists() {
-                continue;
-            }
-            let out_json = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&path).output()?;
-            if !out_json.status.success() {
-                bail!("{name}: plutil failed");
-            }
-            let v: serde_json::Value = serde_json::from_slice(&out_json.stdout).with_context(|| format!("{name}: not a plist"))?;
-            out.push((format!("{}.{service}", self.prefix), v));
-        }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
-    }
-
-    fn service_of<'a>(&self, label: &'a str) -> &'a str {
-        label.strip_prefix(&format!("{}.", self.prefix)).unwrap_or(label)
-    }
-
-    fn print(label: &str) -> Option<String> {
-        let out = Command::new("launchctl").args(["print", &format!("{}/{label}", Self::domain())]).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-}
-
-/// The program a job runs.
-fn program_of(plist: &serde_json::Value) -> Option<&str> {
-    plist
-        .get("ProgramArguments")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|p| p.as_str())
-        .or_else(|| plist.get("Program").and_then(|p| p.as_str()))
-}
-
-fn keeps_alive(plist: &serde_json::Value) -> bool {
-    match plist.get("KeepAlive") {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::Object(_)) => true,
-        _ => false,
-    }
-}
-
-/// From a plist converted to JSON: the label, when the job runs
-/// `installed_bin` with KeepAlive (a resident process of the old file). Jobs
-/// started by an interval run the file at the path anew on every run and
-/// are not restarted.
-pub fn resident_label(plist: &serde_json::Value, installed_bin: &Path) -> Option<String> {
-    let label = plist.get("Label")?.as_str()?;
-    if Path::new(program_of(plist)?) != installed_bin {
-        return None;
-    }
-    keeps_alive(plist).then(|| label.to_string())
-}
-
-/// The fields of `launchctl print <job>` the health check reads.
-pub fn parse_print(label: &str, resident: bool, text: &str) -> ServiceState {
-    let field = |k: &str| {
-        text.lines().find_map(|l| {
-            let l = l.trim();
-            l.strip_prefix(&format!("{k} = ")).map(|v| v.trim().to_string())
-        })
-    };
-    let pid = field("pid").and_then(|v| v.parse().ok());
-    let runs = field("runs").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let last_exit = field("last exit code").and_then(|v| {
-        if v.starts_with("(never exited)") {
-            None
-        } else {
-            v.split_whitespace().next().and_then(|n| n.parse().ok()).or(Some(-1))
-        }
-    });
-    ServiceState { label: label.to_string(), resident, loaded: true, pid, runs, last_exit }
-}
-
-impl Services for LaunchdServices {
-    fn restart(&self, installed_bin: &Path) -> Result<Vec<String>> {
-        let mut restarted = Vec::new();
-        let mut errors = Vec::new();
-        for (_, v) in self.jobs()? {
-            if let Some(label) = resident_label(&v, installed_bin) {
-                let target = format!("{}/{label}", Self::domain());
-                let ok = Command::new("launchctl").args(["kickstart", "-k", &target]).status().map(|s| s.success()).unwrap_or(false);
-                if ok { restarted.push(label) } else { errors.push(format!("{label}: kickstart -k failed")) }
-            }
-        }
-        if !errors.is_empty() {
-            bail!("restarted {:?}; failed: {}", restarted, errors.join("; "));
-        }
-        Ok(restarted)
-    }
-
-    fn writers(&self, _installed_bin: &Path) -> Result<Vec<String>> {
-        Ok(self
-            .jobs()?
-            .into_iter()
-            .map(|(label, _)| label)
-            .filter(|label| !NOT_WRITERS.contains(&self.service_of(label)) && Self::print(label).is_some())
-            .collect())
-    }
-
-    fn stop_writers(&self, labels: &[String]) -> Result<()> {
-        for label in labels {
-            if Self::print(label).is_none() {
-                continue;
-            }
-            let out = Command::new("launchctl").args(["bootout", &format!("{}/{label}", Self::domain())]).output()?;
-            if !out.status.success() && Self::print(label).is_some() {
-                bail!("launchctl bootout {label} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
-        }
-        let deadline = Instant::now() + self.stop_timeout;
-        loop {
-            let loaded: Vec<&String> = labels.iter().filter(|l| Self::print(l).is_some()).collect();
-            if loaded.is_empty() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                bail!("the jobs {:?} were still loaded after {}s", loaded, self.stop_timeout.as_secs());
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-
-    fn start_writers(&self, labels: &[String]) -> Result<Vec<String>> {
-        let mut started = Vec::new();
-        let mut errors = Vec::new();
-        for label in labels {
-            let plist = self.agents_dir.join(format!("{label}.plist"));
-            // The operator removed the job meanwhile: nothing to start.
-            if !plist.exists() {
-                eprintln!("{label}: its plist was removed; not started again");
-                continue;
-            }
-            if Self::print(label).is_some() {
-                started.push(label.clone());
-                continue;
-            }
-            let out = Command::new("launchctl").args(["bootstrap", &Self::domain()]).arg(&plist).output()?;
-            if out.status.success() || Self::print(label).is_some() {
-                started.push(label.clone());
-            } else {
-                errors.push(format!("{label}: {}", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-        }
-        if !errors.is_empty() {
-            bail!("started {:?}; failed: {}", started, errors.join("; "));
-        }
-        Ok(started)
-    }
-
-    fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>> {
-        let mut out = Vec::new();
-        for (label, v) in self.jobs()? {
-            if program_of(&v).map(Path::new) != Some(installed_bin) {
-                continue;
-            }
-            let resident = keeps_alive(&v);
-            out.push(match Self::print(&label) {
-                Some(text) => parse_print(&label, resident, &text),
-                None => ServiceState { label, resident, loaded: false, pid: None, runs: 0, last_exit: None },
-            });
-        }
-        Ok(out)
-    }
-}
 
 /// `[generations] restart_services = false`: no service is managed. A
 /// restore then stops no job; the gate and the writers lock still keep
@@ -649,8 +433,9 @@ where
 /// Starts `<bin> generations supervise --root <root> --dir <dir>` in its
 /// own session (setsid), with its output in `<dir>/supervisor.log`, so it
 /// outlives the shell that ran the install. The launchd job
-/// `tools/launchd/generations-supervisor.plist.example` starts the
-/// supervisor every minute as well, through the location file
+/// `tools/launchd/generations-supervisor.plist.example` (macOS) or the
+/// systemd timer `tools/systemd/nucleus-generations-supervisor.timer.example`
+/// (Linux) starts the supervisor every minute as well, through the location file
 /// (`memory/generations-location`), which resumes a window or a transaction
 /// after a reboot; a second supervisor exits at once (`supervisor.lock`).
 pub struct DetachedLauncher;
@@ -695,17 +480,6 @@ mod tests {
     }
 
     #[test]
-    fn only_resident_jobs_of_the_installed_binary_restart() {
-        let bin = Path::new("/w/target/release/nucleus");
-        let daemon = serde_json::json!({"Label": "p.discord", "ProgramArguments": ["/w/target/release/nucleus", "discord"], "KeepAlive": true});
-        let tick = serde_json::json!({"Label": "p.reminders-tick", "ProgramArguments": ["/w/target/release/nucleus", "reminders", "due"], "StartInterval": 60});
-        let other = serde_json::json!({"Label": "p.whatsapp", "ProgramArguments": ["/usr/bin/npm", "start"], "KeepAlive": {"SuccessfulExit": false}});
-        assert_eq!(resident_label(&daemon, bin).as_deref(), Some("p.discord"));
-        assert_eq!(resident_label(&tick, bin), None);
-        assert_eq!(resident_label(&other, bin), None);
-    }
-
-    #[test]
     fn a_hung_command_is_killed_at_the_deadline() {
         let t = tempfile::tempdir().unwrap();
         let s = script(t.path(), "hang.sh", "echo started\nsleep 30");
@@ -741,47 +515,65 @@ mod tests {
         assert!(!marker.exists(), "the descendant left behind by the check was killed with its group");
     }
 
-    #[test]
-    fn launchctl_print_fields_are_read() {
-        let text = "gui/501/p.discord = {\n\tstate = running\n\truns = 7\n\tpid = 4242\n\tlast exit code = 1\n}";
-        let s = parse_print("p.discord", true, text);
-        assert_eq!((s.pid, s.runs, s.last_exit), (Some(4242), 7, Some(1)));
-        let never = "\tstate = not running\n\truns = 0\n\tlast exit code = (never exited)\n";
-        let s = parse_print("p.tick", false, never);
-        assert_eq!((s.pid, s.runs, s.last_exit), (None, 0, None));
-    }
 
     #[test]
-    fn the_designated_requirement_must_pin_identifier_and_certificate() {
-        let good = "identifier \"dev.nucleus\" and anchor apple generic and certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"";
-        assert!(check_requirement_shape(good, "dev.nucleus").is_ok());
-        let other_id = good.replace("dev.nucleus", "dev.other");
-        assert!(check_requirement_shape(&other_id, "dev.nucleus").is_err(), "another code identifier");
-        let cn_only = "identifier \"dev.nucleus\" and certificate leaf[subject.CN] = \"Nucleus Code Signing\"";
-        assert!(check_requirement_shape(cn_only, "dev.nucleus").is_err(), "a common name is not a certificate identity");
-        assert_eq!(
-            parse_designated("Executable=/x\ndesignated => identifier \"a\" and certificate leaf = H\"ab\"\n").as_deref(),
-            Some("identifier \"a\" and certificate leaf = H\"ab\"")
-        );
-    }
-
-    #[test]
-    fn a_build_with_another_identifier_fails_the_pinned_requirement() {
-        // Review M8, with real codesign and ad-hoc signatures on copies of a
-        // system executable in a temporary directory: the requirement check
-        // tells two identifiers apart.
+    fn the_boot_identifier_is_read_from_its_file() {
         let t = tempfile::tempdir().unwrap();
-        let sign = |name: &str, id: &str| {
-            let p = t.path().join(name);
-            std::fs::copy("/usr/bin/true", &p).unwrap();
-            let ok = Command::new("codesign").args(["--force", "--sign", "-", "--identifier", id]).arg(&p).status().unwrap().success();
-            assert!(ok, "ad-hoc signing failed");
-            p
-        };
-        let a = sign("a", "dev.nucleus");
-        let b = sign("b", "dev.other");
-        assert!(verify_requirement(&a, "identifier \"dev.nucleus\"").is_ok());
-        let e = verify_requirement(&b, "identifier \"dev.nucleus\"").unwrap_err();
-        assert!(format!("{e:#}").contains("Full Disk Access"), "{e:#}");
+        let p = t.path().join("boot_id");
+        std::fs::write(&p, "1b4e28ba-2fa1-11d2-883f-0016d3cca427\n").unwrap();
+        assert_eq!(read_boot_id(&p).unwrap(), "1b4e28ba-2fa1-11d2-883f-0016d3cca427");
+        std::fs::write(&p, "\n").unwrap();
+        assert!(read_boot_id(&p).is_err(), "an empty file identifies no boot");
+        assert!(read_boot_id(&t.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn this_machine_has_a_boot_identifier() {
+        // macOS: kern.boottime; Linux: the kernel's boot_id. Two reads in one
+        // boot agree.
+        let a = boot_id().unwrap();
+        assert!(!a.is_empty());
+        assert_eq!(a, boot_id().unwrap());
+    }
+
+    #[test]
+    fn the_generation_hash_accepts_only_a_stored_generation() {
+        // The Linux check (no code signing): a file passes when its SHA-256
+        // is the recorded hash of a stored generation.
+        let t = tempfile::tempdir().unwrap();
+        let l = Layout::new(&t.path().join("root"), &t.path().join("gens"));
+        let bin = script(t.path(), "build", "echo build one");
+        let sha = store::sha256_file(&bin).unwrap();
+        std::fs::create_dir_all(l.gen_dir(1)).unwrap();
+        std::fs::copy(&bin, l.gen_bin(1)).unwrap();
+        let record = serde_json::json!({
+            "format": store::FORMAT, "number": 1, "version": "nucleus 0.0.0", "created_at": "2026-11-11T00:00:00Z",
+            "sha256": sha, "adopted": false
+        });
+        std::fs::write(l.gen_dir(1).join("generation.json"), record.to_string()).unwrap();
+        store::load_record(&l, 1).expect("the test record is a valid generation record");
+
+        let v = GenerationHash { layout: l.clone() };
+        let copy = t.path().join("copy");
+        std::fs::copy(&bin, &copy).unwrap();
+        v.verify(&copy).expect("a copy of generation 1 passes");
+        v.verify(&l.gen_bin(1)).expect("generation 1 itself passes");
+
+        let other = script(t.path(), "other", "echo another build");
+        let e = v.verify(&other).unwrap_err();
+        assert!(format!("{e:#}").contains("no stored generation"), "{e:#}");
+        std::fs::write(&copy, b"changed after it was stored").unwrap();
+        assert!(v.verify(&copy).is_err(), "a changed copy is refused");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_verifies_by_generation_hash() {
+        // No code signing outside macOS: the verifier is the generation hash.
+        let t = tempfile::tempdir().unwrap();
+        let l = Layout::new(t.path(), &t.path().join("gens"));
+        let e = signature_verifier(&l).verify(&script(t.path(), "x", "true")).unwrap_err();
+        assert!(format!("{e:#}").contains("no stored generation"), "{e:#}");
+        assert!(SUPERVISOR_JOB.contains("systemd"));
     }
 }

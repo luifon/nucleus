@@ -91,6 +91,13 @@ esac
 exit 0
 EOF
 
+  cat > "$b/uname" <<'EOF'
+#!/usr/bin/env bash
+# Fake uname: the operating system build.sh takes its path for.
+echo "uname $*" >> "$FAKE_LOG/uname.log"
+echo "${FAKE_UNAME:-Darwin}"
+EOF
+
   cat > "$b/codesign" <<'EOF'
 #!/usr/bin/env bash
 # Fake codesign. Signing appends "#signed:<CN>" to the file.
@@ -138,12 +145,14 @@ touch "$tdir/release/nucleus.d" "$tdir/release/.cargo-lock"
 # real one moves the build into place (ADR-043): copy to a temporary file in
 # target/release/, rename over target/release/nucleus.
 #   FAKE_GEN_INSTALL_EXIT=1   the install refuses the build
+#   FAKE_GEN_INSTALL_NOOP=1   the install succeeds and leaves the old binary
 cat > "$tdir/install-build/deps/nucleus-0123" <<SCRIPT
 #!/bin/sh
 # binary built at $$ $RANDOM
 if [ "\$1" = generations ] && [ "\$2" = install ]; then
   echo "nucleus \$*" >> "\$FAKE_LOG/generations.log"
   [ "\${FAKE_GEN_INSTALL_EXIT:-0}" = 0 ] || { echo "install refused" >&2; exit 1; }
+  [ "\${FAKE_GEN_INSTALL_NOOP:-0}" = 1 ] && exit 0
   bin=""; root=""; prev=""
   for a in "\$@"; do
     [ "\$prev" = --binary ] && bin="\$a"
@@ -201,7 +210,7 @@ job_set() {
 
 assert_sandboxed() {
   local script="$1" tool path
-  for tool in launchctl codesign security cargo; do
+  for tool in launchctl codesign security cargo uname; do
     path="$(PATH="$SANDBOX/bin:/usr/bin:/bin:/usr/sbin:/sbin" command -v "$tool")"
     case "$path" in
       "$SANDBOX"/*) ;;
@@ -233,6 +242,8 @@ run_script() {
     FAKE_SECURITY_NO_IDENTITY="${FAKE_SECURITY_NO_IDENTITY:-0}" \
     FAKE_CARGO_EXIT="${FAKE_CARGO_EXIT:-0}" \
     FAKE_GEN_INSTALL_EXIT="${FAKE_GEN_INSTALL_EXIT:-0}" \
+    FAKE_UNAME="${FAKE_UNAME:-Darwin}" \
+    FAKE_GEN_INSTALL_NOOP="${FAKE_GEN_INSTALL_NOOP:-0}" \
     bash "$script" "$@" 2>&1)"
   RC=$?
 }

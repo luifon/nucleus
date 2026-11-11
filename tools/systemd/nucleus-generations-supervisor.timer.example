@@ -1,0 +1,15 @@
+# Starts nucleus-generations-supervisor.service every minute and one minute
+# after boot (launchd's StartInterval=60 and RunAtLoad). While a supervisor
+# still runs, the timer does not start a second one. Render and enable steps
+# are in the header of nucleus-generations-supervisor.service.example.
+
+[Unit]
+Description=Start the Nucleus update window supervisor every minute (ADR-043)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

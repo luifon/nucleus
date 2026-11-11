@@ -195,4 +195,42 @@ FAKE_SECURITY_NO_IDENTITY=1 run_script "$BUILD"
 assert_eq "$RC" 1
 assert_eq "$(log_of cargo)" ""
 
+test_case "Linux: no identity check and no signing; the install moves the build into place"
+setup_sandbox
+seed_installed
+stub_check
+FAKE_UNAME=Linux FAKE_SECURITY_NO_IDENTITY=1 run_script "$BUILD"
+assert_eq "$RC" 0
+assert_eq "$(log_of security)" ""
+assert_eq "$(log_of codesign)" ""
+assert_contains "$(log_of generations)" "generations install --binary"
+assert_contains "$(cat "$REPO/target/release/nucleus")" "binary built at"
+assert_not_contains "$(cat "$REPO/target/release/nucleus")" "#signed:"
+assert_contains "$OUT" "Linux: no code signing; sha256"
+assert_contains "$OUT" "job check skipped on Linux"
+assert_eq "$(log_of check)" ""
+assert_eq "$(release_entries)" "nucleus"
+
+test_case "Linux: an installed file without the new build's hash fails"
+setup_sandbox
+seed_installed
+stub_check
+chmod 755 "$REPO/target/release/nucleus"
+FAKE_UNAME=Linux FAKE_GEN_INSTALL_NOOP=1 run_script "$BUILD" --no-job-check
+assert_eq "$RC" 1
+assert_contains "$OUT" "does not have the hash of the new build"
+
+test_case "Linux: --check needs an executable file, not a signature"
+setup_sandbox
+mkdir -p "$REPO/target/release"
+echo "unsigned" > "$REPO/target/release/nucleus"
+chmod 755 "$REPO/target/release/nucleus"
+FAKE_UNAME=Linux run_script "$BUILD" --check
+assert_eq "$RC" 0
+assert_contains "$OUT" "Linux: no code signing"
+chmod 644 "$REPO/target/release/nucleus"
+FAKE_UNAME=Linux run_script "$BUILD" --check
+assert_eq "$RC" 1
+assert_contains "$OUT" "is not executable"
+
 finish

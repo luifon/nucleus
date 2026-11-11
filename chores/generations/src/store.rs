@@ -281,8 +281,9 @@ pub fn read_versioned<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Optio
     if found != Some(PROTOCOL as u64) {
         let written = found.map(|p| format!("supervisor protocol {p}")).unwrap_or_else(|| "supervisor protocol 2 or earlier".into());
         bail!(
-            "{} was written under {written}; this build speaks protocol {PROTOCOL} and does not act on it. The binary that wrote it completes it: `<generations dir>/supervisor/nucleus generations supervise` (the generations-supervisor launchd job runs it)",
-            path.display()
+            "{} was written under {written}; this build speaks protocol {PROTOCOL} and does not act on it. The binary that wrote it completes it: `<generations dir>/supervisor/nucleus generations supervise` ({} runs it)",
+            path.display(),
+            crate::deps::SUPERVISOR_JOB
         );
     }
     Ok(Some(serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?))
@@ -671,7 +672,8 @@ fn reserve_file_for(l: &Layout, dev: u64, on: &Path) -> Result<PathBuf> {
     Ok(d.join(".generations-space-reserve"))
 }
 
-/// Allocate `bytes` for `path` (macOS `F_PREALLOCATE`, else written zeros),
+/// Allocate `bytes` for `path` (macOS `F_PREALLOCATE`, Linux
+/// `posix_fallocate`, else written zeros),
 /// synced.
 fn allocate(path: &Path, bytes: u64) -> Result<()> {
     let f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(path).with_context(|| format!("creating {}", path.display()))?;
@@ -687,6 +689,15 @@ fn allocate(path: &Path, bytes: u64) -> Result<()> {
         };
         // SAFETY: fcntl F_PREALLOCATE with a valid fstore_t on our descriptor.
         if bytes == 0 || unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut fst) } == 0 {
+            f.set_len(bytes)?;
+            done = true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: posix_fallocate on our own descriptor; it returns the
+        // error number instead of setting errno.
+        if bytes == 0 || unsafe { libc::posix_fallocate(f.as_raw_fd(), 0, bytes as libc::off_t) } == 0 {
             f.set_len(bytes)?;
             done = true;
         }
@@ -779,6 +790,15 @@ fn resize(path: &Path, from: u64, to: u64) -> Result<()> {
             };
             // SAFETY: fcntl F_PREALLOCATE with a valid fstore_t on our descriptor.
             if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut fst) } == 0 {
+                f.set_len(to)?;
+                done = true;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: posix_fallocate on our own descriptor; it returns the
+            // error number instead of setting errno.
+            if unsafe { libc::posix_fallocate(f.as_raw_fd(), from as libc::off_t, (to - from) as libc::off_t) } == 0 {
                 f.set_len(to)?;
                 done = true;
             }

@@ -6,7 +6,8 @@
 //!   `tools/build.sh`; see [`install`].
 //! - `nucleus generations supervise` — the window supervisor; see
 //!   [`supervisor`]. Started by the install from the rollback target's
-//!   binary, and every minute by the `generations-supervisor` launchd job.
+//!   binary, and every minute by the `generations-supervisor` launchd job
+//!   (macOS) or the `nucleus-generations-supervisor` systemd timer (Linux).
 //! - `nucleus generations status` — generations, snapshots, the window.
 //! - `nucleus generations keep` / `rollback-now` — the operator's answers to
 //!   a window alert.
@@ -32,7 +33,7 @@ pub mod window;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use deps::{ChannelAlerter, Codesign, DetachedLauncher, Deps, LaunchdServices, NoRestart, NoVerify};
+use deps::{ChannelAlerter, DetachedLauncher, Deps, NoRestart, NoVerify};
 use nucleus_core::config::GenerationsConfig;
 use nucleus_core::migrate::Schema;
 use std::ffi::OsString;
@@ -196,8 +197,8 @@ struct Production {
 impl Production {
     fn new(l: &Layout, cfg: &GenerationsConfig) -> Result<Self> {
         Ok(Self {
-            verifier: if cfg.verify_signature { Box::new(Codesign::from_env(l)) } else { Box::new(NoVerify) },
-            services: if cfg.restart_services { Box::new(LaunchdServices::from_env(&l.root, cfg.writer_stop()?)?) } else { Box::new(NoRestart) },
+            verifier: if cfg.verify_signature { deps::signature_verifier(l) } else { Box::new(NoVerify) },
+            services: if cfg.restart_services { deps::job_services(&l.root, cfg.writer_stop()?)? } else { Box::new(NoRestart) },
             alerter: ChannelAlerter { root: l.root.clone(), log: l.alerts_log(), channels: cfg.alert_channels.clone() },
             launcher: DetachedLauncher,
         })
@@ -259,7 +260,7 @@ fn answer(root: Option<PathBuf>, dir: Option<PathBuf>, d: window::Decision) -> R
     let (l, _) = locate(&root, dir)?;
     let w = supervisor::answer(&l, d)?;
     // No supervisor holds its lock: start one from the rollback target's copy,
-    // so the answer is applied now instead of at the next launchd start.
+    // so the answer is applied now instead of at the job's next start.
     if store::FileLock::try_acquire(&l.supervisor_lock())?.is_some() {
         deps::Launcher::start_supervisor(&DetachedLauncher, &l.supervisor_bin(), &l)?;
     }
@@ -304,7 +305,7 @@ fn print_install(l: &Layout, r: &install::Report) {
         eprintln!("the space reserve for a rollback is incomplete: {e}");
     }
     if let Err(e) = &r.supervisor {
-        eprintln!("starting the window supervisor failed: {e}; the generations-supervisor launchd job starts it within a minute");
+        eprintln!("starting the window supervisor failed: {e}; {} starts it within a minute", deps::SUPERVISOR_JOB);
     }
 }
 

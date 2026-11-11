@@ -1029,7 +1029,11 @@ async fn a_missing_source_or_an_unprotected_restic_stops_the_run_before_the_key(
     let pw = tmp.path().join("pw");
     let keys = FakeKeys::ok();
     // A missing source (an unmounted disk leaves an empty mount point).
-    let cfg = config("http://127.0.0.1:9", tmp.path(), &[("y", &empty, &pw)]);
+    // restic_bin is a root-owned file present on every machine: the default
+    // /usr/bin/restic does not exist on a Mac, and the run stops at the
+    // source check before restic would start.
+    let text = config_text("http://127.0.0.1:9", tmp.path(), &[("y", &empty, &pw)], "restic_bin = \"/bin/sh\"");
+    let cfg = OffsiteConfig::parse(&text).unwrap();
     let st = run_with(&cfg, &keys, &tmp.path().join("state"), Utc::now()).await;
     assert_eq!(st.failures, vec![Failure::SourceMissing { count: 1 }]);
     assert!(st.size.is_none());
