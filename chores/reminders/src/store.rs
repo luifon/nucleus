@@ -65,8 +65,12 @@ pub fn is_known_channel(c: &str) -> bool {
 /// `NUCLEUS_TZ`, falls back to POSIX `TZ`, then to `America/Sao_Paulo`
 /// per ADR-006.
 pub fn nucleus_tz() -> Tz {
-    let candidates = [std::env::var("NUCLEUS_TZ").ok(), std::env::var("TZ").ok()];
-    for c in candidates.iter().flatten() {
+    tz_from(std::env::var("NUCLEUS_TZ").ok().as_deref(), std::env::var("TZ").ok().as_deref())
+}
+
+/// [`nucleus_tz`] from the values of `NUCLEUS_TZ` and `TZ`.
+pub fn tz_from(nucleus_tz: Option<&str>, tz: Option<&str>) -> Tz {
+    for c in [nucleus_tz, tz].into_iter().flatten() {
         if c.is_empty() {
             continue;
         }

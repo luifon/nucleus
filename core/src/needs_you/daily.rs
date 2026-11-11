@@ -12,14 +12,16 @@
 //!
 //! The rows go through `outbound_queue` with the target `dm` (the target
 //! policy delivers them only to the operator; the bot's secret filter reads
-//! them). Each row's dedup key names the local date and its part, so a
-//! repeated tick queues nothing twice. The day is recorded in chore state
-//! once handled, sent or empty: a list that fills up later that day waits
-//! for the next day's message (the dashboard shows it at once).
+//! them). All parts of a day are queued in one transaction under keys that
+//! name the local date, so a repeated tick queues nothing twice and never
+//! mixes two versions of the list. The day is recorded in chore state once
+//! handled, sent or empty: a list that fills up later that day waits for the
+//! next day's message (the dashboard shows it at once). A source that
+//! cannot be read keeps the day open for an hour of retries first.
 
 use super::{List, Source};
 use crate::config::{NeedsYouConfig, NeedsYouTexts};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Weekday};
 use std::path::Path;
 
@@ -39,18 +41,25 @@ pub fn parse_time(s: &str) -> Result<NaiveTime> {
     NaiveTime::parse_from_str(s.trim(), "%H:%M").with_context(|| format!("[needs_you] time {s:?} is not HH:MM"))
 }
 
-/// `mon` … `sun` (any case, or the full English name) → weekdays.
+/// `mon` … `sun` or the full English name, in any case → weekdays.
 pub fn parse_days(days: &[String]) -> Result<Vec<Weekday>> {
+    const NAMES: [(&str, &str, Weekday); 7] = [
+        ("mon", "monday", Weekday::Mon),
+        ("tue", "tuesday", Weekday::Tue),
+        ("wed", "wednesday", Weekday::Wed),
+        ("thu", "thursday", Weekday::Thu),
+        ("fri", "friday", Weekday::Fri),
+        ("sat", "saturday", Weekday::Sat),
+        ("sun", "sunday", Weekday::Sun),
+    ];
     days.iter()
-        .map(|d| match d.trim().to_ascii_lowercase().get(..3) {
-            Some("mon") => Ok(Weekday::Mon),
-            Some("tue") => Ok(Weekday::Tue),
-            Some("wed") => Ok(Weekday::Wed),
-            Some("thu") => Ok(Weekday::Thu),
-            Some("fri") => Ok(Weekday::Fri),
-            Some("sat") => Ok(Weekday::Sat),
-            Some("sun") => Ok(Weekday::Sun),
-            _ => bail!("[needs_you] days: {d:?} is not a day (mon … sun)"),
+        .map(|d| {
+            let d = d.trim().to_ascii_lowercase();
+            NAMES
+                .iter()
+                .find(|(short, long, _)| d == *short || d == *long)
+                .map(|(_, _, w)| *w)
+                .with_context(|| format!("[needs_you] days: {d:?} is not a day (mon … sun)"))
         })
         .collect()
 }
@@ -84,25 +93,48 @@ fn more_line(n: usize) -> String {
     format!("… and {n} more, see the dashboard")
 }
 
+/// Longest item or warning line; a longer one is cut with `…`.
+pub const LINE_MAX: usize = MAX_CHARS / 4;
+/// Longest dashboard link; a longer `NUCLEUS_PUBLIC_URL` gives no link.
+pub const LINK_MAX: usize = 500;
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// The day's messages for `list`: none when it is empty. Every line is
 /// code-owned; the link stays bare on its own line (WhatsApp breaks a link
-/// inside `*` markers).
+/// inside `*` markers). Every message is at most [`MAX_CHARS`] characters,
+/// whatever the configured texts: the header lines are cut at
+/// [`crate::config::NEEDS_YOU_TEXT_MAX`], each line at [`LINE_MAX`], and a
+/// link over [`LINK_MAX`] is left out, so a first line always fits next to
+/// the closing lines.
 pub fn messages(texts: &NeedsYouTexts, list: &List, public_url: Option<&str>) -> Vec<String> {
+    use crate::config::NEEDS_YOU_TEXT_MAX;
     if list.is_empty() {
         return Vec::new();
     }
-    let mut lines: Vec<String> = list.lines.iter().map(|l| format!("• {}", l.text)).collect();
-    lines.extend(list.unreadable.iter().map(|s| crate::work::fill_once(&texts.unreadable, &[("source", s)])));
+    let mut lines: Vec<String> = list.lines.iter().map(|l| clip(&format!("• {}", l.text), LINE_MAX)).collect();
+    lines.extend(
+        list.unreadable.iter().map(|s| clip(&crate::work::fill_once(&texts.unreadable, &[("source", s)]), LINE_MAX)),
+    );
     let link = dashboard_link(public_url);
+    let link = if link.chars().count() > LINK_MAX { String::new() } else { link };
     let count = list.lines.len().to_string();
-    let header = crate::work::fill_once(&texts.header, &[("count", &count)]);
+    let header = clip(&crate::work::fill_once(&texts.header, &[("count", &count)]), NEEDS_YOU_TEXT_MAX);
+    let continued = clip(&texts.continued, NEEDS_YOU_TEXT_MAX);
     // Room kept in every message for the closing lines of the last one.
     let reserve = more_line(lines.len()).chars().count() + 1 + if link.is_empty() { 0 } else { link.chars().count() + 1 };
 
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < lines.len() && out.len() < MAX_MESSAGES {
-        let mut body = if out.is_empty() { header.clone() } else { texts.continued.clone() };
+        let mut body = if out.is_empty() { header.clone() } else { continued.clone() };
         let mut took = 0;
         while i < lines.len() {
             let len = body.chars().count() + 1 + lines[i].chars().count();
@@ -133,14 +165,28 @@ pub fn messages(texts: &NeedsYouTexts, list: &List, public_url: Option<&str>) ->
 pub enum Outcome {
     /// Not a configured day, before the time, or the day was handled.
     NotDue,
+    /// Due, but a source could not be read: the day stays open and a later
+    /// tick reads the list again, for [`UNREADABLE_RETRY_MINUTES`] at most.
+    Retrying(Vec<String>),
     /// Due, and nothing waits: no message.
     Empty,
     /// The outbound rows queued (or already queued) for the day.
     Queued(Vec<i64>),
 }
 
+/// How long, from the first tick of the day that could not read a source,
+/// later ticks read the list again before the message goes out with the
+/// warning line.
+pub const UNREADABLE_RETRY_MINUTES: i64 = 60;
+/// Chore state: `<date>|<unix seconds>` of the day's first unreadable read.
+pub const UNREADABLE_SINCE_KEY: &str = "needs-you:daily:unreadable-since";
+
 /// One tick: when the day's message is due, build the list from `sources`
-/// and queue it to the operator's DM, then record the day.
+/// and queue it to the operator's DM, then record the day. A source that
+/// cannot be read keeps the day open for [`UNREADABLE_RETRY_MINUTES`]; after
+/// that the message goes out with the warning line. All parts of the day's
+/// message are queued in one transaction, keyed by the date, so a retry
+/// never mixes two versions of the list.
 pub async fn tick<Tz: TimeZone>(
     workspace_root: &Path,
     cfg: &NeedsYouConfig,
@@ -155,21 +201,43 @@ pub async fn tick<Tz: TimeZone>(
     let Some(day) = due_date(cfg, now, last.as_deref())? else {
         return Ok(Outcome::NotDue);
     };
+    let day_s = day.format("%Y-%m-%d").to_string();
     // The message never carries source text; the default rules redact none.
     let list = super::collect(sources, &crate::secret_filter::CredentialRules::default()).await;
-    let bodies = messages(&cfg.texts, &list, public_url);
-    let mut rows = Vec::new();
-    if !bodies.is_empty() {
-        let wa = crate::whatsapp_queue::open(workspace_root).await?;
-        for (i, body) in bodies.iter().enumerate() {
-            let key = format!("{SOURCE}:daily:{day}:{i}");
-            rows.push(
-                crate::whatsapp_queue::enqueue_text_once(&wa, crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM, body, SOURCE, &key)
-                    .await?,
-            );
+    if !list.unreadable.is_empty() {
+        let since = crate::chore_state::watermark(workspace_root, UNREADABLE_SINCE_KEY).await?;
+        let first = since
+            .as_deref()
+            .and_then(|v| v.split_once('|'))
+            .filter(|(d, _)| *d == day_s)
+            .and_then(|(_, t)| t.parse::<i64>().ok());
+        let first = match first {
+            Some(t) => t,
+            None => {
+                let t = now.timestamp();
+                crate::chore_state::set_watermark(workspace_root, UNREADABLE_SINCE_KEY, &format!("{day_s}|{t}")).await?;
+                t
+            }
+        };
+        if now.timestamp() - first < UNREADABLE_RETRY_MINUTES * 60 {
+            return Ok(Outcome::Retrying(list.unreadable));
         }
     }
-    crate::chore_state::set_watermark(workspace_root, WATERMARK_KEY, &day.format("%Y-%m-%d").to_string()).await?;
+    let bodies = messages(&cfg.texts, &list, public_url);
+    let rows = if bodies.is_empty() {
+        Vec::new()
+    } else {
+        let wa = crate::whatsapp_queue::open(workspace_root).await?;
+        crate::whatsapp_queue::enqueue_texts_once(
+            &wa,
+            crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+            &bodies,
+            SOURCE,
+            &format!("{SOURCE}:daily:{day_s}"),
+        )
+        .await?
+    };
+    crate::chore_state::set_watermark(workspace_root, WATERMARK_KEY, &day_s).await?;
     Ok(if rows.is_empty() { Outcome::Empty } else { Outcome::Queued(rows) })
 }
 
@@ -199,6 +267,18 @@ mod tests {
         }
         async fn pending(&self) -> Result<Vec<Entry>> {
             Ok(self.0.clone())
+        }
+    }
+
+    struct Broken;
+
+    #[async_trait::async_trait]
+    impl Source for Broken {
+        fn name(&self) -> &'static str {
+            "work items"
+        }
+        async fn pending(&self) -> Result<Vec<Entry>> {
+            anyhow::bail!("database is locked")
         }
     }
 
@@ -327,5 +407,109 @@ mod tests {
         assert_eq!(tick(ws, &weekdays, Some(URL), &some, &at("2026-11-17", "10:00")).await.unwrap(), Outcome::NotDue);
         // The next configured day sends again.
         assert!(matches!(tick(ws, &weekdays, Some(URL), &some, &at("2026-11-23", "10:00")).await.unwrap(), Outcome::Queued(_)));
+    }
+
+    /// Review L2: an unreadable source keeps the day open for an hour of
+    /// retries instead of spending the day's only message on a warning.
+    #[tokio::test]
+    async fn an_unreadable_source_is_retried_before_the_day_is_spent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let cfg = NeedsYouConfig::default();
+        let plan = || Box::new(Fixed(vec![Entry::new(Pending::WorkPlan { item: 4, version: 2 })])) as Box<dyn Source>;
+        let failing: Vec<Box<dyn Source>> = vec![Box::new(Broken), plan()];
+        let healthy: Vec<Box<dyn Source>> = vec![plan()];
+
+        // 09:00: work.db is locked. Nothing is queued and the day stays open.
+        let o = tick(ws, &cfg, None, &failing, &at("2026-11-12", "09:00")).await.unwrap();
+        assert_eq!(o, Outcome::Retrying(vec!["work items".into()]));
+        assert_eq!(tick(ws, &cfg, None, &failing, &at("2026-11-12", "09:59")).await.unwrap(), Outcome::Retrying(vec!["work items".into()]));
+        let wa = crate::whatsapp_queue::open(ws).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_queue").fetch_one(&wa).await.unwrap();
+        assert_eq!(n, 0);
+        // 09:30 the next tick reads it: the message carries every line, no warning.
+        let Outcome::Queued(_) = tick(ws, &cfg, None, &healthy, &at("2026-11-12", "09:30")).await.unwrap() else {
+            panic!("expected the message once the source reads")
+        };
+        let body: String = sqlx::query_scalar("SELECT body FROM outbound_queue").fetch_one(&wa).await.unwrap();
+        assert!(body.contains("work #4 · plan v2 ready") && !body.contains("Could not read"), "{body}");
+
+        // The next day it stays unreadable: after the hour the message goes
+        // out with the warning line. The window starts again each day.
+        assert!(matches!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "09:10")).await.unwrap(), Outcome::Retrying(_)));
+        assert!(matches!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "10:09")).await.unwrap(), Outcome::Retrying(_)));
+        let Outcome::Queued(rows) = tick(ws, &cfg, None, &failing, &at("2026-11-13", "10:10")).await.unwrap() else {
+            panic!("expected the message after the retry window")
+        };
+        let body: String =
+            sqlx::query_scalar("SELECT body FROM outbound_queue WHERE id = ?1").bind(rows[0]).fetch_one(&wa).await.unwrap();
+        assert!(body.contains("work #4") && body.contains("⚠️ Could not read work items"), "{body}");
+        assert_eq!(tick(ws, &cfg, None, &failing, &at("2026-11-13", "11:00")).await.unwrap(), Outcome::NotDue);
+    }
+
+    /// Review L3: configured texts and the URL cannot push a message over
+    /// the limit, even when they bypass the load-time check.
+    #[test]
+    fn the_limit_holds_whatever_the_configured_texts() {
+        let t = NeedsYouTexts {
+            header: "H".repeat(3000),
+            continued: "C".repeat(3000),
+            unreadable: format!("{} {{source}}", "U".repeat(3000)),
+        };
+        let long_url = format!("https://dash.example.test/{}", "p".repeat(2000));
+        for url in [Some(URL), Some(long_url.as_str()), None] {
+            for n in [0, 1, 60, 400] {
+                let mut l = list(n);
+                l.unreadable = vec!["work items".into(), "reminders".into()];
+                let m = messages(&t, &l, url);
+                assert!(!m.is_empty());
+                assert!(m.len() <= MAX_MESSAGES);
+                for b in &m {
+                    assert!(b.chars().count() <= MAX_CHARS, "{n} lines: {} chars", b.chars().count());
+                }
+            }
+        }
+        // A link over the bound is left out rather than cut.
+        let m = messages(&NeedsYouTexts::default(), &list(1), Some(&long_url));
+        assert!(!m[0].contains("https://"), "{}", m[0]);
+    }
+
+    /// Review L4: when a day's set is already (partly) queued, a retry with
+    /// a changed list queues nothing more, so the parts never mix.
+    #[tokio::test]
+    async fn a_retry_with_a_changed_list_never_mixes_two_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let cfg = NeedsYouConfig::default();
+        let wa = crate::whatsapp_queue::open(ws).await.unwrap();
+        // An earlier tick queued part 0 of an older list; the watermark was
+        // not written.
+        let old = crate::whatsapp_queue::enqueue_text_once(
+            &wa,
+            crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+            "OLD PART 0",
+            SOURCE,
+            "needs-you:daily:2026-11-12:0",
+        )
+        .await
+        .unwrap();
+        let many: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
+            (1..=400).map(|i| Entry::new(Pending::WorkStopped { item: i, stop: WorkStop::Failed })).collect(),
+        ))];
+        let o = tick(ws, &cfg, Some(URL), &many, &at("2026-11-12", "09:05")).await.unwrap();
+        assert_eq!(o, Outcome::Queued(vec![old]));
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_queue").fetch_one(&wa).await.unwrap();
+        assert_eq!(n, 1, "no part of the new list joins the old one");
+
+        // A fresh day queues every part at once.
+        let Outcome::Queued(rows) = tick(ws, &cfg, Some(URL), &many, &at("2026-11-13", "09:05")).await.unwrap() else {
+            panic!("expected the set")
+        };
+        assert_eq!(rows.len(), MAX_MESSAGES);
+        let keys: Vec<String> = sqlx::query_scalar("SELECT dedup_key FROM outbound_queue WHERE dedup_key LIKE 'needs-you:daily:2026-11-13:%' ORDER BY id")
+            .fetch_all(&wa)
+            .await
+            .unwrap();
+        assert_eq!(keys, (0..MAX_MESSAGES).map(|i| format!("needs-you:daily:2026-11-13:{i}")).collect::<Vec<_>>());
     }
 }

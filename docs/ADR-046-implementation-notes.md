@@ -39,15 +39,27 @@ never includes it.
 
 | Kind | Source on main | Listed when |
 |---|---|---|
-| work item | `WorkItems` (work.db, read-only) | refinement with a plan to approve; held; failed; blocked |
-| session question | `WorkItems` | refinement, no agent running, no plan: the refinement agent waits for the operator's reply |
+| work item | `WorkItems` (work.db, read-only) | refinement with a plan to approve while the item waits for the operator (below); held; failed; blocked |
+| session question | `WorkItems` | refinement, no plan, and the item waits for the operator (below): the refinement agent asked and waits for his reply |
 | skill suggestion | `SkillSuggestions` (skill_learner.db, read-only) | status `pending` |
-| failed reminder fire | `FailedFires` (reminders.db) | `consecutive_failures > 0`, not cancelled, latest failed fire within 7 days |
+| failed reminder fire | `FailedFires` (reminders.db) | the fire log shows the last occurrence failed (below), not cancelled, latest counted failure within 7 days |
 | approval request | not built (ADR-040, ADR-041) | — |
 | login step | not built (ADR-045) | — |
 | knowledge suggestion | not built (ADR-042) | — |
 | agent review | not built (ADR-042) | — |
 | job application | not built (no store on main) | — |
+
+A refinement item waits for the operator only when no turn runs, the
+agent has answered at least once, and no operator message or Nucleus note
+waits for the agent's next turn (`store::refinement_waits_for_operator`,
+the same predicate the pipeline's refinement step uses). An item whose
+operator reply is not read yet, one before its first refinement turn, and
+one whose plan the agent is asked to shorten wait on the agent, so neither
+its plan line nor a question line is listed.
+
+`WorkItems` reads only the stages that can wait (`refinement`, `held`,
+`failed`, `blocked`), with no cap, and opens `work.db` (or the legacy
+`intake.db` before its rename) read-only without renaming anything.
 
 A store that does not exist yet is an empty source, never created by a
 read. A store that cannot be read is named in `unreadable`; the dashboard
@@ -60,9 +72,24 @@ thread (ADR-036), so the refinement agent's wait for a reply is the
 session-question source. Other sessions' questions need a store before
 they can be listed.
 
-A failed one-shot reminder cannot be cancelled once it has fired, so a
-failed fire drops off the list 7 days after its latest failure
-(`FAILED_FIRE_DAYS`); a success clears it at once.
+Failed fires are derived from the fire log (`reminder_fires`), not from
+the alert ladder's `consecutive_failures` (which the body path never
+touches and only a skill-fire success clears):
+
+- a channel's occurrence failed when its delivery used up the retry budget
+  (`MAX_ATTEMPTS` failed attempts in a row on that channel); an attempt
+  that will still be retried is not a failure yet, and failures on several
+  channels at the same tick are one occurrence;
+- a broken watcher (`condition` row) counts until a later success or a
+  later healthy watcher evaluation (`condition_checked_at`), so a reminder
+  whose watcher recovered and is merely gated drops off;
+- a success on a channel clears that channel's failures.
+
+The line's count is the failed occurrences in a row. Rows older than the
+7-day window plus a day are not read. A failed one-shot reminder cannot
+be cancelled once it has fired, so a failed fire drops off the list 7 days
+after its latest failure (`FAILED_FIRE_DAYS`); a delivered occurrence
+clears it at once.
 
 ## Plugging in a source from another branch
 
@@ -112,8 +139,16 @@ view later.
   same day (the machine was asleep at 09:00) still sends it; a day that
   passed is not sent late. `daily = false` turns it off.
 - The day is recorded in chore state (`needs-you:daily`) once handled,
-  sent or empty: the list is read once per day, and a list that fills up
-  later that day waits for the next day's message.
+  sent or empty: a list that fills up later that day waits for the next
+  day's message. When a source cannot be read, the day stays open: later
+  ticks read the list again for 60 minutes from the first failed read
+  (`UNREADABLE_RETRY_MINUTES`, `needs-you:daily:unreadable-since`); after
+  that the message goes out with the warning line.
+- `[needs_you]` is checked when settings load: `time` must be `HH:MM`, each
+  day `mon` … `sun` or its full name, `days` not empty while `daily` is on,
+  and each `[needs_you.texts]` line at most 200 characters
+  (`NEEDS_YOU_TEXT_MAX`). A bad value refuses to start instead of failing
+  every tick.
 - Lines: the configured header (`{count}`), one `• <line>` per item, a
   code-owned line per unreadable source, and the bare link
   `NUCLEUS_PUBLIC_URL/needs-you` on its own line (none when unset).
@@ -121,9 +156,18 @@ view later.
   most 5 messages, the rest counted as "… and N more, see the dashboard"
   in the last one, which also carries the link. Further messages start with
   `[needs_you.texts] continued`.
+- The 1 500 limit is a hard bound: the header lines are cut at 200
+  characters, each item or warning line at 375 (`LINE_MAX`), and a link
+  over 500 characters is left out, so a first line always fits beside the
+  closing lines.
 - Queued to `outbound_queue` with target `dm` (operator-only in the target
   policy; the bot's secret filter reads it), source `needs-you`, dedup key
-  `needs-you:daily:<date>:<part>`.
+  `needs-you:daily:<date>:<part>`. All parts go in one `BEGIN IMMEDIATE`
+  transaction (`whatsapp_queue::enqueue_texts_once`), and none when a row
+  of that date exists already, so a retry never mixes two versions of the
+  list.
+- The reminders tick reads the time in `NUCLEUS_TZ`
+  (`reminders::store::nucleus_tz`, through `needs_you::daily_tick_at`).
 
 `nucleus needs-you list [--json]` prints the list and
 `nucleus needs-you preview` prints the day's message without queueing it.
@@ -141,7 +185,21 @@ that still sets the old keys loads
 - The reminders page does not yet scroll to `?reminder=N`; the link opens
   the reminders page.
 - No end-to-end test runs the nightly `learn` run (it needs a review
-  session); the removal is verified by the code: the crate no longer
-  touches `outbound_queue`.
+  session); `the_learner_queues_no_whatsapp_message` checks structurally
+  that no source file of the crate touches the outbound queue.
+- The approval, login, knowledge, review and job sources are `NotBuilt`
+  placeholders; their test checks that each is a named source reporting
+  nothing, and each kind's line is tested from a `Pending` fixture.
+
+## Review fixes (2026-11-11)
+
+The review of the first build found the session-question and plan lines
+listed while the item waited on the agent (M1), failed-fire lines that
+went stale or never appeared (M2), settings checked only at tick time,
+an unreadable source spending the day, a soft length limit, possible
+mixed parts on a retry, a legacy-DB rename and a silent cap in a read
+path, and tests that did not test their claim. Each is fixed above, with
+a regression test from the review's scenario; the dashboard page has a
+static-render test (`NeedsYouPage.test.tsx`, through `NeedsYouView`).
 - `TaskEvent.ts` was regenerated with this change: main's copy had drifted
   from its Rust doc comment.

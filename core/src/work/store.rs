@@ -1572,6 +1572,50 @@ pub async fn plan_versions(pool: &SqlitePool, id: i64) -> Result<Vec<PlanVersion
         .await?)
 }
 
+/// The newest message of `thread` that a refinement turn has still to read:
+/// an operator message, or a Nucleus note that asks the agent to shorten a
+/// refused plan.
+pub fn pending_agent_message(thread: &[ItemMessage]) -> Option<i64> {
+    thread
+        .iter()
+        .filter(|m| m.pending_agent == 1 && matches!(m.author.as_str(), "operator" | "nucleus"))
+        .map(|m| m.id)
+        .max()
+}
+
+/// Whether a refinement item with no turn running waits for the operator
+/// (ADR-036): the agent has answered at least once and nothing waits for
+/// the agent. Otherwise the next work tick starts a refinement turn. The
+/// pipeline's refinement step and the "what needs you" view (ADR-046) both
+/// decide it here.
+pub fn refinement_waits_for_operator(thread: &[ItemMessage]) -> bool {
+    pending_agent_message(thread).is_none() && thread.iter().any(|m| m.author == "agent")
+}
+
+/// The stages in which an item can wait for the operator (ADR-046).
+pub const OPERATOR_STAGES: [Stage; 4] = [Stage::Refinement, Stage::Held, Stage::Failed, Stage::Blocked];
+
+/// Every item in one of [`OPERATOR_STAGES`], oldest first, without a cap.
+pub async fn items_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Item>> {
+    let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(",");
+    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE stage IN ({stages}) ORDER BY id"))
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Open the existing work database read-only without renaming anything:
+/// work.db, or the legacy intake.db while it has not been adopted yet.
+/// `None` when neither exists. For readers outside the pipeline (ADR-046).
+pub async fn open_existing_read_only(workspace_root: &Path) -> Result<Option<SqlitePool>> {
+    for rel in [super::WORK_DB_PATH, LEGACY_DB_PATH] {
+        let path = workspace_root.join(rel);
+        if path.exists() {
+            return Ok(Some(crate::db::open_read_only(&path).await?));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn messages(pool: &SqlitePool, id: i64) -> Result<Vec<ItemMessage>> {
     Ok(sqlx::query_as(
         "SELECT id, item_id, at, author, via, body, pending_agent, read_by_task, wa_state, notice, plan_version, details, wa_hold

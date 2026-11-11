@@ -58,16 +58,18 @@ mod tests {
         )
         .await
         .unwrap();
-        reminders::store::record_channel_fire(
-            &pool,
-            id,
-            "discord-home",
-            chrono::Utc::now(),
-            reminders::store::FireOutcome { success: false, msg_id: None, error: Some("boom") },
-        )
-        .await
-        .unwrap();
-        reminders::store::bump_failure_streak(&pool, id).await.unwrap();
+        // A delivery that used up its retries.
+        for k in 0..reminders::store::MAX_ATTEMPTS {
+            reminders::store::record_channel_fire(
+                &pool,
+                id,
+                "discord-home",
+                chrono::Utc::now() - chrono::Duration::minutes(10 - k),
+                reminders::store::FireOutcome { success: false, msg_id: None, error: Some("boom") },
+            )
+            .await
+            .unwrap();
+        }
 
         let s = Arc::new(NeedsYouState { workspace_root: ws.clone(), reminders: Some(pool) });
         let Json(l) = list(State(s)).await;
@@ -77,9 +79,26 @@ mod tests {
         assert_eq!(l.lines[0].route, format!("/reminders?reminder={id}"));
 
         // Reading needs no store to exist, and creates none.
-        let s = Arc::new(NeedsYouState { workspace_root: ws.join("empty"), reminders: None });
+        let empty = ws.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let s = Arc::new(NeedsYouState { workspace_root: empty.clone(), reminders: None });
         let Json(l) = list(State(s)).await;
         assert!(l.lines.is_empty());
         assert_eq!(l.unreadable, vec!["reminders".to_string()]);
+        let created: Vec<_> = walk(&empty);
+        assert!(created.is_empty(), "a read created {created:?}");
+    }
+
+    /// Every file and directory under `dir`.
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            }
+            out.push(p);
+        }
+        out
     }
 }

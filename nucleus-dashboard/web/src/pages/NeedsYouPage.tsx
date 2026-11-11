@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { RefreshCw, ArrowRight, AlertTriangle } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import { usePolling } from "@/lib/hooks";
-import { getNeedsYou, type NeedsYouLine } from "@/lib/api";
+import { getNeedsYou, type NeedsYouLine, type NeedsYouList } from "@/lib/api";
 import { groupByKind, safeRoute, waitingCount } from "@/lib/needsYou";
 
 // ADR-046 — everything that waits on the operator, built by code from each
@@ -13,6 +13,22 @@ const POLL_MS = 60_000;
 
 export default function NeedsYouPage() {
   const list = usePolling((signal?: AbortSignal) => getNeedsYou(signal), POLL_MS);
+  return <NeedsYouView data={list.data} error={list.error} loading={list.loading} onRefresh={list.refetch} />;
+}
+
+/** The page for a fetched list (rendered on its own by the page tests). */
+export function NeedsYouView({
+  data,
+  error,
+  loading,
+  onRefresh,
+}: {
+  data: NeedsYouList | null | undefined;
+  error: string | null | undefined;
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  const list = { data, error, loading, refetch: onRefresh };
   const groups = groupByKind(list.data?.lines ?? []);
   const count = waitingCount(list.data);
 

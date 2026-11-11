@@ -135,9 +135,10 @@ pub enum Pending {
     KnowledgeSuggestion { id: i64 },
     /// ADR-042: a monthly review recommendation waiting for a decision.
     AgentReview { id: i64, verdict: ReviewVerdict },
-    /// ADR-006: the reminder's last occurrence failed `failures` times in a
-    /// row. `paused` when it was paused for it (a broken watcher of a
-    /// one-shot); `one_shot` when it will not fire again on its own.
+    /// ADR-006: the reminder's last `failures` occurrences in a row failed
+    /// (a delivery that used up its retries, or a broken watcher), read from
+    /// its fire log. `paused` when it was paused for it (a broken watcher of
+    /// a one-shot); `one_shot` when it will not fire again on its own.
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
@@ -474,6 +475,34 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
 mod tests {
     use super::*;
     use crate::secret_filter::CredentialRules;
+
+    /// Review T5: the kinds whose stores are not built yet are each one
+    /// named source that reports nothing; the built ones read their stores
+    /// and report nothing for an empty workspace.
+    #[tokio::test]
+    async fn each_not_built_kind_is_a_named_source_that_reports_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all = core_sources(tmp.path());
+        let names: Vec<&str> = all.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "approval requests",
+                "login steps",
+                "work items",
+                "skill suggestions",
+                "knowledge suggestions",
+                "agent reviews",
+                "job applications"
+            ]
+        );
+        for s in &all {
+            assert!(s.pending().await.unwrap().is_empty(), "{} reported something", s.name());
+        }
+        let list = collect(&all, &CredentialRules::default()).await;
+        assert!(list.is_empty());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "no store is created");
+    }
 
     /// One fixture per item kind: each gives exactly one line, with its
     /// code-written recommendation.

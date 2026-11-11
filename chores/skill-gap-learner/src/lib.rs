@@ -794,6 +794,32 @@ fn read_all_diaries(workspace_root: &Path, diary_root_rel: &str, days: i64, budg
 
 #[cfg(test)]
 mod tests {
+    /// ADR-046 removed ADR-038's nightly WhatsApp notice: no file of this
+    /// crate queues an outbound message any more. Pending suggestions reach
+    /// the operator only through the daily "what needs you" message. (A
+    /// structural check: running `learn` end to end needs a review session.)
+    #[test]
+    fn the_learner_queues_no_whatsapp_message() {
+        let files = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("parts.rs", include_str!("parts.rs")),
+            ("prefilter.rs", include_str!("prefilter.rs")),
+            ("promote.rs", include_str!("promote.rs")),
+            ("review.rs", include_str!("review.rs")),
+            ("source.rs", include_str!("source.rs")),
+            ("sweep.rs", include_str!("sweep.rs")),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let on_disk = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "rs")).count();
+        assert_eq!(on_disk, files.len(), "a new source file must be added to this check");
+        let banned = [concat!("whatsapp", "_queue"), concat!("outbound", "_queue"), concat!("enqueue", "_text")];
+        for (name, text) in files {
+            for b in banned {
+                assert!(!text.contains(b), "{name} mentions {b}");
+            }
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
 

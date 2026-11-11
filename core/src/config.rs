@@ -595,6 +595,32 @@ impl Default for NeedsYouConfig {
     }
 }
 
+/// Longest `[needs_you.texts]` line, in characters: the daily message's
+/// 1 500-character bound counts on it.
+pub const NEEDS_YOU_TEXT_MAX: usize = 200;
+
+impl NeedsYouConfig {
+    /// Refuse settings that would only fail at the daily tick: a `time`
+    /// that is not `HH:MM`, a day that is not `mon` … `sun`, no day while
+    /// `daily` is on, or a text over [`NEEDS_YOU_TEXT_MAX`] characters.
+    pub fn validate(&self) -> Result<()> {
+        crate::needs_you::daily::parse_time(&self.time)?;
+        crate::needs_you::daily::parse_days(&self.days)?;
+        if self.daily && self.days.is_empty() {
+            bail!("[needs_you] days is empty while daily = true: list the days (mon … sun) or set daily = false");
+        }
+        for (name, text) in
+            [("header", &self.texts.header), ("continued", &self.texts.continued), ("unreadable", &self.texts.unreadable)]
+        {
+            let n = text.chars().count();
+            if n > NEEDS_YOU_TEXT_MAX {
+                bail!("[needs_you.texts] {name} is {n} characters; at most {NEEDS_YOU_TEXT_MAX}");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The daily message's own lines. `{count}` is the number of items; code
 /// fills only that. The item lines are code-written per item kind and are
 /// not configurable.
@@ -1642,6 +1668,8 @@ impl Settings {
         gmail.account = std::env::var("NUCLEUS_GMAIL_ACCOUNT").unwrap_or_default();
         gmail.personal_email = std::env::var("NUCLEUS_PERSONAL_EMAIL").unwrap_or_default();
 
+        toml.needs_you.validate().context("loading nucleus.toml")?;
+
         let mut backup = toml.backup;
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
@@ -2062,6 +2090,31 @@ mod needs_you_config_tests {
         assert_eq!(empty, NeedsYouConfig::default());
         assert_eq!(empty.time, "09:00");
         assert_eq!(empty.days.len(), 7, "every day, weekends included");
+    }
+
+    /// Review L1: a bad `[needs_you]` refuses to load instead of failing at
+    /// every tick; L3: the configured texts are capped.
+    #[test]
+    fn invalid_needs_you_settings_are_refused_at_load() {
+        assert!(NeedsYouConfig::default().validate().is_ok());
+        let ok = NeedsYouConfig { time: "18:30".into(), days: vec!["Mon".into(), "friday".into()], ..Default::default() };
+        assert!(ok.validate().is_ok());
+        let off = NeedsYouConfig { daily: false, days: vec![], ..Default::default() };
+        assert!(off.validate().is_ok(), "no days is fine while the message is off");
+        let bad = |cfg: NeedsYouConfig, want: &str| {
+            let e = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(e.contains(want), "{e}");
+        };
+        bad(NeedsYouConfig { time: "9am".into(), ..Default::default() }, "not HH:MM");
+        bad(NeedsYouConfig { days: vec!["weekdays".into()], ..Default::default() }, "is not a day");
+        bad(NeedsYouConfig { days: vec!["monkey".into()], ..Default::default() }, "is not a day");
+        bad(NeedsYouConfig { days: vec![], ..Default::default() }, "days is empty");
+        let mut long = NeedsYouConfig::default();
+        long.texts.header = "x".repeat(NEEDS_YOU_TEXT_MAX + 1);
+        bad(long, "header is 201 characters");
+        let mut long = NeedsYouConfig::default();
+        long.texts.unreadable = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
+        bad(long, "unreadable is 201");
     }
 }
 
