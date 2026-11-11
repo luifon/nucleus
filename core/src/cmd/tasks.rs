@@ -75,7 +75,9 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
         /// What the task needs from its node, e.g.
-        /// `os:linux,toolchain:cargo,repo:nucleus,login:gh,app:Mail,ram:8192`
+        /// `os:linux,toolchain:cargo,repo:nucleus,login:gh,app:Mail,ram:8192`;
+        /// `needs:db`, `needs:vault`, `needs:mac` keep it on the control plane
+        /// or the Mac. Without any, the task runs on the control plane
         /// (ADR-047; needs `[nodes] enabled`). Operator only.
         #[arg(long)]
         requires: Option<String>,
@@ -179,6 +181,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     // Every operator-facing command first settles tasks whose worker died
     // and retries unfinished deliveries, so what it prints is true.
     let swept = tasks::sweep(&ws, &pool, &settings.tasks).await?;
+    tasks::close_remote_sessions(&settings, &swept).await;
 
     match cli.cmd {
         Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links, host, requires } => {
@@ -187,6 +190,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 None => Default::default(),
             };
             check_placement_args(&scope, settings.nodes.enabled, host.as_deref(), &requirements)?;
+            let requirements = declared_requirements(&scope, requirements);
             let (origin, origin_ref) = match &scope {
                 Scope::Operator => (origin.unwrap_or_else(|| "cli".into()), origin_ref),
                 Scope::Origin { origin: o, origin_ref: r } => {
@@ -371,6 +375,20 @@ fn check_placement_args(
     Ok(())
 }
 
+/// What a task declares about where it may run. A chat session's task
+/// (review H1) works from a conversation whose reminders, tasks and notes
+/// live on the control plane: it needs the databases and the vault, so it
+/// never leaves the control plane, whatever free capacity a node has.
+fn declared_requirements(
+    scope: &Scope,
+    given: crate::node::placement::Requirements,
+) -> crate::node::placement::Requirements {
+    match scope {
+        Scope::Operator => given,
+        Scope::Origin { .. } => crate::node::placement::Requirements { control_plane: true, vault: true, ..given },
+    }
+}
+
 fn line(t: &Task) -> String {
     let dur = duration(t).map(|d| format!(" · {d}")).unwrap_or_default();
     format!("{} {:<11} {}{}", t.short_id(), t.status, t.title, dur)
@@ -427,6 +445,19 @@ mod tests {
         assert!(check_placement_args(&chat, true, Some("homelab"), &none).is_err());
         assert!(check_placement_args(&chat, true, None, &req).is_err());
         assert!(check_placement_args(&Scope::Operator, true, Some("homelab"), &req).is_ok());
+    }
+
+    /// Review H1: a chat session's task declares the control plane's
+    /// databases and vault; the operator's keeps what he gave.
+    #[test]
+    fn a_chat_task_declares_the_control_plane() {
+        use crate::node::placement::Requirements;
+        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
+        let r = declared_requirements(&chat, Requirements::default());
+        assert!(r.control_plane && r.vault && r.only_control_plane());
+        assert!(declared_requirements(&Scope::Operator, Requirements::default()).is_empty());
+        let op = Requirements::parse("os:linux").unwrap();
+        assert_eq!(declared_requirements(&Scope::Operator, op.clone()), op);
     }
 
     #[test]

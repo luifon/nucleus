@@ -21,9 +21,11 @@
 //! ```
 //!
 //! The daemon refuses a timestamp outside `[nodes] clock_skew_secs`, a
-//! timestamp from before the daemon started, and a nonce it has already
-//! seen within the window ([`NonceCache`]); so a captured request cannot be
-//! replayed, to the same node or to another.
+//! timestamp from before the daemon started (no skew allowance backwards:
+//! the nonce cache starts empty, so a request signed before a restart could
+//! otherwise be replayed once), and a nonce it has already seen within the
+//! window ([`NonceCache`]); so a captured request cannot be replayed, to the
+//! same node or to another.
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -57,12 +59,16 @@ impl Signer {
         Ok(Self { pair })
     }
 
-    /// Load the key file, refusing one other users can read.
+    /// Load the key file, refusing one other users can read or that
+    /// another user owns.
     pub fn load(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = std::fs::metadata(path).with_context(|| format!("reading the node key {}", path.display()))?;
         if meta.permissions().mode() & 0o077 != 0 {
             bail!("the node key {} is readable by other users; chmod 600 it", path.display());
+        }
+        if meta.uid() != super::signer::current_uid() {
+            bail!("the node key {} belongs to another user; it must be the signer broker's own file", path.display());
         }
         Self::from_pkcs8(&std::fs::read(path)?)
     }
@@ -170,7 +176,9 @@ pub fn check(
         return Err(Refusal::MissingHeader(HEADER_NONCE));
     }
     let skew = skew_secs as i64;
-    if (now - ts).abs() > skew || ts < not_before - skew {
+    // `not_before` is the daemon's start: its nonce cache knows nothing
+    // older, so nothing signed earlier is accepted (review L1).
+    if (now - ts).abs() > skew || ts < not_before {
         return Err(Refusal::Stale);
     }
     if !verify(public_key_b64, &canonical(target, caller, method, path, ts, nonce, body), signature) {
@@ -214,6 +222,18 @@ mod tests {
         assert_eq!(
             check(&pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1000, 2000, 60, &mut n),
             Err(Refusal::Stale)
+        );
+        // Review L1: a request captured at T and replayed after a restart at
+        // T+5 (inside the skew, with an empty nonce cache) is refused too.
+        let mut fresh = NonceCache::new(60);
+        assert_eq!(
+            check(&pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1006, 1005, 60, &mut fresh),
+            Err(Refusal::Stale)
+        );
+        // Signed at the restart second itself: accepted.
+        assert_eq!(
+            check(&pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1001, 1000, 60, &mut fresh),
+            Ok(())
         );
     }
 

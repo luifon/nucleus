@@ -1548,9 +1548,43 @@ pub struct NodesConfig {
     #[serde(default = "default_tailscale_bin")]
     pub tailscale_bin: String,
     /// The private Ed25519 key (PKCS#8) this machine signs node requests
-    /// with. `nucleus node keygen` writes it with mode 0600.
+    /// with. Only the signer broker (`nucleus node signer`, running as its
+    /// own OS user) reads it; `nucleus node keygen`, run as that user, writes
+    /// it with mode 0600.
     #[serde(default = "default_node_key_file")]
     pub key_file: String,
+    /// The signer broker's Unix socket. The control plane never reads the
+    /// key itself: every node request is signed by the broker, which checks
+    /// who asks (ADR-047 implementation notes, "Signing"). Unset: no node
+    /// can be called, and tasks stay on this machine.
+    #[serde(default)]
+    pub signer_socket: Option<String>,
+    /// Broker side: the uid of the workspace user whose processes may ask
+    /// for signatures. The broker refuses to run as this uid.
+    #[serde(default)]
+    pub signer_client_uid: Option<u32>,
+    /// Broker side: the control plane's tasks.db, opened read-only, from
+    /// which the broker checks that a request comes from the task's own
+    /// worker process.
+    #[serde(default)]
+    pub signer_tasks_db: Option<String>,
+    /// The tmux session the daemon's worker windows live in. Only the daemon
+    /// uses it: at start it adopts or ends every window there.
+    #[serde(default = "default_node_tmux_session")]
+    pub tmux_session: String,
+    /// How long the daemon waits for in-flight requests when it stops,
+    /// before it closes its sessions anyway. Keep it below the service
+    /// manager's stop timeout.
+    #[serde(default = "default_node_shutdown_grace")]
+    pub shutdown_grace_secs: u64,
+    /// Connections the daemon serves at once; more wait.
+    #[serde(default = "default_node_max_connections")]
+    pub max_connections: usize,
+    /// Development only: let the daemon start although its binary or its
+    /// configuration can be changed by the user it runs as. Reported as a
+    /// health problem.
+    #[serde(default)]
+    pub allow_writable_install: bool,
     /// A signed request older or newer than this is refused.
     #[serde(default = "default_node_clock_skew")]
     pub clock_skew_secs: u64,
@@ -1572,18 +1606,37 @@ pub struct NodeRepo {
 }
 
 /// A caller the daemon accepts: both its tailnet identity and its key must
-/// match.
+/// match. The identity is what the coordination server assigns: the full
+/// MagicDNS name, and a login or a tag (at least one), optionally the
+/// stable node id. A self-reported short host name never counts.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NodeCaller {
     /// The caller's node name (the `name` in its own `[nodes]`).
     pub name: String,
-    /// Its Tailscale node name (MagicDNS FQDN or the short machine name).
+    /// Its full MagicDNS name (`host.tailnet.ts.net`).
     pub tailscale_node: String,
-    /// Optional Tailscale login the peer must belong to.
+    /// `Node.StableID` the peer must have.
+    #[serde(default)]
+    pub tailscale_stable_id: Option<String>,
+    /// The Tailscale login the peer must belong to (an untagged node).
     #[serde(default)]
     pub tailscale_login: Option<String>,
+    /// A tag the peer must carry (a tagged node).
+    #[serde(default)]
+    pub tailscale_tag: Option<String>,
     /// Base64 Ed25519 public key (`nucleus node keygen` prints it).
     pub public_key: String,
+}
+
+impl NodeCaller {
+    pub fn expected(&self) -> crate::node::identity::Expected<'_> {
+        crate::node::identity::Expected {
+            node: &self.tailscale_node,
+            stable_id: self.tailscale_stable_id.as_deref(),
+            login: self.tailscale_login.as_deref(),
+            tag: self.tailscale_tag.as_deref(),
+        }
+    }
 }
 
 /// A node this machine sends work to.
@@ -1592,9 +1645,38 @@ pub struct NodePeer {
     pub name: String,
     /// `http://<tailnet address>:<port>`.
     pub url: String,
-    /// The Tailscale node the URL's address must belong to; the client
-    /// checks it before every call.
+    /// The full MagicDNS name the URL's address must belong to; the client
+    /// checks it (with the login or tag below) before every call.
     pub tailscale_node: String,
+    #[serde(default)]
+    pub tailscale_stable_id: Option<String>,
+    #[serde(default)]
+    pub tailscale_login: Option<String>,
+    #[serde(default)]
+    pub tailscale_tag: Option<String>,
+}
+
+impl NodePeer {
+    pub fn expected(&self) -> crate::node::identity::Expected<'_> {
+        crate::node::identity::Expected {
+            node: &self.tailscale_node,
+            stable_id: self.tailscale_stable_id.as_deref(),
+            login: self.tailscale_login.as_deref(),
+            tag: self.tailscale_tag.as_deref(),
+        }
+    }
+}
+
+/// A configured tailnet identity must name the full MagicDNS name and a
+/// login or a tag (review M3: a short name is self-reported).
+fn check_identity(what: &str, name: &str, want: &crate::node::identity::Expected<'_>) -> Result<()> {
+    if !crate::node::identity::is_full_node_name(want.node) {
+        bail!("{what} {name}: tailscale_node {:?} must be the full MagicDNS name (host.tailnet.ts.net)", want.node);
+    }
+    if want.login.is_none() && want.tag.is_none() {
+        bail!("{what} {name}: set tailscale_login (an owned node) or tailscale_tag (a tagged node)");
+    }
+    Ok(())
 }
 
 fn default_node_name() -> String {
@@ -1631,6 +1713,15 @@ fn default_node_clock_skew() -> u64 {
 fn default_node_orphan_mins() -> u64 {
     15
 }
+fn default_node_tmux_session() -> String {
+    "nucleus-node".into()
+}
+fn default_node_shutdown_grace() -> u64 {
+    10
+}
+fn default_node_max_connections() -> usize {
+    32
+}
 
 impl Default for NodesConfig {
     fn default() -> Self {
@@ -1649,6 +1740,17 @@ impl NodesConfig {
 
     pub fn workdir_root_paths(&self) -> Vec<PathBuf> {
         self.workdir_roots.iter().map(|r| expand_home(r)).collect()
+    }
+
+    /// Every caller and peer names a full MagicDNS name and a login or tag.
+    pub fn check_identities(&self) -> Result<()> {
+        for c in &self.callers {
+            check_identity("[[nodes.callers]]", &c.name, &c.expected())?;
+        }
+        for p in &self.peers {
+            check_identity("[[nodes.peers]]", &p.name, &p.expected())?;
+        }
+        Ok(())
     }
 }
 
@@ -2131,6 +2233,21 @@ mod vault_config_tests {
         )
         .unwrap();
         assert!(on.enabled && on.peer("b").is_some() && on.peer("c").is_none());
+        // Review M3: a short name, or no login and no tag, is refused.
+        assert!(on.check_identities().is_err());
+        let full: NodesConfig = toml::from_str(
+            "[[peers]]\nname = \"b\"\nurl = \"http://100.64.0.2:7787\"\ntailscale_node = \"b.example-tailnet.ts.net\"\n",
+        )
+        .unwrap();
+        assert!(full.check_identities().is_err());
+        let ok: NodesConfig = toml::from_str(
+            "[[peers]]\nname = \"b\"\nurl = \"http://100.64.0.2:7787\"\ntailscale_node = \"b.example-tailnet.ts.net\"\ntailscale_tag = \"tag:nucleus\"\n\
+             [[callers]]\nname = \"a\"\ntailscale_node = \"a.example-tailnet.ts.net\"\ntailscale_login = \"op@example.com\"\npublic_key = \"x\"\n",
+        )
+        .unwrap();
+        assert!(ok.check_identities().is_ok());
+        assert_eq!(d.tmux_session, "nucleus-node");
+        assert!(d.signer_socket.is_none() && !d.allow_writable_install);
     }
 
     /// The documented example and the code defaults must not drift.

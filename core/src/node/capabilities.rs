@@ -28,6 +28,15 @@ pub struct Capabilities {
     pub max_sessions: u32,
     pub active_sessions: u32,
     pub version: String,
+    /// This machine holds the control plane's databases. Set only by the
+    /// control plane for its own report; a node's claim is overwritten
+    /// (`client::NodeClient::capabilities`).
+    #[serde(default)]
+    pub control_plane: bool,
+    /// This machine has a current vault copy. Set only by the control plane
+    /// for its own report until the §5 sync gate exists.
+    #[serde(default)]
+    pub vault: bool,
 }
 
 impl Capabilities {
@@ -165,6 +174,8 @@ pub fn detect(cfg: &NodesConfig, active: u32) -> Capabilities {
         max_sessions: cfg.max_sessions,
         active_sessions: active,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        control_plane: false,
+        vault: false,
     }
 }
 
@@ -213,6 +224,11 @@ mod tests {
         assert_eq!(c.repos, vec!["here"]);
         assert_eq!(c.logins, vec!["gh"]);
         assert!(c.mac_apps.is_empty());
+        // The traversal guard itself, on every platform (the report above is
+        // empty off macOS whatever the guard does).
+        assert!(!mac_app_exists("../../etc") && !mac_app_exists("a/b") && !mac_app_exists(".."));
+        // Only the control plane claims its databases and the vault.
+        assert!(!c.control_plane && !c.vault);
         assert_eq!(c.os, std::env::consts::OS);
         assert!(c.cpus >= 1);
         assert_eq!(c.free_sessions(), cfg.max_sessions - 1);

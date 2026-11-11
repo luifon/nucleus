@@ -1188,8 +1188,9 @@ pub async fn run_worker(
                     logged_wait = true;
                 }
                 heartbeat(&pool, &task.id, pid).await?;
-                if let Err(e) = sweep(workspace_root, &pool, &settings.tasks).await {
-                    tracing::warn!(err = %e, "tasks: sweep while waiting for a slot failed");
+                match sweep(workspace_root, &pool, &settings.tasks).await {
+                    Ok(marked) => close_remote_sessions(settings, &marked).await,
+                    Err(e) => tracing::warn!(err = %e, "tasks: sweep while waiting for a slot failed"),
                 }
                 tokio::time::sleep(CAP_POLL).await;
             }
@@ -1205,7 +1206,10 @@ pub async fn run_worker(
     let outcome = match place_task(settings, &pool, &task).await {
         Err(e) => Ok(Outcome::Failed(format!("placement: {e:#}"))),
         Ok(None) => drive_session(settings, workspace_root, &pool, &task, &mut sup).await,
-        Ok(Some(client)) => drive_remote(workspace_root, &pool, &task, &mut sup, &client).await,
+        Ok(Some(client)) => {
+            let posture = WorkerProfile::parse(&task.profile).map(|p| worker_posture(settings, p)).unwrap_or_default();
+            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture).await
+        }
     };
     let (status, result, error) = match outcome {
         Ok(Outcome::Superseded) => {
@@ -1223,6 +1227,7 @@ pub async fn run_worker(
     Ok(())
 }
 
+#[derive(Debug)]
 enum Outcome {
     Done(String),
     Failed(String),
@@ -1291,12 +1296,16 @@ impl Supervisor {
 /// `NUCLEUS_TASK_WORKER=<id>`) that the process-tree caller checks read. A
 /// local worker and a node daemon (ADR-047) build it with this one function,
 /// so a remote session has exactly the posture of a local one.
+///
+/// `remote_node`: the node daemon's name when it runs the session for the
+/// control plane; the worker is told it is not on the control plane.
 pub fn worker_profile(
     settings: &Settings,
     workspace_root: &Path,
     workdir: &Path,
     task_id: &str,
     profile: WorkerProfile,
+    remote_node: Option<&str>,
 ) -> SessionProfile {
     let ctx = ProfileContext {
         workspace_root: workdir,
@@ -1306,13 +1315,50 @@ pub fn worker_profile(
     };
     let mut denied = worker_denylist();
     denied.extend(profile.disallowed_tools());
+    let remote = match remote_node {
+        Some(n) => format!("{REMOTE_WORKER_NOTE}{n}.\n"),
+        None => String::new(),
+    };
     SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!("{WORKER_PROMPT}{}", profile.prompt()))
+        .system_prompt(format!("{WORKER_PROMPT}{}{remote}", profile.prompt()))
         .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task_id.to_string())
         .state_root(workspace_root)
         .extend_disallowed_tools(denied)
+}
+
+/// Told to a worker that a node daemon runs for the control plane.
+const REMOTE_WORKER_NOTE: &str = "\n\nThis session runs on a node, not on the control plane: \
+the control plane's databases (reminders, tasks, WhatsApp, work items) and the vault are not \
+here, and a write to this machine's copies is lost. Do not schedule reminders or write notes; \
+put what the operator should keep in your final message. Node: ";
+
+/// A digest of the worker posture `profile` gets from these settings: the
+/// permission mode, the denied and allowed tools, the tool switch and the
+/// system prompt (without the remote note). The control plane sends it with
+/// a remote start; a node whose digest differs refuses (review L5).
+pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
+    use sha2::{Digest, Sha256};
+    let probe = "0".repeat(32);
+    let ws = Path::new("/");
+    let p = worker_profile(settings, ws, ws, &probe, profile, None);
+    let spawn = p.spawn_options();
+    let mut denied = spawn.disallowed_tools.clone();
+    denied.sort();
+    denied.dedup();
+    let mut allowed = spawn.allowed_tools.clone();
+    allowed.sort();
+    allowed.dedup();
+    let text = format!(
+        "posture-v1\n{:?}\n{}\n{}\n{}\n{}",
+        spawn.permission_mode,
+        denied.join("\u{1f}"),
+        allowed.join("\u{1f}"),
+        spawn.no_tools,
+        spawn.append_system_prompt.as_deref().unwrap_or_default()
+    );
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn drive_session(
@@ -1336,7 +1382,7 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
-    let profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture);
+    let profile = worker_profile(settings, workspace_root, &workdir, &task.id, posture, None);
     let brief = worker_message(task);
 
     // Spawn and type the brief under supervision: a cancel, the runtime
@@ -1396,20 +1442,50 @@ const REMOTE_POLL: Duration = Duration::from_secs(1);
 /// Decide where a claimed task runs and record it. `None`: this machine.
 ///
 /// With `[nodes] enabled = false` every task runs here and nothing is
-/// recorded; a pinned task or one with requirements fails (it was created
-/// while nodes were on). A task with a working directory runs here, where
-/// that directory is. Otherwise the reports of this machine and of every
-/// configured peer that answers go to [`crate::node::placement::place`].
+/// recorded; a pinned task or one with requirements other than the control
+/// plane's fails (it was created while nodes were on). A task with a
+/// working directory runs here, where that directory is, and only if this
+/// machine meets its requirements. A task with no requirement and no pin
+/// runs here, on the control plane (review H1: a task never leaves the
+/// control plane unless it opts in), and so does one that needs only the
+/// control plane (`needs:db`, `needs:vault`). Otherwise the reports of this
+/// machine and of every configured peer that answers go to
+/// [`crate::node::placement::place`].
 async fn place_task(
     settings: &Settings,
     pool: &SqlitePool,
     task: &Task,
 ) -> Result<Option<crate::node::client::NodeClient>> {
     let cfg = &settings.nodes;
-    // Clients are built only when placement can use them.
-    let wants_peers = cfg.enabled && task.workdir.is_none() && !cfg.peers.is_empty();
+    // Clients are built only when placement can use them: a task that opts
+    // out of the control plane by a pin elsewhere or a requirement of its own.
+    let opts_out = task.host_pin.as_deref().is_some_and(|p| p != cfg.name)
+        || task
+            .requirements
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<crate::node::placement::Requirements>(j).ok())
+            .is_some_and(|r| !r.only_control_plane());
+    let wants_peers = cfg.enabled && task.workdir.is_none() && !cfg.peers.is_empty() && opts_out;
     let clients = if wants_peers { crate::node::client::clients(settings) } else { Ok(Vec::new()) };
     place_with(cfg, pool, task, clients).await
+}
+
+/// This machine's report, as the control plane: it alone holds the
+/// databases and (until the §5 sync gate) a current vault.
+async fn local_report(cfg: &crate::config::NodesConfig, pool: &SqlitePool, task: &Task) -> Result<crate::node::capabilities::Capabilities> {
+    let running_here: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND id != ?1 AND (host IS NULL OR host = ?2)",
+    )
+    .bind(&task.id)
+    .bind(&cfg.name)
+    .fetch_one(pool)
+    .await?;
+    let cfg = cfg.clone();
+    let mut here =
+        tokio::task::spawn_blocking(move || crate::node::capabilities::detect(&cfg, running_here as u32)).await?;
+    here.control_plane = true;
+    here.vault = true;
+    Ok(here)
 }
 
 /// [`place_task`] with the peer clients given (tests pass clients of a
@@ -1426,31 +1502,43 @@ async fn place_with(
         None => Requirements::default(),
     };
     if !cfg.enabled {
-        if task.host_pin.is_some() || !reqs.is_empty() {
+        // This machine is the control plane: needs:db / needs:vault are met.
+        if task.host_pin.is_some() || !reqs.only_control_plane() {
             bail!("the task is pinned to a node or has requirements, but [nodes] enabled is false in nucleus.toml");
         }
         return Ok(None);
     }
     let local = cfg.name.clone();
+    let pin = task.host_pin.as_deref();
     if task.workdir.is_some() {
-        if let Some(pin) = task.host_pin.as_deref().filter(|p| *p != local) {
+        if let Some(pin) = pin.filter(|p| *p != local) {
             bail!("the task's working directory is on this machine ({local}); it cannot run on {pin}");
+        }
+        // Its requirements still hold (review L4): this machine must meet them.
+        if !reqs.is_empty() {
+            let missing = reqs.missing(&local_report(cfg, pool, task).await?);
+            if !missing.is_empty() {
+                bail!(
+                    "the task's working directory is on this machine ({local}), which lacks: {}",
+                    missing.join(", ")
+                );
+            }
         }
         record_host(pool, task, &local, "its working directory is on this machine").await?;
         return Ok(None);
     }
-    let running_here: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND id != ?1 AND (host IS NULL OR host = ?2)",
-    )
-    .bind(&task.id)
-    .bind(&local)
-    .fetch_one(pool)
-    .await?;
-    let here = {
-        let cfg = cfg.clone();
-        tokio::task::spawn_blocking(move || crate::node::capabilities::detect(&cfg, running_here as u32)).await?
-    };
-    let mut candidates = vec![here];
+    if pin.is_none_or(|p| p == local) && reqs.only_control_plane() {
+        let reason = if pin.is_some() {
+            "pinned to the control plane"
+        } else if reqs.is_empty() {
+            "no requirement and no pin: the control plane (ADR-047 default)"
+        } else {
+            "it needs the control plane's databases or vault"
+        };
+        record_host(pool, task, &local, reason).await?;
+        return Ok(None);
+    }
+    let mut candidates = vec![local_report(cfg, pool, task).await?];
     let mut unreachable: Vec<String> = Vec::new();
     let peers: Vec<_> = cfg.peers.iter().filter(|p| p.name != local).map(|p| p.name.clone()).collect();
     let clients = match clients {
@@ -1472,12 +1560,17 @@ async fn place_with(
             }
         }
     }
-    let chosen = placement::place(&reqs, &candidates, task.host_pin.as_deref(), &unreachable)?;
-    record_host(pool, task, &chosen.node, &chosen.reason).await?;
+    let chosen = placement::place(&reqs, &candidates, pin, &unreachable)?;
     if chosen.node == local {
+        record_host(pool, task, &local, &chosen.reason).await?;
         return Ok(None);
     }
-    Ok(clients.into_iter().find(|c| c.node() == chosen.node))
+    // Never a silent run here (review L4): the chosen node must have a client.
+    let Some(client) = clients.iter().find(|c| c.node() == chosen.node) else {
+        bail!("node {} was chosen but this machine has no client for it", chosen.node);
+    };
+    record_host(pool, task, &chosen.node, &chosen.reason).await?;
+    Ok(Some(client.for_task(&task.id)))
 }
 
 async fn record_host(pool: &SqlitePool, task: &Task, node: &str, reason: &str) -> Result<()> {
@@ -1487,6 +1580,40 @@ async fn record_host(pool: &SqlitePool, task: &Task, node: &str, reason: &str) -
         .execute(pool)
         .await?;
     add_event(pool, &task.id, "placed", &format!("runs on {node}: {reason}")).await
+}
+
+/// Close the node sessions of tasks the sweep interrupted (review L9): the
+/// local window cleanup cannot reach a window on another machine, and the
+/// node would otherwise keep it until its orphan reaper fires.
+pub async fn close_remote_sessions(settings: &Settings, tasks: &[Task]) {
+    let remote: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.session_id.is_some() && t.host.as_deref().is_some_and(|h| h != settings.nodes.name))
+        .collect();
+    if remote.is_empty() || !settings.nodes.enabled {
+        return;
+    }
+    match crate::node::client::clients(settings) {
+        Ok(clients) => {
+            close_remote_with(&clients, &remote).await;
+        }
+        Err(e) => tracing::warn!(err = %format!("{e:#}"), "tasks: cannot close remote sessions of interrupted tasks"),
+    }
+}
+
+/// [`close_remote_sessions`] with the clients given. Returns how many closed.
+async fn close_remote_with(clients: &[crate::node::client::NodeClient], tasks: &[&Task]) -> usize {
+    let mut closed = 0;
+    for t in tasks {
+        let (Some(host), Some(sid)) = (t.host.as_deref(), t.session_id.as_deref()) else { continue };
+        let Some(c) = clients.iter().find(|c| c.node() == host) else { continue };
+        match tokio::time::timeout(Duration::from_secs(20), c.for_task(&t.id).close(sid)).await {
+            Ok(Ok(())) => closed += 1,
+            Ok(Err(e)) => tracing::warn!(task = t.short_id(), err = %format!("{e:#}"), "tasks: closing a remote session failed"),
+            Err(_) => tracing::warn!(task = t.short_id(), "tasks: closing a remote session timed out"),
+        }
+    }
+    closed
 }
 
 /// Run the task in a worker session on another node: the node starts it
@@ -1500,6 +1627,7 @@ async fn drive_remote(
     task: &Task,
     sup: &mut Supervisor,
     client: &crate::node::client::NodeClient,
+    posture: String,
 ) -> Result<Outcome> {
     let node = client.node().to_string();
     let copy = workspace_root.join("memory/logs/tasks").join(format!("{}.transcript.jsonl", task.id));
@@ -1507,7 +1635,12 @@ async fn drive_remote(
         tokio::fs::create_dir_all(dir).await?;
     }
     let brief = worker_message(task);
-    let req = crate::node::SpawnWorker { task_id: task.id.clone(), profile: task.profile.clone(), workdir: None };
+    let req = crate::node::SpawnWorker {
+        task_id: task.id.clone(),
+        profile: task.profile.clone(),
+        workdir: None,
+        posture,
+    };
     let setup = async {
         let s = client.spawn_worker(&req).await?;
         let recorded = sqlx::query(
@@ -1562,7 +1695,12 @@ async fn follow_remote(
     copy: &Path,
 ) -> Result<Outcome> {
     use tokio::io::AsyncWriteExt;
-    let mut out = tokio::fs::OpenOptions::new().create(true).append(true).open(copy).await?;
+    // Owner-only, like the transcripts it copies (review L8).
+    let mut out = tokio::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(copy).await?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).await?;
+    }
     let mut tracker = TurnTracker::new();
     let mut failing_since: Option<Instant> = None;
     loop {
@@ -2523,7 +2661,8 @@ mod tests {
         assert_eq!(t.host.as_deref(), Some("homelab"));
 
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
-        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c).await.unwrap();
+        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture).await.unwrap();
         let Outcome::Done(text) = outcome else { panic!("not done") };
         assert!(text.starts_with("echo: [Nucleus background task"), "{text}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2532,6 +2671,11 @@ mod tests {
         let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
         let copy = PathBuf::from(t.transcript_path.unwrap());
         assert!(copy.starts_with(d.path()));
+        // Review L8: the copy is the owner's only.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert!(std::fs::read_to_string(copy).unwrap().contains("turn_duration"));
         assert!(t.tmux_window.unwrap().starts_with("homelab:"));
         let kinds: Vec<String> = events(&pool, &t.id).await.unwrap().into_iter().map(|e| e.kind).collect();
@@ -2549,7 +2693,10 @@ mod tests {
             l.local_addr().unwrap()
         };
         let c = crate::node::client::tests::client(dead, signer, "homelab.example-tailnet.ts.net", "mac");
-        let t = create(&pool, new_task("anywhere"), &Scope::Operator).await.unwrap();
+        // A requirement this machine meets, so placement asks the peers.
+        let mut nt = new_task("anywhere");
+        nt.requirements = crate::node::placement::Requirements::parse("ram:1").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap().is_none());
         assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
@@ -2561,6 +2708,119 @@ mod tests {
         let c = crate::node::client::tests::client(dead, signer, "homelab.example-tailnet.ts.net", "mac");
         let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap_err();
         assert!(format!("{e:#}").contains("did not answer"), "{e:#}");
+    }
+
+    /// Review H1: a task with no requirement (the chat default) stays on the
+    /// control plane although an idle node has far more free capacity; the
+    /// nodes are not even asked. A chat task's declared needs keep it there
+    /// too.
+    #[tokio::test]
+    async fn a_task_without_requirements_stays_on_the_control_plane() {
+        use crate::node::sign::Signer;
+        let (_d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 64);
+        let addr = crate::node::client::tests::start(state).await;
+        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let mut cfg = nodes_cfg(true);
+        cfg.max_sessions = 1;
+        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
+        for (title, reqs, scope) in [
+            ("plain", crate::node::placement::Requirements::default(), Scope::Operator),
+            ("from chat", crate::node::placement::Requirements::chat_default(), chat.clone()),
+            ("db and vault", crate::node::placement::Requirements::parse("needs:db,needs:vault").unwrap(), Scope::Operator),
+        ] {
+            let mut nt = new_task(title);
+            nt.requirements = reqs;
+            let t = create(&pool, nt, &scope).await.unwrap();
+            assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+            assert!(place_with(&cfg, &pool, &t, Ok(vec![client()])).await.unwrap().is_none(), "{title}");
+            let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+            assert_eq!(t.host.as_deref(), Some("mac"), "{title}");
+        }
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A database-bound task pinned to the node fails instead of moving.
+        let mut nt = new_task("db pinned away");
+        nt.requirements = crate::node::placement::Requirements::parse("needs:db").unwrap();
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let e = place_with(&cfg, &pool, &t, Ok(vec![client()])).await.unwrap_err();
+        assert!(format!("{e:#}").contains("databases"), "{e:#}");
+        // An operator task that opts in (a Linux-only need) goes to the node.
+        let mut nt = new_task("opted in");
+        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-here").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        // Neither machine has that toolchain: an error, never a silent run here.
+        assert!(place_with(&cfg, &pool, &t, Ok(vec![client()])).await.is_err());
+    }
+
+    /// Review L4: a task with a working directory keeps its requirements;
+    /// this machine must meet them.
+    #[tokio::test]
+    async fn a_workdir_task_keeps_its_requirements() {
+        let (d, pool) = temp_pool().await;
+        let mut nt = new_task("pipeline with needs");
+        nt.workdir = Some(d.path().to_path_buf());
+        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-such-tool").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.unwrap_err();
+        assert!(format!("{e:#}").contains("none-such-tool"), "{e:#}");
+        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host, None);
+    }
+
+    /// Review L9 + M2 at the worker: a remote window that closes fails the
+    /// task at the next poll, and the sweep's close reaches the node.
+    #[tokio::test]
+    async fn remote_sessions_end_and_are_closed() {
+        use crate::node::sign::Signer;
+        use std::sync::atomic::Ordering;
+        let (d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 4);
+        let addr = crate::node::client::tests::start(state.clone()).await;
+        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let mut nt = new_task("remote");
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let s = c
+            .spawn_worker(&crate::node::SpawnWorker {
+                task_id: t.id.clone(),
+                profile: "agentic".into(),
+                workdir: None,
+                posture: crate::node::server::tests::FAKE_POSTURE.into(),
+            })
+            .await
+            .unwrap();
+        // The window dies on the node: the worker fails at its next poll.
+        host.alive.store(false, Ordering::SeqCst);
+        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+        let copy = d.path().join("copy.jsonl");
+        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(&pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(o, Outcome::Failed(ref m) if m.contains("closed")), "{o:?}");
+        // The sweep closes the remote session of an interrupted task.
+        sqlx::query("UPDATE tasks SET host = 'homelab', session_id = ?2, status = 'interrupted' WHERE id = ?1")
+            .bind(&t.id)
+            .bind(&s.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        assert_eq!(state_sessions(&state).await, 1);
+        assert_eq!(close_remote_with(&[c], &[&t]).await, 1);
+        assert_eq!(state_sessions(&state).await, 0);
+    }
+
+    async fn state_sessions(state: &crate::node::server::NodeState) -> u32 {
+        state.session_count().await
     }
 
     fn new_task(title: &str) -> NewTask {

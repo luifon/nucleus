@@ -23,21 +23,76 @@ use std::path::PathBuf;
 /// A tailnet peer as tailscaled describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
-    /// MagicDNS name, without the trailing dot (`host.tailnet.ts.net`).
+    /// MagicDNS name, without the trailing dot (`host.tailnet.ts.net`). It
+    /// is `Node.Name`, assigned by the coordination server; a device cannot
+    /// choose it by renaming itself.
     pub node: String,
-    /// The short machine name (`host`).
+    /// `Node.StableID`, assigned by the coordination server and kept across
+    /// renames. Empty when tailscaled did not report one.
+    pub stable_id: String,
+    /// The short machine name the device reports about itself
+    /// (`ComputedName` / `Hostinfo.Hostname`). For logs only: it never
+    /// decides who a peer is.
     pub host: String,
     /// The login of the node's owner; `None` for a tagged node.
     pub login: Option<String>,
     pub tags: Vec<String>,
 }
 
+/// What a configured caller or peer must be on the tailnet. Every field is
+/// assigned by the coordination server, never self-reported by the device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Expected<'a> {
+    /// The full MagicDNS name (`host.tailnet.ts.net`).
+    pub node: &'a str,
+    /// `Node.StableID`, when configured.
+    pub stable_id: Option<&'a str>,
+    /// The owner's login (an untagged node).
+    pub login: Option<&'a str>,
+    /// A tag the node must carry (a tagged node).
+    pub tag: Option<&'a str>,
+}
+
+/// Is `name` a full MagicDNS name (`host.tailnet.ts.net`)? A short machine
+/// name is refused: it is what a device reports about itself.
+pub fn is_full_node_name(name: &str) -> bool {
+    let n = name.trim().trim_end_matches('.');
+    n.split('.').count() >= 3 && n.split('.').all(|l| !l.is_empty())
+}
+
 impl PeerIdentity {
-    /// Does `name` (a configured `tailscale_node`) name this peer? The
-    /// MagicDNS FQDN or the short machine name, compared case-insensitively.
+    /// Does `name` (a configured `tailscale_node`) name this peer? Only the
+    /// full MagicDNS name (`Node.Name`) counts, compared case-insensitively;
+    /// the short, self-reported host name never does.
     pub fn is(&self, name: &str) -> bool {
         let name = name.trim().trim_end_matches('.');
-        !name.is_empty() && (self.node.eq_ignore_ascii_case(name) || self.host.eq_ignore_ascii_case(name))
+        is_full_node_name(name) && self.node.eq_ignore_ascii_case(name)
+    }
+
+    /// Does this peer match `want` in every configured part? The node name
+    /// always; the stable id, login and tag when configured. A tagged peer
+    /// has no login, so a caller configured by login refuses it; a caller
+    /// configured by tag refuses an untagged peer.
+    pub fn matches(&self, want: &Expected<'_>) -> bool {
+        if !self.is(want.node) {
+            return false;
+        }
+        if let Some(id) = want.stable_id {
+            if id.is_empty() || self.stable_id != id {
+                return false;
+            }
+        }
+        if let Some(login) = want.login {
+            if self.login.as_deref() != Some(login) {
+                return false;
+            }
+        }
+        if let Some(tag) = want.tag {
+            if !self.tags.iter().any(|t| t == tag) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -56,6 +111,7 @@ pub fn parse_whois(json: &str) -> Result<PeerIdentity> {
     if name.is_empty() {
         bail!("whois answer has no node name");
     }
+    let stable_id = node["StableID"].as_str().unwrap_or("").to_string();
     let host = node["ComputedName"]
         .as_str()
         .or_else(|| node["Hostinfo"]["Hostname"].as_str())
@@ -71,7 +127,7 @@ pub fn parse_whois(json: &str) -> Result<PeerIdentity> {
     } else {
         None
     };
-    Ok(PeerIdentity { node: name, host, login, tags })
+    Ok(PeerIdentity { node: name, stable_id, host, login, tags })
 }
 
 /// tailscaled's LocalAPI over its Unix socket.
@@ -197,7 +253,8 @@ mod tests {
         assert_eq!(p.node, "box.example-tailnet.ts.net");
         assert_eq!(p.host, "box");
         assert_eq!(p.login.as_deref(), Some("someone@example.com"));
-        assert!(p.is("box") && p.is("BOX.example-tailnet.ts.net.") && !p.is("other") && !p.is(""));
+        // Only the full MagicDNS name counts; the short host name never does.
+        assert!(p.is("BOX.example-tailnet.ts.net.") && !p.is("box") && !p.is("other") && !p.is(""));
         let tagged = r#"{"Node":{"Name":"srv.example-tailnet.ts.net.","Tags":["tag:server"]},
                          "UserProfile":{"LoginName":"tagged-devices"}}"#;
         let p = parse_whois(tagged).unwrap();
@@ -206,6 +263,42 @@ mod tests {
         assert_eq!(p.tags, vec!["tag:server"]);
         assert!(parse_whois(r#"{"Node":{}}"#).is_err());
         assert!(parse_whois("nope").is_err());
+    }
+
+    /// Review M3: a device that names itself like the caller (Hostinfo.Hostname
+    /// = "mac") is not the caller; only Node.Name, the stable id, the login and
+    /// the tag decide.
+    #[test]
+    fn self_reported_host_names_never_match() {
+        let spoof = r#"{"Node":{"Name":"phone-1.example-tailnet.ts.net.","StableID":"nSPOOF",
+                        "Hostinfo":{"Hostname":"mac"}},"UserProfile":{"LoginName":"guest@example.com"}}"#;
+        let p = parse_whois(spoof).unwrap();
+        assert_eq!(p.host, "mac");
+        assert!(!p.is("mac"));
+        assert!(!p.matches(&Expected { node: "mac", ..Default::default() }));
+        assert!(!p.matches(&Expected { node: "mac.example-tailnet.ts.net", ..Default::default() }));
+
+        let real = r#"{"Node":{"Name":"mac.example-tailnet.ts.net.","StableID":"nREAL","ComputedName":"mac"},
+                       "UserProfile":{"LoginName":"op@example.com"}}"#;
+        let p = parse_whois(real).unwrap();
+        assert_eq!(p.stable_id, "nREAL");
+        let base = Expected { node: "mac.example-tailnet.ts.net", ..Default::default() };
+        assert!(p.matches(&Expected { login: Some("op@example.com"), ..base.clone() }));
+        assert!(!p.matches(&Expected { login: Some("other@example.com"), ..base.clone() }));
+        assert!(p.matches(&Expected { stable_id: Some("nREAL"), login: Some("op@example.com"), ..base.clone() }));
+        assert!(!p.matches(&Expected { stable_id: Some("nOTHER"), ..base.clone() }));
+        // An untagged peer against a caller configured by tag.
+        assert!(!p.matches(&Expected { tag: Some("tag:nucleus"), ..base.clone() }));
+
+        let tagged = r#"{"Node":{"Name":"srv.example-tailnet.ts.net.","Tags":["tag:nucleus"]},
+                         "UserProfile":{"LoginName":"tagged-devices"}}"#;
+        let t = parse_whois(tagged).unwrap();
+        let srv = Expected { node: "srv.example-tailnet.ts.net", ..Default::default() };
+        assert!(t.matches(&Expected { tag: Some("tag:nucleus"), ..srv.clone() }));
+        assert!(!t.matches(&Expected { tag: Some("tag:other"), ..srv.clone() }));
+        // A tagged peer has no login: a caller configured by login refuses it.
+        assert!(!t.matches(&Expected { login: Some("tagged-devices"), ..srv.clone() }));
+        assert!(is_full_node_name("a.b.ts.net") && !is_full_node_name("mac") && !is_full_node_name("a..b"));
     }
 
     #[test]

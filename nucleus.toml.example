@@ -441,20 +441,44 @@ enabled = false
 # identity = "localapi"
 # tailscale_socket = "/var/run/tailscale/tailscaled.sock"
 # tailscale_bin = "tailscale"
-# This machine's signing key (`nucleus node keygen` creates it, mode 0600).
+# The signing key. Only the signer broker reads it: `nucleus node keygen`,
+# run as the broker's own OS user, creates it (mode 0600).
 # key_file = "~/.config/nucleus/node-key.pk8"
+# The control plane asks the signer broker (`nucleus node signer`, its own OS
+# user) for every node request's signature; unset: no node is called.
+# signer_socket = "/var/run/nucleus-signer/signer.sock"
+# Broker side: the workspace user's uid, and the control plane's tasks.db
+# (read-only; the broker signs only for a task's own worker process).
+# signer_client_uid = 501
+# signer_tasks_db = "/path/to/workspace/memory/tasks.db"
 # clock_skew_secs = 60
 # A daemon session no caller read for this long is closed.
 # orphan_after_mins = 15
+# The daemon's own tmux session; at start it adopts or ends every worker
+# window there (must differ from [tasks] tmux_session).
+# tmux_session = "nucleus-node"
+# How long a stopping daemon waits for in-flight requests.
+# shutdown_grace_secs = 10
+# Requests the daemon serves at once.
+# max_connections = 32
+# Development only: serve although the binary or config is writable by the
+# daemon's user (reported as a health problem).
+# allow_writable_install = false
 
 # Who may call this machine's daemon: tailnet identity AND key must match.
+# tailscale_node is the full MagicDNS name; set tailscale_login (an owned
+# device) or tailscale_tag (a tagged one), optionally tailscale_stable_id.
 # [[nodes.callers]]
 # name = "control"
 # tailscale_node = "control.example-tailnet.ts.net"
+# tailscale_login = "you@example.com"
 # public_key = "<output of `nucleus node keygen` on that machine>"
 
-# Nodes this machine places tasks on (the control plane's list).
+# Nodes this machine places tasks on (the control plane's list). A task runs
+# on a node only when it opts in (a pin, or a requirement the control plane
+# does not meet); everything else stays here.
 # [[nodes.peers]]
 # name = "worker"
 # url = "http://100.64.0.20:7787"
 # tailscale_node = "worker.example-tailnet.ts.net"
+# tailscale_tag = "tag:nucleus-node"

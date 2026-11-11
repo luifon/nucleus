@@ -9,6 +9,14 @@
 //! "Most free capacity", in order: more free session slots, then more
 //! available RAM, then lower load per CPU; the node name breaks a tie, so
 //! the choice is deterministic.
+//!
+//! **Defaults (review H1).** A task that states no requirement and no pin
+//! runs on the control plane; the worker never asks [`place`] for it
+//! (`tasks::place_with`). Work that needs the control plane's databases
+//! (`needs:db`), the vault (`needs:vault`, until the §5 sync gate gives
+//! nodes a synced copy) or the Mac (`needs:mac`, `app:<Mac app>`) declares
+//! it, and [`Requirements::missing`] enforces it: only the control plane's
+//! own report claims the databases and the vault, whatever a node says.
 
 use super::capabilities::Capabilities;
 use anyhow::{bail, Result};
@@ -25,6 +33,12 @@ pub struct Requirements {
     pub logins: Vec<String>,
     pub mac_apps: Vec<String>,
     pub min_ram_mb: Option<u64>,
+    /// The task reads or writes the control plane's databases (reminders,
+    /// tasks, work, WhatsApp …): it runs on the control plane.
+    pub control_plane: bool,
+    /// The task reads or writes the Obsidian vault: it runs where the vault
+    /// is current (the control plane until the §5 sync gate exists).
+    pub vault: bool,
 }
 
 impl Requirements {
@@ -32,8 +46,25 @@ impl Requirements {
         *self == Self::default()
     }
 
-    /// Parse `os:linux,toolchain:cargo,repo:x,login:gh,app:Mail,ram:8192`
-    /// (the `tasks start --requires` form). Repeated keys add up.
+    /// Requirements that only the control plane meets (`needs:db`,
+    /// `needs:vault`) and nothing else.
+    pub fn only_control_plane(&self) -> bool {
+        let mut rest = self.clone();
+        rest.control_plane = false;
+        rest.vault = false;
+        rest.is_empty()
+    }
+
+    /// What every task a chat session starts declares: its brief comes from a
+    /// conversation that keeps reminders, tasks and notes on the control
+    /// plane, so it needs the databases and the vault.
+    pub fn chat_default() -> Self {
+        Self { control_plane: true, vault: true, ..Self::default() }
+    }
+
+    /// Parse `os:linux,toolchain:cargo,repo:x,login:gh,app:Mail,ram:8192,
+    /// needs:db,needs:vault,needs:mac` (the `tasks start --requires` form).
+    /// Repeated keys add up.
     pub fn parse(spec: &str) -> Result<Self> {
         let mut r = Self::default();
         for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -59,7 +90,18 @@ impl Requirements {
                 "login" => r.logins.push(v),
                 "app" => r.mac_apps.push(v),
                 "ram" => r.min_ram_mb = Some(v.parse().map_err(|_| anyhow::anyhow!("ram:{v} is not a number of MB"))?),
-                other => bail!("unknown requirement key {other:?} (os, toolchain, repo, login, app, ram)"),
+                "needs" => match v.as_str() {
+                    "db" => r.control_plane = true,
+                    "vault" => r.vault = true,
+                    "mac" => {
+                        if r.os.as_deref().is_some_and(|o| o != "macos") {
+                            bail!("two different os requirements");
+                        }
+                        r.os = Some("macos".into())
+                    }
+                    other => bail!("needs:{other} is unknown (needs:db, needs:vault, needs:mac)"),
+                },
+                other => bail!("unknown requirement key {other:?} (os, toolchain, repo, login, app, ram, needs)"),
             }
         }
         Ok(r)
@@ -84,6 +126,12 @@ impl Requirements {
                 }
             }
         };
+        if self.control_plane && !c.control_plane {
+            out.push("the control plane's databases".into());
+        }
+        if self.vault && !c.vault {
+            out.push("a current vault copy".into());
+        }
         lacks(&c.toolchains, &self.toolchains, "toolchain", &mut out);
         lacks(&c.repos, &self.repos, "repo", &mut out);
         lacks(&c.logins, &self.logins, "login", &mut out);
@@ -186,6 +234,8 @@ mod tests {
             max_sessions: 4,
             active_sessions: 4 - free,
             version: "0".into(),
+            control_plane: false,
+            vault: false,
         }
     }
 
@@ -226,6 +276,28 @@ mod tests {
         assert!(place(&Requirements::default(), &nodes, Some("nowhere"), &[]).is_err());
         let e = place(&Requirements::default(), &nodes, Some("far"), &["far".into()]).unwrap_err();
         assert!(format!("{e}").contains("did not answer"));
+    }
+
+    /// Review H1: database-, vault- and Mac-bound work is declared and only
+    /// the control plane / the Mac meet it, however much free capacity a
+    /// node has.
+    #[test]
+    fn database_vault_and_mac_bound_work_stays_put() {
+        let mut mac = node("mac", "macos", 1, 1_000);
+        mac.control_plane = true;
+        mac.vault = true;
+        let homelab = node("homelab", "linux", 4, 30_000);
+        let nodes = [mac, homelab];
+        for spec in ["needs:db", "needs:vault", "needs:mac", "needs:db,toolchain:cargo", "app:Mail"] {
+            let r = Requirements::parse(spec).unwrap();
+            assert_eq!(place(&r, &nodes, None, &[]).unwrap().node, "mac", "{spec}");
+            let e = place(&r, &nodes, Some("homelab"), &[]).unwrap_err();
+            assert!(format!("{e}").contains("lacks"), "{spec}: {e}");
+        }
+        assert!(Requirements::chat_default().only_control_plane());
+        assert!(!Requirements::parse("needs:db,os:linux").unwrap().only_control_plane());
+        assert!(Requirements::parse("needs:cloud").is_err());
+        assert!(Requirements::parse("os:linux,needs:mac").is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! `nucleus node` — the ADR-047 node daemon and its operator commands.
 //!
 //!   nucleus node serve            run the daemon (systemd/launchd, or a terminal)
+//!   nucleus node signer           run the signer broker (as its own OS user)
 //!   nucleus node keygen           create this machine's signing key, print its public key
 //!   nucleus node pubkey           print the public key of the existing key
 //!   nucleus node caps [--json]    this machine's capability report
@@ -14,7 +15,7 @@
 //! session would hand that session's variables to every worker. The other
 //! commands are the operator's.
 
-use crate::node::{capabilities, client, identity, server, sign::Signer};
+use crate::node::{capabilities, client, identity, server, sign::Signer, signer};
 use crate::proc_tree::{self, Origin};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -31,6 +32,9 @@ struct Cli {
 enum Cmd {
     /// Run the node daemon on `[nodes] bind` (a tailnet address).
     Serve,
+    /// Run the signer broker on `[nodes] signer_socket`, as its own OS user:
+    /// it holds `[nodes] key_file` and signs the task workers' node requests.
+    Signer,
     /// Create this machine's Ed25519 signing key at `[nodes] key_file`
     /// (mode 0600) and print its public key.
     Keygen {
@@ -58,7 +62,10 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
             "a Nucleus session ({}) cannot run `nucleus node`: the node daemon and its keys are the operator's",
             n.kind
         ),
-        (Origin::Terminal | Origin::Detached, Cmd::Serve) => Ok(()),
+        (Origin::Terminal | Origin::Detached, Cmd::Serve | Cmd::Signer) => Ok(()),
+        (Origin::OperatorSession { .. }, Cmd::Signer) => {
+            bail!("start the signer broker from a terminal or its service, as its own OS user")
+        }
         (Origin::OperatorSession { .. }, Cmd::Serve) => bail!(
             "start the node daemon from a terminal or its service unit, not inside a Claude Code session \
              (its workers would inherit the session's variables)"
@@ -88,13 +95,46 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     bail!("[[nodes.callers]] {}: public_key is not a base64 Ed25519 key", c.name);
                 }
             }
+            cfg.check_identities()?;
+            check_install(&cfg, &server::install_paths())?;
+            if cfg.tmux_session == settings.tasks.tmux_session {
+                bail!("[nodes] tmux_session must differ from [tasks] tmux_session: the daemon ends unknown windows in its own session at start");
+            }
             let ws = settings.workspace_root()?;
             let identity: Arc<dyn identity::IdentityProvider> = Arc::from(identity::from_config(&cfg)?);
-            let host = Arc::new(server::LiveHost { settings: settings.clone(), workspace_root: ws.clone() });
+            let host = Arc::new(server::LiveHost::new(&settings, ws.clone()));
             let state = server::NodeState::new(cfg.clone(), ws, host, identity);
             let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("binding {bind}"))?;
             tracing::info!(node = %cfg.name, %bind, callers = cfg.callers.len(), "node daemon listening");
             server::serve(state, listener, shutdown_signal()).await
+        }
+        Cmd::Signer => {
+            let (Some(socket), Some(client_uid), Some(db)) =
+                (cfg.signer_socket.as_deref(), cfg.signer_client_uid, cfg.signer_tasks_db.as_deref())
+            else {
+                bail!("the signer broker needs [nodes] signer_socket, signer_client_uid and signer_tasks_db");
+            };
+            let me = signer::current_uid();
+            if me == client_uid {
+                bail!(
+                    "the signer broker must not run as the workspace user (uid {me}): every session of that \
+                     user could read its key; run it as its own OS user"
+                );
+            }
+            let key = Arc::new(Signer::load(&cfg.key_path())?);
+            let policy = Arc::new(signer::BrokerPolicy {
+                client_uid,
+                caller: cfg.name.clone(),
+                peers: cfg.peers.iter().map(|p| p.name.clone()).collect(),
+                ledger: Arc::new(signer::SqliteLedger { path: crate::config::expand_home(db) }),
+            });
+            let path = crate::config::expand_home(socket);
+            let listener = signer::bind(&path)?;
+            tracing::info!(socket = %path.display(), client_uid, "node signer broker listening");
+            tokio::select! {
+                r = signer::serve(listener, key, policy) => r,
+                _ = shutdown_signal() => Ok(()),
+            }
         }
         Cmd::Keygen { force } => {
             let path = cfg.key_path();
@@ -139,6 +179,27 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Refuse to serve when the daemon's binary or configuration can be changed
+/// by its own user (review L6): its remote workers run as that user. Only
+/// `[nodes] allow_writable_install = true` (development) lets it start, and
+/// health then reports the problem.
+fn check_install(cfg: &crate::config::NodesConfig, paths: &[std::path::PathBuf]) -> Result<()> {
+    let problems = server::writable_install_problems(paths);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    if cfg.allow_writable_install {
+        tracing::warn!(problems = ?problems, "node: serving with a writable install ([nodes] allow_writable_install)");
+        return Ok(());
+    }
+    bail!(
+        "the node daemon's binary or configuration is writable by the user it runs as, so a remote worker \
+         could change it ({}). Install the binary and run from a configuration directory owned by another \
+         user (see tools/systemd/nucleus-node.service.example)",
+        problems.join("; ")
+    )
 }
 
 fn base64_len(s: &str) -> Option<usize> {
@@ -210,6 +271,38 @@ mod tests {
         assert!(authorize(&op_session, &Cmd::Keygen { force: false }).is_ok());
         assert!(authorize(&Origin::Terminal, &Cmd::Check { peer: "x".into() }).is_ok());
         assert!(authorize(&Origin::Detached, &Cmd::Keygen { force: false }).is_err());
+        assert!(authorize(&Origin::Detached, &Cmd::Signer).is_ok());
+        assert!(authorize(&worker, &Cmd::Signer).is_err());
+        assert!(authorize(&op_session, &Cmd::Signer).is_err());
+    }
+
+    /// Review L6: a writable binary or configuration stops the daemon, unless
+    /// development explicitly allows it.
+    #[test]
+    fn a_writable_install_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("nucleus.toml");
+        std::fs::write(&f, "").unwrap();
+        let mut cfg = crate::config::NodesConfig::default();
+        assert!(check_install(&cfg, &[f.clone()]).is_err());
+        // A missing file in a writable directory is writable too.
+        assert!(check_install(&cfg, &[dir.path().join("absent")]).is_err());
+        cfg.allow_writable_install = true;
+        assert!(check_install(&cfg, &[f.clone()]).is_ok());
+        cfg.allow_writable_install = false;
+        // Read-only file in a read-only directory (as a non-root user).
+        if signer::current_uid() != 0 {
+            let ro = dir.path().join("ro");
+            std::fs::create_dir(&ro).unwrap();
+            let g = ro.join("nucleus.toml");
+            std::fs::write(&g, "").unwrap();
+            std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let r = check_install(&cfg, &[g.clone(), ro.clone()]);
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(r.is_ok(), "{r:?}");
+        }
     }
 
     #[test]

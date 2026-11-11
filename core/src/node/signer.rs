@@ -1,0 +1,543 @@
+//! The signer broker (ADR-047, review M1): the only process that holds the
+//! control plane's signing key.
+//!
+//! The key used to be a file of the operator's user, so every session that
+//! user runs (a worker steered by a web page, a chat session steered by a
+//! message) could read it and sign node requests itself: start sessions on
+//! another machine and drive other tasks' sessions, past every ADR-033
+//! process-tree check. Now:
+//!
+//! - `nucleus node signer` runs as **its own OS user** (it refuses to run as
+//!   the workspace user) and owns the key file (mode 0600, refused if
+//!   another user owns it or can read it). The workspace user cannot read
+//!   the key, the broker's memory or its environment.
+//! - The control plane never loads the key. [`Broker`] asks the broker over
+//!   a Unix socket for each request's signature; it refuses a broker that
+//!   runs as its own uid ([`check_broker_uid`]).
+//! - The broker answers only processes of the configured workspace uid
+//!   (peer credentials), and signs only the routes the task worker uses
+//!   ([`route`]), with its own time and nonce. Its caller check, applied to
+//!   every request that touches a session ([`decide`]): the requesting
+//!   process is the task's own worker (`runner_pid` of a running task in
+//!   tasks.db, read-only), the task is placed on the target node, and the
+//!   session is the task's recorded session. Closing the session of a
+//!   finished task is allowed to any workspace process (the sweep does it).
+//!   Capability and health reads need no task: they change nothing.
+//!
+//! **Residual (documented, not isolation).** The broker trusts tasks.db,
+//! which the workspace user can write: same-user code that forges a running
+//! task row with its own pid can get a session started for that forged
+//! task. ADR-033 records the same limit for the CLIs ("do not work around
+//! these checks"). What it can no longer do: read the key, sign arbitrary
+//! requests, or drive a session another task's worker started.
+
+use super::sign::{self, Signer};
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One signature request (a JSON line on the socket).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignRequest {
+    pub target: String,
+    pub caller: String,
+    pub method: String,
+    pub path: String,
+    /// The request body (JSON, so UTF-8); empty for none.
+    #[serde(default)]
+    pub body: String,
+    /// The task the request is for (the worker's own task).
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Signed {
+    pub ts: i64,
+    pub nonce: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Reply {
+    #[serde(default)]
+    signed: Option<Signed>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Signs node requests for the client.
+#[async_trait]
+pub trait RequestSigner: Send + Sync {
+    async fn sign(&self, req: &SignRequest) -> Result<Signed>;
+}
+
+/// A key in this process. Only the broker itself and tests use it; the
+/// control plane's client always goes through [`Broker`].
+pub struct LocalKey(pub Arc<Signer>);
+
+#[async_trait]
+impl RequestSigner for LocalKey {
+    async fn sign(&self, req: &SignRequest) -> Result<Signed> {
+        Ok(sign_now(&self.0, req))
+    }
+}
+
+fn sign_now(key: &Signer, req: &SignRequest) -> Signed {
+    let ts = chrono::Utc::now().timestamp();
+    let nonce = sign::nonce();
+    let canonical = sign::canonical(&req.target, &req.caller, &req.method, &req.path, ts, &nonce, req.body.as_bytes());
+    Signed { ts, signature: key.sign(&canonical), nonce }
+}
+
+const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest request line: a body is at most `server::MAX_BODY_BYTES`.
+const MAX_LINE: usize = super::server::MAX_BODY_BYTES * 2 + 4096;
+
+/// The client side: ask the broker on its socket.
+pub struct Broker {
+    pub socket: PathBuf,
+    /// Refuse a broker that runs as this process's uid. Only tests turn it
+    /// off (they cannot run as two users).
+    pub require_other_uid: bool,
+}
+
+/// The broker must run as another user than the client: a broker of the
+/// same uid would keep the key where the client's sessions can read it.
+pub fn check_broker_uid(own: u32, broker: u32) -> Result<()> {
+    if own == broker {
+        bail!(
+            "the signer broker runs as this user (uid {own}): its key would be readable by every \
+             session of this user; run `nucleus node signer` as its own OS user"
+        );
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl RequestSigner for Broker {
+    async fn sign(&self, req: &SignRequest) -> Result<Signed> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let work = async {
+            let s = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .with_context(|| format!("connecting to the signer broker at {}", self.socket.display()))?;
+            if self.require_other_uid {
+                let cred = s.peer_cred().context("reading the signer broker's credentials")?;
+                check_broker_uid(current_uid(), cred.uid())?;
+            }
+            let (r, mut w) = s.into_split();
+            let mut line = serde_json::to_vec(req)?;
+            line.push(b'\n');
+            w.write_all(&line).await?;
+            let mut out = String::new();
+            tokio::io::BufReader::new(r.take(64 * 1024)).read_line(&mut out).await?;
+            let reply: Reply = serde_json::from_str(out.trim()).context("the signer broker's answer is not JSON")?;
+            match (reply.signed, reply.error) {
+                (Some(s), None) => Ok(s),
+                (_, Some(e)) => bail!("the signer broker refused: {e}"),
+                _ => bail!("the signer broker gave no signature"),
+            }
+        };
+        tokio::time::timeout(BROKER_TIMEOUT, work).await.context("the signer broker did not answer")?
+    }
+}
+
+pub fn current_uid() -> u32 {
+    // SAFETY: getuid has no failure mode.
+    unsafe { libc::getuid() }
+}
+
+// ── broker policy ───────────────────────────────────────────────────────
+
+/// The node routes the task worker uses; nothing else is signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Capabilities,
+    Health,
+    Spawn,
+    Submit(String),
+    Transcript(String),
+    Close(String),
+}
+
+/// Parse a method and path into a [`Route`]. Strict: the transcript query
+/// is exactly `offset=<digits>`, a session id is a UUID, nothing else.
+pub fn route(method: &str, path: &str) -> Option<Route> {
+    let sid = |s: &str| super::is_session_id(s).then(|| s.to_string());
+    match (method, path) {
+        ("GET", "/v1/capabilities") => return Some(Route::Capabilities),
+        ("GET", "/v1/health") => return Some(Route::Health),
+        ("POST", "/v1/sessions") => return Some(Route::Spawn),
+        _ => {}
+    }
+    let rest = path.strip_prefix("/v1/sessions/")?;
+    match method {
+        "POST" => rest.strip_suffix("/submit").and_then(sid).map(Route::Submit),
+        "DELETE" => sid(rest).map(Route::Close),
+        "GET" => {
+            let (id, q) = rest.split_once("/transcript?offset=")?;
+            if q.is_empty() || q.len() > 20 || !q.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            sid(id).map(Route::Transcript)
+        }
+        _ => None,
+    }
+}
+
+/// What the broker reads about a task from tasks.db.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskFacts {
+    pub status: String,
+    pub runner_pid: Option<i64>,
+    pub host: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[async_trait]
+pub trait TaskLedger: Send + Sync {
+    async fn task(&self, id: &str) -> Result<Option<TaskFacts>>;
+}
+
+/// tasks.db, opened read-only for every lookup.
+pub struct SqliteLedger {
+    pub path: PathBuf,
+}
+
+#[async_trait]
+impl TaskLedger for SqliteLedger {
+    async fn task(&self, id: &str) -> Result<Option<TaskFacts>> {
+        use sqlx::ConnectOptions;
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
+        let mut conn = opts.connect().await.with_context(|| format!("opening {} read-only", self.path.display()))?;
+        let row: Option<(String, Option<i64>, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT status, runner_pid, host, session_id FROM tasks WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&mut conn)
+                .await?;
+        Ok(row.map(|(status, runner_pid, host, session_id)| TaskFacts { status, runner_pid, host, session_id }))
+    }
+}
+
+fn is_finished(status: &str) -> bool {
+    matches!(status, "done" | "failed" | "cancelled" | "interrupted")
+}
+
+/// The broker's caller check for one request. Pure.
+pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&TaskFacts>) -> Result<()> {
+    if matches!(route, Route::Capabilities | Route::Health) {
+        return Ok(());
+    }
+    let Some(task_id) = req.task_id.as_deref().filter(|t| super::is_task_id(t)) else {
+        bail!("a session request must name its task");
+    };
+    let Some(f) = facts else { bail!("task {task_id} is not in the ledger") };
+    if f.host.as_deref() != Some(req.target.as_str()) {
+        bail!("task {task_id} is not placed on {}", req.target);
+    }
+    let own_worker = f.status == "running" && f.runner_pid == Some(peer_pid as i64);
+    match route {
+        Route::Spawn => {
+            let body: super::SpawnWorker =
+                serde_json::from_str(&req.body).context("the session start is not a worker start")?;
+            if body.task_id != task_id {
+                bail!("the session start is for another task");
+            }
+            if !own_worker {
+                bail!("only task {task_id}'s own running worker may start its session");
+            }
+        }
+        Route::Submit(sid) | Route::Transcript(sid) | Route::Close(sid) => {
+            if f.session_id.as_deref() != Some(sid.as_str()) {
+                bail!("session {sid} is not task {task_id}'s session");
+            }
+            let closing_finished = matches!(route, Route::Close(_)) && is_finished(&f.status);
+            if !own_worker && !closing_finished {
+                bail!("only task {task_id}'s own running worker may use its session");
+            }
+        }
+        Route::Capabilities | Route::Health => unreachable!(),
+    }
+    Ok(())
+}
+
+/// What the broker serves.
+pub struct BrokerPolicy {
+    /// The workspace user's uid; no one else is answered.
+    pub client_uid: u32,
+    /// This control plane's caller name; the only one signed for.
+    pub caller: String,
+    /// The configured peers; the only targets signed for.
+    pub peers: Vec<String>,
+    pub ledger: Arc<dyn TaskLedger>,
+}
+
+impl BrokerPolicy {
+    /// Check and sign one request from the process `pid` of `uid`.
+    pub async fn handle(&self, key: &Signer, uid: u32, pid: Option<i32>, req: &SignRequest) -> Result<Signed> {
+        if uid != self.client_uid {
+            bail!("uid {uid} may not ask for signatures");
+        }
+        let Some(pid) = pid.filter(|p| *p > 0) else { bail!("the requesting process is unknown") };
+        if req.caller != self.caller {
+            bail!("caller {:?} is not this control plane", req.caller);
+        }
+        if !self.peers.iter().any(|p| p == &req.target) {
+            bail!("{:?} is not a configured peer", req.target);
+        }
+        if req.body.len() > super::server::MAX_BODY_BYTES {
+            bail!("body too large");
+        }
+        let Some(r) = route(&req.method, &req.path) else {
+            bail!("{} {} is not a route the task worker uses", req.method, req.path);
+        };
+        let facts = match (&r, req.task_id.as_deref()) {
+            (Route::Capabilities | Route::Health, _) | (_, None) => None,
+            (_, Some(t)) if !super::is_task_id(t) => None,
+            (_, Some(t)) => self.ledger.task(t).await?,
+        };
+        decide(&r, req, pid, facts.as_ref())?;
+        Ok(sign_now(key, req))
+    }
+}
+
+/// The peer's process id: from the socket's credentials, or on macOS from
+/// `LOCAL_PEERPID`.
+fn peer_pid(s: &tokio::net::UnixStream, cred: &tokio::net::unix::UCred) -> Option<i32> {
+    if let Some(p) = cred.pid() {
+        return Some(p);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: pid and len describe a valid buffer for the option.
+        let r = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut libc::pid_t as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if r == 0 && pid > 0 {
+            return Some(pid);
+        }
+    }
+    let _ = s;
+    None
+}
+
+/// Serve signature requests on `listener` (the broker, `nucleus node signer`).
+pub async fn serve(listener: tokio::net::UnixListener, key: Arc<Signer>, policy: Arc<BrokerPolicy>) -> Result<()> {
+    let limit = Arc::new(tokio::sync::Semaphore::new(16));
+    loop {
+        let (s, _) = listener.accept().await.context("accepting on the signer socket")?;
+        let Ok(permit) = limit.clone().acquire_owned().await else { bail!("closed") };
+        let (key, policy) = (key.clone(), policy.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) = tokio::time::timeout(BROKER_TIMEOUT, one(s, &key, &policy)).await {
+                tracing::warn!(err = %e, "signer: a request timed out");
+            }
+        });
+    }
+}
+
+async fn one(s: tokio::net::UnixStream, key: &Signer, policy: &BrokerPolicy) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (uid, pid) = match s.peer_cred() {
+        Ok(c) => (c.uid(), peer_pid(&s, &c)),
+        Err(e) => {
+            tracing::warn!(err = %e, "signer: no peer credentials; refused");
+            return;
+        }
+    };
+    let (r, mut w) = s.into_split();
+    let mut line = String::new();
+    let read = tokio::io::BufReader::new(r.take(MAX_LINE as u64)).read_line(&mut line).await;
+    let reply = match read.map_err(anyhow::Error::from).and_then(|_| {
+        serde_json::from_str::<SignRequest>(line.trim()).context("not a signature request")
+    }) {
+        Err(e) => Reply { signed: None, error: Some(format!("{e:#}")) },
+        Ok(req) => match policy.handle(key, uid, pid, &req).await {
+            Ok(signed) => {
+                tracing::info!(uid, pid, target = %req.target, method = %req.method, path = %req.path, task = ?req.task_id, "signer: signed");
+                Reply { signed: Some(signed), error: None }
+            }
+            Err(e) => {
+                tracing::warn!(uid, pid, target = %req.target, method = %req.method, path = %req.path, task = ?req.task_id, err = %format!("{e:#}"), "signer: refused");
+                Reply { signed: None, error: Some(format!("{e:#}")) }
+            }
+        },
+    };
+    let mut out = serde_json::to_vec(&reply).unwrap_or_default();
+    out.push(b'\n');
+    let _ = w.write_all(&out).await;
+}
+
+/// Bind the broker's socket: remove a stale one, bind, and let the workspace
+/// user connect (the peer-credential check decides who is answered).
+pub fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() {
+            bail!("{} exists and is not a socket", path.display());
+        }
+        std::fs::remove_file(path)?;
+    }
+    let l = tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(l)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    pub(crate) struct FixedLedger(pub std::sync::Mutex<HashMap<String, TaskFacts>>);
+
+    #[async_trait]
+    impl TaskLedger for FixedLedger {
+        async fn task(&self, id: &str) -> Result<Option<TaskFacts>> {
+            Ok(self.0.lock().unwrap().get(id).cloned())
+        }
+    }
+
+    const TASK: &str = "0123456789abcdef0123456789abcdef";
+    const SID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn req(method: &str, path: &str, body: &str, task: Option<&str>) -> SignRequest {
+        SignRequest {
+            target: "homelab".into(),
+            caller: "mac".into(),
+            method: method.into(),
+            path: path.into(),
+            body: body.into(),
+            task_id: task.map(str::to_string),
+        }
+    }
+
+    fn running(pid: i64) -> TaskFacts {
+        TaskFacts { status: "running".into(), runner_pid: Some(pid), host: Some("homelab".into()), session_id: Some(SID.into()) }
+    }
+
+    #[test]
+    fn only_worker_routes() {
+        assert_eq!(route("GET", "/v1/capabilities"), Some(Route::Capabilities));
+        assert_eq!(route("POST", "/v1/sessions"), Some(Route::Spawn));
+        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/submit")), Some(Route::Submit(SID.into())));
+        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/transcript?offset=12")), Some(Route::Transcript(SID.into())));
+        assert_eq!(route("DELETE", &format!("/v1/sessions/{SID}")), Some(Route::Close(SID.into())));
+        // `ask`, odd queries, bad ids and other methods are never signed.
+        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/ask")), None);
+        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/transcript?offset=1&x=2")), None);
+        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/transcript?offset=")), None);
+        assert_eq!(route("DELETE", "/v1/sessions/../x"), None);
+        assert_eq!(route("PUT", "/v1/sessions"), None);
+        assert_eq!(route("GET", "/v1/capabilities?x"), None);
+    }
+
+    /// Review M1: a session that is not the task's own worker cannot get a
+    /// session started or driven, even for a real task.
+    #[test]
+    fn only_the_tasks_own_worker_drives_its_session() {
+        let spawn_body = serde_json::json!({"task_id": TASK, "profile": "agentic"}).to_string();
+        let f = running(4242);
+        let spawn = req("POST", "/v1/sessions", &spawn_body, Some(TASK));
+        assert!(decide(&Route::Spawn, &spawn, 4242, Some(&f)).is_ok());
+        // Another process of the same user (a chat session, a worker).
+        assert!(decide(&Route::Spawn, &spawn, 999, Some(&f)).is_err());
+        // No task, an unknown task, a task placed elsewhere, a finished task.
+        assert!(decide(&Route::Spawn, &req("POST", "/v1/sessions", &spawn_body, None), 4242, Some(&f)).is_err());
+        assert!(decide(&Route::Spawn, &spawn, 4242, None).is_err());
+        let elsewhere = TaskFacts { host: Some("other".into()), ..f.clone() };
+        assert!(decide(&Route::Spawn, &spawn, 4242, Some(&elsewhere)).is_err());
+        let done = TaskFacts { status: "done".into(), ..f.clone() };
+        assert!(decide(&Route::Spawn, &spawn, 4242, Some(&done)).is_err());
+        // A body for another task under this task's name.
+        let other_body = serde_json::json!({"task_id": "f".repeat(32), "profile": "agentic"}).to_string();
+        assert!(decide(&Route::Spawn, &req("POST", "/v1/sessions", &other_body, Some(TASK)), 4242, Some(&f)).is_err());
+
+        let sub = req("POST", &format!("/v1/sessions/{SID}/submit"), "{}", Some(TASK));
+        assert!(decide(&Route::Submit(SID.into()), &sub, 4242, Some(&f)).is_ok());
+        assert!(decide(&Route::Submit(SID.into()), &sub, 999, Some(&f)).is_err());
+        // Another task's session.
+        let other_sid = "99999999-2222-3333-4444-555555555555";
+        assert!(decide(&Route::Submit(other_sid.into()), &sub, 4242, Some(&f)).is_err());
+        // Closing a finished task's session is anyone's (the sweep), a
+        // running one's only the worker's.
+        let close = req("DELETE", &format!("/v1/sessions/{SID}"), "", Some(TASK));
+        assert!(decide(&Route::Close(SID.into()), &close, 999, Some(&done)).is_ok());
+        assert!(decide(&Route::Close(SID.into()), &close, 999, Some(&f)).is_err());
+        // Reads of capabilities need no task.
+        assert!(decide(&Route::Capabilities, &req("GET", "/v1/capabilities", "", None), 1, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_broker_checks_uid_caller_and_target() {
+        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(77))]))));
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger };
+        let caps = req("GET", "/v1/capabilities", "", None);
+        assert!(p.handle(&key, 501, Some(1), &caps).await.is_ok());
+        assert!(p.handle(&key, 502, Some(1), &caps).await.is_err());
+        assert!(p.handle(&key, 501, None, &caps).await.is_err());
+        assert!(p.handle(&key, 501, Some(1), &SignRequest { caller: "laptop".into(), ..caps.clone() }).await.is_err());
+        assert!(p.handle(&key, 501, Some(1), &SignRequest { target: "far".into(), ..caps.clone() }).await.is_err());
+        let ask = req("POST", &format!("/v1/sessions/{SID}/ask"), "{}", Some(TASK));
+        assert!(p.handle(&key, 501, Some(77), &ask).await.is_err());
+        // A signature it gives verifies with the broker's public key.
+        let s = p.handle(&key, 501, Some(77), &req("POST", &format!("/v1/sessions/{SID}/submit"), "{}", Some(TASK))).await.unwrap();
+        let c = sign::canonical("homelab", "mac", "POST", &format!("/v1/sessions/{SID}/submit"), s.ts, &s.nonce, b"{}");
+        assert!(sign::verify(&key.public_key_b64(), &c, &s.signature));
+    }
+
+    /// The socket round trip, with the real peer credentials of this test
+    /// process (same uid, so the client's other-uid check is off here; it is
+    /// tested by [`check_broker_uid`] below).
+    #[tokio::test]
+    async fn over_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.sock");
+        let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let me = std::process::id() as i64;
+        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(me))]))));
+        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger });
+        let l = bind(&path).unwrap();
+        tokio::spawn(serve(l, key.clone(), policy));
+        let b = Broker { socket: path.clone(), require_other_uid: false };
+        let sub = req("POST", &format!("/v1/sessions/{SID}/submit"), "{}", Some(TASK));
+        assert!(b.sign(&sub).await.is_ok());
+        let e = b.sign(&req("POST", &format!("/v1/sessions/{SID}/ask"), "{}", Some(TASK))).await.unwrap_err();
+        assert!(format!("{e:#}").contains("refused"), "{e:#}");
+        // The client refuses a broker of its own uid.
+        let strict = Broker { socket: path, require_other_uid: true };
+        assert!(format!("{:#}", strict.sign(&sub).await.unwrap_err()).contains("own OS user"));
+        assert!(check_broker_uid(501, 502).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_ledger_reads_tasks_db_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let pool = crate::tasks::open(dir.path()).await.unwrap();
+        sqlx::query("INSERT INTO tasks (id, kind, title, brief, origin, requested_by, status, created_at, runner_pid, host, session_id)
+                     VALUES (?1, 'general', 't', 'b', 'cli', 'operator', 'running', '2026-01-01T00:00:00Z', 77, 'homelab', ?2)")
+            .bind(TASK)
+            .bind(SID)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let l = SqliteLedger { path: dir.path().join("memory/tasks.db") };
+        assert_eq!(l.task(TASK).await.unwrap(), Some(running(77)));
+        assert_eq!(l.task(&"e".repeat(32)).await.unwrap(), None);
+    }
+}

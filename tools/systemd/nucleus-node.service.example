@@ -1,7 +1,18 @@
 # ADR-047 node daemon as a systemd *user* service (Linux nodes).
 #
-# Render: replace __USER_HOME__ with the home of the user the daemon runs as
-# (on a worker machine, the dedicated worker user of ADR-047 §6), then:
+# Install (as root, once): the daemon's remote workers run as the same user
+# as the daemon, so that user must not be able to change the daemon's binary
+# or configuration (the daemon refuses to start otherwise; see the ADR-047
+# implementation notes, "Install"):
+#
+#   install -o root -g root -m 0755 target/release/nucleus /usr/local/lib/nucleus-node/nucleus
+#   install -d -o root -g root -m 0755 /etc/nucleus-node
+#   install -o root -g <worker group> -m 0640 nucleus.toml .env /etc/nucleus-node/
+#
+# The .env there sets NUCLEUS_WORKSPACE_ROOT to the worker user's writable
+# workspace. Render this file: replace __USER_HOME__ with the home of the
+# user the daemon runs as (on a worker machine, the dedicated worker user of
+# ADR-047 §6), then, as that user:
 #
 #   sed "s|__USER_HOME__|$HOME|g" tools/systemd/nucleus-node.service.example \
 #     > ~/.config/systemd/user/nucleus-node.service
@@ -10,25 +21,33 @@
 #   loginctl enable-linger "$USER"     # run without a login session
 #
 # The daemon refuses to start unless nucleus.toml has [nodes] enabled = true
-# and [nodes] bind is this machine's tailnet address. systemd, like launchd,
-# gives a user service no login-shell PATH (CLAUDE.md Rule 5): PATH and
-# NUCLEUS_CLAUDE_BIN are set here.
+# and [nodes] bind is this machine's tailnet address. A user unit cannot
+# order itself after tailscaled (a system unit), so on boot the bind fails
+# until Tailscale is up and the restart below retries it every 10 s.
+#
+# systemd, like launchd, gives a user service no login-shell PATH (CLAUDE.md
+# Rule 5): PATH and NUCLEUS_CLAUDE_BIN are set here.
+#
+# KillMode=process: a stop signals the daemon only. The daemon closes its
+# sessions itself within [nodes] shutdown_grace_secs (default 10 s, below
+# TimeoutStopSec). The tmux server is not killed with the daemon: it may
+# host other sessions of this user, and if the daemon dies without closing
+# its windows (crash, OOM, SIGKILL) the next start adopts or ends every
+# window in [nodes] tmux_session and logs which (memory/node/reconcile.jsonl).
 
 [Unit]
 Description=Nucleus node daemon (ADR-047)
-After=network-online.target tailscaled.service
-Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=__USER_HOME__/Development/nucleus
-ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus node serve
+WorkingDirectory=/etc/nucleus-node
+ExecStart=/usr/local/lib/nucleus-node/nucleus node serve
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=10
-# The daemon closes its sessions on SIGTERM; give it time to do so.
+KillMode=process
 TimeoutStopSec=30
 NoNewPrivileges=yes
 PrivateTmp=no

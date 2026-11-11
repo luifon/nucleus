@@ -18,10 +18,11 @@
 //! Everything is behind `[nodes] enabled` (default false): with it off no
 //! task gets a host and the daemon refuses to start.
 //!
-//! **Not isolation.** The control plane's signing key is a file of the
-//! operator's user, readable by every session that user runs (ADR-033
-//! records the same limit for the CLIs). A node trusts a caller's key, not
-//! the process that holds it.
+//! - [`signer`]: the signer broker. The control plane's signing key is held
+//!   by `nucleus node signer`, running as its own OS user; it signs only the
+//!   task worker's own requests (review M1). The workspace user's sessions
+//!   cannot read the key. Residual: the broker trusts tasks.db, which that
+//!   user can write (ADR-033: not isolation).
 
 pub mod capabilities;
 pub mod client;
@@ -29,6 +30,7 @@ pub mod identity;
 pub mod placement;
 pub mod server;
 pub mod sign;
+pub mod signer;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,11 @@ pub struct SpawnWorker {
     /// `None`: the node's workspace root.
     #[serde(default)]
     pub workdir: Option<String>,
+    /// Digest of the worker posture the caller would give this profile
+    /// locally (`crate::tasks::worker_posture`). The node refuses a start
+    /// when its own differs (review L5).
+    #[serde(default)]
+    pub posture: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
