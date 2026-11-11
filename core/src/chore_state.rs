@@ -22,7 +22,7 @@ use std::path::Path;
 
 pub const DB_PATH: &str = "memory/chore_state.db";
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration {
         version: 1,
         name: "adr029-chore-state",
@@ -50,6 +50,9 @@ const MIGRATIONS: &[crate::migrate::Migration] = &[
         ),
     },
 ];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;

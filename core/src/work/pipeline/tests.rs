@@ -1910,6 +1910,23 @@ async fn no_to_a_confirmation_does_nothing() {
 }
 
 #[tokio::test]
+async fn a_confirmation_invalidated_by_a_snapshot_restore_does_nothing() {
+    // ADR-043 §4: a restore starts a new authorization epoch and closes every
+    // confirmation that was waiting; a later "yes" answers nothing.
+    let f = fixture().await;
+    accept_with_body(&f, 1, HIDDEN_BODY).await;
+    tick(&f).await;
+    inbound(&f, 1, "r1", "release").await;
+    tick(&f).await;
+    assert_eq!(confirmation_states(&f).await, ["pending"]);
+    assert_eq!(store::invalidate_open_confirmations(&f.ctx.db).await.unwrap(), 1);
+    inbound_dm(&f, "r2", "yes").await;
+    tick(&f).await;
+    assert_eq!(item1(&f).await.stage(), Stage::Held);
+    assert_eq!(confirmation_states(&f).await, ["invalidated"]);
+}
+
+#[tokio::test]
 async fn an_expired_confirmation_does_nothing() {
     let f = fixture().await;
     accept_with_body(&f, 1, HIDDEN_BODY).await;

@@ -14,6 +14,8 @@
 use anyhow::{Result, bail};
 use std::ffi::OsString;
 
+mod schemas;
+
 const USAGE: &str = "\
 nucleus — Nucleus services and operator tools
 
@@ -39,6 +41,13 @@ Operator tools:
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
+
+Updates (ADR-043):
+  generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
+  rollback              install the previous generation again
+  self-test             check this build without writing to the databases
+  schema-versions       the migration versions of every database, as JSON
+  --version             print the version
 
 Every command accepts --help.
 ";
@@ -67,13 +76,23 @@ async fn main() -> Result<()> {
     let cmd = argv.remove(1);
     let name = cmd.to_string_lossy().to_string();
 
+    // Read by the install and by every check round of the window (ADR-043):
+    // no tracing setup, no settings, no I/O.
+    if matches!(name.as_str(), "--version" | "-V" | "version") {
+        println!("nucleus {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
     let mut sub: Vec<OsString> = vec![OsString::from(format!("nucleus {name}"))];
     sub.extend(argv.into_iter().skip(1));
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills") {
+    if matches!(
+        name.as_str(),
+        "tasks" | "session-send" | "session-search" | "work" | "events" | "skills" | "generations" | "rollback" | "self-test" | "schema-versions"
+    ) {
         nucleus_core::init_tracing_stderr();
     } else {
         nucleus_core::init_tracing();
@@ -109,6 +128,13 @@ async fn main() -> Result<()> {
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
+        "generations" => generations::run(sub).await,
+        "rollback" => generations::run_rollback(sub).await,
+        "self-test" => generations::run_self_test(sub, schemas::ALL).await,
+        "schema-versions" => {
+            no_args(&name, &sub, "print the migration versions of every database as JSON")?;
+            generations::print_schema_versions(schemas::ALL)
+        }
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

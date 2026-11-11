@@ -1192,7 +1192,7 @@ fn mix(mut z: u64) -> u64 {
 
 // ─── history store ──────────────────────────────────────────────────────────
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration {
     version: 1,
     name: "adr035-vault-check",
@@ -1242,6 +1242,9 @@ const MIGRATIONS: &[crate::migrate::Migration] = &[
         ),
     },
 ];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     open_at(&workspace_root.join(DB_PATH)).await

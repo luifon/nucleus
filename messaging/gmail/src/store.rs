@@ -27,7 +27,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
 }
 
 /// Versioned migrations (ADR-020).
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
     version: 1,
     name: "baseline-adr007",
     step: nucleus_core::migrate::Step::Sql(
@@ -51,6 +51,9 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate:
         "#,
     ),
 }];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: "memory/gmail.db", migrations: MIGRATIONS };
 
 pub async fn read_watermark(pool: &SqlitePool) -> Result<Option<DateTime<Utc>>> {
     let row: Option<(String,)> = sqlx::query_as(

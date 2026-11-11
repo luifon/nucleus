@@ -85,7 +85,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
 
 /// Versioned migrations (ADR-020). v1 is this DB's historical
 /// `ensure_schema` body, which heals a pre-ADR-006 DB.
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
     nucleus_core::migrate::Migration {
         version: 1,
         name: "baseline-adr006-008-015",
@@ -190,6 +190,9 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         step: nucleus_core::migrate::Step::Sql("DROP TABLE IF EXISTS reminder_daily_session"),
     },
 ];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: crate::DB_PATH, migrations: MIGRATIONS };
 
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(ensure_schema(pool))

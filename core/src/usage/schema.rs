@@ -204,3 +204,6 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
         )",
     ),
 }];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: super::DB_PATH, migrations: MIGRATIONS };

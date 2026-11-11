@@ -11,12 +11,19 @@
 # Install: cargo builds with the `install-build` profile (Cargo.toml) into
 # target/install-build/, which no job runs. This script copies
 # target/install-build/nucleus to a temporary file in target/release/, signs
-# and verifies the copy, and moves it over target/release/nucleus.
-# target/release/nucleus is written only by that final `mv`, never in place:
-# macOS stops a signed file that was changed in place when it launches it
-# ("Code Signature Invalid", termination reason CODESIGNING), and an in-place
-# change also affects the running processes of the old file. If signing or verification fails, target/release/nucleus stays
-# unchanged.
+# and verifies the copy, and hands it to `<copy> generations install`
+# (ADR-043), which keeps it as a numbered generation in [generations] dir
+# (default generations/, outside target/), snapshots the databases whose
+# schema the build changes, moves a copy over target/release/nucleus by a
+# rename, restarts the jobs that keep a process of the binary, and starts the
+# check window supervisor from the previous generation. The last 3
+# generations are kept; `nucleus rollback` installs the previous one.
+# target/release/nucleus is only ever replaced by a rename, never changed in
+# place: macOS stops a signed file that was changed in place when it launches
+# it ("Code Signature Invalid", termination reason CODESIGNING), and an
+# in-place change also affects the running processes of the old file. If
+# signing, verification or the install's checks fail, target/release/nucleus
+# stays unchanged.
 #
 # target/release/ holds only the installed binary. After every install this
 # script deletes every other entry there (deps/, build/, .fingerprint/, … from
@@ -144,7 +151,19 @@ chmod 755 "$NEW"
 # --force because the linker already ad-hoc signed it; we replace that.
 codesign --force --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
 verify "$NEW"
-mv -f "$NEW" "$BIN"
+
+# ADR-043: the new build becomes a generation and is moved into place by the
+# install, which also opens the check window.
+BUILT_AT="$(stat -f %m "$BUILT" 2>/dev/null || stat -c %Y "$BUILT")"
+SOURCE_REV="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)"
+if [ -n "$SOURCE_REV" ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  SOURCE_REV="$SOURCE_REV+changes"
+fi
+if ! "$NEW" generations install --binary "$REPO/$NEW" --root "$REPO" --built-at "$BUILT_AT" \
+    ${SOURCE_REV:+--source-rev "$SOURCE_REV"}; then
+  echo "✖ the install of the new build failed (see above)" >&2
+  exit 1
+fi
 verify "$BIN"
 
 # target/release/ holds only the installed binary.

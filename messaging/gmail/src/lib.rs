@@ -18,6 +18,9 @@ mod store;
 mod metabolize;
 mod cli;
 
+/// gmail.db and its migrations (ADR-043).
+pub use store::SCHEMA;
+
 /// Entry point for the `nucleus gmail-metabolism` subcommand. `args` is the
 /// full argv for this subcommand, argv[0] included, so clap renders usage
 /// under the right name.

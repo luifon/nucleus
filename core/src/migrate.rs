@@ -42,6 +42,24 @@ pub struct Migration {
     pub step: Step,
 }
 
+/// One database and the migration list this build applies to it. Every
+/// database migrated by this runner declares one `SCHEMA` constant next to
+/// its migrations; the `nucleus` binary lists them all (`nucleus
+/// schema-versions`), and an install compares that list with each
+/// database's `schema_migrations` ledger to decide which databases to
+/// snapshot first (ADR-043).
+pub struct Schema {
+    /// Path relative to the workspace root, e.g. `memory/tasks.db`.
+    pub db: &'static str,
+    pub migrations: &'static [Migration],
+}
+
+impl Schema {
+    pub fn versions(&self) -> Vec<i64> {
+        self.migrations.iter().map(|m| m.version).collect()
+    }
+}
+
 /// Apply all unapplied migrations in order; returns how many ran.
 ///
 /// Concurrency: two processes booting at once serialize on SQLite's write

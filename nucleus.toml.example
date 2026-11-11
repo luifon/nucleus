@@ -414,3 +414,20 @@ max_runtime_hours = 12
 # output = 22.5
 # cache_read = 0.6
 # cache_write = 7.5
+
+# ADR-043 update generations and rollback. tools/build.sh keeps the last 3
+# signed builds in `dir` (outside target/), snapshots the databases whose
+# schema a new build changes, and starts a check window after every install.
+# A window supervisor started from the previous generation runs the checks;
+# a failed check alerts at once, and a build still failing at the end of the
+# window is rolled back. Every key is optional.
+# [generations]
+# dir = "generations"
+# check_window = "30m"
+# check_interval = "1m"
+# check_timeout = "2m"
+# service_check = ["tools/launchd/check.sh", "--since", "{since}"]
+# alert_channels = ["whatsapp-dm"]
+# verify_signature = true
+# restart_services = true
+# rehearse_max_bytes = 536870912

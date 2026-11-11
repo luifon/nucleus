@@ -11,6 +11,9 @@
 
 mod handlers;
 
+/// chat.db and its migrations (ADR-043).
+pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
+
 use anyhow::{Context, Result};
 use axum::{
     response::{Html, IntoResponse, Json},

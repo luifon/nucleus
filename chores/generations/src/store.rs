@@ -1,0 +1,435 @@
+//! On-disk layout of the generations directory and its records.
+//!
+//! ```text
+//! <dir>/                          [generations] dir, default <root>/generations
+//!   state.json                    last number, installed and known-good generation
+//!   window.json                   the current check window (supervisor-owned)
+//!   windows.log                   one JSON line per window that ended
+//!   alerts.log                    every alert, also when a channel failed
+//!   generations.lock              flock: install, rollback, state and window writes
+//!   supervisor.lock               flock held by the running window supervisor
+//!   supervisor/nucleus            copy of the rollback target's binary; the
+//!                                 supervisor runs this file
+//!   supervisor.log                the supervisor's stdout and stderr
+//!   gen-000007/
+//!     nucleus                     the signed binary
+//!     generation.json             GenerationRecord
+//!     snapshots/for-000008/       databases copied before generation 8 was
+//!       snapshot.json             installed over generation 7 (SnapshotSet)
+//!       memory/tasks.db
+//!     replaced-dbs/<when>/        live databases saved before a restore
+//!                                 replaced them (only in a rolled-back
+//!                                 generation)
+//! ```
+//!
+//! Every JSON file is written to a temporary file in the same directory,
+//! synced and renamed over the old one. Every change of `state.json` or
+//! `window.json` happens while `generations.lock` is held.
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+/// Format of every record below; a reader refuses another value.
+pub const FORMAT: u32 = 1;
+
+/// The protocol a supervisor speaks (`nucleus generations protocol`). An
+/// install starts a supervisor from an older generation only when that
+/// generation prints this number.
+pub const PROTOCOL: u32 = 1;
+
+/// Generations kept (ADR-043 §6).
+pub const KEEP: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct Layout {
+    /// The workspace root (the checkout the launchd jobs run from).
+    pub root: PathBuf,
+    /// The generations directory.
+    pub dir: PathBuf,
+}
+
+impl Layout {
+    pub fn new(root: &Path, dir: &Path) -> Self {
+        Self { root: root.to_path_buf(), dir: dir.to_path_buf() }
+    }
+    pub fn installed_bin(&self) -> PathBuf {
+        self.root.join("target/release/nucleus")
+    }
+    pub fn gen_dir(&self, n: u64) -> PathBuf {
+        self.dir.join(format!("gen-{n:06}"))
+    }
+    pub fn gen_bin(&self, n: u64) -> PathBuf {
+        self.gen_dir(n).join("nucleus")
+    }
+    pub fn gen_record(&self, n: u64) -> PathBuf {
+        self.gen_dir(n).join("generation.json")
+    }
+    /// Snapshots taken before `for_gen` was installed over `stored_with`.
+    pub fn snapshot_dir(&self, stored_with: u64, for_gen: u64) -> PathBuf {
+        self.gen_dir(stored_with).join("snapshots").join(format!("for-{for_gen:06}"))
+    }
+    pub fn state_path(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+    pub fn window_path(&self) -> PathBuf {
+        self.dir.join("window.json")
+    }
+    pub fn windows_log(&self) -> PathBuf {
+        self.dir.join("windows.log")
+    }
+    pub fn alerts_log(&self) -> PathBuf {
+        self.dir.join("alerts.log")
+    }
+    pub fn lock_path(&self) -> PathBuf {
+        self.dir.join("generations.lock")
+    }
+    pub fn supervisor_lock(&self) -> PathBuf {
+        self.dir.join("supervisor.lock")
+    }
+    pub fn supervisor_bin(&self) -> PathBuf {
+        self.dir.join("supervisor/nucleus")
+    }
+    pub fn supervisor_log(&self) -> PathBuf {
+        self.dir.join("supervisor.log")
+    }
+
+    /// Generation numbers present on disk, ascending.
+    pub fn generations(&self) -> Result<Vec<u64>> {
+        let mut out = Vec::new();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e).with_context(|| format!("listing {}", self.dir.display())),
+        };
+        for e in entries {
+            let name = e?.file_name().to_string_lossy().into_owned();
+            if let Some(n) = name.strip_prefix("gen-").and_then(|n| n.parse::<u64>().ok()) {
+                out.push(n);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+}
+
+/// One kept build.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenerationRecord {
+    pub format: u32,
+    pub number: u64,
+    /// `nucleus --version` of this binary.
+    pub version: String,
+    /// When the binary was built (from `tools/build.sh`), if known.
+    #[serde(default)]
+    pub built_at: Option<String>,
+    /// The source revision it was built from (from `tools/build.sh`), if known.
+    #[serde(default)]
+    pub source_rev: Option<String>,
+    pub created_at: String,
+    /// SHA-256 of the binary file. A generation whose file no longer
+    /// matches is never installed.
+    pub sha256: String,
+    /// Migration versions per database (`nucleus schema-versions`). `None`
+    /// for an adopted binary that predates the command.
+    #[serde(default)]
+    pub migrations: Option<BTreeMap<String, Vec<i64>>>,
+    /// True when this generation was made from an already installed binary
+    /// (the first install that keeps generations, or a binary installed
+    /// outside `tools/build.sh`).
+    #[serde(default)]
+    pub adopted: bool,
+    /// The generation that was installed when this one was installed.
+    #[serde(default)]
+    pub installed_over: Option<u64>,
+    /// The snapshots taken before this generation was installed, if its
+    /// build changed a schema.
+    #[serde(default)]
+    pub snapshots: Option<SnapshotRef>,
+    /// Set when this generation was rolled back.
+    #[serde(default)]
+    pub rolled_back_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotRef {
+    /// The generation directory that holds them (the one installed before).
+    pub stored_with: u64,
+    /// The databases copied, relative to the workspace root.
+    pub databases: Vec<String>,
+}
+
+/// `snapshot.json`: one set of database copies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SnapshotSet {
+    pub format: u32,
+    pub taken_at: String,
+    pub stored_with: u64,
+    pub for_generation: u64,
+    pub databases: Vec<SnapshotDb>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SnapshotDb {
+    /// Relative to the workspace root, e.g. `memory/tasks.db`.
+    pub db: String,
+    /// Relative to the snapshot directory.
+    pub file: String,
+    /// The database's `schema_migrations` versions when it was copied.
+    pub ledger: Vec<i64>,
+    /// The versions of the new build that the ledger did not hold.
+    pub pending: Vec<i64>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct State {
+    pub format: u32,
+    pub last_number: u64,
+    /// The generation in `target/release/nucleus`.
+    pub installed: Option<u64>,
+    /// The newest generation that passed a window, was kept by the
+    /// operator, was adopted, or was the target of a rollback.
+    pub known_good: Option<u64>,
+}
+
+// ── files ──────────────────────────────────────────────────────────────────
+
+pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Write `value` as JSON with a synced rename.
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    write_atomic(path, text.as_bytes())
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    ));
+    {
+        let mut f = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    sync_dir(parent)
+}
+
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))
+}
+
+pub fn append_line(path: &Path, line: &str) -> Result<()> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Copy `src` to `dest` (which must not exist), mode 755, synced.
+pub fn copy_executable(src: &Path, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let mut from = File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("creating {}", dest.display()))?;
+    std::io::copy(&mut from, &mut to)?;
+    to.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    to.sync_all()?;
+    Ok(())
+}
+
+/// Put a copy of `src` at `dest` by a rename of a temporary file in the
+/// same directory: `dest` is never changed in place (ADR-030), and a
+/// running process of the old `dest` keeps the file it has open.
+pub fn replace_by_rename(src: &Path, dest: &Path, before_rename: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let parent = dest.parent().ok_or_else(|| anyhow!("{} has no parent", dest.display()))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".nucleus.gen.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| {
+        copy_executable(src, &tmp)?;
+        before_rename(&tmp)?;
+        std::fs::rename(&tmp, dest).with_context(|| format!("moving {} over {}", tmp.display(), dest.display()))?;
+        sync_dir(parent)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+// ── locks ──────────────────────────────────────────────────────────────────
+
+/// An exclusive `flock`; released when dropped (or when the process ends,
+/// so a crashed holder never leaves a stale lock).
+pub struct FileLock {
+    _file: File,
+}
+
+impl FileLock {
+    /// Wait for the lock.
+    pub fn acquire(path: &Path) -> Result<Self> {
+        let file = open_lock(path)?;
+        // SAFETY: flock on a descriptor owned by `file`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
+        }
+        Ok(Self { _file: file })
+    }
+
+    /// `None` when another process holds it.
+    pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        let file = open_lock(path)?;
+        // SAFETY: as above.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Ok(None);
+            }
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+        Ok(Some(Self { _file: file }))
+    }
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
+}
+
+// ── records ────────────────────────────────────────────────────────────────
+
+pub fn load_state(l: &Layout) -> Result<State> {
+    let s: State = read_json(&l.state_path())?.unwrap_or(State { format: FORMAT, ..State::default() });
+    if s.format != FORMAT {
+        bail!("{} has format {}, this build reads {}", l.state_path().display(), s.format, FORMAT);
+    }
+    Ok(s)
+}
+
+pub fn load_record(l: &Layout, n: u64) -> Result<GenerationRecord> {
+    let r: GenerationRecord =
+        read_json(&l.gen_record(n))?.ok_or_else(|| anyhow!("generation {n} has no record ({})", l.gen_record(n).display()))?;
+    if r.format != FORMAT {
+        bail!("generation {n} has record format {}, this build reads {}", r.format, FORMAT);
+    }
+    Ok(r)
+}
+
+pub fn load_snapshot_set(dir: &Path) -> Result<SnapshotSet> {
+    let s: SnapshotSet =
+        read_json(&dir.join("snapshot.json"))?.ok_or_else(|| anyhow!("{} has no snapshot.json", dir.display()))?;
+    if s.format != FORMAT {
+        bail!("{} has format {}, this build reads {}", dir.display(), s.format, FORMAT);
+    }
+    Ok(s)
+}
+
+/// The generation whose binary is the installed file, if any.
+pub fn identify_installed(l: &Layout, state: &State) -> Result<Option<u64>> {
+    let bin = l.installed_bin();
+    if !bin.exists() {
+        return Ok(None);
+    }
+    let sha = sha256_file(&bin)?;
+    let mut candidates = l.generations()?;
+    // The recorded one first: identical builds are possible.
+    if let Some(n) = state.installed {
+        candidates.retain(|&c| c != n);
+        candidates.insert(0, n);
+    }
+    for n in candidates {
+        if let Ok(r) = load_record(l, n) {
+            if r.sha256 == sha {
+                return Ok(Some(n));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn now() -> String {
+    nucleus_core::timestamp::now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_by_rename_gives_a_new_inode_and_cleans_up_on_failure() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::write(&src, b"new").unwrap();
+        let dest = t.path().join("release/nucleus");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        let before = std::fs::metadata(&dest).unwrap().ino();
+        replace_by_rename(&src, &dest, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_ne!(std::fs::metadata(&dest).unwrap().ino(), before);
+
+        std::fs::write(&src, b"newer").unwrap();
+        assert!(replace_by_rename(&src, &dest, |_| bail!("bad signature")).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new", "a failed check leaves the file unchanged");
+        let names: Vec<_> = std::fs::read_dir(dest.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "no temporary file left: {names:?}");
+    }
+
+    #[test]
+    fn try_acquire_sees_a_held_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("x.lock");
+        let held = FileLock::try_acquire(&p).unwrap();
+        assert!(held.is_some());
+        assert!(FileLock::try_acquire(&p).unwrap().is_none());
+        drop(held);
+        assert!(FileLock::try_acquire(&p).unwrap().is_some());
+    }
+}

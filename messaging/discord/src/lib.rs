@@ -366,7 +366,7 @@ async fn handle_forget(cmd: &CommandInteraction) -> Result<String> {
 }
 
 /// Versioned migrations (ADR-020).
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
     version: 1,
     name: "baseline-channel-sessions",
     step: nucleus_core::migrate::Step::Sql(
@@ -381,6 +381,9 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate:
         "#,
     ),
 }];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 async fn lookup_session(pool: &SqlitePool, channel_id: u64) -> Result<Option<String>> {
     let row: Option<(String,)> = sqlx::query_as(

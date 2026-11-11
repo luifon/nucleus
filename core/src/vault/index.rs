@@ -41,7 +41,7 @@ pub const MATCH_END: char = '\u{3}';
 /// title, headings, tags, path, meta, body.
 const BM25_WEIGHTS: &str = "12.0, 4.0, 4.0, 3.0, 1.5, 1.0";
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
     version: 1,
     name: "adr035-vault-index",
     step: crate::migrate::Step::Sql(
@@ -84,6 +84,9 @@ crate::migrate::Migration {
          ALTER TABLE notes ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0",
     ),
 }];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 /// Open the index for reading. `Ok(None)` when it does not exist yet (no
 /// writer has run). Never creates or migrates the file.
