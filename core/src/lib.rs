@@ -22,6 +22,7 @@ pub mod agent_msg;
 pub mod approvals;
 pub mod agents;
 pub mod authz_epoch;
+pub mod backup_offsite;
 pub mod restore_gate;
 pub mod broker;
 pub mod caller;

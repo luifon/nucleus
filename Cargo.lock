@@ -240,9 +240,12 @@ name = "backup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "axum",
  "chrono",
  "chrono-tz",
  "clap",
+ "libc",
  "nucleus-core",
  "reminders",
  "rusqlite",
@@ -251,6 +254,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
 ]
 

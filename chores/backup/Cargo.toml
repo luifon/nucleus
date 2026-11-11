@@ -23,7 +23,12 @@ tracing = { workspace = true }
 # SQLite's online backup API. 0.32 links the same libsqlite3-sys (0.30) as
 # sqlx, so the workspace keeps one SQLite library.
 rusqlite = { version = "0.32", features = ["backup"] }
+async-trait = { workspace = true }
+toml = { workspace = true }
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
 sqlx = { workspace = true }
+# The in-process fake S3 endpoint of the off-site tests.
+axum = { workspace = true }

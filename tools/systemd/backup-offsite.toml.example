@@ -1,0 +1,40 @@
+# ADR-039 amendment: the off-site job's configuration, on the homelab at
+# /etc/nucleus-backup/offsite.toml. It must be owned by root (or the
+# consumer user) and not writable by anyone else, nor any directory above
+# it: the job refuses to run otherwise. The workspace's nucleus.toml and
+# .env do not configure the upload.
+#
+# No key goes here: the bucket's key id and application key come from the
+# login broker's value verb (ADR-045), from the homelab's operational
+# account.
+
+# The private bucket as a restic S3 repository prefix. Each repository below
+# goes to <destination>/<name>.
+destination = "s3:https://s3.<region>.example.com/<bucket>"
+# region = "<region>"
+
+# broker_socket = "/var/run/nucleus-broker/broker.sock"
+# key_id_reference = "backup-offsite-key-id"
+# key_reference = "backup-offsite-key"
+
+# Stop uploading above this (bytes of the source repositories together);
+# warn from warn_percent of it. The provider's free tier is 10 GB.
+limit_bytes = 9000000000
+warn_percent = 80
+
+# restic_bin = "restic"
+# path_env = "/usr/local/bin:/usr/bin:/bin"
+# state_dir = "/var/lib/nucleus-backup-offsite"   # default: systemd's StateDirectory
+# prune_max_unused = "10%"
+
+# One entry per restic repository on the homelab. The off-site copy uses the
+# same password, read by restic from password_file.
+[[repository]]
+name = "nucleus"                                   # the ADR-039 repository (the path of NUCLEUS_BACKUP_REPOSITORY)
+path = "/<backup disk>/<nucleus repository>"
+password_file = "/root/<nucleus repository password file>"
+
+[[repository]]
+name = "homelab"                                   # the homelab's own repository
+path = "/<backup disk>/<homelab repository>"
+password_file = "/root/<homelab repository password file>"

@@ -245,6 +245,12 @@ retry_minutes = 60                   # after a failed scheduled run
 ssh_connect_timeout_secs = 20
 restic_bin = "restic"
 notify = true                        # WhatsApp DM alert on a scheduled failure
+# Off-site copy (ADR-039 amendment). The upload itself is configured on the
+# homelab in a root-owned file (tools/systemd/backup-offsite.toml.example);
+# here only where its status file is read from. "ssh:/path" reads it on the
+# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report.
+# offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
+offsite_overdue_hours = 30
 
 # ADR-033 WhatsApp turn engine. Every value is optional.
 # ack_after_secs: an operator message without an answer this long gets one

@@ -1104,6 +1104,15 @@ pub struct BackupConfig {
     /// fails.
     #[serde(default = "default_true_bool")]
     pub notify: bool,
+    /// Where the off-site job's status file is (ADR-039 amendment): an
+    /// absolute path on this machine, or `ssh:/absolute/path` on the
+    /// homelab (the host of `NUCLEUS_BACKUP_REPOSITORY`). Unset: no
+    /// off-site report.
+    #[serde(default)]
+    pub offsite_status: Option<String>,
+    /// No off-site run reported for this long is an item and an alert.
+    #[serde(default = "default_offsite_overdue_hours")]
+    pub offsite_overdue_hours: i64,
     /// `NUCLEUS_BACKUP_REPOSITORY`: an `sftp:[user@]host:/absolute/path`
     /// restic repository.
     #[serde(skip)]
@@ -1133,12 +1142,17 @@ impl Default for BackupConfig {
             ssh_connect_timeout_secs: default_backup_ssh_timeout(),
             restic_bin: default_backup_restic_bin(),
             notify: true,
+            offsite_status: None,
+            offsite_overdue_hours: default_offsite_overdue_hours(),
             repository: None,
             hdd_uuid: None,
         }
     }
 }
 
+fn default_offsite_overdue_hours() -> i64 {
+    30
+}
 fn default_backup_cron() -> String {
     "30 5 * * *".to_string()
 }

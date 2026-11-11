@@ -1,0 +1,14 @@
+# ADR-039 amendment: when the off-site copy runs. Nightly, after the Mac's
+# backup (05:30 in [backup] cron) has had time to finish; a missed run (the
+# homelab was off) runs at the next boot.
+
+[Unit]
+Description=Nightly Nucleus off-site backup copy
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
