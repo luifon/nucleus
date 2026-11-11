@@ -141,7 +141,7 @@ pub fn load_or_create(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn hex_decode(h: &str) -> Result<Vec<u8>> {
-    if h.len() % 2 != 0 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !h.len().is_multiple_of(2) || !h.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("not hex");
     }
     Ok((0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0)).collect())

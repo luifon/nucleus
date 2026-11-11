@@ -484,7 +484,11 @@ async fn run_pre_push(remote: &str, url: &str) -> Result<()> {
         Ok(c) => c,
         Err(e) => return fail(format!("Approvals (ADR-040): the push was stopped: the caller could not be identified ({e:#}).")),
     };
-    let repo = std::env::current_dir().unwrap_or_default();
+    // The wrapper runs from the workspace; it passes the repository's folder.
+    let repo = std::env::var_os("NUCLEUS_APPROVALS_REPO")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     match approvals::prepush::check(&ws, &settings.approvals, &ctx, ctx.terminal, &repo, remote, url, &updates).await {
         Ok(approvals::prepush::Verdict::Pass) => Ok(()),
         Ok(approvals::prepush::Verdict::Refuse(msg)) => fail(msg),

@@ -17,6 +17,8 @@ the authority on behaviour.
 | Request store (`memory/approvals.db`) | `core/src/approvals/store.rs` |
 | Resolved action and hashes | `core/src/approvals/identity.rs` |
 | Authorization epoch marker | `core/src/approvals/epoch.rs` |
+| Approvals key, row MACs, sealed settings, protected paths | `core/src/approvals/seal.rs` |
+| git's pre-push check | `core/src/approvals/prepush.rs`, `tools/hooks/approvals-pre-push.sh` |
 | Recognising and resolving actions | `core/src/approvals/resolve.rs`, `core/src/approvals/shell.rs` |
 | Hook logic (PreToolUse, UserPromptSubmit) | `core/src/approvals/hook.rs` |
 | WhatsApp notices, typed decision messages, tick, ADR-046 lines | `core/src/approvals/route.rs` |
@@ -24,10 +26,10 @@ the authority on behaviour.
 | CLI `nucleus approvals …` | `core/src/cmd/approvals.rs` |
 | WhatsApp answers through the ADR-036 interpreter | `core/src/work/decide.rs`, `core/src/work/pipeline.rs`, `core/src/work/store.rs` (v13) |
 | Task workers waiting for an answer | `core/src/tasks.rs` (`follow`) |
-| Hook wrapper and installer | `tools/hooks/approvals-hook.sh`, `tools/hooks/install-approvals-hook.sh` |
+| Hook wrapper and installer | `tools/hooks/approvals-hook.sh`, `tools/hooks/install-approvals-hook.sh` (copies the wrapper, the pre-push check and the binary to `~/.local/share/nucleus/hooks`) |
 | Dashboard API and operator confirmation | `nucleus-dashboard/api/src/handlers/approvals.rs`, `operator_gate.rs` |
 | Dashboard page | `nucleus-dashboard/web/src/pages/ApprovalsPage.tsx` |
-| Settings | `[approvals]`, `[approvals.dashboard]`, `[approvals.texts]` in `nucleus.toml`; `NUCLEUS_OPERATOR_EMAILS` in `.env` |
+| Settings | `[approvals]`, `[approvals.dashboard]`, `[approvals.texts]` in `nucleus.toml`; `NUCLEUS_OPERATOR_EMAILS` in `.env`; sealed copy in `~/.config/nucleus/approvals-settings.seal` |
 
 ## Decisions taken at build time
 
@@ -41,6 +43,66 @@ One row per request; one `BEGIN IMMEDIATE` transaction per transition, whose
 transition first closes what the epoch and the clock no longer allow
 (`housekeep`). An `events` table keeps one line per transition; a `rules`
 table holds the saved rules.
+
+### Integrity of the store (review H3)
+
+Sessions run as the operator's user and can write any file of the
+workspace. Every request row, every saved rule and the epoch marker carry an
+HMAC-SHA256 under the **approvals key**: 32 random bytes in
+`~/.config/nucleus/approvals-key` (mode 0600, folder 0700), created on first
+use by the hook, the CLI or the dashboard. The path is fixed in code; no
+workspace file can point the hook at another key. The store recomputes a
+row's MAC in the same transaction as every change, and verifies it before a
+row is used: a grant, a saved rule, a recent denial, a pending request to
+decide, and every row listed to the operator (the interpreter's list, the
+dashboard, the WhatsApp escalation). A row that does not verify grants
+nothing and is not shown; a decision on it is refused (`Tampered`). The MAC
+covers every field that decides what a row allows and where its answer
+goes (not the notice bookkeeping). The epoch line is `<token> <start>
+<mac>`; one that does not verify fails closed until `epoch bump`.
+
+A key that is deleted is created again: every earlier row stops verifying
+(denial of service only). A session that can read the key can forge MACs:
+that is the sandbox's `denyRead` (below). A session that copied a row or
+the marker while they were valid can write the copy back; the MAC verifies.
+It gains at most one more run of an action the operator approved, within its
+grant time, or an earlier epoch: recorded as a residual in ADR-040 §7.
+
+### Sealed settings (review H3)
+
+`nucleus approvals seal` (the operator's terminal; a TOTP code once a
+secret exists) writes the settings that decide approvals to
+`~/.config/nucleus/approvals-settings.seal` with their MAC: `enabled`, the
+times, `bulk_mail_threshold`, `form_sites`, every operator address
+(`NUCLEUS_OPERATOR_EMAILS`, `NUCLEUS_PERSONAL_EMAIL`,
+`NUCLEUS_GMAIL_ACCOUNT`), and the dashboard's confirmation method, unlock
+time and TOTP secret file. `Settings::load` replaces the workspace's values
+with the sealed ones (`seal::overlay`), so the hook, the dashboard, the CLI
+and the work tick all use them. A seal that does not verify keeps approvals
+on with the default times and turns the dashboard confirmation off (fail
+closed). Without a seal the workspace's values apply, and the hook refuses
+writes to `nucleus.toml` and `.env`; once sealed, both files may be edited
+(they no longer change approvals) and a change takes effect at the next
+`seal`.
+
+### Protected paths and the sandbox (review H3)
+
+Which layer covers each file until the ADR-041 write sandbox is rolled out:
+
+| File | Approval hook (now) | Delete guard (ADR-041 layer 1) | Sandbox (ADR-041 layer 2, to add) |
+|---|---|---|---|
+| `memory/approvals.db*`, `memory/authorization-epoch` | refuses Write/Edit/NotebookEdit and commands that name them (except read-only programs) | add to `protected` in `~/.config/nucleus/delete-guard.toml`; deletes are listed | `denyWrite` |
+| `nucleus.toml`, `.env` | refused while unsealed | `protected` | `denyWrite` (optional once sealed) |
+| `~/.config/nucleus/approvals-key`, `approvals-settings.seal`, the TOTP secret and its `.state`, `approved-files/` | refuses reads and writes, by path and by name | `protected` | `denyRead` and `denyWrite` |
+| `~/.local/share/nucleus/hooks` (hook binary, wrapper, pre-push check) | refuses writes | its own guarded folder | `denyWrite` |
+| `…/.claude/settings*.json` | refuses writes | its own guarded files | `denyWrite` |
+| `~/.config/git/hooks` (the global `core.hooksPath`) | refuses writes and `git config … core.hooksPath` | `protected` | `denyWrite` |
+
+The hook's refusal reads the words of a command: a path built at run time
+(a variable, a script, inline code) is the sandbox's case. Hooks run outside
+the sandbox and keep their access to the key, the store and the secret.
+These are sandbox settings to add during the ADR-041 §3 rollout; this build
+does not change any settings file.
 
 ### The hashes (ADR-041 footnote 4)
 
@@ -79,55 +141,97 @@ on first use; a damaged one fails closed (every check errors until bumped).
 
 ### Recognising the actions
 
-- **Bash** commands are parsed with brush-parser 0.4, the bash grammar
-  parser the delete guard uses (`shell.rs`). Every simple command is found
-  in lists, pipelines, subshells, groups, loops, conditionals, function
-  bodies, command and process substitutions; literal `eval` and
-  `sh|bash|zsh|dash -c` code is parsed the same way, nested. Arguments are
-  resolved only when they are known before the command runs. A command in
-  scope with an unresolved argument, a non-literal `eval`/`-c`, or input
-  from a pipe is refused with the rewrite request.
-- **git push**: `git [global options] push …`, `git -C`, `cd X && git push`,
-  `git -c alias.x=push x` and aliases from the repository's config. The
-  resolved action adds the remote name and push URL, each refspec, and the
-  commit each source ref names (and the whole ref list for `--all`,
-  `--mirror`, `--tags`). A new commit therefore changes the hash with the
-  command unchanged. Git is run read-only with `core.fsmonitor` emptied.
-  The work pipeline pushes in Nucleus code, never through a session's Bash,
-  so it is outside the hook by construction.
+- **Commands.** Every tool that runs a command (`Bash`, `Monitor`,
+  `PowerShell`, any non-MCP tool whose input has a `command` string) is read
+  as Bash, whatever its words: the cheap pre-filter no longer looks for
+  keywords (review H4, H5, T1). The installer's matcher is `*`. Commands are
+  parsed with brush-parser 0.4 (`shell.rs`): every simple command in lists,
+  pipelines, subshells, groups, loops, conditionals, function bodies,
+  command and process substitutions; literal `eval`, `sh|bash|zsh|dash -c`,
+  `env -S`, `ssh HOST CMD`, `tmux new-session|new-window|split-window|
+  respawn-pane|run-shell CMD`, `script -c`, `flock -c`, `su -c`, `watch`,
+  `at`/`batch` input, shell script files (`bash FILE`, `source`, `.`), the
+  commands of `find -exec` and `xargs` (whose input adds an unknown
+  argument); wrappers `command exec nohup builtin time caffeinate sudo doas
+  nice stdbuf ionice setsid unbuffer chronic chrt taskset torsocks
+  proxychains firejail systemd-run busybox toybox strace ltrace faketime
+  timeout flock env`. Interpreter code (`python -c`, `perl -e`, `node -e`,
+  `ruby -e`, `php -r`, `osascript`, `pwsh -c`, and their script files) is
+  scanned: code that runs git push or sends mail is refused. A command
+  whose name is not literal is refused when it mentions git, push or mail.
+- **git push** (also `send-pack`, `subtree push`, `lfs push`, and aliases
+  of push). A git command whose subcommand is not literal is refused, and so
+  is a push with `--no-verify`, `-c core.hooksPath=…`, `--config-env` or a
+  `GIT_*` variable. `-C`, `--git-dir`, `--work-tree` and `-c` are passed to
+  the read-only git the hook runs. The resolved action names the remote,
+  its push URL (`git remote get-url --push`, which applies `pushurl` and
+  `insteadOf`), and every ref update as `push-target <url> <sha> <ref>`:
+  explicit refspecs (`SRC[:DST]`, deletes), `--all`/`--branches`/`--tags`/
+  `--follow-tags`/`--mirror`, or with no refspec the branch `push.default`
+  pushes (`branch.<b>.pushRemote`, `remote.pushDefault`,
+  `branch.<b>.remote`; `simple`/`current`/`upstream`). Configured
+  `remote.<r>.push` refspecs without an explicit `SRC:DST`, `push.default =
+  matching|nothing`, patterns and a detached HEAD are refused. The whole
+  `remote.*`/`branch.*`/`push.*`/`url.*` configuration is a payload part, so
+  a changed URL or refspec is a new action (review H6).
+- **git's pre-push check** (`prepush.rs`). Git runs it for every push,
+  whatever spelling reached it. The operator's terminal pushes freely. Any
+  other caller pushes only when a push approval the PreToolUse hook used in
+  the last `grant_minutes` covers exactly the URL and every `(commit, remote
+  ref)` git reports (each approval covers one push), or when the check's
+  own request for exactly those updates was approved. The commit pushed is
+  the approved one: a ref moved after the approval is refused (review M3).
+  The installer copies the check to `~/.local/share/nucleus/hooks/
+  approvals-pre-push`; the operator chains it from the machine-wide
+  pre-push hook. The work pipeline's pushes run with hooks off and never
+  reach it.
 - **Mail commands**: `sendmail`, `mail`, `mailx`, `msmtp(q)`, `mutt`,
-  `neomutt`, `s-nail`, `ssmtp`, `swaks`. Recipients from the arguments, and
-  from the To/Cc/Bcc headers of the message (`-t`, or when no argument names
-  one). Payload: the bytes of the message (a file named with `<`, or a
-  literal heredoc/here-string) and of every argument that names a file
-  (attachments, `@file`). `osascript` code that tells a mail app to send is
-  in scope; its script text (or file) is the payload and its addresses the
-  destinations.
-- **Mail connector**: an MCP server whose name contains `mail`. A tool whose
-  name sends (`send…`, `reply…`, `forward…`, `send_draft`) needs explicit
-  recipients (`to`/`cc`/`bcc` in the input); a reply or a saved draft without
-  them is refused with the rewrite request, because the recipients are not
-  readable before the call. Bulk: a trash/delete/move/label/archive/modify
-  tool whose input carries at least `bulk_mail_threshold` message or thread
-  ids (label and folder ids are not counted).
+  `neomutt`, `s-nail`, `ssmtp`, `swaks`, and `curl` with an SMTP URL or
+  `--mail-rcpt`. Recipients from the arguments, and from the To/Cc/Bcc
+  headers of the message (`-t`, or when no argument names one). Payload:
+  the bytes of the message (a file named with `<`, or a literal
+  heredoc/here-string) and of every argument that names a file. `osascript`
+  code that tells a mail app to send is in scope.
+- **Files an approved action reads are pinned (review M3).** A send that
+  reads files must be one plain command. When its grant is used, the hook
+  copies each file into a new private folder under
+  `~/.config/nucleus/approved-files/` (0700, files 0400), checks each copy
+  against the hash that was approved, and answers `allow` with an
+  `updatedInput` whose command reads the copies. A file swapped after the
+  check cannot change what is sent. Copies older than a day are removed.
+- **Mail connector** (checked against the installed Gmail connector's
+  schema, review H7/T2): an MCP server whose name contains `mail`. A send
+  (`send…`, `reply…`, `forward…`) needs its recipients in the input; keys
+  are matched in any style (`to`, `cc`, `bcc`, `toRecipients`, `send_to`,
+  …), and every other address in the input outside its text fields counts
+  too. A send with a `draftId` (sent as stored, whatever the input says) and
+  a draft-sending tool are refused; a reply-all without an explicit `cc` is
+  refused. Drafts themselves are not sends. Bulk: a
+  trash/delete/move/label/archive/modify tool whose input carries at least
+  `bulk_mail_threshold` message or thread ids. The installed connector's
+  trash and label tools take one id per call, so this never fires for it
+  (review L5, open).
 - **Calendar**: an MCP server or tool whose name contains `calendar`, a tool
-  that creates or changes an event, with an attendee (or a quick-add address)
-  other than the operator's own addresses (`NUCLEUS_PERSONAL_EMAIL`,
-  `NUCLEUS_GMAIL_ACCOUNT`, `NUCLEUS_OPERATOR_EMAILS`). The reminder
-  `calendar` channel invites only the operator and passes.
+  that creates or changes an event. Every address anywhere in its input
+  (`attendees`, `attendeeEmails`, `addedAttendees`, `addedAttendeeEmails`,
+  quick-add text, a calendar id) except lists of removed attendees, other
+  than the operator's own addresses.
 - **Form submissions (ADR-040 footnote 3).** Sites are configured
-  (`[approvals] form_sites`, origins, in the untracked `nucleus.toml`). A
-  browser tool call that can submit (a click, Enter, page scripts, a fill
-  with `submit`) is in scope when the session's current page is on one of
-  them. The page comes from the session transcript: the newest page URL a
-  browser tool reported (`Page URL:` in a browser tool's result, or a
-  navigation's URL). A URL printed by any other tool never counts. After a
-  tab switch or a back navigation the page is unknown; an unknown page in a
-  session that has visited a configured site is refused ("take a page
-  snapshot first"). The field-values hash covers every field-setting browser
-  call since the page was loaded, in order. The tool input includes the
-  element reference, so a call made against a new snapshot can be a new
-  request after an approval (fails closed, may ask twice).
+  (`[approvals] form_sites`). A browser call that can submit (a click, a
+  drag, Enter, accepting a dialog, page scripts, a fill with `submit`) is in
+  scope when the session's current page is on one of them. A page script
+  (`evaluate`, `run_code`) is also in scope from any page when it names a
+  configured site or its host; one that navigates or sends (`goto`,
+  `location`, `fetch`, `XMLHttpRequest`, `sendBeacon`, `window.open`,
+  `submit`, `.click(`) from another page is refused (review M1). The page
+  comes from the transcript (`Page URL:` in a browser tool's result, or a
+  navigation's URL); a URL printed by any other tool never counts; after a
+  tab switch or a back navigation the page is unknown, and an unknown page
+  in a session that visited a configured site is refused. The field-values
+  hash covers every browser call since the page loaded that ran, except
+  pure reads (snapshots, screenshots, console and network lists, waits):
+  key presses, drags, dialogs, page scripts and `computer` actions count
+  (review M2). A refused call and the current call do not.
 - **Deletes** come from the delete guard only (below).
 
 ### Routing (ADR-040 §4)
@@ -135,18 +239,34 @@ on first use; a damaged one fails closed (every check errors until bumped).
 - The caller is decided from the process tree (`crate::caller`): the
   operator's interactive session is the **chat** route; bots, reminder
   fires, task workers, pipeline steps and anything else are **background**.
-- **Chat answers.** The operator answers in the session's chat with
-  `allow #N` or `deny #N` (strict form). The answer counts only as an
-  operator prompt recorded in the session transcript (not a tool result, a
-  meta record, an agent message or a Nucleus-typed message), read by the
-  PreToolUse hook at the session's next attempt: the first operator prompt
-  after the request decides it. An `allow` older than `grant_minutes` ends
-  the request instead. Any other prompt ends the request (ADR-040 §5). The
-  UserPromptSubmit hook only ends requests at once, records that an answer
-  came (stopping the WhatsApp escalation), applies a `deny` at once (a
-  denial can only stop an action), and adds a code-written note; it never
-  grants. The CLI `allow`/`deny` run only from a terminal with no Claude
-  session among its ancestors, so a session cannot approve its own request.
+- **Chat answers (review H1).** The operator answers in the session's chat
+  with `allow #N` or `deny #N` (strict form). The answer is taken only from
+  the `UserPromptSubmit` hook input, which Claude Code produces when a
+  prompt is submitted: the prompt hook decides request N in the store
+  (`Decision::chat_session`: only a chat request of that session), records
+  that an answer came (stopping the WhatsApp escalation) and adds a
+  code-written note. The session transcript is never read for answers: the
+  session can write that file. A prompt whose process tree names another
+  session than its input decides nothing. Any other prompt ends the
+  session's pending chat requests (ADR-040 §5). A session that runs the
+  hook by hand with a forged input is refused by the PreToolUse hook (it
+  names the hook); one that hides the name is stopped by the sandbox's
+  `denyRead` on the key and `denyWrite` on the store. A session that types
+  `allow #N` into its own pane (`tmux send-keys`) is refused when the
+  command is written out; a hidden one is a residual (ADR-040 §7).
+- **The terminal (review H2).** `allow`, `rules add`, `seal` and replacing
+  the TOTP secret need both no Claude session among the process's
+  ancestors and a TOTP code typed on the controlling terminal (`/dev/tty`,
+  never an argument: arguments are visible to other processes). The code
+  check shares its replay and lockout state with the dashboard. The process
+  tree alone does not prove the operator: a session can start a process
+  outside its tree (a detached tmux server, a new window of the operator's
+  tmux server). Without a TOTP secret these commands refuse; the operator
+  answers in the chat, on WhatsApp or on the dashboard. `deny`,
+  `rules revoke` and `totp-unlock` only stop things and need the terminal
+  only. The first `totp-setup` (no secret yet) is trust on first use: a
+  session that runs it first owns the secret, which the operator notices
+  because his authenticator has no entry.
 - **WhatsApp.** Notices are code-owned `[approvals.texts]` texts queued to
   the target `dm` with the source `work:ask`, so the bot routes the
   operator's next DM message to the ADR-036 interpreter without any change
@@ -159,9 +279,10 @@ on first use; a damaged one fails closed (every check errors until bumped).
   registry name, kind and counts) and answers with a new `request` key and
   `allow`/`deny`; answers without the key stay valid. Code runs an answer
   only for a listed request, bound to its action hash. ADR-036's
-  confirmation rules apply: a voice note or a forward, and a request not
-  named (`#N` or the bare number) while several wait, get a confirmation
-  question first. Confirmation questions live in work.db (schema v13:
+  confirmation rules apply: a voice note or a forward, a request not named
+  (`#N` or the bare number) while anything else waits (items and requests
+  counted together), and a number that is also a waiting item's, get a
+  confirmation question first (review M4). Confirmation questions live in work.db (schema v13:
   `item_id` may be NULL, `approval_id` and `action_hash` added).
 - The approvals tick (`nucleus approvals tick`, and at the start of every
   `nucleus work tick`, which launchd runs each minute) closes expired
@@ -170,7 +291,9 @@ on first use; a damaged one fails closed (every check errors until bumped).
   decision messages. With `[work] enabled = false` the work tick still reads
   DM answers when approvals are on (`pipeline::tick_inbound`).
 - **Typed decision messages** start with `[nucleus approvals]` and are typed
-  into the session's tmux pane (`TMUX_PANE` recorded by the hook) after the
+  into the session's tmux pane (`TMUX_PANE` and the socket from `TMUX`,
+  recorded by the hook; a pane of another tmux server than the default one
+  gets nothing, review L2) after the
   ADR-021 idle gate, or queued to the bot's inbox for the WhatsApp DM chat
   session (the turn engine owns that window, ADR-033). Other chat windows
   and sessions outside tmux get none (the operator tells the session).
@@ -194,9 +317,19 @@ on first use; a damaged one fails closed (every check errors until bumped).
   (terminal only) writes a 20-byte secret, base32, to
   `[approvals.dashboard] totp_secret_file` (default
   `~/.config/nucleus/operator-totp`, refused inside the workspace) with mode
-  0600 and prints the `otpauth://` URI. One step of clock drift is accepted;
-  a code (or an older one) is never accepted twice; five wrong codes in five
-  minutes lock the unlock route for five minutes.
+  0600 and prints the `otpauth://` URI. One step of clock drift is accepted.
+  The check's state is a file next to the secret (`<secret>.state`), shared
+  with the terminal's check and kept across restarts: a code (or an older
+  one) is never accepted twice on either path; five wrong codes in five
+  minutes start a lockout of five minutes, each next one twice as long, and
+  the fourth in a row holds until `nucleus approvals totp-unlock` runs in a
+  terminal; every lockout queues a code-built WhatsApp notice (review M6).
+  The counter is global: a device that keeps sending wrong codes keeps the
+  dashboard locked, and the notice tells the operator.
+- Reading: the needs-you lines and the counts are open on the tailnet; the
+  list and a request's detail hide the resolved action (recipients,
+  command, files, manifest, working folder, session) unless the browser is
+  unlocked (review M7). `POST /lock` refuses cross-site requests (L1).
 - The unlock is a random 32-byte token kept in the dashboard's memory with
   its expiry (`unlock_minutes`, default 15), sent as the cookie
   `nucleus_operator_unlock` with `HttpOnly; SameSite=Strict; Path=/` (and
@@ -250,14 +383,26 @@ Nothing was installed on any machine. To enable:
 
 1. Build the binary (`tools/build.sh`), so
    `<workspace>/target/release/nucleus` has the `approvals` command.
-2. `tools/hooks/install-approvals-hook.sh` adds the PreToolUse entry
-   (matcher `Bash|mcp__.*`, fails closed) and the UserPromptSubmit entry
-   (fails open) to `~/.claude/settings.json`, idempotently. Test it first in
-   a `nucleus-test-*` bot session (global hooks run in bot sessions too).
-3. Optional: `[approvals] form_sites` in `nucleus.toml`;
+2. `tools/hooks/install-approvals-hook.sh` copies the wrapper, the binary
+   (`nucleus-approvals`) and the pre-push check to
+   `~/.local/share/nucleus/hooks`, and adds the PreToolUse entry (matcher
+   `*`, fails closed) and the UserPromptSubmit entry (fails open) to
+   `~/.claude/settings.json`, idempotently. Run it again after every build
+   to update the binary the hook runs. Test it first in a `nucleus-test-*`
+   bot session (global hooks run in bot sessions too).
+3. Chain the pre-push check from the machine-wide pre-push hook (the global
+   `core.hooksPath` folder), before the repository's own: the installer
+   prints the line.
+4. Optional: `[approvals] form_sites` in `nucleus.toml`;
    `NUCLEUS_OPERATOR_EMAILS` in `.env`.
-4. For the dashboard buttons: `nucleus approvals totp-setup` in a terminal,
-   then `[approvals.dashboard] confirmation = "totp"` and a dashboard restart.
+5. `nucleus approvals totp-setup` in a terminal (the terminal's `allow` and
+   `rules add` need it; the dashboard buttons need it with
+   `[approvals.dashboard] confirmation = "totp"` and a dashboard restart).
+6. `nucleus approvals seal` in a terminal, after every change of the
+   approval settings.
+7. During the ADR-041 sandbox rollout, add the `denyRead`/`denyWrite`
+   entries of "Protected paths and the sandbox", and the paths to the
+   delete guard's `protected` list.
 
 ## What fails closed, and what is open
 
@@ -267,27 +412,32 @@ Nothing was installed on any machine. To enable:
   refuses every covered route.
 - **Without TOTP set up**, Allow/Deny and suggestion accept are refused on
   the dashboard (WhatsApp, the session chat and the terminal still work).
-- **The TOTP secret and same-user processes.** The secret file is outside
-  the workspace with mode 0600, but sessions run as the same OS user and can
-  read it until the ADR-041 write sandbox (or a read deny for that path) is
-  on. A session that reads it can compute codes; the cookie it would get is
-  still bound to the dashboard's own memory and expires. Until the sandbox
-  denies reads of the file, treat TOTP as protection against other tailnet
-  devices, not against a hostile local session. Moving the secret behind the
-  ADR-028 secret store or the macOS Keychain is open.
-- **Transcript tampering.** A chat answer is read from the session
-  transcript. A process of the same user can append a forged operator
-  prompt to that file; ADR-033 already records that these checks are not
-  isolation. A raw `tmux send-keys` of `allow #N` into an interactive pane
-  would also be read as the operator's (session-send always wraps its
-  messages in the agent envelope, which never counts).
-- **Not recognised:** a program that sends mail itself (a Python `smtplib`
-  script, `curl` to a mail API), a bulk move made of many single-message
-  calls, a form submitted by a browser that is not an MCP browser tool. The
-  sandbox (ADR-041 §2) and network policy are the layers for those.
-- **Saved rules** are made from the dashboard ("always allow … on this
-  site"), with `nucleus approvals allow N --save-rule`, or
-  `nucleus approvals rules add AGENT SITE`; not from WhatsApp.
+- **Same-user residuals.** Listed in ADR-040 §7: a session that reads the
+  key or the TOTP secret, a program that writes a protected file without
+  naming it, a valid row or epoch marker written back, a hidden typed
+  answer, browser state taken from the transcript, and the ADR-036 rows.
+  Each is closed by the ADR-041 sandbox entries above.
+- **Not recognised:** a compiled program or a script the hook cannot read
+  that sends mail itself, `curl` to an HTTP mail API, a bulk move made of
+  many single-message calls (L5), a form submitted by a browser that is not
+  an MCP browser tool. git pushes of every spelling reach the pre-push
+  check, unless a program turns git's hooks off. The sandbox (ADR-041 §2)
+  and network policy are the layers for those.
+- **Not done from the review:** L5 (a rolling count of single-message mail
+  moves), L6 (a ceiling on chat requests once they reach WhatsApp), L7 (a
+  test of a task worker whose runtime limit is shorter than the request's
+  expiry), L3 (`epoch bump` still runs from a detached process, for the
+  restore job; denial of service only), L4 (ADR-036 confirmations created
+  before the first epoch marker are closed once at the first deploy).
+- **Saved rules** bind to an automation identity, not to an agent label
+  (review M5): the reminder worker starts each fire's session with
+  `NUCLEUS_AUTOMATION=reminder:<id>` in its start environment, read from
+  the process tree like `NUCLEUS_AGENT`. A rule allows form submissions of
+  that one reminder on one site; another fire (a reminder an injected
+  session scheduled) and the operator's interactive sessions still ask. A
+  request without an automation cannot become a rule. Rules are made from
+  the dashboard, with `nucleus approvals allow N --save-rule`, or
+  `nucleus approvals rules add reminder:<id> SITE`; not from WhatsApp.
 - **ADR-046's view and daily message** are not built; the request lines and
   the endpoint exist.
 - **ADR-043's restore** does not exist yet; it must call

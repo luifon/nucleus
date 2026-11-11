@@ -328,7 +328,7 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
         let argv = shell::unwrap_command(&c.argv);
         let prog = argv.first().and_then(Arg::lit).map(shell::program_name).unwrap_or_default();
         let words: Vec<&str> = argv.iter().filter_map(Arg::lit).collect();
-        if prog == "nucleus" && words.iter().any(|w| *w == "approvals") && words.iter().any(|w| *w == "hook" || *w == "pre-push") {
+        if prog == "nucleus" && words.contains(&"approvals") && words.iter().any(|w| *w == "hook" || *w == "pre-push") {
             return refuse("the command runs the approval hook itself".into());
         }
         if prog == "git" && words.iter().any(|w| w.to_ascii_lowercase().contains("hookspath")) {

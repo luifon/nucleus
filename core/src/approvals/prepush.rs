@@ -100,6 +100,7 @@ pub enum Verdict {
 }
 
 /// Decide one push. `terminal`: the caller is the operator's terminal.
+#[allow(clippy::too_many_arguments)]
 pub async fn check(
     workspace_root: &Path,
     cfg: &ApprovalsConfig,

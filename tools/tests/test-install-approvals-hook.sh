@@ -59,11 +59,11 @@ run; [ "$RC" -eq 0 ] || fail "second run: $OUT"
 [ "$(count UserPromptSubmit)" = 1 ] || fail "UserPromptSubmit entries: $(count UserPromptSubmit)"
 [ "$(jq -r '.model' "$SETTINGS")" = x ] || fail "other settings were changed"
 jq -e '.hooks.PreToolUse[] | select(.hooks[0].command == "other-hook")' "$SETTINGS" >/dev/null || fail "the other hook was removed"
-jq -e '.hooks.PreToolUse[] | select(.matcher == "Bash|mcp__.*") | .hooks[0].onFailure == "block"' "$SETTINGS" >/dev/null || fail "the tool entry does not fail closed"
+jq -e '.hooks.PreToolUse[] | select(.matcher == "*") | .hooks[0].onFailure == "block"' "$SETTINGS" >/dev/null || fail "the tool entry does not fail closed"
 echo "$OUT" | grep -q "already up to date" || fail "the second run changed the file: $OUT"
 
 case_ "the tool entry runs the wrapper from the workspace with the hook input"
-cmd="$(jq -r '.hooks.PreToolUse[] | select(.matcher == "Bash|mcp__.*") | .hooks[0].command' "$SETTINGS")"
+cmd="$(jq -r '.hooks.PreToolUse[] | select(.matcher == "*") | .hooks[0].command' "$SETTINGS")"
 answer="$(printf '{"hook_event_name":"PreToolUse"}' | sh -c "$cmd")"
 rc=$?
 [ "$rc" -eq 0 ] || fail "exit $rc"
@@ -72,12 +72,36 @@ rc=$?
 [ "$(cat "$SCRATCH/cwd")" = "$WS" ] || fail "cwd: $(cat "$SCRATCH/cwd")"
 grep -q PreToolUse "$SCRATCH/seen" || fail "input not passed"
 
+case_ "every tool reaches the hook: the matcher is not a tool list (review H5/T7)"
+for tool in Bash Monitor PowerShell Write Edit MultiEdit NotebookEdit Read Task mcp__claude_ai_Gmail__send_message; do
+  # Claude Code's matcher: "*" matches every tool name.
+  m="$(jq -r '.hooks.PreToolUse[] | select(.hooks[0].command | contains("approvals-hook.sh")) | .matcher' "$SETTINGS")"
+  [ "$m" = "*" ] || fail "$tool: matcher $m"
+  answer="$(printf '{"hook_event_name":"PreToolUse","tool_name":"%s"}' "$tool" | sh -c "$cmd")"
+  grep -q "\"$tool\"" "$SCRATCH/seen" || fail "$tool: the input did not reach the binary"
+done
+
+case_ "the hook runs the installed copy, not the workspace's build output"
+printf '#!/bin/sh\necho rebuilt >&2; exit 9\n' > "$WS/target/release/nucleus"
+answer="$(printf '{"hook_event_name":"PreToolUse"}' | sh -c "$cmd")"; rc=$?
+[ "$rc" -eq 0 ] && [ "$answer" = '{"answer":1}' ] || fail "a rebuilt workspace binary changed the hook: rc=$rc $answer"
+
+case_ "the pre-push check is installed with the workspace filled in and fails closed"
+[ -x "$DEST/approvals-pre-push" ] || fail "pre-push check not installed"
+grep -q "__WORKSPACE__\|__BIN__" "$DEST/approvals-pre-push" && fail "placeholders left"
+out="$(printf 'refs/heads/main a refs/heads/main b\n' | (cd "$SCRATCH" && "$DEST/approvals-pre-push" origin https://example.invalid/r.git))"
+[ "$(cat "$SCRATCH/args")" = "approvals pre-push origin https://example.invalid/r.git" ] || fail "pre-push args: $(cat "$SCRATCH/args")"
+grep -q "refs/heads/main" "$SCRATCH/seen" || fail "pre-push stdin not passed"
+mv "$DEST/nucleus-approvals" "$DEST/nucleus-approvals.off"
+printf '' | "$DEST/approvals-pre-push" origin x >/dev/null 2>&1; [ $? -ne 0 ] || fail "a missing binary let the push go"
+mv "$DEST/nucleus-approvals.off" "$DEST/nucleus-approvals"
+
 case_ "a missing binary, a crash or a timeout refuses the tool call but never blocks a prompt"
 pcmd="$(jq -r '.hooks.UserPromptSubmit[0].hooks[0].command' "$SETTINGS")"
-mv "$WS/target/release/nucleus" "$WS/target/release/nucleus.off"
+mv "$DEST/nucleus-approvals" "$DEST/nucleus-approvals.off"
 echo '{}' | sh -c "$cmd" >/dev/null 2>&1; [ $? -eq 2 ] || fail "missing binary: tool call not refused"
 echo '{}' | sh -c "$pcmd" >/dev/null 2>&1; [ $? -eq 0 ] || fail "missing binary: prompt blocked"
-mv "$WS/target/release/nucleus.off" "$WS/target/release/nucleus"
+mv "$DEST/nucleus-approvals.off" "$DEST/nucleus-approvals"
 echo '{}' | FAKE_MODE=crash sh -c "$cmd" >/dev/null 2>&1; [ $? -eq 2 ] || fail "crash: tool call not refused"
 echo '{}' | FAKE_MODE=crash sh -c "$pcmd" >/dev/null 2>&1; [ $? -eq 0 ] || fail "crash: prompt blocked"
 echo '{}' | FAKE_MODE=sleep NUCLEUS_APPROVALS_HOOK_LIMIT=1 sh -c "$cmd" >/dev/null 2>&1; [ $? -eq 2 ] || fail "timeout: tool call not refused"

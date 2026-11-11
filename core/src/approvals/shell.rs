@@ -426,9 +426,8 @@ impl Walker<'_> {
         }
         let Some(name) = argv.first().and_then(Arg::lit) else { return };
         let prog = program_name(name);
-        let lits: Option<Vec<&str>> = argv[1..].iter().map(Arg::lit).collect();
         let joined_rest = |from: usize| -> Option<String> {
-            argv.get(from..).map(|r| r.iter().map(|a| a.lit().map(shell_quote)).collect::<Option<Vec<_>>>().map(|v| v.join(" "))).flatten()
+            argv.get(from..).and_then(|r| r.iter().map(|a| a.lit().map(shell_quote)).collect::<Option<Vec<_>>>().map(|v| v.join(" ")))
         };
         match prog.as_str() {
             "ssh" => {
@@ -556,7 +555,6 @@ impl Walker<'_> {
                         self.interpreter_code(&prog, t);
                     }
                 }
-                let _ = &lits;
                 return;
             }
             _ => {}

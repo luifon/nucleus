@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
-# Install the approval hook (ADR-040): copy the hook wrapper to a per-user
-# folder that does not depend on a checkout and add it to the user-level
-# Claude Code settings file, as a PreToolUse hook (Bash and MCP tools) and a
-# UserPromptSubmit hook. Global hooks run in every session on the machine,
-# bot sessions included.
+# Install the approval hook (ADR-040): copy the hook wrapper, the git
+# pre-push check and a copy of the workspace's nucleus binary to a per-user
+# folder that does not depend on a checkout, and add the hook to the
+# user-level Claude Code settings file, as a PreToolUse hook for every tool
+# (matcher "*": any tool that runs a command or writes a file is read; the
+# hook passes the others at once) and a UserPromptSubmit hook. Global hooks
+# run in every session on the machine, bot sessions included.
+#
+# The hook runs the copied binary, not <workspace>/target/release/nucleus,
+# which any build rewrites. Run the installer again after building Nucleus to
+# update the copy. The git pre-push check is installed next to it; chain it
+# from the machine-wide pre-push hook (see the message this script prints).
 #
 # Usage:
 #   tools/hooks/install-approvals-hook.sh [--settings FILE] [--dest DIR] [--workspace DIR]
@@ -67,6 +74,8 @@ sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 wrapper="$dest/approvals-hook.sh"
+prepush="$dest/approvals-pre-push"
+bin_copy="$dest/nucleus-approvals"
 missing="Approvals (ADR-040): $wrapper is missing, so the tool call cannot be checked and has not run. Run tools/hooks/install-approvals-hook.sh again."
 tool_cmd="[ -x $(sq "$wrapper") ] && NUCLEUS_APPROVALS_WORKSPACE=$(sq "$workspace") exec $(sq "$wrapper") tool; echo $(sq "$missing") >&2; exit 2"
 prompt_cmd="[ -x $(sq "$wrapper") ] && NUCLEUS_APPROVALS_WORKSPACE=$(sq "$workspace") exec $(sq "$wrapper") prompt; exit 0"
@@ -79,7 +88,23 @@ if [ "$uninstall" -eq 0 ]; then
   chmod 755 "$tmp"
   mv -f "$tmp" "$wrapper"
   echo "files: copied the wrapper to $wrapper"
-  [ -x "$workspace/target/release/nucleus" ] || echo "note: $workspace/target/release/nucleus does not exist yet; until it is built every in-scope tool call is refused"
+  if [ -x "$workspace/target/release/nucleus" ]; then
+    tmp="$(mktemp "$dest/.nucleus-approvals.XXXXXX")"
+    cp "$workspace/target/release/nucleus" "$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$bin_copy"
+    echo "files: copied the nucleus binary to $bin_copy"
+  else
+    echo "note: $workspace/target/release/nucleus does not exist yet; build it and run this again. Until then every tool call the hook reads is refused"
+  fi
+  esc() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g' -e "s/'/'\\\\''/g"; }
+  tmp="$(mktemp "$dest/.approvals-pre-push.XXXXXX")"
+  sed -e "s|__WORKSPACE__|$(esc "$workspace")|" -e "s|__BIN__|$(esc "$bin_copy")|" "$here/approvals-pre-push.sh" > "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$prepush"
+  echo "files: copied the git pre-push check to $prepush"
+  echo "git: chain it from the machine-wide pre-push hook (git config --global core.hooksPath), before the repository's own:"
+  echo "       $(sq "$prepush") \"\$@\" || exit 1"
 fi
 
 hops=0
@@ -130,7 +155,7 @@ else
     .hooks //= {} |
     .hooks.PreToolUse //= [] |
     .hooks.PreToolUse += [{
-      "matcher": "Bash|mcp__.*",
+      "matcher": "*",
       "hooks": [{"type": "command", "command": $tool, "timeout": 60, "onFailure": "block"}]
     }] |
     .hooks.UserPromptSubmit //= [] |

@@ -9,17 +9,21 @@
 #
 # `tool` fails closed: a missing binary, a crash, a signal or no answer
 # within $NUCLEUS_APPROVALS_HOOK_LIMIT seconds (default 30) exits 2, which
-# refuses the tool call. `prompt` fails open (exit 0): the prompt hook only
-# ends requests early and never grants, and a failure must not stop the
-# operator from typing.
+# refuses the tool call. `prompt` fails open (exit 0): a failure must not
+# stop the operator from typing; a prompt hook that fails records no answer,
+# so it never grants by failing.
 #
-# The binary: $NUCLEUS_APPROVALS_BIN, else <workspace>/target/release/nucleus.
+# The binary: $NUCLEUS_APPROVALS_BIN, else the copy the installer put next to
+# this wrapper (nucleus-approvals). Not the workspace's target/release: a
+# session's build rewrites that file (review H3). Run the installer again
+# after building to update the copy.
 
 set -u
 
 mode="${1:-tool}"
 ws="${NUCLEUS_APPROVALS_WORKSPACE:-}"
-bin="${NUCLEUS_APPROVALS_BIN:-$ws/target/release/nucleus}"
+here="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)"
+bin="${NUCLEUS_APPROVALS_BIN:-$here/nucleus-approvals}"
 limit="${NUCLEUS_APPROVALS_HOOK_LIMIT:-30}"
 
 fail() {

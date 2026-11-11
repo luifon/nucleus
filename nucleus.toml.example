@@ -420,6 +420,10 @@ max_runtime_hours = 12
 # sending email, moving or deleting many mail messages at once, calendar
 # invites to anyone but you, form submissions on form_sites, git push outside
 # the work pipeline, and deletes the ADR-041 delete guard escalates.
+# After `nucleus approvals seal` (terminal, with a TOTP code once one is set
+# up) the values of [approvals] and [approvals.dashboard] below, and the
+# operator addresses from .env, come from the seal in ~/.config/nucleus/:
+# edits here take effect only after sealing again.
 [approvals]
 # enabled = true
 # An approval allows that exact action once within this many minutes.
