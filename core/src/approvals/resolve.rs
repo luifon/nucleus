@@ -11,25 +11,36 @@
 //! command.
 //!
 //! What is recognised:
+//! - **Commands**: every tool that runs a shell command (`Bash`, `Monitor`,
+//!   `PowerShell`, any non-MCP tool whose input has a `command` string) is
+//!   read as Bash (review H5).
 //! - **Email**: a mail connector tool (an MCP server whose name contains
-//!   `mail`) whose tool name sends (`send…`, `reply…`, `forward…`); a Bash
-//!   command running `sendmail`, `mail`, `mailx`, `msmtp`, `mutt`,
-//!   `neomutt`, `s-nail`, `ssmtp` or `swaks`; `osascript` code that tells a
-//!   mail app to send.
+//!   `mail`) whose tool name sends (`send…`, `reply…`, `forward…`); a command
+//!   running `sendmail`, `mail`, `mailx`, `msmtp`, `mutt`, `neomutt`,
+//!   `s-nail`, `ssmtp`, `swaks`, or `curl` to an SMTP URL; `osascript` code
+//!   that tells a mail app to send. A connector send of a saved draft
+//!   (`draftId`) and a reply-all without explicit `cc` are refused: the real
+//!   recipients and body are not in the input (review H7).
 //! - **Bulk mail**: a mail connector tool that trashes, deletes, moves,
 //!   labels, archives or modifies messages, with at least
 //!   `bulk_mail_threshold` message ids in one call.
 //! - **Calendar invites**: a calendar tool that creates or changes an event
-//!   with an attendee other than the operator's own addresses.
+//!   with an address other than the operator's own anywhere in its input
+//!   (attendees, `attendeeEmails`, `addedAttendees`, quick-add text), except
+//!   lists of removed attendees.
 //! - **Form submissions**: a browser tool that can submit (a click, Enter,
-//!   page scripts) while the session's page is on a configured site.
-//! - **git push**, anywhere in a Bash command (the work pipeline pushes in
-//!   Nucleus code, never through a session's Bash).
+//!   page scripts) while the session's page is on a configured site, and page
+//!   scripts that name a configured site or navigate or send from any page
+//!   while form sites are configured (review M1).
+//! - **git push**, anywhere in a command, through aliases, wrappers, script
+//!   files and `find -exec`/`xargs`; `send-pack`, `subtree push`, `lfs
+//!   push`. Interpreter code that uses git or mail is refused. The work
+//!   pipeline pushes in Nucleus code, never through a session's commands.
 //!
 //! Deletes come from the delete guard (ADR-041), not from here.
 
 use super::identity::{sha256_hex, ActionKind, PayloadPart};
-use super::shell::{self, Arg, Stdin};
+use super::shell::{self, Arg, SimpleCmd, Stdin};
 use crate::config::ApprovalsConfig;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +53,85 @@ pub struct Resolved {
     pub site: Option<String>,
     pub fields_hash: Option<String>,
     pub notes: Vec<String>,
+    /// Files the action reads, pinned at approval time: the hook runs the
+    /// approved command on private copies of them (review M3).
+    pub pins: Vec<Pin>,
+    /// The command rebuilt word by word, so pinned files can be replaced by
+    /// their copies. Set whenever `pins` is not empty.
+    pub rewrite: Option<Rewrite>,
+}
+
+impl Resolved {
+    fn new(kind: ActionKind, destinations: Vec<String>, payload: Vec<PayloadPart>) -> Resolved {
+        Resolved { kind, destinations, payload, site: None, fields_hash: None, notes: Vec::new(), pins: Vec::new(), rewrite: None }
+    }
+}
+
+/// A file an approved action reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    /// Absolute path as the command names it (joined to its folder).
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// One simple command, as words, for rebuilding it with pinned files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewrite {
+    /// The folder the command's relative paths are read from.
+    pub dir: PathBuf,
+    pub assigns: Vec<(String, String)>,
+    pub argv: Vec<String>,
+    pub stdin: RewriteStdin,
+    pub other_redirects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteStdin {
+    Inherit,
+    File(String),
+    Text(String),
+}
+
+impl Rewrite {
+    /// The command text with every word that names a pinned file (`path`,
+    /// `@path`, `--opt=path`, `< path`) replaced by its copy.
+    pub fn render(&self, copies: &[(PathBuf, PathBuf)]) -> String {
+        let swap = |w: &str| -> String {
+            let (prefix, rest) = if let Some(r) = w.strip_prefix('@') {
+                ("@", r)
+            } else if let Some((k, v)) = w.split_once('=').filter(|(k, _)| k.starts_with('-')) {
+                return match copies.iter().find(|(o, _)| *o == join(&self.dir, v)) {
+                    Some((_, c)) => format!("{k}={}", c.display()),
+                    None => w.to_string(),
+                };
+            } else {
+                ("", w)
+            };
+            match copies.iter().find(|(o, _)| *o == join(&self.dir, rest)) {
+                Some((_, c)) => format!("{prefix}{}", c.display()),
+                None => w.to_string(),
+            }
+        };
+        let mut out: Vec<String> = self.assigns.iter().map(|(k, v)| format!("{k}={}", shell::shell_quote(v))).collect();
+        out.extend(self.argv.iter().map(|w| shell::shell_quote(&swap(w))));
+        match &self.stdin {
+            RewriteStdin::Inherit => {}
+            RewriteStdin::File(p) => out.push(format!("< {}", shell::shell_quote(&swap(p)))),
+            RewriteStdin::Text(_) => out.push("<<'NUCLEUS_APPROVED_EOF'".into()),
+        }
+        out.extend(self.other_redirects.iter().cloned());
+        let mut text = out.join(" ");
+        if let RewriteStdin::Text(t) = &self.stdin {
+            text.push('\n');
+            text.push_str(t);
+            if !t.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("NUCLEUS_APPROVED_EOF\n");
+        }
+        text
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,21 +155,26 @@ pub struct Env<'a> {
 /// Programs that send mail from the command line.
 const MAIL_PROGRAMS: &[&str] = &["sendmail", "mail", "mailx", "msmtp", "msmtpq", "mutt", "neomutt", "s-nail", "ssmtp", "swaks"];
 
-/// A cheap first look: could this call be in scope at all? Everything that
-/// returns false passes the hook without loading settings.
+/// File tools whose path the hook checks against the protected files.
+pub const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "Read", "Grep", "Glob"];
+
+/// The shell command of a tool that runs one: `Bash`, `Monitor`,
+/// `PowerShell`, or any other non-MCP tool whose input has a `command`
+/// string (review H5).
+pub fn command_of<'a>(tool: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    if tool.starts_with("mcp__") {
+        return None;
+    }
+    input.get("command").and_then(|c| c.as_str())
+}
+
+/// A first look: could this call be in scope (or touch a protected file) at
+/// all? Everything that returns false passes the hook without loading
+/// settings. Every command tool is read, whatever its words: recognition
+/// must not depend on how a command is spelled (review H4, T1).
 pub fn candidate(tool: &str, input: &serde_json::Value) -> bool {
-    if tool == "Bash" {
-        let cmd = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
-        let lower = cmd.to_ascii_lowercase();
-        return lower.contains("push")
-            || lower.contains("mail")
-            || lower.contains("msmtp")
-            || lower.contains("mutt")
-            || lower.contains("swaks")
-            || lower.contains("osascript")
-            || lower.contains("eval")
-            || lower.contains("alias")
-            || lower.contains(" -c");
+    if command_of(tool, input).is_some() || FILE_TOOLS.contains(&tool) {
+        return true;
     }
     let Some((server, name)) = mcp_parts(tool) else { return false };
     let server = server.to_ascii_lowercase();
@@ -99,8 +194,7 @@ fn is_browser(server: &str, name: &str) -> bool {
 }
 
 pub fn resolve(tool: &str, input: &serde_json::Value, env: &Env<'_>) -> Resolution {
-    if tool == "Bash" {
-        let cmd = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    if let Some(cmd) = command_of(tool, input) {
         return resolve_bash(cmd, env);
     }
     let Some((server, name)) = mcp_parts(tool) else { return Resolution::NotInScope };
@@ -120,30 +214,63 @@ pub fn resolve(tool: &str, input: &serde_json::Value, env: &Env<'_>) -> Resoluti
 
 // ── mail connector ───────────────────────────────────────────────────────
 
+/// A key that names recipients, in any case or style (`to`, `cc`, `bcc`,
+/// `toRecipients`, `send_to`, `recipients`).
+fn is_recipient_key(k: &str) -> bool {
+    let k: String = k.chars().filter(|c| *c != '_' && *c != '-').collect::<String>().to_ascii_lowercase();
+    matches!(k.as_str(), "to" | "cc" | "bcc" | "sendto" | "mailto" | "replyto")
+        || k.contains("recipient")
+}
+
+/// Keys whose text is message content: addresses in it are not recipients.
+fn is_content_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    ["body", "subject", "text", "content", "description", "summary", "comment", "note", "title"].iter().any(|w| k.contains(w))
+}
+
 fn resolve_mail_tool(name: &str, input: &serde_json::Value, env: &Env<'_>) -> Resolution {
+    let unresolvable = |why: &str| Resolution::Unresolvable { kind: ActionKind::EmailSend, reason: why.to_string() };
     let sends = name.contains("send") || name.starts_with("reply") || name.contains("forward");
-    if sends && !name.contains("draft") || name == "send_draft" || name.ends_with("send_draft") {
+    if sends {
+        // A saved draft is sent as stored: its recipients and body are not
+        // in this input and can change after an approval (review H7).
+        let has_draft = input.as_object().is_some_and(|m| {
+            m.iter().any(|(k, v)| k.to_ascii_lowercase().contains("draft") && !v.is_null() && v.as_str() != Some(""))
+        });
+        if has_draft || name.contains("draft") {
+            return unresolvable(
+                "a saved draft is sent as it is stored, and the hook cannot read its recipients or body before the \
+                 send. Send it as a new message with the recipients (to, cc, bcc) and the body written out in the tool \
+                 input.",
+            );
+        }
+        let reply_all = input.as_object().is_some_and(|m| {
+            m.iter().any(|(k, v)| k.to_ascii_lowercase().replace('_', "") == "replyall" && v.as_bool() == Some(true))
+        });
         let mut dest = Vec::new();
-        collect_addresses(input, &["to", "cc", "bcc", "recipient", "recipients"], &mut dest);
+        collect_recipients(input, &mut dest);
+        let has_cc = input.as_object().is_some_and(|m| m.iter().any(|(k, _)| k.eq_ignore_ascii_case("cc")));
+        if reply_all && !has_cc {
+            return unresolvable(
+                "a reply-all copies everyone on the thread, which the hook cannot read before the send. Reply with the \
+                 recipients written out: `to` and `cc` (set replyAll to false).",
+            );
+        }
+        // Addresses anywhere else in the input (not in its text) count too.
+        let mut extra = Vec::new();
+        backstop_addresses(input, &mut extra, &|k| is_content_key(k));
+        dest.extend(extra);
+        let mut dest: Vec<String> = dest.into_iter().map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect();
         dest.sort();
         dest.dedup();
         if dest.is_empty() {
-            return Resolution::Unresolvable {
-                kind: ActionKind::EmailSend,
-                reason: "the recipients of this send are not in the tool input (a reply or a saved draft takes them from \
-                         the thread or the draft, which the hook cannot read before the call). Send it with the \
-                         recipients written out (to, cc, bcc) in the tool input."
-                    .into(),
-            };
+            return unresolvable(
+                "the recipients of this send are not in the tool input (a reply or a forward takes them from the \
+                 thread, which the hook cannot read before the call). Send it with the recipients written out (to, \
+                 cc, bcc) in the tool input.",
+            );
         }
-        return Resolution::Action(Resolved {
-            kind: ActionKind::EmailSend,
-            destinations: dest,
-            payload: Vec::new(),
-            site: None,
-            fields_hash: None,
-            notes: Vec::new(),
-        });
+        return Resolution::Action(Resolved::new(ActionKind::EmailSend, dest, Vec::new()));
     }
     const BULK: &[&str] = &["trash", "delete", "move", "label", "archive", "modify", "spam", "batch", "remove"];
     if BULK.iter().any(|w| name.contains(w)) {
@@ -153,14 +280,9 @@ fn resolve_mail_tool(name: &str, input: &serde_json::Value, env: &Env<'_>) -> Re
             collect_strings_under(input, &["label", "folder", "destination", "mailbox"], &mut dest);
             dest.sort();
             dest.dedup();
-            return Resolution::Action(Resolved {
-                kind: ActionKind::MailBulk,
-                destinations: dest,
-                payload: Vec::new(),
-                site: None,
-                fields_hash: None,
-                notes: vec![format!("messages: {count}")],
-            });
+            let mut r = Resolved::new(ActionKind::MailBulk, dest, Vec::new());
+            r.notes = vec![format!("messages: {count}")];
+            return Resolution::Action(r);
         }
     }
     Resolution::NotInScope
@@ -188,21 +310,36 @@ fn count_ids(v: &serde_json::Value) -> usize {
     walk(v, false)
 }
 
-/// Addresses under keys in `keys` (any depth): strings, comma-separated
+/// Addresses under recipient keys (any depth): strings, comma-separated
 /// strings, arrays of strings, objects with an `email`/`address` field.
-fn collect_addresses(v: &serde_json::Value, keys: &[&str], out: &mut Vec<String>) {
+fn collect_recipients(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
         serde_json::Value::Object(m) => {
             for (k, val) in m {
-                let k = k.to_ascii_lowercase();
-                if keys.iter().any(|w| k == *w || k.starts_with(&format!("{w}_")) || k.ends_with(&format!("_{w}"))) {
+                if is_recipient_key(k) {
                     addresses_in(val, out);
-                } else {
-                    collect_addresses(val, keys, out);
+                } else if !is_content_key(k) {
+                    collect_recipients(val, out);
                 }
             }
         }
-        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_addresses(x, keys, out)),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_recipients(x, out)),
+        _ => {}
+    }
+}
+
+/// Every email-shaped string in `v`, except under keys `skip` accepts.
+fn backstop_addresses(v: &serde_json::Value, out: &mut Vec<String>, skip: &dyn Fn(&str) -> bool) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, val) in m {
+                if !skip(k) {
+                    backstop_addresses(val, out, skip);
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| backstop_addresses(x, out, skip)),
+        serde_json::Value::String(s) => out.extend(email_tokens(s)),
         _ => {}
     }
 }
@@ -229,7 +366,7 @@ fn addresses_in(v: &serde_json::Value, out: &mut Vec<String>) {
             // its canonical text so it is shown and hashed.
             out.push(super::identity::canonical(v));
         }
-        serde_json::Value::Null => {}
+        serde_json::Value::Null | serde_json::Value::Bool(_) => {}
         other => out.push(other.to_string()),
     }
 }
@@ -256,38 +393,27 @@ fn resolve_calendar(name: &str, input: &serde_json::Value, env: &Env<'_>) -> Res
     if !CHANGES.iter().any(|w| name.contains(w)) {
         return Resolution::NotInScope;
     }
+    // Every address anywhere in the input counts (attendees, attendeeEmails,
+    // addedAttendees, addedAttendeeEmails, quick-add text, a calendar id),
+    // except lists of attendees being removed (review H7).
     let mut people = Vec::new();
-    collect_addresses(input, &["attendees", "attendee", "guests", "guest", "invitees", "invitee", "add_attendees"], &mut people);
-    if name.contains("quick") {
-        // Quick-add text can name guests; every address in it counts.
-        let mut texts = Vec::new();
-        collect_strings_under(input, &["text"], &mut texts);
-        for t in texts {
-            people.extend(email_tokens(&t));
-        }
-    }
+    backstop_addresses(input, &mut people, &|k| k.to_ascii_lowercase().starts_with("removed"));
     let ops: Vec<String> = env.operator_emails.iter().map(|e| e.to_ascii_lowercase()).collect();
-    let mut others: Vec<String> = people.into_iter().filter(|p| !ops.contains(&p.trim().to_ascii_lowercase())).collect();
+    let mut others: Vec<String> =
+        people.into_iter().map(|p| p.trim().to_ascii_lowercase()).filter(|p| !ops.contains(p)).collect();
     others.sort();
     others.dedup();
     if others.is_empty() {
         return Resolution::NotInScope;
     }
-    Resolution::Action(Resolved {
-        kind: ActionKind::CalendarInvite,
-        destinations: others,
-        payload: Vec::new(),
-        site: None,
-        fields_hash: None,
-        notes: Vec::new(),
-    })
+    Resolution::Action(Resolved::new(ActionKind::CalendarInvite, others, Vec::new()))
 }
 
 fn email_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '(' | ')' | '"' | '\''))
+    s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '(' | ')' | '"' | '\'' | '[' | ']' | '{' | '}' | ':'))
         .filter(|t| {
             let t = t.trim_matches('.');
-            t.contains('@') && t.split('@').nth(1).is_some_and(|d| d.contains('.'))
+            t.contains('@') && t.split('@').nth(1).is_some_and(|d| d.contains('.')) && !t.starts_with('@')
         })
         .map(|t| t.trim_matches('.').to_string())
         .collect()
@@ -295,28 +421,52 @@ fn email_tokens(s: &str) -> Vec<String> {
 
 // ── browser ──────────────────────────────────────────────────────────────
 
+fn short(name: &str) -> &str {
+    name.rsplit("__").next().unwrap_or(name)
+}
+
+fn is_page_script(name: &str) -> bool {
+    matches!(short(name), "browser_evaluate" | "browser_run_code" | "javascript_tool" | "evaluate" | "run_code")
+}
+
 /// Browser tool calls that can submit a form.
 fn browser_can_submit(name: &str, input: &serde_json::Value) -> bool {
-    let n = name.rsplit("__").next().unwrap_or(name);
-    match n {
-        "browser_click" | "click" | "left_click" | "browser_evaluate" | "browser_run_code" | "javascript_tool" | "evaluate" => true,
+    match short(name) {
+        "browser_click" | "click" | "left_click" | "browser_drag" | "drag" => true,
+        n if is_page_script(n) => true,
         "browser_press_key" | "press_key" | "key" => {
             let k = input.get("key").or_else(|| input.get("text")).and_then(|v| v.as_str()).unwrap_or("");
             k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return") || k.contains("Enter")
         }
         "browser_fill_form" | "browser_type" | "type" => input.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),
+        "browser_handle_dialog" => input.get("accept").and_then(|v| v.as_bool()).unwrap_or(false),
         "computer" => {
             let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            matches!(action, "left_click" | "double_click" | "key" | "triple_click")
+            matches!(action, "left_click" | "double_click" | "key" | "triple_click" | "left_click_drag")
         }
         _ => false,
     }
 }
 
-/// Browser tool calls that set field values.
-fn browser_sets_fields(name: &str) -> bool {
-    let n = name.rsplit("__").next().unwrap_or(name);
-    matches!(n, "browser_type" | "browser_fill_form" | "browser_select_option" | "form_input" | "type" | "browser_file_upload")
+/// Browser calls that only read the page: they do not enter the field
+/// hash. Every other browser call since the page loaded does (review M2).
+fn browser_reads_only(name: &str, input: &serde_json::Value) -> bool {
+    let n = short(name).to_ascii_lowercase();
+    if n == "computer" {
+        let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        return matches!(action, "screenshot" | "zoom" | "cursor_position" | "wait" | "mouse_move" | "scroll");
+    }
+    ["snapshot", "screenshot", "console", "network_requests", "wait_for", "read_page", "get_page_text", "find", "list", "tabs_context", "resize"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+/// Script text that navigates or sends from a page (review M1).
+fn script_leaves_page(code: &str) -> bool {
+    let l = code.to_ascii_lowercase();
+    ["goto(", "location", "fetch(", "xmlhttprequest", "sendbeacon", "window.open", "submit(", "requestsubmit", ".click(", "navigate", "websocket"]
+        .iter()
+        .any(|w| l.contains(w))
 }
 
 fn resolve_browser(name: &str, input: &serde_json::Value, env: &Env<'_>) -> Resolution {
@@ -325,18 +475,43 @@ fn resolve_browser(name: &str, input: &serde_json::Value, env: &Env<'_>) -> Reso
         return Resolution::NotInScope;
     }
     let page = env.transcript.map(page_state).unwrap_or_default();
-    match page.origin {
-        Some(origin) if sites.contains(&origin) => {
-            let fields_hash = sha256_hex(super::identity::canonical(&serde_json::Value::Array(page.fields)).as_bytes());
-            Resolution::Action(Resolved {
-                kind: ActionKind::FormSubmit,
-                destinations: vec![origin.clone()],
-                payload: Vec::new(),
-                site: Some(origin),
-                fields_hash: Some(fields_hash),
-                notes: Vec::new(),
-            })
+    let fields_hash = || sha256_hex(super::identity::canonical(&serde_json::Value::Array(page.fields.clone())).as_bytes());
+    let action = |origin: String, note: Option<String>| {
+        let mut r = Resolved::new(ActionKind::FormSubmit, vec![origin.clone()], Vec::new());
+        r.site = Some(origin);
+        r.fields_hash = Some(fields_hash());
+        r.notes.extend(note);
+        Resolution::Action(r)
+    };
+    // A page script acts wherever its code says: a configured site it names
+    // counts even from another page.
+    if is_page_script(name) {
+        let code = input.to_string();
+        let named: Vec<String> = origins_in(&code).into_iter().filter(|o| sites.contains(o)).collect();
+        let hosts_named: Vec<String> = sites
+            .iter()
+            .filter(|s| url::Url::parse(s).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| code.contains(&h)))
+            .cloned()
+            .collect();
+        if let Some(site) = named.first().or(hosts_named.first()) {
+            return action(site.clone(), Some("a page script that names this site".into()));
         }
+        match &page.origin {
+            Some(o) if sites.contains(o) => return action(o.clone(), None),
+            _ if script_leaves_page(&code) => {
+                return Resolution::Unresolvable {
+                    kind: ActionKind::FormSubmit,
+                    reason: "this page script navigates or sends, and form submissions on some sites need the operator's \
+                             approval. Navigate with the browser's navigate tool first and run page scripts on the page \
+                             itself."
+                        .into(),
+                }
+            }
+            _ => {}
+        }
+    }
+    match page.origin.clone() {
+        Some(origin) if sites.contains(&origin) => action(origin, None),
         Some(_) => Resolution::NotInScope,
         None if page.mentions.iter().any(|m| sites.contains(m)) => Resolution::Unresolvable {
             kind: ActionKind::FormSubmit,
@@ -354,7 +529,8 @@ fn resolve_browser(name: &str, input: &serde_json::Value, env: &Env<'_>) -> Reso
 pub struct PageState {
     /// The origin of the newest page URL a browser tool reported.
     pub origin: Option<String>,
-    /// The field-setting tool inputs since that page was loaded.
+    /// Every browser call since that page was loaded that is not a pure
+    /// read, and that ran (not refused, not the current call).
     pub fields: Vec<serde_json::Value>,
     /// Every origin a browser tool reported in the tail.
     pub mentions: Vec<String>,
@@ -380,6 +556,9 @@ pub fn page_state_of(transcript: &str) -> PageState {
     use std::collections::HashMap;
     let mut st = PageState::default();
     let mut browser_ids: HashMap<String, String> = HashMap::new();
+    // Field-hash entries by tool-use id; kept only once their call ran.
+    let mut pending: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut ran: Vec<(String, serde_json::Value)> = Vec::new();
     for line in transcript.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         let Some(content) = v["message"]["content"].as_array() else { continue };
@@ -391,9 +570,8 @@ pub fn page_state_of(transcript: &str) -> PageState {
                     if !is_browser(&server.to_ascii_lowercase(), &tool.to_ascii_lowercase()) {
                         continue;
                     }
-                    if let Some(id) = block["id"].as_str() {
-                        browser_ids.insert(id.to_string(), tool.to_string());
-                    }
+                    let id = block["id"].as_str().unwrap_or("").to_string();
+                    browser_ids.insert(id.clone(), tool.to_string());
                     let input = &block["input"];
                     st.mentions.extend(origins_in(&input.to_string()));
                     let t = tool.to_ascii_lowercase();
@@ -401,12 +579,14 @@ pub fn page_state_of(transcript: &str) -> PageState {
                         // Another page or tab: unknown until a browser tool
                         // reports the page URL again.
                         st.origin = None;
-                        st.fields.clear();
+                        ran.clear();
+                        pending.clear();
                     } else if t.contains("navigate") {
                         st.origin = input["url"].as_str().and_then(super::store::normalize_origin);
-                        st.fields.clear();
-                    } else if browser_sets_fields(tool) {
-                        st.fields.push(serde_json::json!({ "tool": tool, "input": input }));
+                        ran.clear();
+                        pending.clear();
+                    } else if !browser_reads_only(tool, input) {
+                        pending.push((id, serde_json::json!({ "tool": tool, "input": input })));
                     }
                 }
                 Some("tool_result") => {
@@ -421,6 +601,15 @@ pub fn page_state_of(transcript: &str) -> PageState {
                         }
                         _ => String::new(),
                     };
+                    if let Some(i) = pending.iter().position(|(p, _)| p == id) {
+                        let entry = pending.remove(i);
+                        // A refused call (an error result, a hook refusal)
+                        // changed nothing.
+                        let refused = block["is_error"] == true || text.contains("(ADR-040)") || text.contains("PreToolUse");
+                        if !refused {
+                            ran.push(entry);
+                        }
+                    }
                     st.mentions.extend(origins_in(&text));
                     let mut newest = None;
                     for l in text.lines() {
@@ -431,7 +620,7 @@ pub fn page_state_of(transcript: &str) -> PageState {
                     }
                     if let Some(o) = newest {
                         if st.origin.as_deref() != Some(&o) {
-                            st.fields.clear();
+                            ran.clear();
                         }
                         st.origin = Some(o);
                     }
@@ -440,6 +629,7 @@ pub fn page_state_of(transcript: &str) -> PageState {
             }
         }
     }
+    st.fields = ran.into_iter().map(|(_, v)| v).collect();
     st
 }
 
@@ -460,29 +650,55 @@ fn origins_in(text: &str) -> Vec<String> {
 
 // ── Bash ─────────────────────────────────────────────────────────────────
 
+/// Words that make a command worth refusing when part of it is only known
+/// when it runs.
+fn mentions_scope(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l.contains("push")
+        || l.contains("send-pack")
+        || l.contains("git")
+        || l.contains("smtp")
+        || l.contains("osascript")
+        || MAIL_PROGRAMS.iter().any(|p| l.contains(p))
+}
+
+fn kind_for(command: &str) -> ActionKind {
+    let l = command.to_ascii_lowercase();
+    if l.contains("git") || l.contains("push") {
+        ActionKind::GitPush
+    } else {
+        ActionKind::EmailSend
+    }
+}
+
 fn resolve_bash(command: &str, env: &Env<'_>) -> Resolution {
-    let analysis = match shell::analyze(command) {
+    let analysis = match shell::analyze_in(command, env.cwd) {
         Ok(a) => a,
         Err(e) => {
             // Text the parser cannot read: in scope only when it names an
             // in-scope program; then fail closed.
-            let lower = command.to_ascii_lowercase();
-            if lower.contains("push") || MAIL_PROGRAMS.iter().any(|p| lower.contains(p)) {
+            if mentions_scope(command) {
                 return Resolution::Unresolvable {
-                    kind: if lower.contains("push") { ActionKind::GitPush } else { ActionKind::EmailSend },
+                    kind: kind_for(command),
                     reason: format!("the command could not be parsed ({e}). Write it as a plain command."),
                 };
             }
             return Resolution::NotInScope;
         }
     };
-    let mentions_scope = |s: &str| {
-        let l = s.to_ascii_lowercase();
-        l.contains("push") || MAIL_PROGRAMS.iter().any(|p| l.contains(p)) || l.contains("osascript")
-    };
+    if !analysis.interpreted.is_empty() {
+        let text = analysis.interpreted.join("; ");
+        return Resolution::Unresolvable {
+            kind: if text.contains("git") { ActionKind::GitPush } else { ActionKind::EmailSend },
+            reason: format!(
+                "interpreter code pushes with git or sends mail ({text}). The hook reads shell commands only: run the \
+                 push or the send as a plain command."
+            ),
+        };
+    }
     if !analysis.opaque.is_empty() && mentions_scope(command) {
         return Resolution::Unresolvable {
-            kind: if command.contains("push") { ActionKind::GitPush } else { ActionKind::EmailSend },
+            kind: kind_for(command),
             reason: format!(
                 "part of the command is only known when it runs ({}). Write the push or the send as a plain command.",
                 analysis.opaque.join("; ")
@@ -495,9 +711,10 @@ fn resolve_bash(command: &str, env: &Env<'_>) -> Resolution {
         let argv = shell::unwrap_command(&c.argv);
         let Some(first) = argv.first() else { continue };
         let Some(name) = first.lit() else {
-            if mentions_scope(command) {
+            let words: String = c.argv.iter().map(|a| a.raw()).collect::<Vec<_>>().join(" ");
+            if mentions_scope(&words) || mentions_scope(command) {
                 return Resolution::Unresolvable {
-                    kind: ActionKind::GitPush,
+                    kind: kind_for(command),
                     reason: "a command name is only known when it runs. Write the push or the send as a plain command.".into(),
                 };
             }
@@ -515,7 +732,7 @@ fn resolve_bash(command: &str, env: &Env<'_>) -> Resolution {
                 _ => {
                     if mentions_scope(command) {
                         return Resolution::Unresolvable {
-                            kind: ActionKind::GitPush,
+                            kind: kind_for(command),
                             reason: "the command changes to a folder that is only known when it runs.".into(),
                         };
                     }
@@ -523,16 +740,11 @@ fn resolve_bash(command: &str, env: &Env<'_>) -> Resolution {
             }
             continue;
         }
-        if prog == "xargs" && argv.iter().skip(1).filter_map(Arg::lit).any(|a| a == "git" || MAIL_PROGRAMS.contains(&a)) {
-            return Resolution::Unresolvable {
-                kind: ActionKind::EmailSend,
-                reason: "xargs builds the command from its input, which the hook cannot read. Write the command out.".into(),
-            };
-        }
         let r = match prog.as_str() {
-            "git" => resolve_git(argv, &dir),
-            p if MAIL_PROGRAMS.contains(&p) => resolve_mail_cli(argv, &c.stdin, &dir),
-            "osascript" => resolve_osascript(argv, &dir),
+            "git" => resolve_git(argv, c, &dir),
+            "curl" => resolve_curl(argv, c, &dir, analysis.single),
+            p if MAIL_PROGRAMS.contains(&p) => resolve_mail_cli(argv, c, &dir, analysis.single),
+            "osascript" => resolve_osascript(argv, c, &dir, analysis.single),
             _ => Resolution::NotInScope,
         };
         match r {
@@ -546,9 +758,18 @@ fn resolve_bash(command: &str, env: &Env<'_>) -> Resolution {
         1 => Resolution::Action(found.remove(0)),
         _ => {
             // Several actions in one command: one request covers all of
-            // them (the hash binds every one).
+            // them (the hash binds every one). Files cannot be pinned here
+            // (the files of a single command can).
+            if found.iter().any(|f| !f.pins.is_empty()) {
+                return Resolution::Unresolvable {
+                    kind: found[0].kind,
+                    reason: "a send that reads files must run as its own plain command (no list or pipeline), so the \
+                             hook can run it on the exact files the operator approved."
+                        .into(),
+                };
+            }
             let kind = found[0].kind;
-            let mut out = Resolved { kind, destinations: Vec::new(), payload: Vec::new(), site: None, fields_hash: None, notes: Vec::new() };
+            let mut out = Resolved::new(kind, Vec::new(), Vec::new());
             for f in found {
                 out.notes.push(format!("action: {}", f.kind.as_str()));
                 out.destinations.extend(f.destinations);
@@ -573,86 +794,165 @@ fn all_literal(argv: &[Arg]) -> Option<Vec<String>> {
     argv.iter().map(|a| a.lit().map(str::to_string)).collect()
 }
 
-/// Read-only git, with no external program from the repository's config
-/// (`core.fsmonitor`, pagers).
-fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+/// Read-only git with the command's own global options (`-C`, `--git-dir`,
+/// `--work-tree`, `-c`), with no external program from the repository's
+/// config (`core.fsmonitor`, pagers).
+fn git_out(dir: &Path, gopts: &[String], args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(gopts)
         .args(["-c", "core.fsmonitor=", "--no-pager"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn resolve_git(argv: &[Arg], dir: &Path) -> Resolution {
+/// The git subcommands that send refs to a remote.
+fn push_like(sub: &str, next: Option<&str>) -> Option<&'static str> {
+    match (sub, next) {
+        ("push", _) => Some("push"),
+        ("send-pack", _) => Some("send-pack"),
+        ("subtree", Some("push")) => Some("subtree push"),
+        ("lfs", Some("push")) => Some("lfs push"),
+        _ => None,
+    }
+}
+
+fn resolve_git(argv: &[Arg], c: &SimpleCmd, dir: &Path) -> Resolution {
     let unresolvable = |why: &str| Resolution::Unresolvable { kind: ActionKind::GitPush, reason: why.to_string() };
     // Global options before the subcommand.
     let mut i = 1;
     let mut repo = dir.to_path_buf();
-    let mut config_aliases: Vec<String> = Vec::new();
+    let mut gopts: Vec<String> = Vec::new();
+    let mut config: Vec<String> = Vec::new();
+    let mut config_env = false;
     while let Some(a) = argv.get(i) {
         let Some(s) = a.lit() else {
-            return if argv.iter().any(|a| a.raw().contains("push")) {
-                unresolvable("a git option is only known when the command runs. Write the push as a plain command.")
-            } else {
-                Resolution::NotInScope
-            };
+            return unresolvable("a git option is only known when the command runs. Write the git command out.");
         };
         if !s.starts_with('-') {
             break;
         }
-        match s {
-            "-C" => {
-                match argv.get(i + 1).and_then(Arg::lit) {
-                    Some(p) => repo = join(&repo, p),
-                    None => return unresolvable("`git -C` names a folder that is only known when it runs."),
+        let (flag, inline) = match s.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (s, None),
+        };
+        let value = |i: &mut usize| -> Option<String> {
+            match &inline {
+                Some(v) => Some(v.clone()),
+                None => {
+                    *i += 1;
+                    argv.get(*i).and_then(Arg::lit).map(str::to_string)
                 }
-                i += 2;
             }
-            "-c" => {
-                if let Some(v) = argv.get(i + 1).and_then(Arg::lit) {
-                    if v.to_ascii_lowercase().starts_with("alias.") {
-                        config_aliases.push(v.to_string());
-                    }
+        };
+        match flag {
+            "-C" => match value(&mut i) {
+                Some(p) => repo = join(&repo, &p),
+                None => return unresolvable("`git -C` names a folder that is only known when it runs."),
+            },
+            "-c" => match value(&mut i) {
+                Some(v) => config.push(v),
+                None => return unresolvable("a `git -c` setting is only known when it runs."),
+            },
+            "--git-dir" | "--work-tree" => match value(&mut i) {
+                Some(p) => gopts.push(format!("{flag}={}", join(dir, &p).display())),
+                None => return unresolvable("a git folder option is only known when it runs."),
+            },
+            "--config-env" => {
+                config_env = true;
+                let _ = value(&mut i);
+            }
+            "--namespace" | "--exec-path" | "--super-prefix" | "--list-cmds" | "--attr-source" => {
+                if inline.is_none() && flag != "--exec-path" {
+                    i += 1;
                 }
-                i += 2;
             }
-            "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env" => i += 2,
-            _ => i += 1,
+            _ => {}
         }
+        i += 1;
     }
-    let Some(sub) = argv.get(i).and_then(Arg::lit) else { return Resolution::NotInScope };
-    let is_push = if sub == "push" {
-        true
-    } else {
-        // An alias that runs push: from `-c alias.x=…` or the config.
-        let from_flag = config_aliases.iter().find_map(|a| {
+    for kv in &config {
+        gopts.push("-c".into());
+        gopts.push(kv.clone());
+    }
+    let Some(sub_arg) = argv.get(i) else { return Resolution::NotInScope };
+    let Some(sub) = sub_arg.lit() else {
+        return unresolvable("the git subcommand is only known when the command runs. Write it out.");
+    };
+    let next = argv.get(i + 1).and_then(Arg::lit);
+    let mut what = push_like(sub, next);
+    // Words an alias puts before the command's own arguments.
+    let mut alias_words: Vec<String> = Vec::new();
+    if what.is_none() {
+        // An alias: from `-c alias.x=…` or the repository's config.
+        let from_flag = config.iter().find_map(|a| {
             let (k, v) = a.split_once('=')?;
-            (k.eq_ignore_ascii_case(&format!("alias.{sub}"))).then(|| v.to_string())
+            k.eq_ignore_ascii_case(&format!("alias.{sub}")).then(|| v.to_string())
         });
-        let alias = from_flag.or_else(|| git_out(&repo, &["config", "--get", &format!("alias.{sub}")]));
-        match alias {
-            Some(v) if v.split_whitespace().any(|w| w == "push") || (v.starts_with('!') && v.contains("push")) => {
-                if v.starts_with('!') {
+        let alias = from_flag.or_else(|| git_out(&repo, &gopts, &["config", "--get", &format!("alias.{sub}")]));
+        if let Some(v) = alias {
+            if v.starts_with('!') {
+                if v.contains("push") || v.contains("send-pack") {
                     return unresolvable(&format!("`git {sub}` is a shell alias that pushes; run `git push` itself."));
                 }
-                true
+            } else {
+                let words: Vec<&str> = v.split_whitespace().collect();
+                if words.first() == Some(&"push") {
+                    // `alias.p = push [options]`: a push with those words first.
+                    what = Some("push");
+                    alias_words = words[1..].iter().map(|w| w.to_string()).collect();
+                } else if words.iter().any(|x| *x == "push" || *x == "send-pack") {
+                    return unresolvable(&format!("`git {sub}` is an alias of `{v}`; run `git push` itself."));
+                }
             }
-            _ => false,
         }
-    };
-    if !is_push {
-        return Resolution::NotInScope;
     }
-    let Some(args) = all_literal(&argv[i + 1..]) else {
+    let Some(what) = what.take() else { return Resolution::NotInScope };
+    // Git's own pre-push check must run, against the remote git resolves.
+    if c.assigns.iter().any(|(n, _)| n.starts_with("GIT_")) {
+        return unresolvable("a push with GIT_ variables set; write the push without them.");
+    }
+    if config_env || config.iter().any(|kv| kv.to_ascii_lowercase().starts_with("core.hookspath")) {
+        return unresolvable("a push that changes git's hooks settings; write the push without them.");
+    }
+    let skip = if what.contains(' ') { 2 } else { 1 };
+    let Some(own) = all_literal(&argv[i + skip..]) else {
         return unresolvable("the push names a remote or a ref that is only known when it runs. Write them out.");
     };
+    let args: Vec<String> = alias_words.into_iter().chain(own).collect();
+    if args.iter().any(|a| a == "--no-verify") {
+        return unresolvable("a push with --no-verify; git's pre-push check must run. Push without it.");
+    }
+    if what != "push" {
+        // Pushes the hook does not read ref by ref: bound to every ref and
+        // the remote settings.
+        let refs = git_out(&repo, &gopts, &["for-each-ref", "--format=%(refname) %(objectname)"]).unwrap_or_default();
+        let cfg_dump = git_out(&repo, &gopts, &["config", "--get-regexp", r"^(remote|branch|push|url)\."]).unwrap_or_default();
+        let mut r = Resolved::new(
+            ActionKind::GitPush,
+            std::iter::once(format!("git {what}")).chain(args.iter().filter(|a| !a.starts_with('-')).map(|a| format!("target {a}"))).collect(),
+            vec![PayloadPart::of("all refs", refs.as_bytes()), PayloadPart::of("git remote settings", cfg_dump.as_bytes())],
+        );
+        r.notes.push(format!("git {what}"));
+        return Resolution::Action(r);
+    }
+    push_targets(&repo, &gopts, &args)
+}
+
+/// Resolve `git push ARGS` into its URL and every ref update (review H6).
+fn push_targets(repo: &Path, gopts: &[String], args: &[String]) -> Resolution {
+    let unresolvable = |why: String| Resolution::Unresolvable { kind: ActionKind::GitPush, reason: why };
+    let g = |a: &[&str]| git_out(repo, gopts, a);
     let mut positional = Vec::new();
     let mut flags = Vec::new();
+    let mut repo_flag: Option<String> = None;
     let mut j = 0;
     while j < args.len() {
         let a = &args[j];
@@ -660,62 +960,222 @@ fn resolve_git(argv: &[Arg], dir: &Path) -> Resolution {
             positional.extend(args[j + 1..].iter().cloned());
             break;
         }
-        if a.starts_with('-') {
+        if let Some(v) = a.strip_prefix("--repo=") {
+            repo_flag = Some(v.to_string());
+        } else if a == "--repo" {
+            repo_flag = args.get(j + 1).cloned();
+            j += 1;
+        } else if a.starts_with('-') {
             flags.push(a.clone());
-            if matches!(a.as_str(), "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec") {
-                if let Some(v) = args.get(j + 1) {
-                    flags.push(v.clone());
-                    j += 1;
-                }
+            if matches!(a.as_str(), "-o" | "--push-option" | "--receive-pack" | "--exec") {
+                j += 1;
             }
         } else {
             positional.push(a.clone());
         }
         j += 1;
     }
-    let Some(head) = git_out(&repo, &["rev-parse", "--verify", "HEAD^{commit}"]) else {
-        return unresolvable("the hook cannot read the repository this push runs in (no commit at HEAD).");
+    let has = |f: &[&str]| flags.iter().any(|x| f.contains(&x.as_str()) || f.iter().any(|p| x.starts_with(&format!("{p}="))));
+    let Some(head) = g(&["rev-parse", "--verify", "HEAD^{commit}"]) else {
+        return unresolvable("the hook cannot read the repository this push runs in (no commit at HEAD).".into());
     };
-    let mut payload = vec![PayloadPart { label: "HEAD".into(), sha256: head.clone(), bytes: 0 }];
-    let mut dest = Vec::new();
-    let remote = positional.first().cloned();
-    match &remote {
-        Some(r) => {
-            dest.push(format!("remote {r}"));
-            if let Some(url) = git_out(&repo, &["remote", "get-url", "--push", r]) {
-                dest.push(format!("url {url}"));
-            }
-        }
-        None => {
-            let upstream = git_out(&repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"]);
-            dest.push(format!("default push target {}", upstream.unwrap_or_else(|| "(none configured)".into())));
-            if let Some(branch) = git_out(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]) {
-                dest.push(format!("branch {branch}"));
-            }
-        }
+    let branch = g(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let cfg_get = |k: &str| g(&["config", "--get", k]).filter(|v| !v.is_empty());
+    let remote = match positional.first().cloned().or(repo_flag) {
+        Some(r) => r,
+        None => branch
+            .as_deref()
+            .and_then(|b| cfg_get(&format!("branch.{b}.pushRemote")))
+            .or_else(|| cfg_get("remote.pushDefault"))
+            .or_else(|| branch.as_deref().and_then(|b| cfg_get(&format!("branch.{b}.remote"))))
+            .unwrap_or_else(|| "origin".into()),
+    };
+    let url = match g(&["remote", "get-url", "--push", &remote]) {
+        Some(u) => u,
+        None if remote.contains("://") || remote.contains(':') || remote.contains('/') => remote.clone(),
+        None => return unresolvable(format!("the hook cannot resolve the URL of the remote {remote:?}.")),
+    };
+    let remote_push_cfg = cfg_get(&format!("remote.{remote}.push"));
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let list = |pattern: &str| -> Vec<(String, String)> {
+        g(&["for-each-ref", "--format=%(objectname) %(refname)", pattern])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(s, r)| (s.to_string(), r.to_string())))
+            .collect()
+    };
+    if has(&["--mirror"]) {
+        targets.extend(list("refs/"));
     }
-    for spec in positional.iter().skip(1) {
-        dest.push(format!("ref {spec}"));
-        let src = spec.trim_start_matches('+').split(':').next().unwrap_or("");
-        if src.is_empty() {
-            continue; // a delete of the remote ref: the spec itself is the payload
+    if has(&["--all", "--branches"]) {
+        targets.extend(list("refs/heads/"));
+    }
+    if has(&["--tags", "--follow-tags"]) {
+        targets.extend(list("refs/tags/"));
+    }
+    let delete = has(&["--delete", "-d"]);
+    let specs: Vec<&String> = positional.iter().skip(1).collect();
+    for spec in &specs {
+        let spec = spec.trim_start_matches('+');
+        if spec.contains('*') {
+            return unresolvable(format!("the refspec {spec:?} is a pattern; name each ref."));
         }
-        match git_out(&repo, &["rev-parse", "--verify", &format!("{src}^{{commit}}")]) {
-            Some(c) => payload.push(PayloadPart { label: format!("ref {src}"), sha256: c, bytes: 0 }),
+        let (src, dst) = match spec.split_once(':') {
+            Some((s, d)) => (s.to_string(), Some(d.to_string())),
+            None => (spec.to_string(), None),
+        };
+        if delete || src.is_empty() {
+            let d = dst.clone().unwrap_or(src.clone());
+            let full = if d.starts_with("refs/") { d } else { format!("refs/heads/{d}") };
+            targets.push((super::prepush::ZERO.to_string(), full));
+            continue;
+        }
+        let Some(sha) = g(&["rev-parse", "--verify", "--quiet", &src]) else {
+            return unresolvable(format!("the push names {src:?}, which the hook cannot resolve to an object."));
+        };
+        let src_full = g(&["rev-parse", "--symbolic-full-name", &src]).unwrap_or_default();
+        let full = match dst {
+            Some(d) if d.starts_with("refs/") => d,
+            Some(d) if src_full.starts_with("refs/tags/") => format!("refs/tags/{d}"),
+            Some(d) => format!("refs/heads/{d}"),
             None => {
-                // A tag or a pattern: the object it names, or the refs list.
-                match git_out(&repo, &["rev-parse", "--verify", src]) {
-                    Some(c) => payload.push(PayloadPart { label: format!("ref {src}"), sha256: c, bytes: 0 }),
-                    None => return unresolvable(&format!("the push names {src:?}, which the hook cannot resolve to an object.")),
+                if remote_push_cfg.is_some() {
+                    return unresolvable(format!(
+                        "the remote {remote:?} has push refspecs configured; write the refspec as SRC:DST."
+                    ));
+                }
+                if !src_full.starts_with("refs/") {
+                    return unresolvable(format!("name the destination of {src:?} (write SRC:DST)."));
+                }
+                src_full.clone()
+            }
+        };
+        targets.push((sha, full));
+    }
+    if specs.is_empty() && !has(&["--all", "--branches", "--mirror", "--tags"]) {
+        if remote_push_cfg.is_some() {
+            return unresolvable(format!("the remote {remote:?} has push refspecs configured; name the refspec (SRC:DST)."));
+        }
+        let mode = cfg_get("push.default").unwrap_or_else(|| "simple".into());
+        let Some(b) = branch.clone() else {
+            return unresolvable("HEAD is detached; name the refspec (SRC:DST).".into());
+        };
+        let merge = cfg_get(&format!("branch.{b}.merge"));
+        let dst = match mode.as_str() {
+            "nothing" => return unresolvable("push.default is `nothing`; name the refspec.".into()),
+            "matching" => return unresolvable("push.default is `matching`; name each branch to push.".into()),
+            "upstream" | "tracking" => match merge {
+                Some(m) => m,
+                None => return unresolvable(format!("the branch {b} has no upstream; name the refspec.")),
+            },
+            _ => format!("refs/heads/{b}"),
+        };
+        targets.push((head.clone(), dst));
+    }
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        return unresolvable("the hook cannot tell which refs this push sends; name them.".into());
+    }
+    let cfg_dump = g(&["config", "--get-regexp", r"^(remote|branch|push|url)\."]).unwrap_or_default();
+    let mut dest = vec![format!("remote {remote}"), format!("url {url}")];
+    dest.extend(targets.iter().map(|(_, r)| format!("ref {r}")));
+    let mut payload: Vec<PayloadPart> =
+        targets.iter().map(|(sha, r)| PayloadPart { label: format!("ref {r}"), sha256: sha.clone(), bytes: 0 }).collect();
+    payload.push(PayloadPart::of("git remote settings", cfg_dump.as_bytes()));
+    let mut r = Resolved::new(ActionKind::GitPush, dest, payload);
+    r.notes = targets.iter().map(|(sha, rf)| super::prepush::target_note(&url, sha, rf)).collect();
+    if !flags.is_empty() {
+        r.notes.push(format!("flags: {}", flags.join(" ")));
+    }
+    Resolution::Action(r)
+}
+
+/// `curl` to an SMTP server is a mail send.
+fn resolve_curl(argv: &[Arg], c: &SimpleCmd, dir: &Path, single: bool) -> Resolution {
+    let smtp = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        l.starts_with("smtp://") || l.starts_with("smtps://") || l.starts_with("--mail-rcpt") || l.starts_with("--mail-from")
+    };
+    if !argv.iter().any(|a| smtp(a.raw()) || a.raw().to_ascii_lowercase().contains("smtp")) {
+        return Resolution::NotInScope;
+    }
+    let unresolvable = |why: &str| Resolution::Unresolvable { kind: ActionKind::EmailSend, reason: why.to_string() };
+    let Some(args) = all_literal(argv) else {
+        return unresolvable("a recipient or the message of this curl send is only known when it runs. Write them out.");
+    };
+    let mut dest = Vec::new();
+    let mut files = Vec::new();
+    let mut payload = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let val = inline.clone().or_else(|| args.get(i + 1).cloned());
+        match flag {
+            "--mail-rcpt" => dest.extend(val.clone()),
+            "-T" | "--upload-file" => files.extend(val.clone()),
+            "-d" | "--data" | "--data-binary" | "--data-raw" => {
+                if let Some(v) = &val {
+                    match v.strip_prefix('@') {
+                        Some(f) => files.push(f.to_string()),
+                        None => payload.push(PayloadPart::of("data", v.as_bytes())),
+                    }
                 }
             }
+            "-K" | "--config" => return unresolvable("a curl config file can add recipients; write the options out."),
+            _ => {}
+        }
+        if inline.is_none() && matches!(flag, "--mail-rcpt" | "-T" | "--upload-file" | "-d" | "--data" | "--data-binary" | "--data-raw" | "--url" | "--mail-from" | "-u" | "--user") {
+            i += 1;
+        }
+        i += 1;
+    }
+    if dest.is_empty() {
+        return unresolvable("the curl send names no recipient (--mail-rcpt); write each one out.");
+    }
+    let mut pins = Vec::new();
+    for f in &files {
+        if f == "-" {
+            return unresolvable("the message comes from standard input; name a file instead.");
+        }
+        match read_file(dir, f) {
+            Some(b) => {
+                let part = PayloadPart::of(format!("file {f}"), &b);
+                pins.push(Pin { path: join(dir, f), sha256: part.sha256.clone() });
+                payload.push(part);
+            }
+            None => return unresolvable(&format!("the message file {f:?} cannot be read before the send.")),
         }
     }
-    if flags.iter().any(|f| matches!(f.as_str(), "--all" | "--mirror" | "--tags" | "--follow-tags" | "--branches")) {
-        let refs = git_out(&repo, &["for-each-ref", "--format=%(refname) %(objectname)"]).unwrap_or_default();
-        payload.push(PayloadPart::of("all refs", refs.as_bytes()));
+    let mut r = Resolved::new(ActionKind::EmailSend, dest, payload);
+    if !pins.is_empty() {
+        if !single {
+            return unresolvable("a send that reads files must run as its own plain command, so the hook can run it on the exact files the operator approved.");
+        }
+        r.rewrite = Some(rewrite_of(c, dir));
+        r.pins = pins;
     }
-    Resolution::Action(Resolved { kind: ActionKind::GitPush, destinations: dest, payload, site: None, fields_hash: None, notes: Vec::new() })
+    r.destinations.sort();
+    r.destinations.dedup();
+    Resolution::Action(r)
+}
+
+fn rewrite_of(c: &SimpleCmd, dir: &Path) -> Rewrite {
+    Rewrite {
+        dir: dir.to_path_buf(),
+        assigns: c.assigns.iter().map(|(k, v)| (k.clone(), v.raw().to_string())).collect(),
+        argv: c.argv.iter().map(|a| a.raw().to_string()).collect(),
+        stdin: match &c.stdin {
+            Stdin::File(p) => RewriteStdin::File(p.clone()),
+            Stdin::Text(t) => RewriteStdin::Text(t.clone()),
+            _ => RewriteStdin::Inherit,
+        },
+        other_redirects: c.other_redirects.clone(),
+    }
 }
 
 fn read_file(dir: &Path, p: &str) -> Option<Vec<u8>> {
@@ -727,7 +1187,7 @@ fn read_file(dir: &Path, p: &str) -> Option<Vec<u8>> {
     std::fs::read(&path).ok()
 }
 
-fn resolve_mail_cli(argv: &[Arg], stdin: &Stdin, dir: &Path) -> Resolution {
+fn resolve_mail_cli(argv: &[Arg], c: &SimpleCmd, dir: &Path, single: bool) -> Resolution {
     let unresolvable = |why: String| Resolution::Unresolvable { kind: ActionKind::EmailSend, reason: why };
     let Some(args) = all_literal(argv) else {
         return unresolvable(
@@ -737,14 +1197,17 @@ fn resolve_mail_cli(argv: &[Arg], stdin: &Stdin, dir: &Path) -> Resolution {
         );
     };
     let mut payload = Vec::new();
+    let mut pins = Vec::new();
     let mut dest: Vec<String> = Vec::new();
     let mut message: Option<Vec<u8>> = None;
-    match stdin {
+    match &c.stdin {
         Stdin::Inherit => {}
         Stdin::Text(t) => message = Some(t.as_bytes().to_vec()),
         Stdin::File(p) => match read_file(dir, p) {
             Some(b) => {
-                payload.push(PayloadPart::of(format!("stdin {p}"), &b));
+                let part = PayloadPart::of(format!("stdin {p}"), &b);
+                pins.push(Pin { path: join(dir, p), sha256: part.sha256.clone() });
+                payload.push(part);
                 message = Some(b);
             }
             None => return unresolvable(format!("the message file {p:?} cannot be read before the send.")),
@@ -760,13 +1223,19 @@ fn resolve_mail_cli(argv: &[Arg], stdin: &Stdin, dir: &Path) -> Resolution {
             return unresolvable(format!("the message input ({what}) is only known when it runs. Use a file or a literal heredoc."))
         }
     }
-    if let (Some(m), Stdin::Text(_)) = (&message, stdin) {
+    if let (Some(m), Stdin::Text(_)) = (&message, &c.stdin) {
         payload.push(PayloadPart::of("stdin text", m));
     }
     for a in args.iter().skip(1) {
         let v = a.strip_prefix('@').unwrap_or(a);
+        let v = match v.split_once('=') {
+            Some((k, val)) if k.starts_with('-') => val,
+            _ => v,
+        };
         if let Some(b) = read_file(dir, v) {
-            payload.push(PayloadPart::of(format!("file {v}"), &b));
+            let part = PayloadPart::of(format!("file {v}"), &b);
+            pins.push(Pin { path: join(dir, v), sha256: part.sha256.clone() });
+            payload.push(part);
         } else if a.contains('@') && !a.starts_with('-') {
             dest.extend(a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
         } else if let Some((_, val)) = a.split_once('=') {
@@ -790,7 +1259,27 @@ fn resolve_mail_cli(argv: &[Arg], stdin: &Stdin, dir: &Path) -> Resolution {
                 .into(),
         );
     }
-    Resolution::Action(Resolved { kind: ActionKind::EmailSend, destinations: dest, payload, site: None, fields_hash: None, notes: Vec::new() })
+    let mut r = Resolved::new(ActionKind::EmailSend, dest, payload);
+    if let Err(why) = pin(&mut r, pins, c, dir, single) {
+        return unresolvable(why);
+    }
+    Resolution::Action(r)
+}
+
+/// Attach the files an action reads, with the command rebuilt around them;
+/// only a single plain command can be rebuilt.
+fn pin(r: &mut Resolved, pins: Vec<Pin>, c: &SimpleCmd, dir: &Path, single: bool) -> Result<(), String> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    if !single || c.assigns.iter().any(|(_, v)| v.lit().is_none()) {
+        return Err("a send that reads files must run as its own plain command (no list, pipeline or variable), so \
+                    the hook can run it on the exact files the operator approved."
+            .into());
+    }
+    r.rewrite = Some(rewrite_of(c, dir));
+    r.pins = pins;
+    Ok(())
 }
 
 /// Addresses in the To, Cc and Bcc headers of a message (with folded lines).
@@ -824,7 +1313,7 @@ pub fn header_recipients(message: &str) -> Vec<String> {
     out
 }
 
-fn resolve_osascript(argv: &[Arg], dir: &Path) -> Resolution {
+fn resolve_osascript(argv: &[Arg], c: &SimpleCmd, dir: &Path, single: bool) -> Resolution {
     let Some(args) = all_literal(argv) else {
         return Resolution::Unresolvable {
             kind: ActionKind::EmailSend,
@@ -833,6 +1322,7 @@ fn resolve_osascript(argv: &[Arg], dir: &Path) -> Resolution {
     };
     let mut script = String::new();
     let mut payload = Vec::new();
+    let mut pins = Vec::new();
     let mut i = 1;
     let mut inline = false;
     while i < args.len() {
@@ -849,7 +1339,9 @@ fn resolve_osascript(argv: &[Arg], dir: &Path) -> Resolution {
             if !inline {
                 match read_file(dir, &args[i]) {
                     Some(b) => {
-                        payload.push(PayloadPart::of(format!("script {}", args[i]), &b));
+                        let part = PayloadPart::of(format!("script {}", args[i]), &b);
+                        pins.push(Pin { path: join(dir, &args[i]), sha256: part.sha256.clone() });
+                        payload.push(part);
                         script.push_str(&String::from_utf8_lossy(&b));
                     }
                     None => {
@@ -880,7 +1372,11 @@ fn resolve_osascript(argv: &[Arg], dir: &Path) -> Resolution {
             reason: "the script sends mail but its recipients are not written in it. Write the addresses into the script.".into(),
         };
     }
-    Resolution::Action(Resolved { kind: ActionKind::EmailSend, destinations: dest, payload, site: None, fields_hash: None, notes: Vec::new() })
+    let mut r = Resolved::new(ActionKind::EmailSend, dest, payload);
+    if let Err(why) = pin(&mut r, pins, c, dir, single) {
+        return Resolution::Unresolvable { kind: ActionKind::EmailSend, reason: why };
+    }
+    Resolution::Action(r)
 }
 
 #[cfg(test)]

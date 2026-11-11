@@ -79,12 +79,24 @@ CREATE TABLE events (
 );
 CREATE INDEX idx_events_request ON events(request_id, id)";
 
+/// Row MACs under the approvals key (review H3) and the automation identity
+/// saved rules bind to (review M5).
+const SCHEMA_V2: &str = "
+ALTER TABLE requests ADD COLUMN automation TEXT;
+ALTER TABLE requests ADD COLUMN mac TEXT;
+ALTER TABLE rules ADD COLUMN automation TEXT;
+ALTER TABLE rules ADD COLUMN mac TEXT;
+ALTER TABLE requests ADD COLUMN prepush_at TEXT";
+
 /// Open (and migrate) approvals.db.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(super::APPROVALS_DB_PATH)).await?;
     crate::migrate::migrate(
         &pool,
-        &[crate::migrate::Migration { version: 1, name: "approval requests", step: crate::migrate::Step::Sql(SCHEMA_V1) }],
+        &[
+            crate::migrate::Migration { version: 1, name: "approval requests", step: crate::migrate::Step::Sql(SCHEMA_V1) },
+            crate::migrate::Migration { version: 2, name: "row macs and automations", step: crate::migrate::Step::Sql(SCHEMA_V2) },
+        ],
     )
     .await
     .context("migrating approvals.db")?;
@@ -147,6 +159,11 @@ pub struct Request {
     pub notify_attempts: i64,
     pub notified_at: Option<String>,
     pub notify_error: Option<String>,
+    /// The automation that made the request (`reminder:<id>`, `task:<id>`),
+    /// from its spawn environment; what a saved rule binds to.
+    pub automation: Option<String>,
+    /// HMAC of the row under the approvals key ([`super::seal`]).
+    pub mac: Option<String>,
 }
 
 impl Request {
@@ -173,6 +190,7 @@ impl Request {
 pub struct Rule {
     #[ts(type = "number")]
     pub id: i64,
+    /// The automation the rule allows (`reminder:<id>`, `task:<id>`).
     pub agent: String,
     pub site: String,
     pub kind: String,
@@ -181,7 +199,11 @@ pub struct Rule {
     #[ts(type = "number | null")]
     pub from_request: Option<i64>,
     pub revoked_at: Option<String>,
+    pub automation: Option<String>,
+    pub mac: Option<String>,
 }
+
+const RULE_COLUMNS: &str = "id, agent, site, kind, created_at, created_via, from_request, revoked_at, automation, mac";
 
 /// What one attempt of an action gets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +246,82 @@ fn minus_minutes(at: &str, minutes: u32) -> String {
 const COLUMNS: &str = "id, kind, state, route, session_id, agent, cwd, tool, what, identity_json, action_hash, \
      manifest_json, manifest_hash, site, delivery, epoch, created_at, expires_at, whatsapp_at, chat_answer_at, \
      decided_at, decided_via, decided_ref, grant_expires_at, used_at, closed_at, close_reason, notify, \
-     notify_attempts, notified_at, notify_error";
+     notify_attempts, notified_at, notify_error, automation, mac";
+
+const REQUEST_DOMAIN: &str = "nucleus approvals request v1";
+const RULE_DOMAIN: &str = "nucleus approvals rule v1";
+
+/// The fields a request's MAC covers: everything that decides what it
+/// allows, where its answer goes and its state. Bookkeeping (notices, typing
+/// attempts) is not covered.
+fn request_mac_data(r: &Request) -> String {
+    super::identity::canonical(&serde_json::json!({
+        "id": r.id, "kind": r.kind, "state": r.state, "route": r.route, "session_id": r.session_id,
+        "agent": r.agent, "cwd": r.cwd, "tool": r.tool, "what": r.what, "identity_json": r.identity_json,
+        "action_hash": r.action_hash, "manifest_json": r.manifest_json, "manifest_hash": r.manifest_hash,
+        "site": r.site, "delivery": r.delivery, "epoch": r.epoch, "created_at": r.created_at,
+        "expires_at": r.expires_at, "decided_at": r.decided_at, "decided_via": r.decided_via,
+        "decided_ref": r.decided_ref, "grant_expires_at": r.grant_expires_at, "used_at": r.used_at,
+        "automation": r.automation,
+    }))
+}
+
+/// Whether the row carries a valid MAC: written by a holder of the approvals
+/// key, not by a session writing the database file.
+pub fn request_valid(r: &Request) -> Result<bool> {
+    super::seal::verify(REQUEST_DOMAIN, &request_mac_data(r), r.mac.as_deref())
+}
+
+fn rule_mac_data(r: &Rule) -> String {
+    super::identity::canonical(&serde_json::json!({
+        "id": r.id, "agent": r.agent, "site": r.site, "kind": r.kind, "created_at": r.created_at,
+        "created_via": r.created_via, "from_request": r.from_request, "revoked_at": r.revoked_at,
+        "automation": r.automation,
+    }))
+}
+
+pub fn rule_valid(r: &Rule) -> Result<bool> {
+    super::seal::verify(RULE_DOMAIN, &rule_mac_data(r), r.mac.as_deref())
+}
+
+/// Recompute the MAC of request `n` after a change in this transaction.
+async fn reseal(tx: &mut Transaction<'_, Sqlite>, n: i64) -> Result<()> {
+    let Some(r) = get_tx(tx, n).await? else { return Ok(()) };
+    let mac = super::seal::mac(REQUEST_DOMAIN, &request_mac_data(&r))?;
+    sqlx::query("UPDATE requests SET mac = ?2 WHERE id = ?1").bind(n).bind(mac).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn reseal_rule(tx: &mut Transaction<'_, Sqlite>, id: i64) -> Result<()> {
+    let Some(r): Option<Rule> = sqlx::query_as(&format!("SELECT {RULE_COLUMNS} FROM rules WHERE id = ?1"))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+    else {
+        return Ok(());
+    };
+    let mac = super::seal::mac(RULE_DOMAIN, &rule_mac_data(&r))?;
+    sqlx::query("UPDATE rules SET mac = ?2 WHERE id = ?1").bind(id).bind(mac).execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Recompute request `n`'s MAC (tests that move a row's times by hand).
+#[cfg(test)]
+pub(crate) async fn reseal_for_tests(pool: &SqlitePool, n: i64) {
+    let mut tx = pool.begin().await.unwrap();
+    reseal(&mut tx, n).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The first row of `rows` with a valid MAC.
+fn first_valid(rows: Vec<Request>) -> Result<Option<Request>> {
+    for r in rows {
+        if request_valid(&r)? {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
 
 async fn event(tx: &mut Transaction<'_, Sqlite>, request: Option<i64>, kind: &str, detail: &str) -> Result<()> {
     sqlx::query("INSERT INTO events (request_id, at, kind, detail) VALUES (?1, ?2, ?3, ?4)")
@@ -242,30 +339,37 @@ async fn event(tx: &mut Transaction<'_, Sqlite>, request: Option<i64>, kind: &st
 /// and grants past their time (`expired`). Decision messages for expired
 /// and revoked requests are typed to their sessions (`notify = pending`).
 async fn housekeep(tx: &mut Transaction<'_, Sqlite>, epoch: &str, at: &str) -> Result<()> {
-    sqlx::query(
+    let mut changed: Vec<i64> = sqlx::query_scalar(
         "UPDATE requests SET state = 'revoked', closed_at = ?2, close_reason = 'the authorization epoch changed (ADR-043)',
                 notify = CASE WHEN delivery IS NULL THEN 'none' ELSE 'pending' END
-          WHERE state IN ('pending', 'granted') AND epoch != ?1",
+          WHERE state IN ('pending', 'granted') AND epoch != ?1 RETURNING id",
     )
     .bind(epoch)
     .bind(at)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    sqlx::query(
+    let more: Vec<i64> = sqlx::query_scalar(
         "UPDATE requests SET state = 'expired', closed_at = ?1, close_reason = 'no answer in time',
                 notify = CASE WHEN delivery IS NULL THEN 'none' ELSE 'pending' END
-          WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?1",
+          WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?1 RETURNING id",
     )
     .bind(at)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    sqlx::query(
+    changed.extend(more);
+    let more: Vec<i64> = sqlx::query_scalar(
         "UPDATE requests SET state = 'expired', closed_at = ?1, close_reason = 'the grant was not used in time'
-          WHERE state = 'granted' AND grant_expires_at IS NOT NULL AND grant_expires_at <= ?1",
+          WHERE state = 'granted' AND grant_expires_at IS NOT NULL AND grant_expires_at <= ?1 RETURNING id",
     )
     .bind(at)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
+    changed.extend(more);
+    // Only closing states are written here; a row whose MAC was forged
+    // before stays useless (a closed row grants nothing).
+    for n in changed {
+        reseal(tx, n).await?;
+    }
     Ok(())
 }
 
@@ -278,35 +382,47 @@ pub async fn submit(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig, a: &N
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     housekeep(&mut tx, epoch, &at).await?;
 
-    // A saved rule: this agent, this site, this kind.
-    if let (ActionKind::FormSubmit, Some(site)) = (id.kind, &id.site) {
-        let rule: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM rules WHERE agent = ?1 AND site = ?2 AND kind = ?3 AND revoked_at IS NULL ORDER BY id LIMIT 1",
-        )
-        .bind(&id.agent)
+    // A saved rule: this automation, this site, this kind (review M5: an
+    // automation identity from the spawn environment, never the shared
+    // agent label).
+    if let (ActionKind::FormSubmit, Some(site), Some(auto)) = (id.kind, &id.site, &id.automation) {
+        let rows: Vec<Rule> = sqlx::query_as(&format!(
+            "SELECT {RULE_COLUMNS} FROM rules WHERE automation = ?1 AND site = ?2 AND kind = ?3 AND revoked_at IS NULL ORDER BY id"
+        ))
+        .bind(auto)
         .bind(site)
         .bind(id.kind.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        let mut rule = None;
+        for r in rows {
+            if rule_valid(&r)? {
+                rule = Some(r.id);
+                break;
+            }
+        }
         if let Some(rule) = rule {
-            event(&mut tx, None, "rule_used", &format!("rule {rule}: {} on {site}, action {hash}", id.agent)).await?;
+            event(&mut tx, None, "rule_used", &format!("rule {rule}: {auto} on {site}, action {hash}")).await?;
             tx.commit().await?;
             return Ok(Outcome::Granted { request: None, rule: Some(rule) });
         }
     }
 
     // A grant for exactly this action (and manifest), used once.
-    let granted: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM requests
-          WHERE action_hash = ?1 AND manifest_hash IS ?2 AND state = 'granted' AND epoch = ?3 AND grant_expires_at > ?4
-          ORDER BY id LIMIT 1",
-    )
-    .bind(&hash)
-    .bind(&mhash)
-    .bind(epoch)
-    .bind(&at)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let granted = first_valid(
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM requests
+              WHERE action_hash = ?1 AND manifest_hash IS ?2 AND state = 'granted' AND epoch = ?3 AND grant_expires_at > ?4
+              ORDER BY id"
+        ))
+        .bind(&hash)
+        .bind(&mhash)
+        .bind(epoch)
+        .bind(&at)
+        .fetch_all(&mut *tx)
+        .await?,
+    )?
+    .map(|r| r.id);
     if let Some(n) = granted {
         let done = sqlx::query("UPDATE requests SET state = 'used', used_at = ?2, closed_at = ?2 WHERE id = ?1 AND state = 'granted'")
             .bind(n)
@@ -314,6 +430,7 @@ pub async fn submit(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig, a: &N
             .execute(&mut *tx)
             .await?;
         if done.rows_affected() == 1 {
+            reseal(&mut tx, n).await?;
             event(&mut tx, Some(n), "used", "the approved action ran").await?;
             tx.commit().await?;
             return Ok(Outcome::Granted { request: Some(n), rule: None });
@@ -326,17 +443,20 @@ pub async fn submit(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig, a: &N
 
     // The operator denied this exact action a short while ago.
     let since = minus_minutes(&at, cfg.grant_minutes.max(1));
-    let denied: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM requests
-          WHERE action_hash = ?1 AND manifest_hash IS ?2 AND state = 'denied' AND epoch = ?3 AND decided_at > ?4
-          ORDER BY id DESC LIMIT 1",
-    )
-    .bind(&hash)
-    .bind(&mhash)
-    .bind(epoch)
-    .bind(&since)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let denied = first_valid(
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM requests
+              WHERE action_hash = ?1 AND manifest_hash IS ?2 AND state = 'denied' AND epoch = ?3 AND decided_at > ?4
+              ORDER BY id DESC"
+        ))
+        .bind(&hash)
+        .bind(&mhash)
+        .bind(epoch)
+        .bind(&since)
+        .fetch_all(&mut *tx)
+        .await?,
+    )?
+    .map(|r| r.id);
     if let Some(n) = denied {
         tx.commit().await?;
         return Ok(Outcome::Refused {
@@ -346,15 +466,18 @@ pub async fn submit(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig, a: &N
     }
 
     // The same action already waits.
-    let waiting: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM requests WHERE action_hash = ?1 AND manifest_hash IS ?2 AND state = 'pending' AND epoch = ?3
-          ORDER BY id LIMIT 1",
-    )
-    .bind(&hash)
-    .bind(&mhash)
-    .bind(epoch)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let waiting = first_valid(
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM requests WHERE action_hash = ?1 AND manifest_hash IS ?2 AND state = 'pending' AND epoch = ?3
+              ORDER BY id"
+        ))
+        .bind(&hash)
+        .bind(&mhash)
+        .bind(epoch)
+        .fetch_all(&mut *tx)
+        .await?,
+    )?
+    .map(|r| r.id);
     if let Some(n) = waiting {
         tx.commit().await?;
         return Ok(Outcome::Pending { request: n, created: false });
@@ -367,8 +490,8 @@ pub async fn submit(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig, a: &N
     let manifest_json = a.manifest.map(|m| serde_json::to_string(m).unwrap_or_default());
     let n = sqlx::query(
         "INSERT INTO requests (kind, state, route, session_id, agent, cwd, tool, what, identity_json, action_hash,
-                               manifest_json, manifest_hash, site, delivery, epoch, created_at, expires_at)
-         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                               manifest_json, manifest_hash, site, delivery, epoch, created_at, expires_at, automation)
+         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )
     .bind(id.kind.as_str())
     .bind(a.route.as_str())
@@ -386,9 +509,11 @@ pub async fn submit(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig, a: &N
     .bind(epoch)
     .bind(&at)
     .bind(&expires)
+    .bind(&id.automation)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
+    reseal(&mut tx, n).await?;
     event(&mut tx, Some(n), "requested", &format!("{} by {} ({})", id.kind.as_str(), id.agent, a.route.as_str())).await?;
     tx.commit().await?;
     Ok(Outcome::Pending { request: n, created: true })
@@ -403,6 +528,10 @@ pub enum NotDecided {
     NotOpen(String),
     /// The request no longer has the hash the operator was shown.
     Changed,
+    /// The row was not written by a holder of the approvals key.
+    Tampered,
+    /// A chat answer for a request of another session or route.
+    NotThisChat,
 }
 
 impl std::fmt::Display for NotDecided {
@@ -411,6 +540,8 @@ impl std::fmt::Display for NotDecided {
             NotDecided::Unknown => f.write_str("no such request"),
             NotDecided::NotOpen(s) => write!(f, "the request is {s}, not waiting for an answer"),
             NotDecided::Changed => f.write_str("the request is not the one that was shown"),
+            NotDecided::Tampered => f.write_str("the request record does not verify (it was changed outside Nucleus)"),
+            NotDecided::NotThisChat => f.write_str("the request was not made by this chat's session"),
         }
     }
 }
@@ -429,6 +560,9 @@ pub struct Decision<'a> {
     pub cause: &'a str,
     /// Type the decision into the waiting session.
     pub notify: bool,
+    /// An answer typed in a session's chat (the prompt hook): only a chat
+    /// request of that session is decided.
+    pub chat_session: Option<&'a str>,
 }
 
 /// The operator's answer to request `n`, in one transaction.
@@ -453,6 +587,14 @@ pub async fn decide(
     if row.state != "pending" || row.epoch != epoch {
         tx.commit().await?;
         return Ok(Err(NotDecided::NotOpen(row.state)));
+    }
+    if !request_valid(&row)? {
+        tx.commit().await?;
+        return Ok(Err(NotDecided::Tampered));
+    }
+    if d.chat_session.is_some_and(|s| s != row.session_id || row.route != "chat") {
+        tx.commit().await?;
+        return Ok(Err(NotDecided::NotThisChat));
     }
     if d.expected_hash.is_some_and(|h| h != row.action_hash) {
         tx.commit().await?;
@@ -486,6 +628,7 @@ pub async fn decide(
         .execute(&mut *tx)
         .await?;
     }
+    reseal(&mut tx, n).await?;
     event(&mut tx, Some(n), if d.allow { "granted" } else { "denied" }, &format!("via {}", d.via)).await?;
     let row = get_tx(&mut tx, n).await?.context("the request disappeared")?;
     tx.commit().await?;
@@ -512,6 +655,7 @@ pub async fn end_chat_requests(pool: &SqlitePool, session_id: &str, keep: Option
         .bind(&at)
         .execute(&mut *tx)
         .await?;
+        reseal(&mut tx, *n).await?;
         event(&mut tx, Some(*n), "ended", "a new operator message in the session's chat").await?;
     }
     tx.commit().await?;
@@ -533,6 +677,44 @@ pub async fn mark_chat_answer(pool: &SqlitePool, session_id: &str, n: i64) -> Re
     Ok(r.rows_affected() == 1)
 }
 
+/// The git `pre-push` check ([`super::prepush`]): claim one push approval
+/// the hook used in the last `grant_minutes` whose recorded targets `fits`
+/// accepts. Each used approval covers one push.
+pub async fn claim_prepush(
+    pool: &SqlitePool,
+    epoch: &str,
+    cfg: &ApprovalsConfig,
+    fits: impl Fn(&str) -> bool,
+) -> Result<Option<i64>> {
+    let at = now();
+    let since = minus_minutes(&at, cfg.grant_minutes.max(1));
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<Request> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM requests
+          WHERE kind = 'git_push' AND state = 'used' AND epoch = ?1 AND used_at > ?2 AND prepush_at IS NULL ORDER BY id"
+    ))
+    .bind(epoch)
+    .bind(&since)
+    .fetch_all(&mut *tx)
+    .await?;
+    for r in rows {
+        if fits(&r.identity_json) && request_valid(&r)? {
+            let done = sqlx::query("UPDATE requests SET prepush_at = ?2 WHERE id = ?1 AND prepush_at IS NULL")
+                .bind(r.id)
+                .bind(&at)
+                .execute(&mut *tx)
+                .await?;
+            if done.rows_affected() == 1 {
+                event(&mut tx, Some(r.id), "pre_push", "git's pre-push check matched the approved push").await?;
+                tx.commit().await?;
+                return Ok(Some(r.id));
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(None)
+}
+
 /// Run [`housekeep`] on its own (the tick).
 pub async fn close_due(pool: &SqlitePool, epoch: &str) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -547,7 +729,7 @@ pub async fn close_due(pool: &SqlitePool, epoch: &str) -> Result<()> {
 pub async fn due_for_whatsapp(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsConfig) -> Result<Vec<Request>> {
     let at = now();
     let before = minus_minutes(&at, cfg.chat_whatsapp_after_minutes);
-    Ok(sqlx::query_as(&format!(
+    only_valid(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM requests
           WHERE state = 'pending' AND epoch = ?1 AND whatsapp_at IS NULL
             AND (route = 'background' OR (route = 'chat' AND chat_answer_at IS NULL AND created_at <= ?2))
@@ -557,6 +739,18 @@ pub async fn due_for_whatsapp(pool: &SqlitePool, epoch: &str, cfg: &ApprovalsCon
     .bind(&before)
     .fetch_all(pool)
     .await?)
+}
+
+/// The rows of `rows` with a valid MAC: a row a session wrote into the file
+/// is never shown to the operator as a request.
+fn only_valid(rows: Vec<Request>) -> Result<Vec<Request>> {
+    let mut out = Vec::new();
+    for r in rows {
+        if request_valid(&r)? {
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 /// The WhatsApp notice of request `n` is queued.
@@ -619,7 +813,7 @@ pub async fn get(pool: &SqlitePool, n: i64) -> Result<Option<Request>> {
 /// Requests waiting for the operator now (current epoch, not past their
 /// expiry), oldest first. Read-only: works on a read-only pool.
 pub async fn open_requests(pool: &SqlitePool, epoch: &str) -> Result<Vec<Request>> {
-    Ok(sqlx::query_as(&format!(
+    only_valid(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM requests
           WHERE state = 'pending' AND epoch = ?1 AND (expires_at IS NULL OR expires_at > ?2) ORDER BY id"
     ))
@@ -662,12 +856,19 @@ pub async fn events(pool: &SqlitePool, n: i64) -> Result<Vec<Event>> {
         .await?)
 }
 
-/// Save a rule for one agent and one site (ADR-040 §3).
-pub async fn add_rule(pool: &SqlitePool, agent: &str, site: &str, kind: ActionKind, via: &str, from_request: Option<i64>) -> Result<i64> {
+/// Save a rule for one automation and one site (ADR-040 §3). The automation
+/// is a stable identity from the spawn environment (`reminder:<id>`,
+/// `task:<id>`, review M5), never a shared agent label such as `main` or
+/// `reminders-fire`.
+pub async fn add_rule(pool: &SqlitePool, automation: &str, site: &str, kind: ActionKind, via: &str, from_request: Option<i64>) -> Result<i64> {
+    let agent = automation;
+    if !super::is_automation_id(automation) {
+        anyhow::bail!("{automation:?} is not an automation identity (`reminder:<id>` or `task:<id>`); rules bind to one automation");
+    }
     let site = normalize_origin(site).with_context(|| format!("{site:?} is not an origin like https://host"))?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM rules WHERE agent = ?1 AND site = ?2 AND kind = ?3 AND revoked_at IS NULL",
+        "SELECT id FROM rules WHERE automation = ?1 AND site = ?2 AND kind = ?3 AND revoked_at IS NULL",
     )
     .bind(agent)
     .bind(&site)
@@ -678,7 +879,9 @@ pub async fn add_rule(pool: &SqlitePool, agent: &str, site: &str, kind: ActionKi
         tx.commit().await?;
         return Ok(id);
     }
-    let id = sqlx::query("INSERT INTO rules (agent, site, kind, created_at, created_via, from_request) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+    let id = sqlx::query(
+        "INSERT INTO rules (agent, site, kind, created_at, created_via, from_request, automation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?1)",
+    )
         .bind(agent)
         .bind(&site)
         .bind(kind.as_str())
@@ -688,23 +891,36 @@ pub async fn add_rule(pool: &SqlitePool, agent: &str, site: &str, kind: ActionKi
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+    reseal_rule(&mut tx, id).await?;
     event(&mut tx, from_request, "rule_saved", &format!("rule {id}: {agent} on {site}")).await?;
     tx.commit().await?;
     Ok(id)
 }
 
 pub async fn revoke_rule(pool: &SqlitePool, id: i64) -> Result<bool> {
-    let r = sqlx::query("UPDATE rules SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL").bind(id).bind(now()).execute(pool).await?;
-    Ok(r.rows_affected() == 1)
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let r = sqlx::query("UPDATE rules SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL").bind(id).bind(now()).execute(&mut *tx).await?;
+    let done = r.rows_affected() == 1;
+    if done {
+        reseal_rule(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(done)
 }
 
 pub async fn rules(pool: &SqlitePool, include_revoked: bool) -> Result<Vec<Rule>> {
     let sql = if include_revoked {
-        "SELECT id, agent, site, kind, created_at, created_via, from_request, revoked_at FROM rules ORDER BY id"
+        format!("SELECT {RULE_COLUMNS} FROM rules ORDER BY id")
     } else {
-        "SELECT id, agent, site, kind, created_at, created_via, from_request, revoked_at FROM rules WHERE revoked_at IS NULL ORDER BY id"
+        format!("SELECT {RULE_COLUMNS} FROM rules WHERE revoked_at IS NULL ORDER BY id")
     };
-    Ok(sqlx::query_as(sql).fetch_all(pool).await?)
+    let mut out = Vec::new();
+    for r in sqlx::query_as::<_, Rule>(&sql).fetch_all(pool).await? {
+        if rule_valid(&r)? {
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 /// `scheme://host[:port]` of `s`, lower-case, without a path; `None` when it

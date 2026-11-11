@@ -17,6 +17,11 @@
 //! marker file itself came back from a backup.
 //!
 //! A missing file starts a new epoch (first use), which can only invalidate.
+//!
+//! The line carries a MAC under the approvals key (`<token> <start> <mac>`,
+//! [`super::seal`]): a marker a session wrote back (an earlier token, to
+//! bring back that epoch's grants) does not verify and fails closed until
+//! the operator bumps it (review H3).
 
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -36,14 +41,25 @@ fn path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(EPOCH_PATH)
 }
 
+const DOMAIN: &str = "nucleus approvals epoch v1";
+
+fn line(e: &Epoch) -> Result<String> {
+    Ok(format!("{} {} {}\n", e.token, e.started_at, super::seal::mac(DOMAIN, &format!("{} {}", e.token, e.started_at))?))
+}
+
 fn parse(text: &str) -> Option<Epoch> {
     let mut it = text.split_whitespace();
     let token = it.next()?;
     let started_at = it.next()?;
+    let mac = it.next();
     if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    Some(Epoch { token: token.to_ascii_lowercase(), started_at: started_at.to_string() })
+    let token = token.to_ascii_lowercase();
+    if !super::seal::verify(DOMAIN, &format!("{token} {started_at}"), mac).ok()? {
+        return None;
+    }
+    Some(Epoch { token, started_at: started_at.to_string() })
 }
 
 fn fresh() -> Result<Epoch> {
@@ -68,7 +84,7 @@ pub fn current(workspace_root: &Path) -> Result<Epoch> {
             // Two processes creating it at once: the first file wins.
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                 Ok(mut f) => {
-                    f.write_all(format!("{} {}\n", e.token, e.started_at).as_bytes())?;
+                    f.write_all(line(&e)?.as_bytes())?;
                     f.sync_all()?;
                     Ok(e)
                 }
@@ -91,7 +107,7 @@ pub fn bump(workspace_root: &Path) -> Result<Epoch> {
     let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
     {
         let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(format!("{} {}\n", e.token, e.started_at).as_bytes())?;
+        f.write_all(line(&e)?.as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &p).with_context(|| format!("replacing {}", p.display()))?;
@@ -113,7 +129,8 @@ mod tests {
         assert_eq!(b, current(dir.path()).unwrap());
         // A restored old marker followed by the bump a restore runs: a new
         // token again, never the restored one.
-        std::fs::write(dir.path().join(EPOCH_PATH), format!("{} {}\n", a.token, a.started_at)).unwrap();
+        std::fs::write(dir.path().join(EPOCH_PATH), line(&a).unwrap()).unwrap();
+        assert_eq!(current(dir.path()).unwrap(), a);
         let c = bump(dir.path()).unwrap();
         assert!(c.token != a.token && c.token != b.token);
     }
@@ -124,5 +141,9 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
         std::fs::write(dir.path().join(EPOCH_PATH), "nonsense\n").unwrap();
         assert!(current(dir.path()).is_err());
+        // A marker written without the key (review H3).
+        std::fs::write(dir.path().join(EPOCH_PATH), format!("{} 2026-01-01T00:00:00.000Z\n", "a".repeat(64))).unwrap();
+        assert!(current(dir.path()).is_err());
+        assert!(existing(dir.path()).is_none());
     }
 }

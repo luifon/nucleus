@@ -6,11 +6,19 @@
 //! - `request --kind delete` is the delete guard's entry point (ADR-041
 //!   §1.5): JSON in on stdin, JSON out.
 //! - `list`, `show` read the requests (the operator only).
-//! - `allow`, `deny`, `rules add|revoke`, `totp-setup` change state on the
-//!   operator's behalf and run only from a terminal: a process with no
-//!   Claude session among its ancestors. An operator's interactive session
-//!   answers its own requests in its chat instead, where the answer is read
-//!   from the transcript (`crate::approvals::hook`).
+//! - `allow`, `rules add`, `seal`, `totp-setup --force` act on the
+//!   operator's behalf. They run only from a terminal (no Claude session among
+//!   the process's ancestors) **and** with a TOTP code typed on that
+//!   terminal (`/dev/tty`, never an argument, which other processes can
+//!   read). The process tree alone does not prove the operator: a session can
+//!   start a process outside its tree (a new tmux server or window, review
+//!   H2). Without a TOTP secret set up these commands refuse (fail closed);
+//!   the operator answers in the session's chat, on WhatsApp or on the
+//!   dashboard instead. `deny`, `rules revoke` and `totp-unlock` only stop
+//!   things and need the terminal only.
+//! - `seal` stores the approval settings outside the workspace
+//!   (`crate::approvals::seal`); `pre-push` is git's pre-push check
+//!   (`crate::approvals::prepush`).
 //! - `tick` closes expired requests, sends due WhatsApp notices and types
 //!   due decision messages (also run by every `nucleus work tick`).
 //! - `epoch show|bump` reads or starts the authorization epoch (ADR-043 §4).
@@ -21,7 +29,7 @@ use crate::proc_tree;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Parser)]
 #[command(name = "approvals", about = "\"Ask me first\" approvals (ADR-040)")]
@@ -49,7 +57,7 @@ enum Cmd {
     },
     /// One request in full: the resolved action, its hashes, its events.
     Show { request: String },
-    /// Allow request N once (terminal only).
+    /// Allow request N once (terminal, with a TOTP code).
     Allow {
         request: String,
         /// Also save a rule for this agent and this site (form submissions).
@@ -65,11 +73,19 @@ enum Cmd {
     },
     /// Close expired requests, send due notices, type due decision messages.
     Tick,
-    /// Create the TOTP secret for the dashboard confirmation (terminal only).
+    /// Create the TOTP secret for the operator confirmation (terminal only;
+    /// replacing one needs a code from it).
     TotpSetup {
         #[arg(long)]
         force: bool,
     },
+    /// End a code lockout (terminal only).
+    TotpUnlock,
+    /// Seal the approval settings of nucleus.toml and .env (terminal, with a
+    /// TOTP code once one is set up): from then on they come from the seal.
+    Seal,
+    /// git's pre-push check: `pre-push <remote> <url>`, ref updates on stdin.
+    PrePush { remote: String, url: String },
     /// The authorization epoch (ADR-043 §4).
     Epoch {
         #[command(subcommand)]
@@ -83,8 +99,9 @@ enum RulesCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Always allow form submissions of AGENT on SITE (an origin).
-    Add { agent: String, site: String },
+    /// Always allow form submissions of AUTOMATION (`reminder:<id>`) on SITE
+    /// (an origin).
+    Add { automation: String, site: String },
     Revoke { id: i64 },
 }
 
@@ -112,17 +129,84 @@ async fn require_terminal(what: &str) -> Result<()> {
     }
 }
 
+/// The operator: his terminal (see [`require_terminal`]) and a TOTP code
+/// typed on it, checked with the shared replay and lockout state.
+async fn require_operator(ws: &Path, cfg: &crate::config::ApprovalsConfig, what: &str) -> Result<()> {
+    require_terminal(what).await?;
+    let path = approvals::totp::expand(&cfg.dashboard.totp_secret_file);
+    if !path.exists() {
+        bail!(
+            "{what} needs a TOTP code from the operator, and no TOTP secret is set up ({}). Run `nucleus approvals              totp-setup` first, or answer in the session's chat, on WhatsApp or on the dashboard.",
+            path.display()
+        );
+    }
+    let code = read_code_from_tty(what)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    match approvals::totp::check_code(&path, &code, now)? {
+        approvals::totp::CodeCheck::Accepted => Ok(()),
+        approvals::totp::CodeCheck::Wrong => bail!("the code is not valid (or was used already)"),
+        approvals::totp::CodeCheck::Locked { .. } => bail!("too many wrong codes; code checks are locked for now"),
+        approvals::totp::CodeCheck::HardLocked => bail!("code checks are locked; run `nucleus approvals totp-unlock`"),
+        approvals::totp::CodeCheck::LockedNow { until, lockout, hard } => {
+            let _ = route::notify_operator(ws, &route::lockout_text("terminal", lockout, hard, until), &format!("approvals:lockout:terminal:{lockout}:{until}")).await;
+            bail!("the code is not valid; too many wrong codes, code checks are locked")
+        }
+    }
+}
+
+/// A code typed on the controlling terminal (never from arguments or a pipe).
+fn read_code_from_tty(what: &str) -> Result<String> {
+    use std::io::{BufRead, Write};
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").context("opening the terminal (/dev/tty)")?;
+    let mut w = tty.try_clone()?;
+    write!(w, "{what}: TOTP code from your authenticator: ")?;
+    w.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty).read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     if let Cmd::Hook = cli.cmd {
         return run_hook().await;
+    }
+    if let Cmd::PrePush { remote, url } = &cli.cmd {
+        return run_pre_push(remote, url).await;
+    }
+    if let Cmd::Seal = cli.cmd {
+        approvals::seal::read_workspace_values();
     }
     let settings = Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let cfg = &settings.approvals;
     let public_url = settings.public_urls.nucleus.as_deref();
     match cli.cmd {
-        Cmd::Hook => unreachable!(),
+        Cmd::Hook | Cmd::PrePush { .. } => unreachable!(),
+        Cmd::Seal => {
+            require_terminal("approvals seal").await?;
+            let path = approvals::seal::seal_path()?;
+            // Once a TOTP secret exists, only the operator reseals.
+            if approvals::totp::expand(&cfg.dashboard.totp_secret_file).exists() {
+                let cur = {
+                    let mut c = cfg.clone();
+                    approvals::seal::overlay_from(&path, &mut c);
+                    c
+                };
+                require_operator(&ws, &cur, "approvals seal").await?;
+            }
+            let sealed = approvals::seal::write_seal(&path, cfg)?;
+            println!("sealed the approval settings in {}:", path.display());
+            println!("{}", serde_json::to_string_pretty(&sealed)?);
+            println!("From now on these values come from the seal; edits of nucleus.toml and .env change them only after another `nucleus approvals seal`.");
+            Ok(())
+        }
+        Cmd::TotpUnlock => {
+            require_terminal("approvals totp-unlock").await?;
+            approvals::totp::clear_lock(&approvals::totp::expand(&cfg.dashboard.totp_secret_file))?;
+            println!("code checks are unlocked");
+            Ok(())
+        }
         Cmd::Request { kind } => {
             if kind != ActionKind::Delete.as_str() {
                 bail!("only --kind delete is decided through this command; other kinds are resolved by the hook itself");
@@ -189,7 +273,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Allow { request, save_rule } => {
-            require_terminal("approvals allow").await?;
+            require_operator(&ws, cfg, "approvals allow").await?;
             decide_terminal(&ws, cfg, number(&request)?, true, save_rule).await
         }
         Cmd::Deny { request } => {
@@ -212,10 +296,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                         );
                     }
                 }
-                RulesCmd::Add { agent, site } => {
-                    require_terminal("approvals rules add").await?;
-                    let id = store::add_rule(&pool, &agent, &site, ActionKind::FormSubmit, "terminal", None).await?;
-                    println!("rule {id}: form submissions of {agent} on {site} are allowed");
+                RulesCmd::Add { automation, site } => {
+                    require_operator(&ws, cfg, "approvals rules add").await?;
+                    let id = store::add_rule(&pool, &automation, &site, ActionKind::FormSubmit, "terminal", None).await?;
+                    println!("rule {id}: form submissions of {automation} on {site} are allowed");
                 }
                 RulesCmd::Revoke { id } => {
                     require_terminal("approvals rules revoke").await?;
@@ -242,8 +326,13 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::TotpSetup { force } => {
-            require_terminal("approvals totp-setup").await?;
             let path = approvals::totp::expand(&cfg.dashboard.totp_secret_file);
+            if force && path.exists() {
+                // Replacing the secret needs a code from the current one.
+                require_operator(&ws, cfg, "approvals totp-setup --force").await?;
+            } else {
+                require_terminal("approvals totp-setup").await?;
+            }
             if path.starts_with(&ws) {
                 bail!("the TOTP secret file must be outside the workspace ({})", path.display());
             }
@@ -309,16 +398,19 @@ async fn decide_terminal(ws: &Path, cfg: &crate::config::ApprovalsConfig, n: i64
     let ep = epoch::current(ws)?;
     let pool = store::open(ws).await?;
     let cause = format!("terminal:{n}:{}", approvals::random_hex(6)?);
-    let d = store::Decision { allow, expected_hash: None, via: "terminal", cause: &cause, notify: true };
+    let d = store::Decision { allow, expected_hash: None, via: "terminal", cause: &cause, notify: true, chat_session: None };
     let r = match store::decide(&pool, &ep.token, cfg, n, &d).await? {
         Ok(r) => r,
         Err(e) => bail!("request #{n}: {e}"),
     };
     if allow && save_rule {
-        match (r.kind(), r.site.as_deref()) {
-            (Some(ActionKind::FormSubmit), Some(site)) => {
-                let id = store::add_rule(&pool, &r.agent, site, ActionKind::FormSubmit, "terminal", Some(n)).await?;
-                println!("rule {id} saved: {} on {site}", r.agent);
+        match (r.kind(), r.site.as_deref(), r.automation.as_deref()) {
+            (Some(ActionKind::FormSubmit), Some(site), Some(auto)) => {
+                let id = store::add_rule(&pool, auto, site, ActionKind::FormSubmit, "terminal", Some(n)).await?;
+                println!("rule {id} saved: {auto} on {site}");
+            }
+            (Some(ActionKind::FormSubmit), Some(_), None) => {
+                println!("no rule saved: the request did not come from a named automation (a reminder), so no rule can bind to it")
             }
             _ => println!("no rule saved: rules are for form submissions on a site"),
         }
@@ -360,39 +452,44 @@ async fn run_hook() -> Result<()> {
 async fn pre_tool_use(input: &hook::HookInput) -> hook::Reply {
     let tool = input.tool_name.as_deref().unwrap_or("");
     let null = serde_json::Value::Null;
-    let tool_input = input.tool_input.as_ref().unwrap_or(&null);
-    if !approvals::resolve::candidate(tool, tool_input) {
+    if !approvals::resolve::candidate(tool, input.tool_input.as_ref().unwrap_or(&null)) {
         return hook::Reply::Pass;
     }
-    let loaded = Settings::load().and_then(|s| Ok((s.workspace_root()?, s)));
-    let (ws, settings) = match loaded {
-        Ok(x) => x,
+    let loaded = Settings::load().and_then(|s| Ok((s.workspace_root()?, hook::HookSettings::from_settings(&s))));
+    let ws = loaded.as_ref().map(|(w, _)| w.clone()).unwrap_or_default();
+    hook::entry(input, loaded, hook::CallerContext::detect(&ws)).await
+}
+
+/// git's pre-push check. Exit 0 lets the push go on; anything else stops it.
+async fn run_pre_push(remote: &str, url: &str) -> Result<()> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    let updates = approvals::prepush::parse_updates(&text);
+    let fail = |msg: String| -> Result<()> {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    };
+    let settings = match Settings::load() {
+        Ok(s) => s,
         Err(e) => {
-            // Without settings nothing can be recorded: an action in scope
-            // (read with the default scope) is refused.
-            let cfg = crate::config::ApprovalsConfig::default();
-            let cwd = PathBuf::from(input.cwd.clone().unwrap_or_else(|| ".".into()));
-            let env = approvals::resolve::Env { cfg: &cfg, cwd: &cwd, transcript: None, operator_emails: vec![] };
-            return match approvals::resolve::resolve(tool, tool_input, &env) {
-                approvals::resolve::Resolution::NotInScope => hook::Reply::Pass,
-                _ => hook::Reply::Deny(format!(
-                    "This action needs the operator's approval (ADR-040), and the approval hook could not load Nucleus's \
-                     settings ({e:#}). The action was not run."
-                )),
-            };
+            // The operator's own pushes never depend on Nucleus's settings.
+            if matches!(tokio::task::spawn_blocking(proc_tree::origin).await?, proc_tree::Origin::Terminal) {
+                return Ok(());
+            }
+            return fail(format!("Approvals (ADR-040): the push was stopped: Nucleus's settings could not be loaded ({e:#})."));
         }
     };
-    let hs = hook::HookSettings::from_settings(&settings);
-    if !hs.cfg.enabled {
-        return hook::Reply::Pass;
-    }
+    let ws = settings.workspace_root()?;
     let ctx = match hook::CallerContext::detect(&ws).await {
         Ok(c) => c,
-        Err(e) => {
-            return hook::Reply::Deny(format!("The approval hook could not identify its caller ({e:#}); the action was not run."))
-        }
+        Err(e) => return fail(format!("Approvals (ADR-040): the push was stopped: the caller could not be identified ({e:#}).")),
     };
-    hook::pre_tool_use(&ws, &hs, input, &ctx).await
+    let repo = std::env::current_dir().unwrap_or_default();
+    match approvals::prepush::check(&ws, &settings.approvals, &ctx, ctx.terminal, &repo, remote, url, &updates).await {
+        Ok(approvals::prepush::Verdict::Pass) => Ok(()),
+        Ok(approvals::prepush::Verdict::Refuse(msg)) => fail(msg),
+        Err(e) => fail(format!("Approvals (ADR-040): the push was stopped: the approval check failed ({e:#}).")),
+    }
 }
 
 async fn prompt_submit(input: &hook::HookInput) -> Result<hook::Reply> {

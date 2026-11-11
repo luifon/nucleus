@@ -44,7 +44,9 @@ pub mod epoch;
 pub mod hook;
 pub mod identity;
 pub mod resolve;
+pub mod prepush;
 pub mod route;
+pub mod seal;
 pub mod shell;
 pub mod store;
 pub mod totp;
@@ -58,6 +60,15 @@ use std::path::Path;
 
 /// Relative to the workspace root.
 pub const APPROVALS_DB_PATH: &str = "memory/approvals.db";
+
+/// An automation identity a saved rule can bind to: `reminder:<id>` or
+/// `task:<id>` (review M5).
+pub fn is_automation_id(s: &str) -> bool {
+    match s.split_once(':') {
+        Some(("reminder" | "task", id)) => !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        _ => false,
+    }
+}
 
 /// `n` random bytes as hex, from the system's random source.
 pub fn random_hex(n: usize) -> Result<String> {
@@ -96,8 +107,10 @@ impl Route {
 /// Where the code-written decision message is typed (ADR-021, ADR-033).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
-    /// A tmux pane (`TMUX_PANE` of the session's `claude`).
-    Pane(String),
+    /// A tmux pane (`TMUX_PANE` of the session's `claude`) and the socket of
+    /// its tmux server (from `TMUX`), when known. A message is typed only
+    /// when that socket is the default server's (review L2).
+    Pane(String, Option<String>),
     /// The operator's WhatsApp DM chat session: through the bot's inbox
     /// (the turn engine owns that window, ADR-033).
     WhatsappDm,
@@ -108,7 +121,8 @@ pub enum Delivery {
 impl Delivery {
     pub fn to_column(&self) -> Option<String> {
         match self {
-            Delivery::Pane(p) => Some(format!("pane:{p}")),
+            Delivery::Pane(p, None) => Some(format!("pane:{p}")),
+            Delivery::Pane(p, Some(sock)) => Some(format!("pane:{p}|{sock}")),
             Delivery::WhatsappDm => Some("whatsapp-dm".into()),
             Delivery::None => None,
         }
@@ -118,7 +132,10 @@ impl Delivery {
         match s {
             Some("whatsapp-dm") => Delivery::WhatsappDm,
             Some(p) => match p.strip_prefix("pane:") {
-                Some(p) if !p.is_empty() => Delivery::Pane(p.to_string()),
+                Some(p) if !p.is_empty() => match p.split_once('|') {
+                    Some((pane, sock)) => Delivery::Pane(pane.to_string(), Some(sock.to_string()).filter(|s| !s.is_empty())),
+                    None => Delivery::Pane(p.to_string(), None),
+                },
                 _ => Delivery::None,
             },
             None => Delivery::None,
@@ -169,6 +186,7 @@ pub async fn request_delete(
         site: None,
         fields_hash: None,
         notes: req.reasons.clone(),
+        automation: ctx.automation.clone(),
     };
     hook::submit(workspace_root, cfg, &identity, Some(&manifest), req.request, ctx).await
 }

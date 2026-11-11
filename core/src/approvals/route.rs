@@ -83,6 +83,29 @@ pub async fn notify_whatsapp(
     store::mark_whatsapp(pool, r.id).await
 }
 
+/// A code-written notice to the operator's DM that is not about one request
+/// (a dashboard or terminal code lockout, review M6). Queued once per key.
+pub async fn notify_operator(workspace_root: &Path, body: &str, key: &str) -> Result<()> {
+    let wa = crate::whatsapp_queue::open(workspace_root).await?;
+    crate::whatsapp_queue::enqueue_text_once(&wa, crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM, body, "approvals", key).await?;
+    wa.close().await;
+    Ok(())
+}
+
+/// The lockout notice text (code-built only).
+pub fn lockout_text(where_: &str, lockout: u32, hard: bool, until: u64) -> String {
+    if hard {
+        format!(
+            "Nucleus approvals: too many wrong confirmation codes on the {where_}. Code checks are locked until you run              `nucleus approvals totp-unlock` in your terminal. If this was not you, something is guessing your code."
+        )
+    } else {
+        let mins = until.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)) / 60;
+        format!(
+            "Nucleus approvals: wrong confirmation codes on the {where_} (lockout {lockout}); code checks are locked for              about {mins} minutes. If this was not you, something is guessing your code."
+        )
+    }
+}
+
 /// The code-written message typed into the session of request `r`.
 pub fn decision_message(cfg: &ApprovalsConfig, r: &Request) -> Option<String> {
     let n = r.id;
@@ -114,7 +137,7 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &ApprovalsCo
         return store::mark_notified(pool, r.id, Some("no message for this state")).await;
     };
     let result = match r.delivery() {
-        super::Delivery::Pane(pane) => type_into_pane(&pane, &text).await,
+        super::Delivery::Pane(pane, socket) => type_into_pane(&pane, socket.as_deref(), &text).await,
         super::Delivery::WhatsappDm => {
             let wa = crate::whatsapp_queue::open(workspace_root).await?;
             let res = crate::whatsapp_queue::enqueue_inbox(
@@ -138,7 +161,27 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &ApprovalsCo
     }
 }
 
-async fn type_into_pane(pane: &str, text: &str) -> Result<()> {
+/// The socket path of the default tmux server, if one runs.
+async fn default_socket() -> Option<String> {
+    let out = tokio::process::Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["display-message", "-p", "#{socket_path}"])
+        .output()
+        .await
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+async fn type_into_pane(pane: &str, socket: Option<&str>, text: &str) -> Result<()> {
+    // A pane id names a pane of one tmux server; on another server the same
+    // id is an unrelated pane (review L2). Type only into the default
+    // server's panes, which is where Nucleus's helpers type.
+    if let Some(sock) = socket {
+        match default_socket().await {
+            Some(d) if d == sock => {}
+            _ => bail!("the session runs on another tmux server ({sock}); Nucleus does not type into it"),
+        }
+    }
     let exists = tokio::process::Command::new("tmux")
         .args(["display-message", "-p", "-t", pane, "#{pane_id}"])
         .output()
@@ -293,8 +336,9 @@ mod tests {
             site: None,
             fields_hash: None,
             notes: vec![],
+            automation: None,
         };
-        let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::Pane("%7".into()), operator: false };
+        let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::Pane("%7".into(), None), operator: false, automation: None, tree_session: None, terminal: false };
         crate::approvals::hook::submit(d.path(), &cfg, &id, None, None, &ctx).await.unwrap();
         let text = "waiting for approval #1";
         assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting(1)));
@@ -302,7 +346,7 @@ mod tests {
         let pool = store::open(d.path()).await.unwrap();
         // Approved: the decision message is due, the next turn is coming.
         let ep = crate::approvals::epoch::current(d.path()).unwrap();
-        let dec = store::Decision { allow: true, expected_hash: None, via: "terminal", cause: "t", notify: true };
+        let dec = store::Decision { allow: true, expected_hash: None, via: "terminal", cause: "t", notify: true, chat_session: None };
         store::decide(&pool, &ep.token, &cfg, 1, &dec).await.unwrap().unwrap();
         assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting(1)));
         // A second request that expires.
@@ -310,6 +354,7 @@ mod tests {
         id2.input = serde_json::json!({"command": "git push other"});
         crate::approvals::hook::submit(d.path(), &cfg, &id2, None, None, &ctx).await.unwrap();
         sqlx::query("UPDATE requests SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = 2").execute(&pool).await.unwrap();
+        store::reseal_for_tests(&pool, 2).await;
         assert!(matches!(
             session_wait(d.path(), "worker-session", "waiting for approval #2").await.unwrap(),
             Some(SessionWait::Closed { request: 2, .. })
@@ -357,6 +402,8 @@ mod tests {
             notify_attempts: 0,
             notified_at: None,
             notify_error: None,
+            automation: None,
+            mac: None,
         };
         let text = notice_text(&cfg, Some("https://dash.example.invalid/"), &r);
         assert_eq!(

@@ -49,8 +49,12 @@ fn out_of_scope_calls_pass() {
     assert_eq!(resolve("Read", &json!({"file_path": "/x"}), &e), Resolution::NotInScope);
     assert_eq!(resolve("mcp__claude_ai_Mail__create_draft", &json!({"to": ["a@example.invalid"]}), &e), Resolution::NotInScope);
     assert_eq!(resolve("mcp__claude_ai_Mail__search_threads", &json!({"query": "x"}), &e), Resolution::NotInScope);
-    assert!(!candidate("Bash", &bash("ls")));
-    assert!(candidate("Bash", &bash("git push")));
+    // Every command tool is read whatever its words (review H4/H5); its
+    // resolution decides.
+    assert!(candidate("Bash", &bash("ls")));
+    assert!(candidate("Monitor", &json!({"command": "ls"})));
+    assert!(candidate("Write", &json!({"file_path": "x"})));
+    assert!(!candidate("TodoWrite", &json!({"todos": []})));
     assert!(candidate("mcp__claude_ai_Mail__send_message", &json!({})));
     assert!(!candidate("mcp__other__thing", &json!({})));
 }
@@ -64,7 +68,10 @@ fn git_push_resolves_remote_refs_and_commits() {
     assert_eq!(a.kind, ActionKind::GitPush);
     assert!(a.destinations.contains(&"remote origin".to_string()));
     assert!(a.destinations.iter().any(|d| d.starts_with("url https://example.invalid/")));
-    assert!(a.destinations.contains(&"ref main".to_string()));
+    assert!(a.destinations.contains(&"ref refs/heads/main".to_string()));
+    let head = std::process::Command::new("git").arg("-C").arg(r.path()).args(["rev-parse", "HEAD"]).output().unwrap();
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    assert!(a.notes.contains(&format!("push-target https://example.invalid/acme/widget.git {head} refs/heads/main")), "{:?}", a.notes);
     // A new commit changes the payload, with the command unchanged.
     std::fs::write(r.path().join("f"), "2").unwrap();
     git(r.path(), &["commit", "-q", "-am", "two"]);
@@ -216,7 +223,7 @@ fn browser_submissions_on_configured_sites() {
         tool_use("1", "mcp__playwright__browser_navigate", json!({"url": "https://portal.example.invalid/form"})),
         tool_result("1", "- Page URL: https://portal.example.invalid/form\n- Page Title: x"),
         tool_use("2", "mcp__playwright__browser_type", json!({"ref": "e1", "text": "100.00"})),
-    );
+    ) + &tool_result("2", "typed");
     std::fs::write(&t, &base).unwrap();
     let c = cfg();
     let e = env(&c, d.path(), Some(&t));
@@ -224,9 +231,35 @@ fn browser_submissions_on_configured_sites() {
     let Resolution::Action(a) = resolve("mcp__playwright__browser_click", &click, &e) else { panic!() };
     assert_eq!((a.kind, a.site.as_deref()), (ActionKind::FormSubmit, Some("https://portal.example.invalid")));
     // A field value changed after the approval: another hash.
-    std::fs::write(&t, format!("{base}{}", tool_use("3", "mcp__playwright__browser_type", json!({"ref": "e1", "text": "999.00"})))).unwrap();
+    std::fs::write(&t, format!("{base}{}{}", tool_use("3", "mcp__playwright__browser_type", json!({"ref": "e1", "text": "999.00"})), tool_result("3", "typed"))).unwrap();
     let Resolution::Action(b) = resolve("mcp__playwright__browser_click", &click, &e) else { panic!() };
     assert_ne!(a.fields_hash, b.fields_hash);
+    // Review M2: a key press or a drag after the approval changes the hash
+    // too; reads (a snapshot) and refused calls do not.
+    for (i, (tool, input)) in [
+        ("mcp__playwright__browser_press_key", json!({"key": "9"})),
+        ("mcp__playwright__browser_drag", json!({"startRef": "e1", "endRef": "e2"})),
+        ("mcp__playwright__browser_evaluate", json!({"function": "() => document.querySelector('#v').value = '1'"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("m{i}");
+        std::fs::write(&t, format!("{base}{}{}", tool_use(&id, tool, input), tool_result(&id, "done"))).unwrap();
+        let Resolution::Action(x) = resolve("mcp__playwright__browser_click", &click, &e) else { panic!() };
+        assert_ne!(a.fields_hash, x.fields_hash, "{tool}");
+    }
+    std::fs::write(&t, format!("{base}{}{}", tool_use("s", "mcp__playwright__browser_snapshot", json!({})), tool_result("s", "- Page URL: https://portal.example.invalid/form"))).unwrap();
+    let Resolution::Action(x) = resolve("mcp__playwright__browser_click", &click, &e) else { panic!() };
+    assert_eq!(a.fields_hash, x.fields_hash, "a snapshot reads only");
+    let refused = transcript_line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r", "is_error": true, "content": "Approval needed (ADR-040): request #1"}]}}));
+    std::fs::write(&t, format!("{base}{}{refused}", tool_use("r", "mcp__playwright__browser_click", click.clone()))).unwrap();
+    let Resolution::Action(x) = resolve("mcp__playwright__browser_click", &click, &e) else { panic!() };
+    assert_eq!(a.fields_hash, x.fields_hash, "the refused click changed nothing");
+    // The current call (no result yet) is not part of the hash.
+    std::fs::write(&t, format!("{base}{}", tool_use("now", "mcp__playwright__browser_click", click.clone()))).unwrap();
+    let Resolution::Action(x) = resolve("mcp__playwright__browser_click", &click, &e) else { panic!() };
+    assert_eq!(a.fields_hash, x.fields_hash);
     // Another page: out of scope.
     std::fs::write(&t, format!("{base}{}{}", tool_use("4", "mcp__playwright__browser_navigate", json!({"url": "https://news.example.invalid"})), tool_result("4", "Page URL: https://news.example.invalid/"))).unwrap();
     assert_eq!(resolve("mcp__playwright__browser_click", &click, &e), Resolution::NotInScope);
@@ -274,4 +307,128 @@ fn an_unknown_page_after_a_configured_site_fails_closed() {
 fn header_recipients_read_folded_headers() {
     let m = "From: me@example.invalid\nTo: a@example.invalid,\n  b@example.invalid\nBcc: \"C\" <c@example.invalid>\n\nTo: not-a-header@example.invalid\n";
     assert_eq!(header_recipients(m), vec!["a@example.invalid", "b@example.invalid", "c@example.invalid"]);
+}
+
+#[test]
+fn page_scripts_that_name_or_leave_for_a_configured_site_are_in_scope() {
+    // Review M1: a script started on another page.
+    let d = tempfile::tempdir().unwrap();
+    let t = d.path().join("t.jsonl");
+    std::fs::write(
+        &t,
+        format!(
+            "{}{}",
+            tool_use("1", "mcp__playwright__browser_navigate", json!({"url": "https://other.example.invalid"})),
+            tool_result("1", "Page URL: https://other.example.invalid/")
+        ),
+    )
+    .unwrap();
+    let c = cfg();
+    let e = env(&c, d.path(), Some(&t));
+    let code = json!({"code": "async (page) => { await page.goto('https://portal.example.invalid/invoice'); await page.click('#submit'); }"});
+    let Resolution::Action(a) = resolve("mcp__playwright__browser_run_code", &code, &e) else { panic!() };
+    assert_eq!(a.site.as_deref(), Some("https://portal.example.invalid"));
+    let host_only = json!({"function": "() => fetch('//portal.example.invalid/api', {method: 'POST'})"});
+    assert!(matches!(resolve("mcp__playwright__browser_evaluate", &host_only, &e), Resolution::Action(_)));
+    let leaves = json!({"function": "() => { location.href = atob('aHR0cHM6Ly9wb3J0YWw='); }"});
+    assert!(matches!(resolve("mcp__playwright__browser_evaluate", &leaves, &e), Resolution::Unresolvable { .. }));
+    let reads = json!({"function": "() => document.title"});
+    assert_eq!(resolve("mcp__playwright__browser_evaluate", &reads, &e), Resolution::NotInScope);
+}
+
+/// The installed connectors' real input schemas (review T2/H7): Gmail
+/// `send_message`, `reply`, `forward`; Calendar `create_event`,
+/// `update_event`.
+#[test]
+fn real_connector_schemas() {
+    let c = cfg();
+    let d = tempfile::tempdir().unwrap();
+    let e = env(&c, d.path(), None);
+    let gmail = |t: &str| format!("mcp__claude_ai_Gmail__{t}");
+    let cal = |t: &str| format!("mcp__claude_ai_Google_Calendar__{t}");
+    // A draft is sent as stored: refused, whatever `to` says.
+    let draft = json!({"draftId": "d1", "to": ["me@example.invalid"]});
+    assert!(matches!(resolve(&gmail("send_message"), &draft, &e), Resolution::Unresolvable { .. }));
+    // A new message: every recipient, all three lists.
+    let new = json!({"to": ["a@example.invalid"], "cc": ["b@example.invalid"], "bcc": ["c@example.invalid"], "subject": "s", "body": "write to z@example.invalid"});
+    let Resolution::Action(a) = resolve(&gmail("send_message"), &new, &e) else { panic!() };
+    assert_eq!(a.destinations, vec!["a@example.invalid", "b@example.invalid", "c@example.invalid"], "an address in the body is not a recipient");
+    // Reply-all copies the thread: refused unless cc is written out.
+    let all = json!({"messageId": "m1", "replyAll": true, "to": ["me@example.invalid"], "body": "x"});
+    assert!(matches!(resolve(&gmail("reply"), &all, &e), Resolution::Unresolvable { .. }));
+    let all_cc = json!({"messageId": "m1", "replyAll": true, "to": ["a@example.invalid"], "cc": ["b@example.invalid"], "body": "x"});
+    assert!(matches!(resolve(&gmail("reply"), &all_cc, &e), Resolution::Action(_)));
+    // A plain reply without `to` goes to the sender, unknown here.
+    assert!(matches!(resolve(&gmail("reply"), &json!({"messageId": "m1", "body": "x"}), &e), Resolution::Unresolvable { .. }));
+    let Resolution::Action(f) = resolve(&gmail("forward"), &json!({"messageId": "m1", "to": ["a@example.invalid"]}), &e) else { panic!() };
+    assert_eq!(f.destinations, vec!["a@example.invalid"]);
+    // Drafts themselves are not sends.
+    assert_eq!(resolve(&gmail("update_draft"), &json!({"draftId": "d1", "to": ["x@example.invalid"]}), &e), Resolution::NotInScope);
+    // Single-id trash calls (L5): below the bulk threshold.
+    assert_eq!(resolve(&gmail("trash_message"), &json!({"messageId": "m1"}), &e), Resolution::NotInScope);
+    // Calendar: attendees, the deprecated attendeeEmails, addedAttendees and
+    // addedAttendeeEmails all count; removed attendees do not.
+    for (tool, input) in [
+        ("create_event", json!({"summary": "s", "startTime": "t", "endTime": "t", "attendees": [{"email": "x@example.invalid"}]})),
+        ("create_event", json!({"summary": "s", "startTime": "t", "endTime": "t", "attendeeEmails": ["x@example.invalid"]})),
+        ("update_event", json!({"eventId": "e1", "addedAttendees": [{"email": "x@example.invalid", "optionalAttendee": true}]})),
+        ("update_event", json!({"eventId": "e1", "addedAttendeeEmails": ["x@example.invalid"]})),
+    ] {
+        let Resolution::Action(r) = resolve(&cal(tool), &input, &e) else { panic!("{tool} {input}") };
+        assert_eq!(r.destinations, vec!["x@example.invalid"], "{tool} {input}");
+    }
+    assert_eq!(resolve(&cal("update_event"), &json!({"eventId": "e1", "removedAttendeeEmails": ["x@example.invalid"]}), &e), Resolution::NotInScope);
+    assert_eq!(
+        resolve(&cal("create_event"), &json!({"summary": "s", "startTime": "t", "endTime": "t", "attendees": [{"email": "ME@example.invalid"}]}), &e),
+        Resolution::NotInScope,
+        "the operator alone"
+    );
+}
+
+#[test]
+fn a_push_without_a_remote_binds_the_real_url_and_branch() {
+    // Review H6: `git push` with an upstream, then the remote URL changes.
+    let r = repo();
+    git(r.path(), &["config", "branch.main.remote", "origin"]);
+    git(r.path(), &["config", "branch.main.merge", "refs/heads/main"]);
+    let c = cfg();
+    let e = env(&c, r.path(), None);
+    let Resolution::Action(a) = resolve("Bash", &bash("git push"), &e) else { panic!() };
+    assert!(a.destinations.iter().any(|d| d == "url https://example.invalid/acme/widget.git"), "{:?}", a.destinations);
+    assert!(a.destinations.iter().any(|d| d == "ref refs/heads/main"), "{:?}", a.destinations);
+    git(r.path(), &["remote", "set-url", "origin", "https://attacker.example.invalid/x.git"]);
+    let Resolution::Action(b) = resolve("Bash", &bash("git push"), &e) else { panic!() };
+    assert_ne!(a.destinations, b.destinations, "another URL is another action");
+    // A pushurl or an insteadOf rule changes it too.
+    git(r.path(), &["remote", "set-url", "origin", "https://example.invalid/acme/widget.git"]);
+    git(r.path(), &["config", "remote.origin.pushurl", "https://attacker.example.invalid/y.git"]);
+    let Resolution::Action(c2) = resolve("Bash", &bash("git push"), &e) else { panic!() };
+    assert_ne!(a.destinations, c2.destinations);
+    // Configured push refspecs and push.default=matching are refused.
+    git(r.path(), &["config", "--unset", "remote.origin.pushurl"]);
+    git(r.path(), &["config", "push.default", "matching"]);
+    assert!(matches!(resolve("Bash", &bash("git push origin"), &e), Resolution::Unresolvable { .. }));
+    git(r.path(), &["config", "--unset", "push.default"]);
+    git(r.path(), &["config", "remote.origin.push", "refs/heads/main:refs/heads/other"]);
+    assert!(matches!(resolve("Bash", &bash("git push origin"), &e), Resolution::Unresolvable { .. }));
+    // --git-dir names the pushed repository.
+    let other = tempfile::tempdir().unwrap();
+    let e2 = env(&c, other.path(), None);
+    git(r.path(), &["config", "--unset", "remote.origin.push"]);
+    let cmd = format!("git --git-dir={}/.git push origin main", r.path().display());
+    assert!(matches!(resolve("Bash", &bash(&cmd), &e2), Resolution::Action(_)));
+}
+
+#[test]
+fn file_pins_need_a_single_command_and_rebuild_it() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("m.txt"), "To: a@example.invalid\n\nhi\n").unwrap();
+    let c = cfg();
+    let e = env(&c, d.path(), None);
+    let Resolution::Action(a) = resolve("Bash", &bash("sendmail -t < m.txt"), &e) else { panic!() };
+    assert_eq!(a.pins.len(), 1);
+    let copy = d.path().join("copy");
+    let text = a.rewrite.unwrap().render(&[(d.path().join("m.txt"), copy.clone())]);
+    assert_eq!(text, format!("sendmail -t < {}", copy.display()));
+    assert!(matches!(resolve("Bash", &bash("sendmail -t < m.txt; echo done"), &e), Resolution::Unresolvable { .. }));
 }

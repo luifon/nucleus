@@ -18,6 +18,7 @@ fn identity(kind: ActionKind, command: &str) -> ActionIdentity {
         site: None,
         fields_hash: None,
         notes: vec![],
+        automation: None,
     }
 }
 
@@ -30,15 +31,16 @@ async fn fixture() -> (tempfile::TempDir, SqlitePool, String) {
 }
 
 fn attempt<'a>(id: &'a ActionIdentity, manifest: Option<&'a [String]>, route: Route) -> NewAttempt<'a> {
-    NewAttempt { identity: id, manifest, route, delivery: Delivery::Pane("%1".into()), carried: None }
+    NewAttempt { identity: id, manifest, route, delivery: Delivery::Pane("%1".into(), None), carried: None }
 }
 
 fn decision(allow: bool, hash: Option<&str>) -> Decision<'_> {
-    Decision { allow, expected_hash: hash, via: "terminal", cause: "test", notify: true }
+    Decision { allow, expected_hash: hash, via: "terminal", cause: "test", notify: true, chat_session: None }
 }
 
 async fn set(pool: &SqlitePool, n: i64, col: &str, value: &str) {
     sqlx::query(&format!("UPDATE requests SET {col} = ?2 WHERE id = ?1")).bind(n).bind(value).execute(pool).await.unwrap();
+    reseal_for_tests(pool, n).await;
 }
 
 #[tokio::test]
@@ -218,23 +220,94 @@ async fn an_epoch_bump_revokes_grants_even_restored_unconsumed_ones() {
 }
 
 #[tokio::test]
-async fn saved_rules_are_per_agent_and_site() {
+async fn saved_rules_are_per_automation_and_site() {
     let (_d, pool, ep) = fixture().await;
     let mut form = identity(ActionKind::FormSubmit, "");
     form.tool = "mcp__playwright__browser_click".into();
     form.site = Some("https://jobs.example.invalid".into());
-    form.agent = "job-applier".into();
-    add_rule(&pool, "job-applier", "https://JOBS.example.invalid/apply", ActionKind::FormSubmit, "terminal", None).await.unwrap();
+    form.agent = "reminders-fire".into();
+    form.automation = Some("reminder:12".into());
+    add_rule(&pool, "reminder:12", "https://JOBS.example.invalid/apply", ActionKind::FormSubmit, "terminal", None).await.unwrap();
     assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&form, None, Route::Background)).await.unwrap(), Outcome::Granted { rule: Some(1), .. }));
-    let mut other_agent = form.clone();
-    other_agent.agent = "main".into();
-    assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&other_agent, None, Route::Chat)).await.unwrap(), Outcome::Pending { .. }));
+    // Another reminder fire shares the agent label, not the automation
+    // (review M5): an injected session that schedules its own reminder asks.
+    let mut other_fire = form.clone();
+    other_fire.automation = Some("reminder:99".into());
+    assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&other_fire, None, Route::Background)).await.unwrap(), Outcome::Pending { .. }));
+    let mut interactive = form.clone();
+    interactive.agent = "main".into();
+    interactive.automation = None;
+    assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&interactive, None, Route::Chat)).await.unwrap(), Outcome::Pending { .. }));
     let mut other_site = form.clone();
     other_site.site = Some("https://elsewhere.example.invalid".into());
     assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&other_site, None, Route::Background)).await.unwrap(), Outcome::Pending { .. }));
     assert!(revoke_rule(&pool, 1).await.unwrap());
     assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&form, None, Route::Background)).await.unwrap(), Outcome::Pending { .. }));
-    assert!(add_rule(&pool, "x", "not a url", ActionKind::FormSubmit, "terminal", None).await.is_err());
+    assert!(add_rule(&pool, "reminder:12", "not a url", ActionKind::FormSubmit, "terminal", None).await.is_err());
+    // Shared labels are not automations.
+    for label in ["main", "reminders-fire", "reminder:", "reminder:1 2"] {
+        assert!(add_rule(&pool, label, "https://jobs.example.invalid", ActionKind::FormSubmit, "terminal", None).await.is_err(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn rows_written_without_the_key_grant_nothing() {
+    // Review H3: a session that writes approvals.db directly.
+    let (_d, pool, ep) = fixture().await;
+    let id = identity(ActionKind::GitPush, "git push origin main");
+    submit(&pool, &ep, &cfg(), &attempt(&id, None, Route::Chat)).await.unwrap();
+    sqlx::query("UPDATE requests SET state = 'granted', grant_expires_at = '2099-01-01T00:00:00.000Z' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!request_valid(&get(&pool, 1).await.unwrap().unwrap()).unwrap());
+    let again = submit(&pool, &ep, &cfg(), &attempt(&id, None, Route::Chat)).await.unwrap();
+    assert!(matches!(again, Outcome::Pending { request: 2, created: true }), "{again:?}");
+    // A row inserted by hand is never listed to the operator nor decided.
+    sqlx::query(
+        "INSERT INTO requests (kind, state, route, session_id, agent, cwd, tool, what, identity_json, action_hash, epoch, created_at)
+         VALUES ('git_push', 'pending', 'background', 's', 'x', '/', 'Bash', 'run git push', '{}', 'h', ?1, '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(&ep)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let open: Vec<i64> = open_requests(&pool, &ep).await.unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(open, vec![2]);
+    assert_eq!(decide(&pool, &ep, &cfg(), 3, &decision(true, None)).await.unwrap().unwrap_err(), NotDecided::Tampered);
+    // A saved rule inserted by hand is not used.
+    sqlx::query("INSERT INTO rules (agent, site, kind, created_at, created_via, automation) VALUES ('reminder:1', 'https://jobs.example.invalid', 'form_submit', 'x', 'x', 'reminder:1')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut form = identity(ActionKind::FormSubmit, "");
+    form.site = Some("https://jobs.example.invalid".into());
+    form.automation = Some("reminder:1".into());
+    assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&form, None, Route::Background)).await.unwrap(), Outcome::Pending { .. }));
+}
+
+#[tokio::test]
+async fn a_chat_answer_decides_only_its_own_sessions_chat_request() {
+    let (_d, pool, ep) = fixture().await;
+    let id = identity(ActionKind::GitPush, "git push origin main");
+    submit(&pool, &ep, &cfg(), &attempt(&id, None, Route::Chat)).await.unwrap();
+    let other = Decision { chat_session: Some("sess-2"), ..decision(true, None) };
+    assert_eq!(decide(&pool, &ep, &cfg(), 1, &other).await.unwrap().unwrap_err(), NotDecided::NotThisChat);
+    let own = Decision { chat_session: Some("sess-1"), ..decision(true, None) };
+    assert_eq!(decide(&pool, &ep, &cfg(), 1, &own).await.unwrap().unwrap().state, "granted");
+}
+
+#[tokio::test]
+async fn a_used_push_approval_covers_one_pre_push_check() {
+    let (_d, pool, ep) = fixture().await;
+    let mut id = identity(ActionKind::GitPush, "git push origin main");
+    id.notes = vec![crate::approvals::prepush::target_note("https://example.invalid/r.git", &"a".repeat(40), "refs/heads/main")];
+    submit(&pool, &ep, &cfg(), &attempt(&id, None, Route::Chat)).await.unwrap();
+    decide(&pool, &ep, &cfg(), 1, &decision(true, None)).await.unwrap().unwrap();
+    assert!(matches!(submit(&pool, &ep, &cfg(), &attempt(&id, None, Route::Chat)).await.unwrap(), Outcome::Granted { .. }));
+    let fits = |j: &str| j.contains("push-target https://example.invalid/r.git");
+    assert_eq!(claim_prepush(&pool, &ep, &cfg(), fits).await.unwrap(), Some(1));
+    assert_eq!(claim_prepush(&pool, &ep, &cfg(), fits).await.unwrap(), None, "one push per approval");
 }
 
 #[tokio::test]

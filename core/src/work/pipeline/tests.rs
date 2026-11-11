@@ -3271,8 +3271,9 @@ async fn approval_request(f: &Fixture, cmd: &str) -> i64 {
         site: None,
         fields_hash: None,
         notes: vec![],
+        automation: None,
     };
-    let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::None, operator: false };
+    let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::None, operator: false, automation: None, tree_session: None, terminal: false };
     match crate::approvals::hook::submit(&f.ctx.ws, &f.ctx.approvals, &id, None, None, &ctx).await.unwrap() {
         AOut::Pending { request, .. } => request,
         o => panic!("{o:?}"),
@@ -3382,4 +3383,32 @@ async fn the_dm_session_block_lists_open_requests() {
     let block = chat_block(&f.ctx).await.unwrap();
     assert!(block.contains(&format!("approval request #{n}: tasks wants to run git push")), "{block}");
     assert!(block.contains("interpret-latest") && !block.contains("secret-host"), "{block}");
+}
+
+#[test]
+fn approval_answers_are_confirmed_when_items_wait_or_numbers_clash() {
+    // Review M4.
+    let item = |n: i64| decide::Pending {
+        item: n,
+        waits_for: String::new(),
+        allowed: vec![decide::Decision::ApprovePlan, decide::Decision::Cancel],
+        plan_version: Some(1),
+        hold_hash: None,
+        findings: 0,
+        waiting: true,
+        discussion: false,
+    };
+    let req = |n: i64| decide::ApprovalPending { request: n, agent: "tasks".into(), what: "run git push".into(), action_hash: "h".into() };
+    // One request alone, named: runs at once.
+    assert!(!approval_needs_confirmation("allow #9", 9, true, &[], &[req(9)]));
+    // A bare "approve" while plan #4 also waits: the interpreter may have
+    // meant either, so it is confirmed.
+    assert!(approval_needs_confirmation("approve", 9, true, &[item(4)], &[req(9)]));
+    // "approve 4" while item #4 and request #4 both wait: confirmed even
+    // though the number is named.
+    assert!(approval_needs_confirmation("approve 4", 4, true, &[item(4)], &[req(4)]));
+    // Named, no clash, an item waiting: runs.
+    assert!(!approval_needs_confirmation("allow #9", 9, true, &[item(4)], &[req(9)]));
+    // A voice note is always confirmed.
+    assert!(approval_needs_confirmation("allow #9", 9, false, &[], &[req(9)]));
 }

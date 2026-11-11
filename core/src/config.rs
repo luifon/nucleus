@@ -1521,6 +1521,10 @@ pub struct ApprovalsConfig {
     /// `NUCLEUS_OPERATOR_EMAILS` (comma-separated) at load.
     #[serde(skip)]
     pub operator_emails: Vec<String>,
+    /// Where these values came from: the workspace, or the operator's seal
+    /// (`nucleus approvals seal`, `crate::approvals::seal`).
+    #[serde(skip)]
+    pub seal: crate::approvals::seal::SealState,
     pub dashboard: ApprovalsDashboardConfig,
     pub texts: ApprovalTexts,
 }
@@ -1535,6 +1539,7 @@ impl Default for ApprovalsConfig {
             bulk_mail_threshold: 10,
             form_sites: Vec::new(),
             operator_emails: Vec::new(),
+            seal: crate::approvals::seal::SealState::Unsealed,
             dashboard: ApprovalsDashboardConfig::default(),
             texts: ApprovalTexts::default(),
         }
@@ -1771,6 +1776,21 @@ impl Settings {
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
+        let approvals = {
+            let mut a = toml.approvals;
+            // Every address that counts as the operator, in one list.
+            let mut emails = split_csv(&std::env::var("NUCLEUS_OPERATOR_EMAILS").unwrap_or_default());
+            emails.extend([gmail.personal_email.clone(), gmail.account.clone()]);
+            let mut emails: Vec<String> =
+                emails.into_iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+            emails.sort();
+            emails.dedup();
+            a.operator_emails = emails;
+            // Sealed values replace the workspace's (review H3).
+            crate::approvals::seal::overlay(&mut a);
+            a
+        };
+
         Ok(Settings {
             identity,
             public_urls,
@@ -1792,11 +1812,7 @@ impl Settings {
             backup,
             tasks: toml.tasks,
             work: toml.work,
-            approvals: {
-                let mut a = toml.approvals;
-                a.operator_emails = split_csv(&std::env::var("NUCLEUS_OPERATOR_EMAILS").unwrap_or_default());
-                a
-            },
+            approvals,
             ports: toml.ports,
         })
     }

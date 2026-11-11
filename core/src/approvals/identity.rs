@@ -90,6 +90,10 @@ pub struct ActionIdentity {
     /// operator). Part of the hash, like everything shown.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The automation the caller runs for (`reminder:<id>`), from its spawn
+    /// environment; saved rules bind to it.
+    #[serde(default)]
+    pub automation: Option<String>,
 }
 
 impl ActionIdentity {
@@ -174,6 +178,7 @@ mod tests {
             site: None,
             fields_hash: None,
             notes: vec![],
+            automation: None,
         }
     }
 

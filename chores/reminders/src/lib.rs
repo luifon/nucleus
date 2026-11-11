@@ -1061,7 +1061,10 @@ async fn deliver_skill_fire(
         agent_label: "reminders-fire",
     })
     .system_prompt(persona)
-    .window_name(format!("fire-{}", r.id));
+    .window_name(format!("fire-{}", r.id))
+    // The reminder is this fire's automation identity: a saved approval
+    // rule (ADR-040 §3) binds to it, not to the shared `reminders-fire` label.
+    .env(nucleus_core::proc_tree::ENV_AUTOMATION, format!("reminder:{}", r.id));
     let profile = if r.daily_session {
         profile.daily_session(format!("reminder-{}", r.id))
     } else {

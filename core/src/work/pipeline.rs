@@ -1633,8 +1633,10 @@ async fn approval_decided(
         store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} is not open"))).await?;
         return Ok(Outcome::Refused { answer: body });
     };
-    let named = decide::names_number(text, request);
-    let confirm = !typed || (!named && approvals.len() > 1);
+    // Named only when the number cannot also be an item's (review M4); and
+    // "several wait" counts the items and the requests together, so a bare
+    // "approve" meant for a plan is never run as an approval unconfirmed.
+    let confirm = approval_needs_confirmation(text, request, typed, pending, approvals);
     if !confirm {
         return run_approval(ctx, origin, request, allow, &a.action_hash, msg_ref).await;
     }
@@ -1666,13 +1668,30 @@ async fn approval_decided(
     Ok(Outcome::Asked { item: 0, question })
 }
 
+/// ADR-036's confirmation rule for an approval answer read by the
+/// interpreter: a voice note or a forward, a request that was not named
+/// unambiguously while anything else waits, and a number that is also an
+/// item's are confirmed first.
+pub(crate) fn approval_needs_confirmation(
+    text: &str,
+    request: i64,
+    typed: bool,
+    pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
+) -> bool {
+    let clash = pending.iter().any(|p| p.item == request);
+    let named = decide::names_number(text, request) && !clash;
+    let waiting = pending.len() + approvals.len();
+    !typed || clash || (!named && waiting > 1)
+}
+
 /// Apply the operator's answer to approval request `request`, bound to
 /// `hash`, then type it into the waiting session.
 async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, hash: &str, msg_ref: &str) -> Result<Outcome> {
     use crate::approvals::store as ast;
     let ep = crate::approvals::epoch::current(&ctx.ws)?;
     let pool = ast::open(&ctx.ws).await?;
-    let d = ast::Decision { allow, expected_hash: Some(hash), via: origin.via(), cause: msg_ref, notify: true };
+    let d = ast::Decision { allow, expected_hash: Some(hash), via: origin.via(), cause: msg_ref, notify: true, chat_session: None };
     let result = ast::decide(&pool, &ep.token, &ctx.approvals, request, &d).await?;
     let n = request.to_string();
     let t = &ctx.approvals.texts;
