@@ -1031,8 +1031,12 @@ async fn a_missing_source_or_an_unprotected_restic_stops_the_run_before_the_key(
     // A missing source (an unmounted disk leaves an empty mount point).
     // restic_bin is a root-owned file present on every machine: the default
     // /usr/bin/restic does not exist on a Mac, and the run stops at the
-    // source check before restic would start.
-    let text = config_text("http://127.0.0.1:9", tmp.path(), &[("y", &empty, &pw)], "restic_bin = \"/bin/sh\"");
+    // source check before restic would start. The check wants a canonical
+    // path, and /bin/sh is a symbolic link on usr-merged Linux systems
+    // (/bin -> usr/bin, sh -> bash or dash), so the test uses what it
+    // resolves to (on a Mac, /bin/sh itself).
+    let sh = std::fs::canonicalize("/bin/sh").unwrap();
+    let text = config_text("http://127.0.0.1:9", tmp.path(), &[("y", &empty, &pw)], &format!("restic_bin = \"{}\"", sh.display()));
     let cfg = OffsiteConfig::parse(&text).unwrap();
     let st = run_with(&cfg, &keys, &tmp.path().join("state"), Utc::now()).await;
     assert_eq!(st.failures, vec![Failure::SourceMissing { count: 1 }]);

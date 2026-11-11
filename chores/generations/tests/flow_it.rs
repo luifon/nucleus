@@ -1718,12 +1718,10 @@ fn r3_m1_a_reserve_that_cannot_grow_keeps_what_it_held() {
     // The candidate grows a.db; the fix needs a larger reserve, and its
     // file cannot be changed.
     r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES(2,'m','now'); INSERT INTO items(v) VALUES(zeroblob(3000000)); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-    for (f, _, _) in &before.files {
-        assert!(std::process::Command::new("chflags").arg("uchg").arg(f).status().unwrap().success());
-    }
+    let modes: Vec<_> = before.files.iter().map(|(f, _, _)| lock_file(f)).collect();
     let rep = r.install(&rec, &r.build("three", &[("memory/a.db", &[1, 2, 3])], FAIL));
-    for (f, _, _) in &before.files {
-        std::process::Command::new("chflags").arg("nouchg").arg(f).status().unwrap();
+    for ((f, _, _), mode) in before.files.iter().zip(modes) {
+        unlock_file(f, mode);
     }
     let e = rep.reserve.unwrap_err();
     assert!(e.contains("holds only"), "{e}");
@@ -1732,6 +1730,30 @@ fn r3_m1_a_reserve_that_cannot_grow_keeps_what_it_held() {
     for (f, dev, b) in &before.files {
         assert!(after.files.iter().any(|(g, d, c)| g == f && d == dev && c == b), "{f:?} kept at {b}: {after:?}");
         assert_eq!(std::fs::metadata(f).unwrap().len(), *b);
+    }
+}
+
+/// Make `f` unchangeable for this user. macOS: the user immutable flag
+/// (`chflags uchg`). Linux has no such flag without root (`chattr +i` needs
+/// CAP_LINUX_IMMUTABLE), so the file is made read-only: the reserve grows
+/// by opening the existing file for writing, which a read-only mode
+/// refuses to a non-root owner. Returns the mode to restore.
+fn lock_file(f: &Path) -> u32 {
+    let mode = std::fs::metadata(f).unwrap().permissions().mode();
+    if cfg!(target_os = "macos") {
+        assert!(std::process::Command::new("chflags").arg("uchg").arg(f).status().unwrap().success());
+    } else {
+        assert_ne!(unsafe { libc::geteuid() }, 0, "a read-only mode does not stop root");
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    mode
+}
+
+fn unlock_file(f: &Path, mode: u32) {
+    if cfg!(target_os = "macos") {
+        std::process::Command::new("chflags").arg("nouchg").arg(f).status().unwrap();
+    } else {
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 }
 
