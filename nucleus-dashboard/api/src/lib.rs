@@ -50,18 +50,15 @@ async fn health() -> Json<HealthResponse> {
 /// under the right name.
 pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     nucleus_core::init_tracing();
+    // ADR-045 §6 (review H1, M1, M5): the proxy socket makes this the
+    // dashboard of its own OS user, the logins dashboard (Part 7, "Logins
+    // dashboard deployment"), which the broker may accept for the lock, the
+    // live view and (when enabled) the unlock. It reads only `[approvals]`.
+    if let Some(socket) = std::env::var_os("NUCLEUS_DASHBOARD_PROXY_SOCKET").map(PathBuf::from) {
+        return run_logins(socket).await;
+    }
     let settings = Settings::load().context("loading settings")?;
     let workspace_root = settings.workspace_root()?;
-
-    // ADR-045 §6 (review H1, M1, M5): the proxy socket makes this the
-    // dashboard of its own OS user that the broker may accept for the lock,
-    // the live view and (when enabled) the unlock. Such a dashboard is
-    // hardened (no core dump, no debugger) and serves only a page the
-    // workspace user cannot rewrite.
-    let proxy_socket = std::env::var_os("NUCLEUS_DASHBOARD_PROXY_SOCKET").map(PathBuf::from);
-    if proxy_socket.is_some() {
-        nucleus_core::broker::harden::harden().context("hardening the dashboard process")?;
-    }
 
     // Vite build output. In dev, the Vite dev server runs separately and
     // proxies /api/* to this server; the ServeDir below is only used in
@@ -75,9 +72,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("web/dist"))
         });
 
-    if proxy_socket.is_some() {
-        protected_web_dist(&web_dist)?;
-    }
 
     // Both DBs are tolerated-missing — if the news / reminders subsystem
     // hasn't been initialized yet on this machine its routes are skipped
@@ -337,22 +331,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         tracing::warn!("nucleus-dashboard: documents.db absent — /documents disabled");
     }
 
-    // SPA fallback — any path that ServeDir can't resolve (React Router
-    // routes like /news, /chat) returns index.html with 200 so the
-    // client-side router takes over. ServeDir's own not_found_service
-    // preserves the 404 status which Playwright + browsers treat as a
-    // failed navigation, so we do the fallback ourselves.
-    //
-    // index.html is re-read on every request: it's tiny (<1KB), the OS
-    // caches the file in page cache so the disk hit is free, and it
-    // saves us from a stale cached copy after `npm run build` swaps
-    // the content-hashed asset filenames out from under a long-running
-    // server. Production-fine; we serve at most one of these per
-    // navigation.
-    let index_html_path = Arc::new(web_dist.join("index.html"));
-
     let app = app
-        .nest_service("/assets", ServeDir::new(web_dist.join("assets")))
         // ADR-018: identity-document bytes must never persist in a browser
         // cache (no-store) and must not be sniffed into a renderable type
         // (nosniff). The tailnet perimeter (ADR-011) is the access gate.
@@ -368,7 +347,101 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                     axum::http::HeaderValue::from_static("nosniff"),
                 ))
                 .service(ServeDir::new(documents_files_dir)),
-        )
+        );
+    let app = with_spa(app, &web_dist);
+
+    let port = settings.ports.nucleus_dashboard;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    tracing::info!(
+        "nucleus-dashboard listening on http://{} (serving SPA from {:?})",
+        addr,
+        web_dist
+    );
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    Ok(())
+}
+
+/// The logins dashboard: hardened (no core dump, no debugger), serving only
+/// a page the workspace user cannot rewrite, only on the proxy socket. Its
+/// workspace (`NUCLEUS_WORKSPACE_ROOT`, a root-owned folder) holds a
+/// nucleus.toml with `[approvals]` only, read strictly; the confirmation
+/// must be `totp`.
+async fn run_logins(socket: PathBuf) -> Result<()> {
+    nucleus_core::broker::harden::harden().context("hardening the dashboard process")?;
+    let web_dist = std::env::var_os("NUCLEUS_DASHBOARD_WEB_DIST")
+        .map(PathBuf::from)
+        .context("NUCLEUS_DASHBOARD_WEB_DIST must name the root-owned page copy of the logins dashboard")?;
+    protected_web_dist(&web_dist)?;
+    let ws = std::env::var_os("NUCLEUS_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .context("NUCLEUS_WORKSPACE_ROOT must name the logins dashboard's configuration folder (absolute)")?;
+    let approvals = nucleus_core::config::load_approvals_strict(&ws)?;
+    if approvals.dashboard.confirmation != "totp" {
+        anyhow::bail!(
+            "the logins dashboard needs [approvals.dashboard] confirmation = \"totp\" in {}",
+            ws.join("nucleus.toml").display()
+        );
+    }
+    let broker_socket = std::env::var_os("NUCLEUS_BROKER_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(nucleus_core::broker::client::DEFAULT_SOCKET));
+    let app = logins_router(approvals.dashboard, broker_socket, proxy_uids()?, &web_dist);
+    let unix = bind_proxy_socket(&socket)?;
+    tracing::info!(
+        "nucleus-dashboard: logins dashboard on the proxy socket {} only (serving the page from {})",
+        socket.display(),
+        web_dist.display()
+    );
+    axum::serve(unix, app.into_make_service_with_connect_info::<handlers::broker::ProxyPeer>()).await?;
+    Ok(())
+}
+
+/// The routes of the logins dashboard, the dashboard of its own OS user
+/// (ADR-045 Part 7): the health route, the broker routes behind the ADR-040
+/// §6 gate and its own TOTP secret, and the page. No other surface is
+/// mounted: no chat session, no work interpreter, no database of a
+/// workspace. A failed unlock gets no immediate alert here (this user
+/// cannot write the workspace's databases); the workspace's minute tick
+/// opens the item and sends the alert. A code lockout queues no notice for
+/// the same reason.
+fn logins_router(
+    gate: nucleus_core::config::ApprovalsDashboardConfig,
+    broker_socket: PathBuf,
+    proxy_uids: Vec<u32>,
+    web_dist: &std::path::Path,
+) -> Router {
+    let broker_routes = Arc::new(handlers::broker::BrokerRoutes {
+        gate: Arc::new(handlers::operator_gate::OperatorGate::new(gate)),
+        broker: Arc::new(handlers::broker::SocketBroker { socket: broker_socket }),
+        peer: Arc::new(handlers::broker::SystemProxyCheck { proxy_uids }),
+        alert: None,
+    });
+    let app = Router::new()
+        .nest("/api", Router::new().route("/health", get(health)))
+        .nest("/broker/api", handlers::broker::router(broker_routes));
+    with_spa(app, web_dist)
+}
+
+/// The page: `/assets` and the SPA fallback (index.html for every path that
+/// is not an API path, a JSON 404 for an unknown API path).
+fn with_spa(app: Router, web_dist: &std::path::Path) -> Router {
+    // SPA fallback — any path that ServeDir can't resolve (React Router
+    // routes like /news, /chat) returns index.html with 200 so the
+    // client-side router takes over. ServeDir's own not_found_service
+    // preserves the 404 status which Playwright + browsers treat as a
+    // failed navigation, so we do the fallback ourselves.
+    //
+    // index.html is re-read on every request: it's tiny (<1KB), the OS
+    // caches the file in page cache so the disk hit is free, and it
+    // saves us from a stale cached copy after `npm run build` swaps
+    // the content-hashed asset filenames out from under a long-running
+    // server. Production-fine; we serve at most one of these per
+    // navigation.
+    let index_html_path = Arc::new(web_dist.join("index.html"));
+    app.nest_service("/assets", ServeDir::new(web_dist.join("assets")))
         .fallback(move |uri: axum::http::Uri| {
             let path = index_html_path.clone();
             async move {
@@ -399,28 +472,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             }
         })
-        .layer(TraceLayer::new_for_http());
-
-    let port = settings.ports.nucleus_dashboard;
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    tracing::info!(
-        "nucleus-dashboard listening on http://{} (serving SPA from {:?})",
-        addr,
-        web_dist
-    );
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let tcp = axum::serve(listener, app.clone().into_make_service_with_connect_info::<SocketAddr>());
-    let Some(path) = proxy_socket else {
-        tcp.await?;
-        return Ok(());
-    };
-    let unix = bind_proxy_socket(&path)?;
-    tracing::info!("nucleus-dashboard: broker routes on the proxy socket {}", path.display());
-    // The socket's peer credentials reach the broker routes' check.
-    let proxy = axum::serve(unix, app.into_make_service_with_connect_info::<handlers::broker::ProxyPeer>());
-    tokio::try_join!(async { tcp.await }, async { proxy.await })?;
-    Ok(())
+        .layer(TraceLayer::new_for_http())
 }
 
 /// The tailnet proxy's uids (`NUCLEUS_DASHBOARD_PROXY_UIDS`, comma-separated;
@@ -576,4 +628,39 @@ fn spawn_daily_compaction(state: Arc<handlers::chat::ChatState>) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod logins_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// The logins dashboard mounts the health route, the broker routes and
+    /// the page, and no other surface.
+    #[tokio::test]
+    async fn the_logins_dashboard_serves_only_its_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<!doctype html>logins").unwrap();
+        let app = logins_router(Default::default(), dir.path().join("no-broker.sock"), vec![0], dir.path());
+        let get = |path: &str| {
+            let app = app.clone();
+            let path = path.to_string();
+            async move {
+                let r = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                let status = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        assert_eq!(get("/api/health").await.0, axum::http::StatusCode::OK);
+        let (status, body) = get("/logins?step=x").await;
+        assert_eq!((status, body.as_str()), (axum::http::StatusCode::OK, "<!doctype html>logins"));
+        for path in ["/chat/api/sessions", "/work/api/items", "/approvals/api/requests", "/vault/api/recent", "/needs-you/api/list", "/skills/api/list"] {
+            let (status, body) = get(path).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
+            assert!(body.contains("no such API route"), "{path}: {body}");
+        }
+        let (status, body) = get("/broker/api/state").await;
+        assert!(!body.contains("no such API route"), "the broker routes are mounted: {status} {body}");
+    }
 }

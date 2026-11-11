@@ -156,10 +156,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 // the step in the dashboard's live login view and the login
                 // continues from there.
                 record_operator_step(true).await;
-                let link = std::env::var("NUCLEUS_PUBLIC_URL")
-                    .ok()
-                    .map(|u| u.trim().trim_end_matches('/').to_string())
-                    .filter(|u| !u.is_empty())
+                // The live view is served by the logins dashboard (its own
+                // OS user, `NUCLEUS_LOGINS_PUBLIC_URL`); without it, the
+                // workspace dashboard's logins page.
+                let base = |var: &str| {
+                    std::env::var(var).ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty())
+                };
+                let link = base("NUCLEUS_LOGINS_PUBLIC_URL")
+                    .or_else(|| base("NUCLEUS_PUBLIC_URL"))
                     .map(|u| format!(" ({u}/logins?step={step})"))
                     .unwrap_or_default();
                 eprintln!(

@@ -131,6 +131,50 @@ async fn require_terminal(what: &str) -> Result<()> {
 
 /// The operator: his terminal (see [`require_terminal`]) and a TOTP code
 /// typed on it, checked with the shared replay and lockout state.
+/// The workspace of the TOTP commands: `NUCLEUS_WORKSPACE_ROOT` (after
+/// reading `.env` in the current folder), an absolute folder.
+fn totp_workspace() -> Result<std::path::PathBuf> {
+    let _ = dotenvy::dotenv();
+    let ws = std::env::var_os("NUCLEUS_WORKSPACE_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .context("NUCLEUS_WORKSPACE_ROOT is not set")?;
+    if !ws.is_absolute() || !ws.is_dir() {
+        bail!("NUCLEUS_WORKSPACE_ROOT must be an absolute folder, got {}", ws.display());
+    }
+    Ok(ws)
+}
+
+/// `totp-setup` and `totp-unlock`, from `[approvals]` only.
+async fn totp_command(cmd: Cmd, ws: &Path, cfg: &crate::config::ApprovalsConfig) -> Result<()> {
+    match cmd {
+        Cmd::TotpSetup { force } => {
+            let path = approvals::totp::expand(&cfg.dashboard.totp_secret_file);
+            if force && path.exists() {
+                // Replacing the secret needs a code from the current one.
+                require_operator(ws, cfg, "approvals totp-setup --force").await?;
+            } else {
+                require_terminal("approvals totp-setup").await?;
+            }
+            if path.starts_with(ws) {
+                bail!("the TOTP secret file must be outside the workspace ({})", path.display());
+            }
+            let secret = approvals::totp::write_new_secret(&path, force)?;
+            println!("TOTP secret written to {} (mode 600).", path.display());
+            println!("Add it to an authenticator app with this URI, then set [approvals.dashboard] confirmation = \"totp\":");
+            println!("{}", approvals::totp::otpauth_uri(&secret));
+            Ok(())
+        }
+        Cmd::TotpUnlock => {
+            require_terminal("approvals totp-unlock").await?;
+            approvals::totp::clear_lock(&approvals::totp::expand(&cfg.dashboard.totp_secret_file))?;
+            println!("code checks are unlocked");
+            Ok(())
+        }
+        _ => unreachable!("only the TOTP commands"),
+    }
+}
+
 async fn require_operator(ws: &Path, cfg: &crate::config::ApprovalsConfig, what: &str) -> Result<()> {
     require_terminal(what).await?;
     let path = approvals::totp::expand(&cfg.dashboard.totp_secret_file);
@@ -177,6 +221,13 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Cmd::Seal = cli.cmd {
         approvals::seal::read_workspace_values();
     }
+    // The TOTP commands need only `[approvals]`. They also run for the
+    // ADR-045 logins dashboard, whose nucleus.toml holds nothing else.
+    if matches!(cli.cmd, Cmd::TotpSetup { .. } | Cmd::TotpUnlock) {
+        let ws = totp_workspace()?;
+        let cfg = crate::config::load_approvals_strict(&ws)?;
+        return totp_command(cli.cmd, &ws, &cfg).await;
+    }
     let settings = Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let cfg = &settings.approvals;
@@ -201,12 +252,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("From now on these values come from the seal; edits of nucleus.toml and .env change them only after another `nucleus approvals seal`.");
             Ok(())
         }
-        Cmd::TotpUnlock => {
-            require_terminal("approvals totp-unlock").await?;
-            approvals::totp::clear_lock(&approvals::totp::expand(&cfg.dashboard.totp_secret_file))?;
-            println!("code checks are unlocked");
-            Ok(())
-        }
+        Cmd::TotpSetup { .. } | Cmd::TotpUnlock => unreachable!(),
         Cmd::Request { kind } => {
             if kind != ActionKind::Delete.as_str() {
                 bail!("only --kind delete is decided through this command; other kinds are resolved by the hook itself");
@@ -323,23 +369,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             for e in r.errors {
                 eprintln!("error: {e}");
             }
-            Ok(())
-        }
-        Cmd::TotpSetup { force } => {
-            let path = approvals::totp::expand(&cfg.dashboard.totp_secret_file);
-            if force && path.exists() {
-                // Replacing the secret needs a code from the current one.
-                require_operator(&ws, cfg, "approvals totp-setup --force").await?;
-            } else {
-                require_terminal("approvals totp-setup").await?;
-            }
-            if path.starts_with(&ws) {
-                bail!("the TOTP secret file must be outside the workspace ({})", path.display());
-            }
-            let secret = approvals::totp::write_new_secret(&path, force)?;
-            println!("TOTP secret written to {} (mode 600).", path.display());
-            println!("Add it to an authenticator app with this URI, then set [approvals.dashboard] confirmation = \"totp\":");
-            println!("{}", approvals::totp::otpauth_uri(&secret));
             Ok(())
         }
         Cmd::Epoch { cmd } => match cmd {

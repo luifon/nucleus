@@ -12,6 +12,9 @@
 #   NUCLEUS_LAUNCHD_PREFIX (default dev.nucleus)
 #   NUCLEUS_EXTRA_TAILNET_SERVICES — extra host=port services to front on the
 #     tailnet, same perimeter as nucleus (comma/space/newline separated)
+#   NUCLEUS_LOGINS_PUBLIC_URL — the ADR-045 logins dashboard's URL; its site
+#     proxies to NUCLEUS_LOGINS_DASHBOARD_SOCKET (default
+#     /var/db/nucleus-logins-dashboard/run/proxy.sock)
 #
 # Output (both gitignored):
 #   tools/caddy/Caddyfile
@@ -73,6 +76,31 @@ $host {
 BLOCK
   echo "  + extra tailnet service $host -> localhost:$port"
 done
+
+# Optional ADR-045 logins dashboard (the dashboard of its own OS user,
+# tools/broker/deploy-logins-dashboard.sh): its own hostname, proxied to its
+# Unix socket. No trusted_proxies, so Caddy writes X-Forwarded-For itself;
+# the dashboard reads the client from it and accepts only another device.
+LOGINS_HOSTNAME="$(host_from_url "${NUCLEUS_LOGINS_PUBLIC_URL:-}")"
+if [ -n "$LOGINS_HOSTNAME" ]; then
+  LOGINS_SOCKET="${NUCLEUS_LOGINS_DASHBOARD_SOCKET:-/var/db/nucleus-logins-dashboard/run/proxy.sock}"
+  case "$LOGINS_SOCKET" in
+    /*) ;;
+    *) echo "NUCLEUS_LOGINS_DASHBOARD_SOCKET must be an absolute path" >&2; exit 1 ;;
+  esac
+  cat >> "$SCRIPT_DIR/Caddyfile" <<BLOCK
+
+$LOGINS_HOSTNAME {
+	bind $TAILNET_IP
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+	reverse_proxy unix/$LOGINS_SOCKET
+}
+BLOCK
+  echo "  + logins dashboard $LOGINS_HOSTNAME -> unix/$LOGINS_SOCKET"
+fi
 
 # LaunchDaemon plist (carries the token in its EnvironmentVariables; lands in
 # a gitignored file + /Library/LaunchDaemons, never the repo).

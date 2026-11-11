@@ -1,0 +1,17 @@
+# nucleus.toml of the ADR-045 logins dashboard (the dashboard of its own OS
+# user). Rendered by tools/broker/deploy-logins-dashboard.sh into
+# __CONFIG_DIR__/nucleus.toml, owned by root and readable by everyone: the
+# dashboard user reads it and cannot change it. This dashboard serves only
+# the logins page and the broker routes; every other setting keeps its
+# default.
+
+[approvals.dashboard]
+# ADR-040 §6 confirmation with this dashboard's own TOTP secret, written by
+# `nucleus approvals totp-setup` run as the dashboard user (the deploy
+# script's `totp` step). It is a separate authenticator entry from the
+# workspace dashboard's: the workspace user can read that one's secret.
+confirmation = "totp"
+totp_secret_file = "__STATE_DIR__/totp/operator-totp"
+unlock_minutes = 15
+# Served over HTTPS by the tailnet proxy.
+secure_cookie = true

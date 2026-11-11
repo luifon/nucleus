@@ -835,9 +835,9 @@ ancestry without an agent stay as further layers.
 **How to switch.**
 
 - *Live view and lock from the dashboard user* (unlock still in a
-  terminal): create the dashboard's OS user, add `[dashboard]` with its
-  uid, run that dashboard as described under "OS user setup", and restart
-  the broker (it reads the allowlist at start).
+  terminal): deploy the logins dashboard (`tools/broker/deploy-logins-dashboard.sh`,
+  "Logins dashboard deployment" below), add the `[dashboard]` section it
+  prints, and restart the broker (it reads the allowlist at start).
 - *Unlock from that dashboard as well*: add `unlock = true` to
   `[dashboard]`. Only that dashboard (its own OS user, its own protected
   page directory, hardened, reached from another device) then shows the
@@ -1135,27 +1135,11 @@ sudo install -o root -g wheel -m 0755 target/release/nucleus /usr/local/libexec/
 - The broker runs as a `LaunchDaemon` with `UserName` `_nucleus-broker`,
   `--socket-mode 660`, and the Rule 5 environment (`PATH`).
 - The live view, the dashboard lock and the optional dashboard unlock
-  (Part 7) need a **fifth** OS user, the logins dashboard (for example
-  `_nucleus-dashboard`, created like `_nucleus-broker` and added to
-  `_nucleus-broker-clients`), and `[dashboard]` with its uid. That
-  dashboard runs as a `LaunchDaemon` (root-owned plist, `UserName` the
-  dashboard user; a systemd unit with `User=` on Linux), not as a
-  LaunchAgent of the workspace user, which could edit it. It runs the
-  root-owned copy (`/usr/local/libexec/nucleus/nucleus dashboard`) with
-  `NUCLEUS_DASHBOARD_PROXY_SOCKET` (for example
-  `/var/run/nucleus-dashboard/proxy.sock`, in a directory of that user),
-  `NUCLEUS_DASHBOARD_WEB_DIST` pointing to a root-owned copy of `web/dist`
-  (`sudo install -d -o root -g wheel -m 0755 …` and copy the built files),
-  its own workspace settings, and its own ADR-040 §6 TOTP secret in its own
-  home (the workspace user can read the workspace dashboard's secret, ADR-040
-  §7, so that cookie is not a separate layer there). It still listens on a
-  loopback TCP port of its own (its settings' `[ports] nucleus_dashboard`),
-  but the broker routes are served only on the socket. The tailnet proxy gives it its own site, for example
-  `reverse_proxy unix//var/run/nucleus-dashboard/proxy.sock`, without
-  `trusted_proxies` (so the proxy writes `X-Forwarded-For` itself). The
-  workspace user's dashboard (`tools/launchd/nucleus-dashboard.plist.example`,
-  `target/release/nucleus`) stays as it is and never becomes a broker
-  dashboard (review L4).
+  (Part 7) need a **fifth** OS user, the logins dashboard, and `[dashboard]`
+  with its uid. `tools/broker/deploy-logins-dashboard.sh` deploys it ("Logins
+  dashboard deployment" below). The workspace user's dashboard
+  (`tools/launchd/nucleus-dashboard.plist.example`, `target/release/nucleus`)
+  stays as it is and never becomes a broker dashboard (review L4).
 - A value consumer is a root-owned copy too (ADR-028 §2), run by a
   `LaunchDaemon` as its `consumer_uid` (`UserName`, or root). The workspace
   user cannot start or inject into it. Sign it with the hardened runtime
@@ -1169,6 +1153,85 @@ Linux (homelab): the same with `groupadd`/`useradd --system --shell
 `/proc/<pid>/exe` of other users' processes. Without that capability every
 chain reads as incomplete and `unlock`, `lock` and `value` are refused. The
 operator unlocks from an SSH session of the operator's own account.
+
+## Logins dashboard deployment
+
+The dashboard of its own OS user (Part 7) is deployed by
+`tools/broker/deploy-logins-dashboard.sh` with the templates next to it
+(`tools/broker/README.md`). The script is a dry run unless `--apply` (which
+needs root); `--render DIR` writes the rendered files only. It never edits
+the broker's allowlist or the proxy's configuration: it prints both.
+
+**Logins mode of the dashboard.** With `NUCLEUS_DASHBOARD_PROXY_SOCKET`
+set, `nucleus dashboard` runs `run_logins` and nothing else:
+
+- it hardens itself (`broker::harden`), requires
+  `NUCLEUS_DASHBOARD_WEB_DIST` (no default) and refuses to start unless that
+  directory, every file in it and every directory above it belong to root or
+  to its own user and are not writable by group or others;
+- it reads only `[approvals]` from `$NUCLEUS_WORKSPACE_ROOT/nucleus.toml`,
+  strictly (`config::load_approvals_strict`: an unreadable or invalid file is
+  an error, the seal overlay applies), and refuses to start unless
+  `[approvals.dashboard] confirmation = "totp"`. The full settings (Discord,
+  Claude, the vault, …) are not loaded and need not exist;
+- it mounts only `/api/health`, `/broker/api/*` and the page
+  (`logins_router`): no chat session, work interpreter, skills, vault or
+  database surface;
+- it listens only on the proxy socket (mode 0600), not on a TCP port;
+- a failed unlock opens no item and queues no alert from this process, and a
+  code lockout queues no notice: this user cannot write the workspace's
+  databases. The workspace's minute tick reads the broker's
+  `failed_in_episode` and opens the item and the alert within a minute.
+
+`nucleus approvals totp-setup` and `totp-unlock` read only `[approvals]`
+too (`NUCLEUS_WORKSPACE_ROOT`, strict read), so they run for the logins
+dashboard's configuration. `nucleus broker login` prints the step link with
+`NUCLEUS_LOGINS_PUBLIC_URL` when it is set, else `NUCLEUS_PUBLIC_URL`.
+
+**What the script does** (steps `check user dirs web config totp daemon
+caddy allowlist`, and `uninstall` when named):
+
+| Step | macOS | Linux |
+|---|---|---|
+| check (read-only) | the root-owned binary and every directory above it; the built page; the parent of the page copy; the broker clients group; the user is not root or the caller | same |
+| user (skipped when it exists) | `dscl` group and user (`--uid`, `--gid` required and checked free), shell `/usr/bin/false`, hidden, home = the state folder, added to `_nucleus-broker-clients` | `groupadd --system`, `useradd --system` with the clients group, `nologin` |
+| dirs | `/etc/nucleus-logins-dashboard` root 0755; `/var/db/nucleus-logins-dashboard` and its `run/`, `totp/`, `tier2/` owned by the user, 0700 | state under `/var/lib/…` |
+| web | a root-owned copy of `nucleus-dashboard/web/dist` at `/usr/local/share/nucleus/logins-dashboard-web` (copied beside it, then renamed into place) | same |
+| config | `nucleus.toml` from `logins-dashboard.toml.example`: `confirmation = "totp"`, the secret at `<state>/totp/operator-totp`, `secure_cookie = true`; root 0644 | same |
+| totp (skipped when the secret exists) | `nucleus approvals totp-setup` as the user, in the configuration folder; prints the URI for a new authenticator entry | same |
+| daemon | `logins-dashboard.plist.example` → `/Library/LaunchDaemons/<prefix>.nucleus-logins-dashboard.plist` (root 0644, `UserName`, `InitGroups`, umask 077, `KeepAlive`), `plutil -lint`, `launchctl bootstrap system` | `logins-dashboard.service.example` → `/etc/systemd/system/` (`User=`, `SupplementaryGroups=` the clients group, `LimitCORE=0`, `NoNewPrivileges`), `systemctl enable --now` |
+| caddy (printed) | the site: `reverse_proxy unix/<state>/run/proxy.sock`, no `trusted_proxies`; `tools/caddy/install.sh` writes it when `NUCLEUS_LOGINS_PUBLIC_URL` is set | the socket path from `NUCLEUS_LOGINS_DASHBOARD_SOCKET` |
+| allowlist (printed) | `[dashboard] uid`, `executable`, `# unlock = true` | same |
+
+The socket is in the state folder, not under `/var/run`, which macOS clears
+at boot and a non-root job cannot recreate. The daemon's environment sets
+`HOME` to the state folder, `NUCLEUS_WORKSPACE_ROOT` to the configuration
+folder, `NUCLEUS_DASHBOARD_PROXY_UIDS` (`--proxy-uids`, default `0`) and
+`NUCLEUS_BROKER_SOCKET`. With `--apply` the check step runs first and any
+problem stops the script before a change. Every value that reaches a command
+or a file is checked first (names, absolute paths without spaces, quotes or
+`..`, numeric ids, the label prefix).
+
+**Verified on this Mac (nothing installed):** the dry run and `--render`
+(also under `/bin/bash` 3.2), `plutil -lint` of the rendered plist, and the
+logins mode itself: the debug binary started as the operator's own user
+with a scratch configuration (`[approvals]` only), a scratch page and a
+scratch socket served `/api/health`, the page and `/broker/api/state`,
+answered `no such API route` for `/chat/api/…`, listened on no TCP port,
+created the socket with mode 0600, and refused `POST /broker/api/lock` with
+`not_through_proxy` (the peer uid was not the proxy's).
+
+**Not verified:** a real `--apply` (user creation, the LaunchDaemon, Caddy
+on the socket, the broker accepting the uid), and the `totp` step through
+`sudo` (`approvals totp-setup` requires a terminal origin; this was not run
+from a session).
+
+Tests: `nucleus-dashboard` `logins_tests::the_logins_dashboard_serves_only_its_routes`,
+`config::approvals_strict_tests::*` (the strict read; the template reads as
+`totp`), `tools/tests/test-deploy-logins-dashboard.sh` (6 cases: render on
+both platforms with no placeholder left and the plist linted, the dry run
+prints the plan and creates nothing, one step, `--apply` needs root, unsafe
+values refused).
 
 ## Residuals
 
@@ -1318,6 +1381,6 @@ operator's OS user, live view only from a dashboard of its own OS user
 | L1 MAX_STEPS race | count and insert under one lock | — |
 | L2 "done" without moving on | the held URL must change too; a logo or "cancel" click is **not** covered | covered indirectly (`input_stops_when_the_page_leaves_the_held_login_page`: a field-less moment on the held page does not end it) |
 | L3 browser saves the master password | text field drawn as dots | — (browser) |
-| L4 plist template | documented: the workspace dashboard's template stays; the logins dashboard is a separate LaunchDaemon (no template yet) | — |
+| L4 plist template | the workspace dashboard's template stays; the logins dashboard is a separate LaunchDaemon with its own template (`tools/broker/logins-dashboard.plist.example`, deployed by `tools/broker/deploy-logins-dashboard.sh`) | `tools/tests/test-deploy-logins-dashboard.sh` |
 | L5 coordinates before the first frame | bounded by the live viewport | — |
 | Tests that did not test their claim | the session-peer test replaced by tests of the production proxy check and the real socket wiring; the dashboard positive caller is now a separate uid; lock and navigation checked for immediate refusal | as above |
