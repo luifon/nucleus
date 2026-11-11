@@ -12,4 +12,8 @@ github: string | null, root_commit: string | null, output: RepoOutput,
 /**
  * Names of related profiles.
  */
-related: Array<string>, };
+related: Array<string>,
+/**
+ * A checkout on this machine, for the knowledge reviews.
+ */
+checkout: string | null, };

@@ -16,6 +16,8 @@
 
 pub mod private_git;
 pub mod profiles;
+pub mod knowledge_review;
+pub mod refs;
 pub mod repo_key;
 pub mod worklog;
 

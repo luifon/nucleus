@@ -29,7 +29,9 @@
 //! Losing this file loses the pending suggestions and makes the next sweep
 //! review every session again. It is not rebuilt from anything.
 
+pub mod auto;
 pub mod candidates;
+pub mod knowledge;
 pub mod ledger;
 pub mod skill_text;
 pub mod suggestions;
@@ -173,6 +175,102 @@ crate::migrate::Migration {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS candidate_evidence_part
             ON candidate_evidence(candidate_id, session_id, from_pos, to_pos)",
+    ),
+},
+// ADR-042 §4: knowledge suggestions for agent profiles, with the same
+// lifecycle as skill suggestions, and the record of each knowledge review
+// (first draft, size review, learning from the work log).
+crate::migrate::Migration {
+    version: 6,
+    name: "adr042-knowledge-suggestions",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS knowledge_suggestions (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile       TEXT NOT NULL,
+            kind          TEXT NOT NULL CHECK (kind IN ('first','change','prune')),
+            draft         TEXT NOT NULL,
+            rationale     TEXT NOT NULL,
+            base_hash     TEXT NOT NULL,
+            origin        TEXT NOT NULL
+                          CHECK (origin IN ('manual','session','worklog','learner','first-draft','size-review')),
+            status        TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending','accepted','rejected','superseded')),
+            reject_reason TEXT,
+            superseded_by INTEGER REFERENCES knowledge_suggestions(id),
+            edited        INTEGER NOT NULL DEFAULT 0,
+            decided_by    TEXT CHECK (decided_by IN ('operator','auto')),
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL,
+            decided_at    TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS knowledge_one_pending ON knowledge_suggestions(profile) WHERE status = 'pending';
+        CREATE TABLE IF NOT EXISTS knowledge_evidence (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            suggestion_id INTEGER NOT NULL REFERENCES knowledge_suggestions(id),
+            source        TEXT NOT NULL CHECK (source IN ('worklog','transcript','repository','manual','size-check')),
+            ref           TEXT,
+            note          TEXT NOT NULL DEFAULT '',
+            quotes        TEXT NOT NULL DEFAULT '[]',
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS knowledge_evidence_suggestion ON knowledge_evidence(suggestion_id);
+        CREATE TABLE IF NOT EXISTS knowledge_reviews (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile    TEXT NOT NULL,
+            pass       TEXT NOT NULL CHECK (pass IN ('first-draft','size-review','worklog')),
+            outcome    TEXT NOT NULL,
+            suggestion_id INTEGER,
+            cursor     TEXT,
+            detail     TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS knowledge_reviews_profile ON knowledge_reviews(profile, pass)",
+    ),
+},
+// ADR-042 §6: automatic mode per target (a skill or a profile's knowledge)
+// and the record of every automatic edit, with the text it replaced so a
+// revert can restore it.
+crate::migrate::Migration {
+    version: 7,
+    name: "adr042-automatic-edits",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS auto_targets (
+            target_kind TEXT NOT NULL CHECK (target_kind IN ('skill','knowledge')),
+            name        TEXT NOT NULL,
+            mode        TEXT NOT NULL DEFAULT 'off' CHECK (mode IN ('off','proposed','on')),
+            streak      INTEGER NOT NULL DEFAULT 0,
+            updated_at  TEXT NOT NULL,
+            PRIMARY KEY (target_kind, name)
+        );
+        CREATE TABLE IF NOT EXISTS auto_edits (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_kind   TEXT NOT NULL CHECK (target_kind IN ('skill','knowledge')),
+            name          TEXT NOT NULL,
+            suggestion_id INTEGER NOT NULL,
+            path          TEXT NOT NULL,
+            previous_text TEXT,
+            new_text      TEXT NOT NULL,
+            commit_sha    TEXT,
+            reviewer      TEXT NOT NULL,
+            review_json   TEXT NOT NULL,
+            local_day     TEXT NOT NULL,
+            applied_at    TEXT NOT NULL,
+            reverted_at   TEXT,
+            revert_commit TEXT,
+            digest_sent_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS auto_edits_target_day ON auto_edits(target_kind, name, local_day);
+        CREATE TABLE IF NOT EXISTS auto_reviews (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_kind   TEXT NOT NULL CHECK (target_kind IN ('skill','knowledge')),
+            suggestion_id INTEGER NOT NULL,
+            reviewer      TEXT NOT NULL,
+            verdict       TEXT NOT NULL,
+            outcome       TEXT NOT NULL,
+            detail        TEXT,
+            created_at    TEXT NOT NULL
+        )",
     ),
 }];
 

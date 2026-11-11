@@ -120,7 +120,7 @@ pub fn append(workspace_root: &Path, profile: &Profile, mut entry: WorkLogEntry)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests_support {
     use super::*;
     use crate::agents::profiles::{EngineerRepo, ProfileKind, ProfileSource, RepoOutput};
 
@@ -133,9 +133,15 @@ mod tests {
             description: None,
             skills: vec![],
             permission: None,
-            engineer: Some(EngineerRepo { github: Some("acme/widget".into()), root_commit: None, output: RepoOutput::Off, related: vec![] }),
+            engineer: Some(EngineerRepo { github: Some("acme/widget".into()), root_commit: None, output: RepoOutput::Off, related: vec![], checkout: None }),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::tests_support::engineer;
 
     fn entry(item: i64, result: &str) -> WorkLogEntry {
         WorkLogEntry {

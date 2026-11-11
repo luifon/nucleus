@@ -88,6 +88,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if caller.role != Role::Operator || caller.inbound_hop > 0 {
                 bail!("only the operator may add an engineer (caller: {:?})", caller.role);
             }
+            let checkout_path = match &checkout {
+                Some(d) => Some(d.canonicalize().with_context(|| format!("{} is not a directory", d.display()))?.to_string_lossy().into_owned()),
+                None => None,
+            };
             let root_commit = match checkout {
                 Some(dir) => {
                     let keys = repo_key::resolve(&dir).await?;
@@ -111,6 +115,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                         OutputArg::Local => profiles::RepoOutput::Local,
                     },
                     root_commit,
+                    checkout: checkout_path,
                 },
             )?;
             println!("added engineer `{}` (agent label {})", p.name, p.agent_label);

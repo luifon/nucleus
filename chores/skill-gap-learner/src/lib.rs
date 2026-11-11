@@ -667,6 +667,14 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         }
     };
 
+    // 6. ADR-042 knowledge reviews of every engineer and area profile:
+    // the work-log review when there are new results, the size review when
+    // it is due. Each files at most one knowledge suggestion; none writes a
+    // knowledge file.
+    if cfg.enabled {
+        knowledge_reviews(workspace_root, settings, &mut run).await;
+    }
+
     // One notice for the whole run.
     notify_suggestions(workspace_root, settings, &run.filed).await;
 
@@ -690,6 +698,30 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     match run.error {
         Some(e) => bail!("skill-gap-learner: {e}"),
         None => Ok(()),
+    }
+}
+
+async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut Nightly) {
+    let registry = match nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)) {
+        Ok(r) => r,
+        Err(e) => {
+            run.fail(format!("knowledge reviews: loading the agent profiles failed: {e:#}"));
+            return;
+        }
+    };
+    let pool = match skill_learner::open(workspace_root).await {
+        Ok(p) => p,
+        Err(e) => {
+            run.fail(format!("knowledge reviews: opening the store failed: {e:#}"));
+            return;
+        }
+    };
+    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone() };
+    let lines =
+        nucleus_core::agents::knowledge_review::run_due(workspace_root, &pool, &settings.agents, &registry.profiles, &model).await;
+    for line in lines {
+        tracing::info!("learn: {line}");
+        run.lines.push(line);
     }
 }
 

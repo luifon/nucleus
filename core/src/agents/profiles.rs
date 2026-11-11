@@ -171,6 +171,10 @@ struct EngineerEntry {
     skills: Vec<String>,
     #[serde(default)]
     description: Option<String>,
+    /// A checkout of the repository on this machine (absolute; `~/` is
+    /// expanded): the knowledge reviews read it.
+    #[serde(default)]
+    checkout: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,6 +199,8 @@ pub struct EngineerRepo {
     pub output: RepoOutput,
     /// Names of related profiles.
     pub related: Vec<String>,
+    /// A checkout on this machine, for the knowledge reviews.
+    pub checkout: Option<String>,
 }
 
 /// One agent profile.
@@ -403,7 +409,13 @@ fn build(registry: &Registry, private: Option<PrivateRegistry>, pipeline_repos: 
             description: e.description,
             skills: e.skills,
             permission: None,
-            engineer: Some(EngineerRepo { github, root_commit, output: e.output, related: e.related }),
+            engineer: Some(EngineerRepo {
+                github,
+                root_commit,
+                output: e.output,
+                related: e.related,
+                checkout: e.checkout.map(|c| crate::config::expand_home(&c).to_string_lossy().into_owned()),
+            }),
         });
     }
     for a in private.area {
@@ -442,7 +454,7 @@ fn build(registry: &Registry, private: Option<PrivateRegistry>, pipeline_repos: 
             description: None,
             skills: vec![],
             permission: None,
-            engineer: Some(EngineerRepo { github: Some(g), root_commit: None, output: RepoOutput::Off, related: vec![] }),
+            engineer: Some(EngineerRepo { github: Some(g), root_commit: None, output: RepoOutput::Off, related: vec![], checkout: None }),
         });
     }
     for p in &out {
@@ -592,6 +604,8 @@ pub struct NewEngineer {
     pub name: Option<String>,
     pub output: RepoOutput,
     pub root_commit: Option<String>,
+    /// A checkout on this machine (stored in the private registry).
+    pub checkout: Option<String>,
 }
 
 /// Add an engineer entry to the private registry and commit it in
@@ -627,6 +641,9 @@ pub fn add_engineer(
     let mut block = format!("\n[[engineer]]\nname = {}\ngithub = {}\noutput = {}\n", toml_str(&name), toml_str(&github), toml_str(new.output.as_str()));
     if let Some(r) = &new.root_commit {
         block.push_str(&format!("root_commit = {}\n", toml_str(r)));
+    }
+    if let Some(c) = &new.checkout {
+        block.push_str(&format!("checkout = {}\n", toml_str(c)));
     }
     let text = format!("{}{block}", if old.is_empty() || old.ends_with('\n') { old.clone() } else { format!("{old}\n") });
     let profiles = build(registry, Some(parse_registry(&text)?), pipeline_repos)?;
@@ -809,16 +826,16 @@ description = "an area"
         let d = tempfile::tempdir().unwrap();
         super::super::private_git::init_for_test(&crate::skills::private_dir(d.path()));
         let reg = venue_registry();
-        let p = add_engineer(d.path(), &reg, &[], &NewEngineer { github: "acme/widget".into(), name: None, output: RepoOutput::Off, root_commit: None }).unwrap();
+        let p = add_engineer(d.path(), &reg, &[], &NewEngineer { github: "acme/widget".into(), name: None, output: RepoOutput::Off, root_commit: None, checkout: None }).unwrap();
         assert_eq!(p.name, "widget");
         assert_eq!(p.source, ProfileSource::Registry);
         let all = load(d.path(), &reg, &[]).unwrap();
         assert!(all.iter().any(|x| x.name == "widget"));
         let committed = super::super::private_git::head_text(&crate::skills::private_dir(d.path()), "agents/registry.toml").unwrap();
         assert!(committed.unwrap().contains("acme/widget"));
-        assert!(add_engineer(d.path(), &reg, &[], &NewEngineer { github: "acme/widget".into(), name: Some("w2".into()), output: RepoOutput::Off, root_commit: None }).is_err());
+        assert!(add_engineer(d.path(), &reg, &[], &NewEngineer { github: "acme/widget".into(), name: Some("w2".into()), output: RepoOutput::Off, root_commit: None, checkout: None }).is_err());
         // A pipeline repository's implicit engineer keeps its name when added.
-        let p = add_engineer(d.path(), &reg, &["acme/gizmo-app".into()], &NewEngineer { github: "acme/gizmo-app".into(), name: None, output: RepoOutput::DraftPr, root_commit: None }).unwrap();
+        let p = add_engineer(d.path(), &reg, &["acme/gizmo-app".into()], &NewEngineer { github: "acme/gizmo-app".into(), name: None, output: RepoOutput::DraftPr, root_commit: None, checkout: None }).unwrap();
         assert_eq!(p.name, "gizmo-app");
         assert_eq!(p.source, ProfileSource::Registry);
     }
