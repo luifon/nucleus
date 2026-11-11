@@ -16,8 +16,11 @@
 
 pub mod private_git;
 pub mod profiles;
+pub mod profile_task;
 pub mod knowledge_review;
 pub mod refs;
+pub mod repo_output;
+pub mod repo_sessions;
 pub mod repo_key;
 pub mod session_hook;
 pub mod track_record;

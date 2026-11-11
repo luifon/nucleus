@@ -78,6 +78,8 @@ pub struct Ctx {
     /// `[approvals]` (ADR-040): open approval requests join the list of
     /// pending decisions the operator's DM messages are read with.
     pub approvals: crate::config::ApprovalsConfig,
+    /// `[agents]` (ADR-042): the limits of the engineers' repository output.
+    pub agents: crate::config::AgentsConfig,
 }
 
 impl Ctx {
@@ -112,6 +114,7 @@ impl Ctx {
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
             approvals: settings.approvals.clone(),
+            agents: settings.agents.clone(),
         })
     }
 }
@@ -219,6 +222,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = admit_events(ctx, &mut r).await {
             r.errors.push(format!("admitting events: {e:#}"));
         }
+        if let Err(e) = poll_reverts(ctx, &mut r).await {
+            r.errors.push(format!("looking for reverted pull requests: {e:#}"));
+        }
+        engineer_outputs(ctx, force_poll, &mut r).await;
     }
     if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
         if let Err(e) = ingest_whatsapp(ctx).await {
@@ -3291,6 +3298,83 @@ async fn step_in_review(ctx: &Ctx, item: &Item) -> Result<()> {
         note(ctx, item.id, &fill_vars(text, &vars), None).await?;
     }
     Ok(())
+}
+
+/// Merged items of the last [`NOT_MERGED_WATCH_DAYS`] days: once per poll
+/// interval each, look for a merged pull request that reverts the item's
+/// pull request ([`github::find_revert`]) and record it in the item's meta
+/// (`revert:<id>`, the reverting pull request's URL). The agents' track
+/// record counts these (ADR-042 §8). A failed read is retried later; it
+/// never changes the item.
+async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
+    let interval = ctx.cfg.github.poll_interval_secs.max(30) as i64;
+    for id in store::merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await? {
+        let key = format!("revertpoll:{id}");
+        if let Some(t) = store::meta(&ctx.db, &key).await? {
+            if chrono::DateTime::parse_from_rfc3339(&t)
+                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < interval)
+            {
+                continue;
+            }
+        }
+        store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
+        let item = store::item(&ctx.db, id).await?;
+        let (Some(url), Some(branch)) = (item.pr_url.as_deref(), item.branch.as_deref()) else { continue };
+        let Ok(number) = pr_number(url).parse::<u64>() else { continue };
+        match github::find_revert(&*ctx.gh, &item.repo, number, branch).await {
+            Ok(Some(revert)) => {
+                store::set_meta(&ctx.db, &format!("revert:{id}"), &revert).await?;
+                tracing::info!(item = id, revert, "work: the merged pull request was reverted");
+                r.steps.push(format!("#{id}: reverted by {revert}"));
+            }
+            Ok(None) => {}
+            Err(e) => r.errors.push(format!("#{id} revert lookup: {e:#}")),
+        }
+    }
+    Ok(())
+}
+
+/// The engineers' repository output (ADR-042 §3.4), at most once per
+/// `[agents] output_check_secs` (every tick with `--force`): each engineer
+/// whose accepted knowledge changed gets its draft pull request or its
+/// `CLAUDE.local.md` ([`super::engineer_pr::run_all`]).
+async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
+    let key = "engineer-output:last";
+    if !force {
+        if let Ok(Some(t)) = store::meta(&ctx.db, key).await {
+            if chrono::DateTime::parse_from_rfc3339(&t)
+                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < ctx.agents.output_check_secs as i64)
+            {
+                return;
+            }
+        }
+    }
+    let _ = store::set_meta(&ctx.db, key, &crate::timestamp::now()).await;
+    let profiles = match agent_profiles(ctx) {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            return;
+        }
+    };
+    if !profiles.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) {
+        return;
+    }
+    let pool = match crate::skill_learner::open(&ctx.ws).await {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            return;
+        }
+    };
+    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None).await {
+        if line.contains(": failed (") || line.contains(": blocked (") {
+            r.errors.push(format!("engineer output {line}"));
+        } else if !line.ends_with(": unchanged") {
+            r.steps.push(format!("engineer output {line}"));
+        }
+    }
+    pool.close().await;
 }
 
 /// How long the review poll keeps reading a pull request closed without a

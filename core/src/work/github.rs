@@ -551,6 +551,44 @@ pub async fn pr_state(gh: &dyn GhRunner, repo: &str, url: &str, branch: &str, au
     })
 }
 
+/// A merged pull request of `repo` that reverts pull request `number`
+/// (head branch `branch`): GitHub's revert button names the new head branch
+/// `revert-<number>-<branch>` and writes `Reverts <repo>#<number>` as the
+/// body's line; either one, on a pull request that is merged, counts.
+/// Returns its URL.
+pub async fn find_revert(gh: &dyn GhRunner, repo: &str, number: u64, branch: &str) -> Result<Option<String>> {
+    let v = gh_json(
+        gh,
+        args(&[
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "merged",
+            "--search",
+            &format!("\"Reverts {repo}#{number}\" in:body"),
+            "--limit",
+            "30",
+            "--json",
+            "url,body,headRefName,mergedAt",
+        ]),
+    )
+    .await?;
+    let line = format!("reverts {}#{number}", repo.to_ascii_lowercase());
+    let head = format!("revert-{number}-{branch}");
+    Ok(v.as_array().and_then(|a| {
+        a.iter()
+            .find(|p| {
+                p["mergedAt"].as_str().is_some_and(|m| !m.is_empty())
+                    && (p["headRefName"].as_str() == Some(head.as_str())
+                        || p["body"].as_str().is_some_and(|b| b.lines().any(|l| l.trim().to_ascii_lowercase() == line)))
+            })
+            .and_then(|p| p["url"].as_str())
+            .map(str::to_string)
+    }))
+}
+
 /// A comment on a pull request, before the collaborator filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrComment {

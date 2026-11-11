@@ -1144,6 +1144,21 @@ pub async fn not_merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i6
         .await?)
 }
 
+/// Items merged in the last `days` days that have no recorded revert yet
+/// (the review poll looks for a merged pull request that reverts them).
+pub async fn merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Ok(sqlx::query_scalar(
+        "SELECT i.id FROM items i
+          WHERE i.stage = 'merged' AND i.closed_at > ?1 AND i.pr_url IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'revert:' || i.id)
+          ORDER BY i.id",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Items that reached `merged` or `not_merged` in the last `days` days and
 /// have no ADR-042 work-log entry for that result yet.
 pub async fn work_log_pending_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {

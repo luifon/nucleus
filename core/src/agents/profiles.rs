@@ -38,6 +38,7 @@
 //! description = "…"
 //! permission = "read-only"     # read-only | code
 //! skills = []
+//! workdir = "~/some-folder"    # where its sessions run (default: the workspace)
 //! ```
 
 use super::Registry;
@@ -195,6 +196,10 @@ struct AreaEntry {
     permission: Permission,
     #[serde(default)]
     skills: Vec<String>,
+    /// The folder the area's sessions run in (absolute; `~/` is expanded).
+    /// The learner also reviews the operator's own sessions under it.
+    #[serde(default)]
+    workdir: Option<String>,
 }
 
 /// The repository side of an engineer.
@@ -227,6 +232,9 @@ pub struct Profile {
     pub skills: Vec<String>,
     /// Area agents only; an engineer's tool profile is its step's role.
     pub permission: Option<Permission>,
+    /// Area agents only: the folder its sessions run in, from the private
+    /// registry (`None`: the workspace root).
+    pub workdir: Option<String>,
     pub engineer: Option<EngineerRepo>,
 }
 
@@ -469,6 +477,7 @@ fn build(
             description: None,
             skills: vec![],
             permission: None,
+            workdir: None,
             engineer: None,
         });
     }
@@ -522,6 +531,7 @@ fn build(
             description: e.description,
             skills: e.skills,
             permission: None,
+            workdir: None,
             engineer: Some(EngineerRepo {
                 github,
                 root_commit,
@@ -549,6 +559,7 @@ fn build(
             description: a.description,
             skills: a.skills,
             permission: Some(a.permission),
+            workdir: a.workdir.map(|c| crate::config::expand_home(&c).to_string_lossy().into_owned()),
             engineer: None,
         });
     }
@@ -596,6 +607,7 @@ fn build(
             description: None,
             skills: vec![],
             permission: None,
+            workdir: None,
             engineer: Some(EngineerRepo { github: Some(g), root_commit: None, output: RepoOutput::Off, related: vec![], checkout: None }),
         });
     }

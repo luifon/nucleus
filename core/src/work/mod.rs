@@ -35,6 +35,7 @@
 
 pub mod briefs;
 pub mod decide;
+pub mod engineer_pr;
 pub mod event;
 pub mod git;
 pub mod github;

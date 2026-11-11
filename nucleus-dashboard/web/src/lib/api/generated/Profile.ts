@@ -21,4 +21,9 @@ agent_label: string, description: string | null, skills: Array<string>,
 /**
  * Area agents only; an engineer's tool profile is its step's role.
  */
-permission: Permission | null, engineer: EngineerRepo | null, };
+permission: Permission | null,
+/**
+ * Area agents only: the folder its sessions run in, from the private
+ * registry (`None`: the workspace root).
+ */
+workdir: string | null, engineer: EngineerRepo | null, };

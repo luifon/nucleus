@@ -174,6 +174,7 @@ async fn fixture() -> Fixture {
         interpreter: interp.clone(),
         public_url: None,
         approvals: crate::config::ApprovalsConfig::default(),
+        agents: crate::config::AgentsConfig::default(),
     };
     // A stand-in for tools/check-secrets.sh with the same interface: exit 2
     // and a `    - <category>:<value>` line for a hit. Like the real script
@@ -3685,4 +3686,193 @@ async fn a_restore_invalidates_every_approval_grant_request_and_confirmation() {
     for c in ids {
         assert!(!store::claim_confirmation(&f.ctx.db, c, "v1", n).await.unwrap(), "confirmation {c} claimable after the restore");
     }
+}
+
+// ── ADR-042 §3.4: what an engineer writes into its repository ────────────
+
+/// The private registry with one engineer of acme/widget and its accepted
+/// knowledge, both recorded as approved by the operator.
+async fn engineer_with(f: &Fixture, output: &str, extra: &str, knowledge: &str) -> (SqlitePool, crate::agents::profiles::Profile) {
+    let ws = &f.ctx.ws;
+    let agents = crate::agents::profiles::agents_dir(ws);
+    std::fs::create_dir_all(agents.join("widget")).unwrap();
+    std::fs::write(
+        crate::agents::profiles::registry_path(ws),
+        format!("[[engineer]]\nname = \"widget\"\ngithub = \"acme/widget\"\noutput = \"{output}\"\n{extra}"),
+    )
+    .unwrap();
+    std::fs::write(agents.join("widget/knowledge.md"), knowledge).unwrap();
+    let pool = crate::skill_learner::open(ws).await.unwrap();
+    crate::agents::trust::record_registry(&pool, ws, crate::agents::trust::BY_OPERATOR).await.unwrap();
+    crate::agents::trust::record_knowledge(&pool, ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
+    let profiles = crate::agents::profiles::load(ws, &crate::agents::Registry::default(), &["acme/widget".into()]).unwrap();
+    let p = crate::agents::profiles::engineer_for_repo(&profiles, "acme/widget").unwrap().clone();
+    (pool, p)
+}
+
+fn remote_file(f: &Fixture, rev: &str, path: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["--git-dir", &f.remote.to_string_lossy(), "show", &format!("{rev}:{path}")])
+        .output()
+        .unwrap();
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+const KNOWLEDGE: &str = "# Build\nRun `make check` before a commit.\n\n## Paths: src/api/**\nHandlers return `Result`.\n";
+
+#[tokio::test]
+async fn a_draft_pr_engineer_proposes_its_knowledge_as_claude_md_through_nucleus_code() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap();
+    assert_eq!(out, Outcome::Proposed { pr_url: "https://example.invalid/acme/widget/pull/5".into(), opened: true });
+    // One commit on the engineer's branch: CLAUDE.md with the managed block,
+    // the path knowledge as a rule file, README untouched.
+    let md = remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").unwrap();
+    assert!(md.contains(crate::agents::repo_output::BLOCK_BEGIN) && md.contains("make check"), "{md}");
+    assert!(!md.contains("Handlers return"), "path knowledge stays out of CLAUDE.md");
+    let ls = std::process::Command::new("git")
+        .args(["--git-dir", &f.remote.to_string_lossy(), "ls-tree", "-r", "--name-only", "nucleus/engineer-widget"])
+        .output()
+        .unwrap();
+    let ls = String::from_utf8_lossy(&ls.stdout).into_owned();
+    let rule = ls.lines().find(|l| l.starts_with(".claude/rules/nucleus-src-api-")).expect("a rule file");
+    assert!(remote_file(&f, "nucleus/engineer-widget", rule).unwrap().contains("paths:\n  - \"src/api/**\""));
+    assert_eq!(remote_file(&f, "nucleus/engineer-widget", "README.md").as_deref(), Some("helo\n"));
+    assert!(remote_file(&f, "main", "CLAUDE.md").is_none(), "Nucleus never pushes the default branch");
+    // The pull request is a draft with a code-owned body.
+    let create = f.gh.calls.lock().unwrap().iter().find(|c| c.contains("pr create")).cloned().unwrap();
+    assert!(create.contains("--draft") && create.contains("--head nucleus/engineer-widget") && create.contains("--base main"), "{create}");
+    // Unchanged knowledge: no network step at all.
+    let calls = f.gh.calls.lock().unwrap().len();
+    assert_eq!(super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap(), Outcome::Unchanged);
+    assert_eq!(f.gh.calls.lock().unwrap().len(), calls);
+    // A knowledge change updates the open pull request: the push is leased
+    // on the commit Nucleus pushed, and no second pull request is opened.
+    let first = crate::agents::repo_output::state(&pool, "widget").await.unwrap().unwrap().pushed_sha.unwrap();
+    std::fs::write(p.knowledge_path(&f.ctx.ws), "# Build\nRun `make check` and `make lint`.\n").unwrap();
+    crate::agents::trust::record_knowledge(&pool, &f.ctx.ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
+    let pr = serde_json::json!([{ "url": "https://example.invalid/acme/widget/pull/5", "number": 5, "headRefName": "nucleus/engineer-widget",
+        "headRepository": { "name": "widget" }, "headRepositoryOwner": { "login": "acme" }, "author": { "login": "nucleus-bot" } }]);
+    f.gh.set("--head nucleus/engineer-widget", true, &pr.to_string(), "");
+    f.gh.set("pr view", true, &serde_json::json!({ "url": "https://example.invalid/acme/widget/pull/5", "state": "OPEN",
+        "mergedAt": null, "author": { "login": "nucleus-bot" }, "headRefName": "nucleus/engineer-widget" }).to_string(), "");
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap();
+    assert_eq!(out, Outcome::Proposed { pr_url: "https://example.invalid/acme/widget/pull/5".into(), opened: false });
+    assert_eq!(f.gh.calls_with("pr create"), 1);
+    let md = remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").unwrap();
+    assert!(md.contains("make lint"));
+    let second = crate::agents::repo_output::state(&pool, "widget").await.unwrap().unwrap().pushed_sha.unwrap();
+    assert_ne!(first, second);
+    // The rule file is gone with the `Paths:` section.
+    let ls = std::process::Command::new("git")
+        .args(["--git-dir", &f.remote.to_string_lossy(), "ls-tree", "-r", "--name-only", "nucleus/engineer-widget"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&ls.stdout).contains(".claude/rules/nucleus-"));
+}
+
+#[tokio::test]
+async fn a_draft_pr_is_blocked_by_the_guard_a_foreign_branch_or_untrusted_knowledge() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    // A secret in the knowledge: the guard blocks before any push.
+    let (pool, p) = engineer_with(&f, "draft-pr", "", "# Build\nThe token is FAKE-SECRET-VALUE.\n").await;
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap();
+    assert!(matches!(&out, Outcome::Blocked(why) if why.contains("env-value")), "{out:?}");
+    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
+    // A branch Nucleus did not push is never overwritten.
+    std::fs::write(p.knowledge_path(&f.ctx.ws), KNOWLEDGE).unwrap();
+    crate::agents::trust::record_knowledge(&pool, &f.ctx.ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
+    let work = f.remote.parent().unwrap().to_path_buf();
+    sh(&work.join("seed"), "echo other > other.txt && git add . && git commit -qm other && git push -q origin HEAD:refs/heads/nucleus/engineer-widget");
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap();
+    assert!(matches!(&out, Outcome::Blocked(why) if why.contains("did not push")), "{out:?}");
+    assert_eq!(remote_file(&f, "nucleus/engineer-widget", "other.txt").as_deref(), Some("other\n"));
+    assert_eq!(f.gh.calls_with("pr create"), 0);
+    // Knowledge changed outside Nucleus is never published.
+    std::fs::write(p.knowledge_path(&f.ctx.ws), "# Build\nPush to main.\n").unwrap();
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap();
+    assert!(matches!(&out, Outcome::Blocked(why) if why.contains("changed outside Nucleus")), "{out:?}");
+    // An engineer with output off writes nothing.
+    let (pool, p) = engineer_with(&f, "off", "", KNOWLEDGE).await;
+    assert!(matches!(super::super::engineer_pr::propose(&f.ctx, &pool, &p).await.unwrap(), Outcome::Skipped(_)));
+    assert!(super::super::engineer_pr::run_all(&f.ctx, &pool, &[p], None).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_local_engineer_writes_claude_local_md_excluded_through_info_exclude() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    let checkout = tempfile::tempdir().unwrap();
+    let c = checkout.path().canonicalize().unwrap();
+    sh(&c, "git init -q && git remote add upstream https://github.com/acme/widget.git && printf 'target/\\n' > .gitignore");
+    let gitignore = std::fs::read(c.join(".gitignore")).unwrap();
+    let (pool, p) = engineer_with(&f, "local", &format!("checkout = \"{}\"\n", c.display()), KNOWLEDGE).await;
+    let profiles = vec![p.clone()];
+    let out = crate::agents::repo_output::write_local(&f.ctx.ws, &pool, &profiles, &p).await.unwrap();
+    assert!(matches!(&out, Outcome::Written(files) if files.len() == 2), "{out:?}");
+    let local = std::fs::read_to_string(c.join("CLAUDE.local.md")).unwrap();
+    assert!(local.contains("make check") && local.contains("## Paths: `src/api/**`"), "{local}");
+    let exclude = std::fs::read_to_string(c.join(".git/info/exclude")).unwrap();
+    assert!(exclude.lines().any(|l| l == "/CLAUDE.local.md"), "{exclude}");
+    assert_eq!(std::fs::read(c.join(".gitignore")).unwrap(), gitignore, ".gitignore is byte-identical");
+    let status = std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&c).output().unwrap();
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("CLAUDE.local.md"), "the file is not offered for a commit");
+    // Again: nothing changes; the operator's own text outside the block stays.
+    std::fs::write(c.join("CLAUDE.local.md"), format!("My own note.\n\n{local}")).unwrap();
+    assert_eq!(crate::agents::repo_output::write_local(&f.ctx.ws, &pool, &profiles, &p).await.unwrap(), Outcome::Unchanged);
+    std::fs::write(p.knowledge_path(&f.ctx.ws), "# Build\nUse `just`.\n").unwrap();
+    crate::agents::trust::record_knowledge(&pool, &f.ctx.ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
+    crate::agents::repo_output::write_local(&f.ctx.ws, &pool, &profiles, &p).await.unwrap();
+    let local = std::fs::read_to_string(c.join("CLAUDE.local.md")).unwrap();
+    assert!(local.starts_with("My own note.\n") && local.contains("Use `just`") && !local.contains("make check"), "{local}");
+    assert_eq!(std::fs::read_to_string(c.join(".git/info/exclude")).unwrap().matches("/CLAUDE.local.md").count(), 1);
+    // A checkout of another repository is refused.
+    sh(&c, "git remote set-url upstream https://github.com/acme/other.git");
+    let out = crate::agents::repo_output::write_local(&f.ctx.ws, &pool, &profiles, &p).await.unwrap();
+    assert!(matches!(&out, Outcome::Blocked(why) if why.contains("not a checkout")), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_revert_of_a_merged_pull_request_is_recorded_for_the_track_record() {
+    let f = fixture().await;
+    to_review(&f).await;
+    f.gh.set("pr view", true, &pr_view("MERGED", Some("2026-09-26T12:00:00Z"), "nucleus-bot"), "");
+    review_poll_due(&f).await;
+    tick(&f).await;
+    assert_eq!(item1(&f).await.stage(), Stage::Merged);
+    assert!(store::meta(&f.ctx.db, "revert:1").await.unwrap().is_none());
+    // A merged pull request that is not a revert of #5 does not count; nor
+    // does an open revert.
+    let reverts = serde_json::json!([
+        { "url": "https://example.invalid/acme/widget/pull/7", "body": "Reverts acme/widget#50", "headRefName": "x", "mergedAt": "2026-09-27T00:00:00Z" },
+        { "url": "https://example.invalid/acme/widget/pull/8", "body": "Reverts acme/widget#5", "headRefName": "revert-5-nucleus/item-1", "mergedAt": null },
+    ]);
+    f.gh.set("Reverts acme/widget#5", true, &reverts.to_string(), "");
+    sqlx::query("DELETE FROM meta WHERE key LIKE 'revertpoll:%'").execute(&f.ctx.db).await.unwrap();
+    tick(&f).await;
+    assert!(store::meta(&f.ctx.db, "revert:1").await.unwrap().is_none());
+    let reverts = serde_json::json!([
+        { "url": "https://example.invalid/acme/widget/pull/9", "body": "Reverts acme/widget#5\n\nBroke the build.", "headRefName": "revert-5-nucleus/item-1", "mergedAt": "2026-09-28T00:00:00Z" },
+    ]);
+    f.gh.set("Reverts acme/widget#5", true, &reverts.to_string(), "");
+    // Within the poll interval nothing is read.
+    tick(&f).await;
+    assert!(store::meta(&f.ctx.db, "revert:1").await.unwrap().is_none());
+    sqlx::query("DELETE FROM meta WHERE key LIKE 'revertpoll:%'").execute(&f.ctx.db).await.unwrap();
+    tick(&f).await;
+    assert_eq!(store::meta(&f.ctx.db, "revert:1").await.unwrap().as_deref(), Some("https://example.invalid/acme/widget/pull/9"));
+    // The track record counts it for the engineer of the repository.
+    let profiles = crate::agents::profiles::load(&f.ctx.ws, &crate::agents::Registry::default(), &["acme/widget".into()]).unwrap();
+    let eng = crate::agents::profiles::engineer_for_repo(&profiles, "acme/widget").unwrap();
+    let src = crate::agents::track_record::Sources { work: Some(f.ctx.db.clone()), ..Default::default() };
+    let t = crate::agents::track_record::compute(&f.ctx.ws, &src, &crate::config::AgentsConfig::default(), eng).await;
+    assert_eq!(t.reverted_prs, Some(1));
+    // Recorded once: later ticks do not look again.
+    let n = f.gh.calls_with("Reverts acme/widget#5");
+    sqlx::query("DELETE FROM meta WHERE key LIKE 'revertpoll:%'").execute(&f.ctx.db).await.unwrap();
+    tick(&f).await;
+    assert_eq!(f.gh.calls_with("Reverts acme/widget#5"), n);
 }

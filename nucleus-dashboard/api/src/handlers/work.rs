@@ -338,6 +338,9 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         interpreter: s.interpreter.clone(),
         public_url: s.public_url.clone(),
         approvals: s.approvals.clone(),
+        // The dashboard decides items; the engineers' repository output
+        // runs in `nucleus work tick`.
+        agents: Default::default(),
     })
 }
 

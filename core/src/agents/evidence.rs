@@ -66,37 +66,41 @@ fn strip_reminders(text: &str) -> String {
     out
 }
 
+/// The text of one transcript record when it is a turn the operator typed
+/// (not a tool result, a meta, compact or sidechain record, a typed agent
+/// message, command output or a system reminder); `None` otherwise.
+pub fn typed_text(v: &serde_json::Value) -> Option<String> {
+    if v["type"] != "user" || v["isMeta"] == true || v["isCompactSummary"] == true || v["isSidechain"] == true {
+        return None;
+    }
+    let text = match &v["message"]["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => {
+            if items.iter().any(|b| b["type"] == "tool_result") {
+                return None;
+            }
+            items.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
+        }
+        _ => return None,
+    };
+    if crate::caller::agent_msg_hop(&text).is_some()
+        || text.contains("<local-command-stdout>")
+        || text.contains("<local-command-stderr>")
+        || text.trim_start().starts_with("<command-")
+    {
+        return None;
+    }
+    let text = strip_reminders(&text);
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// The operator's own typed turns of a transcript.
 pub fn operator_turns(transcript: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in transcript.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v["type"] != "user" || v["isMeta"] == true || v["isCompactSummary"] == true || v["isSidechain"] == true {
-            continue;
-        }
-        let text = match &v["message"]["content"] {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Array(items) => {
-                if items.iter().any(|b| b["type"] == "tool_result") {
-                    continue;
-                }
-                items.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
-            }
-            _ => continue,
-        };
-        if crate::caller::agent_msg_hop(&text).is_some()
-            || text.contains("<local-command-stdout>")
-            || text.contains("<local-command-stderr>")
-            || text.trim_start().starts_with("<command-")
-        {
-            continue;
-        }
-        let text = strip_reminders(&text);
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
-    }
-    out
+    transcript
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| typed_text(&v))
+        .collect()
 }
 
 /// The transcript file of `session_id` under `~/.claude/projects/` (any
@@ -119,7 +123,7 @@ fn valid_session_id(id: &str) -> bool {
 }
 
 /// Why `session_id` is not a session the operator started, if it is not.
-async fn nucleus_session(workspace_root: &Path, session_id: &str) -> Option<String> {
+pub(crate) async fn nucleus_session(workspace_root: &Path, session_id: &str) -> Option<String> {
     if let Some(agent) = crate::session_index::load_agent_map(workspace_root).get(session_id) {
         return Some(format!("a session Nucleus started (agent {agent})"));
     }

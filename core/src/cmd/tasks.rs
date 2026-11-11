@@ -157,6 +157,68 @@ fn authorize(caller: &Caller, cmd: &Cmd) -> Result<Scope> {
     Ok(scope)
 }
 
+/// Start a task that runs as an agent profile (ADR-042: a question to an
+/// engineer, an area agent's session), with the same caller rules as
+/// `tasks start`: the operator, or a WhatsApp DM chat session for its own
+/// chat (the origin comes from its scope), never from a turn that reacts to
+/// an agent message. The worker's folder, posture and knowledge come from
+/// `t`, which code built from the trusted registry, never from arguments.
+pub async fn start_profile_task(
+    ws: &std::path::Path,
+    settings: &crate::config::Settings,
+    t: crate::agents::profile_task::ProfileTask,
+    requested_by: &str,
+) -> Result<Task> {
+    let caller = caller::detect(ws).await?;
+    let probe = Cmd::Start {
+        title: t.title.clone(),
+        brief: None,
+        brief_file: None,
+        origin: None,
+        origin_ref: None,
+        requested_by: requested_by.into(),
+        kind: t.kind.into(),
+        parent: None,
+        links: vec![],
+        host: None,
+        requires: None,
+    };
+    let scope = authorize(&caller, &probe)?;
+    let (origin, origin_ref) = match &scope {
+        Scope::Operator => ("cli".to_string(), None),
+        Scope::Origin { origin, origin_ref } => (origin.clone(), Some(origin_ref.clone())),
+    };
+    if matches!(scope, Scope::Origin { .. }) && !matches!(requested_by, "operator" | "model") {
+        bail!("--requested-by must be operator or model");
+    }
+    let pool = tasks::open(ws).await?;
+    let swept = tasks::sweep(ws, &pool, &settings.tasks).await?;
+    tasks::close_remote_sessions(settings, &swept).await;
+    let task = tasks::create(
+        &pool,
+        NewTask {
+            kind: t.kind.into(),
+            title: t.title,
+            brief: t.brief,
+            origin,
+            origin_ref,
+            parent_id: None,
+            requested_by: requested_by.into(),
+            links: vec![],
+            workdir: Some(t.workdir),
+            profile: t.worker,
+            agent: Some(t.agent),
+            host_pin: None,
+            // The knowledge stays on the control plane.
+            requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
+        },
+        &scope,
+    )
+    .await?;
+    tasks::launch_worker(ws, &pool, &task.id).await?;
+    Ok(task)
+}
+
 /// Entry point for `nucleus tasks`. `args` includes argv[0].
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);

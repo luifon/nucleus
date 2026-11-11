@@ -1393,6 +1393,18 @@ pub struct AgentsConfig {
     pub codex_bin: String,
     /// The second review is stopped after this many seconds.
     pub reviewer_timeout_secs: u64,
+    /// Most sessions of the operator in other repositories (and area
+    /// folders) the nightly learner reviews per run (ADR-042 §3.8.2).
+    pub session_reviews_per_night: u32,
+    /// A session is reviewed only when its transcript has not changed for
+    /// this many minutes (its turns are complete).
+    pub session_review_idle_mins: u32,
+    /// Most characters of one session part a review reads (the newest part
+    /// when the new text is longer).
+    pub session_review_max_chars: usize,
+    /// How often the work tick checks whether an engineer's repository
+    /// output (§3.4) is out of date, in seconds.
+    pub output_check_secs: u64,
 }
 
 impl Default for AgentsConfig {
@@ -1406,6 +1418,10 @@ impl Default for AgentsConfig {
             claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
             reviewer_timeout_secs: 600,
+            session_reviews_per_night: 10,
+            session_review_idle_mins: 30,
+            session_review_max_chars: 40_000,
+            output_check_secs: 3_600,
         }
     }
 }

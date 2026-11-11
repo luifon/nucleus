@@ -14,6 +14,11 @@ it writes nothing, or it refuses.
 | §3.2 engineer key (any remote name, else root commit) | `core/src/agents/repo_key.rs` |
 | §3.3 pipeline repositories get an engineer; `nucleus engineers add` | `profiles::load`, `profiles::add_engineer`, `core/src/cmd/engineers.rs` |
 | §3.4 the import never takes `CLAUDE.local.md` | `core/src/work/git.rs` (`is_local_md`, `keep_base_local_md`) |
+| §3.4 output into the repository: routing, `local` | `core/src/agents/repo_output.rs` (skill_learner.db `repo_outputs`, v10) |
+| §3.4 `draft-pr` through the ADR-036 git and gh paths | `core/src/work/engineer_pr.rs`, `git::commit_files`, `git::push_engineer`; the work tick (`engineer_outputs`), `nucleus engineers publish`, `nucleus engineers output` |
+| §3.6 questions from WhatsApp | `core/src/agents/profile_task.rs` (`engineer_question`), `nucleus engineers ask`, `cmd::tasks::start_profile_task`, the DM session's `PROFILES_CAPABILITY_PROMPT` (`messaging/whatsapp/src/index.ts`) |
+| §3.8.2 / §4.4 the learner on other repositories and area folders | `core/src/agents/repo_sessions.rs`, `knowledge_review::session_review` / `run_session_reviews` (skill_learner.db `profile_sessions`, pass `sessions`, v10), the nightly learner |
+| §5 area-agent sessions | `profile_task::area_session`, `nucleus areas list|run`, registry `[[area]] workdir` |
 | §3.5 work log, written by code | `core/src/agents/worklog.rs` (skill_learner.db `work_log`, v9; `worklog.jsonl` is a mirror), `pipeline::record_work_log` |
 | §3.6 engineer in every pipeline step | `pipeline::engineer_agent`, `tasks.agent_label` / `tasks.agent_context` (tasks.db v8) |
 | §3.6 operator sessions: `SessionStart` hook | `core/src/agents/session_hook.rs`, `tools/hooks/engineer-session-start.sh.example`, `nucleus engineers context --hook`, `nucleus engineers install-hook` |
@@ -25,6 +30,9 @@ it writes nothing, or it refuses.
 | recorded hashes of knowledge, registry and reviewer | `core/src/agents/trust.rs` (skill_learner.db `trusted_files`, v9), `nucleus agents trust …` |
 | §7 agent labels | pipeline tasks run as `engineer-<name>`; usage attribution reads the run log of that label |
 | §8 track record and the monthly review | `core/src/agents/track_record.rs` (skill_learner.db v8), `nucleus agents track-record`, `nucleus agents review …`, the agents page |
+| §8 reverted pull requests | `pipeline::poll_reverts`, `github::find_revert` (work.db meta `revert:<item>`) |
+| §8 the operator's corrections | skill_learner.db `agent_corrections` (v10), written by `session_review` |
+| §8 Discord and dashboard-chat turns | `core/src/venue_turns.rs`; `discord.db` v2 and `chat.db` v2 (`venue_turns`) |
 
 The nightly skill-gap learner (`nucleus skill-gap-learner learn`) runs the
 due knowledge reviews, this month's agent review items, the automatic
@@ -33,8 +41,10 @@ edits; the automatic edits reach the operator through the ADR-046 list.
 ## Open questions decided
 
 - **Footnote 2.** `[agents] auto_max_diff_chars = 2000` (characters of the
-  changed lines, removed plus added). `claude_md_max_chars = 8000` is in
-  the configuration; nothing uses it yet (see "Not done").
+  changed lines, removed plus added). `claude_md_max_chars = 8000` limits
+  the managed block Nucleus writes into CLAUDE.md (the operator's own text
+  around it does not count); a longer block blocks the output with the
+  reason.
 - **Footnote 3.** The private registry is `.nucleus/agents/registry.toml`
   (`[[engineer]]` and `[[area]]` tables). Each profile's files are in
   `.nucleus/agents/<name>/` (`knowledge.md`, the `worklog.jsonl` mirror,
@@ -164,54 +174,140 @@ Low finding) changed these rules.
 - **Intake.** A knowledge draft with content a Markdown reader does not see
   (`work::hidden`) is refused.
 
+## Open parts built (second build, 2026-11-11)
+
+**Output into the repository (§3.4).** `repo_output::route` splits the
+accepted knowledge: a section whose heading is `Paths: <glob>, …` (any
+level; globs repository-relative, no `..`, ordinary characters, else the
+section stays general) becomes `.claude/rules/nucleus-<slug>.md` with
+`paths` frontmatter; everything else is one managed block of CLAUDE.md
+between `<!-- nucleus-engineer:begin -->` and `<!-- nucleus-engineer:end -->`.
+Text outside the block is kept byte for byte; a file with a broken block
+(begin without end, two blocks) is refused. Procedures and machine-checkable
+rules are not generated: code cannot tell them apart from facts, and they
+stay skills (suggestions), hooks, tests and lints.
+
+- `draft-pr` (`work::engineer_pr::propose`): the accepted knowledge (trusted
+  hash) and the registry (recorded hash) or nothing. With the pipeline's
+  pinned git and gh (checked before the step; draft-pr needs `[work]`
+  enabled with a repository, otherwise it blocks with that reason), the
+  mirror is fetched from the configured URL; CLAUDE.md and the
+  `nucleus-*.md` rule files are read from the default branch; one commit
+  with the configured identity and a code-owned message is built in a
+  private index (`git::commit_files`: no working tree, paths checked,
+  stale `nucleus-*.md` rules removed); nothing is pushed when the tree
+  equals the base. The added lines, the commit header, the title and the
+  code-owned body pass the secret guard. `git::push_engineer` pushes only to
+  `nucleus/engineer-<name>` (never the default or a protected branch),
+  leased on the commit recorded in `repo_outputs`; a branch at a commit
+  Nucleus did not push blocks. An open pull request Nucleus opened on that
+  branch (same lookup as items: head branch, head repository, author) is
+  updated by the push; otherwise `gh pr create --draft`. Unchanged
+  knowledge (same hash as the last proposal) does no network step.
+- `local` (`repo_output::write_local`): the registry's `checkout` must be a
+  checkout whose keys resolve to this engineer. `CLAUDE.local.md` at its
+  root gets the managed block (path sections included, each under
+  `## Paths: …`); `/CLAUDE.local.md` is added once to the exclude file of
+  the checkout (`.git/info/exclude`, the main repository's for a linked
+  worktree) before the file is written. `.gitignore` is never read or
+  written. Symlinks at either file are refused.
+- The work tick runs both at most once per `[agents] output_check_secs`
+  (default 3600); `nucleus engineers publish [<name>]` (operator at a
+  terminal) runs them now; `nucleus engineers output` shows the stored
+  state.
+
+**Questions from WhatsApp (§3.6).** `nucleus engineers ask <name|owner/repo>
+--question -` builds a task in code (`profile_task::engineer_question`): a
+`read-only` worker in the registry's checkout (or the empty
+`memory/agent-workdirs/<name>/` when there is none), the engineer's label,
+its accepted knowledge in the system prompt (inside the data fence), the
+question in the brief. `cmd::tasks::start_profile_task` applies the same
+caller rules as `tasks start` (the operator, or the WhatsApp DM session for
+its own chat, never a turn that reacts to an agent message) and pins the
+task to the control plane. The answer is the task's result: ADR-033 delivers
+it to the DM session, whose digest goes through the outbound queue. The DM
+session knows the command from `PROFILES_CAPABILITY_PROMPT` and has it
+pre-approved (`PROFILES_TOOL_ALLOWLIST`). There is no TypeScript fast path:
+the DM session recognises "ask the engineer of X …" and runs the command.
+
+**The learner on other repositories (§3.8.2, §4.4).** `repo_sessions::discover`
+walks `~/.claude/projects/*/` (not this workspace's own directory, which the
+ADR-038 sweep reads), reads each transcript's recorded `cwd`, and assigns it
+to the area whose `workdir` contains it, else to the engineer its repository
+keys resolve to. The nightly learner (`run_session_reviews`) reviews
+transcripts quiet for `session_review_idle_mins`, at most
+`session_reviews_per_night`, each from the line the last review reached
+(`profile_sessions`). A session Nucleus started is skipped. The review
+(no tools) gets the trusted knowledge and the new part (operator turns,
+assistant text, tool names; never tool results; at most
+`session_review_max_chars`, newest kept) inside data fences, and answers
+edits with the operator quotes they rest on plus the operator's corrections.
+Code files a `learner` suggestion only when every quote is in his typed
+turns (`evidence::verify_quotes`), so the automatic path can verify it too.
+A model that cannot be reached leaves the part for the next night; any
+other answer advances the mark.
+
+**Track record (§8).** Reverted pull requests: the review poll looks, for
+30 days after a merge and once per poll interval, for a merged pull request
+whose body has the line `Reverts owner/repo#N` or whose head branch is
+`revert-N-<branch>` (`github::find_revert`), and records it in work.db's meta
+(`revert:<item>`). The operator's corrections: `agent_corrections`, verified
+quotes from the session review, counted for engineers and areas over 30
+days. Discord and the dashboard chat write one `venue_turns` row per turn
+(`ok`/`failed`, and whether ADR-044 notes were added). No counter of the
+track record is `null` for lack of a source any more; a missing store still
+makes one `null`.
+
+**Area agents (§5).** `[[area]]` takes `workdir` (the folder its sessions run
+in; the learner reads the operator's sessions under it). `nucleus areas run
+<name> --request -` starts the area's session through the same
+`start_profile_task`, with the area's permission (`read-only` or `code`).
+Which areas exist is the operator's choice in the private registry
+(footnote 8); this repository names none.
+
 ## Not done
 
-1. **§3.4 output into the repository.** The `output` setting (`off`,
-   `draft-pr`, `local`) is stored and loaded, but Nucleus writes nothing
-   into any repository yet: no CLAUDE.md draft pull request, no
-   `CLAUDE.local.md`, no `.git/info/exclude` entry, and no routing of
-   knowledge to `.claude/rules`, skills or hooks. Every value behaves as
-   `off`. The `CLAUDE.local.md` skip of the import is built.
-2. **§3.6 questions from WhatsApp** ("ask the engineer of X") are not
-   built.
-3. **§3.8.2 and §4.4, the learner on other repositories.** The transcript
-   sweep still reads only this workspace's transcripts. Knowledge
-   suggestions come from the work-log review, the first draft, the size
-   review and `nucleus agents knowledge suggest`.
-4. **ADR-040 (done at integration, 2026-11-11).** The dashboard's accept
+1. **Routing knowledge to skills and hooks (§3.4).** Code routes `Paths:`
+   sections to `.claude/rules` and the rest to CLAUDE.md. It never turns
+   knowledge into a skill, a hook, a test or a lint; those come from skill
+   suggestions or the operator.
+2. **ADR-040 (done at integration, 2026-11-11).** The dashboard's accept
    routes (skill and knowledge suggestions) check ADR-040's `OperatorGate`,
    the same gate as the approvals page: a browser unlocked with a TOTP code
    accepts; without the unlock (401) or without a confirmation method set
    up (403) the accept is refused, and the operator accepts from the
    terminal. The `Adr040NotBuilt` placeholder is removed.
-5. **ADR-046.** The review items (`track_record::items`) and the pending
+3. **ADR-046.** The review items (`track_record::items`) and the pending
    knowledge suggestions (`knowledge::list`) are stored for the "what needs
    you" view; the view does not exist yet. The agents page lists both.
-6. **Track-record counters without a source** are `null` and listed as not
-   counted: reverted pull requests (approvals denied are counted from
-   `approvals.db` since the integration with ADR-040), the
-   operator's corrections (the learner does not record them per agent),
-   and the turns of the Discord and dashboard-chat venues.
-7. **Area agents** load and appear in the track record, but nothing spawns
-   an area agent's session yet.
-8. **Root commit of pipeline engineers.** An implicit pipeline engineer
+4. **Root commit of pipeline engineers.** An implicit pipeline engineer
    stores no root commit; a checkout without its GitHub remote does not
    find it. `nucleus engineers add owner/repo --checkout <dir>` stores it.
-9. **A write boundary for workers' shells.** Workers that run as a profile
+5. **A write boundary for workers' shells.** Workers that run as a profile
    are denied the file tools under `.nucleus/agents/`; a `code` worker's
    shell can still write any file the operator can. The readers' checks
    above (store rows, recorded hashes, the pinned reviewer, the committed
    check-secrets script) detect ordinary changes; a session that also
    rewrites skill_learner.db is not stopped. A full block needs the ADR-041
-   write sandbox or a separate OS identity.
-10. **Reviewer isolation (footnote 1).** Codex runs `codex exec` with the
-    read-only sandbox, in an empty directory, `--ephemeral`,
-    `--ignore-rules`; it still reads the operator's Codex configuration and
-    login.
-11. **Verification on a case-sensitive file system.** The import test ran
-    on the build machine's case-insensitive file system. The code skips
-    every letter-case variant of `CLAUDE.local.md` on both kinds.
-12. **The hook in a real bot session.** The skip was tested with
-    `NUCLEUS_SESSION` set on the script; the hook was not installed (the
-    installer was tested against temporary settings files only). Install
-    it with `nucleus engineers install-hook --settings ~/.claude/settings.json`.
+   write sandbox or a separate OS identity. A `code` area agent's shell has
+   the same reach.
+6. **Reviewer isolation (footnote 1).** Codex runs `codex exec` with the
+   read-only sandbox, in an empty directory, `--ephemeral`,
+   `--ignore-rules`; it still reads the operator's Codex configuration and
+   login.
+7. **Verification on a case-sensitive file system.** The import test ran
+   on the build machine's case-insensitive file system. The code skips
+   every letter-case variant of `CLAUDE.local.md` on both kinds.
+8. **The hook in a real bot session.** The skip was tested with
+   `NUCLEUS_SESSION` set on the script; the hook was not installed (the
+   installer was tested against temporary settings files only). Install
+   it with `nucleus engineers install-hook --settings ~/.claude/settings.json`.
+9. **The second build ran in tests only.** No draft pull request was opened
+   on GitHub, no `CLAUDE.local.md` was written into a real checkout, no
+   WhatsApp question went through a live DM session, the TypeScript change
+   was not type-checked (no `node_modules` in the build worktree), and no
+   real transcript directory was reviewed. The tests use a local bare
+   remote, a scripted `gh`, temporary checkouts and scripted models.
+10. **A `draft-pr` engineer outside the pipeline** needs the pipeline's pinned
+    `gh`: with `[work]` off or without repositories, its output blocks with
+    that reason.

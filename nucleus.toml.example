@@ -430,6 +430,10 @@ max_runtime_hours = 12
 # claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose
 # codex_bin = "/opt/homebrew/bin/codex"   # the second review; launchd has no PATH (Rule 5)
 # reviewer_timeout_secs = 600
+# session_reviews_per_night = 10  # operator sessions in other repositories / area folders reviewed per night
+# session_review_idle_mins = 30   # a session is reviewed once its transcript was quiet this long
+# session_review_max_chars = 40000
+# output_check_secs = 3600        # how often the work tick checks engineers' repository output (draft-pr, local)
 
 # ADR-027 WhatsApp connection circuit breaker. Defaults are sane; every
 # value is optional. ladder_ms = reconnect backoff per consecutive quick

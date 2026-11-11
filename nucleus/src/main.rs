@@ -47,7 +47,8 @@ Operator tools:
   approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   actions <sub>         Nucleus's own actions from its stores (list|check)
-  engineers <sub>       per-repository engineers (list|add|resolve|show)
+  engineers <sub>       per-repository engineers (list|add|resolve|show|ask|publish|output)
+  areas <sub>           area agents (list|run)
   agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
   sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
@@ -130,6 +131,7 @@ async fn main() -> Result<()> {
             | "self-test"
             | "schema-versions"
             | "engineers"
+            | "areas"
             | "agents"
             | "secrets"
             | "sandbox"
@@ -180,6 +182,7 @@ async fn main() -> Result<()> {
             generations::print_schema_versions(schemas::ALL)
         }
         "engineers" => nucleus_core::cmd::engineers::run(sub).await,
+        "areas" => nucleus_core::cmd::areas::run(sub).await,
         "agents" => nucleus_core::cmd::agents::run(sub).await,
         "node" => nucleus_core::cmd::node::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,

@@ -1214,6 +1214,179 @@ pub async fn push(
     Ok(())
 }
 
+/// The branch an engineer's CLAUDE.md draft pull request lives on
+/// (ADR-042 §3.4).
+pub fn engineer_branch(profile: &str) -> String {
+    format!("nucleus/engineer-{profile}")
+}
+
+/// Refuse to push an engineer's change anywhere but its own branch
+/// ([`engineer_branch`]), and never to the default branch or a protected
+/// name.
+pub fn check_engineer_push_target(branch: &str, profile: &str, default_branch: &str) -> Result<()> {
+    check_branch_name(branch)?;
+    if branch != engineer_branch(profile) {
+        bail!("refusing to push to {branch:?}: an engineer's change goes only to {}", engineer_branch(profile));
+    }
+    let leaf = branch.rsplit('/').next().unwrap_or(branch);
+    if branch.eq_ignore_ascii_case(default_branch)
+        || PROTECTED_BRANCHES.iter().any(|p| branch.eq_ignore_ascii_case(p) || leaf.eq_ignore_ascii_case(p))
+    {
+        bail!("refusing to push to the protected branch {branch:?}");
+    }
+    Ok(())
+}
+
+/// The text of `path` at commit `rev` in the mirror, at most `max` bytes;
+/// `None` when the path does not exist there or is not a regular file.
+pub async fn show_file(mirror: &Path, rev: &str, path: &str, max: usize) -> Result<Option<String>> {
+    let spec = format!("{rev}:{path}");
+    let kind = mirror_git(mirror, &[], &["cat-file", "-t", &spec], &[]).await?;
+    if !kind.ok || kind.stdout.trim() != "blob" {
+        return Ok(None);
+    }
+    let mode = mirror_ok(mirror, &["ls-tree", rev, "--", path]).await?;
+    if !mode.starts_with("100644") && !mode.starts_with("100755") {
+        bail!("{path} at {rev} is not a regular file");
+    }
+    let Some(raw) = run_capped(mirror, &[format!("--git-dir={}", mirror.display())], &["cat-file", "blob", &spec], &[], max).await? else {
+        bail!("{path} at {rev} has more than {max} bytes");
+    };
+    Ok(Some(String::from_utf8(raw).with_context(|| format!("{path} at {rev} is not UTF-8"))?))
+}
+
+/// The commit `refs/heads/<branch>` of the mirror holds.
+pub async fn branch_sha(mirror: &Path, branch: &str) -> Result<String> {
+    check_branch_name(branch)?;
+    Ok(mirror_ok(mirror, &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")]).await?.trim().to_string())
+}
+
+/// The file paths directly under `dir` at commit `rev`.
+pub async fn list_dir(mirror: &Path, rev: &str, dir: &str) -> Result<Vec<String>> {
+    let out = mirror_git(mirror, &[], &["ls-tree", "--name-only", "-z", rev, "--", &format!("{dir}/")], &[]).await?;
+    if !out.ok {
+        return Ok(vec![]);
+    }
+    Ok(out.stdout.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+/// One commit on `base_sha` that writes each `(path, Some(text))` and
+/// removes each `(path, None)`, built in a private index in a scratch
+/// directory of the mirror, with the configured identity and `spec`'s
+/// message. `None` when the result equals the base's tree. Nothing reads a
+/// working tree: the texts come from the caller.
+pub async fn commit_files(mirror: &Path, base_sha: &str, files: &[(String, Option<String>)], spec: &CommitSpec) -> Result<Option<String>> {
+    if !base_sha.chars().all(|c| c.is_ascii_hexdigit()) || base_sha.len() < 40 {
+        bail!("{base_sha:?} is not a commit id");
+    }
+    for (p, _) in files {
+        let bad = p.is_empty()
+            || p.starts_with('/')
+            || p.split('/').any(|c| c.is_empty() || c == "." || c == ".." || c.eq_ignore_ascii_case(".git"))
+            || p.chars().any(|c| c.is_control());
+        if bad {
+            bail!("{p:?} is not a path Nucleus writes");
+        }
+    }
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(mirror.join(format!("{SCRATCH_PREFIX}engineer-{}", uuid::Uuid::new_v4().simple())));
+    std::fs::create_dir(&scratch.0)?;
+    let index = scratch.0.join("index");
+    let index_s = index.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index_s.as_str())];
+    let out = mirror_git(mirror, &[], &["read-tree", base_sha], &env).await?;
+    if !out.ok {
+        bail!("git read-tree failed: {}", out.stderr);
+    }
+    for (i, (path, text)) in files.iter().enumerate() {
+        match text {
+            Some(t) => {
+                let f = scratch.0.join(format!("blob-{i}"));
+                std::fs::write(&f, t)?;
+                let blob = mirror_git(mirror, &[], &["hash-object", "-w", "--no-filters", "--", &f.to_string_lossy()], &[]).await?;
+                if !blob.ok {
+                    bail!("git hash-object failed: {}", blob.stderr);
+                }
+                let info = format!("100644,{},{path}", blob.stdout.trim());
+                let up = mirror_git(mirror, &[], &["update-index", "--add", "--cacheinfo", &info], &env).await?;
+                if !up.ok {
+                    bail!("git update-index failed: {}", up.stderr);
+                }
+            }
+            None => {
+                let up = mirror_git(mirror, &[], &["update-index", "--force-remove", "--", path], &env).await?;
+                if !up.ok {
+                    bail!("git update-index failed: {}", up.stderr);
+                }
+            }
+        }
+    }
+    let tree = mirror_git(mirror, &[], &["write-tree"], &env).await?;
+    if !tree.ok {
+        bail!("git write-tree failed: {}", tree.stderr);
+    }
+    let tree = tree.stdout.trim().to_string();
+    let base_tree = mirror_ok(mirror, &["rev-parse", &format!("{base_sha}^{{tree}}")]).await?;
+    if tree == base_tree.trim() {
+        return Ok(None);
+    }
+    let ident = [
+        ("GIT_AUTHOR_NAME", spec.author_name.as_str()),
+        ("GIT_AUTHOR_EMAIL", spec.author_email.as_str()),
+        ("GIT_COMMITTER_NAME", spec.author_name.as_str()),
+        ("GIT_COMMITTER_EMAIL", spec.author_email.as_str()),
+    ];
+    let commit = mirror_git(mirror, &[], &["commit-tree", &tree, "-p", base_sha, "-m", &spec.message], &ident).await?;
+    if !commit.ok {
+        bail!("creating the engineer's commit failed: {}", commit.stderr);
+    }
+    Ok(Some(commit.stdout.trim().to_string()))
+}
+
+/// Push exactly `sha` to the engineer's own branch at the configured URL,
+/// leased like [`push`]: `last_pushed` `None` only creates the branch.
+pub async fn push_engineer(
+    mirror: &Path,
+    remote: &Remote,
+    sha: &str,
+    profile: &str,
+    remote_default: &str,
+    last_pushed: Option<&str>,
+) -> Result<()> {
+    reset_mirror(mirror, remote).await?;
+    let branch = engineer_branch(profile);
+    check_engineer_push_target(&branch, profile, remote_default)?;
+    for id in std::iter::once(sha).chain(last_pushed) {
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() < 40 {
+            bail!("{id:?} is not a commit id");
+        }
+    }
+    let out = mirror_git(
+        mirror,
+        &remote.credential_args()?,
+        &[
+            "push",
+            "--quiet",
+            "--no-verify",
+            "--no-follow-tags",
+            &format!("--force-with-lease=refs/heads/{branch}:{}", last_pushed.unwrap_or("")),
+            &remote.url,
+            &format!("{sha}:refs/heads/{branch}"),
+        ],
+        &[],
+    )
+    .await?;
+    if !out.ok {
+        bail!("pushing {branch} failed: {}", out.stderr);
+    }
+    Ok(())
+}
+
 /// Remove the item's clone (the collected commit stays in the mirror and on
 /// the remote).
 pub fn remove_clone(wt: &Path) -> Result<()> {

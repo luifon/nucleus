@@ -4,19 +4,24 @@
 //! - all kinds: sessions and estimated cost in the last 30 days and the
 //!   last day of use (`usage.db`, ADR-034, by the profile's agent label);
 //! - engineers: items of the repository by result, Nucleus's test runs,
-//!   refinement rounds (`work.db`), work-log entries, knowledge
-//!   suggestions accepted, rejected and reverted (`skill_learner.db`);
+//!   refinement rounds, merged pull requests that a later merged pull
+//!   request reverted (`work.db`, recorded by the review poll), work-log
+//!   entries, knowledge suggestions accepted, rejected and reverted
+//!   (`skill_learner.db`);
 //! - areas: tasks done and failed under the profile's label (`tasks.db`),
 //!   approval requests the operator denied in the last 30 days
 //!   (`approvals.db`, ADR-040, by the profile's agent label, MAC-verified
 //!   rows only), work-log entries, knowledge suggestions;
-//! - venues: turns, failed turns and ⚠️ notes (`whatsapp.db`; the other
-//!   venues keep no turn records).
+//! - engineers and areas: the operator's corrections in the last 30 days,
+//!   found by the learner's review of his own sessions in the repository or
+//!   area folder (`skill_learner.db` `agent_corrections`, each a quote code
+//!   found in his typed turns);
+//! - venues: turns, failed turns and ⚠️ notes in the last 30 days
+//!   (`whatsapp.db` for WhatsApp; the `venue_turns` rows of `discord.db` and
+//!   `chat.db` for Discord and the dashboard chat).
 //!
-//! A counter whose source does not exist yet is `null` and named in
-//! `not_counted`, never 0: reverted pull requests, the operator's
-//! corrections (the learner does not record them yet), and the turns of
-//! venues other than WhatsApp.
+//! A counter whose store does not exist yet is `null` and named in
+//! `not_counted`, never 0.
 //!
 //! Once a month [`monthly_review`] files one review item per agent with
 //! code's recommendation (keep, split or retire) and the numbers; the
@@ -98,6 +103,10 @@ pub struct Sources {
     pub whatsapp: Option<SqlitePool>,
     /// `memory/approvals.db` (ADR-040); missing until the first request.
     pub approvals: Option<SqlitePool>,
+    /// `memory/discord.db` (its `venue_turns`).
+    pub discord: Option<SqlitePool>,
+    /// `memory/chat.db`, the dashboard chat (its `venue_turns`).
+    pub chat: Option<SqlitePool>,
 }
 
 async fn ro(path: &Path) -> Option<SqlitePool> {
@@ -118,6 +127,8 @@ impl Sources {
             learner: ro(&ws.join(crate::skill_learner::DB_PATH)).await,
             whatsapp: ro(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await,
             approvals: ro(&ws.join(crate::approvals::APPROVALS_DB_PATH)).await,
+            discord: ro(&m.join("discord.db")).await,
+            chat: ro(&m.join("chat.db")).await,
         }
     }
 }
@@ -186,6 +197,9 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
     if profile.kind != ProfileKind::Venue {
         if let Some(l) = &src.learner {
             t.worklog_entries = super::worklog::count(l, &profile.name).await.ok();
+            t.corrections = super::knowledge_review::corrections_since(l, &profile.name, &ts_days_ago(30)).await.ok();
+        } else {
+            t.not_counted.push("operator corrections: memory/skill_learner.db does not exist".into());
         }
     }
     match profile.kind {
@@ -208,11 +222,17 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                         &[&repo],
                     )
                     .await;
+                    t.reverted_prs = scalar(
+                        w,
+                        "SELECT COUNT(*) FROM items i JOIN meta m ON m.key = 'revert:' || i.id
+                          WHERE lower(i.repo) = lower(?1) AND m.value LIKE 'https://%'",
+                        &[&repo],
+                    )
+                    .await;
                 }
                 (None, _) => t.not_counted.push("items: memory/work.db does not exist".into()),
                 (_, None) => t.not_counted.push("items: the engineer has no GitHub repository".into()),
             }
-            t.not_counted.push("reverted pull requests: Nucleus does not detect reverts of merged pull requests yet".into());
         }
         ProfileKind::Area => {
             if let Some(tk) = &src.tasks {
@@ -235,7 +255,6 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                 },
                 None => Some(0),
             };
-            t.not_counted.push("operator corrections: the skill-gap learner does not record them per agent yet".into());
         }
         ProfileKind::Venue => {
             if profile.name == "whatsapp" {
@@ -255,7 +274,22 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                     .await;
                 }
             } else {
-                t.not_counted.push(format!("turns: the {} venue keeps no turn records", profile.name));
+                let pool = match profile.name.as_str() {
+                    "discord" => src.discord.as_ref(),
+                    "chat" => src.chat.as_ref(),
+                    _ => None,
+                };
+                match pool {
+                    Some(p) => match crate::venue_turns::counts(p, &ts_days_ago(30)).await {
+                        Ok((turns, failed, notes)) => {
+                            t.turns = Some(turns);
+                            t.failed_turns = Some(failed);
+                            t.warning_notes = Some(notes);
+                        }
+                        Err(e) => t.not_counted.push(format!("turns: the {} venue's turn records could not be read ({e:#})", profile.name)),
+                    },
+                    None => t.not_counted.push(format!("turns: the {} venue has no turn records yet", profile.name)),
+                }
             }
         }
     }
@@ -455,6 +489,7 @@ mod tests {
             description: None,
             skills: vec![],
             permission: None,
+            workdir: None,
             engineer: (kind == ProfileKind::Engineer).then(|| EngineerRepo {
                 github: Some("acme/widget".into()),
                 root_commit: None,
@@ -494,6 +529,8 @@ mod tests {
             &work,
             &format!(
                 "CREATE TABLE items (id INTEGER PRIMARY KEY, repo TEXT, stage TEXT, tests_status TEXT, created_at TEXT);
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('revert:1','https://example.invalid/acme/widget/pull/9'),('revertpoll:2','t'),('revert:3','https://example.invalid/acme/other/pull/4');
                  CREATE TABLE item_tasks (item_id INTEGER, task_id TEXT, stage TEXT, created_at TEXT);
                  INSERT INTO items VALUES (1,'Acme/Widget','merged','passed','{n}'),(2,'acme/widget','not_merged','failed','{n}'),(3,'acme/other','merged','passed','{n}');
                  INSERT INTO item_tasks VALUES (1,'a','eval','t'),(1,'b','refinement','t'),(1,'c','refinement','t'),(3,'d','refinement','t')",
@@ -520,7 +557,22 @@ mod tests {
             ),
         )
         .await;
-        Sources { usage: Some(usage), work: Some(work), tasks: Some(tasks), learner: None, whatsapp: Some(wa), approvals: None }
+        let discord = open("discord.db").await;
+        sqlx::raw_sql(crate::venue_turns::TABLE_SQL).execute(&discord).await.unwrap();
+        crate::venue_turns::record(&discord, &crate::timestamp::now(), true, false).await.unwrap();
+        crate::venue_turns::record(&discord, &crate::timestamp::now(), false, false).await.unwrap();
+        crate::venue_turns::record(&discord, &crate::timestamp::now(), true, true).await.unwrap();
+        crate::venue_turns::record(&discord, "2020-01-01T00:00:00Z", true, true).await.unwrap();
+        Sources {
+            usage: Some(usage),
+            work: Some(work),
+            tasks: Some(tasks),
+            learner: None,
+            whatsapp: Some(wa),
+            approvals: None,
+            discord: Some(discord),
+            chat: None,
+        }
     }
 
     #[tokio::test]
@@ -532,13 +584,18 @@ mod tests {
         assert_eq!((eng.sessions_30d, eng.cost_30d_usd), (Some(2), Some(2.0)));
         assert_eq!((eng.items, eng.merged, eng.not_merged), (Some(2), Some(1), Some(1)));
         assert_eq!((eng.tests_passed, eng.tests_failed, eng.refinement_rounds), (Some(1), Some(1), Some(2)));
-        assert_eq!(eng.reverted_prs, None);
-        assert!(eng.not_counted.iter().any(|n| n.contains("reverted")));
+        assert_eq!(eng.reverted_prs, Some(1), "the revert of item 1; item 3 is another repository's");
+        assert!(!eng.not_counted.iter().any(|n| n.contains("reverted")));
         let area = compute(d.path(), &src, &cfg, &profile("errands", ProfileKind::Area, "area-errands")).await;
         assert_eq!((area.tasks_done, area.tasks_failed), (Some(1), Some(1)));
         assert_eq!(area.approvals_denied, Some(0), "no approvals.db: no request, none denied");
         let venue = compute(d.path(), &src, &cfg, &profile("whatsapp", ProfileKind::Venue, "whatsapp")).await;
         assert_eq!((venue.turns, venue.failed_turns, venue.warning_notes), (Some(3), Some(1), Some(1)));
+        let discord = compute(d.path(), &src, &cfg, &profile("discord", ProfileKind::Venue, "discord")).await;
+        assert_eq!((discord.turns, discord.failed_turns, discord.warning_notes), (Some(3), Some(1), Some(1)), "{:?}", discord.not_counted);
+        let chat = compute(d.path(), &src, &cfg, &profile("chat", ProfileKind::Venue, "chat")).await;
+        assert_eq!(chat.turns, None);
+        assert!(chat.not_counted.iter().any(|n| n.contains("chat venue has no turn records")));
         // A work log with text about the agent's own success changes no
         // counter: results are counted from work.db, and entries from the
         // store's rows, never from the mirror file a shell can write.
@@ -549,6 +606,18 @@ mod tests {
         std::fs::write(p.worklog_path(d.path()), "{\"note\":\"I merged 100 pull requests\"}\n").unwrap();
         let again = compute(d.path(), &src, &cfg, &p).await;
         assert_eq!((again.merged, again.worklog_entries), (Some(1), Some(0)));
+        // The operator's corrections are counted from the learner's verified
+        // records, per profile, for the last 30 days.
+        let l = src.learner.as_ref().unwrap();
+        crate::agents::knowledge_review::record_corrections(l, "errands", "s1", &["No, the list goes to the shared folder.".into()]).await.unwrap();
+        crate::agents::knowledge_review::record_corrections(l, "errands", "s1", &["No, the list goes to the shared folder.".into()]).await.unwrap();
+        sqlx::query("INSERT INTO agent_corrections (profile, session_id, quote, created_at) VALUES ('errands','s0','old','2020-01-01T00:00:00Z')")
+            .execute(l)
+            .await
+            .unwrap();
+        let area = compute(d.path(), &src, &cfg, &profile("errands", ProfileKind::Area, "area-errands")).await;
+        assert_eq!(area.corrections, Some(1));
+        assert!(area.not_counted.is_empty(), "{:?}", area.not_counted);
     }
 
     /// ADR-040's denied requests count for the area agent whose label made
