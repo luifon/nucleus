@@ -35,19 +35,6 @@ impl Parsed {
             .any(|(s, active)| *active && s.contains(['*', '?', '[']))
     }
 
-    /// The word as a `glob` crate pattern: quoted parts escaped.
-    fn pattern(&self) -> String {
-        self.segments
-            .iter()
-            .map(|(s, active)| {
-                if *active {
-                    s.clone()
-                } else {
-                    glob::Pattern::escape(s)
-                }
-            })
-            .collect()
-    }
 }
 
 pub fn options() -> ParserOptions {
@@ -102,6 +89,15 @@ pub fn parse(raw: &str, home: &Path) -> Result<Parsed, Unresolved> {
     for (s, active) in &segments {
         if *active {
             check_unquoted(s, raw)?;
+        }
+    }
+    // zsh `=cmd` expansion: an unquoted word that starts with `=` becomes the
+    // path of the command `cmd` (`=rm` is `/bin/rm`).
+    if let Some((first, true)) = segments.first() {
+        if first.starts_with('=') && (first.len() > 1 || segments.len() > 1) {
+            return Err(Unresolved(format!(
+                "{raw:?} starts with `=`, which zsh expands to the path of a command"
+            )));
         }
     }
     Ok(Parsed { segments })
@@ -184,95 +180,38 @@ pub fn literal(raw: &str, home: &Path) -> Result<String, Unresolved> {
 /// default; zsh refuses to run the command instead, which deletes nothing).
 pub fn expand(raw: &str, home: &Path, cwd: &Path) -> Result<Vec<String>, Unresolved> {
     let parsed = parse(raw, home)?;
-    if !parsed.has_glob() {
-        return Ok(vec![parsed.text()]);
-    }
-    let pattern = parsed.pattern();
-    let relative = !pattern.starts_with('/');
-    let full = if relative {
-        format!(
-            "{}/{}",
-            glob::Pattern::escape(&cwd.to_string_lossy()),
-            pattern
-        )
-    } else {
-        pattern.clone()
-    };
-    let opts = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: true,
-    };
-    let paths = glob::glob_with(&full, opts)
-        .map_err(|e| Unresolved(format!("{raw:?} is not a valid glob: {e}")))?;
-    let mut out = Vec::new();
-    for p in paths {
-        let p = p.map_err(|e| Unresolved(format!("{raw:?}: {e}")))?;
-        let shown = if relative {
-            p.strip_prefix(cwd).map(Path::to_path_buf).unwrap_or(p)
-        } else {
-            p
-        };
-        out.push(shown.to_string_lossy().into_owned());
-    }
-    if out.is_empty() {
-        return Ok(vec![parsed.text()]);
-    }
-    out.sort();
-    Ok(out)
+    parsed.expand(cwd, false)
 }
 
-/// Lexical absolute path: `rel` joined onto `cwd`, `.` and `..` removed.
-pub fn absolute(cwd: &Path, rel: &str) -> PathBuf {
-    let joined = if rel.starts_with('/') {
-        PathBuf::from(rel)
-    } else {
-        cwd.join(rel)
-    };
-    let mut out = PathBuf::from("/");
-    for c in joined.components() {
-        match c {
-            std::path::Component::RootDir | std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
+impl Parsed {
+    /// Expand this word; with `noglob` (zsh's precommand modifier) the
+    /// glob characters stay literal.
+    pub fn expand(&self, cwd: &Path, noglob: bool) -> Result<Vec<String>, Unresolved> {
+        if noglob {
+            return Ok(vec![self.text()]);
+        }
+        match crate::glob::Pattern::new(&self.segments).map_err(Unresolved)? {
+            None => Ok(vec![self.text()]),
+            Some(p) => {
+                let out = p.expand(cwd).map_err(Unresolved)?;
+                if out.is_empty() {
+                    Ok(vec![self.text()])
+                } else {
+                    Ok(out)
+                }
             }
-            std::path::Component::Normal(n) => out.push(n),
-            std::path::Component::Prefix(_) => {}
         }
     }
-    out
 }
 
-/// The path used in the list and for the folder checks: the parent folder
-/// resolved through symlinks (as far as it exists), the last component kept
-/// as written, because `rm` removes a symlink itself and not its target.
-pub fn check_path(abs: &Path) -> PathBuf {
-    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
-        return abs.to_path_buf();
-    };
-    canonical_prefix(parent).join(name)
+/// Lexical absolute path (see `fsx::lexical`).
+pub fn absolute(cwd: &Path, rel: &str) -> PathBuf {
+    crate::fsx::lexical(cwd, rel)
 }
 
 /// `p` with its longest existing prefix canonicalized.
 pub fn canonical_prefix(p: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut cur = p.to_path_buf();
-    loop {
-        if let Ok(c) = cur.canonicalize() {
-            let mut out = c;
-            for r in rest.iter().rev() {
-                out.push(r);
-            }
-            return out;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                cur = parent.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
+    crate::fsx::canonical_prefix(p)
 }
 
 #[cfg(test)]
@@ -319,6 +258,14 @@ mod tests {
         assert_eq!(command_substitutions("\"$(rm x)\"").unwrap(), vec!["rm x"]);
         assert_eq!(command_substitutions("`rm y`").unwrap(), vec!["rm y"]);
         assert!(command_substitutions("plain").unwrap().is_empty());
+    }
+
+    #[test]
+    fn zsh_equals_is_unresolved() {
+        assert!(literal("=rm", &home()).is_err());
+        assert!(literal("'=rm'", &home()).is_ok());
+        assert!(literal("=", &home()).is_ok());
+        assert!(literal("a=b", &home()).is_ok());
     }
 
     #[test]

@@ -4,24 +4,25 @@
 //! 2. Find every delete action. A part the guard cannot read is refused with
 //!    a request to rewrite it.
 //! 3. No delete action, or an empty list: the command passes untouched.
-//! 4. Run the dry run of each action and build one sorted list.
+//! 4. List each action (the dry run) and build one sorted list.
 //! 5. A list that needs the operator goes to ADR-040 (`approval`), which
 //!    grants nothing yet: refused.
-//! 6. Otherwise the first attempt is refused with the list and a token; an
-//!    attempt that carries the token passes only when the token computed
-//!    again from the same command, folder and list is equal.
+//! 6. Otherwise the first attempt is refused with the list and a token. An
+//!    attempt that carries a token passes only when the guard issued that
+//!    token for the same session, folder, command and list, less than ten
+//!    minutes ago, and it was not used before (`tokens.rs`).
 
 use crate::approval::{self, ApprovalRequest, OperatorDecision};
-use crate::dryrun;
+use crate::deadline;
+use crate::dryrun::{self, Ctx};
 use crate::policy::{Case, Policy};
-use crate::runner::Runner;
+use crate::tokens::{self, Rejected, TOKEN_LEN};
 use crate::walk::{self, Env};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The comment that carries the token on the second attempt.
 pub const MARKER: &str = "# delete-guard:";
-const TOKEN_LEN: usize = 16;
 /// Items shown in a refusal that goes to the operator.
 const SHOWN_ESCALATED: usize = 20;
 
@@ -37,7 +38,10 @@ pub struct Input<'a> {
     pub command: &'a str,
     pub cwd: &'a Path,
     pub home: &'a Path,
+    /// The hook input's `session_id`; required for a token.
     pub session_id: Option<&'a str>,
+    /// Where issued tokens are stored.
+    pub state_dir: &'a Path,
 }
 
 fn sha256_hex(parts: &[&str]) -> String {
@@ -51,16 +55,6 @@ fn sha256_hex(parts: &[&str]) -> String {
 
 pub fn manifest_hash(lines: &[String]) -> String {
     sha256_hex(&["delete-guard manifest v1", &lines.join("\n")])
-}
-
-pub fn token(cwd: &Path, command: &str, manifest_hash: &str) -> String {
-    sha256_hex(&[
-        "delete-guard token v1",
-        &cwd.to_string_lossy(),
-        command,
-        manifest_hash,
-    ])[..TOKEN_LEN]
-        .to_string()
 }
 
 pub fn action_hash(cwd: &Path, command: &str, session_id: Option<&str>) -> String {
@@ -111,7 +105,27 @@ fn trash_hint(home: &Path) -> String {
     )
 }
 
-pub fn decide(input: &Input, policy: &Policy, runner: &dyn Runner) -> Decision {
+/// The decision, within the time limit (finding H14).
+pub fn decide(input: &Input, policy: &Policy) -> Decision {
+    decide_with(input, policy, &Ctx::system(input.home))
+}
+
+pub fn decide_with(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
+    deadline::start(deadline::DECIDE_LIMIT);
+    let d = decide_inner(input, policy, ctx);
+    if deadline::check().is_err() {
+        if let Decision::Pass = d {
+            return Decision::Deny(format!(
+                "Delete guard (ADR-041): the guard did not finish within {}s, so it refuses the command. The command has not run. Split it into smaller commands. {}",
+                deadline::DECIDE_LIMIT.as_secs(),
+                trash_hint(input.home)
+            ));
+        }
+    }
+    d
+}
+
+fn decide_inner(input: &Input, policy: &Policy, ctx: &Ctx) -> Decision {
     let (command, given) = split_marker(input.command);
     let env = Env {
         home: input.home.to_path_buf(),
@@ -128,7 +142,7 @@ pub fn decide(input: &Input, policy: &Policy, runner: &dyn Runner) -> Decision {
     };
     if !found.refusals.is_empty() {
         return Decision::Deny(format!(
-            "Delete guard (ADR-041): the guard cannot read part of this command, so it cannot list what it deletes. The command has not run.\n{}\nRewrite the command in a plain form: literal paths (globs are fine), no variables or command substitutions in what it deletes, no eval of non-literal text, no inline code that deletes or starts programs.\n{}",
+            "Delete guard (ADR-041): the guard cannot read part of this command, so it cannot list what it deletes. The command has not run.\n{}\nRewrite the command in a plain form: literal paths (globs are fine), no variables or command substitutions in what it deletes, no eval of non-literal text, no inline code that deletes or starts programs, and each delete as a command of its own.\n{}",
             found.refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"),
             trash_hint(input.home)
         ));
@@ -139,9 +153,12 @@ pub fn decide(input: &Input, policy: &Policy, runner: &dyn Runner) -> Decision {
     let mut items = Vec::new();
     let mut unlisted = Vec::new();
     for op in &found.ops {
-        let l = dryrun::list(op, runner);
+        let l = dryrun::list(op, ctx);
         items.extend(l.items);
         unlisted.extend(l.unlisted);
+    }
+    if let Err(e) = deadline::check() {
+        unlisted.push(e);
     }
     items.sort();
     items.dedup_by(|a, b| a.line == b.line);
@@ -168,27 +185,76 @@ pub fn decide(input: &Input, policy: &Policy, runner: &dyn Runner) -> Decision {
             }
         };
     }
-    let expected = token(input.cwd, command, &mhash);
+    let Some(session) = input.session_id.filter(|s| !s.is_empty()) else {
+        return Decision::Deny(format!(
+            "Delete guard (ADR-041): this command deletes {} item(s), and the hook input has no session id, so the guard cannot issue a token. The command has not run.",
+            lines.len()
+        ));
+    };
+    // A single rm with globs: the token goes only to the same command with
+    // each path written out, so files that match later are not deleted
+    // unlisted (finding M3).
+    if let Some(g) = &found.glob_rewrite {
+        let b = tokens::binding(session, input.cwd, &g.command, &mhash);
+        let head = if given.is_some() {
+            "this command uses globs, so a token is accepted only on the command with the paths written out. The command has not run".to_string()
+        } else {
+            format!("this command deletes or overwrites the {} item(s) below. The command has not run", lines.len())
+        };
+        return issue_and_deny(input, &b, &lines, Some(g.command.clone()), &head);
+    }
+    let binding = tokens::binding(session, input.cwd, command, &mhash);
     match given {
-        Some(t) if t == expected => Decision::Pass,
-        Some(_) => Decision::Deny(list_text(
-            "the list of what this command deletes is not the one the token was given for (the files or the command changed). The command has not run. This is the list now",
+        Some(t) => match tokens::consume(input.state_dir, &t, &binding) {
+            Ok(Ok(())) => Decision::Pass,
+            Ok(Err(Rejected::Mismatch)) => issue_and_deny(
+                input,
+                &binding,
+                &lines,
+                None,
+                "the list of what this command deletes is not the one the token was given for (the session, the folder, the files or the command changed). The command has not run. This is the list now",
+            ),
+            Ok(Err(Rejected::Unknown)) => issue_and_deny(
+                input,
+                &binding,
+                &lines,
+                None,
+                "the token was not issued by the guard for this command, was used already, or is older than 10 minutes. The command has not run. This is the list now",
+            ),
+            Err(e) => Decision::Deny(format!(
+                "Delete guard (ADR-041): the token store cannot be used ({e}). The command has not run."
+            )),
+        },
+        None => issue_and_deny(
+            input,
+            &binding,
             &lines,
-            &expected,
-            input.home,
-        )),
-        None => Decision::Deny(list_text(
+            None,
             &format!("this command deletes or overwrites the {} item(s) below. The command has not run", lines.len()),
-            &lines,
-            &expected,
-            input.home,
+        ),
+    }
+}
+
+fn issue_and_deny(input: &Input, binding: &str, lines: &[String], send: Option<String>, head: &str) -> Decision {
+    match tokens::issue(input.state_dir, binding) {
+        Ok(token) => Decision::Deny(list_text(head, lines, &token, send.as_deref(), input.home)),
+        Err(e) => Decision::Deny(format!(
+            "Delete guard (ADR-041): the token store cannot be used ({e}). The command has not run."
         )),
     }
 }
 
-fn list_text(head: &str, lines: &[String], token: &str, home: &Path) -> String {
+fn list_text(head: &str, lines: &[String], token: &str, send: Option<&str>, home: &Path) -> String {
+    let how = match send {
+        Some(cmd) => format!(
+            "To run it, send this command (the globs written out as paths), with the comment at its end:\n  {cmd} {MARKER} {token}"
+        ),
+        None => format!(
+            "To run the command, send it again unchanged with this comment at its end:\n  {MARKER} {token}"
+        ),
+    };
     format!(
-        "Delete guard (ADR-041): {head}:\n{}\n\nCheck the list. To run the command, send it again unchanged with this comment at its end:\n  {MARKER} {token}\nThe guard lists the items again and lets the command run only if the list is the same.\nIf an item must not be deleted, change the command. {}",
+        "Delete guard (ADR-041): {head}:\n{}\n\nCheck the list. {how}\nThe token works once, for this session, within 10 minutes. The guard lists the items again and lets the command run only if the list is the same.\nIf an item must not be deleted, change the command. {}",
         lines.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"),
         trash_hint(home)
     )

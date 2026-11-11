@@ -1,39 +1,58 @@
 #!/usr/bin/env bash
-# Add the delete guard (ADR-041 layer 1) to the user-level Claude Code
-# settings file, and write the machine's guard configuration if it has none.
+# Install the delete guard (ADR-041 layer 1): copy the hook wrapper and the
+# guard binary to a per-user folder that does not depend on a checkout, add
+# the hook to the user-level Claude Code settings file, and write the
+# machine's guard configuration if it has none.
 #
 # Usage:
 #   tools/hooks/install-delete-guard.sh [--settings FILE] [--config FILE]
-#                                       [--protect DIR]... [--allow DIR]...
+#        [--dest DIR] [--binary FILE] [--nucleus-root DIR]
+#        [--protect DIR]... [--allow DIR]...
 #   tools/hooks/install-delete-guard.sh --uninstall [--settings FILE]
 #
-#   --settings FILE  the settings file (default ~/.claude/settings.json)
+#   --settings FILE  the settings file (default ~/.claude/settings.json). A
+#                    symlink is followed: the file it points to is changed.
 #   --config FILE    the guard configuration (default
 #                    ~/.config/nucleus/delete-guard.toml); written only when
 #                    it does not exist
+#   --dest DIR       where the wrapper and the binary are copied (default
+#                    ~/.local/share/nucleus/hooks)
+#   --binary FILE    the guard binary to copy (default
+#                    target/release/delete-guard of this checkout; build it
+#                    with `cargo build --release -p delete-guard`)
+#   --nucleus-root DIR  the Nucleus checkout whose memory/ folder is allowed
+#                    (default $NUCLEUS_WORKSPACE_ROOT, else the main checkout
+#                    of this repository, never a worktree)
 #   --protect DIR    a top-level folder no delete may remove without the
 #                    operator (the vault root, the repositories folder). The
 #                    home folder is always protected. Repeatable.
 #   --allow DIR      a folder where deletes need no operator, besides the
-#                    working folder and /tmp. This checkout's memory/ folder
-#                    is always added. Repeatable.
-#   --uninstall      remove the hook entry; the configuration stays.
+#                    working folder and /tmp. Repeatable.
+#   --uninstall      remove the hook entry; the copied files and the
+#                    configuration stay.
 #
-# Running it again does not add a second entry. The settings file is written
-# through a temporary file and a rename; a file that is not valid JSON is not
-# changed. The hook entry points at tools/hooks/delete-guard.sh of this
-# checkout, which runs target/release/nucleus of the same checkout.
+# The settings entry runs the copied wrapper through a guard that refuses
+# every Bash command (exit 2) when the wrapper is missing, has
+# "onFailure": "block" (a hook that fails or times out blocks the command;
+# Claude Code 2.1.295 or later) and a 60-second timeout. Running the
+# installer again replaces an earlier delete-guard entry instead of adding a
+# second one. The settings file is changed under a lock, through a temporary
+# file and a rename, only if nobody changed it since it was read; a file that
+# is not valid JSON is not changed.
 
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
-hook="$here/delete-guard.sh"
+wrapper_src="$here/delete-guard.sh"
 
 settings="$HOME/.claude/settings.json"
 config="$HOME/.config/nucleus/delete-guard.toml"
+dest="$HOME/.local/share/nucleus/hooks"
+binary="$repo/target/release/delete-guard"
+nucleus_root=""
 protect=()
-allow=("$repo/memory")
+allow=()
 uninstall=0
 
 die() { echo "install-delete-guard: $*" >&2; exit 1; }
@@ -42,48 +61,116 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; shift 2 ;;
     --config) [ $# -ge 2 ] || die "--config needs a file"; config="$2"; shift 2 ;;
+    --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; shift 2 ;;
+    --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
+    --nucleus-root) [ $# -ge 2 ] || die "--nucleus-root needs a folder"; nucleus_root="$2"; shift 2 ;;
     --protect) [ $# -ge 2 ] || die "--protect needs a folder"; protect+=("$2"); shift 2 ;;
     --allow) [ $# -ge 2 ] || die "--allow needs a folder"; allow+=("$2"); shift 2 ;;
     --uninstall) uninstall=1; shift ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
 command -v jq >/dev/null || die "jq is required"
-[ -x "$hook" ] || die "$hook is missing or not executable"
 
-for d in "${protect[@]+"${protect[@]}"}" "${allow[@]}"; do
+case "$dest" in /*) ;; *) die "--dest must be an absolute path: $dest" ;; esac
+for d in "${protect[@]+"${protect[@]}"}" "${allow[@]+"${allow[@]}"}" ${nucleus_root:+"$nucleus_root"}; do
   case "$d" in /*) ;; *) die "folders must be absolute paths: $d" ;; esac
 done
 
+if [ "$uninstall" -eq 0 ]; then
+  [ -x "$wrapper_src" ] || die "$wrapper_src is missing or not executable"
+  [ -x "$binary" ] || die "the guard binary $binary is missing; build it with: cargo build --release -p delete-guard"
+fi
+
+# The main checkout, never a worktree: its memory/ folder is the one the bots
+# write.
+if [ -z "$nucleus_root" ]; then
+  if [ -n "${NUCLEUS_WORKSPACE_ROOT:-}" ]; then
+    nucleus_root="$NUCLEUS_WORKSPACE_ROOT"
+  elif common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    nucleus_root="$(dirname "$common")"
+  else
+    nucleus_root="$repo"
+  fi
+fi
+allow=("$nucleus_root/memory" "${allow[@]+"${allow[@]}"}")
+
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+wrapper="$dest/delete-guard.sh"
+# The command Claude Code runs. When the wrapper is missing it refuses.
+hook_cmd="[ -x $(sq "$wrapper") ] && exec $(sq "$wrapper"); echo $(sq "Delete guard (ADR-041): $wrapper is missing, so no Bash command can be checked; the command has not run. Run tools/hooks/install-delete-guard.sh again.") >&2; exit 2"
+
+# --- copied files ------------------------------------------------------------
+
+if [ "$uninstall" -eq 0 ]; then
+  mkdir -p "$dest"
+  for pair in "$binary:delete-guard" "$wrapper_src:delete-guard.sh"; do
+    src="${pair%:*}"; name="${pair##*:}"
+    tmp="$(mktemp "$dest/.$name.XXXXXX")"
+    cp "$src" "$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$dest/$name"
+  done
+  echo "files: copied the wrapper and the binary to $dest"
+fi
+
 # --- settings file ---------------------------------------------------------
+
+# A symlinked settings file (dotfiles setups): change the file it points to.
+hops=0
+while [ -L "$settings" ]; do
+  target="$(readlink "$settings")"
+  case "$target" in /*) ;; *) target="$(cd "$(dirname "$settings")" && pwd -P)/$target" ;; esac
+  settings="$target"
+  hops=$((hops + 1))
+  [ "$hops" -lt 20 ] || die "too many symlinks at the settings file"
+done
 
 if [ -e "$settings" ]; then
   jq -e 'type == "object"' "$settings" >/dev/null 2>&1 \
     || die "$settings is not a JSON object; not changed"
-  current="$(cat "$settings")"
 else
   [ "$uninstall" -eq 1 ] && { echo "no settings file at $settings; nothing to remove"; exit 0; }
   mkdir -p "$(dirname "$settings")"
+fi
+
+lock="$settings.delete-guard.lock"
+tries=0
+until mkdir "$lock" 2>/dev/null; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 50 ] || die "$lock exists; another installer runs, or remove it"
+  sleep 0.1
+done
+trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+
+if [ -e "$settings" ]; then
+  before_sum="$(shasum -a 256 < "$settings")"
+  current="$(cat "$settings")"
+else
+  before_sum=""
   current='{}'
 fi
 
+# Every earlier delete-guard entry is removed (also one that points into a
+# checkout); the new one is added unless uninstalling.
+strip='
+  if .hooks.PreToolUse then
+    .hooks.PreToolUse |= (map(.hooks |= map(select((.command // "") | contains("delete-guard.sh") | not)))
+                          | map(select((.hooks | length) > 0)))
+  else . end'
 if [ "$uninstall" -eq 1 ]; then
-  updated="$(printf '%s' "$current" | jq --arg cmd "$hook" '
-    if .hooks.PreToolUse then
-      .hooks.PreToolUse |= (map(.hooks |= map(select(.command != $cmd)))
-                            | map(select((.hooks | length) > 0)))
-    else . end')"
+  updated="$(printf '%s' "$current" | jq "$strip")"
 else
-  updated="$(printf '%s' "$current" | jq --arg cmd "$hook" '
+  updated="$(printf '%s' "$current" | jq --arg cmd "$hook_cmd" "$strip"' |
     .hooks //= {} |
     .hooks.PreToolUse //= [] |
-    if any(.hooks.PreToolUse[]; any(.hooks[]?; .command == $cmd)) then .
-    else .hooks.PreToolUse += [{
+    .hooks.PreToolUse += [{
       "matcher": "Bash",
-      "hooks": [{"type": "command", "command": $cmd, "timeout": 60}]
-    }] end')"
+      "hooks": [{"type": "command", "command": $cmd, "timeout": 60, "onFailure": "block"}]
+    }]')"
 fi
 
 if [ "$(printf '%s' "$current" | jq -S .)" = "$(printf '%s' "$updated" | jq -S .)" ]; then
@@ -93,12 +180,17 @@ else
   printf '%s\n' "$updated" > "$tmp"
   if [ -e "$settings" ]; then
     chmod "$(stat -f '%Lp' "$settings" 2>/dev/null || stat -c '%a' "$settings")" "$tmp"
+    now_sum="$(shasum -a 256 < "$settings")"
+    if [ "$now_sum" != "$before_sum" ]; then
+      rm -f "$tmp"
+      die "$settings changed while the installer ran; not changed. Run it again."
+    fi
   fi
   mv "$tmp" "$settings"
   if [ "$uninstall" -eq 1 ]; then
     echo "settings: removed the delete guard from $settings"
   else
-    echo "settings: added the delete guard to $settings ($hook)"
+    echo "settings: added the delete guard to $settings ($wrapper)"
   fi
 fi
 

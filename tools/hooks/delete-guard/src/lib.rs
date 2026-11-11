@@ -10,19 +10,27 @@
 //! integration point in `approval`, which grants nothing until ADR-040 is
 //! built.
 //!
-//! Entry points: `nucleus delete-guard hook` (reads the hook JSON on stdin)
-//! and `nucleus delete-guard check` (one command from the terminal). The
-//! committed wrapper `tools/hooks/delete-guard.sh` runs the hook and turns
-//! every failure into a refusal.
+//! Entry points: the `delete-guard` binary of this crate (installed with the
+//! wrapper under `~/.local/share/nucleus/hooks/`) and `nucleus delete-guard`,
+//! with the subcommands `hook` (reads the hook JSON on stdin) and `check`
+//! (one command from the terminal). The wrapper `tools/hooks/delete-guard.sh`
+//! runs the hook and turns every failure into a refusal.
 
 pub mod approval;
+pub mod deadline;
+pub mod docker;
 pub mod dryrun;
+pub mod emulate;
+pub mod find;
+pub mod fsx;
+pub mod gitro;
+pub mod glob;
 pub mod guard;
 pub mod inline;
 pub mod model;
 pub mod policy;
-pub mod runner;
 pub mod sql;
+pub mod tokens;
 pub mod walk;
 pub mod words;
 
@@ -38,10 +46,10 @@ const USAGE: &str = "\
 nucleus delete-guard — dry run before any delete (ADR-041)
 
 Usage:
-  nucleus delete-guard hook
+  delete-guard hook
       Read a Claude Code PreToolUse JSON object on stdin. Print nothing to
       let the command run, or a JSON deny decision.
-  nucleus delete-guard check [--cwd <dir>] [--session <id>] -- <command>
+  delete-guard check [--cwd <dir>] [--session <id>] -- <command>
       Decide one command and print the decision. Exit 0 = passes, 1 = refused.
 ";
 
@@ -53,7 +61,7 @@ fn home() -> Result<PathBuf, String> {
 }
 
 /// The hook's decision for one PreToolUse JSON input.
-pub fn hook_decision(input: &str, home: &Path, runner: &dyn runner::Runner) -> Decision {
+pub fn hook_decision(input: &str, home: &Path) -> Decision {
     let v: serde_json::Value = match serde_json::from_str(input) {
         Ok(v) => v,
         Err(e) => return Decision::Deny(format!("Delete guard (ADR-041): the hook input is not valid JSON ({e}); the command has not run.")),
@@ -73,15 +81,16 @@ pub fn hook_decision(input: &str, home: &Path, runner: &dyn runner::Runner) -> D
     };
     let session = v.get("session_id").and_then(|s| s.as_str());
     let policy = policy::Policy::for_session(&cwd, home, policy::load_config(home));
+    let state = tokens::default_dir(home);
     guard::decide(
         &Input {
             command,
             cwd: &cwd,
             home,
             session_id: session,
+            state_dir: &state,
         },
         &policy,
-        runner,
     )
 }
 
@@ -97,26 +106,58 @@ pub fn deny_json(reason: &str) -> String {
     .to_string()
 }
 
-/// `nucleus delete-guard <sub>`; returns the process exit code.
+/// `delete-guard <sub>` / `nucleus delete-guard <sub>`; returns the process
+/// exit code.
+///
+/// The decision runs on a worker thread. If it does not finish within
+/// `deadline::HARD_LIMIT`, the hook prints a refusal and exits; a panic is a
+/// refusal too. The guard therefore always answers before the hook entry's
+/// own timeout, and never answers "pass" without a finished decision
+/// (finding H14).
 pub fn run(args: Vec<OsString>) -> i32 {
     let args: Vec<String> = args
         .into_iter()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let outcome = std::panic::catch_unwind(|| run_inner(&args));
-    match outcome {
-        Ok(code) => code,
-        Err(_) => {
+    let hook = args.first().map(String::as_str) == Some("hook");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("delete-guard".into())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(|| run_inner(&args));
+            let _ = tx.send(outcome);
+        });
+    if worker.is_err() {
+        println!("{}", deny_json("Delete guard (ADR-041): the guard could not start; the command has not run."));
+        return 0;
+    }
+    match rx.recv_timeout(deadline::HARD_LIMIT) {
+        Ok(Ok(code)) => code,
+        Ok(Err(_)) => {
             // A guard that fails refuses; it never lets the command through.
             println!("{}", deny_json("Delete guard (ADR-041): the guard failed while checking this command; the command has not run."));
             0
+        }
+        Err(_) => {
+            let text = format!(
+                "Delete guard (ADR-041): the guard did not decide within {}s; the command has not run. Split it into smaller commands.",
+                deadline::HARD_LIMIT.as_secs()
+            );
+            if hook {
+                println!("{}", deny_json(&text));
+            } else {
+                println!("refused\n{text}");
+            }
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            // Exit now: the worker may be blocked in a system call.
+            std::process::exit(if hook { 0 } else { 1 });
         }
     }
 }
 
 fn run_inner(args: &[String]) -> i32 {
-    let runner = runner::System::default();
     match args.first().map(String::as_str) {
         Some("hook") => {
             let mut input = String::new();
@@ -130,7 +171,7 @@ fn run_inner(args: &[String]) -> i32 {
                 return 0;
             }
             let decision = match home() {
-                Ok(h) => hook_decision(&input, &h, &runner),
+                Ok(h) => hook_decision(&input, &h),
                 Err(e) => Decision::Deny(format!(
                     "Delete guard (ADR-041): {e}; the command has not run."
                 )),
@@ -174,13 +215,15 @@ fn run_inner(args: &[String]) -> i32 {
                 }
             };
             let policy = policy::Policy::for_session(&cwd, &home, policy::load_config(&home));
+            let state = tokens::default_dir(&home);
             let input = Input {
                 command: &command,
                 cwd: &cwd,
                 home: &home,
                 session_id: session.as_deref(),
+                state_dir: &state,
             };
-            match guard::decide(&input, &policy, &runner) {
+            match guard::decide(&input, &policy) {
                 Decision::Pass => {
                     println!("pass");
                     0

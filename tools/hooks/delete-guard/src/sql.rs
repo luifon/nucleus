@@ -44,14 +44,27 @@ impl Statement {
         &self.text[self.tokens[from].start..end]
     }
 
-    /// True when the statement holds one of the delete keywords anywhere.
+    /// True when the statement holds a keyword that deletes or overwrites
+    /// data anywhere: `DELETE`, `DROP`, `TRUNCATE`, `UPDATE` (also
+    /// `ON CONFLICT DO UPDATE`), `REPLACE` (also `INSERT OR REPLACE`),
+    /// `MERGE`.
     pub fn deletes(&self) -> bool {
         (0..self.tokens.len()).any(|i| {
             matches!(
                 self.word(i).as_deref(),
-                Some("DELETE" | "DROP" | "TRUNCATE")
+                Some("DELETE" | "DROP" | "TRUNCATE" | "UPDATE" | "REPLACE" | "MERGE")
             )
         })
+    }
+
+    /// True when the statement holds `word` as a keyword.
+    pub fn has_word(&self, word: &str) -> bool {
+        (0..self.tokens.len()).any(|i| self.is_word(i, word))
+    }
+
+    /// The first keyword of the statement, upper case.
+    pub fn first_word(&self) -> String {
+        self.word(0).unwrap_or_default()
     }
 }
 
@@ -218,6 +231,8 @@ pub enum SqliteDelete {
     /// `DELETE FROM <table> … [WHERE …]`: the table as written and the
     /// `SELECT` that returns the rowid of every deleted row.
     Rows { table: String, select: String },
+    /// `UPDATE <table> SET … [WHERE …]`: the rows it overwrites.
+    Updates { table: String, select: String },
     /// `DROP TABLE|INDEX|VIEW|TRIGGER [IF EXISTS] <name>`.
     Drop {
         kind: String,
@@ -275,6 +290,51 @@ pub fn sqlite_delete(st: &Statement) -> SqliteDelete {
             .collect::<Vec<_>>()
             .join(" ");
         return SqliteDelete::Rows { table, select };
+    }
+    if first == "UPDATE" {
+        // UPDATE [OR …] table SET … [FROM …] [WHERE …] [RETURNING …]
+        let mut j = 1;
+        if st.is_word(1, "OR") {
+            j = 3;
+        }
+        let start = j;
+        let mut end = j + 1;
+        if st.tokens.get(j + 1).map(|t| &t.tok) == Some(&Tok::Punct('.')) {
+            end = j + 3;
+        }
+        if !st.is_word(end, "SET") {
+            return SqliteDelete::Unlisted(format!("unexpected UPDATE form: {}", st.text.trim()));
+        }
+        let table = st.slice(start, end).to_string();
+        let mut depth = 0i32;
+        let (mut where_at, mut end_at) = (None, n);
+        for k in end..n {
+            match st.tokens[k].tok {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth -= 1,
+                _ if depth == 0 => match st.word(k).as_deref() {
+                    Some("WHERE") if where_at.is_none() => where_at = Some(k),
+                    Some("RETURNING") => {
+                        end_at = k;
+                        break;
+                    }
+                    Some("FROM" | "ORDER" | "LIMIT") => {
+                        return SqliteDelete::Unlisted(format!(
+                            "UPDATE with FROM, ORDER BY or LIMIT: {}",
+                            st.text.trim()
+                        ))
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let where_clause = where_at.map(|w| st.slice(w, end_at)).unwrap_or("");
+        let select = format!("SELECT rowid FROM {table} {where_clause}")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return SqliteDelete::Updates { table, select };
     }
     if first == "DROP" {
         let kind = st.word(1).unwrap_or_default();
@@ -375,6 +435,17 @@ mod tests {
                 if_exists: true
             }
         );
+        let s = &statements("UPDATE t SET v = '' WHERE id > 1").unwrap()[0];
+        assert_eq!(
+            sqlite_delete(s),
+            SqliteDelete::Updates {
+                table: "t".into(),
+                select: "SELECT rowid FROM t WHERE id > 1".into()
+            }
+        );
+        let s = &statements("INSERT OR REPLACE INTO t VALUES (1)").unwrap()[0];
+        assert!(s.deletes());
+        assert!(matches!(sqlite_delete(s), SqliteDelete::Unlisted(_)));
         let s = &statements("ALTER TABLE t DROP COLUMN c").unwrap()[0];
         assert!(matches!(sqlite_delete(s), SqliteDelete::Unlisted(_)));
     }

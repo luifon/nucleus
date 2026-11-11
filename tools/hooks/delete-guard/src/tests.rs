@@ -1,12 +1,15 @@
 //! Detection, dry-run lists, tokens and escalations, against real files in
-//! scratch folders under /tmp (and real git, rsync and sqlite3); docker
-//! through recorded output.
+//! scratch folders under /tmp (and a real git repository and SQLite file);
+//! docker through a fake daemon API. Every test only decides commands; no
+//! test runs a command it decides. Review findings are named in each test.
 
+use crate::docker::fake::Fake;
+use crate::dryrun::Ctx;
 use crate::guard::{self, Decision, Input, MARKER};
 use crate::model::Op;
 use crate::policy::{Config, Policy};
-use crate::runner::{fake::Fake, Runner, System};
 use crate::walk::{self, Env};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,6 +19,7 @@ struct Scratch {
     root: PathBuf,
     work: PathBuf,
     home: PathBuf,
+    state: PathBuf,
 }
 
 fn scratch() -> Scratch {
@@ -26,6 +30,7 @@ fn scratch() -> Scratch {
     let root = dir.path().canonicalize().unwrap();
     let work = root.join("work");
     let home = root.join("home");
+    let state = root.join("state");
     fs::create_dir_all(&work).unwrap();
     fs::create_dir_all(&home).unwrap();
     Scratch {
@@ -33,12 +38,26 @@ fn scratch() -> Scratch {
         root,
         work,
         home,
+        state,
+    }
+}
+
+fn no_docker() -> Ctx {
+    Ctx {
+        docker: Err("no daemon in tests".into()),
     }
 }
 
 impl Scratch {
     fn file(&self, rel: &str, content: &str) -> PathBuf {
         let p = self.work.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn outside(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.root.join("other").join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, content).unwrap();
         p
@@ -52,18 +71,23 @@ impl Scratch {
         p
     }
 
-    fn decide_with(&self, cmd: &str, runner: &dyn Runner) -> Decision {
+    fn decide_full(&self, cmd: &str, session: &str, ctx: &Ctx) -> Decision {
         let input = Input {
             command: cmd,
             cwd: &self.work,
             home: &self.home,
-            session_id: Some("s1"),
+            session_id: Some(session),
+            state_dir: &self.state,
         };
-        guard::decide(&input, &self.policy(), runner)
+        guard::decide_with(&input, &self.policy(), ctx)
+    }
+
+    fn decide_with(&self, cmd: &str, ctx: &Ctx) -> Decision {
+        self.decide_full(cmd, "s1", ctx)
     }
 
     fn decide(&self, cmd: &str) -> Decision {
-        self.decide_with(cmd, &System::default())
+        self.decide_with(cmd, &no_docker())
     }
 
     fn ops(&self, cmd: &str) -> walk::Found {
@@ -78,23 +102,27 @@ impl Scratch {
     }
 
     fn git(&self, args: &[&str]) {
-        let st = Command::new("git")
-            .args(args)
-            .current_dir(&self.work)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .output()
-            .unwrap();
-        assert!(
-            st.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&st.stderr)
-        );
+        git_in(&self.work, args);
     }
+}
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let st = Command::new("/usr/bin/git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
 }
 
 /// The list lines and the token of a first-attempt refusal.
@@ -103,7 +131,7 @@ fn listed(d: &Decision) -> (Vec<String>, String) {
         panic!("expected a refusal, got {d:?}")
     };
     let at = text
-        .find(&format!("{MARKER} "))
+        .rfind(&format!("{MARKER} "))
         .unwrap_or_else(|| panic!("no token in:\n{text}"));
     let token = text[at + MARKER.len() + 1..][..16].to_string();
     let body = text.split_once(":\n").unwrap().1;
@@ -115,14 +143,22 @@ fn listed(d: &Decision) -> (Vec<String>, String) {
     (lines, token)
 }
 
+/// The command line a glob refusal asks to send (with its token).
+fn rewrite_line(d: &Decision) -> String {
+    let Decision::Deny(text) = d else { panic!("{d:?}") };
+    let at = text.find("with the comment at its end:\n  ").unwrap_or_else(|| panic!("no rewrite in:\n{text}"));
+    text[at + "with the comment at its end:\n  ".len()..].lines().next().unwrap().to_string()
+}
+
 fn refused_with(d: &Decision, needle: &str) {
     let Decision::Deny(text) = d else {
         panic!("expected a refusal containing {needle:?}, got Pass")
     };
-    assert!(
-        text.contains(needle),
-        "refusal does not contain {needle:?}:\n{text}"
-    );
+    assert!(text.contains(needle), "refusal does not contain {needle:?}:\n{text}");
+}
+
+fn unreadable(d: &Decision) {
+    refused_with(d, "cannot read part of this command");
 }
 
 fn escalated(d: &Decision, needle: &str) {
@@ -133,6 +169,13 @@ fn escalated(d: &Decision, needle: &str) {
 
 fn with_token(cmd: &str, token: &str) -> String {
     format!("{cmd} {MARKER} {token}")
+}
+
+/// Lines of a list, sorted, for a set of `file <work>/<rel>` items.
+fn files(w: &Path, rels: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = rels.iter().map(|r| format!("file {}/{r}", w.display())).collect();
+    v.sort();
+    v
 }
 
 // ---- harmless commands -------------------------------------------------
@@ -159,13 +202,15 @@ fn harmless_commands_pass_untouched() {
         "find . -name '*.rs' -exec grep -l foo {} +",
         "python3 -c 'import json,sys; print(json.load(sys.stdin))'",
         "node -e 'console.log(1)'",
-        "sqlite3 db.sqlite 'SELECT * FROM t'",
         "rsync -a src/ dst/",
         "docker ps -a",
         "for f in *.txt; do echo \"$f\"; done",
         "x=$(git rev-parse HEAD); echo $x",
-        "echo '# delete-guard: 0123456789abcdef'",
         "command -v rm",
+        "(( 1 > 2 ))",
+        "((i = 1 + 2))",
+        "set -euo pipefail; ls",
+        "awk '$3 > 100 {print $1}' a.txt",
     ] {
         assert_eq!(s.decide(cmd), Decision::Pass, "{cmd}");
     }
@@ -182,40 +227,19 @@ fn rm_forms_are_detected() {
     s.file("dir/in.txt", "1");
     let w = &s.work;
     let cases: Vec<(&str, Vec<String>)> = vec![
-        ("rm 'a b'", vec![format!("file {}/a b", w.display())]),
-        ("\"rm\" x.txt", vec![format!("file {}/x.txt", w.display())]),
-        ("\\rm x.txt", vec![format!("file {}/x.txt", w.display())]),
-        ("r'm' x.txt", vec![format!("file {}/x.txt", w.display())]),
-        ("/bin/rm x.txt", vec![format!("file {}/x.txt", w.display())]),
-        (
-            "sudo rm -f x.txt",
-            vec![format!("file {}/x.txt", w.display())],
-        ),
-        (
-            "env LC_ALL=C nice -n 5 rm x.txt",
-            vec![format!("file {}/x.txt", w.display())],
-        ),
-        ("rm -- -f", vec![format!("file {}/-f", w.display())]),
-        (
-            "rm -rf dir",
-            vec![
-                format!("dir {}/dir", w.display()),
-                format!("file {}/dir/in.txt", w.display()),
-            ],
-        ),
-        (
-            "rm dir/in.txt x.txt",
-            vec![
-                format!("file {}/dir/in.txt", w.display()),
-                format!("file {}/x.txt", w.display()),
-            ],
-        ),
+        ("rm 'a b'", files(w, &["a b"])),
+        ("\"rm\" x.txt", files(w, &["x.txt"])),
+        ("\\rm x.txt", files(w, &["x.txt"])),
+        ("r'm' x.txt", files(w, &["x.txt"])),
+        ("/bin/rm x.txt", files(w, &["x.txt"])),
+        ("sudo rm -f x.txt", files(w, &["x.txt"])),
+        ("env LC_ALL=C nice -n 5 rm x.txt", files(w, &["x.txt"])),
+        ("rm -- -f", files(w, &["-f"])),
+        ("rm -rf dir", vec![format!("dir {}/dir", w.display()), format!("file {}/dir/in.txt", w.display())]),
+        ("rm dir/in.txt x.txt", files(w, &["dir/in.txt", "x.txt"])),
         ("rmdir dir", vec![]), // not empty: rmdir deletes nothing
-        ("unlink x.txt", vec![format!("file {}/x.txt", w.display())]),
-        (
-            "rm missing.txt",
-            vec![format!("absent {}/missing.txt", w.display())],
-        ),
+        ("unlink x.txt", files(w, &["x.txt"])),
+        ("rm missing.txt", vec![format!("absent {}/missing.txt", w.display())]),
     ];
     for (cmd, want) in cases {
         let d = s.decide(cmd);
@@ -224,8 +248,6 @@ fn rm_forms_are_detected() {
             continue;
         }
         let (lines, _) = listed(&d);
-        let mut want = want;
-        want.sort();
         assert_eq!(lines, want, "{cmd}");
     }
 }
@@ -236,14 +258,7 @@ fn rmdir_lists_empty_folders_and_parents() {
     fs::create_dir_all(s.work.join("a/b/c")).unwrap();
     let (lines, _) = listed(&s.decide("rmdir -p a/b/c"));
     let w = s.work.display();
-    assert_eq!(
-        lines,
-        vec![
-            format!("dir {w}/a"),
-            format!("dir {w}/a/b"),
-            format!("dir {w}/a/b/c")
-        ]
-    );
+    assert_eq!(lines, vec![format!("dir {w}/a"), format!("dir {w}/a/b"), format!("dir {w}/a/b/c")]);
     let (lines, _) = listed(&s.decide("rmdir a/b/c"));
     assert_eq!(lines, vec![format!("dir {w}/a/b/c")]);
 }
@@ -269,6 +284,7 @@ fn chains_subshells_and_substitutions_are_walked() {
         ("eval 'rm g'", format!("file {w}/g")),
         ("bash <<'EOF'\nrm g\nEOF", format!("file {w}/g")),
         ("ls | rm g", format!("file {w}/g")),
+        ("trap 'rm g' EXIT", format!("file {w}/g")),
     ] {
         let (lines, _) = listed(&s.decide(cmd));
         assert_eq!(lines, vec![want], "{cmd}");
@@ -278,6 +294,18 @@ fn chains_subshells_and_substitutions_are_walked() {
     assert_eq!(lines, vec![format!("file {w}/g")]);
 }
 
+/// H1: a subshell that starts with a subshell.
+#[test]
+fn h1_nested_subshells_are_walked() {
+    let s = scratch();
+    s.file("victim", "1");
+    let want = files(&s.work, &["victim"]);
+    for cmd in ["( (rm victim) )", "( ( rm victim ) )", "true; ( (rm victim) )", "((rm victim) )"] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, want, "{cmd}");
+    }
+}
+
 #[test]
 fn globs_expand_like_the_shell() {
     let s = scratch();
@@ -285,18 +313,65 @@ fn globs_expand_like_the_shell() {
     s.file("b.txt", "1");
     s.file(".hidden.txt", "1");
     s.file("c.log", "1");
+    s.file("deep/x/y.txt", "1");
     let w = s.work.display();
     let (lines, _) = listed(&s.decide("rm *.txt"));
-    assert_eq!(
-        lines,
-        vec![format!("file {w}/a.txt"), format!("file {w}/b.txt")]
-    );
+    assert_eq!(lines, files(&s.work, &["a.txt", "b.txt"]));
+    let (lines, _) = listed(&s.decide("rm .*.txt"));
+    assert_eq!(lines, files(&s.work, &[".hidden.txt"]));
+    // zsh's recursive ** (the union of what bash and zsh delete).
+    let (lines, _) = listed(&s.decide("rm **/*.txt"));
+    assert_eq!(lines, files(&s.work, &["a.txt", "b.txt", "deep/x/y.txt"]));
     // Quoted: the literal name, which does not exist.
     let (lines, _) = listed(&s.decide("rm '*.txt'"));
     assert_eq!(lines, vec![format!("absent {w}/*.txt")]);
     // A glob without a match stays literal.
     let (lines, _) = listed(&s.decide("rm *.none"));
     assert_eq!(lines, vec![format!("absent {w}/*.none")]);
+}
+
+/// H6: `[^…]` negates, as in bash and zsh.
+#[test]
+fn h6_bracket_negation_with_caret() {
+    let s = scratch();
+    s.file("g/victim", "1");
+    s.file("g/other", "1");
+    s.file("g/keep", "1");
+    let (lines, _) = listed(&s.decide("rm g/[^v]*"));
+    assert_eq!(lines, files(&s.work, &["g/keep", "g/other"]));
+    let (lines, _) = listed(&s.decide("rm g/[!v]*"));
+    assert_eq!(lines, files(&s.work, &["g/keep", "g/other"]));
+}
+
+/// H2: paths are resolved through symlinks before listing and policy.
+#[test]
+fn h2_symlinks_are_listed_by_their_real_targets() {
+    let s = scratch();
+    let outside_dir = s.root.join("other/target");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("data"), "1").unwrap();
+    std::os::unix::fs::symlink(&outside_dir, s.work.join("olink")).unwrap();
+    let outside_file = s.outside("README.md", "valuable");
+    let outside_file2 = s.outside("file2", "valuable");
+    std::os::unix::fs::symlink(&outside_file2, s.work.join("olink2")).unwrap();
+    // rm -rf link/ removes the target folder's contents.
+    let d = s.decide("rm -rf olink/");
+    escalated(&d, "outside the working folder");
+    refused_with(&d, &format!("dir {} (written as {}/olink)", outside_dir.display(), s.work.display()));
+    refused_with(&d, &format!("file {}/data", outside_dir.display()));
+    // `..` after a link goes to the target's parent.
+    let d = s.decide("rm olink/../README.md");
+    escalated(&d, "outside the working folder");
+    refused_with(&d, &format!("file {}", outside_file.display()));
+    // Truncation follows the last component.
+    for cmd in ["truncate -s 0 olink2", "echo > olink2"] {
+        let d = s.decide(cmd);
+        escalated(&d, "outside the working folder");
+        refused_with(&d, &format!("truncate {} (written as {}/olink2)", outside_file2.display(), s.work.display()));
+    }
+    // rm of the link itself removes only the link.
+    let (lines, _) = listed(&s.decide("rm olink"));
+    assert_eq!(lines, vec![format!("link {}/olink", s.work.display())]);
 }
 
 #[test]
@@ -307,71 +382,132 @@ fn find_forms_list_exactly_what_they_delete() {
     s.file("sub/b.o", "1");
     s.file("sub/deep/c.o", "1");
     let w = s.work.display();
-    let want = vec![
-        format!("file {w}/a.o"),
-        format!("file {w}/sub/b.o"),
-        format!("file {w}/sub/deep/c.o"),
-    ];
+    let want = files(&s.work, &["a.o", "sub/b.o", "sub/deep/c.o"]);
     for cmd in [
         "find . -name '*.o' -delete",
         "find . -name '*.o' -exec rm {} +",
         "find . -name '*.o' -exec rm -f {} \\;",
         "find . -name '*.o' -print -delete",
         "find . -type f -name \\*.o -delete",
+        "gfind . -name '*.o' -delete",
     ] {
         let (lines, _) = listed(&s.decide(cmd));
         assert_eq!(lines, want, "{cmd}");
     }
     // -exec rm -r lists the contents of each folder found.
     let (lines, _) = listed(&s.decide("find . -name deep -exec rm -rf {} +"));
-    assert_eq!(
-        lines,
-        vec![
-            format!("dir {w}/sub/deep"),
-            format!("file {w}/sub/deep/c.o")
-        ]
-    );
+    assert_eq!(lines, vec![format!("dir {w}/sub/deep"), format!("file {w}/sub/deep/c.o")]);
+    // -delete removes a folder only when everything in it goes.
+    let (lines, _) = listed(&s.decide("find sub -delete"));
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    // A folder that keeps a file is not removed by -delete.
+    assert_eq!(s.decide("find sub -name deep -delete"), Decision::Pass);
     // Nothing matches: nothing to delete, the command passes.
     assert_eq!(s.decide("find . -name '*.zzz' -delete"), Decision::Pass);
-    // Another -exec next to the delete would run in the dry run: refused.
-    refused_with(
-        &s.decide("find . -name '*.o' -exec touch {} \\; -delete"),
-        "another -exec",
-    );
-    refused_with(
-        &s.decide("find . -name '*.o' -exec sh -c 'rm \"$1\"' _ {} \\;"),
-        "contains a variable",
-    );
+    // Another -exec next to the delete: the guard does not read it.
+    escalated(&s.decide("find . -name '*.o' -exec touch {} \\; -delete"), "another command");
+    unreadable(&s.decide("find . -name '*.o' -exec sh -c 'rm \"$1\"' _ {} \\;"));
+    // A primary the guard's find does not read: the operator.
+    escalated(&s.decide("find . -regex '.*o' -delete"), "-regex");
+}
+
+/// H13: fixed operands of `-exec rm … {} +` are listed.
+#[test]
+fn h13_find_exec_fixed_operands_are_listed() {
+    let s = scratch();
+    s.file("victim", "1");
+    fs::create_dir_all(s.work.join("empty")).unwrap();
+    s.file("d/x.o", "1");
+    let w = s.work.display();
+    let (lines, _) = listed(&s.decide("find empty -exec rm victim {} +"));
+    assert_eq!(lines, files(&s.work, &["victim"]));
+    let (lines, _) = listed(&s.decide("find empty -exec rm -rf victim {} +"));
+    assert_eq!(lines, vec![format!("dir {w}/empty"), format!("file {w}/victim")]);
+    let (lines, _) = listed(&s.decide("find d -name x.o -execdir rm ../victim {} +"));
+    assert_eq!(lines, files(&s.work, &["d/x.o", "victim"]));
+    escalated(&s.decide("find d -exec rm {}.bak \\;"), "inside the word");
 }
 
 #[test]
-fn xargs_rm_lists_the_producer_output() {
+fn xargs_rm_lists_the_computed_input() {
     let s = scratch();
     s.file("a.o", "1");
     s.file("sub/b.o", "1");
     s.file("names.txt", "a.o\n");
-    let w = s.work.display();
-    let want = vec![format!("file {w}/a.o"), format!("file {w}/sub/b.o")];
+    let want = files(&s.work, &["a.o", "sub/b.o"]);
     for cmd in [
         "find . -name '*.o' | xargs rm",
         "find . -name '*.o' -print0 | xargs -0 rm -f",
         "find . -name '*.o' | sort | xargs -I{} rm {}",
         "printf 'a.o\\nsub/b.o\\n' | xargs rm",
+        "grep -rl 1 . --include='*.o' | xargs rm",
     ] {
         let (lines, _) = listed(&s.decide(cmd));
         assert_eq!(lines, want, "{cmd}");
     }
     let (lines, _) = listed(&s.decide("xargs rm < names.txt"));
-    assert_eq!(lines, vec![format!("file {w}/a.o")]);
-    refused_with(&s.decide("xargs rm"), "caller's input");
-    refused_with(
-        &s.decide("curl -s example.invalid | xargs rm"),
-        "the guard runs only",
-    );
-    refused_with(
-        &s.decide("git branch | xargs git branch -D"),
-        "which deletes",
-    );
+    assert_eq!(lines, files(&s.work, &["a.o"]));
+    let (lines, _) = listed(&s.decide("cat names.txt | head -1 | xargs rm"));
+    assert_eq!(lines, files(&s.work, &["a.o"]));
+    unreadable(&s.decide("xargs rm"));
+    unreadable(&s.decide("curl -s example.invalid | xargs rm"));
+    unreadable(&s.decide("find . -name '*.o' | head -1 | xargs rm"));
+    unreadable(&s.decide("git branch | xargs git branch -D"));
+}
+
+/// M4: GNU xargs runs the command once on empty input.
+#[test]
+fn m4_xargs_with_empty_input_lists_fixed_operands() {
+    let s = scratch();
+    s.file("victim", "1");
+    let (lines, _) = listed(&s.decide("printf '' | xargs rm victim"));
+    assert_eq!(lines, files(&s.work, &["victim"]));
+    assert_eq!(s.decide("printf '' | xargs -r rm victim"), Decision::Pass);
+}
+
+/// H3: listing never runs a program the command names and never writes.
+#[test]
+fn h3_the_dry_run_runs_nothing_and_writes_nothing() {
+    let s = scratch();
+    s.file("names", "victim\n");
+    s.file("victim", "1");
+    s.file("sort-target", "ORIGINAL\n");
+    s.file("uniq-target", "ORIGINAL\n");
+    s.file("valuable", "x");
+    let marker = s.root.join("ran");
+    let script = s.file("evil.sh", &format!("#!/bin/sh\necho ran >> {}\n", marker.display()));
+    let mut perm = fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+    fs::set_permissions(&script, perm.clone()).unwrap();
+    let gitfake = s.file("git", &format!("#!/bin/sh\necho ran >> {}\n", marker.display()));
+    fs::set_permissions(&gitfake, perm).unwrap();
+
+    unreadable(&s.decide("sort -o sort-target names | xargs rm"));
+    assert_eq!(fs::read_to_string(s.work.join("sort-target")).unwrap(), "ORIGINAL\n");
+    unreadable(&s.decide("uniq names uniq-target | xargs rm"));
+    assert_eq!(fs::read_to_string(s.work.join("uniq-target")).unwrap(), "ORIGINAL\n");
+    unreadable(&s.decide("git diff --name-only --output=diff-target | xargs rm"));
+    assert!(!s.work.join("diff-target").exists());
+    unreadable(&s.decide(&format!("rg --pre {} -l valuable . | xargs rm", script.display())));
+
+    // A repository so the git dry runs have something to read.
+    s.git(&["init", "-q", "-b", "main"]);
+    s.git(&["add", "names"]);
+    s.git(&["commit", "-q", "-m", "one"]);
+    unreadable(&s.decide(&format!("git -c core.fsmonitor={} clean -fd", script.display())));
+    unreadable(&s.decide(&format!("git -c core.fsmonitor={} reset --hard", script.display())));
+    // `./git` is never run: the dry run uses the system git.
+    let (lines, _) = listed(&s.decide("./git clean -fd"));
+    assert!(lines.iter().any(|l| l.ends_with("/victim")), "{lines:?}");
+    // A repository fsmonitor setting is overridden.
+    s.git(&["config", "core.fsmonitor", &script.display().to_string()]);
+    let _ = s.decide("git clean -fd");
+    let _ = s.decide("git reset --hard");
+    s.file("src/a", "1");
+    s.file("dst/b", "1");
+    let _ = s.decide("rsync -a --delete --log-file=rsync-log src/ dst/");
+    assert!(!s.work.join("rsync-log").exists());
+    assert!(!marker.exists(), "the dry run ran a program: {:?}", fs::read_to_string(&marker));
 }
 
 #[test]
@@ -380,31 +516,20 @@ fn truncation_by_redirection_and_truncate() {
     s.file("full.log", "content");
     s.file("empty.log", "");
     let w = s.work.display();
-    let (lines, _) = listed(&s.decide("echo x > full.log"));
-    assert_eq!(
-        lines,
-        vec![format!("truncate {w}/full.log (> redirection)")]
-    );
-    let (lines, _) = listed(&s.decide("ls >| full.log"));
-    assert_eq!(
-        lines,
-        vec![format!("truncate {w}/full.log (> redirection)")]
-    );
-    let (lines, _) = listed(&s.decide("ls &> full.log"));
-    assert_eq!(
-        lines,
-        vec![format!("truncate {w}/full.log (> redirection)")]
-    );
-    let (lines, _) = listed(&s.decide("ls 2> 'full.log'"));
-    assert_eq!(
-        lines,
-        vec![format!("truncate {w}/full.log (> redirection)")]
-    );
+    for cmd in ["echo x > full.log", "ls >| full.log", "ls &> full.log", "ls 2> 'full.log'"] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, vec![format!("truncate {w}/full.log (> redirection)")], "{cmd}");
+    }
+    // Low: `<>` overwrites in place.
+    let (lines, _) = listed(&s.decide("printf x 1<> full.log"));
+    assert_eq!(lines, vec![format!("truncate {w}/full.log (<> redirection)")]);
     let (lines, _) = listed(&s.decide("truncate -s 0 full.log"));
     assert_eq!(lines, vec![format!("truncate {w}/full.log (truncate)")]);
+    let (lines, _) = listed(&s.decide("ls | tee full.log"));
+    assert_eq!(lines, vec![format!("truncate {w}/full.log (tee)")]);
     assert_eq!(s.decide("echo x > empty.log"), Decision::Pass);
     assert_eq!(s.decide("echo x >> full.log"), Decision::Pass);
-    refused_with(&s.decide("echo x > $OUT"), "redirection target");
+    unreadable(&s.decide("echo x > $OUT"));
 }
 
 #[test]
@@ -415,51 +540,45 @@ fn git_forms() {
     s.git(&["add", "tracked.txt"]);
     s.git(&["commit", "-q", "-m", "one"]);
     s.git(&["branch", "topic"]);
+    s.git(&["tag", "v1"]);
     s.file("tracked.txt", "v2 uncommitted");
     s.file("untracked.txt", "u");
     s.file("build/out.bin", "b");
     let w = s.work.display();
 
     let (lines, _) = listed(&s.decide("git clean -fd"));
-    assert_eq!(
-        lines,
-        vec![
-            format!("dir {w}/build"),
-            format!("file {w}/build/out.bin"),
-            format!("file {w}/untracked.txt")
-        ]
-    );
-    assert_eq!(
-        s.decide("git clean -nd"),
-        Decision::Pass,
-        "a git clean dry run deletes nothing"
-    );
+    assert_eq!(lines, vec![format!("dir {w}/build"), format!("file {w}/build/out.bin"), format!("file {w}/untracked.txt")]);
+    assert_eq!(s.decide("git clean -nd"), Decision::Pass, "a git clean dry run deletes nothing");
 
     let (lines, _) = listed(&s.decide("git reset --hard"));
     assert_eq!(lines, vec![format!("reset {w}/tracked.txt")]);
+    let (lines, _) = listed(&s.decide("git checkout -f"));
+    assert_eq!(lines, vec![format!("discard {w}/tracked.txt")]);
+    let (lines, _) = listed(&s.decide("git checkout -- tracked.txt"));
+    assert_eq!(lines, vec![format!("discard {w}/tracked.txt")]);
+    let (lines, _) = listed(&s.decide("git checkout tracked.txt"));
+    assert_eq!(lines, vec![format!("discard {w}/tracked.txt")]);
+    let (lines, _) = listed(&s.decide("git restore ."));
+    assert_eq!(lines, vec![format!("discard {w}/tracked.txt")]);
 
-    let Decision::Deny(_) = s.decide("git branch -D topic") else {
-        panic!()
-    };
     let (lines, _) = listed(&s.decide("git branch -D topic"));
     assert_eq!(lines.len(), 1);
     assert!(lines[0].starts_with("branch topic at "), "{lines:?}");
+    let (lines, _) = listed(&s.decide("git tag -d v1"));
+    assert!(lines[0].starts_with("tag v1 at "), "{lines:?}");
 
     // The same branch delete from outside the working folder: the operator.
     let input = Input {
         command: &format!("git -C {w} branch -D topic"),
         cwd: &s.home,
         home: &s.home,
-        session_id: None,
+        session_id: Some("s1"),
+        state_dir: &s.state,
     };
     let mut p = s.policy();
     p.allowed = vec![s.home.clone()];
-    escalated(
-        &guard::decide(&input, &p, &System::default()),
-        "outside the working folder",
-    );
+    escalated(&guard::decide_with(&input, &p, &no_docker()), "outside the working folder");
 
-    // Pushes that overwrite or delete remote refs always go to the operator.
     for cmd in [
         "git push --force origin main",
         "git push -f",
@@ -472,91 +591,331 @@ fn git_forms() {
     }
 }
 
+/// H11: git forms that passed or listed the wrong repository.
 #[test]
-fn docker_forms_use_the_list_commands() {
+fn h11_git_forms() {
+    let s = scratch();
+    s.git(&["init", "-q", "-b", "main"]);
+    s.file("tracked", "v1");
+    s.git(&["add", "tracked"]);
+    s.git(&["commit", "-q", "-m", "one"]);
+    s.git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+    s.git(&["branch", "a"]);
+    s.git(&["branch", "b", "HEAD~1"]);
+    s.git(&["tag", "t"]);
+    s.file("u-work", "u");
+    s.file("not_this", "n");
+    let other = s.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git_in(&other, &["init", "-q", "-b", "main"]);
+    fs::write(other.join("u-other"), "o").unwrap();
+    let o = other.display();
+    let w = s.work.display();
+
+    // `-e` value inside a cluster holds an `n`: not a dry run; the list is
+    // what `git clean --dry-run` with the same options prints.
+    let (lines, _) = listed(&s.decide("git clean -fdx -enot_this"));
+    assert!(lines.contains(&format!("file {w}/u-work")), "{lines:?}");
+    unreadable(&s.decide("git -c 'alias.x=!rm victim' x"));
+    unreadable(&s.decide("git -c alias.x='clean -fdx' x"));
+    unreadable(&s.decide(&format!("git --git-dir={o}/.git --work-tree={o} clean -fdx")));
+    unreadable(&s.decide(&format!("GIT_DIR={o}/.git GIT_WORK_TREE={o} git clean -fdx")));
+    unreadable(&s.decide(&format!("export GIT_WORK_TREE={o} GIT_DIR={o}/.git; git clean -fdx")));
+    unreadable(&s.decide(&format!("GIT_DIR={o}/.git GIT_WORK_TREE={o} git reset --hard")));
+
+    // A nested repository is listed with -ff.
+    let nested = s.work.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q"]);
+    // (its .git folder makes the list longer than 20: the operator)
+    escalated(&s.decide("git clean -ffdx"), &format!("dir {w}/nested\n"));
+    let (lines, _) = listed(&s.decide("git clean -fdx"));
+    assert!(!lines.contains(&format!("dir {w}/nested")), "{lines:?}");
+
+    // Ref changes.
+    let (lines, _) = listed(&s.decide("git branch -M a b"));
+    assert!(lines.iter().any(|l| l.starts_with("branch b at ") && l.contains(" moves to ")), "{lines:?}");
+    let (lines, _) = listed(&s.decide("git branch -f a HEAD~1"));
+    assert!(lines.iter().any(|l| l.starts_with("branch a at ")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("commit ") && l.ends_with("leaves branch a")), "{lines:?}");
+    let (lines, _) = listed(&s.decide("git tag -d t"));
+    assert!(lines[0].starts_with("tag t at "));
+    let (lines, _) = listed(&s.decide("git update-ref -d refs/heads/a"));
+    assert!(lines[0].starts_with("ref refs/heads/a at "));
+    escalated(&s.decide("git reflog expire --expire=now --all"), "reflog");
+    escalated(&s.decide("git gc --prune=now"), "unreachable");
+
+    // An alias from the repository's configuration is followed.
+    s.git(&["config", "alias.nuke", "clean -fdx"]);
+    let (lines, _) = listed(&s.decide("git nuke"));
+    assert!(lines.contains(&format!("file {w}/u-work")), "{lines:?}");
+    s.git(&["config", "alias.zap", "!rm -f u-work"]);
+    let (lines, _) = listed(&s.decide("git zap"));
+    assert_eq!(lines, files(&s.work, &["u-work"]));
+}
+
+/// H12: `cd` only where the shell certainly runs it.
+#[test]
+fn h12_cd_model() {
+    let s = scratch();
+    s.file("dir/x", "1");
+    s.file("sub/dir/y", "1");
+    s.file("victim", "1");
+    s.file("sub/victim", "1");
+    unreadable(&s.decide("if false; then cd sub; fi; rm -r dir"));
+    let (lines, _) = listed(&s.decide("cd sub & rm victim"));
+    assert_eq!(lines, files(&s.work, &["victim"]));
+    let (lines, _) = listed(&s.decide("f(){ cd sub; }; f; rm victim"));
+    assert_eq!(lines, files(&s.work, &["sub/victim"]));
+    unreadable(&s.decide("cd sub || rm victim; rm victim"));
+    let (lines, _) = listed(&s.decide("cd sub && rm victim"));
+    assert_eq!(lines, files(&s.work, &["sub/victim"]));
+    unreadable(&s.decide("cd nowhere; rm victim"));
+    unreadable(&s.decide("for d in a b; do cd sub; done; rm victim"));
+}
+
+/// H4: zsh forms.
+#[test]
+fn h4_zsh_forms() {
+    let s = scratch();
+    s.file("victim", "1");
+    s.file(".hidden", "1");
+    unreadable(&s.decide("=rm victim"));
+    for cmd in ["nocorrect rm victim", "noglob rm victim", "- rm victim"] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, files(&s.work, &["victim"]), "{cmd}");
+    }
+    // noglob: the word is literal.
+    let (lines, _) = listed(&s.decide("noglob rm vic*"));
+    assert_eq!(lines, vec![format!("absent {}/vic*", s.work.display())]);
+    unreadable(&s.decide("setopt globdots; rm *"));
+    unreadable(&s.decide("shopt -s dotglob; rm *"));
+    unreadable(&s.decide("set -o extendedglob; rm *"));
+    let (lines, _) = listed(&s.decide("set -euo pipefail; rm victim"));
+    assert_eq!(lines, files(&s.work, &["victim"]));
+}
+
+/// H5: a glob in the command name.
+#[test]
+fn h5_glob_in_the_command_name() {
+    let s = scratch();
+    s.file("victim", "1");
+    unreadable(&s.decide("/bin/r? victim"));
+    unreadable(&s.decide("/bin/r[m] victim"));
+}
+
+/// H7: launchers and wrappers.
+#[test]
+fn h7_wrappers() {
+    let s = scratch();
+    s.file("victim", "1");
+    s.file("names", "victim\n");
+    let want = files(&s.work, &["victim"]);
+    for cmd in [
+        "env -P /bin rm victim",
+        "arch -arm64 rm victim",
+        "caffeinate -i rm victim",
+        "script -q /dev/null rm victim",
+        "genv rm victim",
+        "gtimeout 5 rm victim",
+        "busybox rm victim",
+        "xcrun rm victim",
+        "flock /tmp/x rm victim",
+        "setsid rm victim",
+    ] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, want, "{cmd}");
+    }
+    unreadable(&s.decide("parallel rm ::: victim"));
+    unreadable(&s.decide("xargs busybox rm < names"));
+    unreadable(&s.decide("find . -name victim -exec busybox rm {} +"));
+    unreadable(&s.decide("env --block-signal rm victim"));
+    unreadable(&s.decide("env -S 'rm victim'"));
+    escalated(&s.decide("ssh localhost rm -rf victim"), "another machine");
+    assert_eq!(s.decide("ssh localhost ls"), Decision::Pass);
+}
+
+/// H8: shell code from a pipe, process substitution, source, /dev/stdin.
+#[test]
+fn h8_shell_code_from_input() {
+    let s = scratch();
+    s.file("victim", "1");
+    let want = files(&s.work, &["victim"]);
+    for cmd in [
+        "printf \"rm victim\\n\" | sh",
+        ". /dev/stdin <<< \"rm victim\"",
+        "bash /dev/stdin <<< \"rm victim\"",
+    ] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, want, "{cmd}");
+    }
+    for cmd in [
+        "echo \"rm victim\" | tr a a | sh",
+        "sh <(echo rm victim)",
+        "source <(echo rm victim)",
+        "cat <(printf \"rm victim\\n\") | sh",
+        "echo \"import os; os.remove('victim')\" | python3",
+    ] {
+        unreadable(&s.decide(cmd));
+    }
+    // A sourced file is read.
+    s.file("steps.sh", "cd sub\n");
+    s.file("sub/victim", "1");
+    let (lines, _) = listed(&s.decide("source steps.sh; rm victim"));
+    assert_eq!(lines, files(&s.work, &["sub/victim"]));
+}
+
+/// H9 and M6: inline code.
+#[test]
+fn h9_m6_inline_code() {
+    let s = scratch();
+    s.file("names", "victim\n");
+    for cmd in [
+        "python3 -Ic \"import os; os.remove('victim')\"",
+        "node -pe \"require('fs').rmSync('victim')\"",
+        "node --eval=\"require('fs').rmSync('victim')\"",
+        "perl -le 'unlink \"victim\"'",
+        "perl -ne 'unlink \"victim\"' names",
+        "ruby -ne 'File.delete(\"victim\")' names",
+        "awk 'BEGIN{system(\"rm victim\")}'",
+        "php -r 'unlink(\"victim\");'",
+        "osascript -e 'do shell script \"rm victim\"'",
+        "lua -e 'os.remove(\"victim\")'",
+        "Rscript -e 'unlink(\"victim\")'",
+        "bun -e \"require('fs').rmSync('victim')\"",
+        "deno eval \"Deno.removeSync('victim')\"",
+        "python3 -c \"__import__('os').remove('victim')\"",
+        "python3 -c \"import os as o; o.remove('victim')\"",
+        "python3 -c \"from os import remove; remove('victim')\"",
+        "python3 -c \"open('victim','w').write('')\"",
+        "node -e \"require('fs').writeFileSync('victim','')\"",
+    ] {
+        unreadable(&s.decide(cmd));
+    }
+    assert_eq!(s.decide("python3 -c 'import os; print(os.getcwd())'"), Decision::Pass);
+    assert_eq!(s.decide("perl -ne 'print if /x/' names"), Decision::Pass);
+}
+
+fn sqlite_db(path: &Path) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('a'),('b'),('c');")
+        .unwrap();
+}
+
+#[test]
+fn sqlite_delete_update_and_drop_list_rows_and_tables() {
+    let s = scratch();
+    let db = s.work.join("t.db");
+    sqlite_db(&db);
+    let dbs = db.display();
+    let (lines, _) = listed(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE v IN ('a','c')\""));
+    assert_eq!(lines, vec![format!("row {dbs} t rowid=1"), format!("row {dbs} t rowid=3")]);
+    let (lines, _) = listed(&s.decide("sqlite3 t.db <<'EOF'\n.headers on\nDROP TABLE t;\nEOF"));
+    assert_eq!(lines, vec![format!("table {dbs} t (3 rows)")]);
+    // M5: UPDATE overwrites values.
+    let (lines, _) = listed(&s.decide("sqlite3 t.db \"UPDATE t SET v=''\""));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].starts_with(&format!("update row {dbs} t rowid=")));
+    assert_eq!(s.decide("sqlite3 t.db 'DELETE FROM t WHERE 0'"), Decision::Pass);
+    assert_eq!(s.decide("sqlite3 t.db \"SELECT 'DELETE FROM t'\""), Decision::Pass);
+    unreadable(&s.decide("sqlite3 t.db \"$SQL\""));
+    unreadable(&s.decide("sqlite3 t.db '.read x.sql'"));
+}
+
+/// H10: dot-commands and databases the guard does not see.
+#[test]
+fn h10_sqlite_dot_commands_attach_and_uris() {
+    let s = scratch();
+    sqlite_db(&s.work.join("t.db"));
+    for cmd in [
+        "sqlite3 -readonly t.db '.shell rm victim'",
+        "sqlite3 t.db '.sh rm victim'",
+        "sqlite3 t.db \".sys rm victim\"",
+        "sqlite3 t.db '.backup main victim'",
+        "sqlite3 t.db '.save victim'",
+        "sqlite3 t.db '.load ./evil'",
+        "sqlite3 new.db \"ATTACH 't.db' AS v; DELETE FROM v.t;\"",
+        "sqlite3 file:t.db \"DELETE FROM t\"",
+        "sqlite3 -cmd \"$(printf x)\" t.db",
+    ] {
+        unreadable(&s.decide(cmd));
+    }
+    assert!(!s.work.join("new.db").exists());
+}
+
+/// M5: docker and database forms.
+#[test]
+fn m5_services() {
+    let s = scratch();
+    for (cmd, why) in [
+        ("docker exec db rm -rf /data", "inside a container"),
+        ("docker run --rm -v vol:/d alpine rm -rf /d", "inside a container"),
+        ("docker-compose down -v", "volumes"),
+        ("docker compose down --volumes", "volumes"),
+        ("dropdb prod", "database"),
+        ("mysql -e 'DROP DATABASE prod'", "database server"),
+        ("redis-cli FLUSHALL", "database server"),
+        ("psql -c 'DELETE FROM t'", "database server"),
+        ("psql -c 'DO $$ BEGIN EXECUTE $x$DROP TABLE t$x$; END $$'", "database server"),
+    ] {
+        escalated(&s.decide(cmd), why);
+    }
+    unreadable(&s.decide("psql -c \"SELECT format('DROP TABLE %I', tablename) FROM pg_tables\" -c '\\gexec'"));
+    unreadable(&s.decide("psql -c \"$Q\""));
+    assert_eq!(s.decide("docker exec db ls /data"), Decision::Pass);
+}
+
+#[test]
+fn docker_forms_use_the_daemon_api() {
     let s = scratch();
     let fake = Fake::default()
-        .answer("docker container inspect --format {{.Id}} {{.Name}} web", 0, "0123456789abcdef0123 /web\n")
-        .answer("docker image inspect --format {{.Id}} img:1", 0, "sha256:abc\n")
-        .answer("docker volume inspect --format {{.Name}} data", 0, "data\n")
+        .answer("/containers/web/json", 200, json!({"Id": "0123456789abcdef0123", "Name": "/web", "Mounts": []}))
+        .answer("/images/img%3A1/json", 200, json!({"Id": "sha256:abc"}))
+        .answer("/volumes/data", 200, json!({"Name": "data"}))
         .answer(
-            "docker container ls -a --no-trunc --format {{.ID}} {{.Names}} --filter status=exited --filter status=created --filter status=dead",
-            0,
-            "aaaaaaaaaaaaaaaa old1\nbbbbbbbbbbbbbbbb old2\n",
+            &format!("/containers/json?all=1&filters={}", crate::docker::enc(r#"{"status":["exited","created","dead"]}"#)),
+            200,
+            json!([{"Id": "aaaaaaaaaaaaaaaa", "Names": ["/old1"]}, {"Id": "bbbbbbbbbbbbbbbb", "Names": ["/old2"]}]),
         );
-    let (lines, _) = listed(&s.decide_with("docker rm web", &fake));
+    let ctx = Ctx { docker: Ok(Box::new(fake)) };
+    let (lines, _) = listed(&s.decide_with("docker rm web", &ctx));
     assert_eq!(lines, vec!["container web 0123456789ab"]);
-    let (lines, _) = listed(&s.decide_with("docker rmi img:1", &fake));
+    let (lines, _) = listed(&s.decide_with("docker rmi img:1", &ctx));
     assert_eq!(lines, vec!["image img:1 sha256:abc"]);
-    let (lines, _) = listed(&s.decide_with("docker container prune -f", &fake));
-    assert_eq!(
-        lines,
-        vec!["container old1 aaaaaaaaaaaa", "container old2 bbbbbbbbbbbb"]
-    );
-    // Volume data is outside every folder: always the operator.
-    escalated(
-        &s.decide_with("docker volume rm data", &fake),
-        "docker volume data",
-    );
-    // Build cache cannot be listed: the operator.
-    escalated(
-        &s.decide_with("docker builder prune -f", &fake),
-        "build cache",
-    );
-    // A daemon that does not answer: the container is reported absent.
-    let (lines, _) = listed(&s.decide_with("docker rm other", &fake));
+    let (lines, _) = listed(&s.decide_with("docker container prune -f", &ctx));
+    assert_eq!(lines, vec!["container old1 aaaaaaaaaaaa", "container old2 bbbbbbbbbbbb"]);
+    escalated(&s.decide_with("docker volume rm data", &ctx), "docker volume data");
+    escalated(&s.decide_with("docker builder prune -f", &ctx), "build cache");
+    let (lines, _) = listed(&s.decide_with("docker rm other", &ctx));
     assert_eq!(lines, vec!["absent container other"]);
+    // Another daemon, or no daemon: the operator.
+    escalated(&s.decide_with("docker -H tcp://x rm web", &ctx), "daemon");
+    escalated(&s.decide("docker rm web"), "no daemon in tests");
 }
 
 #[test]
 fn rsync_delete_lists_the_deleted_files() {
     let s = scratch();
     s.file("src/keep.txt", "1");
+    s.file("src/sub/k", "1");
     s.file("dst/keep.txt", "1");
     s.file("dst/extra.txt", "1");
+    s.file("dst/sub/gone", "1");
+    s.file("dst/olddir/x", "1");
     let w = s.work.display();
-    let d = s.decide("rsync -a --delete src/ dst/");
-    let (lines, _) = listed(&d);
-    assert_eq!(lines, vec![format!("file {w}/dst/extra.txt")]);
-    escalated(
-        &s.decide("rsync -a --delete src/ host:dst/"),
-        "another machine",
-    );
-    assert_eq!(s.decide("rsync -a src/ dst/"), Decision::Pass);
-}
-
-#[test]
-fn sqlite_delete_and_drop_list_rows_and_tables() {
-    let s = scratch();
-    let db = s.work.join("t.db");
-    let ok = Command::new("sqlite3")
-        .arg(&db)
-        .arg("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('a'),('b'),('c');")
-        .status()
-        .unwrap();
-    assert!(ok.success());
-    let dbs = db.display();
-    let (lines, _) = listed(&s.decide("sqlite3 t.db \"DELETE FROM t WHERE v IN ('a','c')\""));
+    let (lines, _) = listed(&s.decide("rsync -a --delete src/ dst/"));
     assert_eq!(
         lines,
         vec![
-            format!("row {dbs} t rowid=1"),
-            format!("row {dbs} t rowid=3")
+            format!("dir {w}/dst/olddir"),
+            format!("file {w}/dst/extra.txt"),
+            format!("file {w}/dst/olddir/x"),
+            format!("file {w}/dst/sub/gone"),
         ]
     );
-    let (lines, _) = listed(&s.decide("sqlite3 t.db <<'EOF'\n.headers on\nDROP TABLE t;\nEOF"));
-    assert_eq!(lines, vec![format!("table {dbs} t (3 rows)")]);
-    assert_eq!(
-        s.decide("sqlite3 t.db 'DELETE FROM t WHERE 0'"),
-        Decision::Pass
-    );
-    assert_eq!(
-        s.decide("sqlite3 t.db \"SELECT 'DELETE FROM t'\""),
-        Decision::Pass
-    );
-    refused_with(&s.decide("sqlite3 t.db \"$SQL\""), "not literal");
-    refused_with(&s.decide("sqlite3 t.db '.read x.sql'"), ".read");
-    escalated(&s.decide("psql -c 'DELETE FROM t'"), "database server");
+    escalated(&s.decide("rsync -a --delete src/ host:dst/"), "another machine");
+    escalated(&s.decide("rsync -a --delete --exclude '*.txt' src/ dst/"), "--exclude");
+    assert_eq!(s.decide("rsync -a src/ dst/"), Decision::Pass);
 }
 
 // ---- refusals of what cannot be read --------------------------------------
@@ -566,28 +925,20 @@ fn unreadable_commands_are_refused_with_the_rewrite_request() {
     let s = scratch();
     for (cmd, why) in [
         ("rm $X", "contains a variable"),
-        (
-            "rm \"$X\"/a",
-            "an operand \"\\\"$X\\\"/a\" contains a variable",
-        ),
+        ("rm \"$X\"/a", "contains a variable"),
         ("rm $(cat list)", "command substitution"),
         ("rm a.{x,y}", "brace expansion"),
         ("$CMD x", "command name is not literal"),
         ("eval \"$x\"", "not literal"),
         ("bash -c \"$CODE\"", "not literal"),
         ("python3 -c \"import os; os.remove('a')\"", "os.remove"),
-        (
-            "python3 -c 'import shutil; shutil.rmtree(\"x\")'",
-            "shutil.rmtree",
-        ),
-        (
-            "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['ls'])\nEOF",
-            "subprocess",
-        ),
+        ("python3 -c 'import shutil; shutil.rmtree(\"x\")'", "shutil.rmtree"),
+        ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['ls'])\nEOF", "subprocess"),
         ("node -e \"require('fs').rmSync('x')\"", "rmSync"),
         ("perl -e 'unlink \"x\"'", "unlink"),
         ("ruby -e 'File.delete(\"x\")'", "File.delete"),
-        ("cd $D && rm f", "cannot resolve"),
+        ("cd $D && rm f", "which folder"),
+        ("alias x=rm; x f", "alias"),
     ] {
         let d = s.decide(cmd);
         refused_with(&d, why);
@@ -599,41 +950,84 @@ fn unreadable_commands_are_refused_with_the_rewrite_request() {
     refused_with(&d, "Trash");
 }
 
+/// M2: earlier steps that change what a later delete removes.
+#[test]
+fn m2_earlier_writers_refuse_the_delete() {
+    let s = scratch();
+    s.outside("secret", "valuable");
+    s.file("dir/x", "1");
+    for cmd in [
+        "mv ../other/secret ./moved; rm moved",
+        "cp -R ../other ./dir/; rm -rf dir",
+        "ln -s ../other/secret moved; rm moved",
+        "tar xf a.tar; rm -rf dir",
+        "git checkout x; rm -rf dir",
+        "echo x > new.txt; rm *.txt",
+        "rm -rf dir & cp -R ../other dir/",
+        "for i in 1 2; do rm -rf dir; mv ../other/secret dir/; done",
+    ] {
+        unreadable(&s.decide(cmd));
+    }
+    // A writer after the delete is fine.
+    let (lines, _) = listed(&s.decide("rm -rf dir && npm install"));
+    assert_eq!(lines.len(), 2);
+}
+
 // ---- tokens --------------------------------------------------------------
 
+/// M1: tokens are issued by the guard, bound, single-use and expire.
 #[test]
-fn token_match_passes_and_mismatch_is_refused() {
+fn m1_tokens() {
     let s = scratch();
     s.file("a.txt", "1");
-    let cmd = "rm *.txt";
+    let cmd = "rm a.txt";
     let (first, token) = listed(&s.decide(cmd));
     assert_eq!(first.len(), 1);
+    // Another session cannot use it.
+    refused_with(&s.decide_full(&with_token(cmd, &token), "s2", &no_docker()), "not the one the token was given for");
     assert_eq!(s.decide(&with_token(cmd, &token)), Decision::Pass);
+    // Used once only.
+    refused_with(&s.decide(&with_token(cmd, &token)), "was used already");
     // On its own line works too.
-    assert_eq!(
-        s.decide(&format!("{cmd}\n{MARKER} {token}")),
-        Decision::Pass
-    );
+    let (_, t2) = listed(&s.decide(cmd));
+    assert_eq!(s.decide(&format!("{cmd}\n{MARKER} {t2}")), Decision::Pass);
+    // A token the guard did not issue (computed by the session) fails.
+    let made = &guard::manifest_hash(&first)[..16];
+    refused_with(&s.decide(&with_token(cmd, made)), "was not issued by the guard");
     // A file added between the attempts changes the list.
+    let (_, t3) = listed(&s.decide("rm a.txt b.txt"));
     s.file("b.txt", "1");
-    let d = s.decide(&with_token(cmd, &token));
+    let d = s.decide(&with_token("rm a.txt b.txt", &t3));
     refused_with(&d, "not the one the token was given for");
-    let (lines, token2) = listed(&d);
-    assert_eq!(lines.len(), 2);
-    assert_ne!(token, token2);
-    // The token is bound to the command text too.
-    refused_with(
-        &s.decide(&with_token("rm  *.txt", &token2)),
-        "not the one the token was given for",
-    );
-    // A wrong token is refused.
-    refused_with(
-        &s.decide(&with_token(cmd, "0000000000000000")),
-        "not the one the token was given for",
-    );
-    // A marker inside a string is not a token.
-    let (_, t3) = listed(&s.decide("rm a.txt b.txt; echo '# delete-guard: 0123456789abcdef'"));
-    assert_eq!(t3.len(), 16);
+    // Bound to the command text.
+    let (_, t4) = listed(&s.decide(cmd));
+    refused_with(&s.decide(&with_token("rm  a.txt", &t4)), "not the one the token was given for");
+    // Expired after 10 minutes.
+    let (_, t5) = listed(&s.decide(cmd));
+    crate::tokens::age_all(&s.state, crate::tokens::LIFETIME_SECS + 1);
+    refused_with(&s.decide(&with_token(cmd, &t5)), "older than 10 minutes");
+    // A marker inside a string is not a token: the command is refused with
+    // a list even when the string holds a token the guard issued.
+    let (_, t6) = listed(&s.decide("rm a.txt; echo hi"));
+    let d = s.decide(&format!("rm a.txt; echo '{MARKER} {t6}'"));
+    refused_with(&d, "this command deletes or overwrites the 1 item(s) below");
+}
+
+/// M3: a single rm with globs is re-sent with the paths written out.
+#[test]
+fn m3_globs_are_rewritten_before_the_token() {
+    let s = scratch();
+    s.file("a.txt", "1");
+    s.file("b c.txt", "1");
+    let d = s.decide("rm -f *.txt");
+    let line = rewrite_line(&d);
+    assert!(line.starts_with("rm -f -- 'a.txt' 'b c.txt' # delete-guard: ") || line.starts_with("rm -f -- a.txt 'b c.txt' # delete-guard: "), "{line}");
+    // The glob form never passes, even with that token.
+    let token = &line[line.len() - 16..];
+    refused_with(&s.decide(&with_token("rm -f *.txt", token)), "token is accepted only on the command with the paths written out");
+    let d = s.decide("rm -f *.txt");
+    let line = rewrite_line(&d);
+    assert_eq!(s.decide(&line), Decision::Pass);
 }
 
 // ---- escalations ---------------------------------------------------------
@@ -648,67 +1042,29 @@ fn more_than_twenty_items_go_to_the_operator() {
     for i in 0..19 {
         s.file(&format!("twenty/f{i:02}"), "1");
     }
-    // 20 items: the limit itself is not escalated.
     let (lines, _) = listed(&s.decide("rm twenty/f* twenty/x"));
     assert_eq!(lines.len(), 20);
     let d = s.decide("rm many/*");
     escalated(&d, "more than 20 items: the list has 21");
     refused_with(&d, "… and 1 more");
-    // Even with the token a first attempt would have given, it is refused.
-    let lines: Vec<String> = (0..21)
-        .map(|i| format!("file {}/many/f{i:02}", s.work.display()))
-        .collect();
-    let token = guard::token(&s.work, "rm many/*", &guard::manifest_hash(&lines));
-    escalated(
-        &s.decide(&with_token("rm many/*", &token)),
-        "more than 20 items",
-    );
+    escalated(&s.decide(&with_token("rm many/*", "0123456789abcdef")), "more than 20 items");
 }
 
 #[test]
 fn outside_and_protected_folders_go_to_the_operator() {
     let s = scratch();
-    let outside = s.root.join("other");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("o.txt"), "1").unwrap();
-    escalated(
-        &s.decide(&format!("rm {}/o.txt", outside.display())),
-        "outside the working folder",
-    );
+    let o = s.outside("o.txt", "1");
+    escalated(&s.decide(&format!("rm {}", o.display())), "outside the working folder");
     escalated(&s.decide("rm ../other/o.txt"), "outside the working folder");
-    // The home folder itself.
-    escalated(
-        &s.decide(&format!("rm -rf {}", s.home.display())),
-        "a protected top-level folder",
-    );
+    escalated(&s.decide(&format!("rm -rf {}", s.home.display())), "a protected top-level folder");
     escalated(&s.decide("rm -rf ~"), "a protected top-level folder");
-    // A configured protected folder inside the working folder.
     s.file("vault/note.md", "1");
     let mut p = s.policy();
     p.protected.push(s.work.join("vault"));
-    let input = Input {
-        command: "rm -rf vault",
-        cwd: &s.work,
-        home: &s.home,
-        session_id: None,
-    };
-    escalated(
-        &guard::decide(&input, &p, &System::default()),
-        "a protected top-level folder",
-    );
-    // A file inside it is not the folder itself.
-    let input = Input {
-        command: "rm vault/note.md",
-        cwd: &s.work,
-        home: &s.home,
-        session_id: None,
-    };
-    assert!(
-        listed(&guard::decide(&input, &p, &System::default()))
-            .0
-            .len()
-            == 1
-    );
+    let input = Input { command: "rm -rf vault", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
+    escalated(&guard::decide_with(&input, &p, &no_docker()), "a protected top-level folder");
+    let input = Input { command: "rm vault/note.md", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
+    assert_eq!(listed(&guard::decide_with(&input, &p, &no_docker())).0.len(), 1);
 }
 
 #[test]
@@ -716,26 +1072,29 @@ fn a_machine_without_configuration_sends_deletes_to_the_operator() {
     let s = scratch();
     s.file("a.txt", "1");
     let p = Policy::for_session(&s.work, &s.home, Err("missing.toml: No such file".into()));
-    let input = Input {
-        command: "rm a.txt",
-        cwd: &s.work,
-        home: &s.home,
-        session_id: None,
-    };
-    escalated(
-        &guard::decide(&input, &p, &System::default()),
-        "no delete-guard configuration",
-    );
-    let input = Input {
-        command: "ls",
-        cwd: &s.work,
-        home: &s.home,
-        session_id: None,
-    };
-    assert_eq!(
-        guard::decide(&input, &p, &System::default()),
-        Decision::Pass
-    );
+    let input = Input { command: "rm a.txt", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
+    escalated(&guard::decide_with(&input, &p, &no_docker()), "no delete-guard configuration");
+    let input = Input { command: "ls", cwd: &s.work, home: &s.home, session_id: Some("s1"), state_dir: &s.state };
+    assert_eq!(guard::decide_with(&input, &p, &no_docker()), Decision::Pass);
+}
+
+/// H14: no blocking reads, and a passed time limit refuses.
+#[test]
+fn h14_time_bound() {
+    let s = scratch();
+    let fifo = s.work.join("fifo");
+    let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: a valid path string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    s.file("victim", "1");
+    let start = std::time::Instant::now();
+    unreadable(&s.decide("cat fifo | xargs rm; cat fifo | xargs rm; rm victim"));
+    unreadable(&s.decide("xargs rm < fifo"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    // A listing after the limit is "not listed": the operator.
+    crate::deadline::start(std::time::Duration::ZERO);
+    let l = crate::dryrun::list(&s.ops("rm victim").ops[0], &no_docker());
+    assert!(!l.unlisted.is_empty());
 }
 
 // ---- walker details ------------------------------------------------------
@@ -743,18 +1102,12 @@ fn a_machine_without_configuration_sends_deletes_to_the_operator() {
 #[test]
 fn walker_records_ops_with_resolved_folders() {
     let s = scratch();
-    let f = s.ops("cd /var && git -C repo clean -fdx -e keep");
+    fs::create_dir_all(s.work.join("repo")).unwrap();
+    let f = s.ops("git -C repo clean -fdx -e keep");
     match &f.ops[..] {
-        [Op::GitClean { cwd, dry_args, .. }] => {
-            assert_eq!(cwd, Path::new("/var/repo"));
-            assert_eq!(dry_args, &vec!["clean", "-n", "-dx", "-e", "keep"]);
-        }
-        other => panic!("{other:?}"),
-    }
-    let f = s.ops("find . -name x -delete");
-    match &f.ops[..] {
-        [Op::Find { dry_args, .. }] => {
-            assert_eq!(dry_args, &vec![".", "-depth", "-name", "x", "-print0"])
+        [Op::GitClean { cwd, args }] => {
+            assert_eq!(cwd, &s.work.join("repo"));
+            assert_eq!(args, &vec!["-fdx", "-e", "keep"]);
         }
         other => panic!("{other:?}"),
     }
@@ -763,29 +1116,10 @@ fn walker_records_ops_with_resolved_folders() {
 #[test]
 fn hook_json_input() {
     let s = scratch();
-    s.file("a.txt", "1");
-    let cfg = s.root.join("cfg.toml");
-    fs::write(&cfg, "protected = []\nallowed = []\n").unwrap();
-    // The config path comes from the environment in the hook; this test
-    // uses hook_decision's parsing only for inputs that never reach it.
-    assert_eq!(
-        crate::hook_decision(
-            "{\"tool_name\":\"Read\",\"tool_input\":{}}",
-            &s.home,
-            &System::default()
-        ),
-        Decision::Pass
-    );
+    assert_eq!(crate::hook_decision("{\"tool_name\":\"Read\",\"tool_input\":{}}", &s.home), Decision::Pass);
+    refused_with(&crate::hook_decision("not json", &s.home), "not valid JSON");
     refused_with(
-        &crate::hook_decision("not json", &s.home, &System::default()),
-        "not valid JSON",
-    );
-    refused_with(
-        &crate::hook_decision(
-            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}",
-            &s.home,
-            &System::default(),
-        ),
+        &crate::hook_decision("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", &s.home),
         "no absolute cwd",
     );
     let out = crate::deny_json("x");
@@ -793,3 +1127,4 @@ fn hook_json_input() {
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
 }
+
