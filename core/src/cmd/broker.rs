@@ -1,12 +1,19 @@
 //! `nucleus broker` — the login broker of ADR-045 and its client.
 //!
 //!   nucleus broker serve --allowlist <file> [--socket <path>]   (as the broker's OS user)
-//!   nucleus broker status | unlock | lock                        (operator terminal)
+//!   nucleus broker status | lock                                 (operator terminal)
+//!   /usr/local/libexec/nucleus/nucleus broker unlock             (operator's own OS user)
 //!   nucleus broker login <reference> [--storage-state <file>]
 //!
 //! There is no `value` subcommand: registered code paths call
 //! `nucleus_core::broker::client::value` in their own process, and no
 //! command prints a value.
+//!
+//! `unlock` sends the master password only from a binary the workspace user
+//! cannot replace (the root-owned copy, run by absolute path), run as the
+//! allowlist's operator user (not a client), to a socket whose peer runs as
+//! the broker's own user ([`unlock_preflight`]); it checks all of that
+//! before it prompts.
 //!
 //! In this build `serve` runs with stores that report "unreachable" (the
 //! Vaultwarden adapter and the broker's browser are not built), so it
@@ -39,16 +46,22 @@ enum Cmd {
         /// Socket file mode (octal).
         #[arg(long, default_value = "660")]
         socket_mode: String,
-        /// Allow running as a user the allowlist names as a client (tests
-        /// only: it gives up the separation from the workspace user).
+        /// Allow running as a user the allowlist names as a client (debug
+        /// builds only: it gives up the separation from the workspace user).
+        #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         same_user_for_testing: bool,
     },
     /// Locked or unlocked, and whether the store answers.
     Status,
     /// Unlock with the operational account's master password (read from
-    /// the terminal, not echoed).
-    Unlock,
+    /// the terminal, not echoed). Run as the operator's own OS user, from
+    /// the root-owned copy of this binary, by absolute path.
+    Unlock {
+        /// The broker's allowlist (to check this user is its operator).
+        #[arg(long, default_value = DEFAULT_ALLOWLIST)]
+        allowlist: PathBuf,
+    },
     /// Forget the unlocked account.
     Lock,
     /// Log in for a reference and merge the storage state into the shared
@@ -60,29 +73,43 @@ enum Cmd {
     },
 }
 
+pub const DEFAULT_ALLOWLIST: &str = "/etc/nucleus-broker/allowlist.toml";
+
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    crate::credential_scan::quiet_panics();
     match cli.cmd {
+        #[cfg(debug_assertions)]
         Cmd::Serve { allowlist, socket_mode, same_user_for_testing } => {
             serve(&cli.socket, &allowlist, &socket_mode, same_user_for_testing).await
         }
+        #[cfg(not(debug_assertions))]
+        Cmd::Serve { allowlist, socket_mode } => serve(&cli.socket, &allowlist, &socket_mode, false).await,
         Cmd::Status => {
             let r = broker::client::request(&cli.socket, &OutRequest::Status).await?;
             match r.state {
                 Some(s) => println!(
-                    "{}; store {}; {} requests refused while locked",
+                    "{}; store {}; {} requests refused while locked; {} failed unlocks since start{}",
                     if s.unlocked { "unlocked" } else { "locked" },
                     if s.store_reachable { "reachable" } else { "UNREACHABLE" },
-                    s.refused_while_locked
+                    s.refused_while_locked,
+                    s.failed_unlocks,
+                    if s.unlock_blocked_secs > 0 { format!("; unlock blocked for {} s", s.unlock_blocked_secs) } else { String::new() }
                 ),
                 None => bail!("{}", refusal(&r)),
             }
             Ok(())
         }
-        Cmd::Unlock => {
+        Cmd::Unlock { allowlist } => {
+            let exe = std::env::current_exe().context("reading this program's path")?;
+            // SAFETY: getuid has no failure mode.
+            let me = unsafe { libc::getuid() };
+            let broker_uid = unlock_preflight(&exe, me, &allowlist, &cli.socket)?;
+            // The check again on the connection that carries the password.
             let master = read_hidden("Operational account master password: ")?;
-            let r = broker::client::request(&cli.socket, &OutRequest::Unlock { master: master.expose() }).await?;
+            let r = broker::client::request_to_broker(&cli.socket, broker_uid, &OutRequest::Unlock { master: master.expose() }).await;
             drop(master);
+            let r = r?;
             if !r.ok {
                 bail!("{}", refusal(&r));
             }
@@ -118,6 +145,30 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
 }
 
+/// Everything the unlock checks before it prompts for the master password
+/// (review M2). Returns the broker's uid.
+///
+/// - This program (`exe`) and every directory above it are owned by root
+///   and not writable by others: the root-owned copy, not
+///   `target/release/nucleus` or a copy the workspace user can rebuild.
+/// - The allowlist is protected the same way (root or the broker's user),
+///   and `uid` is its operator and not one of its clients: the password is
+///   typed in a terminal of the operator's own OS user, whose shell setup
+///   the workspace user cannot write.
+/// - The socket belongs to the broker's own user ([`broker::client::broker_uid`]).
+pub fn unlock_preflight(exe: &std::path::Path, uid: u32, allowlist: &std::path::Path, socket: &std::path::Path) -> Result<u32> {
+    let exe = std::fs::canonicalize(exe).with_context(|| format!("reading {}", exe.display()))?;
+    broker::allowlist::check_protected_path(&exe, &[0]).with_context(|| {
+        "the unlock runs only from the root-owned copy of nucleus, by absolute path (for example /usr/local/libexec/nucleus/nucleus broker unlock)"
+    })?;
+    let broker_uid = broker::client::broker_uid(socket)?;
+    let list = broker::allowlist::Allowlist::load(allowlist, &[0, broker_uid])?;
+    if uid != list.operator_uid || list.client_uids.contains(&uid) {
+        bail!("uid {uid} is not the broker's operator user; unlock from a terminal of the operator's own OS user");
+    }
+    Ok(broker_uid)
+}
+
 fn refusal(r: &broker::protocol::Response) -> String {
     format!(
         "the broker refused: {} ({})",
@@ -137,6 +188,9 @@ async fn serve(socket: &std::path::Path, allowlist: &std::path::Path, mode: &str
     if !same_user && (list.client_uids.contains(&me) || list.operator_uid == me) {
         bail!("the broker runs as uid {me}, which the allowlist names as a client; it needs its own OS user");
     }
+    if list.values.iter().any(|v| v.consumer_uid == me) {
+        bail!("the broker runs as uid {me}, which the allowlist names as a value consumer; it needs its own OS user");
+    }
     let mode = u32::from_str_radix(mode, 8).context("--socket-mode is octal")?;
     let listener = broker::server::bind(socket, mode)?;
     let b = Arc::new(broker::service::Broker::new(
@@ -149,9 +203,11 @@ async fn serve(socket: &std::path::Path, allowlist: &std::path::Path, mode: &str
     broker::server::serve(listener, b, Arc::new(broker::peer::SystemProcessInfo)).await
 }
 
-/// Read a line from the controlling terminal with echo off.
+/// Read a line from the controlling terminal with echo off, byte by byte
+/// into a buffer reserved up front and zeroed on drop (no intermediate
+/// reader buffer keeps a copy).
 fn read_hidden(prompt: &str) -> Result<broker::secret::Secret> {
-    use std::io::{BufRead, Write};
+    use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").context("opening the terminal")?;
     let fd = tty.as_raw_fd();
@@ -166,14 +222,30 @@ fn read_hidden(prompt: &str) -> Result<broker::secret::Secret> {
     let mut out = &tty;
     let _ = write!(out, "{prompt}");
     let _ = out.flush();
-    let mut line = zeroize::Zeroizing::new(String::new());
-    let read = std::io::BufReader::new(&tty).read_line(&mut line);
+    const MAX: usize = 4096;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(MAX));
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX));
+    let mut one = [0u8; 1];
+    let read: std::io::Result<()> = (|| {
+        let mut r = &tty;
+        while bytes.len() < MAX {
+            if r.read(&mut one)? == 0 || one[0] == b'\n' {
+                break;
+            }
+            bytes.push(one[0]);
+        }
+        Ok(())
+    })();
+    zeroize::Zeroize::zeroize(&mut one);
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
     let _ = writeln!(out);
     read?;
-    let v = line.trim_end_matches(['\n', '\r']).to_string();
-    if v.is_empty() {
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    line.push_str(std::str::from_utf8(&bytes).context("the password is not UTF-8")?);
+    if line.is_empty() {
         bail!("empty password");
     }
-    Ok(broker::secret::Secret::new(v))
+    Ok(broker::secret::Secret::new(std::mem::take(&mut *line)))
 }

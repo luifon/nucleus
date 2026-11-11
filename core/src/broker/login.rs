@@ -1,14 +1,18 @@
 //! The login procedure with the destination binding of ADR-045 §3.
 //!
-//! The broker navigates to the reference's own login URL. Before every fill
-//! it checks that the top frame's URL and the URL of the frame that holds
-//! the field are on one of the reference's permitted HTTPS origins, and it
-//! checks every URL each navigation and each submit passed through. Any
-//! other origin ends the login as [`LoginFailure::Destination`]; nothing
-//! more is typed and no storage state is returned.
+//! Before anything else, the context fails every request to an origin
+//! outside the reference's origins before it is sent. The broker navigates
+//! to the reference's own login URL. Before every fill it checks that the
+//! top frame's URL, every frame from the top frame to the field's frame, and
+//! the form's submit destination are on one of the reference's permitted
+//! HTTPS origins; the submit happens only if the destination is still the
+//! one checked; every URL each navigation and each submit passed through is
+//! checked. Any other origin ends the login as [`LoginFailure::Destination`];
+//! nothing more is typed, nothing is submitted, and no storage state is
+//! returned.
 
 use super::allowlist::LoginRef;
-use super::browser::{BrowserContext, BrowserError, Field, FieldHandle, LoginBrowser};
+use super::browser::{BrowserContext, BrowserError, Field, FieldHandle, LoginBrowser, Submitted};
 use super::origin::permitted;
 use super::storage_state::StorageState;
 use super::store::LoginItem;
@@ -28,7 +32,9 @@ pub enum LoginFailure {
     /// A second step (code, CAPTCHA, approval) needs the operator.
     #[error("the login needs the operator (second step)")]
     NeedsOperator,
-    #[error("{0}")]
+    /// The broker's browser failed. The detail can quote a URL with a
+    /// token: it goes only to the broker's log, redacted (review L4).
+    #[error("the broker's browser failed (see the broker log)")]
     Browser(String),
 }
 
@@ -59,13 +65,27 @@ fn check_all(urls: &[Url], r: &LoginRef) -> Result<(), LoginFailure> {
     }
 }
 
-/// The page and the field's frame are both on a permitted origin.
-async fn check_target(ctx: &mut dyn BrowserContext, h: &FieldHandle, r: &LoginRef) -> Result<(), LoginFailure> {
+/// The page, every frame from the top frame to the field's frame, and the
+/// destination of the field's form are on a permitted origin. Returns that
+/// destination, which the submit must still have.
+async fn check_target(ctx: &mut dyn BrowserContext, h: &FieldHandle, r: &LoginRef) -> Result<Url, LoginFailure> {
     let page = ctx.current_url().await?;
-    if !permitted(&page, &r.origins) || !permitted(&h.frame_url, &r.origins) {
+    if !permitted(&page, &r.origins) || h.frames.is_empty() || !h.frames.iter().all(|f| permitted(f, &r.origins)) {
         return Err(LoginFailure::Destination);
     }
-    Ok(())
+    let target = ctx.submit_target(h).await?;
+    if !permitted(&target, &r.origins) {
+        return Err(LoginFailure::Destination);
+    }
+    Ok(target)
+}
+
+/// Submit only to `target` (checked), then check where the page went.
+async fn submit(ctx: &mut dyn BrowserContext, h: &FieldHandle, target: &Url, r: &LoginRef) -> Result<(), LoginFailure> {
+    match ctx.submit(h, target).await? {
+        Submitted::Navigated(urls) => check_all(&urls, r),
+        Submitted::TargetChanged { .. } => Err(LoginFailure::Destination),
+    }
 }
 
 /// Log in with `item` for reference `r` in a new context of `browser`.
@@ -80,24 +100,29 @@ pub async fn login(browser: &dyn LoginBrowser, r: &LoginRef, item: &LoginItem) -
 }
 
 async fn run(ctx: &mut dyn BrowserContext, r: &LoginRef, item: &LoginItem) -> Result<StorageState, LoginFailure> {
+    ctx.restrict_requests(&r.origins).await?;
     check_all(&ctx.navigate(&r.login_url).await?, r)?;
 
     // A username field may come first, alone on its page ("Next").
     let mut password = ctx.find(Field::Password).await?;
     if let Some(user) = ctx.find(Field::Username).await? {
-        check_target(ctx, &user, r).await?;
+        let target = check_target(ctx, &user, r).await?;
         ctx.fill(&user, &item.username).await?;
         if password.is_none() {
-            check_all(&ctx.submit(&user).await?, r)?;
+            submit(ctx, &user, &target, r).await?;
             password = ctx.find(Field::Password).await?;
         }
     }
     let Some(password) = password else {
         return Err(LoginFailure::NoForm);
     };
-    check_target(ctx, &password, r).await?;
+    let target = check_target(ctx, &password, r).await?;
     ctx.fill(&password, &item.password).await?;
-    check_all(&ctx.submit(&password).await?, r)?;
+    submit(ctx, &password, &target, r).await?;
+    let blocked = ctx.blocked_requests().await?;
+    if !blocked.is_empty() {
+        tracing::info!(target: "nucleus::broker::audit", reference = %r.reference, blocked = blocked.len(), "requests outside the reference's origins were blocked during the login");
+    }
     if !permitted(&ctx.current_url().await?, &r.origins) {
         return Err(LoginFailure::Destination);
     }

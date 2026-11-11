@@ -66,8 +66,31 @@ impl StorageState {
 /// Merge `new` (already limited to `origins`) into the storage-state file
 /// at `path`: the file's cookies that apply to those origins' hosts and its
 /// storage of those origins are replaced; everything else stays. Written
-/// through a temporary file with mode 0600 and a rename.
+/// through a temporary file with mode 0600 and a rename, under an exclusive
+/// `flock` on `<path>.lock`, so concurrent merges (two logins, or
+/// `tools/playwright-auth` taking the same lock) do not lose updates
+/// (review L8).
 pub fn merge_into_file(path: &Path, new: StorageState, origins: &[HttpsOrigin]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = path.with_extension("json.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    // SAFETY: flock on an open descriptor; released when `lock` is closed.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", lock_path.display()));
+    }
+    let out = merge_locked(path, new, origins);
+    drop(lock);
+    out
+}
+
+fn merge_locked(path: &Path, new: StorageState, origins: &[HttpsOrigin]) -> Result<()> {
     let mut cur: StorageState = match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} is not a storage-state file", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => StorageState::default(),
@@ -127,5 +150,32 @@ mod tests {
         assert_eq!(after.origins.len(), 2);
         assert_eq!(after.cookies[1].rest["httpOnly"], serde_json::json!(true));
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// Review L8: concurrent merges of different origins keep every update.
+    #[test]
+    fn concurrent_merges_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::sync::Arc::new(dir.path().join("playwright-storage.json"));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let host = format!("s{i}.example.com");
+                    let origins = vec![HttpsOrigin::parse(&format!("https://{host}")).unwrap()];
+                    for _ in 0..10 {
+                        let new = StorageState { cookies: vec![cookie(&format!("c{i}"), &host)], origins: vec![] };
+                        merge_into_file(&path, new, &origins).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let after: StorageState = serde_json::from_slice(&std::fs::read(&*path).unwrap()).unwrap();
+        let mut names: Vec<String> = after.cookies.iter().map(|c| c.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, (0..8).map(|i| format!("c{i}")).collect::<Vec<_>>());
     }
 }

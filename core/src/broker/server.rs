@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,21 +61,49 @@ async fn connection(mut stream: UnixStream, broker: Arc<Broker>, procs: Arc<dyn 
             }
         },
     };
-    let mut out = serde_json::to_vec(&resp)?;
+    let mut resp = resp;
+    // A value response is serialized into a buffer reserved up front (no
+    // reallocation leaves a copy behind) and zeroed after the write, and so
+    // is the response's own copy of the value (review L5).
+    let reserve = 4096 + resp.value.as_ref().map(|v| v.len() * 6).unwrap_or(0);
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(reserve));
+    serde_json::to_writer(&mut *out, &resp)?;
+    if let Some(v) = resp.value.as_mut() {
+        zeroize::Zeroize::zeroize(v);
+    }
     out.push(b'\n');
-    stream.write_all(&out).await?;
+    let written = stream.write_all(&out).await;
+    drop(out);
+    written?;
     stream.shutdown().await?;
     Ok(())
 }
 
+/// Read one request line into a buffer reserved up front and zeroed when it
+/// is dropped (it can hold the master password); no intermediate buffer.
 async fn read_request(stream: &mut UnixStream) -> Result<Request> {
-    let mut reader = BufReader::new(stream).take(MAX_REQUEST_BYTES as u64 + 1);
-    let mut line = zeroize::Zeroizing::new(String::new());
-    reader.read_line(&mut line).await?;
-    if line.len() > MAX_REQUEST_BYTES {
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; MAX_REQUEST_BYTES + 1]);
+    let mut len = 0;
+    loop {
+        if len > MAX_REQUEST_BYTES {
+            bail!("the request is too long");
+        }
+        let n = stream.read(&mut buf[len..]).await?;
+        if n == 0 {
+            break;
+        }
+        let had = len;
+        len += n;
+        if buf[had..len].contains(&b'\n') {
+            break;
+        }
+    }
+    let line = &buf[..len];
+    let end = line.iter().position(|b| *b == b'\n').unwrap_or(len);
+    if end > MAX_REQUEST_BYTES {
         bail!("the request is too long");
     }
-    serde_json::from_str(line.trim_end()).map_err(|e| anyhow::anyhow!("the request is not valid: {}", e.classify_name()))
+    serde_json::from_slice(&line[..end]).map_err(|e| anyhow::anyhow!("the request is not valid: {}", e.classify_name()))
 }
 
 trait ClassifyName {

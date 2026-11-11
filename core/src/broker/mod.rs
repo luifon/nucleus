@@ -20,9 +20,15 @@
 //!   logs in inside its own browser context, at the reference's own login
 //!   URL, checking the page and frame origins at entry and after every
 //!   redirect ([`login`]), and returns only the resulting storage state,
-//!   limited to the reference's origins ([`storage_state`]). `value`
-//!   returns a value only to a registered executable whose process ancestry
-//!   contains no Claude session ([`peer`]).
+//!   limited to the reference's origins ([`storage_state`]); every request
+//!   to another origin is failed before it is sent and the form's
+//!   destination is checked before anything is typed. `value` returns a
+//!   value only to the reference's consumer OS user (never the workspace
+//!   user or the operator), running a registered executable the workspace
+//!   user cannot replace, with no agent session in its ancestry ([`peer`]).
+//! - **Separate OS users.** The workspace user only logs in; the operator's
+//!   own account unlocks and locks; each value reference names its consumer
+//!   user ([`allowlist`]).
 //!
 //! The Vaultwarden adapter and the real browser (a Chrome process of the
 //! broker's own user driven over its own CDP pipe) implement

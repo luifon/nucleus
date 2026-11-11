@@ -1,23 +1,20 @@
 //! Credential cleanup scan (ADR-045 §5, ADR-028 Gate −1).
 //!
-//! `nucleus secrets scan` reads three stores read-only and finds the
-//! credentials in them:
-//!
-//! - the Claude Code transcripts of this workspace
-//!   ([`crate::session_index::transcripts_dir`], every regular file below
-//!   it, so subagent transcripts and saved tool results are included);
-//! - the session search index (`memory/session_index.db`, ADR-023), opened
-//!   read-only;
-//! - the Obsidian vault, every text file including the notes vault search
-//!   excludes (`.git/` is skipped).
+//! `nucleus secrets scan` reads every store that keeps a copy of what a
+//! session saw or wrote ([`scan::Sources::discover`]), read-only: the
+//! Claude Code project folders of the workspace and its git worktrees, the
+//! Claude Code and Codex prompt histories, the Codex sessions, the Tier-2
+//! notes, every `memory/session_index*.db`, the text columns of every other
+//! `memory/*.db`, and the Obsidian vault.
 //!
 //! Detection ([`detect`]) uses the credential shapes of
 //! [`crate::secret_filter`], the credential values of `.env`, the
 //! `label: value` rule of the vault's credential-note detector
 //! ([`crate::vault::exclude::credential_value_spans`]) and a recovery-code
-//! rule. A second pass searches every store for every value the first pass
-//! found, so a value found in a vault note is also found where a transcript
-//! quotes it.
+//! rule. A second pass searches every store for the first-pass values that
+//! are credentials by shape, `.env`, credential note or randomness, as whole
+//! tokens, so a value found in a vault note is also found where a
+//! transcript quotes it.
 //!
 //! No value leaves the process. A finding has a kind, a location (file and
 //! line, JSON pointer, or index row), a masked form (kinds and length) and a
@@ -27,10 +24,13 @@
 //! (gitignored in this repository, and ignored inside the private
 //! `.nucleus` repository by a `.gitignore` the scan writes).
 //!
-//! `nucleus secrets cleanup` ([`cleanup`]) reads the operator's marks
-//! (important or unimportant for every group) and writes a dry-run plan: the
-//! transcript lines and index rows that the cleanup would redact, and what
-//! happens to each vault note. In this build it never modifies a store.
+//! Groups are ordered by tier (needs a decision, other, personal
+//! information, auto-classified as not a secret) and named after their
+//! `.env` variable and label where known. `nucleus secrets cleanup`
+//! ([`cleanup`]) reads the operator's marks (important, unimportant or
+//! not_secret for every group) and writes a dry-run plan: the transcript
+//! lines, index rows and database cells that the cleanup would redact, and
+//! what happens to each vault note. In this build it never modifies a store.
 
 pub mod cleanup;
 pub mod detect;
@@ -73,4 +73,15 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Replace the panic message with its location only. A panic message can
+/// quote the text being processed (a `str` slicing panic prints up to 256
+/// characters of it), and the commands that hold credentials in memory
+/// (`nucleus secrets`, `nucleus broker`) must not print one (review L6).
+pub fn quiet_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "unknown".into());
+        eprintln!("internal error at {at} (message withheld: it may quote the text being read)");
+    }));
 }

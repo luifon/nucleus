@@ -40,7 +40,7 @@ Operator tools:
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
   secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
-  broker <sub>          login broker (serve|status|unlock|lock|login|value)
+  broker <sub>          login broker (serve|status|unlock|lock|login)
 
 Every command accepts --help.
 ";

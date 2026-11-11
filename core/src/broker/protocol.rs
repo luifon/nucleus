@@ -17,15 +17,17 @@ pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub enum Request {
     /// Locked or unlocked, and whether the store answers.
     Status,
-    /// Unlock with the operational account's master password. Operator
-    /// only, from a process with no Claude session in its ancestry.
+    /// Unlock with the operational account's master password. Only the
+    /// operator's OS user (never a client), from a process with no agent
+    /// session in its ancestry.
     Unlock { master: Secret },
     /// Forget the unlocked store. Operator only.
     Lock,
     /// Log in for `reference` in the broker's own browser and return the
     /// storage state.
     Login { reference: String },
-    /// Return the value of `reference` to a registered executable.
+    /// Return the value of `reference` to a registered executable running
+    /// as the reference's consumer OS user.
     Value { reference: String },
 }
 
@@ -82,6 +84,12 @@ pub struct BrokerState {
     pub store_reachable: bool,
     /// Secret requests refused because the broker was locked, since start.
     pub refused_while_locked: u64,
+    /// Failed unlocks since start (an audit counter; guesses show here).
+    #[serde(default)]
+    pub failed_unlocks: u64,
+    /// Seconds until the next unlock is accepted (0: not blocked).
+    #[serde(default)]
+    pub unlock_blocked_secs: u64,
 }
 
 impl Response {

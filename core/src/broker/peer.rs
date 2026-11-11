@@ -8,20 +8,23 @@
 //! macOS, `/proc` on Linux). The chain is read twice; a change between the
 //! reads (the caller exited and its pid was reused) refuses the call.
 //!
-//! [`Chain::session_ancestor`] decides "does the ancestry include a Claude
-//! session": an ancestor (or the caller) whose executable is a `claude`
-//! binary ([`crate::proc_tree::is_claude_exec`]). A chain that cannot be
-//! read to the root, or with an ancestor whose executable cannot be read,
-//! counts as one (fail closed).
+//! [`Chain::session_ancestor`] decides "does the ancestry include an agent
+//! session": an ancestor (or the caller) whose executable is an agent
+//! executable ([`SessionExecutables`]: `claude`, a Claude Code install,
+//! `codex`, and `node`/`bun`/`deno`, which run Claude Code installed through
+//! npm and cannot be told apart from it without the script path, which
+//! another user's process does not show). A chain that cannot be read to the
+//! root, or with an ancestor whose executable cannot be read, counts as one
+//! (fail closed).
 //!
-//! Residual (ADR-028 §2, ADR-045 Consequences): a process of the workspace
-//! user that detaches from its session (double fork, `setsid`) is
-//! re-parented to launchd and has no `claude` ancestor, and a process that
-//! runs or injects into a registered executable is that executable. The
-//! check refuses what a session starts directly; it does not isolate a
-//! same-user attacker. The broker cannot read the `NUCLEUS_SESSION` marker
-//! of another user's process (macOS hides the environment of other users'
-//! processes), so the marker is not used here.
+//! The ancestry check is a second layer. The first is the OS user: the
+//! `value` verb serves only a consumer that runs as its own OS user, and the
+//! unlock and lock come only from the operator's OS user; no process of the
+//! workspace user can do either, whatever its ancestry (a `tmux new-window`,
+//! a reminder condition and a double fork all leave the ancestry without a
+//! session but keep the uid). The broker cannot read the `NUCLEUS_SESSION`
+//! marker of another user's process (macOS hides the environment of other
+//! users' processes), so the marker is not used here.
 
 use std::path::PathBuf;
 
@@ -42,10 +45,62 @@ pub struct Chain {
     pub complete: bool,
 }
 
+/// The executables that count as an agent session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionExecutables {
+    /// Basenames beyond [`DEFAULT_SESSION_BASENAMES`].
+    basenames: Vec<String>,
+    /// Absolute directory prefixes (ending in `/`) beyond
+    /// [`DEFAULT_SESSION_DIRS`].
+    dirs: Vec<String>,
+}
+
+/// Agent executables by basename. `node`, `bun` and `deno` run Claude Code
+/// installed through npm (`…/node_modules/@anthropic-ai/claude-code/cli.js`)
+/// and Codex; the script path of another user's process is not readable, so
+/// every such runtime counts.
+pub const DEFAULT_SESSION_BASENAMES: &[&str] = &["claude", "codex", "node", "bun", "deno"];
+/// Path fragments of agent installs.
+pub const DEFAULT_SESSION_DIRS: &[&str] =
+    &["/claude/versions/", "/@anthropic-ai/claude-code/", "/@openai/codex/", "/.codex/", "/codex/bin/"];
+
+impl SessionExecutables {
+    /// From the allowlist's `session_executables`: a basename (`codex`) or
+    /// an absolute directory (`/opt/agents/`).
+    pub fn new(entries: &[String]) -> anyhow::Result<Self> {
+        let mut out = Self::default();
+        for e in entries {
+            let e = e.trim();
+            if e.is_empty() {
+                anyhow::bail!("session_executables: empty entry");
+            }
+            if e.starts_with('/') {
+                out.dirs.push(if e.ends_with('/') { e.to_string() } else { format!("{e}/") });
+            } else if e.contains('/') {
+                anyhow::bail!("session_executables: {e:?} is neither a basename nor an absolute directory");
+            } else {
+                out.basenames.push(e.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Is `exe` an agent executable?
+    pub fn matches(&self, exe: &std::path::Path) -> bool {
+        let path = exe.to_string_lossy();
+        let base = path.rsplit('/').next().unwrap_or("");
+        DEFAULT_SESSION_BASENAMES.contains(&base)
+            || self.basenames.iter().any(|b| b == base)
+            || DEFAULT_SESSION_DIRS.iter().any(|d| path.contains(d))
+            || self.dirs.iter().any(|d| path.starts_with(d.as_str()))
+            || crate::proc_tree::is_claude_exec("", &path)
+    }
+}
+
 impl Chain {
-    /// The first process of the chain that is, or may be, a Claude
+    /// The first process of the chain that is, or may be, an agent
     /// session; `None` only when the whole chain was read and none is.
-    pub fn session_ancestor(&self) -> Option<String> {
+    pub fn session_ancestor(&self, execs: &SessionExecutables) -> Option<String> {
         if !self.complete {
             return Some("the process ancestry could not be read".into());
         }
@@ -53,9 +108,8 @@ impl Chain {
             let Some(exe) = &p.exe else {
                 return Some(format!("the executable of process {} could not be read", p.pid));
             };
-            let path = exe.to_string_lossy();
-            if crate::proc_tree::is_claude_exec("", &path) {
-                return Some(format!("process {} is a Claude session", p.pid));
+            if execs.matches(exe) {
+                return Some(format!("process {} is an agent session", p.pid));
             }
         }
         None
@@ -189,15 +243,38 @@ mod tests {
         let procs = FakeProcs::new(&[(10, 1, "/usr/sbin/cron"), (20, 10, "/Users/u/.local/share/claude/versions/2.1.300"), (30, 20, "/bin/zsh"), (40, 30, "/usr/local/libexec/nucleus/backup")]);
         let c = read_chain(&procs, 40);
         assert!(c.complete);
-        assert!(c.session_ancestor().unwrap().contains("process 20"));
-        assert_eq!(read_chain(&procs, 10).session_ancestor(), None);
+        let ex = SessionExecutables::default();
+        assert!(c.session_ancestor(&ex).unwrap().contains("process 20"));
+        assert_eq!(read_chain(&procs, 10).session_ancestor(&ex), None);
+    }
+
+    /// Review M1: Codex, Claude Code installed through npm (`node`), and
+    /// executables named in the allowlist count as sessions.
+    #[test]
+    fn codex_node_and_listed_executables_are_sessions() {
+        let ex = SessionExecutables::new(&["agentx".into(), "/opt/agents".into()]).unwrap();
+        for exe in [
+            "/opt/homebrew/bin/codex",
+            "/Users/u/.nvm/versions/node/v22.1.0/bin/node",
+            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/vendor/rg",
+            "/Users/u/.codex/bin/helper",
+            "/usr/local/bin/agentx",
+            "/opt/agents/runner",
+            "/Users/u/.local/bin/claude",
+        ] {
+            let procs = FakeProcs::new(&[(10, 1, "/usr/sbin/launchd-helper"), (20, 10, exe), (30, 20, "/bin/zsh"), (40, 30, "/usr/local/bin/nucleus")]);
+            assert!(read_chain(&procs, 40).session_ancestor(&ex).is_some(), "{exe}");
+        }
+        let procs = FakeProcs::new(&[(10, 1, "/usr/bin/login"), (30, 10, "/bin/zsh"), (40, 30, "/usr/local/bin/nucleus")]);
+        assert_eq!(read_chain(&procs, 40).session_ancestor(&ex), None);
+        assert!(SessionExecutables::new(&["bin/x".into()]).is_err());
     }
 
     #[test]
     fn unreadable_or_changing_chains_fail_closed() {
         let procs = FakeProcs::new(&[(10, 1, "/usr/sbin/cron"), (40, 10, "/usr/local/libexec/nucleus/backup")]);
         procs.hide_exe(10);
-        assert!(read_chain(&procs, 40).session_ancestor().unwrap().contains("could not be read"));
+        assert!(read_chain(&procs, 40).session_ancestor(&SessionExecutables::default()).unwrap().contains("could not be read"));
         let procs = FakeProcs::new(&[(40, 99, "/x")]);
         assert!(!read_chain(&procs, 40).complete, "parent 99 does not exist");
         let procs = FakeProcs::new(&[(10, 1, "/usr/sbin/cron"), (40, 10, "/x")]);
