@@ -40,6 +40,7 @@ Operator tools:
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
   approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
+  delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
 
 Every command accepts --help.
 ";
@@ -72,6 +73,13 @@ async fn main() -> Result<()> {
     // usage line reads the way the operator typed it.
     let mut sub: Vec<OsString> = vec![OsString::from(format!("nucleus {name}"))];
     sub.extend(argv.into_iter().skip(1));
+
+    // The delete guard (ADR-041) is a Claude Code hook: its stdout is the
+    // hook's JSON answer, so it runs before any logging is set up and never
+    // logs.
+    if name == "delete-guard" {
+        std::process::exit(delete_guard::run(sub));
+    }
 
     // Operator tools print their result on stdout; their logs go to stderr.
     if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills" | "approvals") {

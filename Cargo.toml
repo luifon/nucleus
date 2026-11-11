@@ -12,6 +12,7 @@ members = [
     "chores/backup",
     "nucleus-dashboard/api",
     "nucleus",
+    "tools/hooks/delete-guard",
 ]
 
 [workspace.package]

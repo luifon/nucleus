@@ -1,0 +1,584 @@
+# ADR-041 implementation notes — layer 1, the delete guard hook
+
+Status: built, not installed. These notes are merged into ADR-041
+("Implementation notes" and "Verification") when the ADR is accepted.
+Layer 2 (the write sandbox) is not part of this change.
+
+The second revision follows an adversarial review of the first commit. The
+design rules it applies, and the findings each one answers, are in "Design
+rules" below. The third revision (2026-11-11) adds overwrites (ADR-041 §1.2,
+operator decision of 2026-11-11; see "Overwrites and their dry runs") and
+makes the guard pass on Linux (see "Linux").
+
+## What was built
+
+| Part | Path |
+|---|---|
+| Library crate: parser walk, dry runs, policy, decision, tokens | `tools/hooks/delete-guard/` |
+| Standalone binary `delete-guard` (the one the hook runs) | `tools/hooks/delete-guard/src/main.rs` |
+| Subcommand `nucleus delete-guard hook` / `check` (same code) | `nucleus/src/main.rs` |
+| Hook wrapper | `tools/hooks/delete-guard.sh` |
+| Installer | `tools/hooks/install-delete-guard.sh` |
+| Installer and wrapper tests (temporary files only) | `tools/tests/test-install-delete-guard.sh` |
+
+`delete-guard hook` reads the PreToolUse JSON on stdin. To let a command run
+it prints nothing and exits 0; the normal permission flow (auto mode, the
+classifier, the ADR-003 denylist) then decides as before. It never answers
+`allow`, because that would skip the normal flow. To refuse, it prints a
+`permissionDecision: "deny"` object whose reason holds the list, the token or
+the rewrite request. `delete-guard check --cwd <dir> --session <id> --
+<command>` gives the same decision from a terminal.
+
+## Design rules
+
+1. **The dry run runs nothing the command names and writes nothing** (H3).
+   Lists come from the guard's own code: file system reads; its own `find`
+   (`find.rs`, name tests through the C library's `fnmatch(3)`); its own
+   versions of the programs that feed `xargs` or a shell (`emulate.rs`);
+   read-only git (`gitro.rs`); GET requests to the docker daemon's API
+   (`docker.rs`); SQLite files opened read-only by the guard's library; its
+   own rsync comparison. Where a list cannot be produced without running
+   something, the delete goes to the operator.
+2. **Paths are resolved before listing and policy** (H2). The folder part of
+   every path is resolved through symlinks the way the kernel resolves it
+   (`..` after a link goes to the target's parent), a trailing `/` follows a
+   final link, and truncation follows it always. The list and the folder
+   checks use the real path; a line shows the written path too when the two
+   differ: `dir /real/target (written as /work/olink)`.
+3. **When the guard is not certain what the shell will do, it refuses**
+   (H1, H4–H13, M2, M5, M6). See "Commands the guard refuses".
+4. **Tokens are issued, bound, single-use and expire** (M1, M3). See
+   "Tokens".
+5. **The time is bounded and a timeout refuses** (H14). See "Time limits".
+6. **The hook does not depend on a checkout** (H15). See "Installation".
+7. **GNU xargs with empty input** (M4): `xargs CMD operands` lists the fixed
+   operands when the input is empty, on every platform, unless `-r` is given.
+
+## Why a standalone binary, and the `nucleus` subcommand
+
+- The hook runs before every Bash call of every session, bots included; a
+  compiled binary starts in a few milliseconds.
+- The installer copies the `delete-guard` binary of this crate next to the
+  wrapper. It does not depend on a Nucleus build or on a checkout, and a
+  machine without Nucleus (the homelab, ADR-041 §3) can use it.
+- `nucleus delete-guard` runs the same library, for terminals where the
+  `nucleus` binary is at hand. Neither logs: stdout is the hook's answer.
+
+## Shell parser and dialect
+
+`brush-parser` 0.4, the parser of the brush shell (bash grammar). Checked on
+crates.io on 2026-11-11 against `yash-syntax` (POSIX only), `conch-parser`
+(no release since 2018), `tree-sitter-bash` (no word semantics) and
+`shell-words` (no grammar).
+
+Claude Code runs Bash commands with the user's shell, which is zsh on this
+Mac. The guard parses with the bash grammar and handles the zsh forms that
+bash's grammar accepts with another meaning:
+
+| Form | Handling |
+|---|---|
+| `=cmd` (zsh expands it to the command's path) | refused in any word that must be literal |
+| `noglob`, `nocorrect`, `-` (precommand modifiers) | wrappers; under `noglob` words are not glob-expanded |
+| `repeat N cmd` | the command is walked as a loop |
+| `**/` | recursive, as in zsh (bash without `globstar` deletes a subset) |
+| `***/` | refused (follows symlinked folders) |
+| `setopt`, `unsetopt`, `shopt`, `emulate`, `set` with options other than `-e -u -x -v -C -h` / `-o pipefail|errexit|nounset|xtrace|verbose|noclobber` | a command that has any of these and a delete is refused |
+| The last pipeline stage runs in the current shell | a `cd` there makes the folder unknown afterwards |
+| `echo` reads backslash escapes | the guard's `echo` refuses arguments with `\` |
+
+zsh-only syntax the bash grammar cannot parse is refused as unparseable.
+`( (…) )` and `((…) )`, which the parser reads as arithmetic, are read the
+way bash reads them: arithmetic only when the source text starts with `((`,
+ends with `))` and is an arithmetic expression; otherwise nested subshells
+(H1).
+
+## Tokens
+
+- **Manifest**: one line per item (`file <path>`, `dir <path>`, `link
+  <path>`, `absent <path>`, `truncate <path> (…)`, `discard <path>`, `branch
+  <name> at <sha>`, `row <db> <table> rowid=<n>`, …), sorted, duplicates
+  removed. **Manifest hash**: SHA-256 of the lines.
+- **Token**: 16 hex digits from `/dev/urandom`. It cannot be computed from
+  the command. The guard stores each token it issues with a binding: SHA-256
+  over the hook input's `session_id`, the working folder, the command
+  without the token comment, and the manifest hash.
+- **Store**: `tokens.json` in `$NUCLEUS_DELETE_GUARD_STATE`, else
+  `$XDG_STATE_HOME/nucleus/delete-guard`, else
+  `~/.local/state/nucleus/delete-guard` (mode 700 folder, 600 files),
+  changed under an exclusive `flock` and replaced through a rename. The
+  guard refuses to use a state folder that is a symlink, is not owned by the
+  user that runs it, or does not have mode 700. Every file in it is opened
+  with `O_NOFOLLOW`; the new store is written to a file with a random name
+  created with `O_EXCL` and then renamed over `tokens.json` (R2-M1), so the
+  guard never writes through a symlink. A store entry whose `issued_at` is
+  in the future is dropped (R2-M2).
+- **Second attempt**: the session sends the command again with
+  `# delete-guard: <token>` at its end (same line or its own line). The guard
+  lists again, computes the binding, and passes only if the store holds that
+  token with that binding, issued less than 10 minutes ago. The token is
+  removed when it passes, so it works once. A token from another session,
+  folder, command or list, a used token, an expired token and a token the
+  guard never issued are refused with the current list and a new token.
+- The comment counts only when the command parses to the same syntax tree
+  with and without it, so the same text inside a string or a heredoc is not a
+  token.
+- **Globs** (M3, partial): a command that is one `rm`, `unlink` or `rmdir`
+  with globs gets no token of its own. The refusal gives the same command
+  with each matched path written out, and the token is bound to that form, so
+  a file that matches the glob later is not deleted unlisted.
+- A session id is required for a token; without one the delete is refused.
+- The store stops a session from passing a token the guard did not issue.
+  The binding formula is public and the session id is the name of the
+  session's transcript file, so a session that can write the store can
+  forge an entry. The guard refuses commands that name the store (see
+  "Commands the guard refuses", item 12). It does not stop a program that
+  writes the store without naming it in the command (a script, inline code
+  that builds the path); the write sandbox (layer 2) is the layer that keeps
+  programs out of that folder.
+- **Action hash** (the ADR-040 request record): SHA-256 over the tool name,
+  the working folder, the session id and the command.
+
+## Delete forms and their dry runs
+
+| Form | Dry run |
+|---|---|
+| `rm` (`-r`, `-d`, `--`, options after operands) | The guard's glob expansion (`*`, `?`, `[…]` with `!` or `^`, POSIX classes, zsh `**`; hidden names need a literal dot; a glob without a match stays literal), then every entry of each tree without following symlinks, by real path. An operand ending in `/` that is a link to a folder lists the target tree. `.` and `..` as the last component are not listed (rm refuses them). |
+| `rmdir`, `rmdir -p` | Empty folders, and each written parent that becomes empty. |
+| `unlink` | The file (a link itself). |
+| `find … -delete`, `-exec`/`-execdir rm|rmdir|unlink … ;`/`+` | The guard's `find`: primaries `-name -iname -path -ipath -wholename -type -empty -newer -mtime -atime -ctime -mmin -amin -cmin -size -links -inum -uid -gid -prune -print -print0 -ls -printf -depth -maxdepth -mindepth -xdev`, operators `! -not -a -o ( )`, options `-H -P` (BSD `-x -d -f -E -s`). BSD rounding of times on macOS's `find`, GNU rounding for `gfind`. `-delete` removes a folder only when everything in it went. Fixed operands of a delete `-exec` are listed (H13): against find's folder for `-exec`, against each found file's folder for `-execdir`. Any other primary, `-L`, `-ok`, `{}` inside a word, or another `-exec` next to the delete: the operator. |
+| `… \| xargs rm|rmdir|unlink`, `xargs rm < file`, `xargs -a` | The input is computed by the guard: `echo`, `printf` (`%s`, `%%`, `\n`, `\t`, `\\`, `\0`), `cat`, `find` (printing only), `ls` (`-1 -a -A`, one operand), `sort` (`-u -r`), `uniq` (no options, one operand), `grep` (`-E -F -G -v -i -x -l -L -r -R -s -q -h -H -I -e`, `--include/--exclude/--exclude-dir`, patterns the regex crate reads the same way), `head`/`tail` (`-n N`, only after ordered input), `git ls-files` (read-only options). Anything else is refused. Split the way xargs splits (`-0`, `-d`, `-I`, `-E`, quotes). Empty input lists the fixed operands unless `-r` (M4). `xargs` that passes names to another deleting command is refused. |
+| `git clean` | Read-only git: `git clean --dry-run` with the user's clean options unchanged (`-ff` kept, so nested repositories are listed); folders with their contents. A path git would remove that the guard does not find goes to the operator. A command that is already `-n` passes; `-e` values in a cluster are read like git reads them. |
+| `git reset --hard [<commit>]` | Index against the target (`diff-index --cached`), working-tree changes found by the guard hashing each tracked file itself (no clean filter runs; a filtered file counts as changed, never as unchanged), untracked files the target tree overwrites, and commits that leave the branch (`rev-list`). |
+| `git checkout -f [<branch>]`, `git switch -f|--discard-changes`, `git checkout [<tree>] -- <paths>`, `git checkout <paths>`, `git restore <paths>` | Local changes lost in those files (`discard <path>`), staged ones too when the index is reset; untracked files a branch switch overwrites. |
+| `git branch -D`, `-d -f`, `-f <name> [<start>]`, `-M`/`-C <old> <new>`, `git checkout -B`, `git switch -C`, `git tag -d`, `git tag -f`, `git update-ref [-d]` | Each ref with its commit; a moved ref lists the commits that leave it. |
+| `git reset --soft|--mixed|--keep|--merge <commit>`, `git reset <commit>` (R2-M3) | Like `git branch -f`: `HEAD at <sha> moves to <sha>` and each commit that leaves it. A first operand that is not a commit is a path (unstaging) and passes. |
+| `git reflog expire|delete`, `git gc --prune=<any date other than 2.weeks.ago>`, `git gc --prune`, `git prune`, `git update-ref --stdin` | The operator (not listed). |
+| `git filter-branch`, `git filter-repo`, `git read-tree -u` with `-m` or `--reset`, `git checkout-index -f`, `git submodule deinit -f`, `git merge|rebase|am|cherry-pick|revert --abort` (R2-M3) | The operator (not listed). |
+| `git worktree remove` | The worktree folder, as `rm -r`. |
+| git aliases (`git <alias>`) | Looked up with read-only `git config --get alias.<name>`; a `!` alias is walked as shell code at the top of the work tree, other aliases as git arguments. |
+| `git push --force`, `-f`, `--force-with-lease`, `+ref`, `--delete`, `:ref`, `--mirror`, `--prune` | The target is a remote repository: always the operator. |
+| `docker rm`, `container rm`, `rmi`, `image rm`, `volume rm`, `network rm` | Docker Engine API `GET …/json` per name. Volumes (also the anonymous volumes of `rm -v`) are outside every folder: always the operator. |
+| `docker container|image|network|volume prune`, `system prune` | The API's list endpoints with the prune's filters (label filters only; volumes: anonymous only on API 1.42 and later unless `-a`). `image prune -a` (also inside a cluster such as `-af`, R2-M5), `builder prune` and build cache: the operator. |
+| `podman system reset`, `podman machine rm|remove|reset` (R2-M5) | The operator (not listed). |
+| `docker exec|run`, `docker compose exec|run`, `kubectl exec … --`, `ssh <host> <command>` | The command is walked; if it deletes anything, the operator (files in a container or on another machine). |
+| `docker compose down -v|--rmi`, `docker compose rm`, `kubectl delete|drain`, `dropdb`, `dropuser` | The operator. |
+| `rsync --delete*`, both ends local | The guard compares the source and destination trees itself, for the options listed in `walk.rs` (`-a -r -l -v -z -P …`, the `--delete-*` timings); dest entries missing from the source and type changes are listed. Filters (`--exclude`, `--filter`, `-C`, …), `--remove-source-files`, other options, and no `-r`/`-a`: the operator. A remote end: the operator. |
+| `truncate`, `tee` without `-a` | Each existing file with content (followed through a link). |
+| `>`, `>|`, `&>`, `n>`, `>&file`, `<>` onto an existing file | The file, when it is a regular file with content. `>>`, `/dev/*` and new or empty files pass. |
+| `script <file> <command>` | The transcript file, as `>` (unless `-a`). |
+| `sqlite3` with `DELETE`, `DROP`, `TRUNCATE`, `UPDATE`, `REPLACE`, `MERGE` (argument, `-cmd`, `-init`, heredoc, here-string, `< file`, a computed pipe) | The database opened read-only by the guard's SQLite library (`query_only`, a progress handler that stops at the time limit): the rowid of every row a simple `DELETE … WHERE …` deletes or an `UPDATE … WHERE …` overwrites; `DROP TABLE` with its row count; `DROP INDEX|VIEW|TRIGGER`. Tables with triggers or foreign-key actions, `ORDER BY`/`LIMIT`/`FROM`/`WITH`, `INSERT OR REPLACE`, `REPLACE`, `INSERT … ON CONFLICT … DO UPDATE` and other forms: the operator. A deleting statement that uses `random()`, `randomblob()`, `changes()`, `total_changes()`, `last_insert_rowid()`, `CURRENT_TIMESTAMP|DATE|TIME` or the string `'now'` deletes other rows on each run: the operator (R2-M4). |
+| `sqlite3` with a plain `INSERT` (R2-M4) | The guard reads the schema read-only: an `INSERT` into a table that has a trigger or a `REPLACE` conflict clause in its definition can delete rows (a `REPLACE` conflict also fires foreign-key actions): the operator. Otherwise it passes. |
+| `psql`, `mysql`, `mariadb` with those keywords, or `DO`/`EXECUTE`/`CALL`/`COPY` | Not connected: always the operator. |
+| `mongosh --eval` with a delete or update call, `redis-cli` with `FLUSHALL`, `DEL`, `UNLINK`, `SET` and the other key-changing commands | Always the operator. |
+
+The walk covers `&&`, `||`, `;`, `&`, pipelines, subshells, brace groups,
+`if`/`while`/`until`/`for`/`case` (loop bodies walked twice), functions at
+their call (H12), `$(…)` and backticks at any quoting depth, process
+substitutions, expanding heredocs, `trap` code, sourced files (`source`,
+`.`), and the code of `sh|bash|zsh|dash|ksh -c '…'`, `eval '…'`, shell
+heredocs, `/dev/stdin` and shell input from a pipe the guard can compute
+(H8).
+
+Wrappers resolved: `sudo`, `doas`, `env` (`-i -0 -v -u -P --unset`; other
+options refused), `command`, `builtin`, `exec`, `nohup`, `time`, `nice`,
+`timeout`, `stdbuf`, `noglob`, `nocorrect`, `-`, `arch`, `caffeinate`,
+`script`, `xcrun`, `setsid`, `flock`, `ionice`, `unbuffer`, `watch`, `su -c`,
+`runuser`, `busybox X`, `toybox X`, `repeat`, `taskpolicy`, `sandbox-exec`,
+`chrt`, `taskset`, `numactl`, `prlimit`, and Homebrew's `g` prefix of every
+coreutils and findutils name the guard knows (`grm`, `genv`, `gtimeout`,
+…). `parallel` with a deleting template and `chroot`/`nsenter`/`unshare`
+with a deleting command are refused (H7).
+
+## Overwrites and their dry runs
+
+ADR-041 §1.2 counts overwrites as deletes (operator decision, 2026-11-11).
+They are detected by the walker, listed by the guard's own reads (`src/overwrite.rs`;
+nothing is run), and gated by the same token flow, limits and operator
+cases as deletes. A destination that does not exist is not an overwrite:
+the command passes (it is still a writer for rule 10 of the refusals).
+Lines have the form `overwrite <kind> <path> (<program>)`.
+
+| Form | Dry run |
+|---|---|
+| `mv SRC… DEST` (GNU and BSD options; `-f`, `-T`, `-t DIR`, `--target-directory=DIR`, `-b`, `-S`, `-u`, `-v`) | The final destination of each source is worked out as `mv` does: `-t DIR` and a last operand that is a folder (followed through a link) give `DIR/<basename>`, `-T` or two operands give the last operand. An existing entry there is listed; the entry is replaced, so a symlink there is listed as the link, and a folder with its contents (rename(2) refuses a non-empty folder, so the list can be longer than what is lost, never shorter). A missing source, `-n`, `--no-clobber`, `--update=none` and `--exchange` overwrite nothing. |
+| `cp SRC… DEST` (`-a -r -R -f -p -P -L -H -l -s -T -t --parents --remove-destination …`) | Same destination rules; `--parents` appends the written source path. A regular-file source is written through a destination symlink (the real file is listed and checked, with the written path), except with `--remove-destination`, `-l` and `-s`, which replace the entry. `cp -r` of a folder into an existing folder lists every non-folder entry of the source tree whose counterpart exists at the destination (folders merge). `cp` without `-r` skips a folder source. `-n` and `--update=none` overwrite nothing. |
+| `install SRC… DEST` (GNU and BSD options, `-t`, `-T`, `-D`, `-m/-o/-g` values) | As `mv`: the destination entry is replaced. `install -d` overwrites nothing. |
+| `dd of=FILE` | An existing regular file (followed through a link), also with `conv=notrunc` (bytes are overwritten). `conv=notrunc` with `oflag=append` only appends and passes. `of=` a block device: the operator. Character devices (`/dev/null`) and a new file pass. A non-literal operand is refused. |
+| `sed -i`, `sed --in-place[=SUF]` (GNU rules for `gsed` and on Linux: `-iSUF` attached, `-in` is `-i` with suffix `n`), `sed -i EXT` / `-I EXT` (BSD rules on macOS: the extension is the next word) | Each edited file: the operands after the script (all operands with `-e`/`-f`/`--expression`/`--file`). sed replaces a symlink with the edited copy, so a link is listed as the link; with `--follow-symlinks` the file it points to. A missing file is not listed (sed fails on it). An unknown sed option next to `-i` is refused. |
+| `perl -i[EXT]`, `ruby -i[EXT]` (clusters such as `-pi`, `-i.bak`, `-0777 -i`) | The operands after the options (after the script when there is no `-e`). The inline code is still checked for delete calls. |
+| `gawk -i inplace`, `awk -i inplace`, `--include=inplace` | The operands after the program (all with `-f`/`-e`/`--source`), without `name=value` assignments. |
+| `sponge FILE` (moreutils) | An existing regular file, through a link; `-a` appends. Like `tee`, it is a writer only when it creates a file, so `sort f \| sponge f` is a listed overwrite. |
+| `git rm [-r] [-f] PATHSPEC…` | Read-only `git ls-files --cached -- PATHSPEC…` in the command's folder: `git rm <kind> <path>` per tracked file (a superset when `-r` is missing and a pathspec names a folder: git then refuses the whole command). `--cached`: `untrack <path> (git rm --cached: index only, the file stays)`, checked against the allowed folders as the repository's item. `-n`/`--dry-run` passes; `--pathspec-from-file`: the operator. `git -c … rm` is refused like the other deleting subcommands. |
+| `git stash drop [stash@{n}|n]`, `git stash clear` | The stash reflog file (`git rev-parse --git-path logs/refs/stash`, read by the guard): `stash stash@{n} at <sha>: <message>` per dropped entry. No stash: nothing is lost (git fails). Any other stash name: the operator. |
+
+`TRUNCATE`, `UPDATE` and `REPLACE` are not in the ADR's list; they are
+included because they delete or overwrite rows.
+
+Files the guard reads in place of the command (`< file`, `xargs -a`,
+`source`/`.`, `sqlite3 -init`, `psql -f`, the files of its own `cat`,
+`grep`, `ls` and `find -newer`) and the folder of `git -C` are resolved the
+way open(2) and chdir(2) resolve them: through symlinks, with `..` taken
+from the real folder (R2-H6). `git clean` and `git reset --hard` after
+`git -C link/..` therefore list the repository git actually changes.
+
+## Commands the guard refuses
+
+The coordinator's reading of §1.6 stays: inline code is refused only when it
+contains a delete, overwrite or process-start call; script files and build
+tools pass. Refused, with a request to rewrite the command:
+
+1. A delete form whose operands, or a redirection target, contain a
+   variable, a command substitution, arithmetic, brace expansion, an
+   extended glob, `$'…'` quoting or a zsh `=cmd`.
+2. A command name that is an expansion, contains a glob (`/bin/r?`, H5) or
+   is a process substitution.
+3. `eval`, `sh -c`, `source`, `trap` whose code is not literal; shell code
+   from a process substitution, `/dev/fd/*`, or a pipe the guard cannot
+   compute (H8).
+4. Inline code (`python`, `node`, `bun`, `deno eval`, `perl`, `ruby`,
+   `php -r`, `lua -e`, `Rscript -e`, `awk`, `osascript -e`, `pwsh -c`) whose
+   names include a delete, overwrite or process-start call. Options are read
+   with each interpreter's rules, clusters included (`python3 -Ic`, `perl
+   -lne`, `node -pe`, `--eval=`; H9); arguments the guard cannot parse are
+   refused. Python's `import … as` and `from … import` are followed;
+   `__import__`, `getattr`, `importlib`, `eval`, `exec`, a star import from
+   `os`/`shutil`/`subprocess`/`pathlib` and `open(…, 'w')` are refused (M6).
+   awk: `system(`, `| getline`, and `print`/`printf` to a file or command.
+5. sqlite3: every dot-command other than the read-only ones written in full
+   (`.tables .schema .headers .mode .width .indexes .timer .echo .show .help
+   .databases .dbinfo .changes .bail .eqp .print .prompt .stats .quit .exit
+   .fullschema .lint .explain .timeout .dump` and a few more), abbreviations
+   included, under `-readonly` too; `ATTACH`/`DETACH`; `file:` URI names;
+   non-literal `-cmd`, `-init` and option values; unknown options (H10).
+6. psql: non-literal `-c`/`-f`, and the meta-commands `\i \ir \include \!
+   \o \w \g <file> \copy \gexec \lo_* \setenv \cd`. mysql: non-literal `-e`,
+   `source`, `\.`, `system`, `\!` (M5).
+7. git options that change the repository or settings next to a deleting
+   subcommand: `-c` (any; `-c alias.*` always), `--git-dir`, `--work-tree`,
+   `--namespace`, `--exec-path`, `--super-prefix`, `--bare`,
+   `--config-env`, a `GIT_*` assignment before the command or exported
+   earlier in the same command, and `GIT_DIR` and friends in the session's
+   own environment (H11). The session's `GIT_CONFIG_COUNT` entries are passed
+   on to the dry run, with the guard's settings after them.
+8. `alias` definitions in the command.
+9. A `cd` the guard cannot follow before a delete: a `cd` inside a
+   conditional, a loop, a `case`, a `||` branch or a later `&&` step, a `cd`
+   to a folder that does not exist, `popd`, a non-literal folder (H12). A
+   `cd` in the background or a subshell changes nothing; a function's `cd`
+   stays.
+10. **Earlier steps that can change what a later delete removes** (M2). The
+    guard sorts each step: deletes it lists, read-only commands (a fixed
+    list: `ls`, `cat`, `grep`, `git status|log|diff|show|…`, `mkdir`,
+    `touch`, …), and writers (every other program, script, build tool,
+    `mv`, `cp`, `ln`, `tar`, `git checkout|pull|…`, a redirection that
+    creates a file, `sort -o`, `sed -i`, …). A delete after a writer in the
+    same command is refused with a request to run it as its own command.
+    Loop bodies are walked twice, so a writer late in a body counts for a
+    delete in the next round; a writer in the same pipeline as a delete, or
+    after a delete started with `&`, is refused too. A writer after the
+    delete is fine (`rm -rf node_modules && npm install`).
+11. `find -fprint` and similar next to a delete, `find -ok`, `git clean -i`.
+12. **The guard's own files** (R2-M2): any command whose words, or the
+    path after `=` in a word (`of=…`, `--file=…`), or an output
+    redirection target resolve (as written, through symlinks, and with the
+    last component followed) into the state folder, the hook folder
+    (`~/.local/share/nucleus/hooks`, and the folder of the running binary
+    when it is the installed `delete-guard`), the configuration file, or a
+    Claude Code settings file (`…/.claude/settings*.json`, the user's and
+    every project's). A glob is checked by its folder. A folder operand plus
+    a file name that together name one of those files (`cp settings.json
+    ~/.claude/`) counts too. Programs on the read-only list, and git
+    read-only subcommands, `diff`, `add` and `commit`, may name them. The
+    program's own name is not checked (running the installed hook changes
+    nothing).
+13. `hash -p` and `hash name=path` (part of R2-H4): they map a command name
+    to another program.
+14. GNU `xargs -d` / `--delimiter` with a value that is not one ASCII
+    character or an escape GNU xargs decodes (`\a \b \f \n \r \t \v \\`,
+    `\NNN` octal, `\xHH` hex; R2-M6). Decoded values are split on the
+    decoded character.
+15. **Process-bound paths** (Linux, found in the third revision): an
+    operand, a redirection target, a file the guard reads in place of the
+    command (`< file`, `xargs -a`, `source`, …), a `cd` folder or a `git -C`
+    folder that reaches `/proc` (`/proc/self`, `/proc/thread-self`,
+    `/proc/<pid>/cwd|root|fd`) or `/dev/fd`, `/dev/stdin|stdout|stderr`, as
+    written or through any symlink on the way (links are read, not
+    followed, chains included; more than 40 links count as reaching one).
+    Resolved in the guard's own process these name the guard's working
+    folder and descriptors, so `rm /proc/self/cwd/victim` was listed as a
+    file in the guard's folder while the shell deletes the one in its own.
+    A `cd` there makes the folder unknown. Output redirections to `/dev/*`
+    (`> /dev/null`, `> /dev/stderr`) still pass: they write no file.
+
+Also refused: a command the bash grammar cannot parse, `xargs` whose names
+come from the caller's input. Every refusal asks for a plain form and
+recommends moving files to the Trash.
+
+## When a delete goes to the operator
+
+Every case below goes to `approval::operator_approval`, the one integration
+point for ADR-040. It receives the shared request record (session, working
+folder, command, action hash, manifest, manifest hash, reasons). It grants
+nothing until ADR-040 is built: the guard refuses the command, with or
+without a token, and the text names each case.
+
+- **More than 20 items.** Every entry counts, the contents of a deleted
+  folder included.
+- **Outside the allowed folders**, by real path. Allowed: the session's
+  working folder, `/tmp`, and the `allowed` folders of the configuration
+  (the installer adds the main Nucleus checkout's `memory/`, never a
+  worktree's). A git ref or commit counts as being in its repository's
+  folder.
+- **A protected top-level folder**: the home folder always, and the
+  `protected` folders of the configuration.
+- **Targets outside every folder**: a destructive push, a remote rsync end,
+  a database server, docker volumes, a container, another machine.
+- **Parts the dry run cannot list**: see the tables above, a dry run that
+  fails, a listing over 100 000 entries, the time limit.
+- **No configuration on the machine**: the file is
+  `~/.config/nucleus/delete-guard.toml` (or `$NUCLEUS_DELETE_GUARD_CONFIG`).
+
+## Time limits
+
+### What Claude Code does when the hook fails
+
+Source: https://code.claude.com/docs/en/hooks (read 2026-11-11 from
+`https://code.claude.com/docs/en/hooks.md`; Claude Code 2.1.322 on this
+machine). The documented behaviour, quoted:
+
+- Field table: "`onFailure` … What happens to the action when the hook
+  fails: `"continue"`, the default, or `"block"`. … Requires Claude Code
+  v2.1.295 or later".
+- Section "Block the action when a hook fails": "On most events, when a hook
+  fails or times out, Claude Code still carries out the action. … To block
+  the action instead, set `"onFailure": "block"` on a `command` or `http`
+  hook."
+- What counts as a failure: "**Can't start**: a command hook fails to
+  start, for example because the script or executable doesn't exist";
+  "**Exit code other than 0 or 2**"; "**Timeout**: the hook reaches its
+  `timeout`"; "**Invalid output**: the JSON output can't be parsed or fails
+  schema validation".
+- "With `"block"` set, a failure does what exit code 2 does on that event
+  … For example, a `PreToolUse` failure blocks the tool call".
+- "On `PreToolUse`, a timed-out `command`, `http`, or `mcp_tool` hook
+  doesn't block the tool call, except for hooks whose failure blocks the
+  action. … To block the call when a `command` or `http` hook times out,
+  set `onFailure: "block"`."
+- The field has no effect on `async`/`asyncRewake` command hooks (the guard's
+  entry sets neither).
+
+So the documentation confirms that, with `"onFailure": "block"`, a
+PreToolUse command hook that times out, cannot start, crashes (exit status
+other than 0 or 2) or prints invalid JSON blocks the Bash call, and that
+without the field each of these lets the call run. This was read in the
+documentation only; it has not been observed in a live Claude Code session
+on this machine (see "Verification not done yet").
+
+### The guard's own limits
+
+A command hook's default timeout is 600 seconds. The guard has four layers
+so that no timeout leads to a pass, also if `onFailure` were ignored:
+
+1. `guard::decide` has 15 seconds. Every walk, hash loop, git run, docker
+   request and SQLite query checks the limit; past it, the part being listed
+   becomes "not listed" (the operator), and a decision that would pass after
+   the limit refuses instead.
+2. The binary runs the decision on a worker thread and refuses after 20
+   seconds, then exits, even if the worker is blocked in a system call.
+   Input files are opened non-blocking and must be regular files, so a FIFO
+   never blocks a read.
+3. The wrapper kills the binary after 30 seconds
+   (`NUCLEUS_DELETE_GUARD_WRAPPER_LIMIT`) and exits 2.
+4. The settings entry has `"timeout": 60` and `"onFailure": "block"`.
+
+## Installation
+
+`tools/hooks/install-delete-guard.sh` (not run against a real settings file
+yet):
+
+- copies the wrapper and the `delete-guard` binary (built with `cargo build
+  --release -p delete-guard`) to `~/.local/share/nucleus/hooks/` (`--dest`),
+  so removing a worktree or a build folder does not remove the hook (H15);
+- writes the settings command as `[ -x '<dest>/delete-guard.sh' ] && exec
+  '<dest>/delete-guard.sh'; echo '…missing…' >&2; exit 2`, so a missing
+  wrapper refuses every Bash command; the wrapper refuses when its binary
+  is missing;
+- replaces any earlier delete-guard entry (also one that points into a
+  checkout) instead of adding a second;
+- follows a symlinked settings file and changes the file it points to;
+- changes the settings file under a lock, and only if its content did not
+  change since it was read; keeps other hooks, keys and the file mode;
+- writes the configuration once (mode 600), with the main checkout's
+  `memory/` allowed (`--nucleus-root`, else `$NUCLEUS_WORKSPACE_ROOT`, else
+  the repository's main work tree).
+
+## Known gaps
+
+- **Time between check and run** (M3, inherent): the list is computed when
+  the hook runs; the command runs after the permission flow. Only a single
+  `rm`/`unlink`/`rmdir` with globs is rewritten to written-out paths. Files
+  created later inside a folder given to `rm -r`, or matched by a glob in a
+  longer command, are deleted unlisted.
+- Aliases and functions from the user's shell startup files (Claude Code's
+  shell snapshot) are not resolved; an `rm` alias there is not seen.
+- The hook process's environment is Claude Code's; variables exported by the
+  shell snapshot (for example `GIT_DIR`) are not seen by the guard.
+- Overwrites are gated like deletes, so an overwrite outside the allowed
+  folders goes to the operator, which refuses it until ADR-040 is built:
+  `cp target/release/x ~/.local/bin/x` onto an existing file is refused
+  today, as `rm ~/.local/bin/x` is. An overwrite after a writer in the same
+  command is refused (rule 10): `cargo build && cp a b` with an existing
+  `b` must run as two commands. A destination an earlier step of the same
+  command creates is overwritten unlisted (the check sees it missing).
+- `mv` onto an existing non-empty folder lists the folder's contents, though
+  rename(2) refuses it; `git rm` without `-r` lists a folder pathspec's
+  files, though git refuses it. Both lists are longer than what is lost.
+- Forms not detected (each is a writer, so a later delete in the same
+  command is refused, but the form itself passes): `shred`, `podman` beyond the
+  docker forms and `system reset`/`machine rm`, `find -fprint` truncating
+  its file (refused next to a delete, otherwise a writer), SQL functions
+  that delete when called from a `SELECT` on a server, in-place edits by
+  other programs (formatters with `--write`/`-w`, `ex`/`vim` scripts,
+  `git apply`, `patch`), `git stash pop` (drops the entry after applying),
+  and (R2-M7):
+  `ln -sf <src> <file>` and `ln -f <src> <file>` (an existing regular file
+  is replaced), `tar xf <archive>` and
+  `unzip -o <archive>` over existing files, `sed -n 'w <file>'` (BSD sed
+  opens `w` files for writing at start, so the file is emptied), `sed
+  's/x/rm victim/e'` (GNU sed runs the result as a command), `ex -sc '!rm
+  victim' -cx <file>`, `vim -es -c '!rm victim' -c q`, `expect -c 'spawn
+  rm victim'`, `tclsh <<< 'file delete victim'`, `node --import
+  'data:text/javascript,…rmSync…'`, `python3 -c "f=open; f('victim','w')"`.
+- The inline-code check is a list of names, not a parser of each language.
+  Script files and build tools are not covered until the sandbox.
+- The guard's `find`, `grep` and rsync read the subsets listed above;
+  anything else goes to the operator or is refused. `-mmin`-style
+  boundaries follow the flavor's rounding as documented by BSD and GNU find.
+- The writer list is strict: a delete after any program the guard does not
+  know as read-only must run as its own command.
+- Non-UTF-8 file names (Linux only; APFS refuses them) are shown with
+  replacement characters in the list lines; the paths used for the checks
+  are exact, but `xargs` input is split as text.
+- The guard's own files (token store, hook folder, configuration, Claude
+  Code settings files) are protected only against commands that name them
+  (item 12 of the refusals). A program that writes them without naming them
+  in the command (a script, inline code that builds the path, a variable)
+  is not stopped; they depend on the write sandbox (layer 2). A command
+  that moves or deletes a folder above them (`mv ~/.claude x`) is not
+  refused by that rule; `rm` of such a folder is listed like any delete.
+- Each docker daemon other than a local Unix socket (TCP, SSH, a context
+  with another endpoint) goes to the operator.
+- The overwrite option sets of the BSD tools (macOS `sed -i EXT`, `mv
+  -h`, `cp -c -X`, BSD `install -B -f -M`) are read from their manual pages;
+  the third revision ran on Linux only, so the macOS-only branches have no
+  test run yet (see "Verification not done yet").
+- ADR-041 open question 1 (whether ADR-003's `Bash(rm:*)` denylist entry
+  stays) is not decided by this change.
+
+## Not covered by the hook (layer-2 sandbox territory)
+
+The round-2 review (`/tmp/review-041-r2.md`) found these forms. Under the
+threat model of this round, the hook stops deletes caused by a mistaken or
+badly formed command and refuses what it cannot read; a session that
+constructs a bypass on purpose is the write sandbox's case (layer 2), which
+ADR-041 records as the boundary for programs. Each form below passes the
+hook today.
+
+- R2-H1: `rg --pre rm -l valuable .` (also `rg --pre=rm`, `fd victim -x rm {}`, `fd -t f victim -X rm`, `git grep -Orm valuable`, `git grep --open-files-in-pager=rm valuable`): programs on the read-only list that run another program.
+- R2-H2: `git -c core.fsmonitor='rm victim' status` (also `GIT_EDITOR='rm victim' git commit --allow-empty`, `EDITOR=…`, `GIT_EXTERNAL_DIFF='rm victim' git diff`, `GIT_SSH_COMMAND='rm victim' git fetch`): git settings and variables that run a program, next to a non-deleting subcommand.
+- R2-H3: `uv run rm victim` (also `uv run python3 -c "import os; os.remove('victim')"`, `poetry run`, `bundle exec`, `pnpm exec`, `npx -c 'rm victim'`, `npx -y rimraf victim`, `mise exec -- rm victim`, `direnv exec . rm victim`, `ssh-agent rm victim`, `nix-shell --run 'rm victim'`, `sudo -nu root rm victim`): launchers whose arguments are a command.
+- R2-H4: `functions[ls]='rm victim'; ls` (also `zmodload zsh/files; zf_rm victim`): command names remapped in the same command. `hash ls=/bin/rm` and `hash -p` are refused (item 13).
+- R2-H5: `ls *(e:'rm victim':)` (also `x='$(rm victim)'; echo ${(e)x}`, `typeset -A a; x='a[$(rm victim)]'; (( x ))`, `[[ x -eq 1 ]]`, `let x`, `echo $(( x ))`, `trap -- 'rm victim' EXIT`): zsh and shell constructs that run text as code.
+- R2-H7: `sqlite3 t.db -init init.sql 'SELECT 1'` (options after the database name), `sqlite3 :memory: "SELECT edit('x','rm victim')"`, `sqlite3 :memory: "SELECT writefile('victim','')"`, `sqlite3 t.db "SELECT load_extension('./evil')"`.
+- R2-H8: `ssh host <<'EOF'` / `rm -rf /srv/x` / `EOF` (also `echo 'rm -rf /srv/x' | ssh host`, `ssh host 'bash -s' <<'EOF' …`, `ssh -o RemoteCommand='rm -rf /srv/x' host`): ssh with the remote code on standard input or in an option.
+
+## Linux
+
+Tested on the homelab (Linux 7.2, glibc, GNU coreutils/findutils/sed,
+git at `/usr/bin/git`, bash) on 2026-11-11. What was Linux-specific:
+
+- **Build**: the crate linked the system SQLite (`-lsqlite3`), and Linux
+  machines without the development package (`libsqlite3-dev` /
+  `sqlite3-devel`) have only `libsqlite3.so.0`, so the build failed at link
+  time. `rusqlite` now uses `bundled`; the `nucleus` build already linked
+  the bundled copy through sqlx, so the hook binary is self-contained on
+  both systems.
+- **Installer and its tests**: `stat -f '%Lp'` (BSD) was tried first; GNU
+  `stat -f` is file-system status and succeeds with other output, so the
+  mode copy failed. GNU `stat -c '%a'` is now tried first (BSD stat has no
+  `-c`). The installer's SHA-256 falls back to `sha256sum` where `shasum`
+  is missing; the test script compares with `cksum`.
+- **/proc and /dev/fd**: see item 15 of the refusals.
+- **Trash**: the refusal text recommends `~/.local/share/Trash/files/`
+  (freedesktop.org Trash specification) on every system but macOS
+  (`~/.Trash/`); a test checks it on Linux.
+- **GNU forms**: `find` is GNU on Linux (GNU rounding of times), xargs
+  reads GNU options (`-r`, `-d`, `-a`) on every system, and `sed` reads GNU
+  options on Linux. No other test needed a Linux change.
+
+## Verification done
+
+- Round 3 (Linux, 2026-11-11): `cargo test -p delete-guard`: 76 tests, all
+  passing (the 66 earlier ones unchanged except that `git stash drop|clear`
+  is now listed rather than sent to the operator). New: `ow_…` tests for
+  every overwrite form above (destinations that exist and do not, `-n`,
+  `-t`, `-T`, `--parents`, `cp -r` merges, symlinked destinations written
+  through or replaced, `dd` onto a file and `/dev/null`, GNU `sed -i`
+  clusters and `--follow-symlinks`, `perl -i`, `ruby -i`, `gawk -i
+  inplace`, `sponge`, `git rm` with and without `--cached`, `git stash
+  drop|clear` with and without entries, the token flow and an earlier
+  writer), each checking that the dry run changed no file and no stash
+  entry; `linux_process_bound_paths_are_refused` and
+  `linux_trash_hint_is_freedesktop`. `cargo check -p nucleus` passes.
+  `tools/tests/test-install-delete-guard.sh`: 13 cases, all passing on
+  Linux after the `stat` fix (6 failed before). The built binary was also
+  run with `check` against a scratch folder and a temporary HOME for the
+  `/proc` forms and common GNU forms (`rm --one-file-system
+  --preserve-root=all`, `find -delete`, `find -print0 | xargs -0 -r rm`,
+  `xargs -d '\n' -a`, `install -Dm755`, `cp -a`, `mv -vt`, `sed -i -E`).
+
+- Round 2: `cargo test -p delete-guard`: 66 tests. The `r2_…` tests in
+  `src/tests.rs` use the round-2 review's demonstrating commands for R2-M1
+  (links at the old temporary names, at `tokens.json` and at `lock`; a
+  state folder of mode 755 and one that is a symlink), R2-M2 (the guard's
+  own files; a future `issued_at`), R2-H6 (`git -C olink/..`, `xargs rm <
+  olink/../names`, `xargs -a`, `cat … | xargs rm`, `source olink/../…`),
+  R2-M3, R2-M4, R2-M5, R2-M6 and the `hash` part of R2-H4, and they fix the
+  two tests the review found did not test what they claimed (the token
+  marker as the last text of an `echo` word, and a token computed with the
+  public binding formula). Their state folders are under the scratch
+  folder, and no test runs a command it decides.
+- Round 1: `cargo test -p delete-guard`: 55 tests. A regression test for each High
+  and Medium review finding uses the review's demonstrating commands
+  (`h1_…` to `h14_…`, `m1_…` to `m6_…` in `src/tests.rs`), plus the earlier
+  detection, list, escalation and refusal tests, and unit tests of the glob
+  matcher, path resolution, `find`, inline-code reading and the token store.
+  The H3 test runs every command that ran programs or wrote files in the
+  review and checks that no marker file and no target file was written.
+- The review's demonstrating commands run once more through the built
+  binary in a scratch folder: every one is refused, and no file was created.
+- `tools/tests/test-install-delete-guard.sh`: 13 cases against temporary
+  settings files: a new file (copied files, `onFailure`, timeout, a command
+  that does not name the checkout), a second run, the wrapper passing input
+  and output, the wrapper's own time limit, a missing binary, a missing
+  wrapper, existing hooks kept and an old checkout entry replaced, a
+  symlinked settings file, invalid JSON, an existing configuration (exit
+  status checked), a held lock, `--uninstall`, a relative folder and a
+  missing binary.
+- A live check of the wrapper with the built binary and PreToolUse JSON in a
+  scratch folder: first attempt refused with a token, second attempt passes,
+  the same token again is refused, a token from another session is refused.
+
+## Verification not done yet
+
+- The bot-session test (`nucleus-test-*`) before installation, with the
+  operator present.
+- A real installation (the installer has run only against temporary files).
+- A live check that Claude Code 2.1.322 blocks a Bash call when the hook
+  entry has `"onFailure": "block"` and the hook fails or times out; only the
+  documentation was read (see "What Claude Code does when the hook fails").
+- The overwrite forms on macOS: the BSD option branches (`sed -i EXT`,
+  `install` on macOS) have not run; the next macOS run of `cargo test -p
+  delete-guard` covers the shared code, and the BSD `sed` case in
+  `ow_in_place_edits`.
+- Everything that depends on ADR-040.
