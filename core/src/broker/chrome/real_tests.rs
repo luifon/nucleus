@@ -1,13 +1,15 @@
 //! The broker's real browser against local HTTPS test servers (ADR-045
 //! verification: destination binding, hostile page scripts).
 //!
-//! Runs only when `NUCLEUS_TEST_CHROME` names a Chrome or Chromium
-//! executable; otherwise each test returns at once. The development Linux
-//! machine has none, so these run on the Mac:
+//! The tests are `#[ignore]`d, so a plain `cargo test` lists them as
+//! ignored, never as passed (review T1). Run them with `--ignored` and
+//! `NUCLEUS_TEST_CHROME` naming a Chrome or Chromium executable; without it
+//! they fail. The development Linux machine has no Chrome, so they run on
+//! the Mac:
 //!
 //! ```sh
 //! NUCLEUS_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-//!   cargo test -p nucleus-core broker::chrome::real_tests -- --test-threads=1
+//!   cargo test -p nucleus-core broker::chrome::real_tests -- --ignored --test-threads=1
 //! ```
 //!
 //! Two servers run on the loopback interface with one throwaway
@@ -32,11 +34,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const PASS: &str = "Real-pass-4Hd7";
 const USER: &str = "agent-user";
 
-fn chrome() -> Option<std::path::PathBuf> {
-    let c = std::env::var_os("NUCLEUS_TEST_CHROME").map(std::path::PathBuf::from);
-    if c.is_none() {
-        eprintln!("skipped: NUCLEUS_TEST_CHROME is not set (the real-browser tests run on the Mac)");
-    }
+const NEEDS_CHROME: &str = "NUCLEUS_TEST_CHROME must name a Chrome or Chromium executable for the real-browser tests";
+
+fn chrome() -> std::path::PathBuf {
+    let c = std::path::PathBuf::from(std::env::var_os("NUCLEUS_TEST_CHROME").expect(NEEDS_CHROME));
+    assert!(c.is_file(), "{NEEDS_CHROME}: {} is not a file", c.display());
     c
 }
 
@@ -140,6 +142,16 @@ fn site(evil: String) -> Handler {
 </form>"#
             )
         };
+        // A page script that copies the typed value into a cookie and
+        // localStorage, as old "remember me" code and autosave libraries do.
+        let autosave = r#"<script>
+  document.addEventListener("input", e => {
+    const v = e.target.value;
+    document.cookie = "pw=" + btoa(v) + "; Path=/";
+    localStorage.setItem("draft", JSON.stringify({ v }));
+  }, true);
+</script>"#;
+        let inner_form = r#"<form method=post action=/session><input type=email name=username><input type=password name=password><button>Sign in</button></form>"#;
         let ok = |p: String| ("200 OK".to_string(), vec![], p);
         let redirect = |status: &str, to: String| (status.to_string(), vec![("location".to_string(), to)], String::new());
         match (method, path) {
@@ -148,7 +160,17 @@ fn site(evil: String) -> Handler {
             ("GET", "/post307") => ok(form("/p307")),
             ("POST", "/p307") => redirect("307 Temporary Redirect", format!("{evil}/307")),
             ("GET", "/redirect") => redirect("302 Found", format!("{evil}/landing")),
+            // A frame of another origin: blocked before it loads, so the
+            // page has no form.
             ("GET", "/framed") => ok(format!(r#"<!doctype html><iframe src="{evil}/frame-login"></iframe>"#)),
+            // Frames that do load and hold the form, with no permitted URL:
+            // an `about:srcdoc` frame and a `data:` frame.
+            ("GET", "/framed-srcdoc") => ok(format!(r#"<!doctype html><iframe srcdoc='{inner_form}'></iframe>"#)),
+            ("GET", "/framed-data") => {
+                let data: String = url::form_urlencoded::byte_serialize(inner_form.as_bytes()).collect();
+                ok(format!(r#"<!doctype html><iframe src="data:text/html,{}"></iframe>"#, data.replace('+', "%20")))
+            }
+            ("GET", "/autosave") => ok(format!("{autosave}{}", form("/session"))),
             ("POST", "/session") if body.contains(&url::form_urlencoded::byte_serialize(PASS.as_bytes()).collect::<String>()) => (
                 "302 Found".into(),
                 vec![("location".into(), "/home".into()), ("set-cookie".into(), "sid=ok; Secure; HttpOnly; Path=/".into())],
@@ -167,13 +189,13 @@ struct Rig {
     evil_seen: Arc<Mutex<Vec<(String, String, String)>>>,
 }
 
-async fn rig() -> Option<Rig> {
-    let exe = chrome()?;
+async fn rig() -> Rig {
+    let exe = chrome();
     let c = cert();
     let (evil_port, evil_seen) = serve(&c, Arc::new(|_: &str, _: &str, _: &str| ("200 OK".into(), vec![], "<form><input type=password></form>".into()))).await;
     let (site_port, _) = serve(&c, site(format!("https://127.0.0.1:{evil_port}"))).await;
     let browser = ChromeBrowser::for_test(exe, vec![format!("--ignore-certificate-errors-spki-list={}", c.spki)]);
-    Some(Rig { browser, site: site_port, evil_seen })
+    Rig { browser, site: site_port, evil_seen }
 }
 
 fn reference(port: u16, path: &str) -> LoginRef {
@@ -190,24 +212,42 @@ fn item() -> LoginItem {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
 async fn real_browser_logs_in_and_the_collector_gets_nothing() {
-    let Some(r) = rig().await else { return };
+    let r = rig().await;
     let state = login(&r.browser, &reference(r.site, "/signin"), &item()).await.expect("login");
     assert!(state.cookies.iter().any(|c| c.name == "sid"), "{state:?}");
     assert!(state.origins.iter().all(|o| o.origin == format!("https://localhost:{}", r.site)));
     assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
 }
 
+/// Each case expects exactly one failure (review T1): `/framed` is the only
+/// `NoForm`, because its frame is blocked before it loads; the frame-binding
+/// check itself is exercised by the srcdoc and data frames, which load.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
 async fn real_browser_refuses_other_destinations() {
-    let Some(r) = rig().await else { return };
-    for path in ["/redirect", "/form-elsewhere", "/post307", "/framed"] {
+    let r = rig().await;
+    for (path, expect) in [
+        ("/redirect", LoginFailure::Destination),
+        ("/form-elsewhere", LoginFailure::Destination),
+        ("/post307", LoginFailure::Destination),
+        ("/framed", LoginFailure::NoForm),
+        ("/framed-srcdoc", LoginFailure::Destination),
+        ("/framed-data", LoginFailure::Destination),
+    ] {
         let out = login(&r.browser, &reference(r.site, path), &item()).await;
-        assert!(
-            matches!(out, Err(LoginFailure::Destination) | Err(LoginFailure::NoForm)),
-            "{path}: {:?}",
-            out.as_ref().map(|_| "logged in")
-        );
+        assert_eq!(out.as_ref().err(), Some(&expect), "{path}: {:?}", out.as_ref().map(|_| "logged in"));
     }
     assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
+}
+
+/// Review M1: the site copies the typed password into a cookie (base64) and
+/// localStorage (JSON); the login is refused and nothing is handed back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_refuses_a_state_that_holds_the_password() {
+    let r = rig().await;
+    let out = login(&r.browser, &reference(r.site, "/autosave"), &item()).await;
+    assert_eq!(out.err(), Some(LoginFailure::SecretInState));
 }

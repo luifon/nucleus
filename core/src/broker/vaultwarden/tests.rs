@@ -10,6 +10,10 @@ fn cfg(org: &str) -> StoreConfig {
         organization_id: org.into(),
         device_id: Some("33333333-3333-3333-3333-333333333333".into()),
         ca_file: None,
+        kdf: "pbkdf2".into(),
+        kdf_iterations: fake::ITERATIONS,
+        kdf_memory_mib: None,
+        kdf_parallelism: None,
     }
 }
 
@@ -34,8 +38,10 @@ async fn server() -> FakeServer {
     s
 }
 
+/// Request bodies and headers only (review T3: what the adapter keeps in
+/// memory is not observable here).
 #[tokio::test]
-async fn unlocks_fetches_by_reference_and_keeps_nothing_but_memory() {
+async fn unlocks_fetches_by_reference_and_never_sends_the_master_password() {
     let s = server().await;
     let vw = Vaultwarden::for_test(s.url(), &cfg(ORG));
     vw.ping().await.unwrap();
@@ -66,8 +72,11 @@ async fn unlocks_fetches_by_reference_and_keeps_nothing_but_memory() {
     assert!(token.body.contains("grant_type=password") && token.body.contains(&url::form_urlencoded::byte_serialize(EMAIL.as_bytes()).collect::<String>()));
 }
 
+/// Review T3: the collection limit is the server's (the fake answers 404
+/// for an item outside the machine's collection); the organization check
+/// and the id check are the adapter's own.
 #[tokio::test]
-async fn collections_and_organization_limit_what_this_machine_fetches() {
+async fn the_server_limits_collections_and_the_adapter_organizations() {
     let s = server().await;
     let u = Vaultwarden::for_test(s.url(), &cfg(ORG)).unlock(&Secret::new(PASSWORD.into())).await.unwrap();
     for id in [
@@ -153,7 +162,9 @@ async fn the_broker_runs_on_the_adapter() {
 fn the_store_section_is_validated() {
     use crate::broker::allowlist::Allowlist;
     let base = "client_uids = [501]\noperator_uid = 502\n";
-    let ok = format!("{base}[store]\nurl = \"https://store.example.invalid\"\nemail = \"m@example.com\"\norganization_id = \"{ORG}\"\n");
+    let ok = format!(
+        "{base}[store]\nurl = \"https://store.example.invalid\"\nemail = \"m@example.com\"\norganization_id = \"{ORG}\"\nkdf = \"pbkdf2\"\nkdf_iterations = 600000\n"
+    );
     assert!(Allowlist::parse(&ok).unwrap().store.is_some());
     for bad in [
         ok.replace("https://store", "http://store"),
@@ -164,4 +175,39 @@ fn the_store_section_is_validated() {
     ] {
         assert!(Allowlist::parse(&bad).is_err(), "{bad}");
     }
+}
+
+/// Review M2 and T4: a prelogin answer weaker than the pin, or of another
+/// kind, or below the built-in floor, is refused before anything is derived:
+/// no token request (which would carry the server hash) is made.
+#[tokio::test]
+async fn a_prelogin_downgrade_is_refused_before_the_hash_is_sent() {
+    let s = server().await;
+    let mut strict = cfg(ORG);
+    strict.kdf_iterations = 800_000;
+    let answers = [
+        (cfg(ORG), serde_json::json!({ "kdf": 0, "kdfIterations": 5000 })),
+        (strict, serde_json::json!({ "kdf": 0, "kdfIterations": fake::ITERATIONS })),
+        (cfg(ORG), serde_json::json!({ "kdf": 1, "kdfIterations": 2, "kdfMemory": 15, "kdfParallelism": 1 })),
+    ];
+    for (c, answer) in answers {
+        s.state.lock().unwrap().prelogin = Some(answer.clone());
+        let r = Vaultwarden::for_test(s.url(), &c).unlock(&Secret::new(PASSWORD.into())).await;
+        assert!(matches!(r.err(), Some(StoreError::Other(_))), "{answer}");
+        assert!(!s.requests().iter().any(|q| q.path == "/identity/connect/token"), "a hash was sent after {answer}");
+    }
+    // The account's own KDF still works.
+    s.state.lock().unwrap().prelogin = None;
+    assert!(Vaultwarden::for_test(s.url(), &cfg(ORG)).unlock(&Secret::new(PASSWORD.into())).await.is_ok());
+}
+
+/// Review L6: an answer past the size limit is refused, not read whole.
+#[tokio::test]
+async fn an_oversized_answer_is_refused() {
+    let s = server().await;
+    let pad = "x".repeat(100 * 1024);
+    s.state.lock().unwrap().prelogin = Some(serde_json::json!({ "kdf": 0, "kdfIterations": fake::ITERATIONS, "pad": pad }));
+    let r = Vaultwarden::for_test(s.url(), &cfg(ORG)).unlock(&Secret::new(PASSWORD.into())).await;
+    assert!(matches!(&r.as_ref().err(), Some(StoreError::Other(m)) if m.contains("larger than")), "{:?}", r.err());
+    assert!(!s.requests().iter().any(|q| q.path == "/identity/connect/token"));
 }

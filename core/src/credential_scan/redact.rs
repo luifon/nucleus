@@ -37,7 +37,7 @@
 use super::cleanup::Mark;
 use super::detect::{Detector, REDACTED, TextClass};
 use super::fingerprint::Key;
-use super::scan::{EnvValues, Location, Report, Sources, StoreKind, scan};
+use super::scan::{EnvValues, Location, Report, Sources, StoreKind};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
@@ -63,11 +63,21 @@ pub struct Applied {
     /// Files that changed while they were processed (a running session):
     /// not written. Run again with the sessions stopped.
     pub changed_during_run: Vec<String>,
-    /// Values of redacted groups the scan after the writes still finds in
+    /// Values of redacted groups the check after the writes still finds in
     /// transcripts, the index or databases (and, with `vault_important`,
     /// important values in the vault). Zero when the cleanup is complete.
+    /// The check searches with the detector built before the writes, so a
+    /// value whose labeled copies were removed is still searched for
+    /// (review M3).
     pub remaining: usize,
+    /// Where those values are (no value; at most [`MAX_REMAINING_LISTED`]):
+    /// a file the redaction could not rewrite (not UTF-8) is named here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_at: Vec<Location>,
 }
+
+/// How many remaining locations [`Applied::remaining_at`] lists.
+pub const MAX_REMAINING_LISTED: usize = 200;
 
 /// Replaces the values whose fingerprint is a target.
 struct Redactor<'a> {
@@ -154,10 +164,12 @@ impl Redactor<'_> {
 fn replace_file(path: &Path, bytes: &[u8], before: &std::fs::Metadata) -> Result<bool> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // A random name: a file left by a crashed run never blocks this one
+    // (review L10).
     let tmp = path.with_file_name(format!(
         ".{}.redact-{}",
         path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        std::process::id()
+        uuid::Uuid::new_v4().simple()
     ));
     {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -171,6 +183,10 @@ fn replace_file(path: &Path, bytes: &[u8], before: &std::fs::Metadata) -> Result
         return Ok(false);
     }
     std::fs::rename(&tmp, path)?;
+    // The rename itself survives a crash only once the directory is synced.
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(true)
 }
 
@@ -258,6 +274,10 @@ async fn redact_db(path: &Path, index: bool, r: &Redactor<'_>, out: &mut Applied
         })
     };
     let has_index = index && tables.iter().any(|(n, _)| n == "turns_fts");
+    // Nobody may hold the database (review M4): a reader that keeps a
+    // snapshot stops the checkpoint, and the old pages stay in the main
+    // file. Refuse before writing.
+    checkpoint(&mut conn, path).await?;
     let mut tx = conn.begin().await?;
     let mut updates: Vec<(String, String, i64, Zeroizing<String>, usize)> = Vec::new();
     for (table, _) in &tables {
@@ -309,11 +329,40 @@ async fn redact_db(path: &Path, index: bool, r: &Redactor<'_>, out: &mut Applied
         sqlx::query(&format!("INSERT INTO {q}({q}) VALUES('optimize')")).execute(&mut *tx).await.with_context(|| format!("optimizing {t}"))?;
     }
     tx.commit().await?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut conn).await?;
+    checkpoint(&mut conn, path).await?;
     sqlx::query("VACUUM").execute(&mut conn).await?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut conn).await?;
+    checkpoint(&mut conn, path).await?;
     conn.close().await?;
+    // The WAL is empty: no frame with an old page is left in it.
+    let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+    if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+        bail!("{} still has a write-ahead log after the checkpoint; stop every process that uses it and run again", path.display());
+    }
     Ok(())
+}
+
+/// How long one checkpoint waits for readers (SQLite's busy handler).
+const CHECKPOINT_WAIT: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_millis(300) } else { std::time::Duration::from_secs(5) };
+const CHECKPOINT_TRIES: u32 = 3;
+
+/// `PRAGMA wal_checkpoint(TRUNCATE)` until every frame is in the main file
+/// and the log is empty, or fail (review M4). SQLite reports a reader that
+/// blocks the checkpoint in the result row (`busy`), not as an error.
+async fn checkpoint(conn: &mut sqlx::SqliteConnection, path: &Path) -> Result<()> {
+    sqlx::query(&format!("PRAGMA busy_timeout = {}", CHECKPOINT_WAIT.as_millis())).execute(&mut *conn).await?;
+    for _ in 0..CHECKPOINT_TRIES {
+        let (busy, log, done): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&mut *conn).await?;
+        // (0, -1, -1): not in WAL mode; (0, 0, 0): checkpointed and truncated.
+        if busy == 0 && log == done && log <= 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(CHECKPOINT_WAIT).await;
+    }
+    bail!(
+        "{} is in use by another process (its write-ahead log cannot be checkpointed, so old pages would stay on disk); stop every bot, session, dashboard and sqlite3 shell that opens it, and run again",
+        path.display()
+    )
 }
 
 /// The cleanup as the command runs it: refuses without the operator's
@@ -374,16 +423,21 @@ pub async fn apply(report: &Report, marks: &BTreeMap<String, Mark>, sources: &So
             }
         }
     }
-    // Check: what is still there.
-    let now = scan(sources, env, key).await?;
-    out.remaining = now
-        .findings
-        .iter()
-        .filter(|f| match &f.location {
-            Location::Vault { .. } => opts.vault_important && important.contains(&f.fingerprint),
-            _ => targets.contains(&f.fingerprint),
-        })
-        .count();
+    // Check: what is still there, searched with the detector built before
+    // the writes (review M3). A new scan would rebuild its search list from
+    // the redacted stores: a value whose only labeled copy was removed would
+    // no longer be searched for, and a bare copy the redaction missed would
+    // go unreported.
+    let keep = |loc: &Location, fp: &str| match loc {
+        Location::Vault { .. } => opts.vault_important && important.contains(fp),
+        _ => targets.contains(fp),
+    };
+    let mut left = super::scan::locate_with(sources, &detector, key, &keep).await?;
+    out.remaining = left.len();
+    left.sort();
+    left.dedup();
+    left.truncate(MAX_REMAINING_LISTED);
+    out.remaining_at = left;
     Ok(out)
 }
 
@@ -391,7 +445,8 @@ pub async fn apply(report: &Report, marks: &BTreeMap<String, Mark>, sources: &So
 mod tests;
 
 /// Refuse the redaction outright unless the operator confirmed the bots and
-/// sessions are stopped and no store can be written meanwhile.
+/// sessions are stopped and no store can be written meanwhile. The flag is
+/// the operator's confirmation; [`require_quiet`] checks it.
 pub fn require_stopped(confirmed: bool) -> Result<()> {
     if !confirmed {
         bail!(
@@ -399,4 +454,164 @@ pub fn require_stopped(confirmed: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Check that nothing can write a store while the redaction runs (review
+/// M5): no process of this OS user has a file of a store open (a session's
+/// transcript, a bot's database, the dashboard's index), no Claude Code or
+/// Codex process of this user runs, and no `nucleus*` tmux session exists.
+/// A replaced transcript that a live session still holds open would take
+/// that session's later turns into an unlinked file. Fails closed when the
+/// open files cannot be listed.
+pub fn require_quiet(sources: &Sources, with_vault: bool) -> Result<()> {
+    let mut paths: Vec<std::path::PathBuf> = sources.stores.iter().map(|s| s.path.clone()).collect();
+    if with_vault {
+        paths.extend(sources.vault.clone());
+    }
+    let me = std::process::id();
+    let mut problems = Vec::new();
+    for (pid, file) in holders(&quiet::open_files()?, &paths) {
+        if pid != me {
+            problems.push(format!("process {pid} has {} open", file.display()));
+        }
+    }
+    for (pid, args) in quiet::own_processes()? {
+        if pid != me && quiet::is_agent_session(&args) {
+            problems.push(format!("process {pid} is an agent session ({})", args.chars().take(80).collect::<String>()));
+        }
+    }
+    for name in quiet::tmux_sessions() {
+        if name.starts_with("nucleus") {
+            problems.push(format!("tmux session {name} exists"));
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "--bots-stopped was passed, but the stores are still in use:\n  {}\nstop the bots (launchd jobs and tmux sessions), every Claude Code and Codex session and the dashboard, then run again",
+            problems.join("\n  ")
+        );
+    }
+    Ok(())
+}
+
+/// The open files that are a store, a file below a store directory, or a
+/// database's `-wal`/`-shm`/`-journal` companion.
+fn holders(open: &[(u32, std::path::PathBuf)], stores: &[std::path::PathBuf]) -> Vec<(u32, std::path::PathBuf)> {
+    let stores: Vec<(String, bool)> = stores
+        .iter()
+        .map(|p| {
+            let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            (c.to_string_lossy().into_owned(), c.is_dir())
+        })
+        .collect();
+    open.iter()
+        .filter(|(_, f)| {
+            let f = f.to_string_lossy();
+            stores.iter().any(|(s, dir)| {
+                f == s.as_str()
+                    || f.strip_prefix(s.as_str()).is_some_and(|rest| if *dir { rest.starts_with('/') } else { rest.starts_with('-') })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// What runs on this machine, read without trusting the operator's flag.
+mod quiet {
+    use anyhow::{Context, Result, bail};
+    use std::path::PathBuf;
+
+    /// (pid, canonical path) of every file a process of this OS user has
+    /// open. Linux: `/proc/<pid>/fd`; elsewhere `lsof`, which must succeed.
+    pub fn open_files() -> Result<Vec<(u32, PathBuf)>> {
+        if cfg!(target_os = "linux") {
+            let mut out = Vec::new();
+            for e in std::fs::read_dir("/proc").context("listing /proc")?.flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+                // Another user's process is not readable; it cannot write
+                // this user's stores either (they are mode 0600/0700).
+                let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else { continue };
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        if target.is_absolute() {
+                            out.push((pid, target));
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let o = std::process::Command::new("lsof")
+            .args(["-n", "-P", "-w", "-F", "pn", "-u", &uid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("running lsof to list open files (the redaction cannot check that the stores are unused without it)")?;
+        // lsof exits 1 when some file could not be listed; the listing of
+        // this user's processes is never empty (lsof itself is one).
+        if !o.stdout.starts_with(b"p") {
+            bail!("lsof listed nothing: the redaction cannot check that the stores are unused");
+        }
+        Ok(parse_lsof(&String::from_utf8_lossy(&o.stdout)))
+    }
+
+    pub fn parse_lsof(text: &str) -> Vec<(u32, PathBuf)> {
+        let mut out = Vec::new();
+        let mut pid = None;
+        for l in text.lines() {
+            if let Some(p) = l.strip_prefix('p') {
+                pid = p.parse().ok();
+            } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
+                if n.starts_with('/') {
+                    out.push((p, PathBuf::from(n)));
+                }
+            }
+        }
+        out
+    }
+
+    /// (pid, command line) of this OS user's processes.
+    pub fn own_processes() -> Result<Vec<(u32, String)>> {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let o = std::process::Command::new("ps")
+            .args(["-U", &uid.to_string(), "-o", "pid=,args="])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("running ps")?;
+        if !o.status.success() {
+            bail!("ps failed: the redaction cannot check that no session runs");
+        }
+        Ok(String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start();
+                let (pid, args) = l.split_once(char::is_whitespace)?;
+                Some((pid.parse().ok()?, args.trim().to_string()))
+            })
+            .collect())
+    }
+
+    /// A Claude Code or Codex process: its executable is `claude` or
+    /// `codex`, or it runs the npm package of either.
+    pub fn is_agent_session(args: &str) -> bool {
+        let exe = args.split_whitespace().next().unwrap_or_default();
+        let base = exe.rsplit('/').next().unwrap_or_default();
+        matches!(base, "claude" | "codex") || args.contains("@anthropic-ai/claude-code") || args.contains("@openai/codex")
+    }
+
+    /// The tmux sessions of this user's default server (none when no server
+    /// runs or tmux is not installed).
+    pub fn tmux_sessions() -> Vec<String> {
+        std::process::Command::new("tmux")
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
 }

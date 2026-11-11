@@ -223,6 +223,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if !apply {
                 return Ok(());
             }
+            // The flag is the operator's word; this checks it (review M5).
+            secrets::redact::require_quiet(&sources, vault_important)?;
             let applied = secrets::redact::run(
                 &report,
                 Some(&marks_text),
@@ -245,6 +247,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             );
             for f in &applied.changed_during_run {
                 println!("  not written (changed while it was processed; stop the session and run again): {f}");
+            }
+            for l in &applied.remaining_at {
+                println!("  still holds a marked value: {} {}", l.store(), serde_json::to_string(l).unwrap_or_default());
             }
             println!("result: {}", out.display());
             if applied.remaining > 0 || !applied.changed_during_run.is_empty() {

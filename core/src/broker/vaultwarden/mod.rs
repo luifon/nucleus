@@ -51,6 +51,8 @@ pub struct Vaultwarden {
     email: String,
     organization_id: String,
     device_id: String,
+    /// The `[store]` KDF pin (review M2).
+    kdf_pin: Kdf,
     http: reqwest::Client,
 }
 
@@ -62,11 +64,18 @@ impl Vaultwarden {
         if let Some(ca) = &cfg.ca_file {
             super::allowlist::check_protected_path(ca, trusted_owners)?;
             let pem = std::fs::read(ca)?;
-            for cert in reqwest::Certificate::from_pem_bundle(&pem)? {
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)?;
+            if certs.is_empty() {
+                anyhow::bail!("[store] ca_file holds no certificate");
+            }
+            // Only the configured authorities: a public CA cannot issue for
+            // the store's name (review L7).
+            b = b.tls_built_in_root_certs(false);
+            for cert in certs {
                 b = b.add_root_certificate(cert);
             }
         }
-        Ok(Self::with_client(cfg.url.clone(), cfg, b.build()?))
+        Self::with_client(cfg.url.clone(), cfg, b.build()?)
     }
 
     fn client_builder() -> reqwest::ClientBuilder {
@@ -77,29 +86,57 @@ impl Vaultwarden {
             .user_agent("nucleus-broker")
     }
 
-    fn with_client(base: Url, cfg: &StoreConfig, http: reqwest::Client) -> Self {
+    fn with_client(base: Url, cfg: &StoreConfig, http: reqwest::Client) -> anyhow::Result<Self> {
         let mut base = base;
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
-        Self {
+        Ok(Self {
             base,
             email: cfg.email.trim().to_lowercase(),
             organization_id: cfg.organization_id.trim().to_lowercase(),
             device_id: cfg.device_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            kdf_pin: cfg.kdf_pin()?,
             http,
-        }
+        })
     }
 
     /// The adapter against a plain-HTTP loopback server (tests only).
     #[cfg(test)]
     pub fn for_test(base: Url, cfg: &StoreConfig) -> Self {
-        Self::with_client(base, cfg, Self::client_builder().build().unwrap())
+        Self::with_client(base, cfg, Self::client_builder().build().unwrap()).unwrap()
     }
 
     fn url(&self, path: &str) -> Url {
         self.base.join(path).expect("static path")
     }
+}
+
+/// Largest answer read for prelogin, token and profile requests (review L6).
+const SMALL_BODY: usize = 64 * 1024;
+/// Largest answer read for one item.
+const ITEM_BODY: usize = 1024 * 1024;
+
+/// The whole body, read chunk by chunk into zeroed memory, refused past
+/// `limit` bytes so a hostile server cannot grow the broker's memory
+/// (review L6). Each chunk is zeroed after the copy (review L5).
+async fn body(mut r: reqwest::Response, limit: usize, what: &str) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    if r.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(StoreError::Other(format!("{what}: the answer is larger than {limit} bytes")));
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    while let Some(chunk) = r.chunk().await.map_err(transport)? {
+        if out.len() + chunk.len() > limit {
+            return Err(StoreError::Other(format!("{what}: the answer is larger than {limit} bytes")));
+        }
+        out.extend_from_slice(&chunk);
+        // `Bytes` is shared and immutable; when this is its only owner,
+        // the buffer is zeroed before it is freed.
+        if let Ok(mut b) = chunk.try_into_mut() {
+            zeroize::Zeroize::zeroize(&mut b[..]);
+        }
+    }
+    Ok(out)
 }
 
 /// A transport failure is "unreachable"; anything the server said is not.
@@ -202,10 +239,15 @@ impl SecretStore for Vaultwarden {
             if !r.status().is_success() {
                 return Err(StoreError::Other(format!("prelogin answered {}", r.status())));
             }
-            r.json().await.map_err(|e| StoreError::Other(format!("prelogin: {e}")))?
+            serde_json::from_slice(&body(r, SMALL_BODY, "prelogin").await?).map_err(|e| StoreError::Other(format!("prelogin: {e}")))?
         };
         let kdf = Kdf::from_prelogin(pre.kdf, pre.kdf_iterations, pre.kdf_memory, pre.kdf_parallelism)
             .map_err(|e| StoreError::Other(e.to_string()))?;
+        // Review M2: a server (or a man in the middle) that answers a weaker
+        // or another KDF than the pin gets no hash derived from it.
+        if !kdf.at_least(&self.kdf_pin) {
+            return Err(StoreError::Other(format!("prelogin answered {kdf:?}, weaker than or not the pinned {:?}; nothing was sent", self.kdf_pin)));
+        }
         // 2. The master key and the server hash (the KDF is CPU-bound).
         let (pw, email) = (Zeroizing::new(master.expose().to_string()), self.email.clone());
         let (mk, hash) = tokio::task::spawn_blocking(move || {
@@ -237,9 +279,9 @@ impl SecretStore for Vaultwarden {
         if !status.is_success() {
             return Err(StoreError::Other(format!("token request answered {status}")));
         }
-        let body = Zeroizing::new(r.bytes().await.map_err(transport)?.to_vec());
-        let tok: Token = serde_json::from_slice(&body).map_err(|e| StoreError::Other(format!("token response: {e}")))?;
-        drop(body);
+        let raw = body(r, SMALL_BODY, "token response").await?;
+        let tok: Token = serde_json::from_slice(&raw).map_err(|e| StoreError::Other(format!("token response: {e}")))?;
+        drop(raw);
         let (Some(enc_user_key), Some(enc_private)) = (tok.key.as_deref(), tok.private_key.as_deref()) else {
             return Err(StoreError::Other("the token response has no account keys".into()));
         };
@@ -260,7 +302,8 @@ impl SecretStore for Vaultwarden {
         if !r.status().is_success() {
             return Err(StoreError::Other(format!("profile answered {}", r.status())));
         }
-        let profile: Profile = r.json().await.map_err(|e| StoreError::Other(format!("profile: {e}")))?;
+        let profile: Profile =
+            serde_json::from_slice(&body(r, SMALL_BODY, "profile").await?).map_err(|e| StoreError::Other(format!("profile: {e}")))?;
         let Some(org) = profile.organizations.iter().find(|o| o.id.to_lowercase() == self.organization_id) else {
             return Err(StoreError::Other("the account is not a member of the configured organization".into()));
         };
@@ -313,8 +356,8 @@ impl Unlocked {
         if !r.status().is_success() {
             return Err(StoreError::Other(format!("token renewal answered {}; unlock again", r.status())));
         }
-        let body = Zeroizing::new(r.bytes().await.map_err(transport)?.to_vec());
-        let tok: Token = serde_json::from_slice(&body).map_err(|e| StoreError::Other(format!("token renewal: {e}")))?;
+        let raw = body(r, SMALL_BODY, "token renewal").await?;
+        let tok: Token = serde_json::from_slice(&raw).map_err(|e| StoreError::Other(format!("token renewal: {e}")))?;
         t.access = Zeroizing::new(tok.access_token.clone());
         if let Some(r) = tok.refresh_token {
             t.refresh = Some(Zeroizing::new(r));
@@ -345,9 +388,9 @@ impl Unlocked {
         if !status.is_success() {
             return Err(StoreError::Other(format!("item request answered {status}")));
         }
-        let body = Zeroizing::new(r.bytes().await.map_err(transport)?.to_vec());
-        let c: Cipher = serde_json::from_slice(&body).map_err(|e| StoreError::Other(format!("item: {e}")))?;
-        drop(body);
+        let raw = body(r, ITEM_BODY, "item").await?;
+        let c: Cipher = serde_json::from_slice(&raw).map_err(|e| StoreError::Other(format!("item: {e}")))?;
+        drop(raw);
         // §2: only the machine's organization collection.
         if c.organization_id.as_deref().map(str::to_lowercase).as_deref() != Some(self.organization_id.as_str()) {
             return Err(StoreError::NotFound);

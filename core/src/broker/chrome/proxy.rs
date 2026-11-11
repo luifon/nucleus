@@ -16,6 +16,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const MAX_HEAD: usize = 8 * 1024;
+/// A client that has not sent its request head by then is dropped, and at
+/// most this many connections are open at once (review L8: any local user
+/// can connect to the port during a login).
+pub const HEAD_TIMEOUT: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_millis(1500) } else { std::time::Duration::from_secs(5) };
+pub const MAX_CONNECTIONS: usize = 64;
 
 pub struct Proxy {
     pub port: u16,
@@ -40,12 +46,16 @@ impl Proxy {
         let permitted: Arc<Mutex<Vec<HttpsOrigin>>> = Arc::default();
         let refused: Arc<Mutex<Vec<String>>> = Arc::default();
         let (p, r) = (permitted.clone(), refused.clone());
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         let task = tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else { return };
+                // Past the cap the connection is closed at once.
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                 let (p, r) = (p.clone(), r.clone());
                 tokio::spawn(async move {
                     let _ = connection(sock, p, r).await;
+                    drop(slot);
                 });
             }
         });
@@ -71,8 +81,10 @@ fn connect_target(head: &str) -> Option<HttpsOrigin> {
 async fn connection(mut sock: TcpStream, permitted: Arc<Mutex<Vec<HttpsOrigin>>>, refused: Arc<Mutex<Vec<String>>>) -> std::io::Result<()> {
     let mut head = Vec::new();
     let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = sock.read(&mut buf).await?;
+        let Ok(n) = tokio::time::timeout_at(deadline, sock.read(&mut buf)).await else { return Ok(()) };
+        let n = n?;
         if n == 0 || head.len() + n > MAX_HEAD {
             return Ok(());
         }
@@ -151,5 +163,25 @@ mod tests {
         }
         let refused = p.refused.lock().unwrap().clone();
         assert!(refused.iter().all(|r| !r.contains("pw=")), "{refused:?}");
+    }
+
+    /// Review L8: idle clients are dropped after the head timeout, and
+    /// connections past the cap are closed at once.
+    #[tokio::test]
+    async fn idle_clients_time_out_and_connections_are_capped() {
+        let p = Proxy::start().await.unwrap();
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            idle.push(TcpStream::connect(("127.0.0.1", p.port)).await.unwrap());
+        }
+        tokio::task::yield_now().await;
+        // One past the cap: closed without an answer.
+        let mut extra = TcpStream::connect(("127.0.0.1", p.port)).await.unwrap();
+        let mut b = [0u8; 16];
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_millis(500), extra.read(&mut b)).await.unwrap().unwrap_or(0), 0);
+        // After the head timeout the idle ones are closed and slots free up.
+        tokio::time::sleep(HEAD_TIMEOUT + std::time::Duration::from_millis(100)).await;
+        assert_eq!(idle[0].read(&mut b).await.unwrap_or(0), 0);
+        assert!(ask(p.port, "CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 403"));
     }
 }
