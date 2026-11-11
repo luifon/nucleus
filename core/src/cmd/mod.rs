@@ -6,6 +6,7 @@
 
 pub mod events;
 pub mod work;
+pub mod secrets;
 pub mod session_search;
 pub mod session_send;
 pub mod skills;

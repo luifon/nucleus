@@ -37,6 +37,11 @@ unicode-joining-type = "1"
 url = "2"
 rustix = { version = "1", features = ["fs"] }
 sha2 = "0.10"
+# ADR-045: keyed fingerprints of credential values, values zeroed on drop,
+# per-machine random key.
+hmac = "0.12"
+zeroize = "1"
+getrandom = "0.2"
 async-trait = { workspace = true }
 # The skill-learner store's private copy for a dry run (`open_snapshot`).
 tempfile = "3"

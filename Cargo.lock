@@ -1695,6 +1695,8 @@ dependencies = [
  "emojis",
  "figment",
  "futures",
+ "getrandom 0.2.17",
+ "hmac",
  "libc",
  "memchr",
  "regex",
@@ -1716,6 +1718,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

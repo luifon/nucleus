@@ -37,6 +37,7 @@ pub mod ntfy;
 pub mod proc_tree;
 pub mod runlog;
 pub mod secret_filter;
+pub mod credential_scan;
 pub mod session_index;
 pub mod session_profile;
 pub mod skill_learner;

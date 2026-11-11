@@ -247,11 +247,45 @@ fn known_key_re() -> &'static Regex {
 /// The caller folds the text first ([`fold`]); [`Exclusions::content_excluded`]
 /// does.
 pub fn looks_like_credentials(text: &str) -> bool {
-    if known_key_re().is_match(text) {
-        return true;
+    known_key_re().is_match(text) || !label_value_spans(text, true).is_empty()
+}
+
+/// Byte ranges in `text` of the secret values [`looks_like_credentials`]
+/// finds: each well-known key or PEM private key header, and the value of
+/// each `label: value` line that rules 2 and 3 accept (the value with its
+/// comment, list marker, emphasis and quotes removed). The credential
+/// cleanup scan (ADR-045 §5) uses the ranges to locate and group a value;
+/// it never shows them. Like [`looks_like_credentials`], the caller folds
+/// the text first when it wants folded matching.
+pub fn credential_value_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = known_key_re().find_iter(text).map(|m| m.range()).collect();
+    out.extend(label_value_spans(text, false));
+    out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    out.dedup();
+    out
+}
+
+/// Lines of `text` as [`str::lines`] splits them, with each line's byte
+/// offset.
+fn lines_with_offsets(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    for piece in text.split_inclusive('\n') {
+        let line = piece.strip_suffix('\n').unwrap_or(piece);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        out.push((off, line));
+        off += piece.len();
     }
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
+    out
+}
+
+/// The value ranges of every `label: value` candidate that rules 2 and 3
+/// accept. `first_only` stops at the first one.
+fn label_value_spans(text: &str, first_only: bool) -> Vec<std::ops::Range<usize>> {
+    let lines = lines_with_offsets(text);
+    let following: Vec<&str> = lines.iter().map(|(_, l)| *l).collect();
+    let mut out = Vec::new();
+    for (i, (off, line)) in lines.iter().enumerate() {
         // Every `:` / `=` is a candidate separator. Its label is the text
         // since the previous separator or sentence end, so
         // `Status: registered. API key on file:` yields the label
@@ -259,12 +293,30 @@ pub fn looks_like_credentials(text: &str) -> bool {
         let seps: Vec<usize> = line.match_indices([':', '=']).map(|(k, _)| k).collect();
         for &sep in &seps {
             let start = line[..sep].rfind([':', '=', '.', ';', ',']).map(|k| k + 1).unwrap_or(0);
-            if label_value_is_secret(&line[start..sep], &line[sep + 1..], &lines[i + 1..]) {
-                return true;
+            let Some(found) = label_value_secret(&line[start..sep], &line[sep + 1..], &following[i + 1..]) else {
+                continue;
+            };
+            let range = match found {
+                ValueAt::SameLine(r) => off + sep + 1 + r.start..off + sep + 1 + r.end,
+                ValueAt::Following(k, r) => {
+                    let o = lines[i + 1 + k].0;
+                    o + r.start..o + r.end
+                }
+            };
+            out.push(range);
+            if first_only {
+                return out;
             }
         }
     }
-    false
+    out
+}
+
+/// Where an accepted value is: a range of the value text on the label's
+/// line, or a range of the `k`-th following line.
+enum ValueAt {
+    SameLine(std::ops::Range<usize>),
+    Following(usize, std::ops::Range<usize>),
 }
 
 /// How a label relates to secrets.
@@ -354,26 +406,31 @@ impl LabelWords {
 }
 
 /// Rules 2 and 3 for one `label: value` candidate. `following` is the text
-/// after the line, for a value written on the next non-empty line.
-fn label_value_is_secret(raw_label: &str, raw_value: &str, following: &[&str]) -> bool {
+/// after the line, for a value written on the next non-empty line. Returns
+/// where the accepted value is.
+fn label_value_secret(raw_label: &str, raw_value: &str, following: &[&str]) -> Option<ValueAt> {
     let kind = LabelWords::new(raw_label).classify();
     if kind == LabelKind::None {
-        return false;
+        return None;
     }
-    let mut value = clean_value(raw_value);
-    if value.is_empty() {
-        value = following
+    let r = clean_range(raw_value);
+    let (value, at) = if r.is_empty() {
+        let (k, l) = following
             .iter()
-            .find(|l| !l.trim().is_empty())
-            .filter(|l| !is_heading(l))
-            .map(|l| clean_value(l))
-            .unwrap_or_default();
-    }
-    match kind {
-        LabelKind::Secret => !is_placeholder(&value),
-        LabelKind::Mentions => is_secret_token(&value),
+            .enumerate()
+            .find(|(_, l)| !l.trim().is_empty())
+            .filter(|(_, l)| !is_heading(l))?;
+        let r = clean_range(l);
+        (&l[r.clone()], ValueAt::Following(k, r))
+    } else {
+        (&raw_value[r.clone()], ValueAt::SameLine(r))
+    };
+    let accepted = match kind {
+        LabelKind::Secret => !is_placeholder(value),
+        LabelKind::Mentions => is_secret_token(value),
         LabelKind::None => false,
-    }
+    };
+    accepted.then_some(at)
 }
 
 fn is_heading(line: &str) -> bool {
@@ -515,14 +572,18 @@ const SECRET_STORES: &[&str] = &[
     "gerenciador", "cofre", ".env", "env",
 ];
 
-/// The value with a trailing comment, list markers, emphasis, quotes and
-/// backticks removed.
-fn clean_value(raw: &str) -> String {
-    strip_trailing_comment(raw)
+/// The range of `raw` that holds the value: a trailing comment, list
+/// markers, emphasis, quotes and backticks removed.
+fn clean_range(raw: &str) -> std::ops::Range<usize> {
+    let t = strip_trailing_comment(raw)
         .trim()
         .trim_start_matches(['-', '*', '>', '+', ' ', '\t'])
-        .trim_matches(['*', '`', '"', '\'', ' ', '\t'])
-        .to_string()
+        .trim_matches(['*', '`', '"', '\'', ' ', '\t']);
+    if t.is_empty() {
+        return 0..0;
+    }
+    let start = t.as_ptr() as usize - raw.as_ptr() as usize;
+    start..start + t.len()
 }
 
 /// Cut a value at the first comment that follows it: `<!--` (HTML), `%%`
@@ -874,5 +935,14 @@ mod tests {
         assert!(e.content_excluded("wifi: guest network"));
         assert!(e.content_excluded("password: hunter2"));
         assert!(!e.content_excluded("nothing here"));
+    }
+
+    #[test]
+    fn value_spans_locate_the_accepted_values() {
+        let text = "# Router\r\n- **Senha:** `Rt7-casa-99` # home\nPassword policy: 12 characters\nAPI key on file:\n\n  k3y9vAlue\nwifi password: <your password>\n";
+        let got: Vec<&str> = credential_value_spans(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(got, vec!["Rt7-casa-99", "k3y9vAlue"]);
+        assert!(looks_like_credentials(text));
+        assert!(credential_value_spans("Password policy: 12 characters").is_empty());
     }
 }
