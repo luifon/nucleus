@@ -17,8 +17,9 @@
 //! (ADR-040, ADR-041 delete escalations included), the knowledge
 //! suggestions, monthly agent reviews and automatic edits of the last 24
 //! hours (ADR-042); the reminders crate adds the failed reminder fires
-//! (ADR-006), and the ADR-045 login items come from the broker's status and
-//! the login client's record ([`sources::BrokerLogins`]). Job applications
+//! (ADR-006), and the ADR-045 login items come from the locked-broker store
+//! (`broker::alert`) and the login client's record
+//! ([`sources::BrokerLogins`]). Job applications
 //! have their [`Pending`] variant and line here already; until their store
 //! exists they are [`NotBuilt`] and report nothing. A branch that builds one
 //! implements [`Source`] for its store and replaces the [`NotBuilt`] entry
@@ -91,16 +92,18 @@ pub enum WorkStop {
     Blocked,
 }
 
-/// What an ADR-045 login needs. There is one broker per machine and no
-/// login request store, so these lines carry no number.
+/// What an ADR-045 login needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginNeed {
-    /// The broker is locked and refused `refused` login requests while
-    /// locked since it started (its `status`).
-    BrokerLocked { refused: u64 },
+    /// The broker is locked and refused `waiting` secret requests in this
+    /// locked period: row `wait` of `memory/broker_waits.db`
+    /// (`broker::alert`), the line's number. One WhatsApp alert went out
+    /// for it.
+    BrokerLocked { wait: i64, waiting: u64 },
     /// The last `nucleus broker login` stopped at a step only the operator
     /// can do (a one-time code, a CAPTCHA, a phone approval), and no login
-    /// succeeded since. The live view (ADR-045 §6) is not built.
+    /// succeeded since. The live view (ADR-045 §6) is not built. There is
+    /// no store of operator steps, so this line carries no number.
     OperatorStep,
 }
 
@@ -225,15 +228,16 @@ impl Pending {
                 format!("approve or deny #{request}"),
                 format!("/approvals?request={request}"),
             ),
-            Pending::Login { need: LoginNeed::BrokerLocked { refused } } => Written {
-                numbered: false,
-                ..w(
-                    1,
-                    format!("the login broker is locked and refused {}", plural(refused as i64, "login request", "login requests")),
-                    "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
-                    "/needs-you".into(),
-                )
-            },
+            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting } } => w(
+                wait,
+                format!(
+                    "the login broker is locked and refused {} since it was locked",
+                    plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
+                ),
+                "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
+                // No page of its own: the list itself, with the item's number.
+                format!("/needs-you?login={wait}"),
+            ),
             Pending::Login { need: LoginNeed::OperatorStep } => Written {
                 numbered: false,
                 ..w(
@@ -518,7 +522,7 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
         Box::new(sources::ApprovalRequests { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::BrokerLogins::for_workspace(workspace_root)),
+        Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::WorkItems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
@@ -574,8 +578,8 @@ mod tests {
                 "approval #5 · delete escalation waits → approve or deny #5",
             ),
             (
-                Pending::Login { need: LoginNeed::BrokerLocked { refused: 2 } },
-                "login · the login broker is locked and refused 2 login requests → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
+                Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2 } },
+                "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
             ),
             (
                 Pending::Login { need: LoginNeed::OperatorStep },

@@ -180,54 +180,17 @@ impl Source for VaultConflicts {
     }
 }
 
-/// How the login source reads the broker's state (ADR-045 `status`).
-#[async_trait::async_trait]
-pub trait BrokerStatus: Send + Sync {
-    /// `None`: no broker on this machine.
-    async fn status(&self) -> Result<Option<crate::broker::protocol::BrokerState>>;
-}
-
-/// The broker behind its socket, after the client's owner check
-/// ([`crate::broker::client::broker_uid`]): a socket another user put there
-/// is not asked. No socket: no broker.
-pub struct SocketStatus {
-    pub socket: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl BrokerStatus for SocketStatus {
-    async fn status(&self) -> Result<Option<crate::broker::protocol::BrokerState>> {
-        use crate::broker::{client, protocol::OutRequest};
-        if !self.socket.exists() {
-            return Ok(None);
-        }
-        let uid = client::broker_uid(&self.socket)?;
-        let r = client::request_to_broker(&self.socket, uid, &OutRequest::Status).await?;
-        match (r.ok, r.state) {
-            (true, Some(s)) => Ok(Some(s)),
-            _ => anyhow::bail!("the broker refused the status request: {}", r.error.unwrap_or_default()),
-        }
-    }
-}
-
-/// ADR-045 logins that need the operator: a locked broker that refused
-/// login requests while locked (its `status`), and a login that stopped at
-/// a step only the operator can do, recorded by `nucleus broker login`
-/// (chore state [`crate::cmd::broker::OPERATOR_STEP_KEY`]) until a login
-/// succeeds.
+/// ADR-045 logins that need the operator:
+///
+/// - each open locked period with waiting consumers, from the locked-broker
+///   store ([`crate::broker::alert::open_waits`], `memory/broker_waits.db`),
+///   numbered by its row; the reminders minute tick keeps that store current
+///   from the broker's `status` and sends one WhatsApp alert per period;
+/// - a login that stopped at a step only the operator can do, recorded by
+///   `nucleus broker login` (chore state
+///   [`crate::cmd::broker::OPERATOR_STEP_KEY`]) until a login succeeds.
 pub struct BrokerLogins {
     pub workspace_root: PathBuf,
-    pub broker: Box<dyn BrokerStatus>,
-}
-
-impl BrokerLogins {
-    /// The broker at its default socket.
-    pub fn for_workspace(workspace_root: &std::path::Path) -> Self {
-        BrokerLogins {
-            workspace_root: workspace_root.to_path_buf(),
-            broker: Box::new(SocketStatus { socket: PathBuf::from(crate::broker::client::DEFAULT_SOCKET) }),
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -238,12 +201,11 @@ impl Source for BrokerLogins {
 
     async fn pending(&self) -> Result<Vec<Entry>> {
         use crate::needs_you::LoginNeed;
-        let mut out = Vec::new();
-        if let Some(s) = self.broker.status().await? {
-            if !s.unlocked && s.refused_while_locked > 0 {
-                out.push(Entry::new(Pending::Login { need: LoginNeed::BrokerLocked { refused: s.refused_while_locked } }));
-            }
-        }
+        let mut out: Vec<Entry> = crate::broker::alert::open_waits(&self.workspace_root)
+            .await?
+            .into_iter()
+            .map(|w| Entry::new(Pending::Login { need: LoginNeed::BrokerLocked { wait: w.id, waiting: w.waiting } }).since(w.since))
+            .collect();
         let step = crate::chore_state::watermark_read_only(&self.workspace_root, crate::cmd::broker::OPERATOR_STEP_KEY).await?;
         if let Some(at) = step.filter(|v| !v.is_empty()) {
             out.push(Entry::new(Pending::Login { need: LoginNeed::OperatorStep }).since(at));
@@ -642,69 +604,68 @@ mod connected_tests {
         assert!(!json.contains("NOTE-PATH") && !json.contains("REASON-TEXT") && !json.contains("DEV"), "{json}");
     }
 
-    struct FixedBroker(Option<crate::broker::protocol::BrokerState>);
-
-    #[async_trait::async_trait]
-    impl BrokerStatus for FixedBroker {
-        async fn status(&self) -> Result<Option<crate::broker::protocol::BrokerState>> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn broker_state(unlocked: bool, refused: u64) -> crate::broker::protocol::BrokerState {
+    fn locked(episode: &str, waiting: u64) -> crate::broker::protocol::BrokerState {
         crate::broker::protocol::BrokerState {
-            unlocked,
+            unlocked: false,
             store_reachable: true,
-            refused_while_locked: refused,
+            refused_while_locked: waiting,
             failed_unlocks: 0,
             unlock_blocked_secs: 0,
+            locked_episode: Some(episode.into()),
+            waiting,
         }
     }
 
-    /// ADR-045 §4 and ADR-046: a locked broker that refused logins is
-    /// listed until it is unlocked; a login that stopped at the operator's
-    /// step is listed until a login succeeds. No broker, no record: nothing.
+    /// ADR-045 §4 and ADR-046: a locked period with a waiting consumer,
+    /// recorded by the locked-broker check (`broker::alert::observe`), is
+    /// one numbered line until the broker is unlocked; a login that stopped
+    /// at the operator's step is listed until a login succeeds. No store, no
+    /// record: nothing, and a read creates no store.
     #[tokio::test]
     async fn logins_that_need_the_operator_are_listed() {
+        use crate::broker::alert;
         use crate::needs_you::LoginNeed;
         let d = ws();
-        let src = |state| BrokerLogins { workspace_root: d.path().to_path_buf(), broker: Box::new(FixedBroker(state)) };
-        assert!(src(None).pending().await.unwrap().is_empty());
-        assert!(src(Some(broker_state(false, 0))).pending().await.unwrap().is_empty(), "locked, nobody refused");
-        assert!(src(Some(broker_state(true, 4))).pending().await.unwrap().is_empty(), "unlocked again");
-        let p = src(Some(broker_state(false, 3))).pending().await.unwrap();
-        assert_eq!(p.len(), 1);
-        assert_eq!(p[0].pending, Pending::Login { need: LoginNeed::BrokerLocked { refused: 3 } });
+        let src = || BrokerLogins { workspace_root: d.path().to_path_buf() };
+        assert!(src().pending().await.unwrap().is_empty());
+        assert!(!d.path().join(alert::DB_PATH).exists(), "a read creates no store");
         assert!(!d.path().join(crate::chore_state::DB_PATH).exists(), "a read creates no store");
 
-        // The login client's record of an operator step, then a success.
+        // The check sees a locked period nobody waits for: still nothing.
+        let pool = alert::open(d.path()).await.unwrap();
+        alert::observe(&pool, None, &locked("e1", 0), None).await.unwrap();
+        assert!(src().pending().await.unwrap().is_empty(), "locked, nobody waiting");
+
+        // A consumer waits, then two more: one line, the row's number.
+        let opened = alert::observe(&pool, None, &locked("e1", 1), None).await.unwrap().opened.unwrap();
+        alert::observe(&pool, None, &locked("e1", 3), None).await.unwrap();
+        let since: String = sqlx::query_scalar("SELECT opened_at FROM broker_waits WHERE id = ?1").bind(opened).fetch_one(&pool).await.unwrap();
+        let p = src().pending().await.unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].pending, Pending::Login { need: LoginNeed::BrokerLocked { wait: opened, waiting: 3 } });
+        assert_eq!(p[0].since.as_deref(), Some(since.as_str()));
+
+        // The login client's record of an operator step.
         let key = crate::cmd::broker::OPERATOR_STEP_KEY;
         crate::chore_state::set_watermark(d.path(), key, "2026-11-11T10:00:00.000Z").await.unwrap();
-        let list = collect(&[Box::new(src(Some(broker_state(false, 1)))) as Box<dyn Source>], &CredentialRules::default()).await;
+        let list = collect(&[Box::new(src()) as Box<dyn Source>], &CredentialRules::default()).await;
         let texts: Vec<&str> = list.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
             texts,
             [
-                "login · the login broker is locked and refused 1 login request → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
+                format!("login #{opened} · the login broker is locked and refused 3 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine").as_str(),
                 "login · a login stopped at a step only you can do → log in with tools/playwright-auth, then run the waiting task again",
             ]
         );
         assert!(list.lines.iter().all(|l| l.kind == Kind::LoginStep));
         assert_eq!(list.lines[1].since.as_deref(), Some("2026-11-11T10:00:00.000Z"));
-        crate::chore_state::set_watermark(d.path(), key, "").await.unwrap();
-        assert!(src(None).pending().await.unwrap().is_empty());
-    }
 
-    /// The production source asks no socket that is missing, and refuses a
-    /// socket that is not the broker's (here: a plain file the test owns).
-    #[tokio::test]
-    async fn the_socket_status_needs_the_brokers_own_socket() {
-        let d = ws();
-        let missing = SocketStatus { socket: d.path().join("none.sock") };
-        assert!(missing.status().await.unwrap().is_none());
-        let file = d.path().join("broker.sock");
-        std::fs::write(&file, "").unwrap();
-        assert!(SocketStatus { socket: file }.status().await.is_err());
+        // The unlock closes the period; a login success clears the step.
+        let unlocked = crate::broker::protocol::BrokerState { unlocked: true, locked_episode: None, waiting: 0, ..locked("x", 0) };
+        alert::observe(&pool, None, &unlocked, None).await.unwrap();
+        crate::chore_state::set_watermark(d.path(), key, "").await.unwrap();
+        assert!(src().pending().await.unwrap().is_empty());
+        pool.close().await;
     }
 
     fn area(name: &str) -> crate::agents::profiles::Profile {

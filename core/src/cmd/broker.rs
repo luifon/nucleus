@@ -2,6 +2,7 @@
 //!
 //!   nucleus broker serve --allowlist <file> [--socket <path>]   (as the broker's OS user)
 //!   nucleus broker status | lock                                 (operator terminal)
+//!   nucleus broker alert-check                                   (reminders tick)
 //!   /usr/local/libexec/nucleus/nucleus broker unlock             (operator's own OS user)
 //!   nucleus broker login <reference> [--storage-state <file>]
 //!
@@ -15,9 +16,9 @@
 //! the broker's own user ([`unlock_preflight`]); it checks all of that
 //! before it prompts.
 //!
-//! In this build `serve` runs with stores that report "unreachable" (the
-//! Vaultwarden adapter and the broker's browser are not built), so it
-//! refuses every secret verb.
+//! `serve` uses the Bitwarden-protocol adapter when the allowlist has a
+//! `[store]` section and the broker's own Chrome when it has `[browser]`;
+//! without them it refuses every secret verb.
 
 use crate::broker::{self, protocol::OutRequest};
 use anyhow::{Context, Result, bail};
@@ -64,6 +65,10 @@ enum Cmd {
     },
     /// Forget the unlocked account.
     Lock,
+    /// Check whether the broker is locked with a waiting consumer and, once
+    /// per locked period, record the "what needs you" item and queue the
+    /// WhatsApp alert (the reminders tick runs this every minute).
+    AlertCheck,
     /// Log in for a reference and merge the storage state into the shared
     /// file the session browsers load (ADR-022).
     Login {
@@ -116,6 +121,19 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("unlocked");
             Ok(())
         }
+        Cmd::AlertCheck => {
+            let root = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
+            match broker::alert::check(&root, &cli.socket).await? {
+                None => println!("no broker socket at {}", cli.socket.display()),
+                Some(c) => println!(
+                    "{}{}{} closed",
+                    c.opened.map(|n| format!("item #{n} opened; ")).unwrap_or_default(),
+                    c.alerted.map(|n| format!("alert queued (outbound #{n}); ")).unwrap_or_default(),
+                    c.closed
+                ),
+            }
+            Ok(())
+        }
         Cmd::Lock => {
             let r = broker::client::request(&cli.socket, &OutRequest::Lock).await?;
             if !r.ok {
@@ -126,6 +144,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Login { reference, storage_state } => {
             let r = broker::client::request(&cli.socket, &OutRequest::Login { reference: &reference }).await?;
+            if r.error.as_deref() == Some("locked") {
+                // ADR-045 §4: the wait becomes a "what needs you" item and
+                // one WhatsApp alert per locked period.
+                let root = crate::config::Settings::load().and_then(|s| s.workspace_root());
+                if let Err(e) = async { broker::alert::check(&root?, &cli.socket).await }.await {
+                    tracing::warn!(target: "nucleus::broker", "locked-broker alert: {e:#}");
+                }
+            }
             let (Some(state), Some(origins)) = (r.storage_state.clone(), r.origins.clone()) else {
                 if r.error.as_deref() == Some("needs_operator") {
                     record_operator_step(true).await;
@@ -215,12 +241,18 @@ async fn serve(socket: &std::path::Path, allowlist: &std::path::Path, mode: &str
     }
     let mode = u32::from_str_radix(mode, 8).context("--socket-mode is octal")?;
     let listener = broker::server::bind(socket, mode)?;
-    let b = Arc::new(broker::service::Broker::new(
-        Arc::new(broker::store::NotBuiltStore),
-        Arc::new(broker::browser::NotBuiltBrowser),
-        list,
-        vec![0, me],
-    ));
+    // The allowlist's [store] and [browser] sections choose the real
+    // adapter and browser; without them the broker refuses every secret
+    // verb (store unreachable) or fails every login.
+    let store: Arc<dyn broker::store::SecretStore> = match &list.store {
+        Some(cfg) => Arc::new(broker::vaultwarden::Vaultwarden::new(cfg, &[0, me])?),
+        None => Arc::new(broker::store::NotBuiltStore),
+    };
+    let browser: Arc<dyn broker::browser::LoginBrowser> = match &list.browser {
+        Some(cfg) => Arc::new(broker::chrome::ChromeBrowser::new(cfg.executable.clone(), &[0, me])?),
+        None => Arc::new(broker::browser::NotBuiltBrowser),
+    };
+    let b = Arc::new(broker::service::Broker::new(store, browser, list, vec![0, me]));
     tracing::info!(target: "nucleus::broker", socket = %socket.display(), "broker started, locked");
     broker::server::serve(listener, b, Arc::new(broker::peer::SystemProcessInfo)).await
 }

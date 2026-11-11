@@ -48,8 +48,8 @@ pub trait UnlockedStore: Send + Sync {
     async fn field(&self, item: &str, field: &str) -> Result<Secret, StoreError>;
 }
 
-/// The store of this build: no Vaultwarden adapter is built yet, so it is
-/// always unreachable and the broker refuses every secret verb.
+/// No `[store]` section in the allowlist: always unreachable, so the
+/// broker refuses every secret verb.
 pub struct NotBuiltStore;
 
 #[async_trait]

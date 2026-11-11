@@ -375,6 +375,11 @@ pub struct Finding {
     pub facts: ValueFacts,
     /// Found in a vault note the vault detector calls a credential note.
     pub in_credential_note: bool,
+    /// Found in a session transcript (Claude Code project folder, Codex
+    /// sessions) or a session index: text the model and its tools wrote,
+    /// including code and code review. A `label: value` match there is not
+    /// enough for tier `decision`.
+    pub session_text: bool,
     pub session: Option<String>,
     pub timestamp: Option<String>,
 }
@@ -532,25 +537,19 @@ fn location(base: &Base<'_>, text: &str, offset: usize) -> Location {
 }
 
 /// Promote a pass-1 value to the pass-2 search (review M6 D1): a provider
-/// shape, a `.env` credential value, a value in a vault credential note, or
-/// a labeled value (or recovery code) that has no whitespace and looks
-/// random. Any other labeled hit stays a single finding where it is.
+/// shape, a `.env` credential value or a value in a vault credential note.
+/// A value found only by a `label: value` rule or the recovery-code rule is
+/// never promoted, however random it looks: those rules also match code
+/// and tool output, and a promoted value is searched everywhere.
 fn promote(h: &Hit, v: &str, in_credential_note: bool) -> bool {
-    if !searchable(v) {
-        return false;
-    }
-    let random = !v.chars().any(char::is_whitespace) && crate::secret_filter::looks_random(v);
-    h.provider_shape()
-        || h.kinds.contains(&detect::KIND_ENV)
-        || in_credential_note
-        || (random && (h.labeled() || h.kinds.contains(&detect::KIND_RECOVERY)))
+    searchable(v) && (h.provider_shape() || h.kinds.contains(&detect::KIND_ENV) || in_credential_note)
 }
 
-/// Run both passes over `sources`. Reads only; writes nothing.
-pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanResult> {
+/// Pass 1 over `sources`: the detector of pass 2, which also finds every
+/// promoted value wherever it is. The cleanup's redaction uses the same
+/// detector, so it finds exactly what the scan finds.
+pub async fn second_pass_detector(sources: &Sources, env: &EnvValues, key: &Key) -> Result<Detector> {
     let env_values: Vec<&str> = env.credentials.iter().map(|v| v.as_str()).collect();
-    let redactor = crate::secret_filter::CredentialRules::from_values(env.credentials.iter().map(|v| v.to_string()).collect());
-    // Pass 1: the values worth searching everywhere.
     let first = Detector::new(env_values.iter().copied(), []);
     let mut known: HashMap<String, Zeroizing<String>> = HashMap::new();
     let mut stats = Stats::default();
@@ -567,10 +566,15 @@ pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanR
         !hits.is_empty()
     })
     .await?;
+    Ok(Detector::new(env_values.iter().copied(), known.values().map(|v| v.as_str())))
+}
 
-    // Pass 2: the same rules plus every promoted value, wherever it is.
-    let second = Detector::new(env_values.iter().copied(), known.values().map(|v| v.as_str()));
-    drop(known);
+/// Run both passes over `sources`. Reads only; writes nothing.
+pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanResult> {
+    let redactor = crate::secret_filter::CredentialRules::from_values(env.credentials.iter().map(|v| v.to_string()).collect());
+    // Pass 1: the values worth searching everywhere. Pass 2: the same rules
+    // plus every promoted value, wherever it is.
+    let second = second_pass_detector(sources, env, key).await?;
     let mut stats = Stats::default();
     let mut notes = BTreeSet::new();
     let mut skipped = Vec::new();
@@ -578,6 +582,12 @@ pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanR
     let mut notes_with_value = BTreeSet::new();
     // Values the repository checks need, by fingerprint (zeroed on drop).
     let mut repo_candidates: HashMap<String, (Zeroizing<String>, bool)> = HashMap::new();
+    let session_stores: BTreeSet<&str> = sources
+        .stores
+        .iter()
+        .filter(|s| matches!(s.kind, StoreKind::ClaudeTranscripts | StoreKind::CodexSessions | StoreKind::SessionIndex))
+        .map(|s| s.id.as_str())
+        .collect();
     visit(sources, &mut stats, &mut notes, &mut skipped, &mut |base, text, class| {
         let hits = second.find(text, class);
         for h in &hits {
@@ -598,14 +608,17 @@ pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanR
             } else {
                 None
             };
+            let location = location(base, text, h.range.start);
+            let session_text = session_stores.contains(location.store());
             findings.push(Finding {
                 fingerprint,
                 length: v.chars().count(),
                 kinds: h.kinds.clone(),
-                location: location(base, text, h.range.start),
+                location,
                 label,
                 facts,
                 in_credential_note: base.in_credential_note(),
+                session_text,
                 session: base.session(),
                 timestamp: base.timestamp(),
             });
@@ -720,10 +733,38 @@ async fn visit(
     Ok(())
 }
 
+/// Where `detector` finds a value whose fingerprint `keep` accepts (with
+/// the location). The cleanup's check after its writes runs this with the
+/// detector it built before them (review M3): a value whose labeled copies
+/// are gone is still searched for.
+pub(super) async fn locate_with(
+    sources: &Sources,
+    detector: &Detector,
+    key: &Key,
+    keep: &dyn Fn(&Location, &str) -> bool,
+) -> Result<Vec<Location>> {
+    let mut stats = Stats::default();
+    let mut notes = BTreeSet::new();
+    let mut skipped = Vec::new();
+    let mut out = Vec::new();
+    visit(sources, &mut stats, &mut notes, &mut skipped, &mut |base, text, class| {
+        let hits = detector.find(text, class);
+        for h in &hits {
+            let loc = location(base, text, h.range.start);
+            if keep(&loc, &key.fingerprint(&text[h.range.clone()])) {
+                out.push(loc);
+            }
+        }
+        !hits.is_empty()
+    })
+    .await?;
+    Ok(out)
+}
+
 /// Every regular file below `root` (symbolic links are not followed),
 /// relative path first, sorted. `skip_dir` names directories not entered.
 /// A `root` that is a file gives that file, named by its file name.
-fn walk_files(root: &Path, skip_dir: &dyn Fn(&str) -> bool) -> Vec<(String, PathBuf, u64)> {
+pub(super) fn walk_files(root: &Path, skip_dir: &dyn Fn(&str) -> bool) -> Vec<(String, PathBuf, u64)> {
     if let Ok(meta) = std::fs::symlink_metadata(root) {
         if meta.is_file() {
             let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -940,7 +981,7 @@ fn walk_json(v: &serde_json::Value, ptr: &mut String, tool: bool, ctx: &JsonCtx<
     }
 }
 
-fn quote_ident(s: &str) -> String {
+pub(super) fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
@@ -1065,8 +1106,10 @@ pub struct Report {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// In a credential note, a provider shape, a `.env` credential, or a
-    /// random labeled value.
+    /// In a credential note, a provider shape, a `.env` credential value,
+    /// a random value labeled with the name of a `.env` credential variable,
+    /// or a random labeled value found outside the session transcripts and
+    /// indexes.
     Decision,
     /// Other findings without an auto reason.
     Review,
@@ -1107,6 +1150,12 @@ pub struct Group {
     pub tier: Tier,
     /// Why it needs a decision (tier `decision`).
     pub decision: Vec<String>,
+    /// For tier `decision`: `high` (provider shape or `.env` value),
+    /// `medium` (credential note or an older value of a `.env` variable) or
+    /// `low` (a random labeled value only). Decision groups are listed in
+    /// this order.
+    #[serde(default)]
+    pub confidence: Option<String>,
     /// Why it is pre-marked `not_secret` (tier `auto`).
     pub auto: Option<String>,
     /// `email`, `jid` or `phone` (tier `pii`).
@@ -1147,6 +1196,7 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
             let mut times: Vec<&str> = Vec::new();
             let mut locations: Vec<Location> = Vec::new();
             let mut labeled_random = false;
+            let mut any_labeled_random = false;
             for f in &fs {
                 kinds.extend(f.kinds.iter().copied());
                 *by_source.entry(f.location.source().to_string()).or_insert(0) += 1;
@@ -1163,8 +1213,11 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
                 if let Some(l) = &f.label {
                     *labels.entry(l.as_str()).or_insert(0) += 1;
                 }
+                // A label match in a session transcript or index (code, tool
+                // output, code review) does not make a decision on its own.
                 let labeled = f.kinds.iter().any(|k| *k == detect::KIND_LABELED || *k == detect::KIND_CREDENTIAL_LABELED);
-                labeled_random |= labeled && f.facts.random;
+                labeled_random |= labeled && f.facts.random && !f.session_text;
+                any_labeled_random |= labeled && f.facts.random;
                 if let Some(s) = &f.session {
                     sessions.insert(s.clone());
                 }
@@ -1195,7 +1248,11 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
                     None => (None, false, false),
                 },
             };
-            let env_credential = env_is_credential || kinds.contains(&detect::KIND_ENV);
+            // The value itself is in `.env`, or a random value is labeled with
+            // a `.env` credential variable's name (an older value, wherever it
+            // was found).
+            let env_credential = (env_is_credential && !env_older_value) || kinds.contains(&detect::KIND_ENV);
+            let env_older_credential = env_is_credential && env_older_value && any_labeled_random;
 
             let mut decision = Vec::new();
             if in_credential_note {
@@ -1206,6 +1263,9 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
             }
             if env_credential {
                 decision.push("env-credential".to_string());
+            }
+            if env_older_credential {
+                decision.push("env-older-value".to_string());
             }
             if labeled_random {
                 decision.push("random-labeled".to_string());
@@ -1236,6 +1296,7 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
                 None
             };
             let pii = facts.pii.map(str::to_string);
+            let confidence = confidence_of(&decision).map(str::to_string);
             let tier = if !decision.is_empty() {
                 Tier::Decision
             } else if auto.is_some() {
@@ -1262,6 +1323,7 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
                 env_older_value,
                 tier,
                 decision,
+                confidence,
                 auto,
                 pii,
                 shape: format!("first {}, last {}", facts.first, facts.last),
@@ -1276,6 +1338,13 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
     groups.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
+            // Decision groups: by confidence, then by how many reasons
+            // agree, then by how often the value occurs.
+            .then_with(|| confidence_rank(a).cmp(&confidence_rank(b)))
+            .then_with(|| match a.tier {
+                Tier::Decision => b.decision.len().cmp(&a.decision.len()).then_with(|| b.count.cmp(&a.count)),
+                _ => std::cmp::Ordering::Equal,
+            })
             .then_with(|| a.env_name.is_none().cmp(&b.env_name.is_none()))
             .then_with(|| a.env_name.cmp(&b.env_name))
             .then_with(|| a.auto.cmp(&b.auto))
@@ -1286,6 +1355,31 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
         g.id = format!("G{:04}", i + 1);
     }
     groups
+}
+
+/// The confidence of a decision group from its reasons: `high` for a
+/// provider shape or a `.env` value, `medium` for a credential note or an
+/// older value of a `.env` variable, `low` for a random labeled value alone.
+pub fn confidence_of(decision: &[String]) -> Option<&'static str> {
+    let has = |r: &str| decision.iter().any(|d| d == r);
+    if has("provider-shape") || has("env-credential") {
+        Some("high")
+    } else if has("credential-note") || has("env-older-value") {
+        Some("medium")
+    } else if decision.is_empty() {
+        None
+    } else {
+        Some("low")
+    }
+}
+
+fn confidence_rank(g: &Group) -> u8 {
+    match g.confidence.as_deref() {
+        Some("high") => 0,
+        Some("medium") => 1,
+        Some("low") => 2,
+        _ => 3,
+    }
 }
 
 /// A scan id from the current time: `20261111T153012Z`.
@@ -1334,7 +1428,14 @@ pub fn describe(g: &Group) -> String {
         out.push_str(&format!("; label \"{}\"", comment_text(l)));
     }
     let places: Vec<String> = g.by_store.iter().map(|(k, v)| format!("{v} {k}")).collect();
-    out.push_str(&format!("; {}", places.join(", ")));
+    out.push_str(&format!(
+        "; {} place{} in {} store{}: {}",
+        g.count,
+        if g.count == 1 { "" } else { "s" },
+        g.by_store.len(),
+        if g.by_store.len() == 1 { "" } else { "s" },
+        places.join(", ")
+    ));
     if !g.vault_files.is_empty() {
         out.push_str(&format!("; vault: {}", g.vault_files.iter().map(|f| comment_text(f)).collect::<Vec<_>>().join(", ")));
     }
@@ -1361,12 +1462,16 @@ pub fn marks_template(report: &Report) -> String {
         id = report.scan_id
     );
     let mut tier = None;
+    let mut confidence: Option<&str> = None;
     for g in &report.groups {
         if tier != Some(g.tier) {
             tier = Some(g.tier);
+            confidence = None;
             let n = report.groups.iter().filter(|x| x.tier == g.tier).count();
             s.push_str(&match g.tier {
-                Tier::Decision => format!("\n# --- {n} need a decision: credential notes, provider shapes, .env credentials, random labeled values\n"),
+                Tier::Decision => format!(
+                    "\n# --- {n} need a decision: provider shapes, .env values, credential notes, random labeled values outside session transcripts\n"
+                ),
                 Tier::Review => format!("\n# --- {n} other findings\n"),
                 Tier::Pii => format!("\n# --- {n} personal information (not credentials; decide what happens to them)\n"),
                 Tier::Auto => {
@@ -1381,7 +1486,13 @@ pub fn marks_template(report: &Report) -> String {
             }
             Tier::Pii => s.push_str(&format!("{} = \"unmarked\"  # pii: {}; {}\n", g.id, g.pii.as_deref().unwrap_or(""), describe(g))),
             Tier::Decision => {
-                s.push_str(&format!("{} = \"unmarked\"  # {}; {}\n", g.id, g.decision.join("+"), describe(g)))
+                let c = g.confidence.as_deref().unwrap_or("low");
+                if confidence != Some(c) {
+                    confidence = Some(c);
+                    let n = report.groups.iter().filter(|x| x.tier == Tier::Decision && x.confidence.as_deref().unwrap_or("low") == c).count();
+                    s.push_str(&format!("# {c} confidence: {n}\n"));
+                }
+                s.push_str(&format!("{} = \"unmarked\"  # {c}: {}; {}\n", g.id, g.decision.join("+"), describe(g)))
             }
             Tier::Review => s.push_str(&format!("{} = \"unmarked\"  # {}\n", g.id, describe(g))),
         }
@@ -1427,7 +1538,7 @@ pub(crate) mod tests {
     pub fn env_token() -> String {
         format!("ntfy-{}", "Qm4Rz8".repeat(3))
     }
-    pub const ENV_HOST: &str = "relay.example.net";
+    pub const ENV_HOST: &str = "relay-box-0042";
 
     pub fn env_text() -> String {
         format!("NUCLEUS_NTFY_TOKEN={}\nNUCLEUS_RELAY_HOST={ENV_HOST}\n", env_token())
@@ -1591,11 +1702,12 @@ pub(crate) mod tests {
         assert!(describe(tok).contains("env:NUCLEUS_NTFY_TOKEN"));
     }
 
-    /// Review M6 D1: a labeled value that is a phrase or an ordinary word
-    /// stays one finding where it was written; it is not searched as a
-    /// substring of every other text. A random labeled value is.
+    /// Review M6 D1 and the label-only rule: a value found only by a
+    /// `label: value` rule stays one finding where it was written, random
+    /// or not; it is not searched in every other text. In a session
+    /// transcript it is tier `review`.
     #[tokio::test]
-    async fn only_random_or_credential_values_are_promoted() {
+    async fn label_only_values_are_not_promoted() {
         let dir = tempfile::tempdir().unwrap();
         let tr = dir.path().join("t");
         std::fs::create_dir_all(&tr).unwrap();
@@ -1613,8 +1725,94 @@ pub(crate) mod tests {
         let word = by_value(&rep, &key, "deploy-deploy");
         assert_eq!(word.count, 1, "the word is not searched in the tool output: {word:#?}");
         let random = by_value(&rep, &key, "Pq81-zzLm4");
-        assert_eq!(random.count, 13, "{random:#?}");
-        assert_eq!(random.tier, Tier::Decision);
+        assert_eq!(random.count, 1, "not searched in the tool output: {random:#?}");
+        assert_eq!(random.tier, Tier::Review);
+    }
+
+    /// Label-only matches in session transcripts are tier `review` unless a
+    /// stronger rule also holds (provider shape, `.env` value, credential
+    /// note, or an older value of a `.env` credential variable); in text the
+    /// operator typed they stay a decision. Decision groups come first, by
+    /// confidence, in the report and in the marks template.
+    #[tokio::test]
+    async fn label_only_session_text_is_review_and_decisions_are_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        // Synthetic random values (A: label only, B: also in .env, C: also
+        // in a credential note, E: typed by the operator, F: labeled with a
+        // .env credential variable's name).
+        let [a, b, c, e, f] = ["Hq3-Wd8r-Kx5m-Py2", "Jt6-Ln4v-Rb9c-Zs1", "Mf2-Qp7x-Dw3k-Vy8", "Tc5-Gh1n-Xr6z-Bq4", "Wk9-Sd2m-Fy7p-Lj3"];
+        let codex_dir = dir.path().join("codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let msg = |t: String| serde_json::json!({"type": "response_item", "payload": {"type": "message", "content": [{"type": "output_text", "text": t}]}});
+        let tool = |t: String| serde_json::json!({"type": "response_item", "payload": {"type": "function_call_output", "output": t}});
+        let rows = vec![
+            msg(format!("Review: the fixture sets token: {a}, then calls login().")),
+            msg(format!("password: {b}")),
+            msg(format!("token: {c}")),
+            msg(format!("Your token is {}", gh())),
+            msg(format!("the value {e} again")),
+            tool(format!("old line NUCLEUS_NTFY_TOKEN={f}")),
+            tool("api_key: this.config.apiKey,\npassword=process.env.DB_PASSWORD;".to_string()),
+        ];
+        std::fs::write(codex_dir.join("rollout-1.jsonl"), jsonl(&rows)).unwrap();
+        let hist = dir.path().join("history.jsonl");
+        std::fs::write(&hist, jsonl(&[serde_json::json!({"display": format!("senha do wifi: {e}")})])).unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("router.md"), format!("# Router\n\n- **Senha:** {c}\n")).unwrap();
+        let sources = Sources {
+            stores: vec![
+                Store { id: "codex-sessions-1".into(), kind: StoreKind::CodexSessions, path: codex_dir },
+                Store { id: "claude-history-1".into(), kind: StoreKind::ClaudeHistory, path: hist },
+            ],
+            vault: Some(vault),
+            ..Sources::default()
+        };
+        let key = Key::from_bytes([7; 32]);
+        let env = EnvValues::from_text(&format!("{}NUCLEUS_DB_PASSWORD={b}\n", env_text()), &key);
+        let r = scan(&sources, &env, &key).await.unwrap();
+        let rep = report("20261111T000000Z", &key, &sources, &env, &r);
+
+        let g = |v: &str| by_value(&rep, &key, v);
+        assert_eq!((g(a).tier, g(a).confidence.as_deref()), (Tier::Review, None), "{:#?}", g(a));
+        assert_eq!((g(b).tier, g(b).confidence.as_deref()), (Tier::Decision, Some("high")));
+        assert!(g(b).decision.contains(&"env-credential".to_string()));
+        assert_eq!((g(&gh()).tier, g(&gh()).confidence.as_deref()), (Tier::Decision, Some("high")));
+        assert_eq!((g(c).tier, g(c).confidence.as_deref()), (Tier::Decision, Some("medium")));
+        assert_eq!(g(c).by_store.get("codex-sessions-1"), Some(&1), "the note's value is promoted");
+        assert_eq!((g(f).tier, g(f).confidence.as_deref()), (Tier::Decision, Some("medium")));
+        assert_eq!(g(f).decision, vec!["env-older-value".to_string()]);
+        assert_eq!(g(f).env_name.as_deref(), Some("NUCLEUS_NTFY_TOKEN"));
+        // E: labeled in the prompt history, a low-confidence decision; the
+        // label-only value is not promoted, so its unlabeled copy in the
+        // Codex session is not found.
+        assert_eq!((g(e).tier, g(e).confidence.as_deref()), (Tier::Decision, Some("low")));
+        assert_eq!(g(e).count, 1, "{:#?}", g(e));
+        // The code after the labels produced no group.
+        assert_eq!(rep.groups.len(), 6, "{:#?}", rep.groups);
+
+        // Order: decisions first, high before medium before low.
+        let order: Vec<(Tier, Option<&str>)> = rep.groups.iter().map(|g| (g.tier, g.confidence.as_deref())).collect();
+        assert_eq!(
+            order,
+            vec![
+                (Tier::Decision, Some("high")),
+                (Tier::Decision, Some("high")),
+                (Tier::Decision, Some("medium")),
+                (Tier::Decision, Some("medium")),
+                (Tier::Decision, Some("low")),
+                (Tier::Review, None),
+            ]
+        );
+        let marks = marks_template(&rep);
+        let at = |s: &str| marks.find(s).unwrap_or_else(|| panic!("{s} missing: {marks}"));
+        assert!(at("# high confidence: 2") < at("# medium confidence: 2"));
+        assert!(at("# medium confidence: 2") < at("# low confidence: 1"));
+        assert!(at("# low confidence: 1") < at("other findings"));
+        assert!(marks.contains("env:NUCLEUS_DB_PASSWORD") && marks.contains("1 place in 1 store: 1 claude-history-1"), "{marks}");
+        for v in [a, b, c, e, f] {
+            assert!(!marks.contains(v) && !serde_json::to_string(&rep).unwrap().contains(v));
+        }
     }
 
     /// Review M6 A1–A4 and the tiers.
@@ -1636,7 +1834,7 @@ pub(crate) mod tests {
             String::from_utf8(ok.stdout).unwrap()
         };
         git(&["init", "-q"]);
-        std::fs::write(repo.join("README.md"), "the example uses Docs-Example42 as a name\n").unwrap();
+        std::fs::write(repo.join("README.md"), "the guide uses Docs-Widget42 as a name\n").unwrap();
         git(&["add", "README.md"]);
         git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x"]);
         let commit = git(&["rev-parse", "HEAD"]).trim()[..12].to_string();
@@ -1648,7 +1846,7 @@ pub(crate) mod tests {
             format!("token: {uuid}"),
             "password: 2026-11-01T10:00:00Z".to_string(),
             format!("secret: {commit}"),
-            "password: Docs-Example42".to_string(),
+            "password: Docs-Widget42".to_string(),
             "senha: someone@example.com".to_string(),
             "password: hunter two three".to_string(),
             format!("NUCLEUS_RELAY_HOST token: {ENV_HOST}"),
@@ -1661,8 +1859,10 @@ pub(crate) mod tests {
             rows = vec![serde_json::json!({"type": "user", "message": {"content": "password: prod-prod"}})];
             std::fs::write(tr.join(format!("w{i}.jsonl")), jsonl(&rows)).unwrap();
         }
+        // Prompts the operator typed: a random labeled value there is a
+        // decision.
         let sources = Sources {
-            stores: vec![Store { id: "transcripts-1".into(), kind: StoreKind::ClaudeTranscripts, path: tr }],
+            stores: vec![Store { id: "claude-history-1".into(), kind: StoreKind::ClaudeHistory, path: tr }],
             repo: Some(repo),
             ..Sources::default()
         };
@@ -1681,9 +1881,9 @@ pub(crate) mod tests {
         assert_eq!((pii.tier, pii.pii.as_deref()), (Tier::Pii, Some("email")));
         let phrase = by_value(&rep, &key, "hunter two three");
         assert_eq!(phrase.tier, Tier::Review);
-        // Docs-Example42 is random-looking and labeled: a decision even
+        // Docs-Widget42 is random-looking and labeled: a decision even
         // though the public repository has it (A3 never hides a decision).
-        assert_eq!(by_value(&rep, &key, "Docs-Example42").tier, Tier::Decision);
+        assert_eq!(by_value(&rep, &key, "Docs-Widget42").tier, Tier::Decision);
         // Tier order: decisions first, auto last; ids follow it.
         let tiers: Vec<Tier> = rep.groups.iter().map(|g| g.tier).collect();
         let mut sorted = tiers.clone();

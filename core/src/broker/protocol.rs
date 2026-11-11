@@ -90,6 +90,14 @@ pub struct BrokerState {
     /// Seconds until the next unlock is accepted (0: not blocked).
     #[serde(default)]
     pub unlock_blocked_secs: u64,
+    /// While locked: an id of this locked period, new at each start and
+    /// each lock (ADR-045 §4). `None` while unlocked.
+    #[serde(default)]
+    pub locked_episode: Option<String>,
+    /// Secret requests refused in this locked period: consumers that wait
+    /// for the unlock.
+    #[serde(default)]
+    pub waiting: u64,
 }
 
 impl Response {

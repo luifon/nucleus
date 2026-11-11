@@ -38,6 +38,18 @@
 //! field = "password"
 //! consumer_uid = 0
 //! consumers = ["/usr/local/libexec/nucleus/backup"]
+//!
+//! [store]                       # the machine's operational account
+//! url = "https://vault.example.com"
+//! email = "machine-a@example.com"
+//! organization_id = "00000000-0000-0000-0000-000000000002"
+//! kdf = "argon2id"              # the account's KDF, pinned: "pbkdf2" or "argon2id"
+//! kdf_iterations = 3            # minimums; PBKDF2 needs at least 600000
+//! kdf_memory_mib = 64           # argon2id only
+//! kdf_parallelism = 4           # argon2id only
+//!
+//! [browser]                     # the broker's own Chrome
+//! executable = "/opt/google/chrome/chrome"
 //! ```
 
 use super::origin::HttpsOrigin;
@@ -54,6 +66,62 @@ pub struct Allowlist {
     pub session_executables: super::peer::SessionExecutables,
     pub logins: Vec<LoginRef>,
     pub values: Vec<ValueRef>,
+    /// The machine's operational account (`[store]`). Without it the broker
+    /// runs with a store that is always unreachable.
+    pub store: Option<StoreConfig>,
+    /// The broker's own browser (`[browser]`). Without it every login fails.
+    pub browser: Option<BrowserConfig>,
+}
+
+/// `[store]`: where the machine's operational account lives (ADR-045 §2).
+/// The file is protected, so a workspace user cannot point the broker (and
+/// the master-password hash it sends) at another server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    /// The server's base URL; `https` only.
+    pub url: Url,
+    /// The operational account's e-mail (the KDF salt and the login name).
+    pub email: String,
+    /// The organization whose collection this machine's account sees.
+    /// Items outside it are refused even when the account can read them.
+    pub organization_id: String,
+    /// A stable device identifier for the token request (not secret). A
+    /// random one is used when absent.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// A PEM file of extra certificate authorities (for a tailnet CA),
+    /// protected like the allowlist. When set, it replaces the built-in
+    /// public roots (review L7): only those authorities are trusted.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// The account's KDF, pinned (review M2): `"pbkdf2"` or `"argon2id"`.
+    /// A prelogin answer of another kind or with less work than the pin is
+    /// refused before the master password is derived. Required.
+    pub kdf: String,
+    /// Minimum iterations (PBKDF2, at least 600 000) or passes (Argon2id).
+    pub kdf_iterations: u32,
+    /// Argon2id only: minimum memory in MiB and lanes.
+    #[serde(default)]
+    pub kdf_memory_mib: Option<u32>,
+    #[serde(default)]
+    pub kdf_parallelism: Option<u32>,
+}
+
+impl StoreConfig {
+    /// The pinned KDF ([`super::vaultwarden::crypto::Kdf::pin`]).
+    pub fn kdf_pin(&self) -> Result<super::vaultwarden::crypto::Kdf> {
+        super::vaultwarden::crypto::Kdf::pin(&self.kdf, self.kdf_iterations, self.kdf_memory_mib, self.kdf_parallelism)
+            .map_err(|e| anyhow::anyhow!("[store] kdf pin: {e}"))
+    }
+}
+
+/// `[browser]`: the Chrome or Chromium executable the broker starts for each
+/// login (ADR-045 §3), an absolute path protected like the allowlist.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserConfig {
+    pub executable: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +153,10 @@ struct RawFile {
     login: Vec<RawLogin>,
     #[serde(default)]
     value: Vec<RawValue>,
+    #[serde(default)]
+    store: Option<StoreConfig>,
+    #[serde(default)]
+    browser: Option<BrowserConfig>,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +247,33 @@ impl Allowlist {
             }
             values.push(ValueRef { reference: v.reference, item: v.item, field: v.field, consumer_uid: v.consumer_uid, consumers });
         }
-        Ok(Self { client_uids: raw.client_uids, operator_uid: raw.operator_uid, session_executables, logins, values })
+        if let Some(st) = &raw.store {
+            if st.url.scheme() != "https" || st.url.host_str().is_none() {
+                bail!("[store] url must be an https URL");
+            }
+            if !st.url.username().is_empty() || st.url.password().is_some() || st.url.query().is_some() {
+                bail!("[store] url must not carry credentials or a query");
+            }
+            if st.email.trim().is_empty() || st.organization_id.trim().is_empty() {
+                bail!("[store] email and organization_id are required");
+            }
+            if st.ca_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+                bail!("[store] ca_file must be an absolute path");
+            }
+            st.kdf_pin()?;
+        }
+        if raw.browser.as_ref().is_some_and(|b| !b.executable.is_absolute()) {
+            bail!("[browser] executable must be an absolute path");
+        }
+        Ok(Self {
+            client_uids: raw.client_uids,
+            operator_uid: raw.operator_uid,
+            session_executables,
+            logins,
+            values,
+            store: raw.store,
+            browser: raw.browser,
+        })
     }
 
     /// Read the allowlist at `path`. The file and every directory above it
@@ -299,6 +397,26 @@ consumers = ["/usr/local/libexec/nucleus/backup"]
             (OK.replace("/usr/local/libexec/nucleus/backup", "/usr/local/libexec/../nucleus/backup"), "non-canonical consumer"),
         ] {
             assert!(Allowlist::parse(&bad).is_err(), "{why}");
+        }
+    }
+
+    /// Review M2: `[store]` without a full KDF pin, or with one below the
+    /// floor, is an allowlist error.
+    #[test]
+    fn store_needs_a_kdf_pin() {
+        let store = "[store]\nurl = \"https://vault.example.com\"\nemail = \"machine-a@example.com\"\norganization_id = \"o\"\n";
+        let a = Allowlist::parse(&format!("{OK}{store}kdf = \"argon2id\"\nkdf_iterations = 3\nkdf_memory_mib = 64\nkdf_parallelism = 4\n")).unwrap();
+        assert!(a.store.unwrap().kdf_pin().is_ok());
+        assert!(Allowlist::parse(&format!("{OK}{store}kdf = \"pbkdf2\"\nkdf_iterations = 600000\n")).is_ok());
+        for (bad, why) in [
+            (String::new(), "no pin"),
+            ("kdf = \"pbkdf2\"\n".to_string(), "no iterations"),
+            ("kdf = \"pbkdf2\"\nkdf_iterations = 100000\n".to_string(), "PBKDF2 below 600 000"),
+            ("kdf = \"argon2id\"\nkdf_iterations = 3\n".to_string(), "Argon2id without memory"),
+            ("kdf = \"argon2id\"\nkdf_iterations = 1\nkdf_memory_mib = 64\nkdf_parallelism = 4\n".to_string(), "Argon2id below the minimum"),
+            ("kdf = \"none\"\nkdf_iterations = 3\n".to_string(), "unknown kind"),
+        ] {
+            assert!(Allowlist::parse(&format!("{OK}{store}{bad}")).is_err(), "{why}");
         }
     }
 

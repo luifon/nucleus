@@ -44,7 +44,7 @@ never includes it.
 | skill suggestion | `SkillSuggestions` (skill_learner.db, read-only) | status `pending` |
 | failed reminder fire | `FailedFires` (reminders.db) | the fire log shows the last occurrence failed (below), not cancelled, latest counted failure within 7 days |
 | approval request | `ApprovalRequests` (approvals.db, read-only; ADR-040) | pending in the current authorization epoch, not expired, row MAC verifies (`approvals::store::open_requests`); an ADR-041 delete escalation is marked as such. A marker that does not verify makes the source unreadable |
-| login step | `BrokerLogins` (ADR-045: the broker's `status` over its socket; chore state `broker:operator-step` written by `nucleus broker login`) | the broker is locked and refused logins while locked; the last login stopped at a step only the operator can do and none succeeded since. Both lines are unnumbered (`login · …`) |
+| login step | `BrokerLogins` (ADR-045: open rows of `memory/broker_waits.db`, written by the locked-broker check `broker::alert` in the reminders minute tick; chore state `broker:operator-step` written by `nucleus broker login`) | a locked period in which the broker refused requests, until the unlock (numbered by the row: `login #N · …`, the same item the WhatsApp alert announced); the last login stopped at a step only the operator can do and none succeeded since (unnumbered `login · …`) |
 | knowledge suggestion | `KnowledgeSuggestions` (skill_learner.db, read-only; ADR-042) | status `pending`; the rationale is the dashboard-only source text |
 | agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
 | automatic edit | `AutoEdits` (skill_learner.db, read-only; ADR-042 §6) | applied in the last 24 hours (`AUTO_EDIT_HOURS`) and not reverted; the line names only the edit id, whether a skill or an agent's knowledge changed, and `nucleus skills revert <id>` |
@@ -101,8 +101,8 @@ clears it at once.
 2. Report the existing `Pending` variant for your kind:
    - ADR-040: `Pending::Approval { request, delete }` (`delete` for an
      ADR-041 escalation);
-   - ADR-045: `Pending::Login { request, need: LoginNeed::BrokerLocked |
-     LoginNeed::OperatorStep }`;
+   - ADR-045: `Pending::Login { need: LoginNeed::BrokerLocked { wait,
+     waiting } | LoginNeed::OperatorStep }` (built: `BrokerLogins`);
    - ADR-042: `Pending::KnowledgeSuggestion { id }` and
      `Pending::AgentReview { id, verdict }`, with the reviewer's text through
      `Entry::with_source_text`;
@@ -204,9 +204,11 @@ still `NotBuilt`.
 - No end-to-end test runs the nightly `learn` run (it needs a review
   session); `the_learner_queues_no_whatsapp_message` checks structurally
   that no source file of the crate touches the outbound queue.
-- The approval, login, knowledge, review and job sources are `NotBuilt`
-  placeholders; their test checks that each is a named source reporting
-  nothing, and each kind's line is tested from a `Pending` fixture.
+- The job-application source is a `NotBuilt` placeholder (the approval,
+  login, knowledge and review sources are built since the integration);
+  `each_not_built_kind_is_a_named_source_that_reports_nothing` checks that
+  every source reports nothing for an empty workspace, and each kind's line
+  is tested from a `Pending` fixture.
 
 ## Review fixes (2026-11-11)
 
