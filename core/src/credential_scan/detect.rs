@@ -27,15 +27,36 @@ pub enum TextClass {
 /// One located credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
-    /// Every rule that matched this range, sorted.
+    /// Every rule that matched exactly this range, sorted.
     pub kinds: Vec<&'static str>,
     pub range: Range<usize>,
+}
+
+impl Hit {
+    /// Found by a `label: value` rule (the vault rule or the labeled
+    /// credential shape).
+    pub fn labeled(&self) -> bool {
+        self.kinds.iter().any(|k| *k == KIND_LABELED || *k == KIND_CREDENTIAL_LABELED)
+    }
+
+    /// Found by a provider shape of `secret_filter` (a key format, a JWT,
+    /// a private key), not by its labeled rule.
+    pub fn provider_shape(&self) -> bool {
+        self.kinds.iter().any(|k| is_provider_kind(k))
+    }
+}
+
+/// A `secret_filter` provider shape kind.
+pub fn is_provider_kind(k: &str) -> bool {
+    k.starts_with("credential-") && k != KIND_CREDENTIAL_LABELED
 }
 
 pub const KIND_ENV: &str = "env-credential";
 pub const KIND_LABELED: &str = "labeled-secret";
 pub const KIND_RECOVERY: &str = "recovery-code";
 pub const KIND_KNOWN: &str = "known-value";
+/// The labeled shape of `secret_filter` (`token=…` with a random value).
+pub const KIND_CREDENTIAL_LABELED: &str = "credential-labeled";
 
 /// Values shorter than this are not searched as known values.
 pub const MIN_KNOWN_LEN: usize = 6;
@@ -51,7 +72,7 @@ pub struct Detector {
 /// One alternation of the literals (longest first, so the longest literal
 /// at a position wins), or `None` when there are none of at least
 /// [`MIN_KNOWN_LEN`] characters.
-fn alternation<'a>(lits: impl IntoIterator<Item = &'a str>) -> Option<Regex> {
+pub fn alternation<'a>(lits: impl IntoIterator<Item = &'a str>) -> Option<Regex> {
     let mut lits: Vec<&str> = lits.into_iter().filter(|v| v.chars().count() >= MIN_KNOWN_LEN).collect();
     if lits.is_empty() {
         return None;
@@ -76,13 +97,16 @@ impl Detector {
         Self { env: alternation(env_values), known: alternation(known) }
     }
 
-    /// Every credential in `text`. Overlapping ranges are merged into one
-    /// hit with the kinds of all of them.
+    /// Every credential in `text`. Hits of different rules on exactly the
+    /// same range are one hit with every kind; overlapping hits with
+    /// different ranges stay separate, each with its own value (review M6
+    /// D3: a merged range would be a value nobody wrote, with its own
+    /// fingerprint).
     pub fn find(&self, text: &str, class: TextClass) -> Vec<Hit> {
         let mut raw: Vec<(&'static str, Range<usize>)> = crate::secret_filter::credential_spans(text);
         for (re, kind) in [(&self.env, KIND_ENV), (&self.known, KIND_KNOWN)] {
             if let Some(re) = re {
-                raw.extend(re.find_iter(text).map(|m| (kind, m.range())));
+                raw.extend(literal_matches(re, text).into_iter().map(|r| (kind, r)));
             }
         }
         match class {
@@ -103,15 +127,41 @@ impl Detector {
     }
 }
 
-/// Merge overlapping ranges; each merged hit keeps every kind.
+/// A character that continues a token: a literal match next to one is
+/// inside a longer token and does not count (review M6 D2).
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// The matches of a literal alternation that stand alone as tokens: the
+/// characters before and after are not `[A-Za-z0-9_-]`. After a match that
+/// fails the test, the search resumes one character later, so a shorter
+/// literal at the same place is still found.
+pub fn literal_matches(re: &Regex, text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos <= text.len() {
+        let Some(m) = re.find_at(text, pos) else { break };
+        let before = text[..m.start()].chars().next_back();
+        let after = text[m.end()..].chars().next();
+        if before.is_some_and(token_char) || after.is_some_and(token_char) || m.is_empty() {
+            pos = m.start() + text[m.start()..].chars().next().map(char::len_utf8).unwrap_or(1);
+            continue;
+        }
+        out.push(m.range());
+        pos = m.end();
+    }
+    out
+}
+
+/// One hit per distinct range, with the kinds of every rule that matched it.
 fn merge(mut raw: Vec<(&'static str, Range<usize>)>) -> Vec<Hit> {
     raw.retain(|(_, r)| !r.is_empty());
-    raw.sort_by_key(|(_, r)| (r.start, std::cmp::Reverse(r.end)));
+    raw.sort_by_key(|(_, r)| (r.start, r.end));
     let mut out: Vec<Hit> = Vec::new();
     for (kind, r) in raw {
         if let Some(last) = out.last_mut() {
-            if r.start < last.range.end {
-                last.range.end = last.range.end.max(r.end);
+            if last.range == r {
                 if !last.kinds.contains(&kind) {
                     last.kinds.push(kind);
                     last.kinds.sort();
@@ -122,6 +172,37 @@ fn merge(mut raw: Vec<(&'static str, Range<usize>)>) -> Vec<Hit> {
         out.push(Hit { kinds: vec![kind], range: r });
     }
     out
+}
+
+/// The label of a `label: value` finding: the words before the separator
+/// on the value's line (or on the previous non-empty line when the value
+/// stands alone), lowercase, at most 40 characters. The caller redacts it
+/// before storing it.
+pub fn label_before(text: &str, value_start: usize) -> Option<String> {
+    let line_start = text[..value_start].rfind('\n').map(|k| k + 1).unwrap_or(0);
+    let mut prefix = &text[line_start..value_start];
+    let marker = |c: char| c.is_whitespace() || matches!(c, '-' | '*' | '>' | '+' | '`' | '"' | '\'' | '|');
+    if prefix.trim_matches(marker).is_empty() && line_start > 0 {
+        let before = text[..line_start - 1].trim_end();
+        let prev_start = before.rfind('\n').map(|k| k + 1).unwrap_or(0);
+        prefix = &before[prev_start..];
+    }
+    let prefix = prefix.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '*' | '"' | '\'' | '`' | '_'));
+    let start = prefix.rfind(|c: char| matches!(c, ':' | '=' | '.' | ';' | ',' | '|' | '(' | '[' | '{' | '\n')).map(|k| k + 1).unwrap_or(0);
+    let words: Vec<String> = prefix[start..]
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .map(|w| w.to_lowercase())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut label = words.join(" ");
+    if label.chars().count() > 40 {
+        let skip = label.chars().count() - 40;
+        label = label.chars().skip(skip).collect::<String>().trim_start().to_string();
+    }
+    Some(label)
 }
 
 fn recovery_label_re() -> &'static Regex {
@@ -243,11 +324,53 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_rules_merge() {
+    fn rules_on_the_same_range_are_one_hit() {
         let text = format!("token={}", gh());
         let hits = Detector::default().find(&text, TextClass::Prose);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(&text[hits[0].range.clone()], gh());
         assert!(hits[0].kinds.len() >= 2, "{hits:?}");
+        assert!(hits[0].provider_shape() && hits[0].labeled());
+    }
+
+    /// Review M6 D3: overlapping hits of different values stay separate;
+    /// no merged range (a value nobody wrote) is produced.
+    #[test]
+    fn overlapping_different_ranges_stay_separate() {
+        let d = Detector::new([], ["Abc123-long-value", "long-value-Xyz789"]);
+        let text = "x Abc123-long-value-Xyz789 y";
+        let got = kinds_and_values(&d, text, TextClass::Tool);
+        // Neither literal stands alone as a token here (D2), so nothing.
+        assert!(got.is_empty(), "{got:?}");
+        let d = Detector::new([], ["Abc123-long"]);
+        let text = format!("password: Abc123-long\nsee {}", gh());
+        let got = kinds_and_values(&d, &text, TextClass::Prose);
+        let values: Vec<&str> = got.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(values, vec!["Abc123-long", gh().as_str()], "{got:?}");
+        // The labeled hits and the known value cover the same range: one hit.
+        assert!(got[0].0.contains(&KIND_KNOWN) && got[0].0.contains(&KIND_LABELED), "{got:?}");
+    }
+
+    /// Review M6 D2: an `.env` or known value inside a longer token is not
+    /// a match.
+    #[test]
+    fn literals_match_only_as_whole_tokens() {
+        let d = Detector::new(["Tok-9f8e7d6c"], ["word42ab"]);
+        for inside in ["xTok-9f8e7d6c", "Tok-9f8e7d6c_suffix", "my-Tok-9f8e7d6c", "aword42ab", "word42abc"] {
+            assert!(d.find(inside, TextClass::Tool).is_empty(), "{inside}");
+        }
+        let got = kinds_and_values(&d, "(Tok-9f8e7d6c) \"word42ab\".", TextClass::Tool);
+        assert_eq!(got, vec![(vec![KIND_ENV], "Tok-9f8e7d6c".to_string()), (vec![KIND_KNOWN], "word42ab".to_string())]);
+    }
+
+    #[test]
+    fn labels() {
+        let text = "intro\n- **Senha do roteador:** Rt7-casa-99\nAPI key on file:\n  zq81-Lk\n";
+        let v = text.find("Rt7").unwrap();
+        assert_eq!(label_before(text, v).as_deref(), Some("senha do roteador"));
+        let v = text.find("zq81").unwrap();
+        assert_eq!(label_before(text, v).as_deref(), Some("api key on file"));
+        let t = "export NUCLEUS_NTFY_TOKEN=abc";
+        assert_eq!(label_before(t, t.find("abc").unwrap()).as_deref(), Some("export nucleus_ntfy_token"));
     }
 }

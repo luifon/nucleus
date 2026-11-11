@@ -163,6 +163,12 @@ pub struct CredentialRules {
 
 const BENIGN: &[&str] = &["info", "debug", "warn", "error", "trace", "true", "false", "claude"];
 
+/// A `.env` key that names a credential (the rule [`CredentialRules`]
+/// uses).
+pub fn is_credential_key(key: &str) -> bool {
+    credential_key(key)
+}
+
 fn credential_key(key: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -197,6 +203,12 @@ impl CredentialRules {
                 }
             }
         }
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        CredentialRules { values }
+    }
+
+    /// Rules from values already chosen (longest first is restored).
+    pub fn from_values(mut values: Vec<String>) -> Self {
         values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         CredentialRules { values }
     }
