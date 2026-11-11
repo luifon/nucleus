@@ -189,7 +189,7 @@ fn validate_target(registry: &Registry, to: &str) -> Result<()> {
 /// Idle gate: the target must show an EMPTY input row and no option picker.
 /// Injecting into a mid-turn session races the TUI; injecting into a picker
 /// would answer it. Bounded wait, then refuse.
-async fn wait_for_idle(target: &str, deadline: Duration) -> Result<()> {
+pub(crate) async fn wait_for_idle(target: &str, deadline: Duration) -> Result<()> {
     let start = Instant::now();
     loop {
         let out = Command::new("tmux")

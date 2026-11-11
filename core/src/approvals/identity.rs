@@ -1,0 +1,223 @@
+//! The approved object (ADR-040 §2, "The approved object").
+//!
+//! The operator approves the resolved action, not only the text of the tool
+//! input. [`ActionIdentity`] is that resolved action; [`action_hash`] hashes
+//! its canonical JSON form (keys sorted at every level), and
+//! [`manifest_hash`] hashes a delete's dry-run list. Both are SHA-256, hex,
+//! with a domain prefix, so neither can be confused with the other or with a
+//! hash of another format. The delete guard (ADR-041) uses the same two
+//! functions through the store.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The kinds of action in ADR-040 §1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    EmailSend,
+    MailBulk,
+    CalendarInvite,
+    FormSubmit,
+    GitPush,
+    Delete,
+}
+
+impl ActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActionKind::EmailSend => "email_send",
+            ActionKind::MailBulk => "mail_bulk",
+            ActionKind::CalendarInvite => "calendar_invite",
+            ActionKind::FormSubmit => "form_submit",
+            ActionKind::GitPush => "git_push",
+            ActionKind::Delete => "delete",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ActionKind> {
+        [
+            ActionKind::EmailSend,
+            ActionKind::MailBulk,
+            ActionKind::CalendarInvite,
+            ActionKind::FormSubmit,
+            ActionKind::GitPush,
+            ActionKind::Delete,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
+    }
+}
+
+/// One part of the material payload: a body, an attachment, a file the
+/// command reads. Only the hash enters the action hash; `label` says what it
+/// is (a path, `body`, `stdin`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadPart {
+    pub label: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+impl PayloadPart {
+    pub fn of(label: impl Into<String>, data: &[u8]) -> PayloadPart {
+        PayloadPart { label: label.into(), sha256: sha256_hex(data), bytes: data.len() as u64 }
+    }
+}
+
+/// The resolved action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionIdentity {
+    pub kind: ActionKind,
+    /// The tool name (`Bash`, an MCP tool name).
+    pub tool: String,
+    /// The tool's full input (for Bash, the whole command).
+    pub input: serde_json::Value,
+    /// Every destination: recipients, invitees, the push remote and refs,
+    /// the target folder or label of a bulk move.
+    pub destinations: Vec<String>,
+    /// The material payload, by hash.
+    pub payload: Vec<PayloadPart>,
+    /// The execution context.
+    pub cwd: String,
+    pub session_id: String,
+    pub agent: String,
+    /// A form submission: the page origin.
+    pub site: Option<String>,
+    /// A form submission: hash of the field values the submission sends.
+    pub fields_hash: Option<String>,
+    /// Code-written notes for the dashboard (why a delete needs the
+    /// operator). Part of the hash, like everything shown.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+impl ActionIdentity {
+    /// The canonical JSON text the action hash is computed over.
+    pub fn canonical_json(&self) -> String {
+        let v = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        canonical(&v)
+    }
+
+    /// One code-written phrase for the action, for WhatsApp and the
+    /// interpreter: the kind and counts only, never a recipient, a subject,
+    /// a body or command text.
+    pub fn what(&self) -> String {
+        let n = self.destinations.len();
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { format!("{n} {many}") };
+        match self.kind {
+            ActionKind::EmailSend => format!("send an email to {}", plural(n, "1 recipient", "recipients")),
+            ActionKind::MailBulk => {
+                let count = self.notes.iter().find_map(|l| l.strip_prefix("messages: ")).unwrap_or("many");
+                format!("move or delete {count} mail messages at once")
+            }
+            ActionKind::CalendarInvite => format!("invite {} to a calendar event", plural(n, "1 person", "people")),
+            ActionKind::FormSubmit => match &self.site {
+                Some(site) => format!("submit a form on {site}"),
+                None => "submit a web form".to_string(),
+            },
+            ActionKind::GitPush => "run git push".to_string(),
+            ActionKind::Delete => "delete files outside its working folder".to_string(),
+        }
+    }
+}
+
+/// The action hash (ADR-040 §2).
+pub fn action_hash(id: &ActionIdentity) -> String {
+    sha256_hex(format!("nucleus approval action v1\n{}", id.canonical_json()).as_bytes())
+}
+
+/// The manifest hash of a delete (ADR-041 §1.5): over the sorted lines.
+pub fn manifest_hash(lines: &[String]) -> String {
+    let mut sorted: Vec<&str> = lines.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sha256_hex(format!("nucleus approval manifest v1\n{}", sorted.join("\n")).as_bytes())
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// JSON text with object keys sorted at every level and no insignificant
+/// whitespace, whatever map order serde_json was built with.
+pub fn canonical(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical(&m[*k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id() -> ActionIdentity {
+        ActionIdentity {
+            kind: ActionKind::EmailSend,
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "sendmail -t < mail.txt", "b": 1, "a": [2, {"z": 1, "y": 2}]}),
+            destinations: vec!["someone@example.invalid".into()],
+            payload: vec![PayloadPart::of("mail.txt", b"hello")],
+            cwd: "/w".into(),
+            session_id: "s".into(),
+            agent: "main".into(),
+            site: None,
+            fields_hash: None,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_at_every_level() {
+        let v = serde_json::json!({"b": 1, "a": {"d": [1, {"f": 1, "e": 2}], "c": "x"}});
+        assert_eq!(canonical(&v), r#"{"a":{"c":"x","d":[1,{"e":2,"f":1}]},"b":1}"#);
+    }
+
+    #[test]
+    fn every_field_changes_the_hash() {
+        let base = action_hash(&id());
+        assert_eq!(base, action_hash(&id()), "stable");
+        let mut x = id();
+        x.payload[0] = PayloadPart::of("mail.txt", b"hello!");
+        assert_ne!(base, action_hash(&x), "payload bytes");
+        let mut x = id();
+        x.destinations.push("other@example.invalid".into());
+        assert_ne!(base, action_hash(&x), "destinations");
+        let mut x = id();
+        x.session_id = "t".into();
+        assert_ne!(base, action_hash(&x), "session");
+        let mut x = id();
+        x.cwd = "/v".into();
+        assert_ne!(base, action_hash(&x), "cwd");
+        let mut x = id();
+        x.agent = "tasks".into();
+        assert_ne!(base, action_hash(&x), "agent");
+        let mut x = id();
+        x.site = Some("https://a.example.invalid".into());
+        assert_ne!(base, action_hash(&x), "site");
+    }
+
+    #[test]
+    fn manifest_hash_ignores_order_only() {
+        let a = manifest_hash(&["b".into(), "a".into()]);
+        assert_eq!(a, manifest_hash(&["a".into(), "b".into()]));
+        assert_ne!(a, manifest_hash(&["a".into(), "c".into()]));
+    }
+
+    #[test]
+    fn what_never_carries_destinations() {
+        let w = id().what();
+        assert_eq!(w, "send an email to 1 recipient");
+        assert!(!w.contains('@'));
+    }
+}

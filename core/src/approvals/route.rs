@@ -1,0 +1,221 @@
+//! Where requests and answers go (ADR-040 §4).
+//!
+//! - A background request gets a WhatsApp notice in the operator's DM at
+//!   once; a chat request gets one after `chat_whatsapp_after_minutes`
+//!   without an answer in its chat ([`tick`]). Notices are code-owned texts
+//!   (`[approvals.texts]`) queued through `outbound_queue` to the target
+//!   `dm` (target policy, secret filter), with the source `work:ask`: the
+//!   bot routes the operator's next DM message to the ADR-036 interpreter,
+//!   which reads approval answers (`crate::work::pipeline`).
+//! - A decision (or an expiry, or a revocation) is typed into the waiting
+//!   session as a code-written message ([`deliver`]): into its tmux pane,
+//!   after the ADR-021 idle gate, or through the bot's inbox for the
+//!   operator's WhatsApp DM chat session, whose window the turn engine owns.
+//!   The message only tells the session what happened; the hook decides
+//!   what runs, so a forged copy of it grants nothing.
+//! - Every open request is listed by [`needs_you`] for the ADR-046 view and
+//!   on the dashboard.
+
+use super::store::{self, Request};
+use crate::config::ApprovalsConfig;
+use anyhow::{bail, Result};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::path::Path;
+use std::time::Duration;
+
+/// Every message Nucleus types into a session about a request starts with
+/// this. The hooks never read such a message as an operator answer.
+pub const TYPED_PREFIX: &str = "[nucleus approvals]";
+
+/// The bot-queue source of approval notices: a question the operator
+/// answers in the DM (ADR-036 routing).
+pub const NOTICE_SOURCE: &str = "work:ask";
+
+/// The dashboard link of request `n`; empty without `NUCLEUS_PUBLIC_URL`.
+pub fn request_link(public_url: Option<&str>, n: i64) -> String {
+    match public_url.map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty()) {
+        Some(u) => format!("{u}/approvals?request={n}"),
+        None => String::new(),
+    }
+}
+
+fn fill(template: &str, vars: &[(&str, &str)]) -> String {
+    crate::work::one_line(&crate::work::fill_once(template, vars))
+}
+
+/// The WhatsApp notice of request `r`.
+pub fn notice_text(cfg: &ApprovalsConfig, public_url: Option<&str>, r: &Request) -> String {
+    let n = r.id.to_string();
+    let link = request_link(public_url, r.id);
+    match r.route() {
+        super::Route::Background => {
+            let m = cfg.background_expiry_minutes.to_string();
+            fill(&cfg.texts.notice_background, &[("n", &n), ("agent", &r.agent), ("what", &r.what), ("minutes", &m), ("link", &link)])
+        }
+        super::Route::Chat => {
+            let m = cfg.chat_whatsapp_after_minutes.to_string();
+            fill(&cfg.texts.notice_chat_waiting, &[("n", &n), ("agent", &r.agent), ("what", &r.what), ("minutes", &m), ("link", &link)])
+        }
+    }
+}
+
+/// Queue request `r`'s WhatsApp notice once (keyed by its number) and mark
+/// it queued.
+pub async fn notify_whatsapp(
+    workspace_root: &Path,
+    pool: &SqlitePool,
+    cfg: &ApprovalsConfig,
+    public_url: Option<&str>,
+    r: &Request,
+) -> Result<()> {
+    let wa = crate::whatsapp_queue::open(workspace_root).await?;
+    let body = notice_text(cfg, public_url, r);
+    crate::whatsapp_queue::enqueue_text_once(
+        &wa,
+        crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+        &body,
+        NOTICE_SOURCE,
+        &format!("approval:notice:{}", r.id),
+    )
+    .await?;
+    wa.close().await;
+    store::mark_whatsapp(pool, r.id).await
+}
+
+/// The code-written message typed into the session of request `r`.
+pub fn decision_message(cfg: &ApprovalsConfig, r: &Request) -> Option<String> {
+    let n = r.id;
+    let m = cfg.grant_minutes;
+    Some(match r.state.as_str() {
+        "granted" => format!(
+            "{TYPED_PREFIX} The operator approved request #{n}. Run exactly the same action again now, unchanged: it is \
+             allowed once within {m} minutes. Any change makes it a new request."
+        ),
+        "denied" => format!(
+            "{TYPED_PREFIX} The operator denied request #{n}. Do not run that action. Stop, or choose another path, and \
+             say what you did instead."
+        ),
+        "expired" => format!(
+            "{TYPED_PREFIX} Request #{n} expired without an answer from the operator. Do not run that action; report \
+             that this step needs the operator's approval."
+        ),
+        "revoked" => format!(
+            "{TYPED_PREFIX} Request #{n} was cancelled because Nucleus's authorization state was reset. If the action \
+             is still needed, run it once more to ask again."
+        ),
+        _ => return None,
+    })
+}
+
+/// Type request `r`'s decision message into its session.
+pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &ApprovalsConfig, r: &Request) -> Result<()> {
+    let Some(text) = decision_message(cfg, r) else {
+        return store::mark_notified(pool, r.id, Some("no message for this state")).await;
+    };
+    let result = match r.delivery() {
+        super::Delivery::Pane(pane) => type_into_pane(&pane, &text).await,
+        super::Delivery::WhatsappDm => {
+            let wa = crate::whatsapp_queue::open(workspace_root).await?;
+            let res = crate::whatsapp_queue::enqueue_inbox(
+                &wa,
+                crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+                "nucleus-approvals",
+                &text,
+                "approvals",
+                Some(&format!("approval:decision:{}:{}", r.id, r.state)),
+            )
+            .await
+            .map(|_| ());
+            wa.close().await;
+            res
+        }
+        super::Delivery::None => Err(anyhow::anyhow!("the session has no place Nucleus can type into")),
+    };
+    match result {
+        Ok(()) => store::mark_notified(pool, r.id, None).await,
+        Err(e) => store::mark_notified(pool, r.id, Some(&format!("{e:#}"))).await,
+    }
+}
+
+async fn type_into_pane(pane: &str, text: &str) -> Result<()> {
+    let exists = tokio::process::Command::new("tmux")
+        .args(["display-message", "-p", "-t", pane, "#{pane_id}"])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !exists {
+        bail!("the session's tmux pane {pane} is gone");
+    }
+    crate::agent_msg::wait_for_idle(pane, Duration::from_secs(30)).await?;
+    crate::claude_session::type_and_submit_verified(pane, text, None).await.map(|_| ())
+}
+
+/// What one tick did.
+#[derive(Debug, Default)]
+pub struct TickReport {
+    pub notices: Vec<i64>,
+    pub delivered: Vec<i64>,
+    pub errors: Vec<String>,
+}
+
+/// Close expired requests and grants, queue due WhatsApp notices, type due
+/// decision messages. Run by `nucleus approvals tick` and at the start of
+/// every `nucleus work tick`.
+pub async fn tick(workspace_root: &Path, cfg: &ApprovalsConfig, public_url: Option<&str>) -> Result<TickReport> {
+    let mut r = TickReport::default();
+    if !workspace_root.join(super::APPROVALS_DB_PATH).exists() {
+        return Ok(r);
+    }
+    let ep = super::epoch::current(workspace_root)?;
+    let pool = store::open(workspace_root).await?;
+    store::close_due(&pool, &ep.token).await?;
+    for req in store::due_for_whatsapp(&pool, &ep.token, cfg).await? {
+        match notify_whatsapp(workspace_root, &pool, cfg, public_url, &req).await {
+            Ok(()) => r.notices.push(req.id),
+            Err(e) => r.errors.push(format!("#{} notice: {e:#}", req.id)),
+        }
+    }
+    for req in store::due_notifications(&pool).await? {
+        match deliver(workspace_root, &pool, cfg, &req).await {
+            Ok(()) => r.delivered.push(req.id),
+            Err(e) => r.errors.push(format!("#{} decision message: {e:#}", req.id)),
+        }
+    }
+    pool.close().await;
+    Ok(r)
+}
+
+/// One line of the ADR-046 view: code-built fields only.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export, rename = "ApprovalNeedsYouLine")]
+pub struct NeedsYouLine {
+    /// `approval`.
+    pub kind: String,
+    #[ts(type = "number")]
+    pub number: i64,
+    pub state: String,
+    /// One code-written line.
+    pub line: String,
+    /// The code-written recommendation.
+    pub recommendation: String,
+    /// The dashboard page where the operator acts on it.
+    pub link: String,
+}
+
+/// Every open request, as ADR-046 lines.
+pub async fn needs_you(pool: &SqlitePool, epoch: &str) -> Result<Vec<NeedsYouLine>> {
+    Ok(store::open_requests(pool, epoch)
+        .await?
+        .into_iter()
+        .map(|r| NeedsYouLine {
+            kind: "approval".into(),
+            number: r.id,
+            state: r.state.clone(),
+            line: format!("Approval #{}: {} wants to {} ({}).", r.id, r.agent, r.what, r.route),
+            recommendation: format!("approve or deny #{}", r.id),
+            link: format!("/approvals?request={}", r.id),
+        })
+        .collect())
+}
