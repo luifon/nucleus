@@ -34,7 +34,6 @@ pub fn router(state: Arc<ApprovalsState>) -> Router {
     Router::new()
         .route("/list", get(list))
         .route("/detail", get(detail))
-        .route("/needs-you", get(needs_you))
         .route("/decide", post(decide))
         .route("/rules", get(rules))
         .route("/rules/revoke", post(revoke_rule))
@@ -197,14 +196,6 @@ async fn detail(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap, Query(
         (request, events)
     };
     Ok(Json(ApprovalDetail { request, events, can_save_rule, redacted }))
-}
-
-async fn needs_you(State(s): State<Arc<ApprovalsState>>) -> Result<Json<Vec<route::NeedsYouLine>>, ApprovalsError> {
-    let Some(pool) = store::open_read_only(&s.workspace_root).await.map_err(ApprovalsError::other)? else {
-        return Ok(Json(vec![]));
-    };
-    let ep = epoch::current(&s.workspace_root).map_err(ApprovalsError::other)?;
-    Ok(Json(route::needs_you(&pool, &ep.token).await.map_err(ApprovalsError::other)?))
 }
 
 async fn decide(

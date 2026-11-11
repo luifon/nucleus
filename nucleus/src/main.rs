@@ -48,6 +48,8 @@ Operator tools:
   actions <sub>         Nucleus's own actions from its stores (list|check)
   engineers <sub>       per-repository engineers (list|add|resolve|show)
   agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
+  secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
+  broker <sub>          login broker (serve|status|unlock|lock|login)
 
 Updates (ADR-043):
   generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
@@ -127,6 +129,7 @@ async fn main() -> Result<()> {
             | "schema-versions"
             | "engineers"
             | "agents"
+            | "secrets"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -176,6 +179,8 @@ async fn main() -> Result<()> {
         "engineers" => nucleus_core::cmd::engineers::run(sub).await,
         "agents" => nucleus_core::cmd::agents::run(sub).await,
         "node" => nucleus_core::cmd::node::run(sub).await,
+        "secrets" => nucleus_core::cmd::secrets::run(sub).await,
+        "broker" => nucleus_core::cmd::broker::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

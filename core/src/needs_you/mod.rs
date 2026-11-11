@@ -17,9 +17,10 @@
 //! (ADR-040, ADR-041 delete escalations included), the knowledge
 //! suggestions, monthly agent reviews and automatic edits of the last 24
 //! hours (ADR-042); the reminders crate adds the failed reminder fires
-//! (ADR-006). The login steps (ADR-045) and job applications have their
-//! [`Pending`] variants and lines here already; until their stores exist
-//! they are [`NotBuilt`] and report nothing. A branch that builds one
+//! (ADR-006), and the ADR-045 login items come from the broker's status and
+//! the login client's record ([`sources::BrokerLogins`]). Job applications
+//! have their [`Pending`] variant and line here already; until their store
+//! exists they are [`NotBuilt`] and report nothing. A branch that builds one
 //! implements [`Source`] for its store and replaces the [`NotBuilt`] entry
 //! in [`core_sources`].
 
@@ -87,12 +88,16 @@ pub enum WorkStop {
     Blocked,
 }
 
-/// What an ADR-045 login needs.
+/// What an ADR-045 login needs. There is one broker per machine and no
+/// login request store, so these lines carry no number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginNeed {
-    /// The broker is locked and a consumer waits for it.
-    BrokerLocked,
-    /// A login step only the operator can do (2FA, CAPTCHA, phone approval).
+    /// The broker is locked and refused `refused` login requests while
+    /// locked since it started (its `status`).
+    BrokerLocked { refused: u64 },
+    /// The last `nucleus broker login` stopped at a step only the operator
+    /// can do (a one-time code, a CAPTCHA, a phone approval), and no login
+    /// succeeded since. The live view (ADR-045 §6) is not built.
     OperatorStep,
 }
 
@@ -130,7 +135,7 @@ pub enum Pending {
     /// ADR-040: an approval request; `delete` for an ADR-041 escalation.
     Approval { request: i64, delete: bool },
     /// ADR-045: a login that needs the operator.
-    Login { request: i64, need: LoginNeed },
+    Login { need: LoginNeed },
     /// ADR-036: plan version `version` waits for approval.
     WorkPlan { item: i64, version: i64 },
     /// ADR-036: held for `findings` hidden-content findings.
@@ -163,6 +168,8 @@ pub enum Pending {
 struct Written {
     kind: Kind,
     number: i64,
+    /// The line shows `#<number>` (false for items without an id).
+    numbered: bool,
     state: String,
     recommendation: String,
     route: String,
@@ -199,6 +206,7 @@ impl Pending {
         let w = |number: i64, state: String, recommendation: String, route: String| Written {
             kind: self.kind(),
             number,
+            numbered: true,
             state,
             recommendation,
             route,
@@ -210,18 +218,24 @@ impl Pending {
                 format!("approve or deny #{request}"),
                 format!("/approvals?request={request}"),
             ),
-            Pending::Login { request, need: LoginNeed::BrokerLocked } => w(
-                request,
-                "broker locked, a task waits".into(),
-                "unlock the broker".into(),
-                format!("/logins?request={request}"),
-            ),
-            Pending::Login { request, need: LoginNeed::OperatorStep } => w(
-                request,
-                "login step waits".into(),
-                format!("complete the login of #{request} in the live view"),
-                format!("/logins?request={request}"),
-            ),
+            Pending::Login { need: LoginNeed::BrokerLocked { refused } } => Written {
+                numbered: false,
+                ..w(
+                    1,
+                    format!("the login broker is locked and refused {}", plural(refused as i64, "login request", "login requests")),
+                    "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
+                    "/needs-you".into(),
+                )
+            },
+            Pending::Login { need: LoginNeed::OperatorStep } => Written {
+                numbered: false,
+                ..w(
+                    2,
+                    "a login stopped at a step only you can do".into(),
+                    "log in with tools/playwright-auth, then run the waiting task again".into(),
+                    "/needs-you".into(),
+                )
+            },
             Pending::WorkPlan { item, version } => w(
                 item,
                 format!("plan v{version} ready"),
@@ -306,7 +320,11 @@ impl Pending {
     /// The line's full text: `<kind> #<n> · <state> → <recommendation>`.
     pub fn text(&self) -> String {
         let w = self.written();
-        format!("{} #{} · {} → {}", w.kind.label(), w.number, w.state, w.recommendation)
+        if w.numbered {
+            format!("{} #{} · {} → {}", w.kind.label(), w.number, w.state, w.recommendation)
+        } else {
+            format!("{} · {} → {}", w.kind.label(), w.state, w.recommendation)
+        }
     }
 
     /// The dashboard line, without source text.
@@ -487,7 +505,7 @@ pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::
 pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
         Box::new(sources::ApprovalRequests { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(NotBuilt { name: "login steps" }),
+        Box::new(sources::BrokerLogins::for_workspace(workspace_root)),
         Box::new(sources::WorkItems { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
@@ -541,12 +559,12 @@ mod tests {
                 "approval #5 · delete escalation waits → approve or deny #5",
             ),
             (
-                Pending::Login { request: 2, need: LoginNeed::BrokerLocked },
-                "login #2 · broker locked, a task waits → unlock the broker",
+                Pending::Login { need: LoginNeed::BrokerLocked { refused: 2 } },
+                "login · the login broker is locked and refused 2 login requests → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
             ),
             (
-                Pending::Login { request: 3, need: LoginNeed::OperatorStep },
-                "login #3 · login step waits → complete the login of #3 in the live view",
+                Pending::Login { need: LoginNeed::OperatorStep },
+                "login · a login stopped at a step only you can do → log in with tools/playwright-auth, then run the waiting task again",
             ),
             (
                 Pending::WorkPlan { item: 12, version: 2 },
@@ -629,7 +647,9 @@ mod tests {
             assert_eq!(p.text(), want);
             let line = p.line();
             assert!(line.route.starts_with('/'), "{}", line.route);
-            assert!(line.route.ends_with(&line.number.to_string()), "{}", line.route);
+            if line.text.contains(&format!("#{}", line.number)) {
+                assert!(line.route.ends_with(&line.number.to_string()), "{}", line.route);
+            }
         }
     }
 

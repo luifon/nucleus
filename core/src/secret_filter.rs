@@ -123,6 +123,31 @@ fn entropy(chars: &[char]) -> f64 {
     }).sum()
 }
 
+/// Byte ranges in `text` of the credential-shaped tokens [`CredentialRules::redact`]
+/// would redact, with their kinds: the whole match, or the value part of a
+/// labeled match. Shapes are matched on the original text, so ranges of
+/// different shapes may overlap; the caller decides how to merge them. The
+/// credential cleanup scan (ADR-045 §5) uses these to locate values without
+/// changing the text.
+pub fn credential_spans(text: &str) -> Vec<(&'static str, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    for shape in shapes() {
+        for c in shape.re.captures_iter(text) {
+            match shape.part {
+                Part::Whole => out.push((shape.kind, c.get(0).unwrap().range())),
+                Part::Value => out.push((shape.kind, c.get(2).unwrap().range())),
+                Part::RandomValue => {
+                    let v = c.get(2).unwrap();
+                    if looks_random(v.as_str()) {
+                        out.push((shape.kind, v.range()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Result of [`CredentialRules::redact`].
 pub struct Redacted {
     pub text: String,
@@ -137,6 +162,12 @@ pub struct CredentialRules {
 }
 
 const BENIGN: &[&str] = &["info", "debug", "warn", "error", "trace", "true", "false", "claude"];
+
+/// A `.env` key that names a credential (the rule [`CredentialRules`]
+/// uses).
+pub fn is_credential_key(key: &str) -> bool {
+    credential_key(key)
+}
 
 fn credential_key(key: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -174,6 +205,18 @@ impl CredentialRules {
         }
         values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         CredentialRules { values }
+    }
+
+    /// Rules from values already chosen (longest first is restored).
+    pub fn from_values(mut values: Vec<String>) -> Self {
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        CredentialRules { values }
+    }
+
+    /// The `.env` credential values, longest first. The credential cleanup
+    /// scan searches them in its sources; nothing prints them.
+    pub fn values(&self) -> &[String] {
+        &self.values
     }
 
     /// Rules from `<workspace>/.env` (none when it is missing).

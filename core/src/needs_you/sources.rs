@@ -153,6 +153,78 @@ impl Source for ApprovalRequests {
     }
 }
 
+/// How the login source reads the broker's state (ADR-045 `status`).
+#[async_trait::async_trait]
+pub trait BrokerStatus: Send + Sync {
+    /// `None`: no broker on this machine.
+    async fn status(&self) -> Result<Option<crate::broker::protocol::BrokerState>>;
+}
+
+/// The broker behind its socket, after the client's owner check
+/// ([`crate::broker::client::broker_uid`]): a socket another user put there
+/// is not asked. No socket: no broker.
+pub struct SocketStatus {
+    pub socket: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl BrokerStatus for SocketStatus {
+    async fn status(&self) -> Result<Option<crate::broker::protocol::BrokerState>> {
+        use crate::broker::{client, protocol::OutRequest};
+        if !self.socket.exists() {
+            return Ok(None);
+        }
+        let uid = client::broker_uid(&self.socket)?;
+        let r = client::request_to_broker(&self.socket, uid, &OutRequest::Status).await?;
+        match (r.ok, r.state) {
+            (true, Some(s)) => Ok(Some(s)),
+            _ => anyhow::bail!("the broker refused the status request: {}", r.error.unwrap_or_default()),
+        }
+    }
+}
+
+/// ADR-045 logins that need the operator: a locked broker that refused
+/// login requests while locked (its `status`), and a login that stopped at
+/// a step only the operator can do, recorded by `nucleus broker login`
+/// (chore state [`crate::cmd::broker::OPERATOR_STEP_KEY`]) until a login
+/// succeeds.
+pub struct BrokerLogins {
+    pub workspace_root: PathBuf,
+    pub broker: Box<dyn BrokerStatus>,
+}
+
+impl BrokerLogins {
+    /// The broker at its default socket.
+    pub fn for_workspace(workspace_root: &std::path::Path) -> Self {
+        BrokerLogins {
+            workspace_root: workspace_root.to_path_buf(),
+            broker: Box::new(SocketStatus { socket: PathBuf::from(crate::broker::client::DEFAULT_SOCKET) }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Source for BrokerLogins {
+    fn name(&self) -> &'static str {
+        "login steps"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        use crate::needs_you::LoginNeed;
+        let mut out = Vec::new();
+        if let Some(s) = self.broker.status().await? {
+            if !s.unlocked && s.refused_while_locked > 0 {
+                out.push(Entry::new(Pending::Login { need: LoginNeed::BrokerLocked { refused: s.refused_while_locked } }));
+            }
+        }
+        let step = crate::chore_state::watermark_read_only(&self.workspace_root, crate::cmd::broker::OPERATOR_STEP_KEY).await?;
+        if let Some(at) = step.filter(|v| !v.is_empty()) {
+            out.push(Entry::new(Pending::Login { need: LoginNeed::OperatorStep }).since(at));
+        }
+        Ok(out)
+    }
+}
+
 /// ADR-042 pending knowledge suggestions, with their rationale as source
 /// text (dashboard only).
 pub struct KnowledgeSuggestions {
@@ -509,6 +581,71 @@ mod connected_tests {
         // A marker that does not verify: the source is unreadable, not empty.
         std::fs::write(d.path().join(crate::approvals::epoch::EPOCH_PATH), "{\"epoch\":9}").unwrap();
         assert!(src.pending().await.is_err());
+    }
+
+    struct FixedBroker(Option<crate::broker::protocol::BrokerState>);
+
+    #[async_trait::async_trait]
+    impl BrokerStatus for FixedBroker {
+        async fn status(&self) -> Result<Option<crate::broker::protocol::BrokerState>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn broker_state(unlocked: bool, refused: u64) -> crate::broker::protocol::BrokerState {
+        crate::broker::protocol::BrokerState {
+            unlocked,
+            store_reachable: true,
+            refused_while_locked: refused,
+            failed_unlocks: 0,
+            unlock_blocked_secs: 0,
+        }
+    }
+
+    /// ADR-045 §4 and ADR-046: a locked broker that refused logins is
+    /// listed until it is unlocked; a login that stopped at the operator's
+    /// step is listed until a login succeeds. No broker, no record: nothing.
+    #[tokio::test]
+    async fn logins_that_need_the_operator_are_listed() {
+        use crate::needs_you::LoginNeed;
+        let d = ws();
+        let src = |state| BrokerLogins { workspace_root: d.path().to_path_buf(), broker: Box::new(FixedBroker(state)) };
+        assert!(src(None).pending().await.unwrap().is_empty());
+        assert!(src(Some(broker_state(false, 0))).pending().await.unwrap().is_empty(), "locked, nobody refused");
+        assert!(src(Some(broker_state(true, 4))).pending().await.unwrap().is_empty(), "unlocked again");
+        let p = src(Some(broker_state(false, 3))).pending().await.unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].pending, Pending::Login { need: LoginNeed::BrokerLocked { refused: 3 } });
+        assert!(!d.path().join(crate::chore_state::DB_PATH).exists(), "a read creates no store");
+
+        // The login client's record of an operator step, then a success.
+        let key = crate::cmd::broker::OPERATOR_STEP_KEY;
+        crate::chore_state::set_watermark(d.path(), key, "2026-11-11T10:00:00.000Z").await.unwrap();
+        let list = collect(&[Box::new(src(Some(broker_state(false, 1)))) as Box<dyn Source>], &CredentialRules::default()).await;
+        let texts: Vec<&str> = list.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "login · the login broker is locked and refused 1 login request → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
+                "login · a login stopped at a step only you can do → log in with tools/playwright-auth, then run the waiting task again",
+            ]
+        );
+        assert!(list.lines.iter().all(|l| l.kind == Kind::LoginStep));
+        assert_eq!(list.lines[1].since.as_deref(), Some("2026-11-11T10:00:00.000Z"));
+        crate::chore_state::set_watermark(d.path(), key, "").await.unwrap();
+        assert!(src(None).pending().await.unwrap().is_empty());
+    }
+
+    /// The production source asks no socket that is missing, and refuses a
+    /// socket that is not the broker's (here: a plain file the test owns).
+    #[tokio::test]
+    async fn the_socket_status_needs_the_brokers_own_socket() {
+        let d = ws();
+        let missing = SocketStatus { socket: d.path().join("none.sock") };
+        assert!(missing.status().await.unwrap().is_none());
+        let file = d.path().join("broker.sock");
+        std::fs::write(&file, "").unwrap();
+        assert!(SocketStatus { socket: file }.status().await.is_err());
     }
 
     fn area(name: &str) -> crate::agents::profiles::Profile {

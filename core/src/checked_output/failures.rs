@@ -147,7 +147,7 @@ fn tool_failures_in_range<R: std::io::Read + std::io::Seek>(
     from: u64,
     to: Option<u64>,
 ) -> std::io::Result<Vec<String>> {
-    use std::io::{BufRead, Read, SeekFrom};
+    use std::io::{BufRead, SeekFrom};
     let start = from.min(len);
     let end = to.unwrap_or(len).min(len).max(start);
     src.seek(SeekFrom::Start(start))?;

@@ -142,6 +142,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let usage_state = Arc::new(handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents));
     app = app.nest("/usage/api", handlers::usage::router(usage_state));
 
+    // ADR-045 broker unlock and live login view: behind the ADR-040 §6
+    // operator gate.
+    app = app.nest("/broker/api", handlers::broker::router(operator_gate.clone()));
+
     // Vault — filesystem mtime feed over the Obsidian vault.
     // Tilde-expand the configured vault_path since the config loader
     // doesn't do it for us today.

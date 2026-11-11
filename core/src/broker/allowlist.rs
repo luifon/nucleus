@@ -1,0 +1,364 @@
+//! The broker's allowlist (ADR-045 §3, ADR-028 §2).
+//!
+//! A TOML file the workspace user cannot edit: it must be owned by root or
+//! by the broker's own user and not writable by group or others, and so
+//! must its directory. It names:
+//!
+//! - `client_uids`: the users whose processes may log in through the broker
+//!   (the workspace user). They never unlock, lock or receive a value;
+//! - `operator_uid`: the separate OS user whose processes may unlock and
+//!   lock the broker (the operator's own account, not the workspace user, so
+//!   the master password is never typed into a client or a shell the
+//!   workspace user can write). It must not be a client uid;
+//! - `session_executables` (optional): more executables that count as an
+//!   agent session in a process ancestry, by basename (`codex`) or by
+//!   absolute directory (`/opt/agents/`), in addition to the built-in list
+//!   ([`super::peer::SessionExecutables`]);
+//! - `[[login]]` references: a vault item, its permitted HTTPS origins and
+//!   its login URL (on one of those origins). The caller names only the
+//!   reference;
+//! - `[[value]]` references: a vault item field, the OS user the consumer
+//!   runs as (`consumer_uid`, never a client uid or the operator uid, so no
+//!   process of the workspace user can receive the value), and the
+//!   executables (absolute, canonical paths) allowed to receive it.
+//!
+//! ```toml
+//! client_uids = [501]
+//! operator_uid = 502
+//!
+//! [[login]]
+//! reference = "jobsite-a"
+//! item = "00000000-0000-0000-0000-000000000000"
+//! origins = ["https://login.example.com", "https://www.example.com"]
+//! login_url = "https://login.example.com/signin"
+//!
+//! [[value]]
+//! reference = "backup-repository-key"
+//! item = "00000000-0000-0000-0000-000000000001"
+//! field = "password"
+//! consumer_uid = 0
+//! consumers = ["/usr/local/libexec/nucleus/backup"]
+//! ```
+
+use super::origin::HttpsOrigin;
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use url::Url;
+
+#[derive(Debug, Clone)]
+pub struct Allowlist {
+    pub client_uids: Vec<u32>,
+    pub operator_uid: u32,
+    pub session_executables: super::peer::SessionExecutables,
+    pub logins: Vec<LoginRef>,
+    pub values: Vec<ValueRef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginRef {
+    pub reference: String,
+    pub item: String,
+    pub origins: Vec<HttpsOrigin>,
+    pub login_url: Url,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValueRef {
+    pub reference: String,
+    pub item: String,
+    pub field: String,
+    /// The OS user every consumer of this reference runs as.
+    pub consumer_uid: u32,
+    pub consumers: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    client_uids: Vec<u32>,
+    operator_uid: u32,
+    #[serde(default)]
+    session_executables: Vec<String>,
+    #[serde(default)]
+    login: Vec<RawLogin>,
+    #[serde(default)]
+    value: Vec<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLogin {
+    reference: String,
+    item: String,
+    origins: Vec<String>,
+    login_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawValue {
+    reference: String,
+    item: String,
+    field: String,
+    consumer_uid: u32,
+    consumers: Vec<String>,
+}
+
+impl Allowlist {
+    /// Parse and validate the allowlist text.
+    pub fn parse(text: &str) -> Result<Self> {
+        let raw: RawFile = toml::from_str(text).context("the broker allowlist is not valid TOML")?;
+        if raw.client_uids.is_empty() {
+            bail!("client_uids is empty");
+        }
+        if raw.client_uids.contains(&raw.operator_uid) {
+            bail!("operator_uid is a client uid: the unlock must come from an OS user other than the workspace user");
+        }
+        let session_executables = super::peer::SessionExecutables::new(&raw.session_executables)?;
+        let mut names = BTreeSet::new();
+        let mut check_ref = |r: &str, item: &str| -> Result<()> {
+            if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+                bail!("reference {r:?}: use letters, digits, '-', '_' and '.'");
+            }
+            if item.trim().is_empty() {
+                bail!("reference {r}: item is empty");
+            }
+            if !names.insert(r.to_string()) {
+                bail!("reference {r} is listed twice");
+            }
+            Ok(())
+        };
+        let mut logins = Vec::new();
+        for l in raw.login {
+            check_ref(&l.reference, &l.item)?;
+            if l.origins.is_empty() {
+                bail!("login {}: origins is empty", l.reference);
+            }
+            let origins = l
+                .origins
+                .iter()
+                .map(|o| HttpsOrigin::parse(o).map_err(|e| anyhow::anyhow!("login {}: {e}", l.reference)))
+                .collect::<Result<Vec<_>>>()?;
+            let login_url = Url::parse(&l.login_url).with_context(|| format!("login {}: login_url", l.reference))?;
+            if !super::origin::permitted(&login_url, &origins) {
+                bail!("login {}: login_url is not an https URL on one of its origins", l.reference);
+            }
+            logins.push(LoginRef { reference: l.reference, item: l.item, origins, login_url });
+        }
+        let mut values = Vec::new();
+        for v in raw.value {
+            check_ref(&v.reference, &v.item)?;
+            if v.field.trim().is_empty() {
+                bail!("value {}: field is empty", v.reference);
+            }
+            if v.consumers.is_empty() {
+                bail!("value {}: consumers is empty", v.reference);
+            }
+            if raw.client_uids.contains(&v.consumer_uid) || v.consumer_uid == raw.operator_uid {
+                bail!(
+                    "value {}: consumer_uid {} is a client or the operator; a value goes only to a consumer that runs as another OS user",
+                    v.reference,
+                    v.consumer_uid
+                );
+            }
+            let consumers: Vec<PathBuf> = v.consumers.iter().map(PathBuf::from).collect();
+            if let Some(c) = consumers.iter().find(|c| !c.is_absolute()) {
+                bail!("value {}: consumer {} is not an absolute path", v.reference, c.display());
+            }
+            if let Some(c) = consumers
+                .iter()
+                .find(|c| c.components().any(|p| matches!(p, std::path::Component::ParentDir | std::path::Component::CurDir)))
+            {
+                bail!("value {}: consumer {} is not a canonical path", v.reference, c.display());
+            }
+            values.push(ValueRef { reference: v.reference, item: v.item, field: v.field, consumer_uid: v.consumer_uid, consumers });
+        }
+        Ok(Self { client_uids: raw.client_uids, operator_uid: raw.operator_uid, session_executables, logins, values })
+    }
+
+    /// Read the allowlist at `path`. The file and every directory above it
+    /// must be owned by one of `trusted_owners` (root and the broker's own
+    /// user) and not writable by group or others ([`check_protected_path`]).
+    pub fn load(path: &Path, trusted_owners: &[u32]) -> Result<Self> {
+        check_protected_path(path, trusted_owners)?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    pub fn login(&self, reference: &str) -> Option<&LoginRef> {
+        self.logins.iter().find(|l| l.reference == reference)
+    }
+
+    pub fn value(&self, reference: &str) -> Option<&ValueRef> {
+        self.values.iter().find(|v| v.reference == reference)
+    }
+}
+
+/// `path` is a regular file protected by [`check_protected`], and so is
+/// every directory above it up to `/`: owned by one of `owners` and not
+/// writable by group or others. A directory that others may write is
+/// accepted only with the sticky bit and a trusted owner (`/tmp`): there
+/// nobody but an entry's owner can rename or remove it. Otherwise a user who
+/// can write an ancestor (for example a `/usr/local` owned by the workspace
+/// user) could move the checked file aside and put another file at its path. The
+/// path must be canonical (no symbolic link in it, no `.` or `..`).
+pub fn check_protected_path(path: &Path, owners: &[u32]) -> Result<()> {
+    let canonical = std::fs::canonicalize(path).with_context(|| format!("reading {}", path.display()))?;
+    if canonical != path {
+        bail!("{} is not a canonical path (it resolves to {})", path.display(), canonical.display());
+    }
+    check_protected(path, owners, false)?;
+    match path.parent() {
+        Some(d) => check_protected_dirs(d, owners),
+        None => Ok(()),
+    }
+}
+
+/// `dir` and every directory above it are owned by one of `owners` and not
+/// writable by group or others (sticky directories excepted, see
+/// [`check_protected_path`]). `dir` must be canonical.
+pub fn check_protected_dirs(dir: &Path, owners: &[u32]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut dir = Some(dir);
+    while let Some(d) = dir {
+        let meta = std::fs::symlink_metadata(d).with_context(|| format!("reading {}", d.display()))?;
+        if !meta.is_dir() {
+            bail!("{} is not a directory", d.display());
+        }
+        if !owners.contains(&meta.uid()) {
+            bail!("{} is owned by uid {}, not by a trusted owner", d.display(), meta.uid());
+        }
+        let sticky = meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !sticky {
+            bail!("{} is writable by group or others", d.display());
+        }
+        dir = d.parent();
+    }
+    Ok(())
+}
+
+/// `path` is not a symbolic link, is a file (or a directory when `dir`),
+/// is owned by one of `owners`, and is not writable by group or others.
+pub fn check_protected(path: &Path, owners: &[u32], dir: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("{} is a symbolic link", path.display());
+    }
+    if dir != meta.is_dir() || (!dir && !meta.is_file()) {
+        bail!("{} is not a {}", path.display(), if dir { "directory" } else { "regular file" });
+    }
+    if !owners.contains(&meta.uid()) {
+        bail!("{} is owned by uid {}, not by a trusted owner", path.display(), meta.uid());
+    }
+    if meta.mode() & 0o022 != 0 {
+        bail!("{} is writable by group or others", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OK: &str = r#"
+client_uids = [501]
+operator_uid = 502
+[[login]]
+reference = "site-a"
+item = "i1"
+origins = ["https://login.example.com", "https://www.example.com"]
+login_url = "https://login.example.com/signin"
+[[value]]
+reference = "backup-key"
+item = "i2"
+field = "password"
+consumer_uid = 0
+consumers = ["/usr/local/libexec/nucleus/backup"]
+"#;
+
+    #[test]
+    fn parses_and_validates() {
+        let a = Allowlist::parse(OK).unwrap();
+        assert_eq!(a.login("site-a").unwrap().origins.len(), 2);
+        assert!(a.value("backup-key").is_some());
+        assert!(a.login("backup-key").is_none());
+        for (bad, why) in [
+            (OK.replace("https://login.example.com/signin", "http://login.example.com/signin"), "http login url"),
+            (OK.replace("https://login.example.com/signin", "https://other.example.com/signin"), "login url off origin"),
+            (OK.replace("\"https://login.example.com\", ", "\"http://login.example.com\", "), "http origin"),
+            (OK.replace("/usr/local/libexec/nucleus/backup", "backup"), "relative consumer"),
+            (OK.replace("backup-key", "site-a"), "duplicate reference"),
+            (OK.replace("field = \"password\"", "field = \"password\"\nurl = \"x\""), "unknown field"),
+            (OK.replace("operator_uid = 502", "operator_uid = 501"), "operator is the workspace user"),
+            (OK.replace("consumer_uid = 0", "consumer_uid = 501"), "consumer runs as the workspace user"),
+            (OK.replace("consumer_uid = 0", "consumer_uid = 502"), "consumer runs as the operator"),
+            (OK.replace("consumer_uid = 0\n", ""), "consumer uid missing"),
+            (OK.replace("/usr/local/libexec/nucleus/backup", "/usr/local/libexec/../nucleus/backup"), "non-canonical consumer"),
+        ] {
+            assert!(Allowlist::parse(&bad).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn load_refuses_files_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let me = unsafe { libc::getuid() };
+        let owners = [0, me];
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = root.join("etc");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = dir.join("allowlist.toml");
+        std::fs::write(&p, OK).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Allowlist::load(&p, &owners).is_ok());
+        assert!(Allowlist::load(&p, &[0]).is_err(), "owner not trusted");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(Allowlist::load(&p, &owners).is_err(), "world-writable");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(Allowlist::load(&link, &owners).is_err(), "symlink");
+    }
+
+    /// Review L2: a directory above the file that others can write lets
+    /// them swap the file, so it is refused even when the file itself is
+    /// protected.
+    #[test]
+    fn load_refuses_a_writable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let me = unsafe { libc::getuid() };
+        let owners = [0, me];
+        let outer = root.join("usr-local");
+        let inner = outer.join("etc");
+        std::fs::create_dir_all(&inner).unwrap();
+        for d in [&root, &outer, &inner] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let p = inner.join("allowlist.toml");
+        std::fs::write(&p, OK).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Allowlist::load(&p, &owners).is_ok());
+        // Two levels up, writable by the group: refused.
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = Allowlist::load(&p, &owners).unwrap_err().to_string();
+        assert!(err.contains("usr-local") && err.contains("writable"), "{err}");
+        // Writable by others but sticky (like /tmp): accepted.
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(Allowlist::load(&p, &owners).is_ok());
+        // An ancestor owned by an untrusted user: refused (the file's owner
+        // is trusted but the directory's owner is checked too).
+        assert!(check_protected_path(&p, &[me]).is_err(), "/ is owned by root, not trusted here");
+        // A path through a symbolic link is not canonical.
+        let link = root.join("via-link");
+        std::os::unix::fs::symlink(&inner, &link).unwrap();
+        assert!(Allowlist::load(&link.join("allowlist.toml"), &owners).is_err());
+    }
+}

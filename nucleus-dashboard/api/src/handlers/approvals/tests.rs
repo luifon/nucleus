@@ -123,8 +123,6 @@ async fn reading_needs_no_confirmation_and_lists_open_requests() {
     assert_eq!(r.json["request"]["cwd"], "");
     let l = call(&app, "GET", "/list", None, None, "same-origin").await;
     assert_eq!((l.json["redacted"].clone(), l.json["requests"][0]["identity_json"].clone()), (serde_json::json!(true), serde_json::json!("")));
-    let r = call(&app, "GET", "/needs-you", None, None, "same-origin").await;
-    assert_eq!(r.json[0]["recommendation"], format!("approve or deny #{n}"));
 }
 
 #[tokio::test]

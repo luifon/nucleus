@@ -44,7 +44,7 @@ never includes it.
 | skill suggestion | `SkillSuggestions` (skill_learner.db, read-only) | status `pending` |
 | failed reminder fire | `FailedFires` (reminders.db) | the fire log shows the last occurrence failed (below), not cancelled, latest counted failure within 7 days |
 | approval request | `ApprovalRequests` (approvals.db, read-only; ADR-040) | pending in the current authorization epoch, not expired, row MAC verifies (`approvals::store::open_requests`); an ADR-041 delete escalation is marked as such. A marker that does not verify makes the source unreadable |
-| login step | not built (ADR-045) | — |
+| login step | `BrokerLogins` (ADR-045: the broker's `status` over its socket; chore state `broker:operator-step` written by `nucleus broker login`) | the broker is locked and refused logins while locked; the last login stopped at a step only the operator can do and none succeeded since. Both lines are unnumbered (`login · …`) |
 | knowledge suggestion | `KnowledgeSuggestions` (skill_learner.db, read-only; ADR-042) | status `pending`; the rationale is the dashboard-only source text |
 | agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
 | automatic edit | `AutoEdits` (skill_learner.db, read-only; ADR-042 §6) | applied in the last 24 hours (`AUTO_EDIT_HOURS`) and not reverted; the line names only the edit id, whether a skill or an agent's knowledge changed, and `nucleus skills revert <id>` |

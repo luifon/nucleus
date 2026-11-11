@@ -13,13 +13,12 @@
 //!   operator's WhatsApp DM chat session, whose window the turn engine owns.
 //!   The message only tells the session what happened; the hook decides
 //!   what runs, so a forged copy of it grants nothing.
-//! - Every open request is listed by [`needs_you`] for the ADR-046 view and
-//!   on the dashboard.
+//! - Every open request is listed in the ADR-046 view
+//!   (`needs_you::sources::ApprovalRequests`) and on the dashboard.
 
 use super::store::{self, Request};
 use crate::config::ApprovalsConfig;
 use anyhow::{bail, Result};
-use serde::Serialize;
 use sqlx::SqlitePool;
 use std::path::Path;
 use std::time::Duration;
@@ -228,39 +227,6 @@ pub async fn tick(workspace_root: &Path, cfg: &ApprovalsConfig, public_url: Opti
     }
     pool.close().await;
     Ok(r)
-}
-
-/// One line of the ADR-046 view: code-built fields only.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
-#[ts(export, rename = "ApprovalNeedsYouLine")]
-pub struct NeedsYouLine {
-    /// `approval`.
-    pub kind: String,
-    #[ts(type = "number")]
-    pub number: i64,
-    pub state: String,
-    /// One code-written line.
-    pub line: String,
-    /// The code-written recommendation.
-    pub recommendation: String,
-    /// The dashboard page where the operator acts on it.
-    pub link: String,
-}
-
-/// Every open request, as ADR-046 lines.
-pub async fn needs_you(pool: &SqlitePool, epoch: &str) -> Result<Vec<NeedsYouLine>> {
-    Ok(store::open_requests(pool, epoch)
-        .await?
-        .into_iter()
-        .map(|r| NeedsYouLine {
-            kind: "approval".into(),
-            number: r.id,
-            state: r.state.clone(),
-            line: format!("Approval #{}: {} wants to {} ({}).", r.id, r.agent, r.what, r.route),
-            recommendation: format!("approve or deny #{}", r.id),
-            link: format!("/approvals?request={}", r.id),
-        })
-        .collect())
 }
 
 /// What a session that ended its turn with "waiting for approval #N" is

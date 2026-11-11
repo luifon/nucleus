@@ -313,9 +313,11 @@ database, so ADR-043's snapshots never contain it.
   "waiting for approval #N" while that request is open or its decision
   message is due; they fail the step when the request expires or the
   decision cannot be typed.
-- **ADR-046**: `route::needs_you` builds one code-written line per open
-  request (`approve or deny #N`, link `/approvals?request=N`), served at
-  `GET /approvals/api/needs-you`. The ADR-046 view itself is not built.
+- **ADR-046**: open requests are listed in the "what needs you" view and
+  its daily message by `needs_you::sources::ApprovalRequests` (`approve or
+  deny #N`, link `/approvals?request=N`). The separate
+  `GET /approvals/api/needs-you` endpoint of the first build was removed at
+  the integration.
 
 ### Operator confirmation on the dashboard (ADR-040 §6, footnote 5)
 
@@ -453,8 +455,8 @@ Nothing was installed on any machine. To enable:
   request without an automation cannot become a rule. Rules are made from
   the dashboard, with `nucleus approvals allow N --save-rule`, or
   `nucleus approvals rules add reminder:<id> SITE`; not from WhatsApp.
-- **ADR-046's view and daily message** are not built; the request lines and
-  the endpoint exist.
+- **ADR-046's view and daily message** list open requests (built and
+  connected at the integration, 2026-11-11).
 - **ADR-043's restore** starts the new epoch through the shared marker
   (above). `nucleus rollback` with snapshots asks for the operator's
   approval as a delete request whose manifest names every database it may
