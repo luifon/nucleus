@@ -21,6 +21,7 @@
 // 4-Areas/Documents/ sub-folder is operator-directed via ADR-018.
 
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.js";
@@ -103,7 +104,7 @@ export function rewriteManifest(documentsDbPath: string, dir: string): void {
     summary: string | null;
     imported_path: string | null;
   }
-  const db = new DatabaseSync(documentsDbPath);
+  const db = openGatedDb(documentsDbPath);
   let rows: ManifestRow[];
   try {
     rows = db

@@ -21,6 +21,7 @@
 // forensics).
 
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -97,7 +98,7 @@ export class JobStore {
 
   constructor(opts: { dbPath: string }) {
     fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
-    this.db = new DatabaseSync(opts.dbPath);
+    this.db = openGatedDb(opts.dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
     this.db.exec(`

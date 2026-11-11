@@ -32,6 +32,7 @@
 // Tables are created by ChatSessionStore (db.ts); construct that first.
 
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import { createHash } from "node:crypto";
 import { fill } from "./texts.js";
 
@@ -195,7 +196,7 @@ export class TurnStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
   }
