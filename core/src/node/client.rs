@@ -247,6 +247,34 @@ impl NodeClient {
         .await
     }
 
+    /// The approval asks of the session's hook waiting for this control
+    /// plane (ADR-040 on ADR-047).
+    pub async fn approvals(&self, session: &str) -> Result<Vec<crate::approvals::remote::ListedAsk>> {
+        let v: Vec<crate::approvals::remote::ListedAsk> = self
+            .call_some(reqwest::Method::GET, &format!("/v1/sessions/{session}/approvals"), None, POLL_TIMEOUT)
+            .await?;
+        if v.len() > super::server::MAX_ASKS_PER_SESSION || v.iter().any(|a| !crate::approvals::remote::is_ask_id(&a.id)) {
+            bail!("node {} answered approval asks that are not well-formed", self.peer.name);
+        }
+        Ok(v)
+    }
+
+    /// Answer one approval ask of the session.
+    pub async fn answer(&self, session: &str, ask: &str, answer: &crate::approvals::remote::RemoteAnswer) -> Result<()> {
+        if !crate::approvals::remote::is_ask_id(ask) {
+            bail!("not an approval ask id");
+        }
+        let _: Option<serde_json::Value> = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{session}/approvals/{ask}"),
+                Some(serde_json::to_value(answer)?),
+                POLL_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn close(&self, session: &str) -> Result<()> {
         let _: Option<serde_json::Value> =
             self.call(reqwest::Method::DELETE, &format!("/v1/sessions/{session}"), None, Duration::from_secs(30)).await?;

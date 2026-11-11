@@ -17,6 +17,17 @@
 //! | `POST /v1/sessions/{id}/ask` | type a prompt and wait for the reply |
 //! | `GET /v1/sessions/{id}/transcript?offset=N` | transcript lines past `N` |
 //! | `DELETE /v1/sessions/{id}` | close the session |
+//! | `GET /v1/sessions/{id}/approvals` | approval asks of the session's hook, waiting for the control plane |
+//! | `POST /v1/sessions/{id}/approvals/{ask}` | the control plane's answer to one ask |
+//!
+//! **Approvals (ADR-040 on ADR-047).** The hook of a worker session asks
+//! the daemon on a local socket (`memory/node/approvals.sock`, see
+//! `crate::approvals::remote`). The daemon checks the asking process (its
+//! uid and process tree: a worker of a session it runs, for that task),
+//! holds the ask in memory while the hook waits, and hands it the answer the
+//! session's owner posts, after checking the answer's action hash against
+//! the ask. Nothing about approvals is written on the node; a restart drops
+//! every ask.
 //!
 //! A session belongs to the caller that started it; another caller gets 404.
 //! A session no caller has read for `[nodes] orphan_after_mins` is closed
@@ -44,6 +55,7 @@
 use super::identity::IdentityProvider;
 use super::sign::{self, NonceCache, Refusal};
 use super::{AskRequest, Asked, ErrorBody, SpawnWorker, Spawned, Submitted, TranscriptChunk, TypeText};
+use crate::approvals::remote::{self, HookAsk, ListedAsk, RemoteAnswer, RemoteAsk};
 use crate::config::{NodesConfig, Settings};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -330,6 +342,79 @@ pub struct NodeState {
     require_tailnet_peer: bool,
     /// Where `sessions.json` and `reconcile.jsonl` go.
     state_dir: PathBuf,
+    /// Approval asks of worker sessions, by ask id, while their hook waits
+    /// (memory only).
+    asks: std::sync::Mutex<HashMap<String, AskSlot>>,
+    /// Who is asking on the approvals socket.
+    askers: Arc<dyn AskerLookup>,
+}
+
+/// One approval ask a hook waits on.
+struct AskSlot {
+    session_id: String,
+    ask: RemoteAsk,
+    /// Taken when the answer is handed over.
+    tx: Option<tokio::sync::oneshot::Sender<RemoteAnswer>>,
+}
+
+/// Most asks one session may have waiting at once.
+pub const MAX_ASKS_PER_SESSION: usize = 4;
+
+/// The worker session a process on the approvals socket belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asker {
+    pub task_id: String,
+    pub session_id: String,
+}
+
+/// Identifies the process on the other end of the approvals socket.
+#[async_trait]
+pub trait AskerLookup: Send + Sync {
+    async fn asker(&self, uid: u32, pid: Option<i32>) -> Result<Asker>;
+}
+
+/// The live lookup: the peer's uid must be the daemon's, and its process
+/// tree a worker session this node runs (`NUCLEUS_NODE_WORKER` = this node,
+/// with its task and session).
+pub struct ProcTreeAskers {
+    pub node: String,
+}
+
+#[async_trait]
+impl AskerLookup for ProcTreeAskers {
+    async fn asker(&self, uid: u32, pid: Option<i32>) -> Result<Asker> {
+        if uid != super::signer::current_uid() {
+            bail!("uid {uid} is not the daemon's user");
+        }
+        let Some(pid) = pid.filter(|p| *p > 0) else { bail!("the asking process is unknown") };
+        let origin = tokio::task::spawn_blocking(move || crate::proc_tree::origin_of(pid)).await?;
+        asker_of(&origin, &self.node)
+    }
+}
+
+/// The worker session `origin` belongs to, if it is one this node runs.
+pub fn asker_of(origin: &crate::proc_tree::Origin, node: &str) -> Result<Asker> {
+    let crate::proc_tree::Origin::Nucleus(n) = origin else { bail!("the asking process is not in a worker session") };
+    if n.node.as_deref() != Some(node) {
+        bail!("the asking session is not a worker this node runs for a control plane");
+    }
+    let Some(task_id) = n.worker.clone().filter(|t| super::is_task_id(t)) else { bail!("the asking session names no task") };
+    let Some(session_id) = n.session_id.clone().filter(|s| super::is_session_id(s)) else {
+        bail!("the asking session's id is unknown")
+    };
+    Ok(Asker { task_id, session_id })
+}
+
+/// Removes an ask when its hook stops waiting.
+struct SlotGuard<'a> {
+    state: &'a NodeState,
+    id: String,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.state.asks.lock().unwrap().remove(&self.id);
+    }
 }
 
 /// How long a whois answer is reused.
@@ -356,6 +441,7 @@ impl NodeState {
         let skew = cfg.clock_skew_secs;
         let state_dir = workspace_root.join("memory/node");
         let max_conn = cfg.max_connections.max(1);
+        let node = cfg.name.clone();
         Arc::new(Self {
             cfg,
             workspace_root,
@@ -371,7 +457,70 @@ impl NodeState {
             in_flight: Arc::new(tokio::sync::Semaphore::new(max_conn)),
             require_tailnet_peer: true,
             state_dir,
+            asks: std::sync::Mutex::new(HashMap::new()),
+            askers: Arc::new(ProcTreeAskers { node }),
         })
+    }
+
+    /// Identify askers with `a` (tests: a fixed table).
+    #[cfg(test)]
+    pub(crate) fn with_askers(self: Arc<Self>, a: Arc<dyn AskerLookup>) -> Arc<Self> {
+        let mut s = Arc::try_unwrap(self).ok().expect("with_askers before the state is shared");
+        s.askers = a;
+        Arc::new(s)
+    }
+
+    /// Asks of session `sid` still waiting for an answer.
+    fn pending_asks(&self, sid: &str) -> u32 {
+        self.asks.lock().unwrap().values().filter(|a| a.session_id == sid && a.tx.is_some()).count() as u32
+    }
+
+    /// Drop the asks of a session that closed: their hooks are refused.
+    fn drop_asks(&self, sid: &str) {
+        self.asks.lock().unwrap().retain(|_, a| a.session_id != sid);
+    }
+
+    /// One ask of a worker session's hook: check that the session is one
+    /// this daemon runs for that task, hold the ask until the session's
+    /// owner answers or the hook's wait ends.
+    pub async fn handle_ask(&self, asker: &Asker, req: HookAsk) -> RemoteAnswer {
+        let mut ask = req.ask;
+        let known = self.sessions.lock().await.get(&asker.session_id).is_some_and(|e| e.task_id == asker.task_id);
+        if !known {
+            return RemoteAnswer::refused(
+                "Refused (ADR-040): this session is not one this node runs for a control plane; the action was not run.",
+            );
+        }
+        if let RemoteAsk::Action { identity, .. } = &mut ask {
+            if identity.session_id != asker.session_id {
+                return RemoteAnswer::refused("Refused (ADR-040): the request names another session; the action was not run.");
+            }
+            identity.notes.push(remote::node_note(&self.cfg.name));
+        }
+        let Ok(id) = crate::approvals::random_hex(16) else {
+            return RemoteAnswer::refused("Refused (ADR-040): no random source; the action was not run.");
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut asks = self.asks.lock().unwrap();
+            if asks.values().filter(|a| a.session_id == asker.session_id).count() >= MAX_ASKS_PER_SESSION {
+                return RemoteAnswer::refused(
+                    "Refused (ADR-040): too many approval requests of this session are waiting; the action was not run.",
+                );
+            }
+            asks.insert(id.clone(), AskSlot { session_id: asker.session_id.clone(), ask, tx: Some(tx) });
+        }
+        tracing::info!(task = %asker.task_id, session = %asker.session_id, ask = %id, "node: approval ask waits for the control plane");
+        let _guard = SlotGuard { state: self, id };
+        let wait = Duration::from_secs(req.wait_secs.max(1)).min(remote::MAX_WAIT);
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(a)) => a,
+            _ => RemoteAnswer::refused(
+                "This action needs the operator's approval (ADR-040). The control plane did not take this node's request \
+                 in time, so the action was not run and no request is waiting. Report that this step needs the \
+                 operator's approval.",
+            ),
+        }
     }
 
     /// Accept connections from any address (tests on 127.0.0.1 only).
@@ -385,6 +534,12 @@ impl NodeState {
     #[cfg(test)]
     pub(crate) async fn session_count(&self) -> u32 {
         self.sessions.lock().await.len() as u32
+    }
+
+    /// `(session id, task id, transcript)` of every live session.
+    #[cfg(test)]
+    pub(crate) async fn sessions_for_tests(&self) -> Vec<(String, String, PathBuf)> {
+        self.sessions.lock().await.iter().map(|(k, e)| (k.clone(), e.task_id.clone(), e.transcript.clone())).collect()
     }
 
     /// Daemon sessions, starts in progress and this machine's own running
@@ -557,6 +712,7 @@ impl NodeState {
         };
         for (id, e) in &stale {
             tracing::warn!(session = %id, owner = %e.owner, "node: closing a session no caller read");
+            self.drop_asks(id);
             if let Some(s) = e.session.lock().await.take() {
                 s.close().await;
             }
@@ -948,7 +1104,7 @@ async fn transcript(
 ) -> Response {
     // A session ended at the daemon's start: its worker learns it at once.
     if state.ended.lock().unwrap().get(&id).is_some_and(|o| *o == caller) {
-        return Json(TranscriptChunk { chunk: String::new(), end: q.offset, replaced: false, alive: false })
+        return Json(TranscriptChunk { chunk: String::new(), end: q.offset, replaced: false, alive: false, pending_asks: 0 })
             .into_response();
     }
     let e = match entry_for(&state, &caller, &id).await {
@@ -967,6 +1123,7 @@ async fn transcript(
     match read_chunk(&e.transcript, q.offset, ino, MAX_CHUNK_BYTES).await {
         Ok(mut c) => {
             c.alive = alive;
+            c.pending_asks = state.pending_asks(&id);
             Json(c).into_response()
         }
         Err(x) => internal(x),
@@ -989,6 +1146,7 @@ async fn close(
         return r;
     }
     let e = state.sessions.lock().await.remove(&id);
+    state.drop_asks(&id);
     if let Some(e) = e {
         if let Some(s) = e.session.lock().await.take() {
             s.close().await;
@@ -997,6 +1155,145 @@ async fn close(
         state.save_records().await;
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The approval asks of the caller's session that wait for an answer.
+async fn list_asks(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    if let Err(r) = entry_for(&state, &caller, &id).await {
+        return r;
+    }
+    let mut out: Vec<ListedAsk> = state
+        .asks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, a)| a.session_id == id && a.tx.is_some())
+        .map(|(k, a)| ListedAsk { id: k.clone(), ask: a.ask.clone() })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Json(out).into_response()
+}
+
+/// The control plane's answer to one ask of the caller's session, bound to
+/// the ask's action hash (and manifest hash).
+async fn answer_ask(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath((id, ask_id)): AxPath<(String, String)>,
+    Json(ans): Json<RemoteAnswer>,
+) -> Response {
+    if let Err(r) = entry_for(&state, &caller, &id).await {
+        return r;
+    }
+    if !matches!(ans.outcome.as_str(), "granted" | "pending" | "refused") {
+        return err(StatusCode::BAD_REQUEST, "unknown outcome");
+    }
+    if ans.message.len() > 16 * 1024 {
+        return err(StatusCode::BAD_REQUEST, "message too long");
+    }
+    let tx = {
+        let mut asks = state.asks.lock().unwrap();
+        let Some(slot) = asks.get_mut(&ask_id).filter(|a| a.session_id == id) else {
+            return err(StatusCode::GONE, "no such approval request (its hook stopped waiting)");
+        };
+        let (ah, mh) = remote::ask_hashes(&slot.ask);
+        if ah.is_some() && (ans.action_hash != ah || ans.manifest_hash != mh) {
+            tracing::warn!(session = %id, ask = %ask_id, "node: refused an approval answer for another action");
+            return err(StatusCode::CONFLICT, "the answer is for another action");
+        }
+        let Some(tx) = slot.tx.take() else { return err(StatusCode::GONE, "the request was already answered") };
+        tx
+    };
+    tracing::info!(session = %id, ask = %ask_id, outcome = %ans.outcome, request = ?ans.request, "node: approval answer handed to the hook");
+    let _ = tx.send(ans);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Bind the approvals socket: its folder 0700, the socket 0600; a stale
+/// socket is replaced, anything else refused.
+pub fn bind_asks(path: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() {
+            bail!("{} exists and is not a socket", path.display());
+        }
+        std::fs::remove_file(path)?;
+    }
+    let l = tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+
+/// Serve the approvals socket: one ask per connection. The connections are
+/// owned by this future: when it stops (the daemon stops), every waiting
+/// hook's connection closes and its action is refused.
+pub async fn serve_asks(state: Arc<NodeState>, listener: tokio::net::UnixListener) {
+    let limit = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((s, _)) = accepted else {
+                    tracing::error!("node: accepting on the approvals socket failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let Ok(permit) = limit.clone().acquire_owned().await else { return };
+                let state = state.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    one_ask(&state, s).await;
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+}
+
+async fn one_ask(state: &NodeState, s: tokio::net::UnixStream) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (uid, pid) = match s.peer_cred() {
+        Ok(c) => (c.uid(), c.pid()),
+        Err(e) => {
+            tracing::warn!(err = %e, "node: an approval ask without peer credentials; refused");
+            return;
+        }
+    };
+    let (r, mut w) = s.into_split();
+    let mut reader = tokio::io::BufReader::new(r.take(remote::MAX_ASK_BYTES as u64 + 1));
+    let answer = match state.askers.asker(uid, pid).await {
+        Err(e) => {
+            tracing::warn!(uid, pid = ?pid, err = %format!("{e:#}"), "node: refused an approval ask");
+            RemoteAnswer::refused("Refused (ADR-040): this process is not a worker session of this node; the action was not run.")
+        }
+        Ok(asker) => {
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
+            match read.ok().and_then(|r| r.ok()).and_then(|_| serde_json::from_str::<HookAsk>(line.trim()).ok()) {
+                None => RemoteAnswer::refused("Refused (ADR-040): the approval request could not be read; the action was not run."),
+                Some(req) => {
+                    // A hook that stops waiting (its connection closes)
+                    // drops its ask at once.
+                    let mut probe = [0u8; 1];
+                    tokio::select! {
+                        a = state.handle_ask(&asker, req) => a,
+                        _ = reader.read(&mut probe) => return,
+                    }
+                }
+            }
+        }
+    };
+    let mut out = serde_json::to_vec(&answer).unwrap_or_default();
+    out.push(b'\n');
+    let _ = w.write_all(&out).await;
 }
 
 async fn file_ino(p: &Path) -> Option<u64> {
@@ -1009,7 +1306,7 @@ async fn file_ino(p: &Path) -> Option<u64> {
 pub async fn read_chunk(path: &Path, offset: u64, ino: u64, cap: u64) -> Result<TranscriptChunk> {
     use std::os::unix::fs::MetadataExt;
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let none = |replaced| TranscriptChunk { chunk: String::new(), end: offset, replaced, alive: true };
+    let none = |replaced| TranscriptChunk { chunk: String::new(), end: offset, replaced, alive: true, pending_asks: 0 };
     let Ok(meta) = tokio::fs::metadata(path).await else { return Ok(none(false)) };
     let len = meta.len();
     if len < offset || (ino != 0 && meta.ino() != ino) {
@@ -1035,6 +1332,7 @@ pub async fn read_chunk(path: &Path, offset: u64, ino: u64, cap: u64) -> Result<
         end: offset + cut as u64,
         replaced: false,
         alive: true,
+        pending_asks: 0,
     })
 }
 
@@ -1049,6 +1347,8 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/sessions/{id}/ask", post(ask))
         .route("/v1/sessions/{id}/transcript", get(transcript))
         .route("/v1/sessions/{id}", axum::routing::delete(close))
+        .route("/v1/sessions/{id}/approvals", get(list_asks))
+        .route("/v1/sessions/{id}/approvals/{ask}", post(answer_ask))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -1091,6 +1391,11 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     state.reconcile().await;
+    // Approvals of the workers (ADR-040 on ADR-047): without the socket
+    // their actions that need the operator are refused, so a daemon that
+    // cannot bind it does not start.
+    let asks_path = remote::socket_path(&state.workspace_root);
+    let asks = tokio::spawn(serve_asks(state.clone(), bind_asks(&asks_path)?));
     let grace = Duration::from_secs(state.cfg.shutdown_grace_secs);
     let reaper = {
         let state = state.clone();
@@ -1119,6 +1424,8 @@ pub async fn serve(
         }
     };
     reaper.abort();
+    asks.abort();
+    let _ = std::fs::remove_file(&asks_path);
     state.close_all().await;
     r.context("node daemon server")
 }
@@ -1138,6 +1445,10 @@ pub(crate) mod tests {
         id: String,
         path: PathBuf,
         alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Scripted: a prompt is recorded and written as a user line only;
+        /// the test writes the session's turns itself.
+        quiet: Arc<std::sync::atomic::AtomicBool>,
+        typed: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -1156,7 +1467,11 @@ pub(crate) mod tests {
             let off = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
             let mid = uuid::Uuid::new_v4().to_string();
+            self.typed.lock().unwrap().push(text.to_string());
             writeln!(f, "{}", serde_json::json!({"type":"user","origin":{"kind":"human"},"message":{"content":text}}))?;
+            if self.quiet.load(Ordering::SeqCst) {
+                return Ok(off);
+            }
             writeln!(f, "{}", serde_json::json!({"type":"assistant","message":{"id":mid,"stop_reason":"end_turn","content":[{"type":"text","text":format!("echo: {text}")}]}}))?;
             writeln!(f, "{}", serde_json::json!({"type":"system","subtype":"turn_duration"}))?;
             Ok(off)
@@ -1191,6 +1506,10 @@ pub(crate) mod tests {
         pub strays: std::sync::Mutex<Vec<String>>,
         /// Answer a malformed session id and window (review L3).
         pub bad_ids: std::sync::atomic::AtomicBool,
+        /// Sessions are scripted by the test (see [`FakeSession`]).
+        pub quiet: Arc<std::sync::atomic::AtomicBool>,
+        /// Every prompt typed into a session of this host.
+        pub typed: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl FakeHost {
@@ -1209,7 +1528,13 @@ pub(crate) mod tests {
             } else {
                 uuid::Uuid::new_v4().to_string()
             };
-            Ok(Box::new(FakeSession { path: self.dir.join(format!("{}.jsonl", id.replace('/', "_"))), id, alive: self.alive.clone() }))
+            Ok(Box::new(FakeSession {
+                path: self.dir.join(format!("{}.jsonl", id.replace('/', "_"))),
+                id,
+                alive: self.alive.clone(),
+                quiet: self.quiet.clone(),
+                typed: self.typed.clone(),
+            }))
         }
         fn posture(&self, _: crate::tasks::WorkerProfile) -> String {
             FAKE_POSTURE.into()
@@ -1225,6 +1550,8 @@ pub(crate) mod tests {
                 id: rec.session_id.clone(),
                 path: rec.transcript_path.clone(),
                 alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                quiet: self.quiet.clone(),
+                typed: self.typed.clone(),
             }))
         }
         async fn end(&self, rec: &SessionRecord) {
@@ -1551,4 +1878,206 @@ pub(crate) mod tests {
         assert!(directives.iter().any(|l| l.starts_with("TimeoutStopSec=")));
         assert!(!directives.iter().any(|l| l.contains("target/release")), "the binary is installed read-only, not run from a checkout");
     }
+
+    // ── approvals (ADR-040 on ADR-047) ──────────────────────────────────
+
+    const TASK: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The asker the test says is on the socket.
+    struct SharedAsker(std::sync::Mutex<Option<Asker>>);
+
+    #[async_trait]
+    impl AskerLookup for SharedAsker {
+        async fn asker(&self, _: u32, _: Option<i32>) -> Result<Asker> {
+            self.0.lock().unwrap().clone().context("not a worker session")
+        }
+    }
+
+    pub fn push_identity(sid: &str) -> crate::approvals::ActionIdentity {
+        crate::approvals::ActionIdentity {
+            kind: crate::approvals::ActionKind::GitPush,
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "git push origin main"}),
+            destinations: vec!["url https://example.invalid/acme/widget.git".into()],
+            payload: vec![],
+            cwd: "/srv/work/widget".into(),
+            session_id: sid.into(),
+            agent: crate::tasks::TASKS_AGENT_LABEL.into(),
+            site: None,
+            fields_hash: None,
+            notes: vec![],
+            automation: None,
+        }
+    }
+
+    fn push_ask(sid: &str, wait_secs: u64) -> HookAsk {
+        HookAsk { ask: RemoteAsk::Action { identity: push_identity(sid), manifest: None, carried: None }, wait_secs }
+    }
+
+    async fn listed(c: &crate::node::client::NodeClient, sid: &str, n: usize) -> Vec<ListedAsk> {
+        for _ in 0..500 {
+            let l = c.approvals(sid).await.unwrap();
+            if l.len() >= n {
+                return l;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the asks did not arrive");
+    }
+
+    #[test]
+    fn askers_are_worker_sessions_this_node_runs() {
+        use crate::proc_tree::{NucleusSession, Origin};
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let n = |node: Option<&str>| {
+            Origin::Nucleus(NucleusSession {
+                pid: 5,
+                kind: "worker".into(),
+                agent: None,
+                scope: None,
+                worker: Some(TASK.into()),
+                session_id: Some(sid.into()),
+                automation: None,
+                node: node.map(str::to_string),
+            })
+        };
+        assert_eq!(asker_of(&n(Some("homelab")), "homelab").unwrap(), Asker { task_id: TASK.into(), session_id: sid.into() });
+        assert!(asker_of(&n(None), "homelab").is_err(), "a worker of this machine's own control plane");
+        assert!(asker_of(&n(Some("other")), "homelab").is_err());
+        assert!(asker_of(&Origin::Terminal, "homelab").is_err());
+        assert!(asker_of(&Origin::Detached, "homelab").is_err());
+        assert!(asker_of(&Origin::OperatorSession { session_id: Some(sid.into()) }, "homelab").is_err());
+    }
+
+    #[tokio::test]
+    async fn approval_asks_wait_in_memory_and_take_only_their_own_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, _host) = test_node(dir.path(), &signer, 4);
+        let addr = crate::node::client::tests::start(state.clone()).await;
+        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let s = c
+            .spawn_worker(&SpawnWorker { task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .await
+            .unwrap();
+        let sid = s.session_id.clone();
+        let asker = Asker { task_id: TASK.into(), session_id: sid.clone() };
+
+        // Not a session of this node, another task's, or an identity of
+        // another session: refused at once, nothing waits.
+        let stranger = Asker { task_id: TASK.into(), session_id: uuid::Uuid::new_v4().to_string() };
+        assert_eq!(state.handle_ask(&stranger, push_ask(&stranger.session_id, 20)).await.outcome, "refused");
+        let other_task = Asker { task_id: "f".repeat(32), session_id: sid.clone() };
+        assert_eq!(state.handle_ask(&other_task, push_ask(&sid, 20)).await.outcome, "refused");
+        assert_eq!(state.handle_ask(&asker, push_ask(&stranger.session_id, 20)).await.outcome, "refused");
+        assert!(c.approvals(&sid).await.unwrap().is_empty());
+
+        // A real ask waits: the transcript read counts it, the list shows it
+        // with the node's note.
+        let spawn_ask = |wait| {
+            let (st, a, req) = (state.clone(), asker.clone(), push_ask(&sid, wait));
+            tokio::spawn(async move { st.handle_ask(&a, req).await })
+        };
+        let waiting = spawn_ask(20);
+        let l = listed(&c, &sid, 1).await;
+        assert_eq!(l.len(), 1);
+        assert_eq!(c.transcript(&sid, 0).await.unwrap().pending_asks, 1);
+        let RemoteAsk::Action { identity, .. } = &l[0].ask else { panic!("not an action") };
+        assert_eq!(identity.notes.last().unwrap(), &remote::node_note("homelab"));
+        // An answer for another action is refused; the hook keeps waiting.
+        let mut answer = RemoteAnswer {
+            outcome: "granted".into(),
+            request: Some(1),
+            message: String::new(),
+            action_hash: Some("0".repeat(64)),
+            manifest_hash: None,
+        };
+        let e = c.answer(&sid, &l[0].id, &answer).await.unwrap_err();
+        assert!(format!("{e:#}").contains("409"), "{e:#}");
+        // The ask's own answer reaches the hook, once.
+        answer.action_hash = remote::ask_hashes(&l[0].ask).0;
+        c.answer(&sid, &l[0].id, &answer).await.unwrap();
+        assert_eq!(waiting.await.unwrap(), answer);
+        let e = c.answer(&sid, &l[0].id, &answer).await.unwrap_err();
+        assert!(format!("{e:#}").contains("410"), "{e:#}");
+        assert!(c.approvals(&sid).await.unwrap().is_empty());
+        assert_eq!(c.transcript(&sid, 0).await.unwrap().pending_asks, 0);
+
+        // Not answered in time: refused, and the ask is gone.
+        assert_eq!(state.handle_ask(&asker, push_ask(&sid, 1)).await.outcome, "refused");
+        assert!(c.approvals(&sid).await.unwrap().is_empty());
+
+        // At most MAX_ASKS_PER_SESSION wait; closing the session refuses them.
+        let held: Vec<_> = (0..MAX_ASKS_PER_SESSION).map(|_| spawn_ask(30)).collect();
+        listed(&c, &sid, MAX_ASKS_PER_SESSION).await;
+        assert_eq!(state.handle_ask(&asker, push_ask(&sid, 30)).await.outcome, "refused");
+        c.close(&sid).await.unwrap();
+        for h in held {
+            assert_eq!(h.await.unwrap().outcome, "refused");
+        }
+        // Nothing about approvals was written on the node.
+        assert!(!dir.path().join("memory/approvals.db").exists());
+    }
+
+    #[tokio::test]
+    async fn the_hook_reaches_the_daemon_on_its_socket_and_a_stop_refuses_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, _host) = test_node(dir.path(), &signer, 4);
+        let askers = Arc::new(SharedAsker(std::sync::Mutex::new(None)));
+        let state = state.with_askers(askers.clone());
+        let addr = crate::node::client::tests::start(state.clone()).await;
+        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let s = c
+            .spawn_worker(&SpawnWorker { task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .await
+            .unwrap();
+        let sid = s.session_id.clone();
+        let path = remote::socket_path(dir.path());
+        // The serve loop of the test daemon already bound it; bind again
+        // for a server this test controls.
+        let l = bind_asks(&path).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let server = tokio::spawn(serve_asks(state.clone(), l));
+        let ask = push_ask(&sid, 20).ask;
+
+        // A process that is not a worker session of this node is refused.
+        let r = remote::ask_at(&path, &ask, Duration::from_secs(5), false).await.unwrap();
+        assert_eq!(r.outcome, "refused");
+
+        // The session's hook waits until the control plane answers.
+        *askers.0.lock().unwrap() = Some(Asker { task_id: TASK.into(), session_id: sid.clone() });
+        let hook = {
+            let (p, a) = (path.clone(), ask.clone());
+            tokio::spawn(async move { remote::ask_at(&p, &a, Duration::from_secs(20), false).await })
+        };
+        let l = listed(&c, &sid, 1).await;
+        let answer = RemoteAnswer {
+            outcome: "pending".into(),
+            request: Some(7),
+            message: "Approval needed (ADR-040): request #7. End your turn now with exactly: waiting for approval #7".into(),
+            action_hash: remote::ask_hashes(&l[0].ask).0,
+            manifest_hash: None,
+        };
+        c.answer(&sid, &l[0].id, &answer).await.unwrap();
+        let got = hook.await.unwrap().unwrap();
+        assert_eq!(got.outcome(), crate::approvals::Outcome::Pending { request: 7, created: false });
+
+        // The daemon stops while a hook waits: the hook's action is refused
+        // and nothing of the ask remains.
+        let hook = {
+            let (p, a) = (path.clone(), ask.clone());
+            tokio::spawn(async move { remote::ask_at(&p, &a, Duration::from_secs(20), false).await })
+        };
+        listed(&c, &sid, 1).await;
+        server.abort();
+        let e = hook.await.unwrap().unwrap_err();
+        assert!(remote::unreachable_text(&e).contains("was not run"));
+        assert!(c.approvals(&sid).await.unwrap().is_empty());
+    }
+
 }

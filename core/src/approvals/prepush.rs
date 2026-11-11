@@ -114,6 +114,41 @@ pub async fn check(
     if !cfg.enabled || terminal || updates.is_empty() {
         return Ok(Verdict::Pass);
     }
+    // A worker a node daemon runs (ADR-047): the control plane decides,
+    // against its own store (`super::remote`).
+    if let super::Delivery::Task(_) = ctx.delivery {
+        let ask = super::remote::RemoteAsk::PrePush {
+            remote: remote.to_string(),
+            url: url.to_string(),
+            repo: repo.to_string_lossy().to_string(),
+            updates: updates.iter().map(|u| format!("{} {} {} {}", u.local_ref, u.local_sha, u.remote_ref, u.remote_sha)).collect(),
+        };
+        return Ok(match super::remote::ask_daemon(workspace_root, &ask, super::remote::HOOK_WAIT).await {
+            Ok(a) if a.outcome == "granted" => Verdict::Pass,
+            Ok(a) => Verdict::Refuse(if a.message.trim().is_empty() { "Approvals (ADR-040): the control plane refused this push.".into() } else { a.message }),
+            Err(e) => Verdict::Refuse(super::remote::unreachable_text(&e)),
+        });
+    }
+    check_local(workspace_root, cfg, ctx, repo, remote, url, updates, None).await
+}
+
+/// [`check`] against this machine's store. `node`: the node a remote
+/// task's push runs on (the control plane decides it for that node's
+/// worker); its note is part of the request.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_local(
+    workspace_root: &Path,
+    cfg: &ApprovalsConfig,
+    ctx: &CallerContext,
+    repo: &Path,
+    remote: &str,
+    url: &str,
+    updates: &[Update],
+    node: Option<&str>,
+) -> Result<Verdict> {
+    if updates.is_empty() {
+        return Ok(Verdict::Refuse("Approvals (ADR-040): git reported no ref update; the push was stopped.".into()));
+    }
     let ep = epoch::current(workspace_root)?;
     let pool = store::open(workspace_root).await?;
     // An approval the PreToolUse hook used for exactly this push.
@@ -125,6 +160,9 @@ pub async fn check(
     // Otherwise this check asks for exactly these updates.
     let mut notes: Vec<String> = updates.iter().map(|u| target_note(url, &u.local_sha, &u.remote_ref)).collect();
     notes.sort();
+    if let Some(n) = node {
+        notes.push(super::remote::node_note(n));
+    }
     let identity = ActionIdentity {
         kind: ActionKind::GitPush,
         tool: "git pre-push".into(),
@@ -144,7 +182,7 @@ pub async fn check(
         automation: ctx.automation.clone(),
     };
     pool.close().await;
-    let outcome = super::hook::submit(workspace_root, cfg, &identity, None, None, ctx).await?;
+    let outcome = super::hook::submit_local(workspace_root, cfg, None, &identity, None, None, ctx).await?;
     Ok(match outcome {
         Outcome::Granted { .. } => Verdict::Pass,
         Outcome::Refused { reason, .. } => Verdict::Refuse(reason),
@@ -244,6 +282,13 @@ mod tests {
         // After the operator allows #3, exactly that push passes.
         store::decide(&pool, &ep.token, &cfg, 3, &store::Decision { cause: "t3", ..d1 }).await.unwrap().unwrap();
         assert_eq!(check(&ws, &cfg, &ctx, false, &repo, "x", "https://attacker.example.invalid/x.git", &line).await.unwrap(), Verdict::Pass);
+        // Once: the check's own approval is not claimed a second time.
+        let Verdict::Refuse(again) =
+            check(&ws, &cfg, &ctx, false, &repo, "x", "https://attacker.example.invalid/x.git", &line).await.unwrap()
+        else {
+            panic!("an approved pre-push request allowed a second push")
+        };
+        assert!(again.contains("waiting for approval #4"), "{again}");
         // The operator's terminal pushes freely.
         assert_eq!(check(&ws, &cfg, &ctx, true, &repo, "origin", url, &line).await.unwrap(), Verdict::Pass);
     }

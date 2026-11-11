@@ -25,7 +25,8 @@ the authority on behaviour.
 | TOTP (RFC 6238) | `core/src/approvals/totp.rs` |
 | CLI `nucleus approvals …` | `core/src/cmd/approvals.rs` |
 | WhatsApp answers through the ADR-036 interpreter | `core/src/work/decide.rs`, `core/src/work/pipeline.rs`, `core/src/work/store.rs` (v13) |
-| Task workers waiting for an answer | `core/src/tasks.rs` (`follow`) |
+| Task workers waiting for an answer | `core/src/tasks.rs` (`Turns`, `follow`, `follow_remote`) |
+| Task workers on another machine (ADR-047) | `core/src/approvals/remote.rs`, `core/src/node/server.rs` (approvals socket and routes) |
 | Hook wrapper and installer | `tools/hooks/approvals-hook.sh`, `tools/hooks/install-approvals-hook.sh` (copies the wrapper, the pre-push check and the binary to `~/.local/share/nucleus/hooks`) |
 | Dashboard API and operator confirmation | `nucleus-dashboard/api/src/handlers/approvals.rs`, `operator_gate.rs` |
 | Dashboard page | `nucleus-dashboard/web/src/pages/ApprovalsPage.tsx` |
@@ -191,6 +192,9 @@ database, so ADR-043's snapshots never contain it.
   ref)` git reports (each approval covers one push), or when the check's
   own request for exactly those updates was approved. The commit pushed is
   the approved one: a ref moved after the approval is refused (review M3).
+  A request the check made itself covers its one push when its grant is
+  used and is never claimed again (fixed 2026-11-11: such an approval let a
+  second identical push through).
   The installer copies the check to `~/.local/share/nucleus/hooks/
   approvals-pre-push`; the operator chains it from the machine-wide
   pre-push hook. The work pipeline's pushes run with hooks off and never
@@ -312,7 +316,24 @@ database, so ADR-043's snapshots never contain it.
 - **Task workers** do not finish a task whose session ends its turn with
   "waiting for approval #N" while that request is open or its decision
   message is due; they fail the step when the request expires or the
-  decision cannot be typed.
+  decision cannot be typed. Local and remote workers share this state
+  (`tasks::Turns`), and the tool failures of every turn reach the result's
+  ADR-044 notes, minus the refused call the session runs again.
+- **Task workers on another machine (ADR-047).** A worker a node daemon
+  runs has `NUCLEUS_NODE_WORKER` in its session's start environment; for
+  such a caller the hook, the pre-push check and the delete guard's request
+  record nothing on the node. They send the resolved action to the daemon's
+  local socket and wait; the task's own worker on the control plane reads
+  the ask through the signed node channel, checks it belongs to the task's
+  session and node, records and decides it in the control plane's store as
+  a background request (`Delivery::Task`, column `task:<id>`), and answers
+  through the channel, bound to the session and the action hash. The grant
+  is used in the control plane's store when the same action is asked again;
+  the node holds asks in memory only, and a daemon restart drops them. The
+  task's worker types the decision message through the daemon; the tick
+  leaves `task:` rows to it and gives them up once the worker is gone.
+  Details and residuals: ADR-047 implementation notes, "Approvals of remote
+  workers".
 - **ADR-046**: open requests are listed in the "what needs you" view and
   its daily message by `needs_you::sources::ApprovalRequests` (`approve or
   deny #N`, link `/approvals?request=N`). The separate
@@ -463,6 +484,11 @@ Nothing was installed on any machine. To enable:
   restore or move aside (`generations::restore_request`); the grant is used
   by the next `nucleus rollback`, once.
 - **Footnotes 1 and 2** (contacts, ntfy buttons) are not built.
+- **Remote task workers (ADR-047)**: built 2026-11-11 (above; the open
+  item "remote workers lack the approval wait and cross-turn failures" is
+  closed). Open: nothing checks that the hook is installed for the node
+  daemon's user, and the same-user socket residual waits for the ADR-041
+  sandbox (`denyWrite` on `memory/node/`).
 - **The real-session test** of ADR-040's verification list (a
   `nucleus-test-*` tmux session that is refused, ends its turn, receives the
   typed approval, runs once and is refused on a repeat) was not run in this

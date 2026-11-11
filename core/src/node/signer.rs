@@ -162,6 +162,10 @@ pub enum Route {
     Submit(String),
     Transcript(String),
     Close(String),
+    /// The approval asks of the session (ADR-040 on ADR-047).
+    Approvals(String),
+    /// The answer to one approval ask of the session.
+    Answer(String),
 }
 
 /// Parse a method and path into a [`Route`]. Strict: the transcript query
@@ -176,9 +180,17 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
     }
     let rest = path.strip_prefix("/v1/sessions/")?;
     match method {
-        "POST" => rest.strip_suffix("/submit").and_then(sid).map(Route::Submit),
+        "POST" => {
+            if let Some((id, ask)) = rest.split_once("/approvals/") {
+                return crate::approvals::remote::is_ask_id(ask).then_some(()).and_then(|_| sid(id)).map(Route::Answer);
+            }
+            rest.strip_suffix("/submit").and_then(sid).map(Route::Submit)
+        }
         "DELETE" => sid(rest).map(Route::Close),
         "GET" => {
+            if let Some(id) = rest.strip_suffix("/approvals") {
+                return sid(id).map(Route::Approvals);
+            }
             let (id, q) = rest.split_once("/transcript?offset=")?;
             if q.is_empty() || q.len() > 20 || !q.chars().all(|c| c.is_ascii_digit()) {
                 return None;
@@ -251,7 +263,7 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
                 bail!("only task {task_id}'s own running worker may start its session");
             }
         }
-        Route::Submit(sid) | Route::Transcript(sid) | Route::Close(sid) => {
+        Route::Submit(sid) | Route::Transcript(sid) | Route::Close(sid) | Route::Approvals(sid) | Route::Answer(sid) => {
             if f.session_id.as_deref() != Some(sid.as_str()) {
                 bail!("session {sid} is not task {task_id}'s session");
             }
@@ -443,6 +455,30 @@ pub(crate) mod tests {
         assert_eq!(route("DELETE", "/v1/sessions/../x"), None);
         assert_eq!(route("PUT", "/v1/sessions"), None);
         assert_eq!(route("GET", "/v1/capabilities?x"), None);
+    }
+
+    /// ADR-040 on ADR-047: the approval routes of a session, for its own
+    /// worker only, with a well-formed ask id.
+    #[test]
+    fn approval_routes_are_the_own_workers() {
+        let ask = "ab".repeat(16);
+        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/approvals")), Some(Route::Approvals(SID.into())));
+        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/approvals/{ask}")), Some(Route::Answer(SID.into())));
+        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/approvals/../x")), None);
+        assert_eq!(route("POST", &format!("/v1/sessions/{SID}/approvals/{}", "AB".repeat(16))), None);
+        assert_eq!(route("GET", &format!("/v1/sessions/{SID}/approvals?x=1")), None);
+        assert_eq!(route("DELETE", &format!("/v1/sessions/{SID}/approvals/{ask}")), None);
+        let f = running(4242);
+        let list = req("GET", &format!("/v1/sessions/{SID}/approvals"), "", Some(TASK));
+        assert!(decide(&Route::Approvals(SID.into()), &list, 4242, Some(&f)).is_ok());
+        assert!(decide(&Route::Approvals(SID.into()), &list, 999, Some(&f)).is_err(), "another process");
+        let answer = req("POST", &format!("/v1/sessions/{SID}/approvals/{ask}"), "{}", Some(TASK));
+        assert!(decide(&Route::Answer(SID.into()), &answer, 4242, Some(&f)).is_ok());
+        assert!(decide(&Route::Answer(SID.into()), &answer, 999, Some(&f)).is_err(), "another process");
+        let done = TaskFacts { status: "done".into(), ..f.clone() };
+        assert!(decide(&Route::Answer(SID.into()), &answer, 4242, Some(&done)).is_err(), "a finished task");
+        let other_sid = "99999999-2222-3333-4444-555555555555";
+        assert!(decide(&Route::Answer(other_sid.into()), &answer, 4242, Some(&f)).is_err(), "another task's session");
     }
 
     /// Review M1: a session that is not the task's own worker cannot get a

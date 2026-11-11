@@ -45,6 +45,7 @@ pub mod hook;
 pub mod identity;
 pub mod resolve;
 pub mod prepush;
+pub mod remote;
 pub mod route;
 pub mod seal;
 pub mod shell;
@@ -114,6 +115,11 @@ pub enum Delivery {
     /// The operator's WhatsApp DM chat session: through the bot's inbox
     /// (the turn engine owns that window, ADR-033).
     WhatsappDm,
+    /// A worker session a node daemon runs for task `<id>` (ADR-047): the
+    /// task's own worker on the control plane types the message through the
+    /// daemon's signed channel ([`remote`]). On the node, the hook of such a
+    /// session sends its requests to the daemon instead of a store.
+    Task(String),
     /// Nowhere Nucleus can type into (an interactive session outside tmux).
     None,
 }
@@ -124,6 +130,7 @@ impl Delivery {
             Delivery::Pane(p, None) => Some(format!("pane:{p}")),
             Delivery::Pane(p, Some(sock)) => Some(format!("pane:{p}|{sock}")),
             Delivery::WhatsappDm => Some("whatsapp-dm".into()),
+            Delivery::Task(id) => Some(format!("task:{id}")),
             Delivery::None => None,
         }
     }
@@ -131,6 +138,7 @@ impl Delivery {
     pub fn from_column(s: Option<&str>) -> Delivery {
         match s {
             Some("whatsapp-dm") => Delivery::WhatsappDm,
+            Some(t) if t.strip_prefix("task:").is_some_and(crate::node::is_task_id) => Delivery::Task(t[5..].to_string()),
             Some(p) => match p.strip_prefix("pane:") {
                 Some(p) if !p.is_empty() => match p.split_once('|') {
                     Some((pane, sock)) => Delivery::Pane(pane.to_string(), Some(sock.to_string()).filter(|s| !s.is_empty())),

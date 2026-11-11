@@ -143,6 +143,15 @@ impl CallerContext {
             _ => None,
         };
         ctx.terminal = matches!(origin, crate::proc_tree::Origin::Terminal);
+        // A worker a node daemon runs for a control plane (ADR-047): its
+        // requests and their answers go through the daemon (`remote`).
+        if let crate::proc_tree::Origin::Nucleus(n) = &origin {
+            if let (Some(_), Some(task)) = (&n.node, &n.worker) {
+                ctx.delivery = Delivery::Task(task.clone());
+                ctx.route = Route::Background;
+                ctx.operator = false;
+            }
+        }
         Ok(ctx)
     }
 
@@ -203,6 +212,10 @@ impl HookSettings {
 
 /// Record an attempt and decide it; queue the WhatsApp notice of a new
 /// background request.
+///
+/// A worker a node daemon runs (`Delivery::Task` on the node) records
+/// nothing here: the request goes to the control plane through the daemon
+/// (`super::remote`), with the delete guard's short wait.
 pub async fn submit(
     workspace_root: &Path,
     cfg: &ApprovalsConfig,
@@ -211,10 +224,24 @@ pub async fn submit(
     carried: Option<i64>,
     ctx: &CallerContext,
 ) -> Result<Outcome> {
-    submit_with(workspace_root, cfg, None, identity, manifest, carried, ctx).await
+    if let Delivery::Task(_) = ctx.delivery {
+        let ask = super::remote::RemoteAsk::Action {
+            identity: identity.clone(),
+            manifest: manifest.map(<[String]>::to_vec),
+            carried,
+        };
+        return match super::remote::ask_daemon(workspace_root, &ask, super::remote::DELETE_WAIT).await {
+            Ok(a) => Ok(a.outcome()),
+            Err(e) => Ok(Outcome::Refused { request: None, reason: super::remote::unreachable_text(&e) }),
+        };
+    }
+    submit_local(workspace_root, cfg, None, identity, manifest, carried, ctx).await
 }
 
-async fn submit_with(
+/// Record an attempt in this machine's store and decide it. The control
+/// plane also calls it for the requests of its remote task workers
+/// (`super::remote::decide`).
+pub async fn submit_local(
     workspace_root: &Path,
     cfg: &ApprovalsConfig,
     public_url: Option<&str>,
@@ -514,7 +541,18 @@ fn pin_copies(root: &Path, pins: &[resolve::Pin]) -> Result<Copies> {
 }
 
 async fn decide_attempt(workspace_root: &Path, hs: &HookSettings, identity: &ActionIdentity, ctx: &CallerContext) -> Result<Reply> {
-    let outcome = submit_with(workspace_root, &hs.cfg, hs.public_url.as_deref(), identity, None, None, ctx).await?;
+    if let Delivery::Task(_) = ctx.delivery {
+        // A node's worker: the control plane records and decides it; its
+        // answer carries the code-written text the session reads.
+        let ask = super::remote::RemoteAsk::Action { identity: identity.clone(), manifest: None, carried: None };
+        return Ok(match super::remote::ask_daemon(workspace_root, &ask, super::remote::HOOK_WAIT).await {
+            Ok(a) if a.outcome == "granted" => Reply::Pass,
+            Ok(a) if a.message.trim().is_empty() => Reply::Deny("The control plane refused this action (ADR-040); it was not run.".into()),
+            Ok(a) => Reply::Deny(a.message),
+            Err(e) => Reply::Deny(super::remote::unreachable_text(&e)),
+        });
+    }
+    let outcome = submit_local(workspace_root, &hs.cfg, hs.public_url.as_deref(), identity, None, None, ctx).await?;
     Ok(match outcome {
         Outcome::Granted { .. } => Reply::Pass,
         Outcome::Refused { reason, .. } => Reply::Deny(reason),

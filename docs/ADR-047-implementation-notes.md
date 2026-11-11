@@ -34,6 +34,8 @@ While it is off:
 | CLI `nucleus node serve|signer|keygen|pubkey|caps|check` | `core/src/cmd/node.rs` |
 | Task `host`, `host_pin`, `requirements` (tasks.db v9), placement, remote drive | `core/src/tasks.rs` |
 | `tasks start --host --requires` | `core/src/cmd/tasks.rs` |
+| Approvals of remote workers (ADR-040): the ask types, the hook's socket client, the control plane's decision | `core/src/approvals/remote.rs` |
+| The daemon's approvals socket, its in-memory asks and the two approval routes | `core/src/node/server.rs` |
 | systemd user unit template | `tools/systemd/nucleus-node.service.example` |
 
 ## Authentication
@@ -204,6 +206,74 @@ remote window or a replaced transcript fails the task. `tmux_window` reads
 node answers up to 24 MiB and checks a started session's id (a UUID) and
 window (`@N`) before storing them.
 
+## Approvals of remote workers (ADR-040)
+
+Built 2026-11-11. A worker on a node that hits an "ask me first" action
+waits for the operator exactly as a local worker does; the node never
+records or holds a grant.
+
+- **Marker.** The daemon starts its worker sessions with
+  `NUCLEUS_NODE_WORKER=<node>` in the `claude` start environment (with the
+  usual `NUCLEUS_SESSION=worker` and `NUCLEUS_TASK_WORKER`). The approval
+  hook, git's pre-push check and the delete guard's `nucleus approvals
+  request` read it from the process tree (`proc_tree::NucleusSession.node`)
+  and give the caller the delivery `Delivery::Task(<task id>)`: its requests
+  go to the daemon, never to the node's `memory/approvals.db`.
+- **Hook → daemon.** The resolved action (or the pre-push ref updates, or
+  the delete with its manifest) goes as a JSON line to the daemon's socket
+  `memory/node/approvals.sock` (folder 0700, socket 0600). The hook checks
+  that the socket's server runs as its own uid and outside any Nucleus or
+  Claude session. The daemon checks the asker from peer credentials and the
+  process tree: the outermost marked ancestor must carry this node's name,
+  a task and a session id, and the daemon must run that session for that
+  task; an identity naming another session is refused. It appends the note
+  `runs on node <name> (ADR-047)` to the identity (part of the action hash,
+  shown to the operator) and holds the ask **in memory** while the hook
+  waits (30 s; 8 s for a delete guard request, whose program gets 10 s; at
+  most 4 per session). A hook that stops waiting, a closed session and a
+  daemon stop drop the ask; the hook then refuses the action. The transcript
+  read reports `pending_asks`.
+- **Control plane.** The task's own worker (`follow_remote`) reads the asks
+  when `pending_asks > 0` (`GET /v1/sessions/{id}/approvals`) and decides
+  each in the **control plane's** store through the hook's own path
+  (`hook::submit_local`, `prepush::check_local`) as a background request of
+  the task: WhatsApp notice, dashboard, ADR-046 line, expiry. It first checks
+  that the ask belongs to the task: the task's recorded session, the worker
+  agent label, no automation, and the node's note naming the node the task
+  is placed on. The answer (`POST /v1/sessions/{id}/approvals/{ask}`, ask ids
+  are 32 random hex characters) carries the action hash and manifest hash the
+  store recorded; the daemon recomputes them from the ask and refuses
+  another action's answer (409), and a second answer (410). The signer
+  broker signs both routes only for the task's own running worker, like
+  `submit`. With `[approvals] enabled = false` on the control plane the
+  answer is a refusal (the node asked because its own approvals are on).
+- **Grant.** After the approval the session runs the same action again; the
+  daemon forwards it again and the control plane's store uses the grant
+  (`used`) and answers `granted` for that one ask. A replayed ask asks
+  again. The node never holds a grant: a daemon restart drops only asks
+  (the hooks are refused). A grant used by the control plane whose answer
+  cannot reach the hook any more (the hook gave up in between) is lost,
+  fail closed: the operator approves again.
+- **Decision message.** The tick never types into a node's session: for a
+  `Delivery::Task` row it waits while the task runs and gives the message up
+  once the worker is gone. The task's worker types it through the daemon's
+  `submit` route while the session waits, and marks it typed; an adopted
+  session (daemon restart) takes no prompt, so the message fails and the
+  task fails with "its answer could not be typed".
+- **Cross-turn failures (ADR-044).** Local and remote workers now share the
+  per-turn state (`tasks::Turns`): the failures of every turn reach the
+  result, minus the refused call the session runs again after the answer.
+
+**Install.** The approval hook must be installed for the daemon's user on
+the node (`tools/hooks/install-approvals-hook.sh`), with `[approvals]
+enabled` in the node's settings; without it a node worker's actions are not
+held at all. Nothing checks this yet (open).
+
+**Residual (same user, ADR-033).** A worker could remove the socket and
+listen on its own: the hook refuses a server inside a session, but one
+started detached with the session variables removed is not caught. The
+ADR-041 sandbox's `denyWrite` on `memory/node/` closes it.
+
 ## Linux
 
 The process-tree reader already had a `/proc` backend (`/proc/<pid>/stat`,
@@ -247,7 +317,15 @@ nodes-off behaviour; a pinned task driven end to end on the fake node with
 its transcript copied back (mode 0600); a closed remote window failing the
 task and the sweep closing an interrupted task's session; bounded and
 checked node answers; the writable-install refusal; the unit template; CLI
-authorization. The macOS-only code (`LOCAL_PEERPID`, `memory_mb`) is not
+authorization; approvals of remote workers (the asker check from the process
+tree, asks waiting in memory with their own answer only (409 for another
+action, 410 twice), the per-session limit, a closed session and a daemon stop
+refusing the waiting hook, the socket round trip and its modes, the broker's
+approval routes, the control plane recording the request for the task and
+using its grant once, foreign asks refused unrecorded, a delete's manifest, a
+node's pre-push check, the tick leaving the message to the worker, and a
+remote task end to end: ask, wait, typed decision, grant used once, and an
+earlier turn's tool failure in the result). The macOS-only code (`LOCAL_PEERPID`, `memory_mb`) is not
 compiled here.
 
 ## Not in this build / open
@@ -267,6 +345,8 @@ compiled here.
   tasks.db, which the workspace user can write.
 - An adopted session takes no new prompt; a worker that needs to type into
   it again after a daemon restart fails.
+- The daemon does not check that the approval hook is installed for its
+  user (see "Approvals of remote workers").
 - Requirements are declared, not inferred: an operator task with a
   requirement only a node meets runs there even if its brief also touches
   the vault, unless it adds `needs:vault`.
