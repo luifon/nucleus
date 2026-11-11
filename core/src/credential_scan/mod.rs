@@ -30,11 +30,14 @@
 //! ([`cleanup`]) reads the operator's marks (important, unimportant or
 //! not_secret for every group) and writes a dry-run plan: the transcript
 //! lines, index rows and database cells that the cleanup would redact, and
-//! what happens to each vault note. In this build it never modifies a store.
+//! what happens to each vault note. With `--apply --bots-stopped` it then
+//! redacts those values in place ([`redact`]); without the operator's
+//! complete marks file it refuses before reading or writing anything.
 
 pub mod cleanup;
 pub mod detect;
 pub mod fingerprint;
+pub mod redact;
 pub mod scan;
 
 use std::path::{Path, PathBuf};

@@ -260,7 +260,7 @@ mod tests {
         // Another key: the MAC fails before any decryption.
         assert_eq!(decrypt(&c, &random_key()).unwrap_err(), CryptoError::Mac);
         // Altered data.
-        let mut parts: Vec<String> = c.splitn(2, '.').nth(1).unwrap().split('|').map(String::from).collect();
+        let mut parts: Vec<String> = c.split_once('.').unwrap().1.split('|').map(String::from).collect();
         let mut data = B64.decode(&parts[1]).unwrap();
         data[0] ^= 1;
         parts[1] = B64.encode(data);

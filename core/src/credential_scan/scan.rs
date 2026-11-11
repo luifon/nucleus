@@ -546,11 +546,11 @@ fn promote(h: &Hit, v: &str, in_credential_note: bool) -> bool {
         || (random && (h.labeled() || h.kinds.contains(&detect::KIND_RECOVERY)))
 }
 
-/// Run both passes over `sources`. Reads only; writes nothing.
-pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanResult> {
+/// Pass 1 over `sources`: the detector of pass 2, which also finds every
+/// promoted value wherever it is. The cleanup's redaction uses the same
+/// detector, so it finds exactly what the scan finds.
+pub async fn second_pass_detector(sources: &Sources, env: &EnvValues, key: &Key) -> Result<Detector> {
     let env_values: Vec<&str> = env.credentials.iter().map(|v| v.as_str()).collect();
-    let redactor = crate::secret_filter::CredentialRules::from_values(env.credentials.iter().map(|v| v.to_string()).collect());
-    // Pass 1: the values worth searching everywhere.
     let first = Detector::new(env_values.iter().copied(), []);
     let mut known: HashMap<String, Zeroizing<String>> = HashMap::new();
     let mut stats = Stats::default();
@@ -567,10 +567,15 @@ pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanR
         !hits.is_empty()
     })
     .await?;
+    Ok(Detector::new(env_values.iter().copied(), known.values().map(|v| v.as_str())))
+}
 
-    // Pass 2: the same rules plus every promoted value, wherever it is.
-    let second = Detector::new(env_values.iter().copied(), known.values().map(|v| v.as_str()));
-    drop(known);
+/// Run both passes over `sources`. Reads only; writes nothing.
+pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanResult> {
+    let redactor = crate::secret_filter::CredentialRules::from_values(env.credentials.iter().map(|v| v.to_string()).collect());
+    // Pass 1: the values worth searching everywhere. Pass 2: the same rules
+    // plus every promoted value, wherever it is.
+    let second = second_pass_detector(sources, env, key).await?;
     let mut stats = Stats::default();
     let mut notes = BTreeSet::new();
     let mut skipped = Vec::new();
@@ -723,7 +728,7 @@ async fn visit(
 /// Every regular file below `root` (symbolic links are not followed),
 /// relative path first, sorted. `skip_dir` names directories not entered.
 /// A `root` that is a file gives that file, named by its file name.
-fn walk_files(root: &Path, skip_dir: &dyn Fn(&str) -> bool) -> Vec<(String, PathBuf, u64)> {
+pub(super) fn walk_files(root: &Path, skip_dir: &dyn Fn(&str) -> bool) -> Vec<(String, PathBuf, u64)> {
     if let Ok(meta) = std::fs::symlink_metadata(root) {
         if meta.is_file() {
             let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -940,7 +945,7 @@ fn walk_json(v: &serde_json::Value, ptr: &mut String, tool: bool, ctx: &JsonCtx<
     }
 }
 
-fn quote_ident(s: &str) -> String {
+pub(super) fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 

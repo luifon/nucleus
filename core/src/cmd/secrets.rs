@@ -4,6 +4,8 @@
 //!   nucleus secrets scan                     # read-only scan, writes the report
 //!   nucleus secrets show <group> [--scan <id>]   # what is known of a group, never its value
 //!   nucleus secrets cleanup [--scan <id>]    # dry-run plan from the operator's marks
+//!   nucleus secrets cleanup --apply --bots-stopped [--vault-important]
+//!                                            # redact the marked values (operator terminal only)
 //!
 //! No command prints, logs or stores a credential value. The output files
 //! are under `<workspace>/.nucleus/secrets/` (mode 0700).
@@ -46,9 +48,9 @@ enum Cmd {
         #[arg(long)]
         scan: Option<String>,
     },
-    /// Write the dry-run cleanup plan for a scan. Refuses unless every group
-    /// of the scan is marked important, unimportant or not_secret in its
-    /// marks file. Modifies nothing.
+    /// Write the cleanup plan for a scan. Refuses unless every group of the
+    /// scan is marked important, unimportant or not_secret in its marks
+    /// file. Without `--apply` it modifies nothing.
     Cleanup {
         /// Scan id (default: the newest report).
         #[arg(long)]
@@ -56,6 +58,19 @@ enum Cmd {
         /// Marks file (default: `marks-<scan id>.toml` next to the report).
         #[arg(long)]
         marks: Option<PathBuf>,
+        /// Redact the values of every important and unimportant group in
+        /// the transcripts, the session indexes and the databases, in place.
+        /// Irreversible. Refused from an agent session.
+        #[arg(long)]
+        apply: bool,
+        /// Confirm the bots and every Claude Code and Codex session are
+        /// stopped (required with --apply).
+        #[arg(long)]
+        bots_stopped: bool,
+        /// With --apply: also remove important values from vault notes (after
+        /// they are stored in the secret store and rotated).
+        #[arg(long)]
+        vault_important: bool,
     },
 }
 
@@ -153,7 +168,17 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             print!("{}", show_text(g));
             Ok(())
         }
-        Cmd::Cleanup { scan: scan_id, marks } => {
+        Cmd::Cleanup { scan: scan_id, marks, apply, bots_stopped, vault_important } => {
+            if apply {
+                let execs = crate::broker::peer::SessionExecutables::default();
+                let chain = crate::broker::peer::read_chain(&crate::broker::peer::SystemProcessInfo, std::process::id() as i32);
+                if let Some(why) = chain.session_ancestor(&execs) {
+                    bail!("`secrets cleanup --apply` runs only from the operator's terminal, not from an agent session ({why})");
+                }
+                secrets::redact::require_stopped(bots_stopped)?;
+            } else if vault_important || bots_stopped {
+                bail!("--bots-stopped and --vault-important go with --apply");
+            }
             let report = load_report(&dir, scan_id)?;
             let marks_path = match marks {
                 Some(m) => m,
@@ -195,6 +220,36 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 plan.new_values_since_scan
             );
             println!("plan: {}", path.display());
+            if !apply {
+                return Ok(());
+            }
+            let applied = secrets::redact::run(
+                &report,
+                Some(&marks_text),
+                &sources,
+                &env,
+                &key,
+                secrets::redact::Options { vault_important },
+            )
+            .await?;
+            let out = dir.join(format!("cleanup-applied-{}-{}.json", report.scan_id, chrono::Utc::now().format("%Y%m%dT%H%M%SZ")));
+            secrets::write_private(&out, &serde_json::to_vec_pretty(&applied)?)?;
+            println!(
+                "redacted {} values: {} transcript lines in {} files, {} index rows, {} database values, {} vault notes",
+                applied.redactions,
+                applied.transcript_lines,
+                applied.transcript_files,
+                applied.index_rows,
+                applied.database_cells,
+                applied.vault_files
+            );
+            for f in &applied.changed_during_run {
+                println!("  not written (changed while it was processed; stop the session and run again): {f}");
+            }
+            println!("result: {}", out.display());
+            if applied.remaining > 0 || !applied.changed_during_run.is_empty() {
+                bail!("{} marked values remain in the stores; run the cleanup again with every session stopped", applied.remaining);
+            }
             Ok(())
         }
     }

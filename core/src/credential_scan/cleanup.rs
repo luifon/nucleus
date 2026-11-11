@@ -1,4 +1,4 @@
-//! The cleanup plan (ADR-045 §5 steps 2 and 3), dry run only.
+//! The cleanup plan (ADR-045 §5 steps 2 and 3).
 //!
 //! The operator marks every group of a scan report as important,
 //! unimportant or not a secret in the marks file (the scan pre-fills
@@ -18,10 +18,9 @@
 //!   excluded from vault search (ADR-035); the plan reports a note that is
 //!   not excluded today.
 //!
-//! In this build nothing is modified: the stores are opened read-only and
-//! the plan is a file. The redaction itself (a format-aware JSONL rewriter
-//! and an index row update, run with the bots stopped as ADR-028 Gate −1
-//! step 2 requires) is a later change.
+//! The plan modifies nothing: the stores are opened read-only and the plan
+//! is a file. The redaction is [`super::redact`] (`nucleus secrets cleanup
+//! --apply --bots-stopped`), which refuses on the same conditions.
 
 use super::fingerprint::Key;
 use super::scan::{EnvValues, Location, Report, Sources, scan};
@@ -148,7 +147,8 @@ pub struct VaultEntry {
 pub struct Plan {
     pub scan_id: String,
     pub created_at: String,
-    /// Always true in this build: nothing was or will be modified by it.
+    /// Always true: the plan itself modifies nothing (`--apply` runs
+    /// [`super::redact`] after writing it).
     pub dry_run: bool,
     pub transcript_edits: Vec<TranscriptEdit>,
     pub index_edits: Vec<IndexEdit>,
@@ -163,6 +163,19 @@ pub struct Plan {
     pub new_values_since_scan: usize,
 }
 
+/// The report was made with this machine's key, over these stores.
+pub fn check_same_scan(report: &Report, sources: &Sources, key: &Key) -> Result<()> {
+    if report.key_id != key.id() {
+        bail!("the report was made with another fingerprint key ({}), this machine's key is {}", report.key_id, key.id());
+    }
+    let mut report_paths: BTreeSet<String> = report.stores.iter().map(|s| s.path.display().to_string()).collect();
+    report_paths.extend(report.vault.clone());
+    if report_paths != sources.paths() {
+        bail!("the stores differ from the ones scan {} read; run a new scan", report.scan_id);
+    }
+    Ok(())
+}
+
 /// Build the dry-run plan. `vault_root` is the vault the exclusion check
 /// reads notes from.
 pub async fn plan(
@@ -173,14 +186,7 @@ pub async fn plan(
     key: &Key,
     exclusions: &Exclusions,
 ) -> Result<Plan> {
-    if report.key_id != key.id() {
-        bail!("the report was made with another fingerprint key ({}), this machine's key is {}", report.key_id, key.id());
-    }
-    let mut report_paths: BTreeSet<String> = report.stores.iter().map(|s| s.path.display().to_string()).collect();
-    report_paths.extend(report.vault.clone());
-    if report_paths != sources.paths() {
-        bail!("the stores differ from the ones scan {} read; run a new scan", report.scan_id);
-    }
+    check_same_scan(report, sources, key)?;
     let id_of: BTreeMap<&str, &str> = report.groups.iter().map(|g| (g.fingerprint.as_str(), g.id.as_str())).collect();
     let not_secret: BTreeSet<&str> =
         marks.iter().filter(|(_, m)| **m == Mark::NotSecret).map(|(fp, _)| fp.as_str()).collect();

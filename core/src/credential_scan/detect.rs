@@ -58,6 +58,9 @@ pub const KIND_KNOWN: &str = "known-value";
 /// The labeled shape of `secret_filter` (`token=…` with a random value).
 pub const KIND_CREDENTIAL_LABELED: &str = "credential-labeled";
 
+/// What the cleanup writes in place of a redacted value. Never a finding.
+pub const REDACTED: &str = "[REDACTED-CREDENTIAL]";
+
 /// Values shorter than this are not searched as known values.
 pub const MIN_KNOWN_LEN: usize = 6;
 
@@ -123,6 +126,8 @@ impl Detector {
             TextClass::Tool => {}
         }
         raw.extend(recovery_code_spans(text).into_iter().map(|r| (KIND_RECOVERY, r)));
+        // The cleanup's own marker is not a credential.
+        raw.retain(|(_, r)| !text[r.clone()].starts_with(REDACTED));
         merge(raw)
     }
 }
