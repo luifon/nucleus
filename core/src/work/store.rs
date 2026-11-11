@@ -433,7 +433,7 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: super::W
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     adopt_legacy_db(workspace_root)?;
     let pool = crate::db::open(&workspace_root.join(super::WORK_DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS)
+    crate::migrate::migrate(&pool, &SCHEMA)
     .await
     .context("migrating work.db")?;
     Ok(pool)
@@ -2165,7 +2165,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
         // A database at version 2, as the deployed code left it.
         let pool = crate::db::open(&dir.path().join(super::super::WORK_DB_PATH)).await.unwrap();
-        crate::migrate::migrate(
+        crate::migrate::migrate_steps(
             &pool,
             &[
                 crate::migrate::Migration { version: 1, name: "work schema", step: crate::migrate::Step::Sql(SCHEMA_V1) },
@@ -2253,7 +2253,7 @@ pub(crate) mod tests {
     pub(crate) async fn db_at_v4(dir: &Path) -> SqlitePool {
         std::fs::create_dir_all(dir.join("memory")).unwrap();
         let pool = crate::db::open(&dir.join(super::super::WORK_DB_PATH)).await.unwrap();
-        crate::migrate::migrate(
+        crate::migrate::migrate_steps(
             &pool,
             &[
                 crate::migrate::Migration { version: 1, name: "work schema", step: crate::migrate::Step::Sql(SCHEMA_V1) },

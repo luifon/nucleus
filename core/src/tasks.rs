@@ -489,7 +489,7 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: TASKS_DB
 /// Open (creating and migrating) tasks.db. Writers only.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(TASKS_DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS)
+    crate::migrate::migrate(&pool, &SCHEMA)
     .await
     .context("migrating tasks.db")?;
     Ok(pool)

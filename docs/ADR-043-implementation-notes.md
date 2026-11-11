@@ -2,8 +2,8 @@
 
 Status: implemented on a branch, not installed on the live system. ADR-043 is
 still a draft; these notes record the choices made while building it, the
-changes made after the two adversarial reviews (`/tmp/review-043.md`,
-`/tmp/review-043-r2.md`), and what is still open.
+changes made after the three adversarial reviews (`/tmp/review-043.md`,
+`/tmp/review-043-r2.md`, `/tmp/review-043-r3.md`), and what is still open.
 
 ## What was built
 
@@ -13,9 +13,11 @@ changes made after the two adversarial reviews (`/tmp/review-043.md`,
 | Journal of the install or rollback in progress | `chores/generations/src/txn.rs` (`<dir>/txn.json`) |
 | Reconciliation of queued work after a restore | `chores/generations/src/reconcile.rs` |
 | Commands | `nucleus generations install\|supervise\|status\|keep\|rollback-now\|protocol`, `nucleus rollback`, `nucleus self-test`, `nucleus schema-versions`, `nucleus --version` (`nucleus/src/main.rs`) |
-| Schema registry | `nucleus_core::migrate::Schema`; one `pub const SCHEMA` next to each database's migrations; the list in `nucleus/src/schemas.rs` |
+| Schema registry | `nucleus_core::migrate::Schema`; one `pub const SCHEMA` next to each database's migrations, passed to `migrate::migrate`; the list in `nucleus/src/schemas.rs`, installed by `main` as the process's registry (`migrate::install_registry`) |
+| Supervisor protocol and state probe | `chores/generations/src/protocol.rs`, `nucleus generations accepts-state`, the pinned format manifest `chores/generations/tests/protocol/3.txt` |
+| Unfinished Rust migration steps | `schema_migration_attempts` in every database that ran a Rust step (`nucleus_core::migrate::ATTEMPTS_TABLE`) |
 | Authorization epoch | `core/src/authz_epoch.rs` (`memory/authorization-epoch.json`) |
-| Restore gate and writers lock | `core/src/restore_gate.rs` (`memory/restore-in-progress.json`, `memory/writers.lock`); every pool of `nucleus_core::db` and every `backup::sqlite::snapshot` is admitted through it; the early check in `nucleus/src/main.rs` |
+| Restore gate, writers lock and writer registry | `core/src/restore_gate.rs` (`memory/restore-in-progress.json`, `memory/writers.lock`, `memory/writers.d/<pid>.lock`); every pool of `nucleus_core::db` and every `backup::sqlite::snapshot` is admitted through it; the early check in `nucleus/src/main.rs` |
 | Reminder attempt marks | `reminders.db` migration 9 (`reminder_channels.attempt_started_at`), `chores/reminders` |
 | Confirmations bound to an epoch | `work.db` migration 13 (`confirmations.epoch`); `open_confirmation` and `claim_confirmation` take the current epoch |
 | Settings | `[generations]` in `nucleus.toml` (`GenerationsConfig`, `load_generations`, `physical_path`); documented in `nucleus.toml.example` |
@@ -26,7 +28,8 @@ changes made after the two adversarial reviews (`/tmp/review-043.md`,
 
 1. `tools/build.sh` builds, signs a copy in `target/release/`, verifies it,
    and runs `<copy> generations install --binary <copy> --root <repo>
-   --built-at <mtime> [--source-rev <rev>]`.
+   --built-at <mtime> [--source-rev <rev>] [--without-window]`
+   (`--without-window` only with `NUCLEUS_INSTALL_WITHOUT_WINDOW=1`).
 2. With `memory/generations.lock` held (one lock per workspace, whatever
    `dir` says; review r2 M4), the install checks that the directory belongs
    to this root (`owner.json`; a directory with generations but no owner is
@@ -47,11 +50,15 @@ changes made after the two adversarial reviews (`/tmp/review-043.md`,
    per file system (`store::SpaceBudget`, review r2 M2): in the generations
    directory the generation's copy, the supervisor copy and the snapshots;
    beside the fixed path the temporary file of the rename; and the reserve
-   a later rollback of the chain needs (a copy of the binary beside the
-   fixed path; per database twice its size in the generations directory
-   for the saved copy and the reconciliation check copy, and twice its size
-   beside it for the restored pages and the journal). Each file system must
-   keep 64 MiB free (`store::SPACE_MARGIN`) on top.
+   a later rollback of the whole chain needs (review r3 M1). The reserve
+   is `rollback::budget` over every action the chain's records allow
+   (`Plan::considered`: each database's earliest snapshot, at the
+   snapshot's size, or its removal), plus this install's own snapshots at
+   the live size they are about to be copied at: the target binary's
+   copies beside the fixed path and `supervisor/nucleus`; per database the
+   saved copy, the restored pages and growth beside the live file, and the
+   reconciliation check copy. Each file system must keep 64 MiB free
+   (`store::SPACE_MARGIN`) on top.
 7. The candidate is copied to `generations/gen-<N>/` with `generation.json`
    (version, build time, source revision, hash, migration versions per
    database, the generation it was installed over, and `absent_before`: the
@@ -59,8 +66,18 @@ changes made after the two adversarial reviews (`/tmp/review-043.md`,
 8. Each existing registered database whose ledger lacks a version of the
    candidate is copied with the online backup API and `quick_check` into
    `gen-<previous>/snapshots/for-<N>/`. All or nothing.
-9. The rollback target's binary is copied to `generations/supervisor/nucleus`
-   (when the target speaks supervisor protocol 2). The window records the
+9. The rollback target must be able to supervise the window (review r3
+   H1): it must print supervisor protocol 3 (`generations protocol`), and
+   it must read, with its own strict readers, the exact `window.json`,
+   install journal, `settings.json`, `state.json` and `generation.json`
+   this install writes, plus a rollback journal of each phase, a snapshot
+   set, a reserve record and an owner record with every optional field set
+   (`generations accepts-state --dir <probe>`, `protocol::target_accepts`).
+   Otherwise the install is refused and nothing is installed
+   (`install::NoSupervisor`; the message names `--without-window`); with
+   `--without-window` it installs without a window. This also applies to
+   an adopted binary from before ADR-043. Then the target's binary is
+   copied to `generations/supervisor/nucleus`. The window records the
    launchd jobs' state and the boot id as its service baseline now, before
    anything is restarted (review r2 M1).
 10. The journal is written and synced. Only then: a verified copy of
@@ -79,6 +96,32 @@ signature check of the copy) removes the generation and its snapshots and
 leaves `target/release/nucleus` unchanged. A failure after the rename leaves
 the journal; the install starts the supervisor, says the install did not
 finish, and the supervisor completes the remaining steps.
+
+## Supervisor protocol (review r3 H1)
+
+`store::PROTOCOL` (3) names the formats of every file a supervisor reads
+and the recovery behavior that goes with them (workspace locks, journal
+phases, gate and writers lock, writer registry). `window.json` and
+`txn.json` carry a `protocol` field; `store::read_versioned` refuses a file
+of another protocol (an older one has no field: "protocol 2 or earlier")
+without changing it, and names the binary that completes it
+(`supervisor/nucleus generations supervise`, which the launchd job runs).
+So an install refuses to start while an older journal or an open window of
+an older protocol exists, and recovery never acts on one. Every persisted
+type refuses unknown fields (`deny_unknown_fields`), so a reader of an
+older format fails on a newer file instead of reading part of it.
+
+`protocol::manifest` lists every JSON key path of every persisted type
+(with the values of the tag fields). `protocol::tests` pins the manifest
+of each protocol in `chores/generations/tests/protocol/<n>.txt` and never
+rewrites an existing file: a change of a persisted format fails that test
+until `PROTOCOL` is raised and a new file is written
+(`UPDATE_PROTOCOL_MANIFEST=1`).
+
+There is no bridge that lets an older supervisor read newer files. An
+upgrade across protocols is an install without a window, chosen by the
+operator; the first install after this change (over a protocol 2 or a
+pre-ADR-043 build) is such an install.
 
 ## Journal (`txn.json`)
 
@@ -115,16 +158,32 @@ With `memory/generations.lock` held and no other journal (`rollback::run`):
 1. **Plan.** For each database a generation of the chain changed: the
    snapshot taken before the first install of the chain that changed it, or,
    when the database was in that install's `absent_before`, its removal.
-   Whichever comes first in the chain decides. A live database whose actual
-   ledger holds only versions the target knows is left in place, whatever
-   the records say (review r2 H4): a database created during the window
-   with an unchanged schema keeps its data, and a candidate that never ran
-   its pending migration does not cost the writes made since (the first
-   review's observation B). Every snapshot's ledger, and the ledger of every
+   Whichever comes first in the chain decides; these are the plan's
+   `considered` actions. A live database is left in place only when it is
+   proved unchanged for the target (reviews r2 H4, r3 H3): its ledger holds
+   only versions the target knows; `schema_migration_attempts` holds no
+   version the target does not know; and, when its ledger is still the
+   snapshot's, its schema (`schema::fingerprint`: every table, index, view
+   and trigger with its SQL, without the two ledgers) is the snapshot's. So
+   a database created during the window with an unchanged schema keeps its
+   data, a candidate that never ran its pending migration does not cost the
+   writes made since (the first review's observation B), and a Rust step
+   that changed the database without its ledger row is restored. Every
+   snapshot's ledger, and the ledger and unfinished steps of every
    registered database left in place, must hold only versions the target's
    record lists; otherwise the plan is refused. A later snapshot is never
-   used instead. A plan with no action is a binary-only rollback: no
-   writer stopped, no new epoch.
+   used instead.
+
+   This answer holds only while no writer runs (review r3 H2). A plan with
+   any considered action is quiesced: the rollback stops the writers,
+   closes the gate and takes the writers lock, plans again, and keeps all
+   three until its records are written, so the binary moves with no writer
+   running. In the applying phase, while nothing has changed yet, the plan
+   is made once more immediately before the binary moves, also by a
+   recovery; a difference undoes the preparation (`NotStarted`, window
+   decides again). Only a chain with no snapshot and no created database is
+   binary-only without stopping anything. A quiesced plan that ends with no
+   action changes no database and starts no new epoch.
 2. **Preflight.** The target's file matches its hash and passes the
    signature check; every snapshot passes `quick_check`; every file system
    has the space the rollback writes there (`rollback::budget`, review r2
@@ -140,11 +199,12 @@ With `memory/generations.lock` held and no other journal (`rollback::run`):
    writer jobs, and the journal is written with that list (phase
    `preparing`) before the first job is stopped.
 
-**Preparing** (only when databases change). The listed jobs are stopped
+**Preparing** (quiesced rollbacks). The listed jobs are stopped
 (`launchctl bootout`; a job already unloaded counts as stopped); the gate is
 closed and the writers lock taken exclusively (see below), waiting at most
-`writer_stop_timeout` (default 60 s); the reserve is released and the space
-checked again without it; the live databases are copied into
+`writer_stop_timeout` (default 60 s), then stopping registered writers that
+stay (review r3 M2); the plan is made again; the reserve is released and the
+space checked again without it; the live databases are copied into
 `gen-<rolled back>/replaced-dbs/<time>/` (each with its time) and compared
 with the snapshots (lost writes); the reconciliation runs on a temporary
 copy of each snapshot against the saved copy (review r2 H5);
@@ -185,6 +245,20 @@ H3). Two files under `<root>/memory/`:
   or parent. This replaces the `ps` scan of the first version, which missed
   relative and `PATH` invocations; there is no process enumeration left to
   fail.
+- `writers.d/<pid>.lock` (the writer registry, review r3 M2). Before it
+  takes the shared lock, a process creates its own file there with its pid
+  and command line and holds an exclusive `flock` on it while it holds the
+  shared lock (both are dropped together). A registry file whose lock can
+  be taken belongs to an exited process and is removed. When the restore's
+  wait (`writer_stop_timeout`) runs out, every registered writer still
+  running is sent SIGTERM (`TERM_GRACE`, 10 s), then SIGKILL (`KILL_GRACE`,
+  5 s); the lock of the file is checked again immediately before each
+  signal, so a pid of an exited process is never signalled. The processes
+  signalled are kept in the journal (`terminated`) and named in the
+  rollback alert. A holder that is not registered (a process that took the
+  lock without `nucleus_core`) cannot be stopped: the rollback gives up at
+  once, changes nothing, and the error says so; it is retried every
+  interval.
 - `restore-in-progress.json` (the gate). The rollback closes it (synced) in
   the same call that then waits for the exclusive lock. A process asking for
   the shared lock while the gate is closed or the lock is held exclusively
@@ -368,7 +442,7 @@ the real signing identity or Full Disk Access (by instruction).
   chain limit and rotation at the end; M5/M6 through the full flow
   (reproductions E and F).
 - `nucleus/tests/generations_it.rs` (2): unchanged; the real binary now
-  speaks protocol 2 and is started with `--dir`.
+  speaks the current supervisor protocol and is started with `--dir`.
 - `core`: `[generations]` invalid values including `scratch/../target/...`,
   `./target/../target/x` and a symbolic-link alias of `target/` (M2); the
   restore gate; the pipeline test that a confirmation asked in an earlier
@@ -419,17 +493,18 @@ A–F still pass; B now keeps the write made with the unchanged schema.
   not admitted through the writers lock. Every write to `tasks.db` and
   `work.db` goes through the binary (CLAUDE.md Rules 13, 14); the bot
   writes `whatsapp.db`, which is never restored.
-- **A writer that never exits.** A process outside launchd that keeps a
-  database open and makes no transaction (it would exit at its next one)
-  keeps the restore waiting; the rollback then does not start and is
-  retried every interval, with the services running.
+- **A writer that never exits.** Handled since review r3 M2 for every
+  process admitted through `nucleus_core` (SIGTERM, then SIGKILL, bounded).
+  A process that holds `memory/writers.lock` without registering still
+  keeps the restore from starting; nothing in the code base does that.
 - **Progress checks.** A resident job that stays alive but stops working is
   seen only by `service_check`; `service-health` reads launchd's state.
 - **The reserve** is allocated after the install's journal is removed; when
-  that allocation fails the install still succeeds and says so, and the
-  rollback checks the space again before it starts. Database growth beyond
-  the reserve during the window is found by that check (the rollback then
-  does not start and is retried).
+  that allocation fails the install still succeeds, keeps the reserve it
+  had, says so and alerts, and the rollback checks the space again before
+  it starts. Database growth beyond the reserve during the window is found
+  by that check (the rollback then does not start and is retried). No test
+  uses a real second volume; the per-device accounting is tested on one.
 - **A held reminder** is listed in the alert (rollback) or in the reminder's
   history (worker); firing it again is the operator's action.
 - **Interval jobs in the health check** count a failure only when they ran
@@ -442,5 +517,29 @@ A–F still pass; B now keeps the write made with the unchanged schema.
   bootout`/`bootstrap` cycle, reboot during a window) and **ADR text**
   (ADR-043 status, ADR-030's "Install" paragraph) are unchanged from the first
   version: not done, by instruction.
-- **Review L3 / r2 L1** (the registry test counts declarations by text) and
-  **L4** (narrow test names) are not changed.
+- **Review L3 / r2 L1 / r3 L1**: the source-text count is gone. Every store
+  migrates through `migrate::migrate(pool, &SCHEMA)`; the `nucleus` binary
+  installs `schemas::ALL` as the registry at start, and `migrate` refuses a
+  schema that is not the registered entry for its database (same versions
+  and names). The tests migrate every registered schema on a fresh
+  database and compare the real ledger with the schema's versions, and
+  open the stores through their public open functions with the registry
+  installed. A store whose open function is private is covered only by the
+  runtime refusal. **L4** (narrow test names) is not changed.
+- **Cross-version tests** run the real current binary as the target, and
+  the reviewer's protocol 2 build through the ignored
+  `r3_h1_install_over_a_real_previous_build` with `NUCLEUS_PREV_BIN` set.
+  No older build is built by the test suite.
+
+Third review (`/tmp/review-043-r3.md`), one regression test per finding,
+from the review's reproduction where it had one.
+
+| Finding | Change | Test |
+|---|---|---|
+| H1 | Protocol 3; `protocol` field in `window.json` and `txn.json`; strict readers; the install has the target read the exact files (`accepts-state`) and refuses otherwise (`--without-window` to override); older journals and windows are refused unchanged; pinned format manifest | `protocol::tests::r3_h1_*` (2), `flow_it::r3_h1_a_target_that_cannot_read_the_new_state_refuses_the_install`, `flow_it::r3_h1_an_older_journal_or_window_is_left_to_the_binary_that_wrote_it`, `generations_it::r3_h1_the_real_target_reads_this_builds_state_and_refuses_newer_state`, `generations_it::r3_h1_install_over_a_real_previous_build` (ignored; run with the reviewer's protocol 2 build: refused, then installed with `--without-window`) |
+| H2 | Quiesced rollback for any considered action; plan again under the writers lock; plan checked again before the binary moves, also in recovery | `flow_it::r3_h2_a_migration_after_the_first_plan_is_seen_by_the_plan_under_the_writers_lock` (the reproduction), `flow_it::r3_h2_a_compatible_database_is_decided_with_the_writers_stopped`, `flow_it::r3_h2_a_recovery_checks_the_plan_again_before_the_binary_moves` |
+| H3 | `schema_migration_attempts` written before a Rust step and removed with its version row; the plan's unchanged proof (attempts, schema fingerprint) | `migrate::tests::r3_h3_a_rust_step_leaves_durable_evidence_until_its_version_is_recorded`, `flow_it::r3_h3_a_committed_rust_migration_without_its_ledger_row_is_restored` (the reproduction), `flow_it::r3_h3_a_structure_change_without_any_ledger_evidence_is_restored` |
+| M1 | Reserve = whole rollback of the chain at the snapshots' sizes; resized in place; failure keeps the old reserve and alerts | `flow_it::r3_m1_a_fix_after_a_shrinking_migration_keeps_the_whole_reserve` (the reproduction), `flow_it::r3_m1_a_reserve_that_cannot_grow_keeps_what_it_held` |
+| M2 | Writer registry; SIGTERM then SIGKILL after the wait; named in the alert; unregistered holder refused at once | `flow_it::r3_m2_an_idle_or_hung_writer_outside_launchd_is_stopped_within_a_bounded_time`, `flow_it::r2_h3_a_writer_started_by_any_path_keeps_the_restore_from_starting` (now the unregistered holder) |
+| L1 | Registry enforced at runtime; tests by real ledgers | `schemas::tests::every_registered_schema_migrates_to_exactly_its_versions`, `schemas::tests::the_production_stores_migrate_their_registered_schema`, `migrate::tests::r3_l1_the_registry_refuses_an_unregistered_or_different_schema` |
+| L2 | Cross-version recovery with the real target binary as its own process; whole-reserve check per device | `generations_it::r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back`, the M1 tests |

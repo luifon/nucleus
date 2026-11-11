@@ -1252,7 +1252,7 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
 
 pub async fn open_at(db: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(db).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 

@@ -10,35 +10,40 @@
 //! 1. Plan ([`plan`]): for each database a generation of the chain changed,
 //!    the snapshot taken before the FIRST such install, or, when the
 //!    database did not exist before that install, its removal (review H6).
-//!    A live database whose actual ledger holds only versions the target
-//!    knows is left in place: its schema is compatible, and nothing is
-//!    lost (review H4). Every snapshot's ledger, and the ledger of every
-//!    database left in place, must hold only versions the target knows;
-//!    otherwise the plan is refused, never a later snapshot used instead.
+//!    These are the plan's `considered` actions. A live database proved
+//!    unchanged for the target (ledger, unfinished Rust steps and schema,
+//!    reviews r2 H4, r3 H3) is left in place. Every snapshot's ledger, and
+//!    the ledger of every database left in place, must hold only versions
+//!    the target knows; otherwise the plan is refused, never a later
+//!    snapshot used instead.
 //! 2. Preflight: the target's file matches its hash and passes the
 //!    signature check; every snapshot passes `quick_check`; every file
 //!    system has the space the rollback writes there (review M2).
-//! 3. The writer jobs that are loaded are listed, and the journal is
-//!    written with that list (phase `preparing`) before any of them is
-//!    stopped (review H2).
+//! 3. When the plan has any considered action, the rollback is quiesced
+//!    (review r3 H2): the writer jobs that are loaded are listed, and the
+//!    journal is written with that list (phase `preparing`) before any of
+//!    them is stopped (review H2). A chain with no snapshot and no created
+//!    database goes straight to applying (binary only).
 //!
-//! **Preparing** (only when databases change); a failure undoes it
-//! ([`abort_preparing`]: gate opened, copies removed, the listed jobs
-//! started) and returns [`NotStarted`]. A crash here is undone the same way
-//! by the next recovery:
+//! **Preparing**; a failure undoes it ([`abort_preparing`]: gate opened,
+//! copies removed, the listed jobs started) and returns [`NotStarted`]. A
+//! crash here is undone the same way by the next recovery:
 //!
 //! 1. the listed jobs are stopped; the restore gate is closed and the
 //!    writers lock taken exclusively, so every process that has a database
 //!    of the workspace open has exited, whatever started it; one admitted
-//!    earlier exits at its next transaction (review H3);
-//! 2. the space reserve is released and the space checked again;
-//! 3. each live database to change is copied into the rolled-back
+//!    earlier exits at its next transaction (review H3); one that stays
+//!    idle or hangs is stopped with SIGTERM, then SIGKILL, and named in the
+//!    alert (review r3 M2);
+//! 2. the plan is made again, with nothing running (review r3 H2);
+//! 3. the space reserve is released and the space checked again;
+//! 4. each live database to change is copied into the rolled-back
 //!    generation's `replaced-dbs/`, and the writes the restore loses are
 //!    listed from that copy;
-//! 4. the reconciliation runs on a temporary copy of each snapshot against
+//! 5. the reconciliation runs on a temporary copy of each snapshot against
 //!    the saved copy (review H5), so a rule that cannot run on these
 //!    layouts stops the rollback before anything changes;
-//! 5. the target's binary becomes `supervisor/nucleus`.
+//! 6. the target's binary becomes `supervisor/nucleus`.
 //!
 //! **Applying** ([`resume`]), each step recorded in the journal and repeated
 //! by a recovery after a crash:
@@ -46,15 +51,19 @@
 //! 1. (recovery only) jobs loaded meanwhile (a reboot) are added to the
 //!    journal, every listed job is stopped again, and the writers lock is
 //!    taken again;
-//! 2. a new authorization epoch (`nucleus_core::authz_epoch::bump`);
-//! 3. the target binary is moved into the fixed path;
-//! 4. each database is restored or moved aside;
-//! 5. every confirmation still open in `work.db` is closed;
-//! 6. the restored queues are reconciled with the saved live copies
+//! 2. while nothing has changed yet, the plan is made again and compared
+//!    with the journal's steps, immediately before the binary moves; a
+//!    difference undoes the preparation (review r3 H2);
+//! 3. a new authorization epoch (`nucleus_core::authz_epoch::bump`), when
+//!    a database changes;
+//! 4. the target binary is moved into the fixed path;
+//! 5. each database is restored or moved aside;
+//! 6. every confirmation still open in `work.db` is closed;
+//! 7. the restored queues are reconciled with the saved live copies
 //!    ([`crate::reconcile`]);
-//! 7. `state.json`, the generation records and the window are updated, the
+//! 8. `state.json`, the generation records and the window are updated, the
 //!    space reserve is dropped, and generations beyond the limit removed;
-//! 8. the gate is opened and the writers lock released.
+//! 9. the gate is opened and the writers lock released.
 //!
 //! **Restarting**: the listed jobs are started and the resident services
 //! restarted. The journal is removed only once every listed job is loaded
@@ -65,7 +74,7 @@ use crate::reconcile::{self, TableReport};
 use crate::snapshot::{self, DbDiff};
 use crate::store::{self, Layout};
 use crate::txn::{self, Op, Txn};
-use crate::window::{Status, Window};
+use crate::window::Status;
 use anyhow::{Context, Result, anyhow, bail};
 use nucleus_core::config::GenerationsConfig;
 use serde::{Deserialize, Serialize};
@@ -103,6 +112,7 @@ pub struct Request {
 /// What happens to one database.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum DbAction {
     /// Copy the snapshot back.
     Restore { db: String, snapshot: PathBuf, ledger: Vec<i64> },
@@ -123,7 +133,15 @@ impl DbAction {
 pub struct Plan {
     pub target: u64,
     pub chain: Vec<u64>,
+    /// What the rollback does now.
     pub actions: Vec<DbAction>,
+    /// Every action the chain's records allow (the earliest snapshot or the
+    /// removal of each database a generation of the chain changed or
+    /// created), before the databases proved unchanged are left out. While
+    /// a writer can still run, any of them can become needed (review r3
+    /// H2): a rollback with any of them stops the writers and plans again
+    /// under the writers lock, and the reserve covers all of them (M1).
+    pub considered: Vec<DbAction>,
 }
 
 impl Plan {
@@ -134,6 +152,7 @@ impl Plan {
 
 /// One step of the journal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub action: DbAction,
     /// The copy of the live database taken before the step, if it existed.
@@ -157,6 +176,7 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RollbackTxn {
     pub target: u64,
     pub from: u64,
@@ -171,6 +191,13 @@ pub struct RollbackTxn {
     /// the first is stopped and started again before the journal is
     /// removed (review H2).
     pub stopped: Vec<String>,
+    /// The rollback stops the writers and holds the gate and the writers
+    /// lock until its records are written: the chain allows a database
+    /// action, so a writer could change what is needed (review r3 H2).
+    pub quiesced: bool,
+    /// Writers that kept a database open past the wait and were stopped
+    /// with a signal (review r3 M2), for the alert.
+    pub terminated: Vec<String>,
     pub epoch: Option<u64>,
     pub binary_done: bool,
     pub confirmations_invalidated: Option<u64>,
@@ -189,26 +216,57 @@ pub struct Report {
     pub epoch: Option<u64>,
     pub confirmations_invalidated: u64,
     pub reconciled: Vec<TableReport>,
+    pub terminated: Vec<String>,
     pub restarted: Result<Vec<String>, String>,
 }
 
 /// What a rollback to `target` undoing `chain` would do to the databases.
+///
+/// A database is left in place only when it is proved unchanged for the
+/// target (reviews r2 H4, r3 H3): its ledger holds only versions the target
+/// knows; no Rust migration step of a version the target does not know
+/// started on it without being recorded (`schema_migration_attempts`); and,
+/// when its ledger is still the snapshot's, its schema is the snapshot's
+/// ([`crate::schema::fingerprint`]), so a structure change without its
+/// ledger row is seen even without an attempt row. The answer holds only while no writer
+/// runs; [`run`] plans again under the writers lock.
 pub fn plan(l: &Layout, target: u64, chain: &[u64]) -> Result<Plan> {
     if chain.is_empty() {
         bail!("nothing to roll back: the chain is empty");
     }
     let target_rec = store::load_record(l, target)?;
     let known = target_rec.migrations.clone();
-    // A live database whose ledger holds only versions the target knows
-    // keeps its data (review H4). An unreadable ledger is not compatible.
-    let compatible = |db: &str| -> bool {
+    let unchanged = |a: &DbAction| -> bool {
         let Some(known) = &known else { return false };
-        let Ok(ledger) = crate::schema::ledger_of(&l.root.join(db)) else { return false };
-        let have = known.get(db).cloned().unwrap_or_default();
-        ledger.iter().all(|v| have.contains(v))
+        let live = l.root.join(a.db());
+        let have = known.get(a.db()).cloned().unwrap_or_default();
+        let Ok(ledger) = crate::schema::ledger_of(&live) else { return false };
+        if !ledger.iter().all(|v| have.contains(v)) {
+            return false;
+        }
+        let Ok(attempts) = crate::schema::attempts_of(&live) else { return false };
+        if attempts.iter().any(|v| !have.contains(v)) {
+            return false;
+        }
+        match a {
+            // The ledger did not move since the snapshot, so the structure
+            // must not have either: a step that changed it without its
+            // ledger row (an interrupted Rust migration) shows here. When
+            // the ledger moved, it moved only by versions the target knows
+            // (checked above), and an unknown Rust step leaves its attempt
+            // row.
+            DbAction::Restore { snapshot, ledger: then, .. } if *then == ledger => {
+                match (crate::schema::fingerprint_of(&live), crate::schema::fingerprint_of(snapshot)) {
+                    (Ok(now), Ok(was)) => now == was,
+                    _ => false,
+                }
+            }
+            DbAction::Restore { .. } | DbAction::Remove { .. } => true,
+        }
     };
     let mut decided: Vec<String> = Vec::new();
     let mut actions: Vec<DbAction> = Vec::new();
+    let mut considered: Vec<DbAction> = Vec::new();
     let mut registered: BTreeMap<String, ()> = BTreeMap::new();
     for &g in chain {
         let rec = store::load_record(l, g)?;
@@ -232,20 +290,21 @@ pub fn plan(l: &Layout, target: u64, chain: &[u64]) -> Result<Plan> {
                 continue;
             }
             decided.push(a.db().to_string());
+            considered.push(a.clone());
             let live = l.root.join(a.db());
             match &a {
                 // Nothing to move aside.
                 DbAction::Remove { .. } if !live.exists() => {}
-                _ if live.exists() && compatible(a.db()) => {}
+                _ if live.exists() && unchanged(&a) => {}
                 _ => actions.push(a),
             }
         }
     }
     // Every database after the rollback must have a schema the target knows.
     if let Some(known) = &known {
-        let check = |db: &str, ledger: &[i64], what: &str| -> Result<()> {
+        let check = |db: &str, versions: &[i64], what: &str| -> Result<()> {
             let have = known.get(db).cloned().unwrap_or_default();
-            let unknown: Vec<i64> = ledger.iter().copied().filter(|v| !have.contains(v)).collect();
+            let unknown: Vec<i64> = versions.iter().copied().filter(|v| !have.contains(v)).collect();
             if !unknown.is_empty() {
                 bail!(
                     "{what} of {db} holds migrations {unknown:?} that generation {target} does not know; no snapshot with its schema exists, so the rollback is refused"
@@ -266,10 +325,12 @@ pub fn plan(l: &Layout, target: u64, chain: &[u64]) -> Result<Plan> {
             if live.exists() {
                 let ledger = crate::schema::ledger_of(&live).with_context(|| format!("reading the ledger of {db}"))?;
                 check(db, &ledger, "the live database")?;
+                let attempts = crate::schema::attempts_of(&live).with_context(|| format!("reading the migration attempts of {db}"))?;
+                check(db, &attempts, "the unfinished migration steps")?;
             }
         }
     }
-    Ok(Plan { target, chain: chain.to_vec(), actions })
+    Ok(Plan { target, chain: chain.to_vec(), actions, considered })
 }
 
 /// The writes a restore would lose, without changing anything. Each live
@@ -308,6 +369,25 @@ pub fn check_target(l: &Layout, deps: &Deps, target: u64) -> Result<()> {
     deps.verifier.verify(&bin)
 }
 
+/// One database in a space budget: a restore with the snapshot's size, or
+/// a removal.
+#[derive(Debug, Clone)]
+pub struct BudgetItem {
+    pub db: String,
+    pub restore_bytes: Option<u64>,
+}
+
+impl BudgetItem {
+    pub fn of(a: &DbAction) -> Self {
+        match a {
+            DbAction::Restore { db, snapshot, .. } => {
+                BudgetItem { db: db.clone(), restore_bytes: Some(std::fs::metadata(snapshot).map(|m| m.len()).unwrap_or(0)) }
+            }
+            DbAction::Remove { db } => BudgetItem { db: db.clone(), restore_bytes: None },
+        }
+    }
+}
+
 /// The bytes a rollback writes, per file system (review M2): the
 /// temporary copy of the binary beside the fixed path and beside
 /// `supervisor/nucleus`; the saved copy of each live database (and, on
@@ -315,22 +395,27 @@ pub fn check_target(l: &Layout, deps: &Deps, target: u64) -> Result<()> {
 /// the snapshot's pages written into the live database's journal or WAL
 /// plus its growth, and the temporary copy the reconciliation check uses.
 pub fn budget(l: &Layout, target: u64, from: u64, actions: &[DbAction]) -> Result<store::SpaceBudget> {
-    let mut b = store::SpaceBudget::default();
     let bin = std::fs::metadata(l.gen_bin(target))?.len();
-    b.add(&l.installed_bin(), bin)?;
-    b.add(&l.supervisor_bin(), bin)?;
+    budget_items(l, bin, from, &actions.iter().map(BudgetItem::of).collect::<Vec<_>>())
+}
+
+/// [`budget`] from sizes: also for an install that computes the reserve
+/// before its own snapshots exist (review r3 M1).
+pub fn budget_items(l: &Layout, target_bin_bytes: u64, from: u64, items: &[BudgetItem]) -> Result<store::SpaceBudget> {
+    let mut b = store::SpaceBudget::default();
+    b.add(&l.installed_bin(), target_bin_bytes)?;
+    b.add(&l.supervisor_bin(), target_bin_bytes)?;
     let replaced = l.gen_dir(from).join("replaced-dbs");
-    for a in actions {
-        let live = l.root.join(a.db());
+    for it in items {
+        let live = l.root.join(&it.db);
         let live_b = store::db_bytes(&live);
         b.add(&replaced, live_b)?;
-        match a {
-            DbAction::Restore { snapshot, .. } => {
-                let snap = std::fs::metadata(snapshot).map(|m| m.len()).unwrap_or(0);
+        match it.restore_bytes {
+            Some(snap) => {
                 b.add(&live, snap + snap.saturating_sub(live_b))?;
                 b.add(&l.dir, snap)?;
             }
-            DbAction::Remove { .. } => {
+            None => {
                 if store::device_of(&live)? != store::device_of(&replaced)? {
                     b.add(&replaced, live_b)?;
                 }
@@ -340,16 +425,30 @@ pub fn budget(l: &Layout, target: u64, from: u64, actions: &[DbAction]) -> Resul
     Ok(b)
 }
 
-fn preflight(l: &Layout, deps: &Deps, p: &Plan, from: u64) -> Result<()> {
-    check_target(l, deps, p.target)?;
-    for a in &p.actions {
+/// The reserve an open window needs: a rollback of the whole chain with
+/// every action its records allow, at the sizes of the snapshots (review r3
+/// M1: the earliest snapshot of a database that shrank since is the one
+/// restored).
+pub fn reserve_for(l: &Layout, target: u64, chain: &[u64]) -> Result<store::SpaceBudget> {
+    let p = plan(l, target, chain)?;
+    budget(l, target, *chain.last().ok_or_else(|| anyhow!("empty chain"))?, &p.considered)
+}
+
+fn preflight(l: &Layout, deps: &Deps, actions: &[DbAction], target: u64, from: u64) -> Result<()> {
+    check_target(l, deps, target)?;
+    verify_snapshots(actions)?;
+    // The reserve allocated at the install is freed before the writes.
+    budget(l, target, from, actions)?
+        .check("the rollback (copies of the live databases, the restores and the binary)", &store::reserve_credit(l))
+}
+
+fn verify_snapshots(actions: &[DbAction]) -> Result<()> {
+    for a in actions {
         if let DbAction::Restore { db, snapshot, .. } = a {
             snapshot::verify(snapshot).with_context(|| format!("the snapshot of {db}"))?;
         }
     }
-    // The reserve allocated at the install is freed before the writes.
-    budget(l, p.target, from, &p.actions)?
-        .check("the rollback (copies of the live databases, the restores and the binary)", &store::reserve_credit(l))
+    Ok(())
 }
 
 /// Set `supervisor/nucleus` to the target's binary, unless it already is.
@@ -371,43 +470,44 @@ pub fn run(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request) -> R
         return Err(not_started(anyhow!("an earlier install or rollback is not finished; it is completed first")));
     }
     let p = plan(l, req.target, &req.chain).map_err(not_started)?;
-    if !p.actions.is_empty() && !req.restore_allowed {
-        return Err(not_started(anyhow!(
-            "generation {} changed the schema of {}; a rollback restores their snapshots and needs the operator's approval",
-            req.chain.last().copied().unwrap_or_default(),
-            p.dbs().join(", ")
-        )));
-    }
+    refuse_unapproved(req, &p.actions).map_err(not_started)?;
     let from = *req.chain.last().ok_or_else(|| anyhow!("empty chain"))?;
-    preflight(l, deps, &p, from).map_err(not_started)?;
+    preflight(l, deps, &p.actions, req.target, from).map_err(not_started)?;
     let id = format!("r-{}-{}", req.target, chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
-    let restores = !p.actions.is_empty();
+    // Review r3 H2: when the chain allows any database action, the plan
+    // above may change until no writer runs. The rollback then stops the
+    // writers, closes the gate, takes the writers lock and plans again,
+    // and keeps all three until its records are written. Only a chain
+    // with no snapshot and no created database is binary-only from here.
+    let quiesced = !p.considered.is_empty();
     // The jobs to stop, in the journal before the first is stopped.
-    let writers = if restores { deps.services.writers(&l.installed_bin()).map_err(not_started)? } else { Vec::new() };
+    let writers = if quiesced { deps.services.writers(&l.installed_bin()).map_err(not_started)? } else { Vec::new() };
     let mut r = RollbackTxn {
         target: req.target,
         from,
         chain: req.chain.clone(),
         reason: req.reason.clone(),
         window_id: req.window_id.clone(),
-        phase: if restores { Phase::Preparing } else { Phase::Applying },
-        steps: p.actions.iter().map(|a| Step { action: a.clone(), saved: None, saved_at: None, done: false }).collect(),
+        phase: if quiesced { Phase::Preparing } else { Phase::Applying },
+        steps: steps_of(&p.actions),
         replaced_dir: None,
         lost: Vec::new(),
         stopped: writers,
+        quiesced,
+        terminated: Vec::new(),
         epoch: None,
         binary_done: false,
         confirmations_invalidated: None,
         reconciled: None,
         records_done: false,
     };
-    if !restores {
+    if !quiesced {
         prepare_supervisor(l, req.target).map_err(not_started)?;
     }
     let mut t = txn::new(l, id, cfg.clone(), Op::Rollback(Box::new(r.clone())));
     txn::save(l, &t).map_err(not_started)?;
-    if restores {
-        if let Err(e) = prepare(l, cfg, deps, &mut t, &mut r) {
+    if quiesced {
+        if let Err(e) = prepare(l, cfg, deps, req, &p.actions, &mut t, &mut r) {
             return match abort_preparing(l, deps, &r) {
                 Ok(()) => Err(not_started(e)),
                 Err(undo) => Err(e.context(format!(
@@ -419,32 +519,71 @@ pub fn run(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request) -> R
     resume(l, deps, &mut t, &mut r, true)
 }
 
-/// The preparing phase: writers stopped, gate closed, writers lock held,
-/// live databases saved, reconciliation checked on copies.
-fn prepare(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn) -> Result<()> {
+fn steps_of(actions: &[DbAction]) -> Vec<Step> {
+    actions.iter().map(|a| Step { action: a.clone(), saved: None, saved_at: None, done: false }).collect()
+}
+
+/// `nucleus rollback` without approval may not restore snapshots.
+fn refuse_unapproved(req: &Request, actions: &[DbAction]) -> Result<()> {
+    if !actions.is_empty() && !req.restore_allowed {
+        bail!(
+            "generation {} changed the schema of {}; a rollback restores their snapshots and needs the operator's approval",
+            req.chain.last().copied().unwrap_or_default(),
+            actions.iter().map(|a| a.db()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Stop the listed jobs, close the gate and take the writers lock, waiting
+/// for every other writer (and stopping one that stays, review r3 M2).
+fn quiesce(l: &Layout, deps: &Deps, t: &Txn, r: &mut RollbackTxn, timeout: std::time::Duration) -> Result<()> {
     deps.services.stop_writers(&r.stopped).context("stopping the writer jobs")?;
     let gate = nucleus_core::restore_gate::Gate { txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
-    nucleus_core::restore_gate::acquire_exclusive(&l.root, &gate, cfg.writer_stop()?)?;
+    let got = nucleus_core::restore_gate::acquire_exclusive(&l.root, &gate, timeout)?;
+    for w in got.terminated {
+        let w = w.to_string();
+        if !r.terminated.contains(&w) {
+            r.terminated.push(w);
+        }
+    }
+    Ok(())
+}
+
+/// The preparing phase: writers stopped, gate closed, writers lock held,
+/// the plan made again with nothing running (review r3 H2), live databases
+/// saved, reconciliation checked on copies.
+fn prepare(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request, provisional: &[DbAction], t: &mut Txn, r: &mut RollbackTxn) -> Result<()> {
+    quiesce(l, deps, t, r, cfg.writer_stop()?)?;
+    save(l, t, r)?;
+    let p = plan(l, r.target, &r.chain).context("planning the rollback again with the writers stopped")?;
+    refuse_unapproved(req, &p.actions)?;
+    let added: Vec<DbAction> = p.actions.iter().filter(|a| !provisional.contains(a)).cloned().collect();
+    verify_snapshots(&added)?;
+    r.steps = steps_of(&p.actions);
+    save(l, t, r)?;
     store::release_reserve(l)?;
     let actions: Vec<DbAction> = r.steps.iter().map(|s| s.action.clone()).collect();
     budget(l, r.target, r.from, &actions)?.check("the rollback, with the writers stopped", &BTreeMap::new())?;
 
-    let dir = l.gen_dir(r.from).join("replaced-dbs").join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string());
-    r.replaced_dir = Some(dir.clone());
-    save(l, t, r)?;
-    for s in r.steps.iter_mut() {
-        let live = l.root.join(s.action.db());
-        if live.exists() {
-            let to = dir.join(s.action.db());
-            let at = store::now();
-            backup::sqlite::snapshot(&live, &to).with_context(|| format!("saving the live {} before the restore", s.action.db()))?;
-            r.lost.push(diff_for(&s.action, &to));
-            s.saved = Some(to);
-            s.saved_at = Some(at);
+    if !r.steps.is_empty() {
+        let dir = l.gen_dir(r.from).join("replaced-dbs").join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string());
+        r.replaced_dir = Some(dir.clone());
+        save(l, t, r)?;
+        for s in r.steps.iter_mut() {
+            let live = l.root.join(s.action.db());
+            if live.exists() {
+                let to = dir.join(s.action.db());
+                let at = store::now();
+                backup::sqlite::snapshot(&live, &to).with_context(|| format!("saving the live {} before the restore", s.action.db()))?;
+                r.lost.push(diff_for(&s.action, &to));
+                s.saved = Some(to);
+                s.saved_at = Some(at);
+            }
         }
+        save(l, t, r)?;
+        check_reconciliation(l, r)?;
     }
-    save(l, t, r)?;
-    check_reconciliation(l, r)?;
     prepare_supervisor(l, r.target)?;
     r.phase = Phase::Applying;
     save(l, t, r)
@@ -498,11 +637,11 @@ fn save(l: &Layout, t: &mut Txn, r: &RollbackTxn) -> Result<()> {
 pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_process: bool) -> Result<Report> {
     let changes_dbs = !r.steps.is_empty();
     if r.phase == Phase::Applying {
-        if changes_dbs {
+        if r.quiesced {
             if !in_process {
                 // Jobs launchd loaded meanwhile (a reboot) join the list
                 // before they are stopped.
-                let now = deps.services.writers(&l.installed_bin()).context("listing the writer jobs to resume the restore")?;
+                let now = deps.services.writers(&l.installed_bin()).context("listing the writer jobs to resume the rollback")?;
                 let mut changed = false;
                 for s in now {
                     if !r.stopped.contains(&s) {
@@ -513,11 +652,39 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                 if changed {
                     save(l, t, r)?;
                 }
-                deps.services.stop_writers(&r.stopped).context("stopping the writers to resume the restore")?;
             }
-            let gate = nucleus_core::restore_gate::Gate { txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
-            nucleus_core::restore_gate::acquire_exclusive(&l.root, &gate, t.settings.writer_stop()?)?;
-            if r.epoch.is_none() {
+            let timeout = t.settings.writer_stop()?;
+            if in_process {
+                let gate = nucleus_core::restore_gate::Gate { txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
+                nucleus_core::restore_gate::acquire_exclusive(&l.root, &gate, timeout)?;
+            } else {
+                quiesce(l, deps, t, r, timeout).context("stopping the writers to resume the rollback")?;
+                save(l, t, r)?;
+            }
+            // Review r3 H2: the plan is checked again under the lock,
+            // immediately before the binary moves, while nothing has
+            // changed yet. A difference (a process that wrote without the
+            // writers lock) undoes the preparation instead of installing
+            // the target over a schema it does not know.
+            let untouched = r.epoch.is_none() && !r.binary_done && r.steps.iter().all(|s| !s.done);
+            if untouched {
+                let now = plan(l, r.target, &r.chain).map(|p| p.actions);
+                let planned: Vec<DbAction> = r.steps.iter().map(|s| s.action.clone()).collect();
+                let why = match now {
+                    Ok(a) if a == planned => None,
+                    Ok(a) => Some(format!(
+                        "the databases changed while the writers lock was held (planned {:?}, now {:?})",
+                        planned.iter().map(|x| x.db()).collect::<Vec<_>>(),
+                        a.iter().map(|x| x.db()).collect::<Vec<_>>()
+                    )),
+                    Err(e) => Some(format!("planning again before the binary moves failed: {e:#}")),
+                };
+                if let Some(why) = why {
+                    abort_preparing(l, deps, r).with_context(|| format!("{why}; undoing the preparation failed"))?;
+                    return Err(not_started(anyhow!("{why}; nothing was changed")));
+                }
+            }
+            if changes_dbs && r.epoch.is_none() {
                 let e = nucleus_core::authz_epoch::bump(
                     &l.root,
                     &format!("restore of the snapshots taken before generation {} (rollback to {})", r.chain[0], r.target),
@@ -597,7 +764,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                 }
             }
             if let Some(id) = &r.window_id {
-                if let Some(mut w) = store::read_json::<Window>(&l.window_path())? {
+                if let Some(mut w) = store::load_window(l)? {
                     if &w.id == id && w.is_open() {
                         w.close(Status::RolledBack, chrono::Utc::now().timestamp(), r.reason.clone());
                         store::write_json(&l.window_path(), &w)?;
@@ -611,10 +778,10 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
         }
         // Generations beyond the limit, now that no window protects the chain.
         let state = store::load_state(l)?;
-        let window = store::read_json::<Window>(&l.window_path())?;
+        let window = store::load_window(l)?;
         let _ = crate::install::rotate(l, &state, window.as_ref());
 
-        if changes_dbs {
+        if r.quiesced {
             nucleus_core::restore_gate::open(&l.root)?;
             nucleus_core::restore_gate::release_exclusive(&l.root);
         }
@@ -648,6 +815,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
         epoch: r.epoch,
         confirmations_invalidated: r.confirmations_invalidated.unwrap_or(0),
         reconciled: r.reconciled.clone().unwrap_or_default(),
+        terminated: r.terminated.clone(),
         restarted,
     })
 }

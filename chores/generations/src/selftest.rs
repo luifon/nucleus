@@ -66,7 +66,7 @@ pub async fn run(root: &Path, schemas: &[&Schema], check_settings: bool) -> Resu
         let copy = tmp.path().join(s.db);
         backup::sqlite::snapshot(&path, &copy).with_context(|| format!("copying {}", s.db))?;
         let pool = nucleus_core::db::open(&copy).await?;
-        let res = nucleus_core::migrate::migrate(&pool, s.migrations).await;
+        let res = nucleus_core::migrate::migrate(&pool, s).await;
         pool.close().await;
         res.with_context(|| format!("{}: the pending migrations {:?} fail on a copy", s.db, pending))?;
         report.push(format!("{}: migrations {:?} rehearsed on a copy", s.db, pending));
@@ -93,7 +93,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::create_dir(t.path().join("memory")).unwrap();
         let pool = nucleus_core::db::open(&t.path().join("memory/t.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, OLD).await.unwrap();
+        nucleus_core::migrate::migrate_steps(&pool, OLD).await.unwrap();
         pool.close().await;
         t
     }
@@ -121,7 +121,7 @@ mod tests {
         let t = root_with_v1().await;
         let good = Schema { db: "memory/t.db", migrations: GOOD };
         let pool = nucleus_core::db::open(&t.path().join("memory/t.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, GOOD).await.unwrap();
+        nucleus_core::migrate::migrate_steps(&pool, GOOD).await.unwrap();
         pool.close().await;
         let old = Schema { db: "memory/t.db", migrations: OLD };
         assert!(run(t.path(), &[&old], false).await.is_err());

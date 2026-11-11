@@ -764,7 +764,7 @@ pub(crate) mod testdb {
     pub async fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let pool = nucleus_core::db::open(&dir.path().join("news.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, MIGRATIONS).await.unwrap();
+        nucleus_core::migrate::migrate(&pool, &SCHEMA).await.unwrap();
         sqlx::query("INSERT INTO sources (name, url, kind, enabled) VALUES ('Test', 'x', 'feed', 1)")
             .execute(&pool)
             .await

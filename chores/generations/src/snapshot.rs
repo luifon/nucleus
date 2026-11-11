@@ -92,6 +92,7 @@ pub fn restore(snapshot: &Path, live: &Path) -> Result<()> {
 
 /// Writes in one table that a restore loses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TableDiff {
     pub table: String,
     /// Rows present now and not in the snapshot.
@@ -122,6 +123,7 @@ impl TableDiff {
 
 /// Writes in one database that a restore loses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DbDiff {
     pub db: String,
     pub tables: Vec<TableDiff>,
@@ -291,7 +293,8 @@ fn table_diff(c: &Connection, t: &str, both_rowid: bool) -> Result<TableDiff> {
 /// tables.
 fn tables(c: &Connection, schema: &str) -> Result<Vec<(String, bool)>> {
     let mut stmt = c.prepare(&format!(
-        "SELECT name, sql FROM {schema}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations' ORDER BY name"
+        "SELECT name, sql FROM {schema}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_migrations', '{}') ORDER BY name",
+        nucleus_core::migrate::ATTEMPTS_TABLE
     ))?;
     let rows: Vec<(String, Option<String>)> =
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;

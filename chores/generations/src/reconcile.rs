@@ -188,6 +188,7 @@ pub const RULES: &[Rule] = &[
 
 /// What reconciliation did in one table.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TableReport {
     pub db: String,
     pub table: String,

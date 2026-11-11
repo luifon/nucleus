@@ -28,8 +28,14 @@ use nucleus_core::config::GenerationsConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Txn {
     pub format: u32,
+    /// The supervisor protocol the journal was written under. A journal of
+    /// another protocol (an older one has no such field) is never changed
+    /// or removed by this build: the binary that wrote it completes it
+    /// (review r3 H1).
+    pub protocol: u32,
     pub id: String,
     pub started_at: String,
     /// The workspace root (physical path) the transaction changes.
@@ -48,7 +54,7 @@ pub enum Op {
 }
 
 pub fn load(l: &Layout) -> Result<Option<Txn>> {
-    let t: Option<Txn> = store::read_json(&l.txn_path())?;
+    let t: Option<Txn> = store::read_versioned(&l.txn_path())?;
     if let Some(t) = &t {
         if t.format != store::FORMAT {
             bail!("{} has format {}, this build reads {}", l.txn_path().display(), t.format, store::FORMAT);
@@ -59,7 +65,7 @@ pub fn load(l: &Layout) -> Result<Option<Txn>> {
 
 /// A new journal record for `l`'s workspace.
 pub fn new(l: &Layout, id: String, settings: GenerationsConfig, op: Op) -> Txn {
-    Txn { format: store::FORMAT, id, started_at: store::now(), root: nucleus_core::config::physical_path(&l.root), settings, op }
+    Txn { format: store::FORMAT, protocol: store::PROTOCOL, id, started_at: store::now(), root: nucleus_core::config::physical_path(&l.root), settings, op }
 }
 
 pub fn save(l: &Layout, t: &Txn) -> Result<()> {
@@ -131,8 +137,16 @@ pub fn recover(l: &Layout, deps: &Deps) -> Result<Recovered> {
         Op::Rollback(r) => {
             let mut r = *r;
             let restarting = r.phase == crate::rollback::Phase::Restarting;
-            let report = crate::rollback::resume(l, deps, &mut t, &mut r, false)
-                .with_context(|| format!("completing the interrupted rollback to generation {}", r.target))?;
+            let report = match crate::rollback::resume(l, deps, &mut t, &mut r, false) {
+                Ok(report) => report,
+                // Review r3 H2: the plan checked again under the writers
+                // lock differed before anything changed; the preparation
+                // was undone and the window decides again.
+                Err(e) if e.downcast_ref::<crate::rollback::NotStarted>().is_some() => {
+                    return Ok(Recovered::RollbackNotStarted { reason: format!("{}: {e:#}", r.reason) });
+                }
+                Err(e) => return Err(e.context(format!("completing the interrupted rollback to generation {}", r.target))),
+            };
             if l.txn_path().exists() {
                 bail!(
                     "the rollback to generation {} is complete, but the jobs it stopped could not all be started: {}",

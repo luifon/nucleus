@@ -20,7 +20,7 @@ pub const WATERMARK_KEY: &str = "last_run_at";
 
 pub async fn open(path: &Path) -> Result<SqlitePool> {
     let pool = nucleus_core::db::open(path).await?;
-    nucleus_core::migrate::migrate(&pool, MIGRATIONS)
+    nucleus_core::migrate::migrate(&pool, &SCHEMA)
         .await
         .context("migrating gmail.db")?;
     Ok(pool)

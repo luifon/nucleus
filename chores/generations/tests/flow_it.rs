@@ -200,6 +200,13 @@ impl Root {
     }
     /// A build. `self_test` is the shell body run for `self-test`.
     fn build(&self, tag: &str, dbs: &[(&str, &[i64])], self_test: &str) -> PathBuf {
+        self.build_speaking(tag, dbs, self_test, &store::PROTOCOL.to_string(), true)
+    }
+    /// A build that prints `protocol` and, when `reads` is true, reads a
+    /// protocol probe with this test's `generations::protocol::read_probe`
+    /// (the current readers, through [`protocol_reader_child`]); when false
+    /// it refuses every probe.
+    fn build_speaking(&self, tag: &str, dbs: &[(&str, &[i64])], self_test: &str, protocol: &str, reads: bool) -> PathBuf {
         let json = format!(
             "{{\"format\":1,\"databases\":[{}]}}",
             dbs.iter()
@@ -207,10 +214,17 @@ impl Root {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let reader = if reads {
+            format!(
+                "PROBE_DIR=\"$4\" '{}' --exact protocol_reader_child --ignored --nocapture --quiet 2>/dev/null | grep '^ok ' || exit 1",
+                std::env::current_exe().unwrap().display()
+            )
+        } else {
+            "echo 'unknown field `added_later`' >&2; exit 1".to_string()
+        };
         let script = format!(
             "#!/bin/sh\n# build {tag}\ncase \"$1\" in\n  --version) echo \"nucleus {tag}\" ;;\n  schema-versions) echo '{json}' ;;\n  \
-             self-test) {self_test} ;;\n  generations) [ \"$2\" = protocol ] && echo {protocol} ;;\n  *) exit 1 ;;\nesac\n",
-            protocol = store::PROTOCOL
+             self-test) {self_test} ;;\n  generations) case \"$2\" in protocol) echo {protocol} ;; accepts-state) {reader} ;; *) exit 1 ;; esac ;;\n  *) exit 1 ;;\nesac\n"
         );
         let p = self.bins.join(tag);
         std::fs::write(&p, script).unwrap();
@@ -321,9 +335,16 @@ fn an_existing_installed_binary_is_adopted_and_supervises_when_it_can() {
     std::fs::write(&pre, "#!/bin/sh\n[ \"$1\" = --version ] && echo 'nucleus pre' && exit 0\nexit 1\n").unwrap();
     std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::copy(&pre, r.root.join("target/release/nucleus")).unwrap();
-    let rep = r.install(&rec, &r.build("new", &[], PASS));
+    // Review r3 H1: refused unless the operator asks for no window.
+    let e = r.try_install(&rec, &r.build("new", &[], PASS)).unwrap_err();
+    assert!(e.downcast_ref::<install::NoSupervisor>().is_some(), "{e:#}");
+    assert!(format!("{e:#}").contains("no window supervisor") && format!("{e:#}").contains("--without-window"), "{e:#}");
+    assert!(r.installed_text().contains("nucleus pre"), "nothing was installed");
+    let args = install::Args { binary: r.build("new", &[], PASS), without_window: true, ..Default::default() };
+    let rep = install::install(&r.layout(), &r.cfg(), &rec.deps(), &args).unwrap();
     assert!(rep.window.is_none());
     assert!(rep.no_window.unwrap().contains("no window supervisor"));
+    assert!(r.installed_text().contains("build new"));
 }
 
 #[test]
@@ -1061,7 +1082,12 @@ async fn r2_writer_child() {
     use std::io::Write;
     let Ok(db) = std::env::var("R2_WRITER_DB") else { return };
     let log = std::env::var("R2_WRITER_LOG").unwrap();
-    let hold = std::env::var("R2_WRITER_MODE").unwrap() == "hold";
+    let mode = std::env::var("R2_WRITER_MODE").unwrap();
+    let hold = mode == "hold";
+    if mode == "stubborn" {
+        // SAFETY: ignore SIGTERM in this child process only.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    }
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
     let pool = match nucleus_core::db::open(Path::new(&db)).await {
         Ok(p) => p,
@@ -1080,6 +1106,12 @@ async fn r2_writer_child() {
             }
         }
         out.sync_all().unwrap();
+        if mode == "hang" || mode == "stubborn" {
+            // Idle with the pool open: no further transaction, so the gate
+            // hook never runs (review r3 M2).
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            return;
+        }
         if hold {
             tokio::time::sleep(Duration::from_secs(6)).await;
             return;
@@ -1088,6 +1120,18 @@ async fn r2_writer_child() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `generations accepts-state` of the fixture builds: reads the probe in
+/// `PROBE_DIR` with the current readers. Without it, does nothing.
+#[test]
+#[ignore]
+fn protocol_reader_child() {
+    let Ok(dir) = std::env::var("PROBE_DIR") else { return };
+    match generations::protocol::read_probe(Path::new(&dir)) {
+        Ok(()) => println!("ok {}", store::PROTOCOL),
+        Err(e) => println!("refused {e:#}"),
     }
 }
 
@@ -1133,18 +1177,62 @@ fn writer_root() -> (Root, Recording) {
 
 #[test]
 fn r2_h3_a_writer_started_by_any_path_keeps_the_restore_from_starting() {
+    // A process that holds the writers lock without going through
+    // `nucleus_core::db` (so it is not in the writer registry): the restore
+    // cannot stop it, gives up after the bounded wait and changes nothing.
     let (r, rec) = writer_root();
-    let (mut child, _) = writer(&r, "hold");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(r.root.join("memory/writers.lock")).unwrap();
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f), libc::LOCK_SH) }, 0);
+    let started = Instant::now();
     let e = r.rollback(&rec).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(10), "bounded by writer_stop_timeout (3s): {:?}", started.elapsed());
     assert!(not_started(&e), "{e:#}");
-    assert!(format!("{e:#}").contains("still has databases"), "{e:#}");
+    assert!(format!("{e:#}").contains("still has databases") && format!("{e:#}").contains("no registered process"), "{e:#}");
     assert!(r.installed_text().contains("build two") && !r.gate_closed() && !r.layout().txn_path().exists(), "nothing changed");
     assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1, 2]);
     assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0);
     assert_eq!(rec.loaded().len(), 2, "the stopped jobs run again");
-    child.wait().unwrap();
+    drop(f);
     r.rollback(&rec).unwrap();
     assert!(r.installed_text().contains("build one"));
+}
+
+/// Review r3 M2 reproduction: a writer outside launchd opens the database
+/// through the production pool and then stays idle (`hang`), or also
+/// ignores SIGTERM (`stubborn`). The rollback stops it within
+/// writer_stop_timeout + TERM_GRACE (+ KILL_GRACE) and names it.
+#[test]
+fn r3_m2_an_idle_or_hung_writer_outside_launchd_is_stopped_within_a_bounded_time() {
+    for (mode, signal) in [("hang", libc::SIGTERM), ("stubborn", libc::SIGKILL)] {
+        let (r, rec) = writer_root();
+        let (mut child, _) = writer(&r, mode);
+        let pid = child.id() as i32;
+        let started = Instant::now();
+        let report = r.rollback(&rec).unwrap();
+        let bound = Duration::from_secs(3) + nucleus_core::restore_gate::TERM_GRACE + nucleus_core::restore_gate::KILL_GRACE + Duration::from_secs(3);
+        assert!(started.elapsed() < bound, "{mode}: {:?}", started.elapsed());
+        let status = child.wait().unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(signal), "{mode}: {status:?}");
+        assert_eq!(report.terminated.len(), 1, "{mode}: {:?}", report.terminated);
+        assert!(report.terminated[0].contains(&format!("pid {pid}")) && report.terminated[0].contains("r2_writer_child"), "{:?}", report.terminated);
+        assert!(r.installed_text().contains("build one"));
+        assert_eq!(report.restored, vec!["memory/a.db".to_string()]);
+        // Its write before it stopped is in the copy saved before the restore.
+        let saved = report.replaced_dir.unwrap().join("memory/a.db");
+        let n: i64 = Connection::open(saved).unwrap().query_row("SELECT count(*) FROM items WHERE v = 'w1'", [], |x| x.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert!(!r.gate_closed() && !r.layout().txn_path().exists());
+        assert!(nucleus_core::restore_gate::live_writers(&r.root).is_empty(), "the registry entry of the stopped writer is gone");
+    }
+    // The alert names the stopped process.
+    let (r, rec) = writer_root();
+    let (mut child, _) = writer(&r, "hang");
+    supervisor::answer(&r.layout(), Decision::RollBackNow).unwrap();
+    r.supervise(&rec);
+    child.wait().unwrap();
+    let text = rec.alert_text("rolled-back");
+    assert!(text.contains("stopped with a signal") && text.contains(&format!("pid {}", child.id())), "{text}");
 }
 
 #[test]
@@ -1378,4 +1466,301 @@ fn r2_m4_installs_into_two_directories_of_one_workspace_are_serialized() {
     t.join().unwrap();
     let e = rx.recv().unwrap().unwrap_err();
     assert!(e.contains("while a check window or a transaction is open"), "the second install sees the first one's window: {e}");
+}
+
+// ── regression tests for the third review (/tmp/review-043-r3.md) ───────────
+
+/// Review r3 H2 reproduction: the candidate's migration commits after the
+/// first plan found a.db compatible (injected at the preflight signature
+/// check). The rollback plans again with the writers stopped and the lock
+/// held, so it restores a.db instead of installing build one over [1,2].
+#[test]
+fn r3_h2_a_migration_after_the_first_plan_is_seen_by_the_plan_under_the_writers_lock() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute("INSERT INTO items (v) VALUES ('before')", []).unwrap();
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    let db = r.root.join("memory/a.db");
+    rec.on_verify(move || {
+        generations::deps::run_async(async move {
+            let pool = nucleus_core::db::open(&db).await?;
+            nucleus_core::migrate::migrate_steps(
+                &pool,
+                &[nucleus_core::migrate::Migration {
+                    version: 2,
+                    name: "candidate SQL migration",
+                    step: nucleus_core::migrate::Step::Sql("ALTER TABLE items DROP COLUMN v"),
+                }],
+            )
+            .await?;
+            pool.close().await;
+            Ok(())
+        })
+        .unwrap();
+    });
+    let report = r.rollback(&rec).unwrap();
+    assert!(r.installed_text().contains("build one"));
+    assert_eq!(report.restored, vec!["memory/a.db".to_string()], "planned again under the lock");
+    assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1]);
+    let v: String = r.db("a.db").query_row("SELECT v FROM items", [], |x| x.get(0)).unwrap();
+    assert_eq!(v, "before");
+    assert_eq!(report.epoch, Some(1));
+    // The writers were stopped and the gate closed at the binary move.
+    assert!(rec.events().iter().any(|e| e == "verify gate=true stopped=true"), "{:?}", rec.events());
+}
+
+/// A chain whose records allow a restore stops the writers even when the
+/// first plan finds nothing to restore, and keeps them stopped through the
+/// binary move; no epoch, no data change.
+#[test]
+fn r3_h2_a_compatible_database_is_decided_with_the_writers_stopped() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute("INSERT INTO items (v) VALUES ('kept')", []).unwrap();
+    let report = r.rollback(&rec).unwrap();
+    assert!(report.restored.is_empty() && report.epoch.is_none());
+    let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items WHERE v = 'kept'", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 1);
+    let ev = rec.events();
+    assert!(ev.iter().any(|e| e.starts_with("stop ")), "{ev:?}");
+    assert!(ev.iter().any(|e| e == "verify gate=true stopped=true"), "{ev:?}");
+    assert!(!r.gate_closed() && rec.loaded().len() == 2);
+}
+
+/// The plan is checked again immediately before the binary moves, also by
+/// a recovery: a journal in `applying` whose databases changed meanwhile
+/// (a write that did not take the writers lock) is undone, never completed
+/// over a schema the target does not know.
+#[test]
+fn r3_h2_a_recovery_checks_the_plan_again_before_the_binary_moves() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    let l = r.layout();
+    let w = r.window();
+    // The journal a rollback leaves after its preparation found a.db
+    // compatible: applying, nothing done yet.
+    let rt = generations::rollback::RollbackTxn {
+        target: w.target,
+        from: 2,
+        chain: w.chain.clone(),
+        reason: "test".into(),
+        window_id: Some(w.id.clone()),
+        phase: generations::rollback::Phase::Applying,
+        steps: Vec::new(),
+        replaced_dir: None,
+        lost: Vec::new(),
+        stopped: rec.loaded(),
+        quiesced: true,
+        terminated: Vec::new(),
+        epoch: None,
+        binary_done: false,
+        confirmations_invalidated: None,
+        reconciled: None,
+        records_done: false,
+    };
+    let t = generations::txn::new(&l, "r-test".into(), r.cfg(), generations::txn::Op::Rollback(Box::new(rt)));
+    generations::txn::save(&l, &t).unwrap();
+    // Meanwhile the candidate's migration landed.
+    r.db("a.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+    match r.recover(&rec) {
+        generations::txn::Recovered::RollbackNotStarted { reason } => assert!(reason.contains("changed"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.installed_text().contains("build two"), "the binary did not move");
+    assert!(!l.txn_path().exists() && !r.gate_closed());
+    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0);
+    assert_eq!(r.window().status, Status::Open, "the window decides again; the next rollback restores a.db");
+    let report = r.rollback(&rec).unwrap();
+    assert_eq!(report.restored, vec!["memory/a.db".to_string()]);
+}
+
+fn r3_rust_schema_step(pool: &sqlx::SqlitePool) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
+    Box::pin(async move {
+        sqlx::query("ALTER TABLE items DROP COLUMN v").execute(pool).await?;
+        anyhow::bail!("the process failed after its Rust migration committed but before its ledger row")
+    })
+}
+
+/// Review r3 H3 reproduction with the production runner: a Rust step
+/// commits a table change and fails before its ledger row. The attempt row
+/// (and the schema that no longer matches the snapshot) make the rollback
+/// restore a.db.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_h3_a_committed_rust_migration_without_its_ledger_row_is_restored() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute("INSERT INTO items (v) VALUES ('before')", []).unwrap();
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    let pool = nucleus_core::db::open(&r.root.join("memory/a.db")).await.unwrap();
+    let e = nucleus_core::migrate::migrate_steps(
+        &pool,
+        &[nucleus_core::migrate::Migration { version: 2, name: "rebuild", step: nucleus_core::migrate::Step::Rust(r3_rust_schema_step) }],
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("before its ledger row"));
+    pool.close().await;
+    assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1], "the ledger looks compatible");
+    assert_eq!(generations::schema::attempts(&r.db("a.db")).unwrap(), vec![2]);
+    let report = tokio::task::block_in_place(|| r.rollback(&rec)).unwrap();
+    assert_eq!(report.restored, vec!["memory/a.db".to_string()]);
+    assert!(r.installed_text().contains("build one"));
+    let v: String = r.db("a.db").query_row("SELECT v FROM items", [], |x| x.get(0)).unwrap();
+    assert_eq!(v, "before", "the column the step dropped is back");
+}
+
+/// The same without the attempt row (a structure change made by a binary
+/// without it, or by hand): the ledger is still the snapshot's, the schema
+/// is not, so the database is restored.
+#[test]
+fn r3_h3_a_structure_change_without_any_ledger_evidence_is_restored() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute_batch("ALTER TABLE items DROP COLUMN v;").unwrap();
+    let report = r.rollback(&rec).unwrap();
+    assert_eq!(report.restored, vec!["memory/a.db".to_string()]);
+    assert!(r.db("a.db").prepare("SELECT v FROM items").is_ok());
+}
+
+/// Review r3 M1 reproduction: G2 shrinks a large database, G3 is a fix in
+/// the window. The reserve after G3 holds the whole rollback of the chain
+/// (the earliest, large snapshot), on every file system.
+#[test]
+fn r3_m1_a_fix_after_a_shrinking_migration_keeps_the_whole_reserve() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute_batch("INSERT INTO items(v) VALUES(zeroblob(2000000)); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES(2,'m','now'); DELETE FROM items; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let rep = r.install(&rec, &r.build("three", &[("memory/a.db", &[1, 2, 3])], FAIL));
+    assert!(rep.reserve.is_ok(), "{:?}", rep.reserve);
+    let l = r.layout();
+    let w = r.window();
+    assert_eq!(w.chain, vec![2, 3]);
+    let p = generations::rollback::plan(&l, w.target, &w.chain).unwrap();
+    let needed = generations::rollback::budget(&l, w.target, 3, &p.considered).unwrap();
+    let reserved = store::reserve_credit(&l);
+    for (dev, (_, bytes)) in &needed.needs {
+        assert!(reserved.get(dev).copied().unwrap_or(0) >= *bytes, "device {dev}: needs {bytes}, reserved {:?}", reserved);
+    }
+    assert!(reserved.values().sum::<u64>() > 4_000_000, "the 2 MB snapshot is restored and counted: {reserved:?}");
+    // The rollback restores the large snapshot.
+    let report = r.rollback(&rec).unwrap();
+    assert_eq!(report.restored, vec!["memory/a.db".to_string()]);
+    assert!(!l.reserve_record().exists());
+}
+
+/// A reserve that cannot grow keeps what it held, and the install says so
+/// (and alerts) instead of dropping it.
+#[test]
+fn r3_m1_a_reserve_that_cannot_grow_keeps_what_it_held() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute_batch("INSERT INTO items(v) VALUES(zeroblob(500000)); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    let l = r.layout();
+    let before: store::Reserve = store::read_json(&l.reserve_record()).unwrap().unwrap();
+    let held: u64 = before.files.iter().map(|f| f.2).sum();
+    assert!(held > 0);
+    // The candidate grows a.db; the fix needs a larger reserve, and its
+    // file cannot be changed.
+    r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES(2,'m','now'); INSERT INTO items(v) VALUES(zeroblob(3000000)); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    for (f, _, _) in &before.files {
+        assert!(std::process::Command::new("chflags").arg("uchg").arg(f).status().unwrap().success());
+    }
+    let rep = r.install(&rec, &r.build("three", &[("memory/a.db", &[1, 2, 3])], FAIL));
+    for (f, _, _) in &before.files {
+        std::process::Command::new("chflags").arg("nouchg").arg(f).status().unwrap();
+    }
+    let e = rep.reserve.unwrap_err();
+    assert!(e.contains("holds only"), "{e}");
+    assert!(rec.alert_keys().contains(&"reserve".to_string()), "{:?}", rec.alert_keys());
+    let after: store::Reserve = store::read_json(&l.reserve_record()).unwrap().unwrap();
+    for (f, dev, b) in &before.files {
+        assert!(after.files.iter().any(|(g, d, c)| g == f && d == dev && c == b), "{f:?} kept at {b}: {after:?}");
+        assert_eq!(std::fs::metadata(f).unwrap().len(), *b);
+    }
+}
+
+/// Review r3 H1: a rollback target that prints this protocol but cannot
+/// read the files this build writes (here: it refuses an unknown field, as
+/// the previous build refused `writer_stop_timeout`), or that prints
+/// another protocol, gets no window: the install is refused, nothing is
+/// installed; with `without_window` it installs without a window.
+#[test]
+fn r3_h1_a_target_that_cannot_read_the_new_state_refuses_the_install() {
+    for (protocol, reads) in [(store::PROTOCOL.to_string(), false), ("2".to_string(), true)] {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.install(&rec, &r.build_speaking("old", &[], PASS, &protocol, reads));
+        let before = r.installed_text();
+        let e = r.try_install(&rec, &r.build("new", &[], PASS)).unwrap_err();
+        assert!(e.downcast_ref::<install::NoSupervisor>().is_some(), "{e:#}");
+        let msg = format!("{e:#}");
+        assert!(msg.contains(if reads { "speaks supervisor protocol" } else { "added_later" }), "{msg}");
+        assert_eq!(r.installed_text(), before, "nothing was installed");
+        assert!(store::load_window(&r.layout()).unwrap().is_none(), "no window");
+        assert!(!r.layout().gen_dir(2).exists(), "the generation was removed");
+        assert!(rec.launches.lock().unwrap().is_empty(), "no supervisor started");
+        let args = install::Args { binary: r.build("new", &[], PASS), without_window: true, ..Default::default() };
+        let rep = install::install(&r.layout(), &r.cfg(), &rec.deps(), &args).unwrap();
+        assert!(rep.window.is_none() && r.installed_text().contains("build new"));
+    }
+}
+
+/// Review r3 H1, older state: a journal or an open window written under an
+/// earlier protocol (no `protocol` field) is never changed by this build;
+/// the install is refused and names the binary that completes it.
+#[test]
+fn r3_h1_an_older_journal_or_window_is_left_to_the_binary_that_wrote_it() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    r.install(&rec, &r.build("bad", &[], FAIL));
+    let l = r.layout();
+    // An open window of the earlier protocol.
+    let mut v: serde_json::Value = store::read_json(&l.window_path()).unwrap().unwrap();
+    v.as_object_mut().unwrap().remove("protocol");
+    store::write_json(&l.window_path(), &v).unwrap();
+    let window_bytes = std::fs::read(l.window_path()).unwrap();
+    let e = r.try_install(&rec, &r.build("fix", &[], PASS)).unwrap_err();
+    assert!(format!("{e:#}").contains("protocol 2 or earlier") && format!("{e:#}").contains("supervisor/nucleus generations supervise"), "{e:#}");
+    assert_eq!(std::fs::read(l.window_path()).unwrap(), window_bytes);
+    assert!(r.installed_text().contains("build bad"));
+
+    // An interrupted journal of the earlier protocol.
+    let r = Root::new("1h");
+    r.install(&rec, &r.build("good", &[], PASS));
+    let l = r.layout();
+    let sample = generations::protocol::samples(&r.root, &r.cfg()).into_iter().find(|s| s.0 == "txn-rollback-applying.json").unwrap().2;
+    let mut old = sample;
+    old.as_object_mut().unwrap().remove("protocol");
+    store::write_json(&l.txn_path(), &old).unwrap();
+    let journal = std::fs::read(l.txn_path()).unwrap();
+    let e = r.try_install(&rec, &r.build("next", &[], PASS)).unwrap_err();
+    assert!(format!("{e:#}").contains("protocol 2 or earlier"), "{e:#}");
+    let e = {
+        let _lock = store::FileLock::acquire(&l.lock_path()).unwrap();
+        generations::txn::recover(&l, &rec.deps()).unwrap_err()
+    };
+    assert!(format!("{e:#}").contains("protocol 2 or earlier"), "{e:#}");
+    assert_eq!(std::fs::read(l.txn_path()).unwrap(), journal, "the journal is unchanged");
+    assert!(r.installed_text().contains("build good"));
 }

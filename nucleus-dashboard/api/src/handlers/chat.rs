@@ -213,7 +213,7 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migr
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: "memory/chat.db", migrations: MIGRATIONS };
 
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
-    nucleus_core::migrate::migrate(pool, MIGRATIONS).await?;
+    nucleus_core::migrate::migrate(pool, &SCHEMA).await?;
     Ok(())
 }
 

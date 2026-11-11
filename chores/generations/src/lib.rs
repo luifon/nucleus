@@ -19,6 +19,7 @@
 
 pub mod deps;
 pub mod install;
+pub mod protocol;
 pub mod reconcile;
 pub mod rollback;
 pub mod schema;
@@ -61,6 +62,10 @@ enum Cmd {
         /// The source revision of the build, for the record.
         #[arg(long)]
         source_rev: Option<String>,
+        /// Install even when the rollback target cannot supervise this
+        /// build's check window: no window and no automatic rollback.
+        #[arg(long)]
+        without_window: bool,
     },
     /// Run the window supervisor until no window and no transaction is open.
     Supervise {
@@ -97,6 +102,13 @@ enum Cmd {
     },
     /// Print the window supervisor protocol of this build.
     Protocol,
+    /// Read the files of a protocol probe written by a newer build's
+    /// install; prints `ok <protocol>` when this build can supervise them
+    /// (review r3 H1).
+    AcceptsState {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 /// The workspace root: `--root`, else `NUCLEUS_WORKSPACE_ROOT` (from the
@@ -123,7 +135,7 @@ fn layout(root: &Path, cfg: &GenerationsConfig) -> Layout {
 /// True when `dir` holds an open window or an unfinished transaction.
 fn active(root: &Path, dir: &Path) -> bool {
     let l = Layout::new(root, dir);
-    l.txn_path().exists() || store::read_json::<window::Window>(&l.window_path()).ok().flatten().is_some_and(|w| w.is_open())
+    l.txn_path().exists() || store::load_window(&l).map(|w| w.is_some_and(|w| w.is_open())).unwrap_or(true)
 }
 
 /// The layout and settings of a recovery command (supervise, status, keep,
@@ -207,13 +219,18 @@ fn run_sync(cli: Cli) -> Result<()> {
             println!("{}", store::PROTOCOL);
             Ok(())
         }
-        Cmd::Install { binary, root, built_at, source_rev } => {
+        Cmd::AcceptsState { dir } => {
+            protocol::read_probe(&dir)?;
+            println!("ok {}", store::PROTOCOL);
+            Ok(())
+        }
+        Cmd::Install { binary, root, built_at, source_rev, without_window } => {
             let root = resolve_root(root)?;
             let cfg = nucleus_core::config::load_generations(&root)?;
             let l = layout(&root, &cfg);
             let p = Production::new(&l, &cfg)?;
             let binary = std::fs::canonicalize(&binary).with_context(|| format!("{}", binary.display()))?;
-            let r = install::install(&l, &cfg, &p.deps(), &install::Args { binary, built_at, source_rev })?;
+            let r = install::install(&l, &cfg, &p.deps(), &install::Args { binary, built_at, source_rev, without_window })?;
             print_install(&l, &r);
             Ok(())
         }
@@ -283,6 +300,9 @@ fn print_install(l: &Layout, r: &install::Report) {
         Ok(_) => {}
         Err(e) => eprintln!("restarting the services failed: {e}"),
     }
+    if let Err(e) = &r.reserve {
+        eprintln!("the space reserve for a rollback is incomplete: {e}");
+    }
     if let Err(e) = &r.supervisor {
         eprintln!("starting the window supervisor failed: {e}; the generations-supervisor launchd job starts it within a minute");
     }
@@ -290,7 +310,7 @@ fn print_install(l: &Layout, r: &install::Report) {
 
 fn status(l: &Layout, json: bool) -> Result<()> {
     let state = store::load_state(l)?;
-    let window = store::read_json::<window::Window>(&l.window_path())?;
+    let window = store::load_window(&l)?;
     let journal = txn::load(l)?;
     let mut gens = Vec::new();
     for n in l.generations()? {
@@ -361,7 +381,7 @@ fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
     let report = {
         let _lock = store::FileLock::acquire(&l.lock_path())?;
         txn::recover(&l, &p.deps()).context("an earlier install or rollback is not finished, and completing it failed")?;
-        if let Some(w) = store::read_json::<window::Window>(&l.window_path())?.filter(|w| w.is_open()) {
+        if let Some(w) = store::load_window(&l)?.filter(|w| w.is_open()) {
             drop(_lock);
             supervisor::answer(&l, window::Decision::RollBackNow)?;
             println!(

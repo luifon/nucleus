@@ -21,9 +21,13 @@
 //!    that do not exist yet (`absent_before`, H6);
 //! 7. snapshots every database whose ledger lacks a version of the
 //!    candidate, into the previous generation's directory;
-//! 8. copies the rollback target's binary to `supervisor/nucleus`, and
-//!    records the services' state as the window's baseline before anything
-//!    is restarted (review M1);
+//! 8. has the rollback target read the exact window, journal, settings and
+//!    records this install writes (`generations accepts-state`, review r3
+//!    H1); a target of another supervisor protocol, or one that cannot
+//!    read them, gets no window and the install is refused unless the
+//!    operator asked for `--without-window`; then copies the target's
+//!    binary to `supervisor/nucleus`, and records the services' state as
+//!    the window's baseline before anything is restarted (review M1);
 //! 9. writes the journal (H1), then [`resume`]: moves a copy of generation
 //!    N over `target/release/nucleus` by one rename of a verified copy,
 //!    writes `state.json` and the window, removes generations beyond
@@ -33,7 +37,10 @@
 //! and removes what the install created. A failure after the rename leaves
 //! the journal; the window supervisor (started from the target's binary)
 //! completes the remaining steps. Once the journal is removed, the space a
-//! rollback of the window needs is allocated as reserve files (review M2).
+//! rollback of the whole chain needs (every action its records allow, at
+//! the snapshots' sizes, review r3 M1) is allocated as reserve files,
+//! resized in place so a failure never leaves less than before (review
+//! M2).
 //! After the lock is released the install restarts the services and starts
 //! the window supervisor.
 
@@ -55,7 +62,25 @@ pub struct Args {
     pub binary: PathBuf,
     pub built_at: Option<String>,
     pub source_rev: Option<String>,
+    /// Install even when the rollback target cannot supervise this build's
+    /// check window (another supervisor protocol, or a binary from before
+    /// ADR-043): no window, no automatic rollback. The operator's explicit
+    /// choice (`--without-window`; `tools/build.sh` with
+    /// `NUCLEUS_INSTALL_WITHOUT_WINDOW=1`). Without it such an install is
+    /// refused (review r3 H1).
+    pub without_window: bool,
 }
+
+/// The rollback target cannot supervise this build's window; nothing was
+/// installed (review r3 H1).
+#[derive(Debug)]
+pub struct NoSupervisor(pub String);
+impl std::fmt::Display for NoSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NoSupervisor {}
 
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -73,10 +98,14 @@ pub struct Report {
     pub removed: Vec<u64>,
     pub restarted: Result<Vec<String>, String>,
     pub supervisor: Result<(), String>,
+    /// The space reserve for a rollback of the window: Ok when it holds
+    /// the whole rollback (review r3 M1).
+    pub reserve: Result<(), String>,
 }
 
 /// The journal of an install.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstallTxn {
     pub generation: u64,
     pub previous: Option<u64>,
@@ -107,7 +136,7 @@ pub fn claim_directory(l: &Layout) -> Result<()> {
     if let Some(old) = store::recorded_location(&l.root)? {
         if nucleus_core::config::physical_path(&old) != nucleus_core::config::physical_path(&l.dir) {
             let other = Layout::new(&l.root, &old);
-            let open_window = store::read_json::<Window>(&other.window_path()).ok().flatten().is_some_and(|w| w.is_open());
+            let open_window = store::load_window(&other).map(|w| w.is_some_and(|w| w.is_open())).unwrap_or(true);
             if open_window || other.txn_path().exists() {
                 bail!(
                     "[generations] dir changed to {} while a check window or a transaction is open in {}; end it there first (`{} generations status --dir {}`)",
@@ -133,7 +162,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     claim_directory(l)?;
     store::write_json(&l.settings_path(), cfg)?;
     let mut state = store::load_state(l)?;
-    let window = store::read_json::<Window>(&l.window_path())?;
+    let window = store::load_window(l)?;
 
     // The installed generation.
     let mut adopted = None;
@@ -165,6 +194,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                 removed: Vec::new(),
                 restarted: Ok(Vec::new()),
                 supervisor: Ok(()),
+                reserve: Ok(()),
             });
         }
     }
@@ -186,39 +216,48 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         );
     }
     let changes = schema::changes(&l.root, &schemas).context("reading the database ledgers")?;
+    let absent_before: Vec<String> =
+        schemas.databases.iter().filter(|d| !l.root.join(&d.db).exists()).map(|d| d.db.clone()).collect();
     // Space, per file system (review M2): the generation's copy, the
     // supervisor copy and the snapshots in the generations directory; the
     // temporary file of the rename beside the fixed path; and the reserve a
-    // rollback of the whole chain writes later (its copies of the binary;
-    // for each database, the saved copy and the reconciliation check copy in
-    // the generations directory, the restored pages and growth beside it).
+    // rollback of the whole chain writes later (review r3 M1): every
+    // database the chain's records allow it to restore, at the size of the
+    // snapshot it would restore (the earliest one, which a database that
+    // shrank since no longer shows), plus this install's own snapshots at
+    // the live size they are about to be copied at.
     let bin_bytes = std::fs::metadata(&args.binary)?.len();
-    let mut rollback_dbs: Vec<String> = changes.iter().map(|c| c.db.clone()).collect();
-    if let Some(w) = open {
-        if let Ok(p) = crate::rollback::plan(l, w.target, &w.chain) {
-            rollback_dbs.extend(p.dbs());
-        }
-    }
-    rollback_dbs.sort();
-    rollback_dbs.dedup();
     let snapshot_bytes: u64 = changes.iter().map(|c| store::db_bytes(&l.root.join(&c.db))).sum();
     let mut needs = store::SpaceBudget::default();
     needs.add(&l.dir, 2 * bin_bytes + snapshot_bytes)?;
     needs.add(&l.installed_bin(), bin_bytes)?;
-    let mut reserve = store::SpaceBudget::default();
-    reserve.add(&l.installed_bin(), bin_bytes)?;
-    for d in &rollback_dbs {
-        let live = l.root.join(d);
-        let b = store::db_bytes(&live);
-        reserve.add(&l.dir, 2 * b)?;
-        reserve.add(&live, 2 * b)?;
-    }
+    let reserve = match target {
+        Some(t) => {
+            let mut items: Vec<crate::rollback::BudgetItem> = Vec::new();
+            if let Some(w) = open {
+                let p = crate::rollback::plan(l, w.target, &w.chain)
+                    .context("planning the rollback of the open window to size its reserve; nothing was installed")?;
+                items.extend(p.considered.iter().map(crate::rollback::BudgetItem::of));
+            }
+            for c in &changes {
+                if !items.iter().any(|i| i.db == c.db) {
+                    items.push(crate::rollback::BudgetItem { db: c.db.clone(), restore_bytes: Some(store::db_bytes(&l.root.join(&c.db))) });
+                }
+            }
+            for d in &absent_before {
+                if !items.iter().any(|i| &i.db == d) {
+                    items.push(crate::rollback::BudgetItem { db: d.clone(), restore_bytes: None });
+                }
+            }
+            let target_bin = std::fs::metadata(l.gen_bin(t)).map(|m| m.len()).unwrap_or(bin_bytes);
+            crate::rollback::budget_items(l, target_bin, n, &items)?
+        }
+        None => store::SpaceBudget::default(),
+    };
     let mut total = needs.clone();
     total.merge(&reserve);
     total.check("the install and a later rollback", &store::reserve_credit(l)).context("nothing was installed")?;
 
-    let absent_before: Vec<String> =
-        schemas.databases.iter().filter(|d| !l.root.join(&d.db).exists()).map(|d| d.db.clone()).collect();
     let mut record = GenerationRecord {
         format: store::FORMAT,
         number: n,
@@ -306,7 +345,25 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             w.service_baseline = Some(states);
             w.service_boot = Some(boot);
         }
-        match supervisor_protocol(l, t) {
+        // Review r3 H1: the target must read the exact files this install
+        // writes (the window, the journal, the settings, the records) and
+        // speak this build's supervisor protocol.
+        let probe_journal = txn::new(
+            l,
+            format!("i-{n}"),
+            cfg.clone(),
+            Op::Install(Box::new(InstallTxn {
+                generation: n,
+                previous,
+                state_after: state_after.clone(),
+                window: Some(w.clone()),
+                supersedes: open.map(|o| o.id.clone()),
+            })),
+        );
+        let accepted = crate::protocol::install_probe(cfg, &w, &probe_journal, &state_after, &record, &l.root)
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|files| crate::protocol::target_accepts(l, t, &files));
+        match accepted {
             Ok(()) => {
                 if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
                     undo(l);
@@ -314,9 +371,15 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                 }
                 new_window = Some(w.clone());
             }
-            Err(why) => {
+            Err(why) if args.without_window => {
                 w.close(Status::Abandoned, w.started_at, format!("no window: {why}"));
-                no_window = Some(why);
+                no_window = Some(format!("{why}; installed without a window as asked (--without-window)"));
+            }
+            Err(why) => {
+                undo(l);
+                return Err(anyhow::Error::new(NoSupervisor(format!(
+                    "{why}, so no check window could roll this build back: nothing was installed. To install it without a window and without automatic rollback, run the install again with --without-window (tools/build.sh: NUCLEUS_INSTALL_WITHOUT_WINDOW=1)"
+                ))));
             }
         }
         window_rec = Some(w);
@@ -356,13 +419,27 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         )));
         }
     };
-    // The space a rollback of the window needs, allocated now (review M2).
+    // The space a rollback of the window needs, allocated now (review M2):
+    // the whole chain's rollback at the sizes of its snapshots (review r3
+    // M1). An existing reserve is resized in place and is never smaller
+    // than it was when the new size cannot be allocated.
     let reserved = match &new_window {
-        Some(_) => store::set_reserve(l, &reserve),
+        Some(w) => crate::rollback::reserve_for(l, w.target, &w.chain)
+            .or_else(|e| {
+                eprintln!("sizing the reserve from the chain's plan failed ({e:#}); using the estimate made before the install");
+                Ok::<_, anyhow::Error>(reserve.clone())
+            })
+            .and_then(|b| store::set_reserve(l, &b)),
         None => store::drop_reserve(l),
     };
-    if let Err(e) = reserved {
-        eprintln!("allocating the space reserve for a rollback failed: {e:#}; a rollback checks the free space again before it starts");
+    let reserve_result = reserved.map_err(|e| format!("{e:#}"));
+    if let (Err(e), Some(w)) = (&reserve_result, &new_window) {
+        deps.alerter.alert(
+            &format!("{}:reserve", w.id),
+            &format!(
+                "⚠️ The space reserve for a rollback of generation {n} could not be allocated in full: {e}. A rollback checks the free space again before it starts and does not start without it; free space on that file system."
+            ),
+        );
     }
     drop(lock);
 
@@ -383,6 +460,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         removed,
         restarted,
         supervisor,
+        reserve: reserve_result,
     })
 }
 
@@ -413,7 +491,7 @@ pub fn resume(l: &Layout, deps: &Deps, _t: &Txn, it: &InstallTxn) -> Result<Vec<
         }
     }
     store::write_json(&l.state_path(), &it.state_after)?;
-    let current = store::read_json::<Window>(&l.window_path())?;
+    let current = store::load_window(l)?;
     if let (Some(id), Some(mut old)) = (&it.supersedes, current.clone()) {
         if &old.id == id && old.is_open() {
             old.close(Status::Superseded, chrono::Utc::now().timestamp(), format!("generation {n} installed inside the window"));
@@ -429,7 +507,7 @@ pub fn resume(l: &Layout, deps: &Deps, _t: &Txn, it: &InstallTxn) -> Result<Vec<
             }
         }
     }
-    let w = store::read_json::<Window>(&l.window_path())?;
+    let w = store::load_window(l)?;
     let removed = rotate(l, &it.state_after, w.as_ref())?;
     txn::finish(l)?;
     Ok(removed)
@@ -498,18 +576,6 @@ fn adopt(l: &Layout, state: &mut State) -> Result<u64> {
     state.known_good = Some(n);
     store::write_json(&l.state_path(), state)?;
     Ok(n)
-}
-
-/// Ok when the target generation can run a window supervisor of this
-/// protocol. An adopted binary built before ADR-043 cannot; then no window
-/// runs, because the supervisor must not run from the candidate.
-fn supervisor_protocol(l: &Layout, target: u64) -> std::result::Result<(), String> {
-    let bin = l.gen_bin(target);
-    match run_with_timeout(&bin, &["generations".into(), "protocol".into()], &l.root, Duration::from_secs(10)) {
-        Ok(o) if o.ok && o.stdout.trim() == store::PROTOCOL.to_string() => Ok(()),
-        Ok(o) if o.ok => Err(format!("generation {target} speaks supervisor protocol {:?}, this build {}", o.stdout.trim(), store::PROTOCOL)),
-        Ok(_) | Err(_) => Err(format!("generation {target} has no window supervisor (built before ADR-043)")),
-    }
 }
 
 /// Remove the oldest generations beyond [`store::KEEP`]. Never removed: the

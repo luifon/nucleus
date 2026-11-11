@@ -478,7 +478,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 
     let db_path = workspace_root.join(DB_PATH);
     let pool = db::open(&db_path).await.context("opening discord.db")?;
-    nucleus_core::migrate::migrate(&pool, MIGRATIONS)
+    nucleus_core::migrate::migrate(&pool, &SCHEMA)
         .await
         .context("migrating discord.db")?;
 

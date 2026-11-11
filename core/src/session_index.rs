@@ -76,7 +76,7 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH,
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 

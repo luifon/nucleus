@@ -117,7 +117,7 @@ impl Writer {
     /// from `<workspace_root>/nucleus.toml`.
     pub async fn open_at(workspace_root: &Path, db: &Path, lock_path: &Path) -> Result<Self> {
         let pool = crate::db::open(db).await?;
-        crate::migrate::migrate(&pool, MIGRATIONS).await?;
+        crate::migrate::migrate(&pool, &SCHEMA).await?;
         Ok(Self { pool, lock_path: lock_path.to_path_buf(), workspace_root: workspace_root.to_path_buf() })
     }
 

@@ -101,6 +101,44 @@ pub fn ledger_of(path: &Path) -> Result<Vec<i64>> {
     ledger(&open_existing(path)?)
 }
 
+/// The versions of Rust migration steps that started and were never
+/// recorded as applied (`schema_migration_attempts`, review r3 H3); empty
+/// when the table does not exist.
+pub fn attempts(conn: &Connection) -> Result<Vec<i64>> {
+    let table = nucleus_core::migrate::ATTEMPTS_TABLE;
+    let exists: bool =
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!("SELECT version FROM {table} ORDER BY version"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn attempts_of(path: &Path) -> Result<Vec<i64>> {
+    attempts(&open_existing(path)?)
+}
+
+/// The schema of a database: every table, index, view and trigger with its
+/// SQL, without SQLite's own objects and the two migration ledgers. Two
+/// databases with the same fingerprint have the same structure (review r3
+/// H3: a migration that changed the structure without its ledger row shows
+/// here).
+pub fn fingerprint(conn: &Connection) -> Result<Vec<(String, String, String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master
+         WHERE name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_migrations', ?1)
+         ORDER BY type, name",
+    )?;
+    let rows = stmt.query_map([nucleus_core::migrate::ATTEMPTS_TABLE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn fingerprint_of(path: &Path) -> Result<Vec<(String, String, String, Option<String>)>> {
+    fingerprint(&open_existing(path)?)
+}
+
 /// A database the new build changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {

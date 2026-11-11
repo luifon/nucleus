@@ -30,6 +30,17 @@
 //!   writes committed before that precede the restore's copies, because
 //!   the restore takes the exclusive lock only after the process is gone.
 //!
+//! - **The writer registry** (`memory/writers.d/<pid>.lock`, review r3 M2).
+//!   Before it takes the shared lock, a process creates its own file there,
+//!   writes its pid and command line into it, and holds an exclusive `flock`
+//!   on it for as long as it holds the shared lock. A registry file whose
+//!   lock can be taken belongs to a process that has exited. So the restore
+//!   can name every process that still holds the shared lock, wherever it
+//!   was started (launchd, a terminal, a detached child), without a process
+//!   scan. A writer that neither exits nor starts another transaction
+//!   within the wait (idle or hung) is sent SIGTERM, then SIGKILL, and the
+//!   restore reports which processes it stopped; the wait is bounded.
+//!
 //! The `nucleus` binary also refuses every command but the ones the rollback
 //! and the window need ([`EXEMPT`]) at start ([`check`]); that early check
 //! gives a clear message, and the lock is the barrier.
@@ -149,9 +160,30 @@ pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
 
 // ── the writers lock ───────────────────────────────────────────────────────
 
+/// The directory of the writer registry.
+pub const WRITERS_DIR: &str = "memory/writers.d";
+
+/// How long a writer has to exit after SIGTERM, and then after SIGKILL,
+/// once the restore's wait has run out.
+pub const TERM_GRACE: Duration = Duration::from_secs(10);
+pub const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// This process's entry in the writer registry; removed when dropped.
+struct Registration {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 enum Hold {
-    /// This process writes to the root's databases.
-    Shared(#[allow(dead_code)] File),
+    /// This process writes to the root's databases: the shared writers
+    /// lock, and its registry entry.
+    Shared(#[allow(dead_code)] File, #[allow(dead_code)] Registration),
     /// This process restores the root's databases. `None` while it waits
     /// for the other writers to exit; then nothing else writes.
     Restorer(#[allow(dead_code)] Option<File>),
@@ -223,7 +255,7 @@ pub fn admit(root: &Path) -> Result<()> {
     let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     match holds.get(&k) {
         Some(Hold::Restorer(_)) => return Ok(()),
-        Some(Hold::Shared(_)) => {
+        Some(Hold::Shared(..)) => {
             return match closed(&k) {
                 Some(g) => {
                     eprintln!(
@@ -237,6 +269,8 @@ pub fn admit(root: &Path) -> Result<()> {
         }
         None => {}
     }
+    // The registry entry first: every holder of the shared lock has one.
+    let reg = register(&k)?;
     let f = lock_file(&k)?;
     if !try_flock(&f, libc::LOCK_SH)? {
         return Err(refused(&k, "the restore holds the writers lock"));
@@ -244,8 +278,107 @@ pub fn admit(root: &Path) -> Result<()> {
     if let Some(g) = closed(&k) {
         return Err(refused(&k, &format!("rollback {}, since {}", g.txn, g.since)));
     }
-    holds.insert(k, Hold::Shared(f));
+    holds.insert(k, Hold::Shared(f, reg));
     Ok(())
+}
+
+/// One process that holds the shared writers lock of a root.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Writer {
+    pub pid: i32,
+    pub command: String,
+    pub since: String,
+}
+
+impl std::fmt::Display for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pid {} `{}` (since {})", self.pid, self.command, self.since)
+    }
+}
+
+/// Create and lock this process's registry entry under `root`.
+fn register(root: &Path) -> Result<Registration> {
+    let dir = root.join(WRITERS_DIR);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(format!("{}.lock", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    if !try_flock(&f, libc::LOCK_EX)? {
+        bail!("{} is locked by another process", path.display());
+    }
+    let me = Writer {
+        pid: std::process::id() as i32,
+        command: std::env::args().collect::<Vec<_>>().join(" "),
+        since: chrono::Utc::now().to_rfc3339(),
+    };
+    f.write_all(serde_json::to_string(&me)?.as_bytes())?;
+    f.sync_all()?;
+    Ok(Registration { _file: f, path })
+}
+
+/// The processes registered as writers of `root` that are still running
+/// (their entry is locked). Entries of exited processes are removed.
+pub fn live_writers(root: &Path) -> Vec<Writer> {
+    let dir = key(root).join(WRITERS_DIR);
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return out };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("lock") {
+            continue;
+        }
+        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { continue };
+        match try_flock(&f, libc::LOCK_EX) {
+            // Its process has exited.
+            Ok(true) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(false) => {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let pid_from_name = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<i32>().ok());
+                let w = serde_json::from_str::<Writer>(&text).ok().or_else(|| {
+                    pid_from_name.map(|pid| Writer { pid, command: "(unknown)".into(), since: String::new() })
+                });
+                if let Some(w) = w {
+                    out.push(w);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    out.sort_by_key(|w| w.pid);
+    out
+}
+
+/// Send `signal` to `w` if its registry entry is still locked (its process
+/// still runs). Returns true when the signal was sent.
+fn signal_writer(root: &Path, w: &Writer, signal: i32) -> bool {
+    if w.pid <= 1 || w.pid == std::process::id() as i32 {
+        return false;
+    }
+    let path = key(root).join(WRITERS_DIR).join(format!("{}.lock", w.pid));
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { return false };
+    if try_flock(&f, libc::LOCK_EX).unwrap_or(true) {
+        // Exited meanwhile; the pid may already belong to another process.
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
+    // SAFETY: kill with a pid read from a registry entry that its process
+    // still holds locked.
+    unsafe { libc::kill(w.pid, signal) == 0 }
+}
+
+/// What [`acquire_exclusive`] had to do to get the writers lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Acquired {
+    /// Writers that had not exited within the wait and were sent SIGTERM
+    /// (and SIGKILL when they did not exit after it).
+    pub terminated: Vec<Writer>,
 }
 
 /// [`admit`] for the root of the database at `db`; a database outside a
@@ -260,39 +393,78 @@ pub fn admit_db(db: &Path) -> Result<()> {
 /// Become the restorer of `root`: close the gate with `gate`, then wait
 /// until no other process has a database of `root` open (each holds the
 /// shared lock until it exits, and an admitted one exits at its next
-/// transaction), at most `timeout`. This process is admitted throughout.
-/// Kept until [`release_exclusive`] or the end of the process; on a timeout
+/// transaction), at most `timeout`. A writer still registered after that
+/// (idle or hung, review r3 M2) is sent SIGTERM and given [`TERM_GRACE`],
+/// then SIGKILL and [`KILL_GRACE`]; the processes signalled are returned.
+/// When the lock still cannot be taken (a holder that is not registered),
+/// the error names what is known. This process is admitted throughout.
+/// Kept until [`release_exclusive`] or the end of the process; on an error
 /// the caller opens the gate and calls [`release_exclusive`].
-pub fn acquire_exclusive(root: &Path, gate: &Gate, timeout: Duration) -> Result<()> {
+pub fn acquire_exclusive(root: &Path, gate: &Gate, timeout: Duration) -> Result<Acquired> {
     let k = key(root);
     {
         let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(holds.get(&k), Some(Hold::Restorer(Some(_)))) {
             drop(holds);
-            return close(&k, gate);
+            close(&k, gate)?;
+            return Ok(Acquired::default());
         }
-        // This process's own shared lock would block its exclusive one, and
-        // its own pools must not stop it when the gate closes.
+        // This process's own shared lock (and registry entry) would block
+        // its exclusive one, and its own pools must not stop it when the
+        // gate closes.
         holds.insert(k.clone(), Hold::Restorer(None));
     }
     close(&k, gate)?;
     let f = lock_file(&k)?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if try_flock(&f, libc::LOCK_EX)? {
-            HOLDS.lock().unwrap_or_else(|e| e.into_inner()).insert(k, Hold::Restorer(Some(f)));
-            return Ok(());
+    let wait = |until: Duration| -> Result<bool> {
+        let deadline = Instant::now() + until;
+        loop {
+            if try_flock(&f, libc::LOCK_EX)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if Instant::now() >= deadline {
-            bail!(
-                "a process still has databases of {} open after {}s (it holds {} shared); every writer must exit before a restore",
-                k.display(),
-                timeout.as_secs(),
-                WRITERS_LOCK
-            );
+    };
+    let mut acquired = Acquired::default();
+    let mut got = wait(timeout)?;
+    if !got {
+        for (signal, grace) in [(libc::SIGTERM, TERM_GRACE), (libc::SIGKILL, KILL_GRACE)] {
+            let live = live_writers(&k);
+            if live.is_empty() {
+                // Nothing registered to stop: waiting longer would not help.
+                break;
+            }
+            for w in &live {
+                if signal_writer(&k, w, signal) && !acquired.terminated.iter().any(|t| t.pid == w.pid) {
+                    eprintln!("stopping {w}: it kept databases of {} open past the restore's wait", k.display());
+                    acquired.terminated.push(w.clone());
+                }
+            }
+            got = wait(grace)?;
+            if got {
+                break;
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
+    if !got {
+        let live = live_writers(&k);
+        let who = if live.is_empty() {
+            "no registered process holds it; a process that took it without registering (not through nucleus_core) keeps it".to_string()
+        } else {
+            live.iter().map(|w| w.to_string()).collect::<Vec<_>>().join("; ")
+        };
+        bail!(
+            "a process still has databases of {} open after {}s and SIGTERM and SIGKILL (it holds {} shared): {who}; every writer must exit before a restore",
+            k.display(),
+            timeout.as_secs(),
+            WRITERS_LOCK
+        );
+    }
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).insert(k, Hold::Restorer(Some(f)));
+    Ok(acquired)
 }
 
 /// Give up this process's shared writers lock of `root`. Only for a caller
@@ -302,7 +474,7 @@ pub fn acquire_exclusive(root: &Path, gate: &Gate, timeout: Duration) -> Result<
 pub fn release_shared(root: &Path) {
     let k = key(root);
     let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(holds.get(&k), Some(Hold::Shared(_))) {
+    if matches!(holds.get(&k), Some(Hold::Shared(..))) {
         holds.remove(&k);
     }
 }
@@ -356,7 +528,9 @@ mod tests {
         assert!(admit_db(&db).is_err(), "a new writer is refused and holds nothing");
         open(&root).unwrap();
         admit_db(&db).unwrap();
+        assert_eq!(live_writers(&root).len(), 1, "this process is registered");
         acquire_exclusive(&root, &gate, Duration::from_secs(1)).unwrap();
+        assert!(live_writers(&root).is_empty(), "the restorer is not a writer");
         assert!(closed(&root).is_some());
         assert!(admit_db(&db).is_ok(), "the restorer writes");
         release_exclusive(&root);

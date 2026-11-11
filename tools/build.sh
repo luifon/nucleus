@@ -159,8 +159,13 @@ SOURCE_REV="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)"
 if [ -n "$SOURCE_REV" ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
   SOURCE_REV="$SOURCE_REV+changes"
 fi
+# NUCLEUS_INSTALL_WITHOUT_WINDOW=1: install even when the installed build
+# cannot supervise this build's check window (the install says so and is
+# refused otherwise); there is then no automatic rollback (ADR-043).
+WITHOUT_WINDOW=""
+[ "${NUCLEUS_INSTALL_WITHOUT_WINDOW:-}" = 1 ] && WITHOUT_WINDOW="--without-window"
 if ! "$NEW" generations install --binary "$REPO/$NEW" --root "$REPO" --built-at "$BUILT_AT" \
-    ${SOURCE_REV:+--source-rev "$SOURCE_REV"}; then
+    ${SOURCE_REV:+--source-rev "$SOURCE_REV"} ${WITHOUT_WINDOW:+"$WITHOUT_WINDOW"}; then
   echo "✖ the install of the new build failed (see above)" >&2
   exit 1
 fi

@@ -319,7 +319,7 @@ async fn rebuild_v4_tx(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
@@ -342,7 +342,7 @@ pub async fn open_snapshot(workspace_root: &Path) -> Result<(tempfile::TempDir, 
         ro.close().await;
     }
     let pool = crate::db::open(&copy).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok((dir, pool))
 }
 

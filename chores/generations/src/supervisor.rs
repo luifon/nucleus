@@ -143,6 +143,12 @@ pub mod texts {
             }
             s.push_str(" Every approval and confirmation that was waiting must be given again.");
         }
+        if !r.terminated.is_empty() {
+            s.push_str(&format!(
+                "\nThese processes kept databases open past the wait and were stopped with a signal (rerun their work if it matters): {}.",
+                r.terminated.join("; ")
+            ));
+        }
         if let Err(e) = &r.restarted {
             s.push_str(&format!("\nRestarting the services failed: {e}"));
         }
@@ -241,7 +247,7 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
             continue;
         }
 
-        let Some(mut w) = store::read_json::<Window>(&l.window_path())? else {
+        let Some(mut w) = store::load_window(l)? else {
             drop(running.take());
             drop(lock);
             return Ok(());
@@ -367,7 +373,7 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                 drop(lock);
                 let round = run_round(l, &cfg, &w, deps)?;
                 let lock = store::FileLock::acquire(&l.lock_path())?;
-                let Some(mut current) = store::read_json::<Window>(&l.window_path())? else { continue };
+                let Some(mut current) = store::load_window(l)? else { continue };
                 if current.id != w.id || !current.is_open() {
                     continue; // replaced by a fix, or answered meanwhile
                 }
@@ -414,7 +420,7 @@ fn snapshot_dbs(l: &Layout, w: &Window) -> Vec<String> {
 pub fn answer(l: &Layout, decision: crate::window::Decision) -> Result<Window> {
     let _lock = store::FileLock::acquire(&l.lock_path())?;
     store::check_owner(l)?;
-    let Some(mut w) = store::read_json::<Window>(&l.window_path())? else {
+    let Some(mut w) = store::load_window(l)? else {
         anyhow::bail!("no check window is open");
     };
     if !w.is_open() {

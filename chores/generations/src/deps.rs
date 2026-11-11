@@ -24,6 +24,7 @@ pub trait Verifier: Send + Sync {
 
 /// One launchd job that runs the binary, as `launchctl print` shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceState {
     pub label: String,
     /// KeepAlive: a process should always run.

@@ -68,6 +68,10 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // ADR-043 (review r3 L1): every store migrates only its registered
+    // schema, so a database missing from the registry fails at its first
+    // open instead of running without update snapshots.
+    nucleus_core::migrate::install_registry(schemas::ALL);
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
         print!("{USAGE}");

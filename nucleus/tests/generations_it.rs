@@ -145,3 +145,122 @@ fn a_candidate_that_exits_at_once_is_rolled_back_by_the_previous_generation() {
 fn a_candidate_that_hangs_is_rolled_back_by_the_previous_generation() {
     run_case("4s", "1s", "sleep 600");
 }
+
+// ── review r3 H1 / L2: the real binary as the rollback target ──────────────
+
+/// The real binary reads the exact probe this build writes, and refuses a
+/// probe with a field it does not know, of another protocol, or with a
+/// journal of the earlier protocol.
+#[test]
+fn r3_h1_the_real_target_reads_this_builds_state_and_refuses_newer_state() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = nucleus_core::config::GenerationsConfig::default();
+    let files = generations::protocol::samples(t.path(), &cfg);
+    let accepts = |dir: &Path| {
+        let out = Command::new(real_bin()).args(["generations", "accepts-state", "--dir"]).arg(dir).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let ok = t.path().join("ok");
+    generations::protocol::write_probe(&ok, &files).unwrap();
+    let (good, stdout, stderr) = accepts(&ok);
+    assert!(good, "{stderr}");
+    assert_eq!(stdout, format!("ok {}", generations::store::PROTOCOL));
+
+    let mut newer = files.clone();
+    let i = newer.iter().position(|f| f.0 == "settings.json").unwrap();
+    newer[i].2.as_object_mut().unwrap().insert("added_setting".into(), serde_json::json!("1s"));
+    let d = t.path().join("newer");
+    generations::protocol::write_probe(&d, &newer).unwrap();
+    let (good, _, stderr) = accepts(&d);
+    assert!(!good && stderr.contains("added_setting"), "{stderr}");
+
+    let mut older = files.clone();
+    let i = older.iter().position(|f| f.0 == "txn-rollback-applying.json").unwrap();
+    older[i].2.as_object_mut().unwrap().remove("protocol");
+    let d = t.path().join("older");
+    generations::protocol::write_probe(&d, &older).unwrap();
+    let (good, _, stderr) = accepts(&d);
+    assert!(!good && stderr.contains("protocol 2 or earlier"), "{stderr}");
+}
+
+struct ObstructStateAtRename(PathBuf);
+impl generations::deps::Verifier for ObstructStateAtRename {
+    fn verify(&self, _: &Path) -> anyhow::Result<()> {
+        let _ = std::fs::remove_file(&self.0);
+        std::fs::create_dir_all(self.0.join("obstruction"))?;
+        Ok(())
+    }
+}
+struct NoLaunch;
+impl generations::deps::Launcher for NoLaunch {
+    fn start_supervisor(&self, _: &Path, _: &generations::store::Layout) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Cross-version recovery: this build's install is interrupted right after
+/// the binary rename (its journal stays). The real rollback target, run as
+/// its own process from `supervisor/nucleus`, completes the journal this
+/// build wrote and then supervises and rolls back the failing candidate.
+#[test]
+fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
+    let (r, cand) = setup("4s", "2s", "exit 1");
+    let root = &r.root;
+    let known_good = sha(&root.join("target/release/nucleus"));
+    let cfg = nucleus_core::config::load_generations(root).unwrap();
+    let l = generations::store::Layout::new(root, &cfg.dir_path(root));
+    let alerter = generations::deps::ChannelAlerter { root: root.clone(), log: l.alerts_log(), channels: vec![] };
+    let verifier = ObstructStateAtRename(l.state_path());
+    let deps = generations::deps::Deps { verifier: &verifier, services: &generations::deps::NoRestart, alerter: &alerter, launcher: &NoLaunch };
+    let e = generations::install::install(&l, &cfg, &deps, &generations::install::Args { binary: cand.clone(), ..Default::default() }).unwrap_err();
+    assert!(format!("{e:#}").contains("did not finish"), "{e:#}");
+    assert!(l.txn_path().exists(), "the journal waits");
+    assert_eq!(sha(&root.join("target/release/nucleus")), sha(&cand), "renamed before the interruption");
+    std::fs::remove_dir_all(l.state_path()).unwrap();
+
+    let sup = l.supervisor_bin();
+    assert_eq!(sha(&sup), known_good, "the supervisor copy is the target");
+    let out = Command::new(&sup).args(["generations", "supervise", "--root"]).arg(root).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!l.txn_path().exists(), "the target completed this build's journal");
+    assert_eq!(window_status(root).as_deref(), Some("rolled_back"));
+    assert_eq!(sha(&root.join("target/release/nucleus")), known_good);
+}
+
+/// With a real previous build (set `NUCLEUS_PREV_BIN` to a `nucleus`
+/// binary built from an earlier commit): this build is installed over it
+/// only when that build can supervise its window; otherwise the install is
+/// refused and the fixed path keeps the previous build.
+#[test]
+#[ignore]
+fn r3_h1_install_over_a_real_previous_build() {
+    let Ok(prev) = std::env::var("NUCLEUS_PREV_BIN") else { return };
+    let (r, _) = setup("1h", "2s", "exit 0");
+    let root = &r.root;
+    std::fs::copy(&prev, root.join("target/release/nucleus")).unwrap();
+    let before = sha(&root.join("target/release/nucleus"));
+    let accepts = Command::new(&prev)
+        .args(["generations", "protocol"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == generations::store::PROTOCOL.to_string())
+        .unwrap_or(false);
+    let out = Command::new(real_bin()).args(["generations", "install", "--binary"]).arg(real_bin()).arg("--root").arg(root).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if accepts {
+        assert!(out.status.success(), "{stderr}");
+    } else {
+        assert!(!out.status.success(), "the install over an incompatible supervisor is refused");
+        assert!(stderr.contains("--without-window"), "{stderr}");
+        assert_eq!(sha(&root.join("target/release/nucleus")), before, "nothing was installed");
+        assert!(window_status(root).is_none());
+        let out = Command::new(real_bin())
+            .args(["generations", "install", "--without-window", "--binary"])
+            .arg(real_bin())
+            .arg("--root")
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(sha(&root.join("target/release/nucleus")), sha(&real_bin()));
+    }
+}

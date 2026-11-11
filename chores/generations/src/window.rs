@@ -7,8 +7,13 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Window {
     pub format: u32,
+    /// The supervisor protocol this file was written under
+    /// ([`crate::store::PROTOCOL`]); a build of another protocol does not
+    /// act on it (review r3 H1).
+    pub protocol: u32,
     /// Unique per install; a supervisor that finished a check round for an
     /// older id drops the result.
     pub id: String,
@@ -87,6 +92,7 @@ pub enum Decision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Round {
     pub started_at: i64,
     pub finished_at: i64,
@@ -103,6 +109,7 @@ impl Round {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CheckResult {
     pub name: String,
     pub ok: bool,
@@ -142,6 +149,7 @@ impl Window {
     pub fn new(candidate: u64, target: u64, chain: Vec<u64>, now: i64, length_secs: u64, interval_secs: u64) -> Self {
         Self {
             format: crate::store::FORMAT,
+            protocol: crate::store::PROTOCOL,
             id: format!("w-{candidate}-{now}"),
             candidate,
             target,

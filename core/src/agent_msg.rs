@@ -254,7 +254,7 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: AGENT_ME
 
 async fn log_db(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(AGENT_MESSAGES_DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 

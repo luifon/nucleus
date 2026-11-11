@@ -57,10 +57,20 @@ use std::path::{Path, PathBuf};
 /// Format of every record below; a reader refuses another value.
 pub const FORMAT: u32 = 1;
 
-/// The protocol a supervisor speaks (`nucleus generations protocol`). An
-/// install starts a supervisor from an older generation only when that
-/// generation prints this number.
-pub const PROTOCOL: u32 = 2;
+/// The protocol a supervisor speaks (`nucleus generations protocol`): the
+/// formats of the files a window supervisor reads (`window.json`,
+/// `txn.json`, `settings.json`, the records) and the recovery behavior
+/// that goes with them (workspace locks, journal phases, the restore gate
+/// and writers lock). An install opens a window only when the rollback
+/// target prints this number AND reads the exact files the install writes
+/// (`generations accepts-state`, [`crate::protocol`], review r3 H1).
+/// `window.json` and `txn.json` carry the number; a build never acts on
+/// one written under another protocol.
+///
+/// Changing a persisted format changes the format manifest that
+/// `protocol::tests` pins per protocol; the test then requires a new
+/// number.
+pub const PROTOCOL: u32 = 3;
 
 /// Generations kept (ADR-043 §6).
 pub const KEEP: usize = 3;
@@ -163,6 +173,7 @@ impl Layout {
 
 /// One kept build.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationRecord {
     pub format: u32,
     pub number: u64,
@@ -205,6 +216,7 @@ pub struct GenerationRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotRef {
     /// The generation directory that holds them (the one installed before).
     pub stored_with: u64,
@@ -214,6 +226,7 @@ pub struct SnapshotRef {
 
 /// `snapshot.json`: one set of database copies.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotSet {
     pub format: u32,
     pub taken_at: String,
@@ -223,6 +236,7 @@ pub struct SnapshotSet {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotDb {
     /// Relative to the workspace root, e.g. `memory/tasks.db`.
     pub db: String,
@@ -236,6 +250,7 @@ pub struct SnapshotDb {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     pub format: u32,
     pub last_number: u64,
@@ -254,6 +269,28 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// Read a file that carries the supervisor protocol it was written under
+/// (`window.json`, `txn.json`). A file of another protocol is an error
+/// that names the protocol and the binary that reads it; the file is left
+/// as it is (review r3 H1).
+pub fn read_versioned<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    let Some(v) = read_json::<serde_json::Value>(path)? else { return Ok(None) };
+    let found = v.get("protocol").and_then(|p| p.as_u64());
+    if found != Some(PROTOCOL as u64) {
+        let written = found.map(|p| format!("supervisor protocol {p}")).unwrap_or_else(|| "supervisor protocol 2 or earlier".into());
+        bail!(
+            "{} was written under {written}; this build speaks protocol {PROTOCOL} and does not act on it. The binary that wrote it completes it: `<generations dir>/supervisor/nucleus generations supervise` (the generations-supervisor launchd job runs it)",
+            path.display()
+        );
+    }
+    Ok(Some(serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?))
+}
+
+/// The check window in `<dir>/window.json`, if any ([`read_versioned`]).
+pub fn load_window(l: &Layout) -> Result<Option<crate::window::Window>> {
+    read_versioned(&l.window_path())
 }
 
 /// Write `value` as JSON with a synced rename.
@@ -482,6 +519,7 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
 
 /// `owner.json`: the workspace root a generations directory belongs to.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Owner {
     pub format: u32,
     pub root: PathBuf,
@@ -552,6 +590,7 @@ pub fn device_of(path: &Path) -> Result<u64> {
 /// file system it lands on, so a generations directory on another volume
 /// than the workspace is checked on both.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceBudget {
     /// Device → (a path on it, bytes).
     pub needs: BTreeMap<u64, (PathBuf, u64)>,
@@ -604,6 +643,7 @@ pub fn require_space(path: &Path, needed: u64, what: &str) -> Result<()> {
 /// before it writes, so the space it needs cannot have been used by the
 /// databases growing during the window.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Reserve {
     pub format: u32,
     pub budget: SpaceBudget,
@@ -666,26 +706,104 @@ fn allocate(path: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// Replace the reserve with one of `budget`: one allocated file per file
-/// system. On failure every file made is removed.
+/// Make the reserve hold `budget`: one allocated file per file system.
+/// An existing reserve file is resized in place, so the space it holds is
+/// never given up before the new size is allocated (review r3 M1). When an
+/// allocation fails, every file keeps the size it had, the files of file
+/// systems no longer in `budget` are kept, the record lists what is
+/// allocated, and the error says how much is missing.
 pub fn set_reserve(l: &Layout, budget: &SpaceBudget) -> Result<()> {
-    drop_reserve(l)?;
+    let old = read_json::<Reserve>(&l.reserve_record())?.filter(|r| !r.released);
+    let had = |dev: u64| -> Option<(PathBuf, u64)> {
+        old.as_ref()?.files.iter().find(|(f, d, _)| *d == dev && f.exists()).map(|(f, _, b)| (f.clone(), *b))
+    };
     let mut r = Reserve { format: FORMAT, budget: budget.clone(), files: Vec::new(), released: false };
-    let made = (|| -> Result<()> {
-        for (dev, (on, bytes)) in &budget.needs {
-            let file = reserve_file_for(l, *dev, on)?;
-            allocate(&file, *bytes)?;
-            r.files.push((file, *dev, *bytes));
+    let mut short = Vec::new();
+    for (dev, (on, bytes)) in &budget.needs {
+        let (file, from) = match had(*dev) {
+            Some((f, b)) => (f, b),
+            None => (reserve_file_for(l, *dev, on)?, 0),
+        };
+        match resize(&file, from, *bytes) {
+            Ok(()) => r.files.push((file, *dev, *bytes)),
+            Err(e) => {
+                if from > 0 {
+                    r.files.push((file, *dev, from));
+                } else {
+                    let _ = std::fs::remove_file(&file);
+                }
+                short.push(format!("{} of {} bytes on the file system of {} ({e:#})", from, bytes, on.display()));
+            }
         }
-        write_json(&l.reserve_record(), &r)
-    })();
-    if made.is_err() {
-        for (f, _, _) in &r.files {
-            let _ = std::fs::remove_file(f);
-        }
-        let _ = std::fs::remove_file(l.reserve_record());
     }
-    made
+    if let Some(old) = &old {
+        for (f, dev, b) in &old.files {
+            if r.files.iter().any(|(_, d, _)| d == dev) {
+                continue;
+            }
+            if short.is_empty() {
+                let _ = std::fs::remove_file(f);
+            } else if f.exists() {
+                r.files.push((f.clone(), *dev, *b));
+            }
+        }
+    }
+    write_json(&l.reserve_record(), &r)?;
+    if !short.is_empty() {
+        bail!("the space reserve for a rollback holds only {}", short.join("; "));
+    }
+    Ok(())
+}
+
+/// Resize the reserve file `path` from `from` to `to` allocated bytes. On
+/// failure it keeps `from`.
+fn resize(path: &Path, from: u64, to: u64) -> Result<()> {
+    if from == 0 || !path.exists() {
+        return allocate(path, to);
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {}", path.display()))?;
+    if to <= from {
+        f.set_len(to)?;
+        return f.sync_all().map_err(Into::into);
+    }
+    let grown = (|| -> Result<()> {
+        let mut done = false;
+        #[cfg(target_os = "macos")]
+        {
+            let mut fst = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATEALL,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: (to - from) as libc::off_t,
+                fst_bytesalloc: 0,
+            };
+            // SAFETY: fcntl F_PREALLOCATE with a valid fstore_t on our descriptor.
+            if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut fst) } == 0 {
+                f.set_len(to)?;
+                done = true;
+            }
+        }
+        if !done {
+            use std::io::{Seek, SeekFrom};
+            let mut w = std::io::BufWriter::new(&f);
+            w.seek(SeekFrom::Start(from))?;
+            let chunk = vec![0u8; 1 << 20];
+            let mut left = to - from;
+            while left > 0 {
+                let n = left.min(chunk.len() as u64) as usize;
+                w.write_all(&chunk[..n]).with_context(|| format!("writing {}", path.display()))?;
+                left -= n as u64;
+            }
+            w.flush()?;
+        }
+        f.sync_all()?;
+        Ok(())
+    })();
+    if grown.is_err() {
+        let _ = f.set_len(from);
+        let _ = f.sync_all();
+    }
+    grown
 }
 
 /// The reserved bytes per file system that a release would free.

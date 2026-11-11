@@ -56,7 +56,7 @@ pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH,
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
@@ -205,7 +205,7 @@ mod tests {
         // A database at version 1 with a cursor written before the rename.
         {
             let pool = crate::db::open(&root.join(DB_PATH)).await.unwrap();
-            crate::migrate::migrate(&pool, &MIGRATIONS[..1]).await.unwrap();
+            crate::migrate::migrate_steps(&pool, &MIGRATIONS[..1]).await.unwrap();
             sqlx::query("INSERT INTO watermarks (key, value, updated_at) VALUES ('intake:github:acme/widget', '2026-09-20T10:00:00Z', 't')")
                 .execute(&pool)
                 .await

@@ -79,7 +79,7 @@ pub fn nucleus_tz() -> Tz {
 
 pub async fn open(path: &Path) -> Result<SqlitePool> {
     let pool = nucleus_core::db::open(path).await?;
-    nucleus_core::migrate::migrate(&pool, MIGRATIONS).await?;
+    nucleus_core::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
