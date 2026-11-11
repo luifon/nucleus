@@ -621,23 +621,53 @@ impl BrowserContext for CdpContext {
         Ok(StorageState { cookies, origins })
     }
 
-    async fn live_view(&mut self) -> Result<Arc<dyn crate::broker::browser::LiveView>, BrowserError> {
+    async fn live_view(&mut self, password: &Secret) -> Result<Arc<dyn crate::broker::browser::LiveView>, BrowserError> {
         let main = self.main_session()?;
         // Review M3: no frame may show the store's password. Every password
-        // field of every frame is emptied first; a frame that cannot be
-        // checked, or a field the page fills again, refuses the live view.
-        let mut still_filled = 0i64;
+        // field of every frame, and every field whose value holds the
+        // password whatever its type (a "show password" toggle switches the
+        // field to `type="text"`; a server can write the value back), is
+        // emptied first; a frame that cannot be checked, a field the page
+        // fills again, or page text that shows the password refuses the
+        // live view.
+        let mut arg = zeroize::Zeroizing::new(password.expose().to_string());
+        let mut still_shown = 0i64;
+        let mut failed = None;
         for (id, (_, _, session)) in self.frames().await? {
-            let ctx = self.world(&session, &id).await?;
+            let ctx = match self.world(&session, &id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
             let r = self
                 .cdp
-                .send("Runtime.evaluate", json!({ "expression": scripts::CLEAR_PASSWORDS, "contextId": ctx, "returnByValue": true }), Some(&session))
-                .await
-                .map_err(err)?;
-            still_filled += r["result"]["value"].as_i64().ok_or_else(|| err("the password fields could not be checked"))?;
+                .send(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "functionDeclaration": scripts::CLEAR_PASSWORDS,
+                        "executionContextId": ctx,
+                        "arguments": [ { "value": arg.as_str() } ],
+                        "returnByValue": true,
+                    }),
+                    Some(&session),
+                )
+                .await;
+            match r.ok().filter(|r| r.get("exceptionDetails").is_none()).and_then(|r| r["result"]["value"].as_i64()) {
+                Some(n) => still_shown += n,
+                None => {
+                    failed = Some(err("the password fields could not be checked"));
+                    break;
+                }
+            }
         }
-        if still_filled > 0 {
-            return Err(err("a password field stays filled on the held page; the live view would show it"));
+        zeroize::Zeroize::zeroize(&mut *arg);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if still_shown > 0 {
+            return Err(err("the held page still shows the password (a field it fills again, or its text); the live view would show it"));
         }
         let held = self.current_url().await?;
         self.cdp

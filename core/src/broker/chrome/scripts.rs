@@ -131,22 +131,33 @@ pub const LOCAL_STORAGE: &str = r#"/*nucleus:local_storage*/(() => {
   } catch (e) { return null; }
 })()"#;
 
-/// Empty every password field of this frame before the live view shows the
-/// page (review M3), and tell the page (`input` and `change` events) so a
-/// framework that keeps the value in its own state forgets it too. Returns
-/// the number of password fields that are still not empty (the page put
-/// the value back): the broker then refuses to show the page.
-pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/(() => {
+/// Empty, before the live view shows the page (review M3), every password
+/// field of this frame and every `input` or `textarea` whose value holds
+/// `secret` whatever its type (a "show password" toggle switches the field
+/// to `type="text"`; a server can write the value back into a field), and
+/// tell the page (`input` and `change` events) so a framework that keeps
+/// the value in its own state forgets it too. Run with
+/// `Runtime.callFunctionOn` in the broker's isolated world. Returns the
+/// number of such fields that are still not empty (the page put the value
+/// back), plus one when the frame's rendered text shows `secret`: the
+/// broker then refuses to show the page.
+pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret) {
   const getAttr = (el, a) => Element.prototype.getAttribute.call(el, a);
-  const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-  const fields = Array.prototype.filter.call(
-    Document.prototype.querySelectorAll.call(document, "input"),
-    el => (getAttr(el, "type") || "").toLowerCase() === "password");
-  for (const el of fields) {
-    if (value.get.call(el) === "") continue;
-    value.set.call(el, "");
-    EventTarget.prototype.dispatchEvent.call(el, new Event("input", { bubbles: true }));
-    EventTarget.prototype.dispatchEvent.call(el, new Event("change", { bubbles: true }));
+  const all = sel => Array.prototype.slice.call(Document.prototype.querySelectorAll.call(document, sel));
+  const inputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  const areaValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+  const holds = v => typeof secret === "string" && secret !== "" && typeof v === "string" && v.includes(secret);
+  const fields = all("input").map(el => [el, inputValue, (getAttr(el, "type") || "").toLowerCase() === "password"])
+    .concat(all("textarea").map(el => [el, areaValue, false]));
+  const shown = ([el, d, pw]) => { const v = d.get.call(el); return v !== "" && (pw || holds(v)); };
+  for (const f of fields) {
+    if (!shown(f)) continue;
+    f[1].set.call(f[0], "");
+    EventTarget.prototype.dispatchEvent.call(f[0], new Event("input", { bubbles: true }));
+    EventTarget.prototype.dispatchEvent.call(f[0], new Event("change", { bubbles: true }));
   }
-  return fields.filter(el => value.get.call(el) !== "").length;
-})()"#;
+  let left = fields.filter(shown).length;
+  const body = document.body;
+  if (body && holds(Object.getOwnPropertyDescriptor(HTMLElement.prototype, "innerText").get.call(body))) left++;
+  return left;
+}"#;

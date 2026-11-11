@@ -293,4 +293,51 @@ mod tests {
         );
         assert!(!c.ancestors.is_empty());
     }
+
+    /// The macOS peer path against a scratch socket: another process (`nc`,
+    /// a child of this test) connects, and the server side reads its uid
+    /// (`getpeereid`), its pid (`LOCAL_PEERPID`) and its chain
+    /// (`proc_pidinfo`, `proc_pidpath`) as the broker does. A pid that has
+    /// exited reads as an incomplete chain (refused).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_peer_of_another_process_on_a_scratch_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut child = std::process::Command::new("/usr/bin/nc")
+            .arg("-U")
+            .arg(&sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+        let cred = stream.peer_cred().unwrap();
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(cred.uid(), unsafe { libc::getuid() });
+        let pid = cred.pid().expect("LOCAL_PEERPID gives the peer's pid");
+        assert_eq!(pid, child.id() as i32);
+        let chain = tokio::task::spawn_blocking(move || read_chain(&SystemProcessInfo, pid)).await.unwrap();
+        assert!(chain.complete, "{chain:?}");
+        assert_eq!(chain.caller.exe.as_deref(), Some(std::path::Path::new("/usr/bin/nc")));
+        let me = std::process::id() as i32;
+        assert_eq!(chain.ancestors.first().map(|p| p.pid), Some(me), "{chain:?}");
+        let test_exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(chain.ancestors[0].exe.as_ref().and_then(|p| p.canonicalize().ok()).as_ref(), Some(&test_exe));
+        // Every ancestor's executable is readable up to launchd.
+        assert!(chain.ancestors.iter().all(|p| p.exe.is_some()), "{chain:?}");
+        // The test binary's directory as a session directory: the ancestry
+        // check names this test process.
+        let dirs = SessionExecutables::new(&[test_exe.parent().unwrap().to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(chain.session_ancestor(&dirs), Some(format!("process {me} is an agent session")));
+        drop(stream);
+        drop(child.stdin.take());
+        let _ = child.kill();
+        child.wait().unwrap();
+        let gone = read_chain(&SystemProcessInfo, pid);
+        assert!(!gone.complete && gone.caller.exe.is_none(), "{gone:?}");
+        assert!(gone.session_ancestor(&SessionExecutables::default()).is_some(), "an exited peer fails closed");
+    }
 }

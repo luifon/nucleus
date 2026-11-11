@@ -957,13 +957,25 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
 - The request restriction and the egress proxy of Part 4 stay on while the
   operator acts: a click that leads to another origin is blocked.
 - **No filled password in a frame** (review M3). Before the screencast
-  starts, `live_view` empties every password field of every frame
-  (`scripts::CLEAR_PASSWORDS`, in the isolated world, with `input` and
-  `change` events so a framework forgets its copy) and counts the ones
-  still filled. A frame that cannot be checked, or a page that puts the
-  password back, refuses the live view: the login answers `needs_operator`
-  without a step and the page closes. A "show password" toggle then shows
-  an empty field.
+  starts, `live_view(password)` runs `scripts::CLEAR_PASSWORDS` in every
+  frame's isolated world (`Runtime.callFunctionOn` with the execution
+  context and the item's password as its argument; the Rust copy is zeroed
+  after). It empties every `type="password"` field and every `input` or
+  `textarea` whose value holds the password, whatever its type, with
+  `input` and `change` events so a framework forgets its copy, and counts
+  the ones still filled plus one when the frame's rendered text
+  (`innerText`) shows the password. A frame that cannot be checked, a page
+  that puts the password back, or page text that shows it refuses the live
+  view: the login answers `needs_operator` without a step and the page
+  closes. The broker keeps the store item until the live view has started
+  (`hold_step` gets its password) and drops it then. A "show password"
+  toggle then shows an empty field.
+  The Mac check found that the first version selected fields by
+  `type="password"` only: a page that had switched the field to
+  `type="text"` ("show password" already on) kept the password in the
+  screencast (`real_browser_live_view_empties_a_shown_password` failed with
+  the password in the posted form). Fields in a closed shadow root and a
+  password drawn into a canvas or an image are not covered.
 - **The step ends at once for frames and input** (review M4). Each step has
   an `ended` flag, set by a lock (before it answers), by the watch task as
   soon as `step_check` returns anything but "waiting" (before the state is
@@ -1027,12 +1039,21 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
 | Page helpers | `web/src/lib/liveView.test.ts` (pointer mapping with letterbox, keys, modifiers, paste, batches) |
 | Real Chrome | `chrome::real_tests::real_browser_live_view_finishes_a_second_step` (`#[ignore]`, fails without `NUCLEUS_TEST_CHROME`) |
 
+| Real Chrome, M3 | `chrome::real_tests::real_browser_live_view_empties_a_shown_password` (the server writes the password back into the code page's field and a script switches it to `type="text"`: the live view empties it, the code is posted with an empty password field), `real_browser_refuses_a_live_view_whose_text_shows_the_password` (`#[ignore]`, run on the Mac) |
+| macOS peer path | `peer::tests::macos_peer_of_another_process_on_a_scratch_socket` (`nc` connects to a scratch socket; the server side reads its uid with `getpeereid`, its pid with `LOCAL_PEERPID`, and its chain with `proc_pidinfo`/`proc_pidpath` up to launchd, the test process as its parent; an exited peer reads as an incomplete chain) |
+
+Run on this Mac (macOS, Chrome stable) on 2026-11-11: the eight real-Chrome
+tests, the macOS peer test, `socket_round_trip_with_peer_credentials`, the
+dashboard's `the_proxy_socket_reports_its_peer_uid` and the cleanup's
+`lsof` check (`open_store_files_and_agent_processes_are_found`) pass. The
+broker has no `lsof` path any more (the loopback resolver that used it was
+removed in the Part 7 review); its macOS peer path is the one tested above.
+
 Not tested here: the page against a real broker, the dashboard started as
 its own OS user behind a real Caddy (the proxy check and the Unix-socket
-wiring are tested with synthetic peers), the page-directory check at start
-and `harden()` in the dashboard, the `CLEAR_PASSWORDS` JavaScript itself
-(the fake applies its effect; real Chrome runs it on the Mac), and the
-real-Chrome test (run on the Mac). The MAX_STEPS race (L1) has no test.
+wiring are tested with synthetic peers; the deployment scripts are in
+"Logins dashboard deployment"), the page-directory check at start and
+`harden()` in the dashboard. The MAX_STEPS race (L1) has no test.
 
 ## "What needs you" items (ADR-046, integration 2026-11-11)
 

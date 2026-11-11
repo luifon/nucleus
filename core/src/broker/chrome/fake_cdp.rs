@@ -378,27 +378,36 @@ impl Peer {
                         json!({ "result": { "type": "object", "subtype": "null", "value": null } })
                     };
                     self.reply(id, r);
-                } else if expr.starts_with("/*nucleus:clear_passwords*/") {
-                    let page = self.page();
-                    let has = page.fields.iter().any(|(k, f)| *k == "password" && *f == furl);
-                    let left = if has && !self.filled.is_empty() {
-                        if page.refills_password {
-                            1
-                        } else {
-                            self.filled.clear();
-                            self.log.lock().unwrap().cleared += 1;
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    self.reply(id, json!({ "result": { "type": "number", "value": left } }));
                 } else if expr.starts_with("/*nucleus:local_storage*/") {
                     let items: Vec<Value> = self.page().local_storage.iter().map(|(k, v)| json!([k, v])).collect();
                     self.reply(id, json!({ "result": { "type": "object", "value": items } }));
                 } else {
                     self.reply(id, json!({ "result": { "type": "undefined" } }));
                 }
+            }
+            "Runtime.callFunctionOn" if p["functionDeclaration"].as_str().unwrap_or_default().starts_with("/*nucleus:clear_passwords*/") => {
+                // Run in a frame's isolated world with the password as its
+                // argument; the fake empties what was filled when the page
+                // has a password field and the argument is a filled value.
+                let frame = self.worlds.get(&p["executionContextId"].as_i64().unwrap_or(0)).cloned().unwrap_or_default();
+                let furl = self.frame_url(&frame);
+                let secret = p["arguments"][0]["value"].as_str().unwrap_or_default().to_string();
+                let page = self.page();
+                let has = page.fields.iter().any(|(k, f)| *k == "password" && *f == furl);
+                let left = if has && !self.filled.is_empty() {
+                    if page.refills_password {
+                        1
+                    } else if self.filled.contains(&secret) {
+                        self.filled.clear();
+                        self.log.lock().unwrap().cleared += 1;
+                        0
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                };
+                self.reply(id, json!({ "result": { "type": "number", "value": left } }));
             }
             "Runtime.callFunctionOn" => {
                 let f = p["functionDeclaration"].as_str().unwrap_or_default();

@@ -212,6 +212,31 @@ fn site(evil: String) -> Handler {
                 String::new(),
             ),
             ("POST", "/verify") => redirect("302 Found", "/code".into()),
+            // A code page that keeps the password: the server writes it back
+            // into the field, and a "show password" preference switches the
+            // field to `type="text"` before the live view starts.
+            ("GET", "/signin-shown") => ok(form("/session-shown")),
+            ("POST", "/session-shown") if body.contains(&url::form_urlencoded::byte_serialize(PASS.as_bytes()).collect::<String>()) => ok(format!(
+                r#"<!doctype html><title>verify</title>
+<form method="post" action="/verify-shown" style="margin:40px">
+  <input type="password" name="password" id="pw" value="{PASS}" style="width:300px;height:40px">
+  <input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" style="width:300px;height:40px">
+  <button type="submit">Verify</button>
+</form>
+<p id="echo">Signed in as {USER}</p>
+<script>document.getElementById("pw").type = "text";</script>"#
+            )),
+            // A code page whose text shows the password: nothing can empty it.
+            ("GET", "/signin-echo") => ok(form("/session-echo")),
+            ("POST", "/session-echo") => ok(format!(
+                r#"<!doctype html><title>verify</title><p>Your password is {PASS}</p>
+<form method="post" action="/verify"><input type="text" name="code" autocomplete="one-time-code"><button>Verify</button></form>"#
+            )),
+            ("POST", "/verify-shown") if body.ends_with(&format!("code={OPERATOR_CODE}")) => (
+                "302 Found".into(),
+                vec![("location".into(), "/home".into()), ("set-cookie".into(), "sid=shown-ok; Secure; HttpOnly; Path=/".into())],
+                String::new(),
+            ),
             ("GET", "/home") => ok("<!doctype html><script>localStorage.setItem('seen','1')</script>home".into()),
             _ => ("404 Not Found".into(), vec![], String::new()),
         }
@@ -339,7 +364,7 @@ async fn real_browser_live_view_finishes_a_second_step() {
         Err(e) => panic!("{e:?}"),
     };
     let held = ctx.current_url().await.expect("held page");
-    let live = ctx.live_view().await.expect("live view");
+    let live = ctx.live_view(&item().password).await.expect("live view");
     let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a screencast frame");
     // A JPEG (FF D8 FF) of the page's viewport.
     assert!(frame.jpeg.starts_with("/9j/"), "not a JPEG: {}", &frame.jpeg[..frame.jpeg.len().min(16)]);
@@ -377,4 +402,72 @@ async fn real_browser_live_view_finishes_a_second_step() {
         r.site_seen.lock().unwrap()
     );
     assert!(r.evil_seen.lock().unwrap().is_empty(), "the collector received {:?}", r.evil_seen.lock().unwrap());
+}
+
+/// Review M3 on Chrome: the held page keeps the password in a field the
+/// page switched to `type="text"` ("show password" on). The live view must
+/// empty it before the first frame; the code the operator types is then
+/// posted with an empty password field, never with the password.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_empties_a_shown_password() {
+    use crate::broker::protocol::InputEvent;
+    let r = rig().await;
+    let reference = reference(r.site, "/signin-shown");
+    let mut ctx = match login_or_hold(&r.browser, &reference, &item(), true).await {
+        Ok(Outcome::Held(ctx)) => ctx,
+        Ok(Outcome::Done(_)) => panic!("the login did not stop at the code page"),
+        Err(e) => panic!("{e:?}"),
+    };
+    let held = ctx.current_url().await.expect("held page");
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    assert!(live.frame(0, std::time::Duration::from_secs(10)).await.is_some());
+    let click = |action: &str| InputEvent::Mouse {
+        action: action.into(),
+        x: 500.0,
+        y: 60.0,
+        button: Some("left".into()),
+        clicks: 1,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        modifiers: 0,
+    };
+    let key = |action: &str| InputEvent::Key { action: action.into(), key: "Enter".into(), code: "Enter".into(), text: None, modifiers: 0 };
+    live.input(&[click("down"), click("up"), InputEvent::Text { text: OPERATOR_CODE.into() }, key("down"), key("up")])
+        .await
+        .expect("input");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let state = loop {
+        match step_check(ctx.as_mut(), &reference, &held).await.expect("step check") {
+            StepCheck::Done(state) => break state,
+            StepCheck::Waiting if std::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            StepCheck::Waiting => panic!("the page did not move past the code: {:?}", r.site_seen.lock().unwrap()),
+        }
+    };
+    live.stop().await;
+    ctx.close().await;
+    assert!(state.cookies.iter().any(|c| c.name == "sid" && c.value == "shown-ok"), "{state:?}");
+    let seen = r.site_seen.lock().unwrap().clone();
+    let verify: Vec<&(String, String, String)> = seen.iter().filter(|(m, p, _)| m == "POST" && p == "/verify-shown").collect();
+    assert_eq!(verify.len(), 1, "{seen:?}");
+    assert_eq!(verify[0].2, format!("password=&code={OPERATOR_CODE}"), "the shown password field was not emptied");
+    assert!(r.evil_seen.lock().unwrap().is_empty());
+}
+
+/// Review M3 on Chrome: a held page whose text shows the password cannot be
+/// emptied, so it gets no live view.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_refuses_a_live_view_whose_text_shows_the_password() {
+    let r = rig().await;
+    let reference = reference(r.site, "/signin-echo");
+    let mut ctx = match login_or_hold(&r.browser, &reference, &item(), true).await {
+        Ok(Outcome::Held(ctx)) => ctx,
+        Ok(Outcome::Done(_)) => panic!("the login did not stop at the code page"),
+        Err(e) => panic!("{e:?}"),
+    };
+    let e = ctx.live_view(&item().password).await.err().expect("refused");
+    assert!(e.0.contains("still shows the password"), "{}", e.0);
+    assert!(!e.0.contains(PASS));
+    ctx.close().await;
 }
