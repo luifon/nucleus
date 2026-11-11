@@ -79,6 +79,24 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
              ALTER TABLE broker_waits ADD COLUMN failed_alert_outbound_id INTEGER",
         ),
     },
+    // Login steps that need the operator and where they were announced
+    // (`super::steps`, ADR-045 §6).
+    crate::migrate::Migration {
+        version: 3,
+        name: "adr045-operator-steps",
+        step: crate::migrate::Step::Sql(
+            "CREATE TABLE IF NOT EXISTS operator_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            step TEXT NOT NULL UNIQUE,
+            route TEXT NOT NULL,
+            opened_at TEXT NOT NULL,
+            notice_due_at TEXT NOT NULL,
+            notice_outbound_id INTEGER,
+            ended_at TEXT,
+            end_reason TEXT
+        )",
+        ),
+    },
 ];
 
 /// This database and its migrations (ADR-043).

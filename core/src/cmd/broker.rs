@@ -154,20 +154,39 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if let (Some("needs_operator"), Some(step)) = (r.error.as_deref(), r.step.clone()) {
                 // ADR-045 §6: the broker holds the page; the operator finishes
                 // the step in the dashboard's live login view and the login
-                // continues from there.
+                // continues from there. The request is routed like an
+                // ADR-040 approval: this session's chat first (WhatsApp after
+                // the chat minutes), or WhatsApp at once for background work.
                 record_operator_step(true).await;
-                let link = std::env::var("NUCLEUS_PUBLIC_URL")
-                    .ok()
-                    .map(|u| u.trim().trim_end_matches('/').to_string())
-                    .filter(|u| !u.is_empty())
-                    .map(|u| format!(" ({u}/logins?step={step})"))
-                    .unwrap_or_default();
-                eprintln!(
-                    "the login for {reference} waits for the operator at a second step (a code, a CAPTCHA or an approval): \
-                     the operator finishes it in the dashboard's live login view{link}; waiting up to {} minutes",
-                    broker::service::STEP_LIFETIME.as_secs() / 60
-                );
-                r = broker::client::request(&cli.socket, &OutRequest::LoginContinue { step: &step }).await?;
+                let settings = crate::config::Settings::load().ok();
+                let ws = settings.as_ref().and_then(|s| s.workspace_root().ok());
+                let public_url = std::env::var("NUCLEUS_PUBLIC_URL").ok();
+                let minutes = settings.as_ref().map(|s| s.approvals.chat_whatsapp_after_minutes).unwrap_or(10);
+                let route = match &ws {
+                    Some(ws) => match crate::approvals::hook::CallerContext::detect(ws).await {
+                        Ok(c) => c.route,
+                        Err(_) => crate::approvals::Route::Background,
+                    },
+                    None => crate::approvals::Route::Background,
+                };
+                if let Some(ws) = &ws {
+                    if let Err(e) = broker::steps::begin(ws, &step, route, minutes, public_url.as_deref()).await {
+                        eprintln!("recording the login step for the operator's notice failed: {e:#}");
+                    }
+                }
+                eprintln!("{}", broker::steps::session_text(route, &reference, minutes, public_url.as_deref(), &step));
+                let outcome = broker::client::request(&cli.socket, &OutRequest::LoginContinue { step: &step }).await;
+                if let Some(ws) = &ws {
+                    let reason = match &outcome {
+                        Ok(o) if o.storage_state.is_some() => "logged_in".to_string(),
+                        Ok(o) => o.error.clone().unwrap_or_else(|| "ended".into()),
+                        Err(_) => "client_error".into(),
+                    };
+                    if let Err(e) = broker::steps::finish(ws, &step, &reason).await {
+                        eprintln!("recording the end of the login step failed: {e:#}");
+                    }
+                }
+                r = outcome?;
             }
             if r.error.as_deref() == Some("locked") {
                 // ADR-045 §4: the wait becomes a "what needs you" item and

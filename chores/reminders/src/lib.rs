@@ -571,6 +571,17 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         Err(_) => tracing::warn!("locked-broker check: no answer within 10 s"),
         Ok(Ok(_)) => {}
     }
+    // ADR-045 §6: a login step from the operator's working session reaches
+    // WhatsApp after the chat minutes without an answer.
+    if let Err(e) = nucleus_core::broker::steps::tick(
+        workspace_root,
+        settings.approvals.chat_whatsapp_after_minutes,
+        settings.public_urls.nucleus.as_deref(),
+    )
+    .await
+    {
+        tracing::warn!("login-step notices: {e:#}");
+    }
 
     let pool = open_pool(workspace_root).await?;
     let now = Utc::now();
