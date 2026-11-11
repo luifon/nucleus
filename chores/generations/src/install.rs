@@ -4,21 +4,26 @@
 //! `<copy> generations install --binary <copy> --root <root>`. With
 //! `generations.lock` held, this:
 //!
-//! 1. completes a transaction a crash left in the journal ([`crate::txn`]);
-//! 2. checks that the generations directory belongs to this root and is
-//!    the one recorded while a window or a transaction is open (M3);
+//! 1. checks that the generations directory belongs to this root, before
+//!    anything else (review H1), then completes a transaction a crash left
+//!    in the journal ([`crate::txn`]);
+//! 2. checks that the directory is the one recorded while a window or a
+//!    transaction is open (M3);
 //! 3. identifies the installed generation by the hash of
 //!    `target/release/nucleus`; an installed file that matches no
 //!    generation is adopted as one;
 //! 4. reads the candidate's `--version` and `schema-versions`; a candidate
 //!    that cannot answer is not installed;
 //! 5. refuses an install beyond `chain_max_generations` inside one window,
-//!    and one without free space for its copies plus a later rollback (M7);
+//!    and one without free space, on each file system, for its copies plus
+//!    a later rollback (M7, M2);
 //! 6. stores the candidate as generation N, with the registered databases
 //!    that do not exist yet (`absent_before`, H6);
 //! 7. snapshots every database whose ledger lacks a version of the
 //!    candidate, into the previous generation's directory;
-//! 8. copies the rollback target's binary to `supervisor/nucleus`;
+//! 8. copies the rollback target's binary to `supervisor/nucleus`, and
+//!    records the services' state as the window's baseline before anything
+//!    is restarted (review M1);
 //! 9. writes the journal (H1), then [`resume`]: moves a copy of generation
 //!    N over `target/release/nucleus` by one rename of a verified copy,
 //!    writes `state.json` and the window, removes generations beyond
@@ -27,8 +32,10 @@
 //! Any failure before the rename leaves `target/release/nucleus` unchanged
 //! and removes what the install created. A failure after the rename leaves
 //! the journal; the window supervisor (started from the target's binary)
-//! completes the remaining steps. After the lock is released the install
-//! restarts the services and starts the window supervisor.
+//! completes the remaining steps. Once the journal is removed, the space a
+//! rollback of the window needs is allocated as reserve files (review M2).
+//! After the lock is released the install restarts the services and starts
+//! the window supervisor.
 
 use crate::deps::{Deps, run_with_timeout};
 use crate::schema::{self, SchemaVersions};
@@ -92,25 +99,11 @@ impl std::fmt::Display for NotMoved {
 }
 impl std::error::Error for NotMoved {}
 
-/// The workspace root a generations directory belongs to.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct Owner {
-    format: u32,
-    root: PathBuf,
-}
-
-/// Check and record that `l.dir` is this root's generations directory, and
-/// that no window or transaction is open in another directory recorded for
-/// this root (review M3).
+/// Check that `l.dir` is this root's generations directory and record it,
+/// and that no window or transaction is open in another directory recorded
+/// for this root (review M3).
 pub fn claim_directory(l: &Layout) -> Result<()> {
-    let root = nucleus_core::config::physical_path(&l.root);
-    match store::read_json::<Owner>(&l.owner_path())? {
-        Some(o) if nucleus_core::config::physical_path(&o.root) != root => {
-            bail!("{} belongs to the workspace {}, not {}", l.dir.display(), o.root.display(), root.display())
-        }
-        Some(_) => {}
-        None => store::write_json(&l.owner_path(), &Owner { format: store::FORMAT, root: root.clone() })?,
-    }
+    store::claim_owner(l)?;
     if let Some(old) = store::recorded_location(&l.root)? {
         if nucleus_core::config::physical_path(&old) != nucleus_core::config::physical_path(&l.dir) {
             let other = Layout::new(&l.root, &old);
@@ -132,6 +125,7 @@ pub fn claim_directory(l: &Layout) -> Result<()> {
 pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) -> Result<Report> {
     std::fs::create_dir_all(&l.dir)?;
     let lock = store::FileLock::acquire(&l.lock_path())?;
+    store::check_owner(l).context("nothing was installed")?;
     match txn::recover(l, deps).context("an earlier install or rollback is not finished, and completing it failed; nothing was installed")? {
         txn::Recovered::Nothing => {}
         other => eprintln!("completed an interrupted transaction first: {other:?}"),
@@ -192,8 +186,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         );
     }
     let changes = schema::changes(&l.root, &schemas).context("reading the database ledgers")?;
-    // Space: the generation's copy, the temporary file of the rename, the
-    // snapshots, and what a rollback of the whole chain copies later.
+    // Space, per file system (review M2): the generation's copy, the
+    // supervisor copy and the snapshots in the generations directory; the
+    // temporary file of the rename beside the fixed path; and the reserve a
+    // rollback of the whole chain writes later (its copies of the binary;
+    // for each database, the saved copy and the reconciliation check copy in
+    // the generations directory, the restored pages and growth beside it).
     let bin_bytes = std::fs::metadata(&args.binary)?.len();
     let mut rollback_dbs: Vec<String> = changes.iter().map(|c| c.db.clone()).collect();
     if let Some(w) = open {
@@ -204,9 +202,20 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     rollback_dbs.sort();
     rollback_dbs.dedup();
     let snapshot_bytes: u64 = changes.iter().map(|c| store::db_bytes(&l.root.join(&c.db))).sum();
-    let reserve: u64 = rollback_dbs.iter().map(|d| store::db_bytes(&l.root.join(d))).sum::<u64>() + bin_bytes;
-    store::require_space(&l.dir, 3 * bin_bytes + snapshot_bytes + reserve, "the install and a later rollback")
-        .context("nothing was installed")?;
+    let mut needs = store::SpaceBudget::default();
+    needs.add(&l.dir, 2 * bin_bytes + snapshot_bytes)?;
+    needs.add(&l.installed_bin(), bin_bytes)?;
+    let mut reserve = store::SpaceBudget::default();
+    reserve.add(&l.installed_bin(), bin_bytes)?;
+    for d in &rollback_dbs {
+        let live = l.root.join(d);
+        let b = store::db_bytes(&live);
+        reserve.add(&l.dir, 2 * b)?;
+        reserve.add(&live, 2 * b)?;
+    }
+    let mut total = needs.clone();
+    total.merge(&reserve);
+    total.check("the install and a later rollback", &store::reserve_credit(l)).context("nothing was installed")?;
 
     let absent_before: Vec<String> =
         schemas.databases.iter().filter(|d| !l.root.join(&d.db).exists()).map(|d| d.db.clone()).collect();
@@ -290,6 +299,13 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     if let Some(t) = target {
         let mut w = Window::new(n, t, chain.clone(), chrono::Utc::now().timestamp(), cfg.window()?.as_secs(), cfg.interval()?.as_secs());
         w.settings = Some(cfg.clone());
+        // The services' state before the install restarts anything: a job
+        // that fails between the restart and the supervisor's first look
+        // counts (review M1).
+        if let (Ok(states), Ok(boot)) = (deps.services.health(&l.installed_bin()), deps.services.boot_id()) {
+            w.service_baseline = Some(states);
+            w.service_boot = Some(boot);
+        }
         match supervisor_protocol(l, t) {
             Ok(()) => {
                 if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
@@ -316,7 +332,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         window: window_rec,
         supersedes: open.map(|w| w.id.clone()),
     };
-    let t = Txn { format: store::FORMAT, id: format!("i-{n}"), started_at: store::now(), settings: cfg.clone(), op: Op::Install(Box::new(it.clone())) };
+    let t = txn::new(l, format!("i-{n}"), cfg.clone(), Op::Install(Box::new(it.clone())));
     if let Err(e) = txn::save(l, &t) {
         undo(l);
         let _ = txn::finish(l);
@@ -340,6 +356,14 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         )));
         }
     };
+    // The space a rollback of the window needs, allocated now (review M2).
+    let reserved = match &new_window {
+        Some(_) => store::set_reserve(l, &reserve),
+        None => store::drop_reserve(l),
+    };
+    if let Err(e) = reserved {
+        eprintln!("allocating the space reserve for a rollback failed: {e:#}; a rollback checks the free space again before it starts");
+    }
     drop(lock);
 
     let restarted = deps.services.restart(&l.installed_bin()).map_err(|e| format!("{e:#}"));

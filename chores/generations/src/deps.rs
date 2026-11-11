@@ -41,19 +41,44 @@ pub trait Services: Send + Sync {
     /// running, so it runs the file now at that path. Returns the names.
     fn restart(&self, installed_bin: &Path) -> Result<Vec<String>>;
 
-    /// Stop every Nucleus job that can write to the databases: the jobs that
-    /// run `installed_bin`, and the jobs that start it as a command (the
-    /// WhatsApp bot). Ok only when none of them runs and no process of
-    /// `installed_bin` is left. On failure the jobs this call stopped are
-    /// started again before the error is returned. Returns the labels
-    /// stopped, for [`Services::start_writers`].
-    fn stop_writers(&self, installed_bin: &Path) -> Result<Vec<String>>;
+    /// The loaded Nucleus jobs a restore stops: the jobs that run
+    /// `installed_bin` and the jobs that start it as a command (the WhatsApp
+    /// bot). The rollback writes this list to its journal before it stops
+    /// any of them (review H2).
+    fn writers(&self, installed_bin: &Path) -> Result<Vec<String>>;
 
-    /// Start the jobs [`Services::stop_writers`] stopped.
+    /// Stop the jobs in `labels` that are loaded and wait until none of
+    /// them is. A job already unloaded counts as stopped. On failure nothing
+    /// is started again here: the journal holds the list, and the caller
+    /// starts them ([`Services::start_writers`]).
+    fn stop_writers(&self, labels: &[String]) -> Result<()>;
+
+    /// Load the jobs in `labels`; a job that is already loaded counts as
+    /// started, and a job whose definition was removed is skipped. Fails
+    /// unless every other one is loaded.
     fn start_writers(&self, labels: &[String]) -> Result<Vec<String>>;
 
     /// The state of every job that runs `installed_bin`.
     fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>>;
+
+    /// Identifies the current boot of the machine; launchd's run counters
+    /// start again at every boot (review M1).
+    fn boot_id(&self) -> Result<String> {
+        boot_time()
+    }
+}
+
+/// The time of the last boot (`kern.boottime`), as text.
+pub fn boot_time() -> Result<String> {
+    let mut tv: libc::timeval = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    let mut len = std::mem::size_of::<libc::timeval>();
+    let name = std::ffi::CString::new("kern.boottime")?;
+    // SAFETY: sysctlbyname fills `tv` (its size is passed in `len`).
+    let rc = unsafe { libc::sysctlbyname(name.as_ptr(), &mut tv as *mut _ as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("sysctl kern.boottime");
+    }
+    Ok(format!("{}.{:06}", tv.tv_sec, tv.tv_usec))
 }
 
 pub trait Alerter: Send + Sync {
@@ -318,7 +343,7 @@ pub struct LaunchdServices {
     pub agents_dir: PathBuf,
     pub templates_dir: PathBuf,
     pub prefix: String,
-    /// How long a stop waits for the jobs and the binary's processes to end.
+    /// How long a stop waits for the jobs to unload.
     pub stop_timeout: Duration,
 }
 
@@ -327,13 +352,13 @@ pub struct LaunchdServices {
 const NOT_WRITERS: &[&str] = &["caddy", "generations-supervisor"];
 
 impl LaunchdServices {
-    pub fn from_env(root: &Path) -> Result<Self> {
+    pub fn from_env(root: &Path, stop_timeout: Duration) -> Result<Self> {
         let home = std::env::var("HOME").context("HOME is not set")?;
         Ok(Self {
             agents_dir: Path::new(&home).join("Library/LaunchAgents"),
             templates_dir: root.join("tools/launchd"),
             prefix: std::env::var("NUCLEUS_LAUNCHD_PREFIX").unwrap_or_else(|_| "dev.nucleus".to_string()),
-            stop_timeout: Duration::from_secs(60),
+            stop_timeout,
         })
     }
 
@@ -427,23 +452,6 @@ pub fn parse_print(label: &str, resident: bool, text: &str) -> ServiceState {
     ServiceState { label: label.to_string(), resident, loaded: true, pid, runs, last_exit }
 }
 
-/// Processes whose command line runs `bin` (other than this process).
-pub fn processes_of(bin: &Path) -> Vec<(i64, String)> {
-    let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else { return Vec::new() };
-    let me = std::process::id() as i64;
-    let bin = bin.display().to_string();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let l = l.trim_start();
-            let (pid, cmd) = l.split_once(' ')?;
-            let pid: i64 = pid.parse().ok()?;
-            let cmd = cmd.trim_start();
-            (pid != me && (cmd == bin || cmd.starts_with(&format!("{bin} ")))).then(|| (pid, cmd.to_string()))
-        })
-        .collect()
-}
-
 impl Services for LaunchdServices {
     fn restart(&self, installed_bin: &Path) -> Result<Vec<String>> {
         let mut restarted = Vec::new();
@@ -461,44 +469,35 @@ impl Services for LaunchdServices {
         Ok(restarted)
     }
 
-    fn stop_writers(&self, installed_bin: &Path) -> Result<Vec<String>> {
-        let mut stopped = Vec::new();
-        let result = (|| -> Result<()> {
-            for (label, _) in self.jobs()? {
-                if NOT_WRITERS.contains(&self.service_of(&label)) || Self::print(&label).is_none() {
-                    continue;
-                }
-                let out = Command::new("launchctl").args(["bootout", &format!("{}/{label}", Self::domain())]).output()?;
-                if !out.status.success() && Self::print(&label).is_some() {
-                    bail!("launchctl bootout {label} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-                }
-                stopped.push(label);
+    fn writers(&self, _installed_bin: &Path) -> Result<Vec<String>> {
+        Ok(self
+            .jobs()?
+            .into_iter()
+            .map(|(label, _)| label)
+            .filter(|label| !NOT_WRITERS.contains(&self.service_of(label)) && Self::print(label).is_some())
+            .collect())
+    }
+
+    fn stop_writers(&self, labels: &[String]) -> Result<()> {
+        for label in labels {
+            if Self::print(label).is_none() {
+                continue;
             }
-            let deadline = Instant::now() + self.stop_timeout;
-            loop {
-                let loaded: Vec<&String> = stopped.iter().filter(|l| Self::print(l).is_some()).collect();
-                let procs = processes_of(installed_bin);
-                if loaded.is_empty() && procs.is_empty() {
-                    return Ok(());
-                }
-                if Instant::now() >= deadline {
-                    bail!(
-                        "the writers did not stop within {}s: jobs still loaded {:?}, processes of {} still running {:?}",
-                        self.stop_timeout.as_secs(),
-                        loaded,
-                        installed_bin.display(),
-                        procs
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(500));
+            let out = Command::new("launchctl").args(["bootout", &format!("{}/{label}", Self::domain())]).output()?;
+            if !out.status.success() && Self::print(label).is_some() {
+                bail!("launchctl bootout {label} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
-        })();
-        match result {
-            Ok(()) => Ok(stopped),
-            Err(e) => {
-                let _ = self.start_writers(&stopped);
-                Err(e.context("the restore needs every writer stopped; the stopped jobs were started again"))
+        }
+        let deadline = Instant::now() + self.stop_timeout;
+        loop {
+            let loaded: Vec<&String> = labels.iter().filter(|l| Self::print(l).is_some()).collect();
+            if loaded.is_empty() {
+                return Ok(());
             }
+            if Instant::now() >= deadline {
+                bail!("the jobs {:?} were still loaded after {}s", loaded, self.stop_timeout.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
@@ -507,6 +506,15 @@ impl Services for LaunchdServices {
         let mut errors = Vec::new();
         for label in labels {
             let plist = self.agents_dir.join(format!("{label}.plist"));
+            // The operator removed the job meanwhile: nothing to start.
+            if !plist.exists() {
+                eprintln!("{label}: its plist was removed; not started again");
+                continue;
+            }
+            if Self::print(label).is_some() {
+                started.push(label.clone());
+                continue;
+            }
             let out = Command::new("launchctl").args(["bootstrap", &Self::domain()]).arg(&plist).output()?;
             if out.status.success() || Self::print(label).is_some() {
                 started.push(label.clone());
@@ -537,14 +545,18 @@ impl Services for LaunchdServices {
 }
 
 /// `[generations] restart_services = false`: no service is managed. A
-/// restore then stops nothing; the gate file still refuses commands.
+/// restore then stops no job; the gate and the writers lock still keep
+/// every process from writing (`nucleus_core::restore_gate`).
 pub struct NoRestart;
 impl Services for NoRestart {
     fn restart(&self, _: &Path) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
-    fn stop_writers(&self, _: &Path) -> Result<Vec<String>> {
+    fn writers(&self, _: &Path) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+    fn stop_writers(&self, _: &[String]) -> Result<()> {
+        Ok(())
     }
     fn start_writers(&self, _: &[String]) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -572,6 +584,9 @@ impl Alerter for ChannelAlerter {
         let _ = store::append_line(&self.log, &line.to_string());
         for ch in &self.channels {
             let res = deliver(&self.root, ch, key, text);
+            // `deliver` closed its database; the supervisor, which runs for
+            // the whole window, must not keep a restore waiting.
+            nucleus_core::restore_gate::release_shared(&self.root);
             if let Err(e) = res {
                 let line = serde_json::json!({ "at": store::now(), "key": key, "channel": ch, "error": format!("{e:#}") });
                 let _ = store::append_line(&self.log, &line.to_string());

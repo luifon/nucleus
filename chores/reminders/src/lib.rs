@@ -569,6 +569,14 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         tracing::info!(count = resumed, "auto-resumed paused reminders");
     }
 
+    // Occurrences whose channels were all held or ended without the
+    // schedule advancing (ADR-043 review H6) move to their next match.
+    match store::advance_without_pending(&pool, now).await {
+        Ok(ids) if !ids.is_empty() => tracing::info!(?ids, "advanced reminders with no pending channel"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(err = %format!("{e:#}"), "advancing reminders with no pending channel failed"),
+    }
+
     let work = store::pending_due_with_channels(&pool, now).await?;
     if work.is_empty() {
         return Ok(());
@@ -697,6 +705,25 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                 }
             }
         }
+
+        // ADR-043 review H6: a channel whose earlier attempt started and
+        // recorded no outcome may have been delivered; it is held for the
+        // operator, never attempted again. The rest are marked as started
+        // (committed) before any external action.
+        let interrupted = store::interrupted_channels(&pool, reminder.id).await?;
+        for ch in &interrupted {
+            tracing::warn!(id = reminder.id, channel = %ch, "earlier attempt interrupted before its receipt; held");
+            store::hold_interrupted(&pool, reminder.id, ch, fired_at).await?;
+        }
+        let channels: Vec<store::ChannelRow> = channels.into_iter().filter(|c| !interrupted.contains(&c.channel)).collect();
+        if channels.is_empty() {
+            if let Err(e) = store::advance_after_fire(&pool, reminder.id).await {
+                tracing::warn!(id = reminder.id, err = %e, "advance_after_fire failed");
+            }
+            continue;
+        }
+        let names: Vec<String> = channels.iter().map(|c| c.channel.clone()).collect();
+        store::begin_attempts(&pool, reminder.id, &names, fired_at).await?;
 
         if reminder.system_prompt.is_some() {
             // Skill-fire: spawn one session, then forward its reply to

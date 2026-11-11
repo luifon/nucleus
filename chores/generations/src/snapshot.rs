@@ -347,9 +347,17 @@ pub fn move_aside(live: &Path, dest_dir: &Path) -> Result<()> {
         from.push(suffix);
         let from = PathBuf::from(from);
         let name = from.file_name().context("database path has no file name")?.to_owned();
-        match std::fs::rename(&from, dest_dir.join(name)) {
+        let to = dest_dir.join(name);
+        match std::fs::rename(&from, &to) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // The generations directory is on another file system (review
+            // M2): copy, sync, then remove the original.
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                std::fs::copy(&from, &to).with_context(|| format!("copying {} aside", from.display()))?;
+                std::fs::File::open(&to)?.sync_all()?;
+                std::fs::remove_file(&from).with_context(|| format!("removing {} after copying it aside", from.display()))?;
+            }
             Err(e) => return Err(e).with_context(|| format!("moving {} aside", from.display())),
         }
     }

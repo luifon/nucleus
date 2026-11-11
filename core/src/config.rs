@@ -641,6 +641,13 @@ pub struct GenerationsConfig {
     /// back. Default 4.
     #[serde(default = "default_chain_max_generations")]
     pub chain_max_generations: usize,
+    /// Longest wait, at the start of a rollback that restores snapshots, for
+    /// the stopped launchd jobs to unload and for every other process that
+    /// has a database of the workspace open to exit (the writers lock,
+    /// `restore_gate`). A rollback that cannot get there changes nothing and
+    /// is tried again. Default `60s`.
+    #[serde(default = "default_writer_stop_timeout")]
+    pub writer_stop_timeout: String,
 }
 
 impl Default for GenerationsConfig {
@@ -656,6 +663,7 @@ impl Default for GenerationsConfig {
             restart_services: true,
             rehearse_max_bytes: default_rehearse_max_bytes(),
             chain_max_generations: default_chain_max_generations(),
+            writer_stop_timeout: default_writer_stop_timeout(),
         }
     }
 }
@@ -680,11 +688,15 @@ impl GenerationsConfig {
     pub fn timeout(&self) -> Result<std::time::Duration> {
         parse_duration(&self.check_timeout).context("[generations] check_timeout")
     }
+    pub fn writer_stop(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.writer_stop_timeout).context("[generations] writer_stop_timeout")
+    }
     /// Every value parsed and checked, so a bad table fails at load.
     pub fn validate(&self, workspace_root: &Path) -> Result<()> {
         let window = self.window()?;
         let interval = self.interval()?;
         self.timeout()?;
+        self.writer_stop()?;
         if interval > window {
             bail!("[generations] check_interval ({}) is longer than check_window ({})", self.check_interval, self.check_window);
         }
@@ -771,6 +783,9 @@ pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
 
 fn default_generations_dir() -> String {
     "generations".to_string()
+}
+fn default_writer_stop_timeout() -> String {
+    "60s".to_string()
 }
 fn default_check_window() -> String {
     "30m".to_string()

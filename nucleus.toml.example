@@ -422,9 +422,11 @@ max_runtime_hours = 12
 # a failed check alerts at once, and a build still failing at the end of the
 # window is rolled back. Every key is optional. `dir` must resolve (after
 # symbolic links and `..`) outside target/. `chain_max_generations` bounds the
-# installs one window may chain (a failing build and its fixes). With
-# `restart_services`, a rollback that restores snapshots stops the Nucleus
-# launchd jobs first and refuses when they do not stop; the signature check
+# installs one window may chain (a failing build and its fixes). A rollback
+# that restores snapshots stops the Nucleus launchd jobs first (with
+# `restart_services`) and, in every case, waits up to `writer_stop_timeout`
+# until no process has a database of the workspace open; when that does not
+# happen it changes nothing and is tried again. The signature check
 # compares the designated requirement (identifier and leaf certificate hash)
 # with NUCLEUS_CODESIGN_REQUIREMENT, or with the one pinned at the first check.
 # [generations]
@@ -438,3 +440,4 @@ max_runtime_hours = 12
 # restart_services = true
 # rehearse_max_bytes = 536870912
 # chain_max_generations = 4
+# writer_stop_timeout = "60s"

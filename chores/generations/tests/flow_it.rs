@@ -29,6 +29,17 @@ struct Recording {
     stopped: Mutex<bool>,
     /// Refuse to stop the writers.
     refuse_stop: Mutex<bool>,
+    /// The writer jobs launchd has loaded now; `None` is the two default
+    /// jobs. A stop unloads them, a start loads them, so a second stop of
+    /// the same jobs finds nothing to unload (as launchd would).
+    loaded: Mutex<Option<Vec<String>>>,
+    /// Start calls to fail before one succeeds.
+    fail_starts: Mutex<u32>,
+    /// Run once inside the next stop, after the jobs are unloaded (to
+    /// inject a crash).
+    on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The boot id `boot_id` returns.
+    boot: Mutex<Option<String>>,
     /// Service states returned by `health`, one list per call; the last
     /// list repeats.
     health: Mutex<Vec<Vec<ServiceState>>>,
@@ -50,18 +61,45 @@ impl Services for Recording {
         self.events.lock().unwrap().push("restart".into());
         Ok(vec![])
     }
-    fn stop_writers(&self, _: &Path) -> anyhow::Result<Vec<String>> {
-        self.events.lock().unwrap().push("stop".into());
+    fn writers(&self, _: &Path) -> anyhow::Result<Vec<String>> {
+        Ok(self.loaded())
+    }
+    fn stop_writers(&self, labels: &[String]) -> anyhow::Result<()> {
+        self.events.lock().unwrap().push(format!("stop {}", labels.join(",")));
         if *self.refuse_stop.lock().unwrap() {
             anyhow::bail!("p.discord did not stop");
         }
+        let mut loaded = self.loaded();
+        loaded.retain(|l| !labels.contains(l));
+        *self.loaded.lock().unwrap() = Some(loaded);
         *self.stopped.lock().unwrap() = true;
-        Ok(vec!["p.discord".into(), "p.reminders-tick".into()])
+        let f = self.on_stop.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+        Ok(())
     }
     fn start_writers(&self, labels: &[String]) -> anyhow::Result<Vec<String>> {
         self.events.lock().unwrap().push(format!("start {}", labels.join(",")));
+        {
+            let mut fails = self.fail_starts.lock().unwrap();
+            if *fails > 0 {
+                *fails -= 1;
+                anyhow::bail!("bootstrap failed");
+            }
+        }
+        let mut loaded = self.loaded();
+        for l in labels {
+            if !loaded.contains(l) {
+                loaded.push(l.clone());
+            }
+        }
+        *self.loaded.lock().unwrap() = Some(loaded);
         *self.stopped.lock().unwrap() = false;
         Ok(labels.to_vec())
+    }
+    fn boot_id(&self) -> anyhow::Result<String> {
+        Ok(self.boot.lock().unwrap().clone().unwrap_or_else(|| "boot-1".into()))
     }
     fn health(&self, _: &Path) -> anyhow::Result<Vec<ServiceState>> {
         let mut h = self.health.lock().unwrap();
@@ -95,6 +133,9 @@ impl Verifier for Recording {
     }
 }
 impl Recording {
+    fn loaded(&self) -> Vec<String> {
+        self.loaded.lock().unwrap().clone().unwrap_or_else(|| vec!["p.discord".into(), "p.reminders-tick".into()])
+    }
     fn deps(&self) -> Deps<'_> {
         Deps { verifier: self, services: self, alerter: self, launcher: self }
     }
@@ -145,7 +186,8 @@ impl Root {
             self.root.join("nucleus.toml"),
             format!(
                 "[generations]\ncheck_window = \"{window}\"\ncheck_interval = \"1s\"\ncheck_timeout = \"2s\"\n\
-                 service_check = []\nalert_channels = []\nverify_signature = false\nrestart_services = false\n"
+                 service_check = []\nalert_channels = []\nverify_signature = false\nrestart_services = false\n\
+                 writer_stop_timeout = \"3s\"\n"
             ),
         )
         .unwrap();
@@ -457,10 +499,11 @@ async fn nucleus_rollback_after_the_window() {
     generations::run_rollback(args(&r.root)).await.unwrap();
     assert!(r.installed_text().contains("build one"), "no schema change: the binary only");
 
-    // A build with a schema change: refused, nothing changed.
+    // A build with a schema change that migrated the database: refused,
+    // nothing changed.
     r.install(&rec, &r.build("three", &[("memory/a.db", &[1, 2])], PASS));
     r.keep(&rec);
-    r.db("a.db").execute("INSERT INTO items (v) VALUES ('new')", []).unwrap();
+    r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES (2, 'm', 'now'); INSERT INTO items (v) VALUES ('new');").unwrap();
     let err = generations::run_rollback(args(&r.root)).await.unwrap_err();
     assert!(format!("{err:#}").contains("approvals (ADR-040) are not built yet"), "{err:#}");
     assert!(r.installed_text().contains("build three"));
@@ -612,7 +655,7 @@ fn h2_a_restore_that_fails_on_the_second_database_is_resumed_and_completed() {
     assert!(!l.txn_path().exists() && !r.gate_closed());
     assert!(rec.alert_text("recovered-rollback").contains("completed after an interruption"));
     let ev = rec.events();
-    assert_eq!(ev.iter().filter(|e| e.as_str() == "stop").count(), 2, "the recovery stopped the writers again: {ev:?}");
+    assert_eq!(ev.iter().filter(|e| e.starts_with("stop")).count(), 2, "the recovery stopped the writers again: {ev:?}");
     assert!(ev.last().unwrap() == "restart" && ev.iter().any(|e| e.starts_with("start p.discord")), "{ev:?}");
 }
 
@@ -678,8 +721,12 @@ fn h3_writers_are_stopped_for_the_restore_and_a_refused_stop_changes_nothing() {
     let ev = rec.events();
     let verify = ev.iter().rfind(|e| e.starts_with("verify gate")).unwrap();
     assert_eq!(verify, "verify gate=true stopped=true", "the binary and databases change with the gate closed and the writers stopped");
-    let stop = ev.iter().rposition(|e| e == "stop").unwrap();
-    let start = ev.iter().position(|e| e.starts_with("start")).unwrap();
+    // The refused stop was undone (the listed jobs started again); the
+    // successful attempt stops them and starts them only at the end.
+    let refused = ev.iter().position(|e| e.starts_with("stop")).unwrap();
+    assert!(ev[refused + 1].starts_with("start p.discord,p.reminders-tick"), "{ev:?}");
+    let stop = ev.iter().rposition(|e| e.starts_with("stop")).unwrap();
+    let start = ev.iter().rposition(|e| e.starts_with("start")).unwrap();
     assert!(stop < start, "{ev:?}");
     assert!(!r.gate_closed());
 }
@@ -853,4 +900,482 @@ fn m5_m6_rollback_with_a_rowid_migration_and_added_column_writes() {
     let text = rec.alert_text("rolled-back");
     assert!(!text.contains("no writes since the snapshot"), "{text}");
     assert!(text.contains("1 rows with values in columns added since the snapshot (extra)"), "{text}");
+}
+
+// ── regression tests for the second review (/tmp/review-043-r2.md) ──────────
+
+impl Root {
+    fn add_setting(&self, line: &str) {
+        let mut toml = std::fs::read_to_string(self.root.join("nucleus.toml")).unwrap();
+        toml.push_str(line);
+        toml.push('\n');
+        std::fs::write(self.root.join("nucleus.toml"), toml).unwrap();
+    }
+    fn rollback(&self, rec: &Recording) -> anyhow::Result<generations::rollback::Report> {
+        *rec.root.lock().unwrap() = Some(self.root.clone());
+        let w = self.window();
+        let l = self.layout();
+        let _lock = store::FileLock::acquire(&l.lock_path()).unwrap();
+        let req = generations::rollback::Request {
+            target: w.target,
+            chain: w.chain.clone(),
+            reason: "test".into(),
+            restore_allowed: true,
+            window_id: Some(w.id.clone()),
+        };
+        generations::rollback::run(&l, &self.cfg(), &rec.deps(), &req)
+    }
+    fn txn_phase(&self) -> Option<String> {
+        let v: Option<serde_json::Value> = store::read_json(&self.layout().txn_path()).unwrap();
+        v.map(|v| v["op"]["phase"].as_str().unwrap_or("").to_string())
+    }
+}
+
+fn not_started(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<generations::rollback::NotStarted>().is_some()
+}
+
+#[test]
+fn r2_h1_a_root_never_recovers_or_supervises_another_workspaces_directory() {
+    // Reproduction I: workspace A has an install interrupted after its
+    // rename (state.json obstructed); workspace B is configured with A's
+    // directory.
+    let a = Root::new("1h");
+    let rec = Recording::default();
+    a.install(&rec, &a.build("a-good", &[], PASS));
+    let state = a.layout().state_path();
+    let s2 = state.clone();
+    rec.on_verify(move || obstruct(&s2));
+    assert!(a.try_install(&rec, &a.build("a-candidate", &[], PASS)).is_err());
+    clear(&state);
+    assert!(a.layout().txn_path().exists(), "A's journal waits for its recovery");
+
+    let b = Root::new("1h");
+    std::fs::write(b.root.join("target/release/nucleus"), "#!/bin/sh\n# build b-own\n").unwrap();
+    b.add_setting(&format!("dir = \"{}\"", a.layout().dir.display()));
+    let before = b.installed_text();
+    let e = b.try_install(&rec, &b.build("b-candidate", &[], PASS)).unwrap_err();
+    assert!(format!("{e:#}").contains("belongs to the workspace"), "{e:#}");
+    assert_eq!(b.installed_text(), before, "B's fixed path is unchanged: A's candidate was not installed into B");
+    assert!(a.layout().txn_path().exists(), "A's journal is untouched");
+
+    // An explicit --dir does not bypass the check (supervise, recovery).
+    let bl = Layout::new(&b.root, &a.layout().dir);
+    let root = b.root.clone();
+    let e = supervisor::supervise(&bl, &move || nucleus_core::config::load_generations(&root), &rec.deps()).unwrap_err();
+    assert!(format!("{e:#}").contains("belongs to the workspace"), "{e:#}");
+    let e = {
+        let _lock = store::FileLock::acquire(&bl.lock_path()).unwrap();
+        generations::txn::recover(&bl, &rec.deps()).unwrap_err()
+    };
+    assert!(format!("{e:#}").contains("belongs to the workspace"), "{e:#}");
+    assert_eq!(b.installed_text(), before);
+
+    // A journal bound to A, found in a directory B owns, is refused too.
+    let c = Root::new("1h");
+    c.install(&rec, &c.build("c-good", &[], PASS));
+    std::fs::copy(a.layout().txn_path(), c.layout().txn_path()).unwrap();
+    let c_before = c.installed_text();
+    let e = {
+        let l = c.layout();
+        let _lock = store::FileLock::acquire(&l.lock_path()).unwrap();
+        generations::txn::recover(&l, &rec.deps()).unwrap_err()
+    };
+    assert!(format!("{e:#}").contains("belongs to the workspace"), "{e:#}");
+    assert_eq!(c.installed_text(), c_before);
+
+    // A's own recovery still completes it.
+    assert!(matches!(a.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
+}
+
+#[test]
+fn r2_h2_a_crash_after_the_jobs_stopped_is_undone_and_they_run_again() {
+    // Review H2 reproduction (1): a crash after the jobs were booted out,
+    // before the old code saved their labels.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+    *rec.on_stop.lock().unwrap() = Some(Box::new(|| panic!("crash after bootout")));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.rollback(&rec))).is_err());
+    assert!(rec.loaded().is_empty(), "the jobs are unloaded");
+    assert_eq!(r.txn_phase().as_deref(), Some("preparing"), "the journal holds the jobs before the first stop");
+    match r.recover(&rec) {
+        generations::txn::Recovered::RollbackNotStarted { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(rec.loaded(), vec!["p.discord".to_string(), "p.reminders-tick".to_string()], "both jobs run again");
+    assert!(!r.layout().txn_path().exists() && !r.gate_closed());
+    assert!(r.installed_text().contains("build two"), "nothing changed");
+    assert_eq!(r.window().status, Status::Open, "the window decides again");
+    // The retried rollback completes and starts them again at the end.
+    r.rollback(&rec).unwrap();
+    assert_eq!(rec.loaded().len(), 2);
+    assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1]);
+}
+
+#[test]
+fn r2_h2_the_journal_stays_until_every_stopped_job_runs_again() {
+    // Review H2 reproduction (2): bootstrap fails once after the restore.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+    *rec.fail_starts.lock().unwrap() = 1;
+    supervisor::answer(&r.layout(), Decision::RollBackNow).unwrap();
+    r.supervise(&rec);
+    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(rec.alert_text("rolled-back").contains("Restarting the services failed"), "{}", rec.alert_text("rolled-back"));
+    assert!(rec.alert_text("services-started").contains("p.discord, p.reminders-tick"), "the next pass started them");
+    assert_eq!(rec.loaded().len(), 2);
+    assert!(!r.layout().txn_path().exists() && !r.gate_closed());
+
+    // The same, stopped before the second start: the journal is found by the
+    // next recovery, which starts them.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+    *rec.fail_starts.lock().unwrap() = 1;
+    let report = r.rollback(&rec).unwrap();
+    assert!(report.restarted.is_err());
+    assert_eq!(r.txn_phase().as_deref(), Some("restarting"), "the journal is not removed before the jobs run");
+    assert!(!r.gate_closed(), "the databases are open again; only the jobs are missing");
+    assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackServicesStarted { .. }));
+    assert!(!r.layout().txn_path().exists());
+    assert_eq!(rec.loaded().len(), 2);
+}
+
+/// A process that writes to `<root>/memory/a.db` through
+/// `nucleus_core::db::open`, run as a child by the H3 tests (environment
+/// `R2_WRITER_*`). Without that environment it does nothing.
+#[tokio::test]
+#[ignore]
+async fn r2_writer_child() {
+    use std::io::Write;
+    let Ok(db) = std::env::var("R2_WRITER_DB") else { return };
+    let log = std::env::var("R2_WRITER_LOG").unwrap();
+    let hold = std::env::var("R2_WRITER_MODE").unwrap() == "hold";
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+    let pool = match nucleus_core::db::open(Path::new(&db)).await {
+        Ok(p) => p,
+        Err(e) => {
+            writeln!(out, "refused {e:#}").unwrap();
+            return;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for i in 1.. {
+        match sqlx::query("INSERT INTO items (v) VALUES (?1)").bind(format!("w{i}")).execute(&pool).await {
+            Ok(_) => writeln!(out, "wrote w{i}").unwrap(),
+            Err(e) => {
+                writeln!(out, "refused {e}").unwrap();
+                return;
+            }
+        }
+        out.sync_all().unwrap();
+        if hold {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            return;
+        }
+        if Instant::now() > deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Start [`r2_writer_child`] from a copy of the test executable at
+/// `<root>/bin/nucleus`, run by the relative path `./bin/nucleus` (review
+/// H3 reproduction: no absolute command line to find), and wait for its
+/// first write.
+fn writer(r: &Root, mode: &str) -> (std::process::Child, PathBuf) {
+    let exe = r.root.join("bin/nucleus");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    if std::fs::hard_link(std::env::current_exe().unwrap(), &exe).is_err() {
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    }
+    let log = r.root.join("writer.log");
+    let err = std::fs::File::create(r.root.join("writer.err")).unwrap();
+    let child = std::process::Command::new("./bin/nucleus")
+        .args(["--exact", "r2_writer_child", "--ignored", "--nocapture"])
+        .current_dir(&r.root)
+        .env("R2_WRITER_DB", "memory/a.db")
+        .env("R2_WRITER_LOG", &log)
+        .env("R2_WRITER_MODE", mode)
+        .stdout(std::process::Stdio::null())
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(&log).unwrap_or_default().contains("wrote") {
+        assert!(Instant::now() < deadline, "the writer never wrote");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (child, log)
+}
+
+fn writer_root() -> (Root, Recording) {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    r.db("a.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+    (r, rec)
+}
+
+#[test]
+fn r2_h3_a_writer_started_by_any_path_keeps_the_restore_from_starting() {
+    let (r, rec) = writer_root();
+    let (mut child, _) = writer(&r, "hold");
+    let e = r.rollback(&rec).unwrap_err();
+    assert!(not_started(&e), "{e:#}");
+    assert!(format!("{e:#}").contains("still has databases"), "{e:#}");
+    assert!(r.installed_text().contains("build two") && !r.gate_closed() && !r.layout().txn_path().exists(), "nothing changed");
+    assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1, 2]);
+    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0);
+    assert_eq!(rec.loaded().len(), 2, "the stopped jobs run again");
+    child.wait().unwrap();
+    r.rollback(&rec).unwrap();
+    assert!(r.installed_text().contains("build one"));
+}
+
+#[test]
+fn r2_h3_an_admitted_writer_stops_writing_when_the_gate_closes() {
+    let (r, rec) = writer_root();
+    let (mut child, log) = writer(&r, "loop");
+    let report = r.rollback(&rec).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(nucleus_core::restore_gate::STOPPED_BY_RESTORE), "the writer stopped at its next transaction");
+    let err = std::fs::read_to_string(r.root.join("writer.err")).unwrap();
+    assert!(err.contains("restore is in progress"), "{err}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("refused"), "no write was attempted past the gate: {log}");
+    // Every write the writer made is in the copy saved before the restore:
+    // none landed after it.
+    let saved = report.replaced_dir.unwrap().join("memory/a.db");
+    let c = Connection::open(saved).unwrap();
+    for w in log.lines().filter_map(|l| l.strip_prefix("wrote ")) {
+        let n: i64 = c.query_row("SELECT count(*) FROM items WHERE v = ?1", [w], |x| x.get(0)).unwrap();
+        assert_eq!(n, 1, "{w} is missing from the saved copy: {log}");
+    }
+    assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1]);
+    assert!(!r.gate_closed());
+}
+
+#[test]
+fn r2_h4_a_database_created_with_an_unchanged_schema_keeps_its_data() {
+    // Reproduction G: both builds register a.db [1]; it does not exist at
+    // the install; the window creates it at [1] and writes.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1])], FAIL));
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute("INSERT INTO items (v) VALUES ('kept')", []).unwrap();
+    supervisor::answer(&r.layout(), Decision::RollBackNow).unwrap();
+    r.supervise(&rec);
+    assert_eq!(r.window().status, Status::RolledBack);
+    let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items WHERE v = 'kept'", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 1, "a.db stays with its data");
+    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0, "no restore, no new epoch");
+    assert!(rec.alert_text("rolled-back").contains("Binary only"), "{}", rec.alert_text("rolled-back"));
+
+    // In a chain that changes another database, the new compatible one
+    // stays too.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("b.db", &[1]);
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1]), ("memory/b.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1]), ("memory/b.db", &[1, 2])], FAIL));
+    r.db("b.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute("INSERT INTO items (v) VALUES ('kept')", []).unwrap();
+    let report = r.rollback(&rec).unwrap();
+    assert_eq!(report.restored, vec!["memory/b.db".to_string()]);
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    let n: i64 = r.db("a.db").query_row("SELECT count(*) FROM items", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn r2_h5_reconciliation_works_with_an_older_tasks_layout() {
+    // Review H5 reproduction: the target's tasks layout has no
+    // delivery_queued_at (tasks migration 3).
+    let setup = |candidate_migrated: bool| {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.make_db("tasks.db", &[1]);
+        r.db("tasks.db")
+            .execute_batch("CREATE TABLE tasks(id TEXT PRIMARY KEY,status TEXT,delivered_at TEXT,error TEXT,finished_at TEXT); INSERT INTO tasks VALUES('t1','queued',NULL,NULL,NULL);")
+            .unwrap();
+        r.install(&rec, &r.build("one", &[("memory/tasks.db", &[1, 2, 3, 4, 5, 6])], PASS));
+        r.install(&rec, &r.build("two", &[("memory/tasks.db", &[1, 2, 3, 4, 5, 6, 7])], FAIL));
+        r.db("tasks.db")
+            .execute_batch("ALTER TABLE tasks ADD COLUMN delivery_queued_at TEXT; INSERT INTO schema_migrations VALUES(3,'add col','now'); UPDATE tasks SET delivery_queued_at = 'x';")
+            .unwrap();
+        if candidate_migrated {
+            r.db("tasks.db").execute("INSERT INTO schema_migrations VALUES(7,'m','now')", []).unwrap();
+        }
+        (r, rec)
+    };
+    // As reproduced: the live ledger [1,3] is one the target knows, so
+    // nothing is restored (review H4) and the rollback settles.
+    let (r, rec) = setup(false);
+    let report = r.rollback(&rec).unwrap();
+    assert!(report.restored.is_empty() && !r.gate_closed() && !r.layout().txn_path().exists());
+    // With the candidate's own migration the snapshot is restored, and the
+    // rules run against its older layout.
+    let (r, rec) = setup(true);
+    let report = r.rollback(&rec).unwrap();
+    assert_eq!(report.restored, vec!["memory/tasks.db".to_string()]);
+    assert!(r.installed_text().contains("build one"));
+    assert!(!r.gate_closed() && !r.layout().txn_path().exists(), "settled, not gated");
+    let tasks = report.reconciled.iter().find(|t| t.table == "tasks").expect("the tasks rule ran");
+    assert_eq!(tasks.marked_done, 1, "the delivery queued after the snapshot is not repeated");
+}
+
+#[test]
+fn r2_h5_a_reconciliation_that_cannot_run_changes_nothing() {
+    // The restored layout has no status column to hold an uncertain outbox
+    // row: found on the copies before anything changed.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("tasks.db", &[1]);
+    r.db("tasks.db").execute_batch("CREATE TABLE task_outbox (key TEXT PRIMARY KEY, attempts INTEGER); INSERT INTO task_outbox VALUES ('k', 0);").unwrap();
+    r.install(&rec, &r.build("one", &[("memory/tasks.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/tasks.db", &[1, 2])], FAIL));
+    r.db("tasks.db")
+        .execute_batch("INSERT INTO schema_migrations VALUES (2, 'm', 'now'); ALTER TABLE task_outbox ADD COLUMN status TEXT; UPDATE task_outbox SET status = 'pending', attempts = 1;")
+        .unwrap();
+    let e = r.rollback(&rec).unwrap_err();
+    assert!(not_started(&e), "{e:#}");
+    assert!(format!("{e:#}").contains("on a copy"), "{e:#}");
+    assert!(r.installed_text().contains("build two"));
+    assert_eq!(generations::schema::ledger(&r.db("tasks.db")).unwrap(), vec![1, 2]);
+    assert_eq!(nucleus_core::authz_epoch::current(&r.root).unwrap(), 0);
+    assert!(!r.gate_closed() && !r.layout().txn_path().exists());
+    assert_eq!(rec.loaded().len(), 2, "the services run");
+    assert_eq!(r.window().status, Status::Open, "the window keeps the candidate and retries");
+}
+
+#[test]
+fn r2_m1_a_failure_before_the_first_round_counts() {
+    // Review M1: the interval job ran and failed between the install's
+    // restart and the supervisor's first look. The baseline is read before
+    // the restart.
+    let r = Root::new("3s");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    *rec.health.lock().unwrap() = vec![vec![svc("p.tick", false, None, 100, Some(0))], vec![svc("p.tick", false, None, 101, Some(101))]];
+    r.install(&rec, &r.build("bad-tick", &[], PASS));
+    let w = r.window();
+    assert_eq!(w.service_baseline.as_ref().unwrap()[0].runs, 100, "read before the restart");
+    assert_eq!(w.service_boot.as_deref(), Some("boot-1"));
+    r.supervise(&rec);
+    assert_eq!(r.window().status, Status::RolledBack);
+    assert!(rec.alert_text("failed").contains("p.tick: exited with 101"), "{}", rec.alert_text("failed"));
+
+    // After a reboot the counters start again: runs=1, exit 101 fails.
+    let r = Root::new("3s");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    *rec.health.lock().unwrap() = vec![vec![svc("p.tick", false, None, 100, Some(0))], vec![svc("p.tick", false, None, 1, Some(101))]];
+    r.install(&rec, &r.build("bad-tick", &[], PASS));
+    *rec.boot.lock().unwrap() = Some("boot-2".into());
+    r.supervise(&rec);
+    assert_eq!(r.window().status, Status::RolledBack);
+}
+
+#[test]
+fn r2_m2_space_is_counted_per_file_system_and_reserved_for_the_window() {
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.make_db("a.db", &[1]);
+    r.db("a.db").execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO items (v) SELECT hex(randomblob(500)) FROM n;").unwrap();
+    r.db("a.db").execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    r.install(&rec, &r.build("one", &[("memory/a.db", &[1])], PASS));
+    r.install(&rec, &r.build("two", &[("memory/a.db", &[1, 2])], FAIL));
+    let l = r.layout();
+    let reserve: store::Reserve = store::read_json(&l.reserve_record()).unwrap().unwrap();
+    assert!(!reserve.files.is_empty() && reserve.files.iter().all(|(f, _, b)| std::fs::metadata(f).unwrap().len() == *b), "{reserve:?}");
+    // The candidate shrinks the database: the restore writes the whole
+    // snapshot back, which the budget counts beside the live file.
+    r.db("a.db").execute_batch("INSERT INTO schema_migrations VALUES (2, 'm', 'now'); DELETE FROM items; VACUUM;").unwrap();
+    let w = r.window();
+    let p = generations::rollback::plan(&l, w.target, &w.chain).unwrap();
+    let b = generations::rollback::budget(&l, w.target, 2, &p.actions).unwrap();
+    let snap = l.snapshot_dir(1, 2).join("memory/a.db");
+    let snap_bytes = std::fs::metadata(&snap).unwrap().len();
+    let dev = store::device_of(&r.root.join("memory/a.db")).unwrap();
+    assert!(b.needs[&dev].1 >= 2 * snap_bytes - store::db_bytes(&r.root.join("memory/a.db")), "{b:?} snapshot {snap_bytes}");
+    let credit = store::reserve_credit(&l);
+    assert!(credit.values().sum::<u64>() > 0);
+    // The rollback releases the reserve before it writes and drops it.
+    r.rollback(&rec).unwrap();
+    assert!(!l.reserve_record().exists());
+    assert!(reserve.files.iter().all(|(f, _, _)| !f.exists()));
+}
+
+#[tokio::test]
+async fn r2_m3_bare_rollback_works_with_broken_settings_and_follows_the_open_window() {
+    // Reproduction H: broken TOML during the window, then `nucleus rollback`.
+    let r = Root::new("1h");
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    r.install(&rec, &r.build("bad", &[], FAIL));
+    let good_toml = std::fs::read_to_string(r.root.join("nucleus.toml")).unwrap();
+    std::fs::write(r.root.join("nucleus.toml"), "[generations\nbroken = ").unwrap();
+    let args = vec!["nucleus rollback".into(), "--root".into(), r.root.as_os_str().to_owned()];
+    generations::run_rollback(args).await.unwrap();
+    assert_eq!(r_window_at(&r, None).decision, Some(Decision::RollBackNow));
+
+    // A valid but changed `dir` while the window is open: the recovery
+    // commands still reach the open window.
+    let r = Root::new("1h");
+    r.install(&rec, &r.build("good", &[], PASS));
+    r.install(&rec, &r.build("bad", &[], FAIL));
+    let open_dir = r.layout().dir;
+    std::fs::write(r.root.join("nucleus.toml"), format!("{good_toml}dir = \"other\"\n")).unwrap();
+    let args = vec!["nucleus generations".into(), "keep".into(), "--root".into(), r.root.as_os_str().to_owned()];
+    generations::run(args).await.unwrap();
+    assert_eq!(r_window_at(&r, Some(&open_dir)).decision, Some(Decision::Keep));
+}
+
+fn r_window_at(r: &Root, dir: Option<&Path>) -> Window {
+    let dir = dir.map(Path::to_path_buf).unwrap_or_else(|| store::recorded_location(&r.root).unwrap().unwrap());
+    store::read_json(&Layout::new(&r.root, &dir).window_path()).unwrap().unwrap()
+}
+
+#[test]
+fn r2_m4_installs_into_two_directories_of_one_workspace_are_serialized() {
+    let r = Root::new("1h");
+    let rec = std::sync::Arc::new(Recording::default());
+    r.install(&rec, &r.build("good", &[], PASS));
+    let a = r.layout();
+    let b = Layout::new(&r.root, &r.root.join("other-gens"));
+    assert_eq!(a.lock_path(), b.lock_path(), "one lock per workspace");
+    assert_eq!(a.supervisor_lock(), b.supervisor_lock());
+    // An install into A is in progress (holds the lock); one into B waits.
+    let held = store::FileLock::acquire(&a.lock_path()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (rec2, cfg, bin) = (rec.clone(), r.cfg(), r.build("other", &[], PASS));
+    let t = std::thread::spawn(move || {
+        let res = install::install(&b, &cfg, &rec2.deps(), &install::Args { binary: bin, ..Default::default() });
+        tx.send(res.map(|_| ()).map_err(|e| format!("{e:#}"))).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "the second install waits for the first");
+    // Meanwhile A's install opens its window, then releases the lock.
+    store::write_json(&a.window_path(), &Window::new(2, 1, vec![2], chrono::Utc::now().timestamp(), 3600, 60)).unwrap();
+    drop(held);
+    t.join().unwrap();
+    let e = rx.recv().unwrap().unwrap_err();
+    assert!(e.contains("while a check window or a transaction is open"), "the second install sees the first one's window: {e}");
 }

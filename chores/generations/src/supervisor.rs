@@ -57,8 +57,14 @@ pub fn run_round(l: &Layout, cfg: &GenerationsConfig, w: &Window, deps: &Deps) -
     }
     // The launchd jobs that run the binary: loaded, alive, no failed exit
     // and no restart loop since the window started (review H7).
+    let boot = deps.services.boot_id().ok();
     match deps.services.health(&bin) {
-        Ok(now) if !now.is_empty() => checks.push(evaluate_services(w.service_baseline.as_deref().unwrap_or(&[]), &now)),
+        Ok(now) if !now.is_empty() => checks.push(evaluate_services(
+            w.service_baseline.as_deref().unwrap_or(&[]),
+            w.service_boot.as_deref(),
+            &now,
+            boot.as_deref(),
+        )),
         Ok(_) => {}
         Err(e) => checks.push(CheckResult { name: "service-health".into(), ok: false, detail: format!("{e:#}") }),
     }
@@ -161,6 +167,16 @@ pub mod texts {
         format!("🛑 An interrupted install or rollback could not be completed yet: {e:#}. It is tried again; `nucleus generations status` shows the journal.")
     }
 
+    pub fn rollback_not_started(why: &str) -> String {
+        format!(
+            "⚠️ A rollback ({why}) was interrupted while it prepared, before it changed the binary or a database. Its preparation was undone and the stopped services run again; the check window decides again."
+        )
+    }
+
+    pub fn services_started(target: u64, jobs: &[String]) -> String {
+        format!("✅ The services stopped by the rollback to generation {target} run again: {}.", jobs.join(", "))
+    }
+
     pub fn install_abandoned(generation: u64, why: &str) -> String {
         format!("⚠️ The install of generation {generation} was interrupted before the build was moved into place and was undone ({why}). The installed binary is unchanged.")
     }
@@ -177,6 +193,8 @@ pub mod texts {
 /// Run until no window and no transaction is open. Returns when the
 /// supervisor ends.
 pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>, deps: &Deps) -> Result<()> {
+    // Review H1: never act on another workspace's directory.
+    store::check_owner(l)?;
     let Some(_running) = store::FileLock::try_acquire(&l.supervisor_lock())? else {
         eprintln!("another window supervisor runs; exiting");
         return Ok(());
@@ -201,6 +219,12 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                         ),
                         crate::txn::Recovered::InstallAbandoned { generation, why } => {
                             deps.alerter.alert(&format!("{id}:install-abandoned"), &texts::install_abandoned(generation, &why))
+                        }
+                        crate::txn::Recovered::RollbackNotStarted { reason } => {
+                            deps.alerter.alert(&format!("{id}:rollback-undone"), &texts::rollback_not_started(&reason))
+                        }
+                        crate::txn::Recovered::RollbackServicesStarted { target, jobs } => {
+                            deps.alerter.alert(&format!("{id}:services-started"), &texts::services_started(target, &jobs))
                         }
                         _ => {}
                     }
@@ -252,13 +276,16 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
         if let Some(why) = installed_mismatch(l, &w) {
             w.close(Status::Abandoned, now, why.clone());
             finish(l, &w)?;
+            let _ = store::drop_reserve(l);
             drop(lock);
             deps.alerter.alert(&format!("{}:abandoned", w.id), &texts::abandoned(&w, &why));
             continue;
         }
-        // The services' state when the window started (review H7).
+        // The services' state when the window started, when the install
+        // could not read it (reviews H7, M1).
         if w.service_baseline.is_none() {
             w.service_baseline = Some(deps.services.health(&l.installed_bin()).unwrap_or_default());
+            w.service_boot = deps.services.boot_id().ok();
             store::write_json(&l.window_path(), &w)?;
         }
         match w.next(now) {
@@ -281,6 +308,7 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                     EndReason::WindowEnd => "checks passed at the end of the window",
                 });
                 finish(l, &w)?;
+                let _ = store::drop_reserve(l);
                 // The chain is no longer protected (review M7).
                 let _ = crate::install::rotate(l, &state, Some(&w));
                 drop(lock);
@@ -385,6 +413,7 @@ fn snapshot_dbs(l: &Layout, w: &Window) -> Vec<String> {
 /// Record an operator answer for the open window. The supervisor applies it.
 pub fn answer(l: &Layout, decision: crate::window::Decision) -> Result<Window> {
     let _lock = store::FileLock::acquire(&l.lock_path())?;
+    store::check_owner(l)?;
     let Some(mut w) = store::read_json::<Window>(&l.window_path())? else {
         anyhow::bail!("no check window is open");
     };

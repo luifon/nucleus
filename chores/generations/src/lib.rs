@@ -120,20 +120,50 @@ fn layout(root: &Path, cfg: &GenerationsConfig) -> Layout {
     Layout::new(root, &cfg.dir_path(root))
 }
 
+/// True when `dir` holds an open window or an unfinished transaction.
+fn active(root: &Path, dir: &Path) -> bool {
+    let l = Layout::new(root, dir);
+    l.txn_path().exists() || store::read_json::<window::Window>(&l.window_path()).ok().flatten().is_some_and(|w| w.is_open())
+}
+
 /// The layout and settings of a recovery command (supervise, status, keep,
-/// rollback-now). They work when `nucleus.toml` cannot be read (review
-/// M4): the directory comes from `--dir`, else the settings, else
-/// `memory/generations-location`; the settings come from `nucleus.toml`,
-/// else the last valid copy in `<dir>/settings.json`, else the defaults.
+/// rollback-now, rollback). They work when `nucleus.toml` cannot be read
+/// (review M4, M3):
+///
+/// - the directory is `--dir`; else the one recorded in
+///   `memory/generations-location` when a window or a transaction is open
+///   there and the configured one differs (a `dir` edit during a window
+///   must not send the answer to an empty directory); else the configured
+///   one; else the recorded one;
+/// - the settings come from `nucleus.toml`, else the last valid copy in
+///   `<dir>/settings.json`, else the defaults.
+///
+/// The directory must belong to this root, also with `--dir` (review H1).
 fn locate(root: &Path, dir: Option<PathBuf>) -> Result<(Layout, GenerationsConfig)> {
     let loaded = nucleus_core::config::load_generations(root);
-    let dir = match (dir, &loaded) {
-        (Some(d), _) => nucleus_core::config::physical_path(&d),
-        (None, Ok(cfg)) => cfg.dir_path(root),
-        (None, Err(e)) => store::recorded_location(root)?
-            .with_context(|| format!("[generations] cannot be read ({e:#}) and no generations directory is recorded; pass --dir"))?,
+    let recorded = store::recorded_location(root)?.map(|r| nucleus_core::config::physical_path(&r));
+    let dir = match dir {
+        Some(d) => nucleus_core::config::physical_path(&d),
+        None => match (loaded.as_ref().ok().map(|c| c.dir_path(root)), recorded) {
+            (Some(configured), Some(rec)) if configured != rec && active(root, &rec) => {
+                eprintln!(
+                    "[generations] dir names {}, but a check window or a transaction is open in {}: using {}",
+                    configured.display(),
+                    rec.display(),
+                    rec.display()
+                );
+                rec
+            }
+            (Some(configured), _) => configured,
+            (None, Some(rec)) => rec,
+            (None, None) => {
+                let e = loaded.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default();
+                bail!("[generations] cannot be read ({e}) and no generations directory is recorded; pass --dir")
+            }
+        },
     };
     let l = Layout::new(root, &dir);
+    store::check_owner(&l)?;
     let cfg = match loaded {
         Ok(c) => c,
         Err(e) => {
@@ -155,7 +185,7 @@ impl Production {
     fn new(l: &Layout, cfg: &GenerationsConfig) -> Result<Self> {
         Ok(Self {
             verifier: if cfg.verify_signature { Box::new(Codesign::from_env(l)) } else { Box::new(NoVerify) },
-            services: if cfg.restart_services { Box::new(LaunchdServices::from_env(&l.root)?) } else { Box::new(NoRestart) },
+            services: if cfg.restart_services { Box::new(LaunchdServices::from_env(&l.root, cfg.writer_stop()?)?) } else { Box::new(NoRestart) },
             alerter: ChannelAlerter { root: l.root.clone(), log: l.alerts_log(), channels: cfg.alert_channels.clone() },
             launcher: DetachedLauncher,
         })
@@ -312,15 +342,21 @@ pub async fn run_rollback(args: Vec<OsString>) -> Result<()> {
     struct RollbackCli {
         #[arg(long)]
         root: Option<PathBuf>,
+        /// The generations directory; without it, as `generations status`
+        /// finds it (works with a broken nucleus.toml).
+        #[arg(long)]
+        dir: Option<PathBuf>,
     }
     let cli = RollbackCli::parse_from(args);
-    tokio::task::spawn_blocking(move || rollback_sync(cli.root)).await?
+    tokio::task::spawn_blocking(move || rollback_sync(cli.root, cli.dir)).await?
 }
 
-fn rollback_sync(root: Option<PathBuf>) -> Result<()> {
+fn rollback_sync(root: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
     let root = resolve_root(root)?;
-    let cfg = nucleus_core::config::load_generations(&root)?;
-    let l = layout(&root, &cfg);
+    // Review M3: the same location and settings fallback as the other
+    // recovery commands, so a broken nucleus.toml does not stop it.
+    let (l, cfg) = locate(&root, dir)?;
+    let cfg = txn::load(&l).ok().flatten().map(|t| t.settings).unwrap_or(cfg);
     let p = Production::new(&l, &cfg)?;
     let report = {
         let _lock = store::FileLock::acquire(&l.lock_path())?;

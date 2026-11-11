@@ -42,10 +42,16 @@ pub struct Window {
     /// broken settings file never stops the window (review M4).
     #[serde(default)]
     pub settings: Option<nucleus_core::config::GenerationsConfig>,
-    /// The state of each service job when the supervisor first looked, so a
-    /// round sees the runs and exits since the window started (review H7).
+    /// The state of each service job before the install restarted anything
+    /// (or, when it could not be read then, when the supervisor first
+    /// looked), so a round sees the runs and exits since the window started
+    /// (reviews H7, M1).
     #[serde(default)]
     pub service_baseline: Option<Vec<crate::deps::ServiceState>>,
+    /// The boot the baseline was read in. launchd's counters start again at
+    /// every boot; after a reboot every run counts (review M1).
+    #[serde(default)]
+    pub service_boot: Option<String>,
     /// An alert about unreadable settings was sent for this window.
     #[serde(default)]
     pub settings_alerted: bool,
@@ -152,6 +158,7 @@ impl Window {
             outcome: None,
             settings: None,
             service_baseline: None,
+            service_boot: None,
             settings_alerted: false,
             rollback_retry: None,
             rollback_retry_at: None,
@@ -227,15 +234,25 @@ impl Window {
     }
 }
 
-/// The service check of a round (review H7): every job that runs the binary
-/// is loaded; a resident job has a process; and no job has exited with a
-/// failure, or been restarted twice or more, since the window started.
-/// `baseline` is the state when the supervisor first looked.
-pub fn evaluate_services(baseline: &[crate::deps::ServiceState], now: &[crate::deps::ServiceState]) -> CheckResult {
+/// The service check of a round (reviews H7, M1): every job that runs the
+/// binary is loaded; a resident job has a process; and no job has exited
+/// with a failure, or been restarted twice or more, since the window
+/// started. `baseline` is the state before the install restarted anything,
+/// read in the boot `base_boot`; `now` is read in `now_boot`. After a reboot,
+/// or when a job's counter is lower than its baseline (launchd started
+/// counting again), every run of the job counts.
+pub fn evaluate_services(
+    baseline: &[crate::deps::ServiceState],
+    base_boot: Option<&str>,
+    now: &[crate::deps::ServiceState],
+    now_boot: Option<&str>,
+) -> CheckResult {
+    let rebooted = matches!((base_boot, now_boot), (Some(a), Some(b)) if a != b);
     let mut fails = Vec::new();
     for s in now {
-        let base_runs = baseline.iter().find(|b| b.label == s.label).map(|b| b.runs).unwrap_or(0);
-        let new_runs = s.runs.saturating_sub(base_runs);
+        let base_runs = if rebooted { 0 } else { baseline.iter().find(|b| b.label == s.label).map(|b| b.runs).unwrap_or(0) };
+        let base_runs = if s.runs < base_runs { 0 } else { base_runs };
+        let new_runs = s.runs - base_runs;
         if !s.loaded {
             fails.push(format!("{}: not loaded", s.label));
             continue;
@@ -326,17 +343,33 @@ mod tests {
         };
         let base = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
         let healthy = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
-        assert!(evaluate_services(&base, &healthy).ok, "an exit before the window does not count");
+        assert!(evaluate_services(&base, None, &healthy, None).ok, "an exit before the window does not count");
         let dead = vec![st("discord", true, None, 2, Some(101)), st("tick", false, None, 5, Some(1))];
-        assert!(!evaluate_services(&base, &dead).ok, "a resident job with no process");
+        assert!(!evaluate_services(&base, None, &dead, None).ok, "a resident job with no process");
         let looping = vec![st("discord", true, Some(12), 3, Some(0)), st("tick", false, None, 5, Some(1))];
-        assert!(!evaluate_services(&base, &looping).ok, "a resident job restarted twice");
+        assert!(!evaluate_services(&base, None, &looping, None).ok, "a resident job restarted twice");
         let tick_fails = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 6, Some(1))];
-        let r = evaluate_services(&base, &tick_fails);
+        let r = evaluate_services(&base, None, &tick_fails, None);
         assert!(!r.ok && r.detail.contains("tick: exited with 1"), "{}", r.detail);
         let mut unloaded = healthy.clone();
         unloaded[1].loaded = false;
-        assert!(!evaluate_services(&base, &unloaded).ok);
+        assert!(!evaluate_services(&base, None, &unloaded, None).ok);
+    }
+
+    #[test]
+    fn m1_a_failed_interval_run_after_a_reboot_counts() {
+        // Review M1 reproduction: baseline runs=100, then a reboot; the
+        // interval job runs once and exits 101.
+        use crate::deps::ServiceState;
+        let st = |runs: u64, last_exit: Option<i64>| ServiceState { label: "p.tick".into(), resident: false, loaded: true, pid: None, runs, last_exit };
+        let base = vec![st(100, Some(0))];
+        let after = vec![st(1, Some(101))];
+        let r = evaluate_services(&base, Some("boot-1"), &after, Some("boot-2"));
+        assert!(!r.ok && r.detail.contains("exited with 101"), "{}", r.detail);
+        // Without a boot id, a counter below its baseline also counts again.
+        assert!(!evaluate_services(&base, None, &after, None).ok);
+        // A later successful run after the reboot passes.
+        assert!(evaluate_services(&base, Some("boot-1"), &[st(2, Some(0))], Some("boot-2")).ok);
     }
 
     #[test]
