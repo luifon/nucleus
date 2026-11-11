@@ -1,0 +1,19 @@
+[package]
+name = "delete-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PreToolUse hook for Bash: dry run before any delete (ADR-041 layer 1)"
+
+[dependencies]
+# Bash grammar parser of the brush shell (see docs/ADR-041-implementation-notes.md).
+brush-parser = "0.4"
+glob = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

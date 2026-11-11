@@ -16,6 +16,7 @@ distiller = { path = "../chores/distiller" }
 skill-gap-learner = { path = "../chores/skill-gap-learner" }
 vault-check = { path = "../chores/vault-check" }
 backup = { path = "../chores/backup" }
+delete-guard = { path = "../tools/hooks/delete-guard" }
 discord = { path = "../messaging/discord" }
 gmail = { path = "../messaging/gmail" }
 news-fetcher = { path = "../news/fetcher" }
