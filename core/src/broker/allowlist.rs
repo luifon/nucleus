@@ -38,6 +38,14 @@
 //! field = "password"
 //! consumer_uid = 0
 //! consumers = ["/usr/local/libexec/nucleus/backup"]
+//!
+//! [store]                       # the machine's operational account
+//! url = "https://vault.example.com"
+//! email = "machine-a@example.com"
+//! organization_id = "00000000-0000-0000-0000-000000000002"
+//!
+//! [browser]                     # the broker's own Chrome
+//! executable = "/opt/google/chrome/chrome"
 //! ```
 
 use super::origin::HttpsOrigin;

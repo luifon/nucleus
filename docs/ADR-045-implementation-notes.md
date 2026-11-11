@@ -1,16 +1,21 @@
-# ADR-045 implementation notes — parts 1 and 2
+# ADR-045 implementation notes
 
 Date: 2026-11-11
 
-This change builds two parts of [ADR-045](ADR-045-browser-logins-through-the-secret-store.md):
+These changes build [ADR-045](ADR-045-browser-logins-through-the-secret-store.md):
 
 1. The credential cleanup scan (§5, ADR-028 Gate −1): `nucleus secrets scan`
    and a dry-run `nucleus secrets cleanup`.
 2. The broker (§3, §4), tested against a fake secret store and a fake
    browser: `nucleus broker serve|status|unlock|lock|login`.
+3. The secret-store adapter for the Bitwarden protocol (Part 3).
+4. The broker's own Chrome over the DevTools protocol (Part 4).
+5. The locked-broker item and alert (§4, ADR-046) (Part 5).
+6. The cleanup's redaction step (§5 step 3) (Part 6).
 
-Nothing here modifies a transcript, the session index or the vault, creates
-an OS user, or contacts Vaultwarden.
+No test contacts Vaultwarden, creates an OS user, or reads or writes real
+transcripts, indexes or vault notes: the adapter runs against a fake server,
+the redaction against temporary copies.
 
 The first build was reviewed adversarially; the section "Review fixes" at
 the end maps each finding to its change and its test.
@@ -324,8 +329,7 @@ subdomains of that domain.
 
 ### What the real browser must do
 
-The trait is implemented only by the test fake. The real implementation
-(next change) must:
+Part 4 implements this list (`ChromeBrowser`); it was the brief for it:
 
 - start Chrome as the broker's OS user with `--remote-debugging-pipe` (no
   TCP debugging port) and an in-memory context
@@ -344,25 +348,259 @@ The trait is implemented only by the test fake. The real implementation
 - fill by frame id and node id, and read the frame's security origin in the
   same step as the fill.
 
-### Not built in this change
+### Not built yet
 
-- The Vaultwarden adapter (`SecretStore`). `serve` runs with
-  `NotBuiltStore`, which is always unreachable, and `NotBuiltBrowser`.
 - The live login view (§6). A `needs_operator` login closes the context; the
-  second step is lost until the live view exists.
-- The "what needs you" item and the WhatsApp alert for a locked broker with
-  a waiting consumer and for repeated failed unlocks (§4). The broker counts
-  refusals while locked and failed unlocks (`status`); the alert needs a
-  writer that the broker's OS user is allowed to reach.
+  second step is lost until the live view exists. The "login steps" source
+  (Part 5) reports only locked-broker waits until it has a store for
+  operator steps.
+- An alert for repeated failed unlocks (§4 review M3): `status` counts them;
+  no item or message is raised.
 - The dashboard unlock and live-view input. The routes `POST
   /broker/api/unlock` and `POST /broker/api/live-view/input` call
   `operator_confirmation::require_operator_confirmation`, which refuses
   every request until ADR-040 is built, and answer 403.
-- The cleanup's redaction (Part 1 above).
+- The visible-window fallback for device-bound passkeys (§6): the broker's
+  browser is always headless.
 - macOS code-signing checks of the consumer (hardened runtime, cdhash by
   audit token) and identification by audit token or pidfd instead of pid.
   With the consumer running as its own OS user they are a further layer,
   not the boundary.
+
+## Part 3 — the secret-store adapter
+
+Code: `core/src/broker/vaultwarden/` (`mod.rs`, `crypto.rs`; the fake server
+`fake.rs` and `tests.rs` are test-only).
+
+The allowlist gets a `[store]` section (it is protected like the rest of the
+file, so the workspace user cannot point the broker, and the password hash
+it sends, at another server):
+
+```toml
+[store]
+url = "https://vault.example.com"      # https only, no credentials, no query
+email = "machine-a@example.com"        # the machine's operational account
+organization_id = "<uuid>"             # the organization of §2
+device_id = "<uuid>"                   # optional, stable device id
+ca_file = "/etc/nucleus-broker/ca.pem" # optional extra CA, protected
+```
+
+Without `[store]` the broker runs with `NotBuiltStore` (always
+unreachable).
+
+| Verb | Requests |
+|---|---|
+| ping | `GET /alive` |
+| unlock | `POST /identity/accounts/prelogin` → master key (PBKDF2-SHA256 with the lowercase e-mail as salt, or Argon2id with SHA-256 of it), server hash (one PBKDF2 round salted with the password); `POST /identity/connect/token` (password grant, `client_id=cli`) → access and refresh tokens, encrypted user key and private key; `GET /api/accounts/profile` → the organization's key (RSA-OAEP-SHA1 under the account's public key) |
+| fetch | `GET /api/ciphers/<id>`; the item's own key first when it has one |
+
+- **Memory only.** After the unlock the adapter keeps the organization key
+  and the tokens; the master key, the stretched key, the user key and the
+  private key are zeroed as soon as the organization key is decrypted. No
+  cookie store, no proxy from the environment, no redirects followed, no
+  cache: each fetch is a request.
+- **Cipher strings.** Type 2 (AES-256-CBC + HMAC-SHA256): the MAC is checked
+  in constant time before decryption. Types 0 and 1 are refused. Type 4 is
+  RSA-OAEP-SHA1.
+- **KDF bounds.** PBKDF2 5 000–2 000 000 rounds; Argon2id 2–10 passes,
+  15–1 024 MiB, 1–16 lanes. A server cannot make the broker spin or
+  allocate without limit, or lower the work below the minimum.
+- **Collections (§2).** Only an item whose `organizationId` is the
+  configured organization is accepted; the server's 400/403/404, an item of
+  another organization and the account's own items are `not_found`. The id
+  must be letters, digits and `-` before it goes into a path.
+- **Errors.** Transport failures are `store_unreachable`; 400/401 on the
+  token request, or a user key that does not decrypt, are `bad_unlock`
+  (they count towards the unlock back-off). An expired access token is
+  renewed with the refresh token; when that fails the operator unlocks
+  again.
+- Each unlock with no `device_id` registers a new device on the server.
+
+`value` fields: `password`, `username`, `notes`, or a custom field matched on
+its decrypted name.
+
+## Part 4 — the broker's own browser
+
+Code: `core/src/broker/chrome/` (`mod.rs` launcher, `cdp.rs` connection,
+`context.rs` login context, `proxy.rs` egress proxy, `scripts.rs` page
+functions; `fake_cdp.rs`, `tests.rs` and `real_tests.rs` are test-only).
+
+Allowlist: `[browser] executable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`
+(absolute, canonical, protected like the allowlist). Without it the broker
+runs with `NotBuiltBrowser` and every login fails.
+
+**One browser process per login.** `new_context` starts the executable as the
+broker's user with `--remote-debugging-pipe` (the protocol runs over fds 3
+and 4, only the broker holds the other ends; no TCP port), `--headless=new`,
+a fresh `--user-data-dir` from `tempfile` (mode 0700, removed at close), an
+environment of only `HOME` (that directory) and `PATH`, no extensions, sync,
+background networking, component updates, pings, crash reporter or password
+store. Certificate errors are never ignored outside the tests. The login
+runs in an in-memory browser context (`Target.createBrowserContext`); close
+disposes it, closes the browser, kills the process and removes the profile.
+
+**Arming every target before it runs.** Browser-level `Target.setAutoAttach`
+with `waitForDebuggerOnStart` (pages, frames, workers, shared and service
+workers): each new target is attached paused; a guard task enables
+`Fetch.enable` (every URL, request stage) in it, sets the same auto-attach
+in it (frames in other processes, nested), and only then sends
+`Runtime.runIfWaitingForDebugger`. A target whose interception cannot be
+turned on is never resumed.
+
+**Request decisions.** The guard answers every `Fetch.requestPaused` at once
+(it does not wait behind other commands): `Fetch.continueRequest` when the
+URL's origin is permitted, otherwise `Fetch.failRequest` (`BlockedByClient`)
+and the URL goes to the blocked list. Until `restrict_requests` the list is
+empty: everything fails (fail closed). Redirect hops arrive as new requests,
+so a 302 or a 307 to another origin is failed before it is sent.
+
+**Egress proxy (second layer).** The browser uses a per-login proxy on the
+loopback interface for every scheme, loopback included
+(`--proxy-bypass-list=<-loopback>`), with WebRTC limited to proxied TCP and
+DNS prefetch off. The proxy accepts only `CONNECT host:port` for the
+permitted origins and refuses everything else (plain HTTP, `GET ws://`,
+other hosts and ports, an IP literal for a permitted name). It covers what
+interception does not see: WebSocket handshakes, WebRTC, requests of targets
+that are not attached. Host names are resolved by the proxy.
+
+**Navigation tracking.** The top frame's URL list is the document requests
+of the main frame (blocked ones included) and every committed top-frame
+navigation (`Page.frameNavigated`), so HTTP, meta and script redirects are
+all listed; a blocked navigation commits `chrome-error://…`, which is not a
+permitted origin. A navigation settles when the main frame stopped loading
+and nothing happened for 750 ms (45 s limit); a submit waits at least 2 s for
+a navigation to start.
+
+**Page functions in an isolated world.** Finding fields, filling, reading the
+submit destination, submitting and reading `localStorage` run in an
+isolated world the broker creates per frame (`Page.createIsolatedWorld`), so
+a page that replaces `requestSubmit`, `URL` or a value setter in its own
+world changes nothing. The form and the document are read through prototype
+functions (`Element.prototype.getAttribute.call(form, "action")`), because a
+named control (`<input name="action">`) shadows a form's properties in every
+world. The fill checks `location.origin` against the permitted origins in
+the same call; submit re-reads the destination in the same call and does
+nothing when it changed. A form-less page (a JavaScript login) is
+submitted by clicking a visible button named like a login button; its
+destination is the document URL.
+
+**Frames.** Fields are searched in every frame, top frame first, including
+frames in other processes (their own session's frame tree). A field's
+`frames` list is every frame URL from the top frame to its own.
+
+**Storage state.** `Storage.getCookies` for the browser context (Playwright
+cookie format; session cookies get `expires: -1`) and `localStorage` of
+every frame on a permitted origin; then `limited_to` the reference's
+origins as before.
+
+**Tests.** No Chrome or Chromium is installed on this Linux machine, so the
+driver is tested against `fake_cdp`, a scripted protocol peer over an
+in-memory pipe that behaves as Chrome does for the parts used (paused
+auto-attach, request pauses that wait for the decision, redirect hops,
+out-of-process frames, isolated worlds). Removing the origin check in the
+guard makes three of its tests fail. `real_tests.rs` runs the same login
+against two local HTTPS servers (a site with hostile scripts and a collector
+that must receive nothing) and runs only with `NUCLEUS_TEST_CHROME` set; it
+**has not been run** and must run on the Mac:
+
+```sh
+NUCLEUS_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  cargo test -p nucleus-core broker::chrome::real_tests -- --test-threads=1
+```
+
+## Part 5 — the locked-broker item and alert
+
+Code: `core/src/broker/alert.rs`; `status` fields in
+`core/src/broker/{protocol,service}.rs`; the call in
+`chores/reminders/src/lib.rs` (`due`) and `core/src/cmd/broker.rs`.
+
+- `status` now carries `locked_episode` (a random id of the current locked
+  period, new at start and at each lock; absent while unlocked) and
+  `waiting` (secret requests refused in that period). Both are visible to
+  clients.
+- `broker::alert::check` (workspace user) asks for `status` and keeps
+  `memory/broker_waits.db` (`broker_waits`: id, episode, opened_at, waiting,
+  alert_outbound_id, closed_at). A locked period with `waiting > 0` opens
+  one row and queues one WhatsApp alert to `dm` through `outbound_queue`
+  (`enqueue_text_once`, dedup key `broker-locked:<episode>`; target policy
+  and secret filter apply). The text is code-owned (`ALERT_TEXT`) plus the
+  bare `NUCLEUS_PUBLIC_URL/needs-you` link when that variable is set. An
+  unlock, or another period, closes the open rows. Without
+  `memory/whatsapp.db` the row is still opened; the alert goes out on a
+  later check once the queue exists.
+- The check runs in the reminders minute tick (before the due reminders,
+  10 s limit, failures logged, never failing the tick; only when the broker
+  socket exists), after a `nucleus broker login` refused with `locked`, and
+  by hand with `nucleus broker alert-check`.
+- `alert::LoginSteps::pending()` is the provider for ADR-046's "login
+  steps" source: every open row as `{ request: <row id>, need:
+  BrokerLocked, since }`. The ADR-046 module (`needs_you`) is on another
+  branch; after both are merged, replace `NotBuilt { name: "login steps" }`
+  in `needs_you::core_sources` with:
+
+  ```rust
+  pub struct LoginSteps(pub crate::broker::alert::LoginSteps);
+  #[async_trait::async_trait]
+  impl Source for LoginSteps {
+      fn name(&self) -> &'static str { "login steps" }
+      async fn pending(&self) -> Result<Vec<Entry>> {
+          Ok(self.0.pending().await?.into_iter().map(|p| {
+              let need = match p.need {
+                  crate::broker::alert::LoginNeed::BrokerLocked => LoginNeed::BrokerLocked,
+                  crate::broker::alert::LoginNeed::OperatorStep => LoginNeed::OperatorStep,
+              };
+              Entry::new(Pending::Login { request: p.request, need }).since(p.since)
+          }).collect())
+      }
+  }
+  ```
+
+  and update ADR-046's test that lists the not-built sources.
+- A value consumer (the backup job) refused while locked counts as waiting;
+  the alert comes from the next minute tick.
+
+## Part 6 — the cleanup's redaction
+
+Code: `core/src/credential_scan/redact.rs`; `nucleus secrets cleanup
+--apply --bots-stopped [--vault-important]` in `core/src/cmd/secrets.rs`.
+
+- **Refusals, before anything is read or written:** no marks file, a marks
+  file for another scan, an unmarked or unknown group, another fingerprint
+  key, other stores than the scan read, an agent session in the caller's
+  ancestry, and no `--bots-stopped`. The dry-run plan is written first.
+- **Targets:** the fingerprints of groups marked `important` or
+  `unimportant`. The detector is the scan's own pass-2 detector
+  (`scan::second_pass_detector`, the same promotion pass), so the cleanup
+  finds exactly what the scan found. A hit is replaced only when its
+  fingerprint is a target; overlapping target ranges are merged. The
+  replacement is `[REDACTED-CREDENTIAL]` (`detect::REDACTED`), which the
+  detector never reports.
+- **Transcript stores:** a JSONL line that parses is rewritten string token
+  by string token (keys included): each token is decoded, redacted and
+  encoded again with `serde_json`; every other byte of the line, and every
+  line without a value, stays as it was (key order, numbers, escapes of
+  other strings). A line that is not JSON and any other file are redacted as
+  text. A file is written next to itself (same mode) and renamed over the
+  original only when its size, modification time and inode are unchanged
+  since it was read; otherwise it is listed under `changed_during_run` and
+  the command fails.
+- **Databases (session indexes included):** one connection,
+  `secure_delete=ON`, every text cell (FTS5 columns included) updated in one
+  transaction, then `INSERT INTO t(t) VALUES('optimize')` for every FTS5
+  table so old index segments holding the terms are rewritten, `wal_checkpoint(TRUNCATE)`,
+  `VACUUM`, and another truncate. The test checks the raw bytes of every
+  database and WAL file, the FTS terms included.
+- **Vault:** unimportant values stay. Important values are removed from a
+  note only with `--vault-important` (after storing and rotating them);
+  `.git/` is not touched.
+- **Check:** the stores are scanned again; `remaining` counts values of
+  target groups still found outside the vault (inside it for important
+  ones with `--vault-important`). The command writes
+  `cleanup-applied-<scan>-<time>.json` (counts only) and fails when
+  anything remains.
+- The rename leaves the old file's blocks to the file system; the old
+  contents are not overwritten on disk (nor in backups and snapshots made
+  before the cleanup).
 
 ## OS user setup (documented, not performed)
 
@@ -450,25 +688,40 @@ operator unlocks from an SSH session of the operator's own account.
 - The scan reads the stores listed above; the places in `not_scanned` hold
   copies it does not read. "None remains in transcripts or the index" after
   the cleanup holds for the scanned stores only.
+- The broker's egress proxy listens on the loopback interface; any local
+  process can use it during a login, but only to reach the permitted
+  origins it could reach anyway.
+- The redaction replaces files by rename and vacuums databases; earlier
+  disk blocks, backups (ADR-039) and snapshots keep the old text until they
+  are rotated out.
+- The broker's browser runs the site's own scripts with the password typed
+  into the site's own form: a compromised permitted site gets the password.
+  The binding limits where the password goes, not what the permitted
+  origin does with it.
 
 ## Verification (ADR-045) — what this change tests
 
 | ADR-045 item | Test |
 |---|---|
+| Destination binding (real driver) | `broker::chrome::tests::destination_binding_on_the_real_driver` (HTTP redirect, script redirect, form posting elsewhere, destination rewritten after the fill, 307 from the permitted endpoint, form in a same-process and an out-of-process frame of another origin: refused, nothing typed into another origin, no request sent outside, every target armed before it ran); `requests_fail_closed_until_the_restriction_is_set`; `a_page_script_cannot_send_the_password_out`; `proxy::tests::only_connect_to_a_permitted_origin_passes`. Real Chrome: `chrome::real_tests::*` (not run here) |
 | Destination binding | `broker::testing::tests::destination_binding_refuses_and_sends_nothing_outside`: redirect at entry, form in a frame of another origin, a permitted frame inside a frame of another origin, a form that posts to another origin (nothing typed), a script that changes the form's destination after the fill (nothing sent), a 307 from the permitted endpoint (the hop is blocked before it is sent); no request with or without the password leaves for another origin; a request with a URL or origin field is refused. `a_page_script_cannot_send_the_password_out`. Both fail with the old order (fill, submit, check afterwards). |
 | Value verb refusal | `value_verb_serves_only_the_consumer_user`: the consumer user's launchd job passes; the workspace user running the registered executable from launchd, a tmux window or a reminder condition, the operator, another uid, the consumer under a claude or node ancestor, an unregistered executable, an incomplete chain, and a registered executable owned by the workspace user are refused. `allowlist::tests::*` (consumer uid never a client or the operator; ancestors of a protected file). |
-| Collections | `collections_limit_what_a_machine_fetches` |
+| Collections | `collections_limit_what_a_machine_fetches`; adapter: `vaultwarden::tests::collections_and_organization_limit_what_this_machine_fetches` (not shared to the collection, another organization, the account's own item, no such item, a non-id) |
 | Nothing on disk | `hardening_sets_no_core_dumps` (runs `harden()` in a child process: core limit 0 soft and hard, not dumpable on Linux). `socket_round_trip_with_peer_credentials` shows only the socket in the socket's directory with the fake store and browser; the real store and browser are not built and need their own check. |
-| Outage | `unreachable_store_refuses_everything` |
+| Outage | `unreachable_store_refuses_everything`; adapter: `vaultwarden::tests::wrong_password_wrong_org_and_outage` |
+| Store adapter | `vaultwarden::tests::unlocks_fetches_by_reference_and_keeps_nothing_but_memory` (each fetch hits the server, the master password never leaves the process), `an_expiring_token_is_renewed_with_the_refresh_token`, `the_broker_runs_on_the_adapter`, `the_store_section_is_validated`; `vaultwarden::crypto::tests::*` |
 | Dashboard confirmation | `operator_confirmation::tests::fails_closed_until_adr040`; dashboard `handlers::broker::tests::both_routes_refuse_without_the_confirmation` |
+| Locked start: item and alert | `broker::alert::tests::one_item_and_one_alert_per_locked_period` (one row and one DM alert per locked period, closed on unlock, new on a new period), `without_whatsapp_the_item_is_still_listed_and_alerted_later`, `the_broker_reports_its_locked_period` |
 | Locked start | `starts_locked_and_the_operator_unlocks` (refusal while locked, counters, the workspace user and sessions cannot unlock or lock, login only for clients); `failed_unlocks_back_off_and_the_back_off_grows`; `the_unlock_client_sends_nothing_to_a_socket_that_is_not_the_brokers` |
 | No value in context | `login_hands_back_only_storage_state_for_the_reference_origins` (exact cookie and origin lists with other sites and subdomains present in the context); `store_and_browser_errors_reach_the_caller_as_codes_only` |
+| Cleanup: redaction | `credential_scan::redact::tests::removes_marked_values_from_transcripts_index_and_databases` (raw bytes of every store file, FTS terms and WAL included; changed lines differ only where the value was; not_secret left; unimportant left in the vault; a new scan finds none), `important_values_leave_the_vault_only_when_asked`, `refuses_without_a_complete_marks_file_and_writes_nothing` (no file, template, another scan, another key: every file byte-identical), `a_file_that_changed_meanwhile_is_not_replaced`, `json_tokens_keep_the_rest_of_the_line` |
 | Cleanup | `credential_scan::scan::tests::*` (every store kind, `.env` values named, promotion, auto reasons and tiers, public repository, JSON keys, scan ids, no store modified); `detect::tests::*` (whole tokens, no merged ranges, labels); `cleanup::tests::*` (refusal without complete marks, dry-run plan across stores, `not_secret` left everywhere, another key or other stores refused) |
 
-Not tested here (need the real browser, Vaultwarden, ADR-040 or ADR-046):
-hostile page scripts against a real browser, the operator step and its
-routing, the passkey fallback, the "what needs you" item and WhatsApp
-alert, and the redaction after marking.
+Not tested here: hostile page scripts against a real browser (written in
+`chrome::real_tests`, needs Chrome: run on the Mac), the adapter against a
+real Vaultwarden (never contacted by design; first check on the operator's
+server after Gate −1), the operator step and its routing, the passkey
+fallback, and the "what needs you" page itself (ADR-046 branch).
 
 ## Review fixes
 
