@@ -5,6 +5,8 @@
 //!   nucleus engineers add owner/repo [--name n] [--output off|draft-pr|local] [--checkout <dir>]
 //!   nucleus engineers resolve [--dir <checkout>]
 //!   nucleus engineers show <name>
+//!   nucleus engineers context --hook        # the SessionStart hook (reads the hook input)
+//!   nucleus engineers install-hook --settings <file> [--hooks-dir <dir>]
 
 use crate::agents::{Registry, pipeline_repos, profiles, repo_key};
 use crate::caller::{self, Role};
@@ -48,6 +50,32 @@ enum Cmd {
     },
     /// Print an engineer's knowledge file.
     Show { name: String },
+    /// The knowledge context for a session directory. With `--hook`, read
+    /// the SessionStart hook input on stdin and print the hook's JSON
+    /// output (nothing for a session Nucleus started or a directory
+    /// without an engineer); it never fails the session.
+    Context {
+        #[arg(long)]
+        hook: bool,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Install the SessionStart hook: write the filled script into
+    /// `--hooks-dir` and add it to the settings file. Run it yourself; it
+    /// changes a machine-wide file.
+    InstallHook {
+        /// The Claude Code settings file to change.
+        #[arg(long)]
+        settings: PathBuf,
+        /// Where the script goes (default: the settings file's directory
+        /// + `/hooks`).
+        #[arg(long)]
+        hooks_dir: Option<PathBuf>,
+        /// The nucleus binary the hook runs (default:
+        /// `<workspace>/target/release/nucleus`).
+        #[arg(long)]
+        bin: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -59,6 +87,13 @@ enum OutputArg {
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    if let Cmd::Context { hook: true, dir } = &cli.cmd {
+        // A hook never fails the session: any error prints nothing.
+        if let Err(e) = hook_context(dir.clone()).await {
+            tracing::debug!("engineers context: {e:#}");
+        }
+        return Ok(());
+    }
     let settings = crate::config::Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let repos = pipeline_repos(&settings);
@@ -133,10 +168,57 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Context { dir, .. } => {
+            let dir = match dir {
+                Some(d) => d,
+                None => std::env::current_dir()?,
+            };
+            match crate::agents::session_hook::context_for(&ws, &registry.profiles, &dir).await? {
+                Some(c) => print!("{c}"),
+                None => bail!("no engineer knowledge for {}", dir.display()),
+            }
+            Ok(())
+        }
+        Cmd::InstallHook { settings: file, hooks_dir, bin } => {
+            let caller = caller::detect(&ws).await?;
+            if caller.role != Role::Operator || caller.inbound_hop > 0 {
+                bail!("only the operator may install the hook (caller: {:?})", caller.role);
+            }
+            let hooks_dir = hooks_dir.unwrap_or_else(|| file.parent().map(|p| p.join("hooks")).unwrap_or_else(|| PathBuf::from("hooks")));
+            let bin = bin.unwrap_or_else(|| ws.join("target/release/nucleus"));
+            let r = crate::agents::session_hook::install(&file, &hooks_dir, &ws, &bin)?;
+            println!(
+                "wrote {}; {}",
+                r.script.display(),
+                if r.settings_changed { format!("added it to {}", file.display()) } else { format!("{} already had it", file.display()) }
+            );
+            Ok(())
+        }
         Cmd::Show { name } => {
             let Some(p) = registry.profile(&name) else { bail!("there is no profile `{name}`") };
             print!("{}", profiles::read_knowledge(&ws, &p.name)?);
             Ok(())
         }
     }
+}
+
+/// `engineers context --hook`: the hook input on stdin, the hook output on
+/// stdout.
+async fn hook_context(dir: Option<PathBuf>) -> Result<()> {
+    use std::io::Read;
+    use crate::agents::session_hook;
+    if session_hook::skip_reason(std::env::var(crate::proc_tree::ENV_SESSION).ok().as_deref()).is_some() {
+        return Ok(());
+    }
+    let mut raw = String::new();
+    std::io::stdin().take(1 << 20).read_to_string(&mut raw)?;
+    let input: session_hook::HookInput = serde_json::from_str(&raw).unwrap_or_default();
+    let Some(cwd) = dir.or_else(|| input.cwd.map(PathBuf::from)) else { return Ok(()) };
+    let settings = crate::config::Settings::load()?;
+    let ws = settings.workspace_root()?;
+    let registry = Registry::load_workspace(&ws, &pipeline_repos(&settings))?;
+    if let Some(c) = session_hook::context_for(&ws, &registry.profiles, &cwd).await? {
+        println!("{}", session_hook::hook_output(&c));
+    }
+    Ok(())
 }
