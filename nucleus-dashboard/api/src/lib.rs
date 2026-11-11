@@ -203,10 +203,14 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // (committed), global = `$HOME/.claude/skills`, plus both archives. All
     // tolerated-missing. The reminders pool lets writes refuse to move a
     // skill a live reminder references.
-    let skills_state = Arc::new(handlers::skills::SkillsState::new(
-        &workspace_root,
-        reminders_pool.clone(),
-    ));
+    // ADR-040 §6: one operator gate for every route that approves, accepts
+    // or unlocks.
+    let operator_gate = Arc::new(
+        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
+    );
+    let mut skills_state = handlers::skills::SkillsState::new(&workspace_root, reminders_pool.clone());
+    skills_state.gate = operator_gate.clone();
+    let skills_state = Arc::new(skills_state);
     app = app.nest("/skills/api", handlers::skills::router(skills_state));
 
     // Tasks (ADR-033) — background-task ledger + conversational turns.
@@ -226,12 +230,22 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         work: settings.work.clone(),
         tasks: settings.tasks.clone(),
         public_url: settings.public_urls.nucleus.clone(),
+        approvals: settings.approvals.clone(),
         interpreter: Arc::new(nucleus_core::work::decide::SessionInterpreter {
             workspace_root: workspace_root.clone(),
             claude: settings.claude.clone(),
         }),
     });
     app = app.nest("/work/api", handlers::work::router(work_state));
+
+    // Approvals (ADR-040) — the request list and Allow / Deny behind the
+    // operator confirmation. approvals.db is opened per request.
+    let approvals_state = Arc::new(handlers::approvals::ApprovalsState {
+        workspace_root: workspace_root.clone(),
+        cfg: settings.approvals.clone(),
+        gate: operator_gate.clone(),
+    });
+    app = app.nest("/approvals/api", handlers::approvals::router(approvals_state));
 
     // Diary router — per ADR-004, every bot writes to
     // memory/diaries/<agent>/<YYYY-MM-DD>.md.

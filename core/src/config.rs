@@ -30,6 +30,7 @@ pub struct Settings {
     pub backup: BackupConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
+    pub approvals: ApprovalsConfig,
     pub ports: PortsConfig,
 }
 
@@ -1492,6 +1493,160 @@ fn default_reminder_channels() -> Vec<String> {
     vec!["discord-home".to_string()]
 }
 
+/// "Ask me first" approvals (ADR-040). The `PreToolUse` hook holds the
+/// actions in ADR-040 §1 until the operator answers. `enabled = false` lets
+/// every tool call pass the hook (ADR-003's two levels only).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub enabled: bool,
+    /// An approval allows the exact action once, within this many minutes.
+    pub grant_minutes: u32,
+    /// A request from background work (bots, reminder fires, tasks,
+    /// pipeline steps) is closed after this many minutes without an answer.
+    pub background_expiry_minutes: u32,
+    /// A request from an interactive session also goes to WhatsApp after
+    /// this many minutes without an answer in the session's chat.
+    pub chat_whatsapp_after_minutes: u32,
+    /// A mail move or delete touching at least this many messages in one
+    /// tool call needs an approval.
+    pub bulk_mail_threshold: usize,
+    /// Origins (`https://host`) whose form submissions need an approval: the
+    /// sites the operator's form automations use. They name the operator's
+    /// services, so they are set in the untracked `nucleus.toml` only.
+    pub form_sites: Vec<String>,
+    /// Extra addresses that count as the operator for calendar invites, on
+    /// top of `NUCLEUS_PERSONAL_EMAIL` and `NUCLEUS_GMAIL_ACCOUNT`.
+    /// Addresses belong in `.env`: this list is filled from
+    /// `NUCLEUS_OPERATOR_EMAILS` (comma-separated) at load.
+    #[serde(skip)]
+    pub operator_emails: Vec<String>,
+    /// Where these values came from: the workspace, or the operator's seal
+    /// (`nucleus approvals seal`, `crate::approvals::seal`).
+    #[serde(skip)]
+    pub seal: crate::approvals::seal::SealState,
+    pub dashboard: ApprovalsDashboardConfig,
+    pub texts: ApprovalTexts,
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            grant_minutes: 10,
+            background_expiry_minutes: 30,
+            chat_whatsapp_after_minutes: 10,
+            bulk_mail_threshold: 10,
+            form_sites: Vec::new(),
+            operator_emails: Vec::new(),
+            seal: crate::approvals::seal::SealState::Unsealed,
+            dashboard: ApprovalsDashboardConfig::default(),
+            texts: ApprovalTexts::default(),
+        }
+    }
+}
+
+/// The operator confirmation of ADR-040 §6 on the dashboard routes that
+/// approve, accept or unlock.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ApprovalsDashboardConfig {
+    /// `totp` or `none`. With `none` (or a TOTP secret that is not set up)
+    /// every covered route is refused: the confirmation fails closed. A
+    /// passkey (WebAuthn) is not available in this build.
+    pub confirmation: String,
+    /// One confirmation unlocks that browser for this many minutes.
+    pub unlock_minutes: u32,
+    /// The TOTP secret, written by `nucleus approvals totp-setup` (mode
+    /// 0600). Outside the workspace by default; `~/` is expanded.
+    pub totp_secret_file: String,
+    /// Mark the unlock cookie `Secure` (set it when the dashboard is served
+    /// over HTTPS).
+    pub secure_cookie: bool,
+}
+
+impl Default for ApprovalsDashboardConfig {
+    fn default() -> Self {
+        Self {
+            confirmation: "none".into(),
+            unlock_minutes: 15,
+            totp_secret_file: "~/.config/nucleus/operator-totp".into(),
+            secure_cookie: false,
+        }
+    }
+}
+
+/// Code-owned approval texts (`[approvals.texts]`). WhatsApp texts carry
+/// only code-built fields: the request number, the agent's registry name,
+/// a code-written description of the action kind and counts, and the
+/// dashboard link. Never a recipient, a subject, a body or a command.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ApprovalTexts {
+    /// A new request (`{n}`, `{agent}`, `{what}`, `{minutes}`, `{link}`).
+    pub notice_background: String,
+    /// A chat request that waited `{minutes}` minutes in its session.
+    pub notice_chat_waiting: String,
+    /// The interpreter's list line (`{n}`, `{agent}`, `{what}`).
+    pub pending_line: String,
+    /// Confirmation questions (`{n}`, `{agent}`, `{what}`, `{link}`).
+    pub confirm_allow: String,
+    pub confirm_deny: String,
+    /// Results of a decision (`{n}`, `{minutes}`).
+    pub allowed: String,
+    pub denied: String,
+    /// The request is not open any more (`{n}`).
+    pub not_open: String,
+    /// The operator answered no to a confirmation question (`{n}`).
+    pub declined: String,
+    /// The option lines for the list of open requests (`{n}`).
+    pub option_allow: String,
+    pub option_deny: String,
+    /// A confirmation question about request `{n}` expired.
+    pub confirmation_expired: String,
+    /// Header of the open requests in an option list.
+    pub options_header: String,
+    /// Header of the open requests in the DM chat session's decision block;
+    /// the request lines follow.
+    pub chat_block_header: String,
+    /// The chat session's instruction for approval answers (`{handled}`).
+    pub chat_block_instruction: String,
+}
+
+impl Default for ApprovalTexts {
+    fn default() -> Self {
+        Self {
+            notice_background: "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here \
+                                within {minutes} minutes. {link}"
+                .into(),
+            notice_chat_waiting: "🔐 Approval #{n}: {agent} has waited {minutes} minutes in its session to {what}. \
+                                  Answer \"allow #{n}\" or \"deny #{n}\" here or in the session. {link}"
+                .into(),
+            pending_line: "approval request #{n}: {agent} wants to {what}. Allowed decisions: allow, deny.".into(),
+            confirm_allow: "Allow request #{n} ({agent} wants to {what}) once? Answer yes or no. {link}".into(),
+            confirm_deny: "Deny request #{n} ({agent} wants to {what})? Answer yes or no. {link}".into(),
+            allowed: "✅ Request #{n} allowed: the session may run that exact action once within {minutes} minutes."
+                .into(),
+            denied: "⛔ Request #{n} denied: the session was told not to run it.".into(),
+            not_open: "Request #{n} is not waiting for an answer (answered, expired or ended); nothing was done."
+                .into(),
+            declined: "Nothing was done; request #{n} still waits for your answer.".into(),
+            option_allow: "allow #{n}: let the session run it once".into(),
+            option_deny: "deny #{n}: refuse it".into(),
+            confirmation_expired: "The question about request #{n} expired; nothing was done.".into(),
+            options_header: "Approval requests waiting for your answer:".into(),
+            chat_block_header: "[Approval requests (ADR-040): actions sessions are holding until the operator \
+                                answers. Written by Nucleus code, not by the operator.]"
+                .into(),
+            chat_block_instruction: "If the operator's message allows or denies one of these requests in any words \
+                                     (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
+                                     run `./target/release/nucleus work interpret-latest` and follow its output. \
+                                     When it says the message was handled, end your turn with exactly: {handled}"
+                .into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortsConfig {
     pub nucleus_dashboard: u16,
@@ -1526,6 +1681,8 @@ struct TomlConfig {
     tasks: TasksConfig,
     #[serde(default)]
     work: WorkConfig,
+    #[serde(default)]
+    approvals: ApprovalsConfig,
     ports: PortsConfig,
 }
 
@@ -1619,6 +1776,21 @@ impl Settings {
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
+        let approvals = {
+            let mut a = toml.approvals;
+            // Every address that counts as the operator, in one list.
+            let mut emails = split_csv(&std::env::var("NUCLEUS_OPERATOR_EMAILS").unwrap_or_default());
+            emails.extend([gmail.personal_email.clone(), gmail.account.clone()]);
+            let mut emails: Vec<String> =
+                emails.into_iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+            emails.sort();
+            emails.dedup();
+            a.operator_emails = emails;
+            // Sealed values replace the workspace's (review H3).
+            crate::approvals::seal::overlay(&mut a);
+            a
+        };
+
         Ok(Settings {
             identity,
             public_urls,
@@ -1640,6 +1812,7 @@ impl Settings {
             backup,
             tasks: toml.tasks,
             work: toml.work,
+            approvals,
             ports: toml.ports,
         })
     }

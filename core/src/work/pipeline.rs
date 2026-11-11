@@ -75,6 +75,9 @@ pub struct Ctx {
     /// `NUCLEUS_PUBLIC_URL`: the dashboard's public address, for the item
     /// link in every WhatsApp notice. `None`: notices carry no link.
     pub public_url: Option<String>,
+    /// `[approvals]` (ADR-040): open approval requests join the list of
+    /// pending decisions the operator's DM messages are read with.
+    pub approvals: crate::config::ApprovalsConfig,
 }
 
 impl Ctx {
@@ -108,6 +111,7 @@ impl Ctx {
             viewer: tokio::sync::OnceCell::new(),
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
+            approvals: settings.approvals.clone(),
         })
     }
 }
@@ -182,6 +186,25 @@ pub struct TickReport {
     pub steps: Vec<String>,
     pub errors: Vec<String>,
     pub skipped_locked: usize,
+}
+
+/// The part of a tick that reads the operator's DM messages and publishes
+/// the DM session's decision block, for when the issue pipeline is off but
+/// approvals are on (ADR-040: approval answers use the same path).
+pub async fn tick_inbound(ctx: &Ctx) -> Result<TickReport> {
+    let mut r = TickReport::default();
+    if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
+        if let Err(e) = ingest_whatsapp(ctx).await {
+            r.errors.push(format!("reading WhatsApp replies: {e:#}"));
+        }
+        if let Err(e) = report_interrupted(ctx).await {
+            r.errors.push(format!("reporting interrupted DM messages: {e:#}"));
+        }
+    }
+    if let Err(e) = publish_chat_block(ctx).await {
+        r.errors.push(format!("publishing the DM session's decision list: {e:#}"));
+    }
+    Ok(r)
 }
 
 /// One pass: poll due sources, read operator replies, advance every open
@@ -655,6 +678,8 @@ pub enum Outcome {
     Unclear { answer: String },
     /// The operator answered no to a confirmation question.
     Declined { answer: String },
+    /// An approval request (ADR-040) was allowed or denied.
+    Approval { request: i64, allow: bool, answer: String },
     /// The decision was refused (the item does not allow it now, or the
     /// operator action refused it), with the reason and the option list.
     Refused { answer: String },
@@ -752,7 +777,7 @@ pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Re
     };
     store::inbound_receive(&ctx.db, &msg_ref, 0, &origin.scope()).await?;
     let pending = pending_list(ctx, &origin).await?;
-    let outcome = settle(ctx, &origin, &pending, c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
+    let outcome = settle(ctx, &origin, &pending, &[], c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
     Ok(DashboardOutcome { item: store::item(&ctx.db, n).await?, outcome })
 }
 
@@ -1024,6 +1049,11 @@ async fn handle_message(
         return Ok(Handled::Earlier); // applied or refused before
     }
     let t = &ctx.cfg.texts;
+    // A restore started a new authorization epoch (ADR-043 §4): questions
+    // asked before it are asked again.
+    if let Some(ep) = crate::approvals::epoch::existing(&ctx.ws) {
+        store::close_confirmations_before(&ctx.db, &ep.started_at).await?;
+    }
     if let Some(n) = origin.item() {
         let open = matches!(store::item(&ctx.db, n).await, Ok(it) if !it.stage().is_terminal());
         if !open {
@@ -1035,8 +1065,9 @@ async fn handle_message(
     }
     let now = crate::timestamp::now();
     let scope = origin.scope();
-    let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c| {
-        fill(&t.confirmation_expired, &[("n", &c.item_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())])
+    let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c| match c.approval_id {
+        Some(a) => fill(&ctx.approvals.texts.confirmation_expired, &[("n", &a.to_string())]),
+        None => fill(&t.confirmation_expired, &[("n", &c.item_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())]),
     });
     // A question counts for this message only when it was sent before the
     // message arrived; otherwise it is neither shown nor replaced. One whose
@@ -1051,15 +1082,16 @@ async fn handle_message(
         None => (None, false),
     };
     let pending = pending_list(ctx, origin).await?;
+    let approvals = approval_pending(ctx, origin).await?;
     let not_a_decision = |why: &'static str| async move {
         store::inbound_finish(&ctx.db, msg_ref, "applied", Some(why)).await.map(|_| Handled::NotADecision)
     };
-    if pending.is_empty() && open.is_none() {
+    if pending.is_empty() && approvals.is_empty() && open.is_none() {
         // Nothing waits for a decision: no model is asked.
         if matches!(trigger, Trigger::ChatSession { .. }) {
             return not_a_decision("nothing waits for a decision; the chat session answers").await;
         }
-        let body = paragraphs(&[late.as_deref(), Some(&decide::options_text(t, &pending))]);
+        let body = paragraphs(&[late.as_deref(), Some(&options_all(ctx, &pending, &approvals))]);
         answer(ctx, origin, &body, msg_ref, false).await?;
         store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
         return Ok(Handled::Done(Outcome::Unclear { answer: body }));
@@ -1067,7 +1099,11 @@ async fn handle_message(
     let request = decide::Request {
         message: text.to_string(),
         origin: origin.describe(),
-        pending: pending.iter().map(decide::pending_line).collect(),
+        pending: pending
+            .iter()
+            .map(decide::pending_line)
+            .chain(approvals.iter().map(|a| decide::approval_line(&ctx.approvals.texts, a)))
+            .collect(),
         confirmation: open.as_ref().map(|c| c.question.clone()),
     };
     let reading = decide::parse_reading(&ctx.interpreter.interpret(&request).await?);
@@ -1078,7 +1114,9 @@ async fn handle_message(
             // Fail closed: not taken as an answer. The same question is
             // sent again and becomes the one the next answer is checked
             // against.
-            keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
+            if c.approval_id.is_none() {
+                keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
+            }
             answer(ctx, origin, &c.question, msg_ref, true).await?;
             store::reask_confirmation(&ctx.db, c.id, msg_ref).await?;
             return Ok(Handled::Done(Outcome::Asked { item: c.item_id, question: c.question.clone() }));
@@ -1092,7 +1130,7 @@ async fn handle_message(
     // answer, and the pipeline sends nothing.
     if let Trigger::ChatSession { asked } = trigger {
         let answer = matches!((&reading, &open), (Reading::Confirm, Some(_)) | (Reading::Decline, Some(_)));
-        let decision = matches!(reading, Reading::Decision { .. });
+        let decision = matches!(reading, Reading::Decision { .. } | Reading::Approval { .. });
         if let (Some(asked_by), false, true) = (asked, answer, decision) {
             // A decision after the question this run asked: not run, and not
             // left silently to the session; the operator reads it under the
@@ -1112,8 +1150,8 @@ async fn handle_message(
         }
     }
     let outcome = match (reading, open) {
-        (Reading::Confirm, Some(c)) => settle(ctx, origin, &pending, c, true, text, msg_ref, late).await,
-        (Reading::Decline, Some(c)) => settle(ctx, origin, &pending, c, false, text, msg_ref, late).await,
+        (Reading::Confirm, Some(c)) => settle(ctx, origin, &pending, &approvals, c, true, text, msg_ref, late).await,
+        (Reading::Decline, Some(c)) => settle(ctx, origin, &pending, &approvals, c, false, text, msg_ref, late).await,
         (reading, open) => {
             // Any other message ends an open question: a later "yes" does
             // not answer it.
@@ -1124,9 +1162,14 @@ async fn handle_message(
                 Reading::Decision { item, decision } => {
                     decided(ctx, origin, &pending, item, decision, typed, text, msg_ref).await
                 }
+                Reading::Approval { request, allow } => {
+                    approval_decided(ctx, origin, &pending, &approvals, request, allow, typed, text, msg_ref).await
+                }
                 Reading::Discussion { item } => discussed(ctx, origin, &pending, item, text, msg_ref).await,
-                Reading::Unclear { question } => unclear(ctx, origin, &pending, question, late, text, msg_ref).await,
-                Reading::Confirm | Reading::Decline => unclear(ctx, origin, &pending, None, late, text, msg_ref).await,
+                Reading::Unclear { question } => unclear(ctx, origin, &pending, &approvals, question, late, text, msg_ref).await,
+                Reading::Confirm | Reading::Decline => {
+                    unclear(ctx, origin, &pending, &approvals, None, late, text, msg_ref).await
+                }
             }
         }
     };
@@ -1141,12 +1184,28 @@ async fn settle(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
     c: store::Confirmation,
     yes: bool,
     text: &str,
     msg_ref: &str,
     late: Option<String>,
 ) -> Result<Outcome> {
+    if let Some(request) = c.approval_id {
+        // A question about an approval request (ADR-040).
+        if !yes {
+            let body = fill(&ctx.approvals.texts.declined, &[("n", &request.to_string())]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
+            return Ok(Outcome::Declined { answer: body });
+        }
+        if !store::claim_confirmation(&ctx.db, c.id, msg_ref).await? {
+            return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
+        }
+        let allow = c.decision == "allow";
+        let Some(hash) = c.action_hash.as_deref() else { bail!("confirmation {} has no action hash", c.id) };
+        return run_approval(ctx, origin, request, allow, hash, msg_ref).await;
+    }
     keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
     if !yes {
         let body = fill(&ctx.cfg.texts.declined, &[("n", &c.item_id.to_string())]);
@@ -1155,7 +1214,7 @@ async fn settle(
         return Ok(Outcome::Declined { answer: body });
     }
     if !store::claim_confirmation(&ctx.db, c.id, msg_ref).await? {
-        return unclear(ctx, origin, pending, None, late, text, msg_ref).await;
+        return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
     }
     let Some(decision) = Decision::parse(&c.decision) else { bail!("confirmation {} has an unknown decision", c.id) };
     run_decision(ctx, origin, c.item_id, decision, c.plan_version, c.hold_hash.as_deref(), msg_ref).await
@@ -1168,13 +1227,20 @@ async fn settle(
 /// lines.
 pub async fn chat_block(ctx: &Ctx) -> Result<String> {
     let pending = pending_decisions(ctx).await?;
-    if pending.is_empty() {
-        return Ok(String::new());
-    }
+    let approvals = approval_pending(ctx, &Origin::Dm { item: None }).await?;
     let t = &ctx.cfg.texts;
-    let mut out = vec![t.chat_block_header.clone()];
-    out.extend(pending.iter().map(|p| format!("- {}", decide::pending_line(p))));
-    out.push(fill(&t.chat_block_instruction, &[("handled", WORK_HANDLED)]));
+    let mut out = Vec::new();
+    if !pending.is_empty() {
+        out.push(t.chat_block_header.clone());
+        out.extend(pending.iter().map(|p| format!("- {}", decide::pending_line(p))));
+        out.push(fill(&t.chat_block_instruction, &[("handled", WORK_HANDLED)]));
+    }
+    if !approvals.is_empty() {
+        let a = &ctx.approvals.texts;
+        out.push(a.chat_block_header.clone());
+        out.extend(approvals.iter().map(|p| format!("- {}", decide::approval_line(a, p))));
+        out.push(fill(&a.chat_block_instruction, &[("handled", WORK_HANDLED)]));
+    }
     Ok(out.join("\n"))
 }
 
@@ -1361,7 +1427,9 @@ async fn decided(
         &ctx.db,
         &store::NewConfirmation {
             scope: &origin.scope(),
-            item_id: item,
+            item_id: Some(item),
+            approval_id: None,
+            action_hash: None,
             decision: decision.as_str(),
             plan_version: p.plan_version,
             hold_hash: p.hold_hash.as_deref(),
@@ -1470,10 +1538,12 @@ async fn discussed(
 /// The interpreter did not understand the message: its question (one plain
 /// line that passed the secret guard) or the fixed `unclear` text, then
 /// what each item waits for and what each option does.
+#[allow(clippy::too_many_arguments)]
 async fn unclear(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
     question: Option<String>,
     late: Option<String>,
     text: &str,
@@ -1488,13 +1558,166 @@ async fn unclear(
         }
     }
     let head = asked.unwrap_or_else(|| t.unclear.clone());
-    let body = paragraphs(&[late.as_deref(), Some(&head), Some(&decide::options_text(t, pending))]);
+    let body = paragraphs(&[late.as_deref(), Some(&head), Some(&options_all(ctx, pending, approvals))]);
     if let Some(n) = origin.item() {
         keep_message(ctx, origin, n, text, msg_ref).await?;
     }
     answer(ctx, origin, &body, msg_ref, true).await?;
     store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
     Ok(Outcome::Unclear { answer: body })
+}
+
+// ── approval requests (ADR-040) ──────────────────────────────────────────
+
+/// The open approval requests a DM message is read with: only for the
+/// operator's DM, only while approvals are on. Code-built lines only.
+async fn approval_pending(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::ApprovalPending>> {
+    if !ctx.approvals.enabled || !matches!(origin, Origin::Dm { .. }) {
+        return Ok(Vec::new());
+    }
+    if !ctx.ws.join(crate::approvals::APPROVALS_DB_PATH).exists() {
+        return Ok(Vec::new());
+    }
+    let ep = crate::approvals::epoch::current(&ctx.ws)?;
+    let pool = crate::approvals::store::open(&ctx.ws).await?;
+    crate::approvals::store::close_due(&pool, &ep.token).await?;
+    let rows = crate::approvals::store::open_requests(&pool, &ep.token).await?;
+    pool.close().await;
+    Ok(rows
+        .into_iter()
+        .map(|r| decide::ApprovalPending { request: r.id, agent: r.agent, what: r.what, action_hash: r.action_hash })
+        .collect())
+}
+
+/// The option list for the items and the open approval requests.
+fn options_all(ctx: &Ctx, pending: &[decide::Pending], approvals: &[decide::ApprovalPending]) -> String {
+    let t = &ctx.cfg.texts;
+    if approvals.is_empty() {
+        return decide::options_text(t, pending);
+    }
+    let mut parts = Vec::new();
+    if !pending.is_empty() {
+        parts.push(decide::options_text(t, pending));
+    }
+    let mut lines = vec![ctx.approvals.texts.options_header.clone()];
+    lines.extend(decide::approval_options(&ctx.approvals.texts, approvals));
+    if pending.is_empty() {
+        lines.push(t.options_footer.clone());
+    }
+    parts.push(lines.join("\n"));
+    parts.join("\n\n")
+}
+
+/// The interpreter read an answer to approval request `request`. It runs
+/// only for a request of the list, bound to the hash the list showed.
+/// ADR-036's confirmation rules apply: an answer from a voice note or a
+/// forwarded message, and a request the operator did not name while
+/// several wait, are confirmed first.
+#[allow(clippy::too_many_arguments)]
+async fn approval_decided(
+    ctx: &Ctx,
+    origin: &Origin,
+    pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
+    request: i64,
+    allow: bool,
+    typed: bool,
+    text: &str,
+    msg_ref: &str,
+) -> Result<Outcome> {
+    let a_texts = &ctx.approvals.texts;
+    let Some(a) = approvals.iter().find(|a| a.request == request) else {
+        let refused = fill(&a_texts.not_open, &[("n", &request.to_string())]);
+        let body = paragraphs(&[Some(&refused), Some(&options_all(ctx, pending, approvals))]);
+        answer(ctx, origin, &body, msg_ref, true).await?;
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} is not open"))).await?;
+        return Ok(Outcome::Refused { answer: body });
+    };
+    // Named only when the number cannot also be an item's (review M4); and
+    // "several wait" counts the items and the requests together, so a bare
+    // "approve" meant for a plan is never run as an approval unconfirmed.
+    let confirm = approval_needs_confirmation(text, request, typed, pending, approvals);
+    if !confirm {
+        return run_approval(ctx, origin, request, allow, &a.action_hash, msg_ref).await;
+    }
+    let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+    let template = if allow { &a_texts.confirm_allow } else { &a_texts.confirm_deny };
+    let question = crate::work::one_line(&crate::work::fill_once(
+        template,
+        &[("n", &request.to_string()), ("agent", &a.agent), ("what", &a.what), ("link", &link)],
+    ));
+    answer(ctx, origin, &question, msg_ref, true).await?;
+    let expires =
+        (chrono::Utc::now() + chrono::Duration::minutes(CONFIRMATION_MINUTES)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    store::ask_confirmation(
+        &ctx.db,
+        &store::NewConfirmation {
+            scope: &origin.scope(),
+            item_id: None,
+            approval_id: Some(request),
+            action_hash: Some(&a.action_hash),
+            decision: if allow { "allow" } else { "deny" },
+            plan_version: None,
+            hold_hash: None,
+            question: &question,
+            asked_by: msg_ref,
+            expires_at: &expires,
+        },
+    )
+    .await?;
+    Ok(Outcome::Asked { item: 0, question })
+}
+
+/// ADR-036's confirmation rule for an approval answer read by the
+/// interpreter: a voice note or a forward, a request that was not named
+/// unambiguously while anything else waits, and a number that is also an
+/// item's are confirmed first.
+pub(crate) fn approval_needs_confirmation(
+    text: &str,
+    request: i64,
+    typed: bool,
+    pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
+) -> bool {
+    let clash = pending.iter().any(|p| p.item == request);
+    let named = decide::names_number(text, request) && !clash;
+    let waiting = pending.len() + approvals.len();
+    !typed || clash || (!named && waiting > 1)
+}
+
+/// Apply the operator's answer to approval request `request`, bound to
+/// `hash`, then type it into the waiting session.
+async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, hash: &str, msg_ref: &str) -> Result<Outcome> {
+    use crate::approvals::store as ast;
+    let ep = crate::approvals::epoch::current(&ctx.ws)?;
+    let pool = ast::open(&ctx.ws).await?;
+    let d = ast::Decision { allow, expected_hash: Some(hash), via: origin.via(), cause: msg_ref, notify: true, chat_session: None };
+    let result = ast::decide(&pool, &ep.token, &ctx.approvals, request, &d).await?;
+    let n = request.to_string();
+    let t = &ctx.approvals.texts;
+    let outcome = match result {
+        Ok(r) => {
+            let body = if allow {
+                fill(&t.allowed, &[("n", &n), ("minutes", &ctx.approvals.grant_minutes.to_string())])
+            } else {
+                fill(&t.denied, &[("n", &n)])
+            };
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
+            if let Err(e) = crate::approvals::route::deliver(&ctx.ws, &pool, &ctx.approvals, &r).await {
+                tracing::warn!(request, err = %format!("{e:#}"), "approvals: typing the decision now failed; the tick retries");
+            }
+            Outcome::Approval { request, allow, answer: body }
+        }
+        Err(why) => {
+            let body = fill(&t.not_open, &[("n", &n)]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&why.to_string())).await?;
+            Outcome::Refused { answer: body }
+        }
+    };
+    pool.close().await;
+    Ok(outcome)
 }
 
 // ── operator actions ─────────────────────────────────────────────────────

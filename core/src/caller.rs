@@ -358,6 +358,7 @@ mod tests {
                 scope: scope.map(str::to_string),
                 worker: worker.map(str::to_string),
                 session_id: None,
+                automation: None,
             })
         };
         let ws = dir.path();

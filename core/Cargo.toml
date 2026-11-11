@@ -40,3 +40,10 @@ sha2 = "0.10"
 async-trait = { workspace = true }
 # The skill-learner store's private copy for a dry run (`open_snapshot`).
 tempfile = "3"
+# ADR-040 approvals: the bash grammar parser the delete guard (ADR-041) uses,
+# to read the commands of the Bash tool; HMAC-SHA1 for the dashboard's TOTP
+# confirmation (RFC 6238); base32 for the TOTP secret.
+brush-parser = "0.4"
+hmac = "0.12"
+sha1 = "0.10"
+data-encoding = "2"

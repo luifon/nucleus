@@ -1,4 +1,6 @@
 pub mod agents;
+pub mod approvals;
+pub mod operator_gate;
 pub mod chat;
 pub mod dashboard;
 pub mod diary;

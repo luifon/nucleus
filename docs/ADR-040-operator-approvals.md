@@ -204,6 +204,40 @@ browser could act through the cookie. Nucleus sessions never drive the
 operator's own browser; their browsers are the isolated browsers of
 ADR-022.
 
+### 7. Trust anchors and residuals
+
+Sessions run as the operator's OS user. What an approval depends on is
+protected in layers; the write sandbox of ADR-041 §2 is the layer that
+makes them hold against a session that tries on purpose, and until it is
+rolled out the residuals below remain.
+
+| Anchor | Protection now | Closed by the sandbox |
+|---|---|---|
+| The operator's answer in a chat | Read only from the `UserPromptSubmit` hook input, never from the transcript; the hook refuses tool calls that run the hook by hand or type an answer into a tmux pane | `denyWrite` on the store and `denyRead` on the approvals key: a forged hook run inside a sandboxed command cannot record a decision |
+| The operator's terminal (`allow`, `rules add`, `seal`) | No Claude session among the ancestors **and** a TOTP code typed on `/dev/tty`; without a TOTP secret these commands refuse | `denyRead` on the TOTP secret |
+| `memory/approvals.db`, `memory/authorization-epoch` | Every row and the marker carry an HMAC under the approvals key (`~/.config/nucleus/approvals-key`, outside the workspace, path fixed in code); a row that does not verify grants nothing and is not listed; the hook refuses commands and file tools that name them | `denyWrite` on both, `denyRead`+`denyWrite` on the key |
+| `nucleus.toml`, `.env` (enabled, scope, times, operator addresses, the dashboard's confirmation and secret file) | `nucleus approvals seal` stores them with an HMAC outside the workspace; once sealed the workspace values are ignored; a seal that does not verify keeps approvals on; the hook refuses writes to both files while unsealed | `denyWrite` on the seal file |
+| The hook binary and wrapper, the Claude Code settings files, git's hooks folder | The hook runs a copy outside the workspace (`~/.local/share/nucleus/hooks`); the hook refuses writes to these paths | `denyWrite` on them |
+| `git push` | The PreToolUse hook and git's pre-push check, which compares the URL, each commit and each remote ref with the approval | Programs that turn git's hooks off without naming it in the command |
+
+Residuals until the sandbox:
+
+- A session that reads the approvals key or the TOTP secret (both are files
+  of the same user) can forge rows, a seal, or codes. A session can also
+  start a process outside its own process tree (a new tmux server or
+  window) that looks like the operator's terminal; it still needs a TOTP
+  code there.
+- A program or inline code that writes a protected file without naming it
+  in the command (a path built at run time) is not seen by the hook.
+- A session that saved a row or the epoch marker while they were valid can
+  write that copy back: the MAC verifies. It can repeat an approved action
+  once more within its grant time, or bring back an earlier epoch.
+- A session can type `allow #N` into its own tmux pane with a command the
+  hook does not recognise as typing.
+- The browser page and field values come from the session transcript.
+- The ADR-036 WhatsApp rows (`memory/work.db`, `memory/whatsapp.db`) are
+  files the session can write; ADR-033 records the same limit.
+
 ## Consequences
 
 - Each action in the scope stops at the hook until the operator answers.
@@ -251,6 +285,10 @@ ADR-022.
 
 ## Verification
 
+- Integrity, unit: a request row, a saved rule, the epoch marker or a seal
+  written without the approvals key grants nothing; an `allow #N` written
+  into the transcript grants nothing; a prompt-hook answer for another
+  session's request decides nothing.
 - Hook, unit: each action in the scope is refused and records one request
   with its hash; actions outside the scope pass; the same action after an
   approval passes once within 10 minutes, a second attempt and an attempt

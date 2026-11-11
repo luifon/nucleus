@@ -169,6 +169,7 @@ async fn fixture() -> Fixture {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: interp.clone(),
         public_url: None,
+        approvals: crate::config::ApprovalsConfig::default(),
     };
     // A stand-in for tools/check-secrets.sh with the same interface: exit 2
     // and a `    - <category>:<value>` line for a hit. Like the real script
@@ -3252,4 +3253,162 @@ async fn a_canvas_answer_never_reaches_the_interpreter_whatever_its_key_says() {
 fn a_reply_preview_leaves_canvas_blocks_out() {
     let reply = "Which format?\n<canvas v=\"1\" type=\"decision\" id=\"f\">\n{\"options\":[{\"key\":\"a\",\"label\":\"JSON\"}]}\n</canvas>\nThanks.";
     assert_eq!(reply_preview(reply).as_deref(), Some("Which format? [a question with options on the dashboard] Thanks."));
+}
+
+// ── approval answers (ADR-040 §4) ────────────────────────────────────────
+
+async fn approval_request(f: &Fixture, cmd: &str) -> i64 {
+    use crate::approvals::{hook::CallerContext, ActionIdentity, ActionKind, Delivery, Outcome as AOut, Route};
+    let id = ActionIdentity {
+        kind: ActionKind::GitPush,
+        tool: "Bash".into(),
+        input: serde_json::json!({ "command": cmd }),
+        destinations: vec!["remote origin".into(), "url https://secret-host.example.invalid/x.git".into()],
+        payload: vec![],
+        cwd: "/w".into(),
+        session_id: "s".into(),
+        agent: "tasks".into(),
+        site: None,
+        fields_hash: None,
+        notes: vec![],
+        automation: None,
+    };
+    let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::None, operator: false, automation: None, tree_session: None, terminal: false };
+    match crate::approvals::hook::submit(&f.ctx.ws, &f.ctx.approvals, &id, None, None, &ctx).await.unwrap() {
+        AOut::Pending { request, .. } => request,
+        o => panic!("{o:?}"),
+    }
+}
+
+async fn approval_state(f: &Fixture, n: i64) -> String {
+    let pool = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
+    crate::approvals::store::get(&pool, n).await.unwrap().unwrap().state
+}
+
+fn approval_reading(request: i64, decision: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": "decision", "item": null, "request": request, "decision": decision, "question": null })
+}
+
+#[tokio::test]
+async fn an_approval_answered_in_the_dm_grants_the_request_bound_to_its_hash() {
+    let f = fixture().await;
+    let n = approval_request(&f, "git push origin main").await;
+    f.interp.answer(approval_reading(n, "allow"));
+    inbound_dm(&f, "w1", &format!("allow #{n}")).await;
+    tick(&f).await;
+    // The interpreter saw a code-built line: no destination, no command.
+    let r = f.interp.last();
+    let line = r.pending.iter().find(|l| l.starts_with("approval request #")).expect("the request is listed");
+    assert!(line.contains("tasks wants to run git push"), "{line}");
+    assert!(!r.pending.iter().any(|l| l.contains("secret-host") || l.contains("origin main")), "{:?}", r.pending);
+    assert_eq!(approval_state(&f, n).await, "granted");
+    let out = outbound(&f).await;
+    assert!(out.iter().any(|(t, b)| t == "dm" && b.contains(&format!("Request #{n} allowed"))), "{out:?}");
+    // The WhatsApp notice itself never carried the destinations either.
+    assert!(!out.iter().any(|(_, b)| b.contains("secret-host")), "{out:?}");
+}
+
+#[tokio::test]
+async fn an_approval_from_a_voice_note_is_confirmed_first() {
+    let f = fixture().await;
+    let n = approval_request(&f, "git push").await;
+    f.interp.answer(approval_reading(n, "allow"));
+    inbound_row(&f, "dm", "chat", "w1", "yes let it push", "voice", "operator").await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, n).await, "pending", "not run before the confirmation");
+    let out = outbound(&f).await;
+    assert!(out.last().unwrap().1.starts_with(&format!("Allow request #{n}")), "{out:?}");
+    f.interp.answer(reading("confirm", None, None, None));
+    inbound_dm(&f, "w2", "yes").await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, n).await, "granted");
+}
+
+#[tokio::test]
+async fn an_inferred_request_while_several_wait_is_confirmed_and_a_no_does_nothing() {
+    let f = fixture().await;
+    let a = approval_request(&f, "git push a").await;
+    let b = approval_request(&f, "git push b").await;
+    f.interp.answer(approval_reading(b, "deny"));
+    inbound_dm(&f, "w1", "no, don't push that").await;
+    tick(&f).await;
+    assert_eq!((approval_state(&f, a).await, approval_state(&f, b).await), ("pending".into(), "pending".into()));
+    assert!(outbound(&f).await.last().unwrap().1.starts_with(&format!("Deny request #{b}")));
+    f.interp.answer(reading("decline", None, None, None));
+    inbound_dm(&f, "w2", "no").await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, b).await, "pending");
+    // Naming the number runs at once.
+    f.interp.answer(approval_reading(b, "deny"));
+    inbound_dm(&f, "w3", &format!("deny {b}")).await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, b).await, "denied");
+}
+
+#[tokio::test]
+async fn a_request_not_in_the_list_is_refused() {
+    let f = fixture().await;
+    let n = approval_request(&f, "git push").await;
+    f.interp.answer(approval_reading(n + 5, "allow"));
+    inbound_dm(&f, "w1", &format!("allow #{}", n + 5)).await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, n).await, "pending");
+    assert!(outbound(&f).await.last().unwrap().1.contains("is not waiting for an answer"));
+}
+
+#[tokio::test]
+async fn approvals_off_keep_them_out_of_the_list_and_the_pipeline_off_still_reads_answers() {
+    let mut f = fixture().await;
+    let n = approval_request(&f, "git push").await;
+    f.ctx.approvals.enabled = false;
+    inbound_dm(&f, "w1", &format!("allow #{n}")).await;
+    tick(&f).await;
+    // Nothing waits without approvals: no model is asked at all.
+    assert_eq!(f.interp.calls(), 0);
+    assert_eq!(approval_state(&f, n).await, "pending");
+    // Work off, approvals on: the inbound part still runs.
+    f.ctx.approvals.enabled = true;
+    f.ctx.cfg.enabled = false;
+    f.interp.answer(approval_reading(n, "allow"));
+    inbound_dm(&f, "w2", &format!("allow #{n}")).await;
+    tick_inbound(&f.ctx).await.unwrap();
+    assert_eq!(approval_state(&f, n).await, "granted");
+}
+
+#[tokio::test]
+async fn the_dm_session_block_lists_open_requests() {
+    let f = fixture().await;
+    assert_eq!(chat_block(&f.ctx).await.unwrap(), "");
+    let n = approval_request(&f, "git push").await;
+    let block = chat_block(&f.ctx).await.unwrap();
+    assert!(block.contains(&format!("approval request #{n}: tasks wants to run git push")), "{block}");
+    assert!(block.contains("interpret-latest") && !block.contains("secret-host"), "{block}");
+}
+
+#[test]
+fn approval_answers_are_confirmed_when_items_wait_or_numbers_clash() {
+    // Review M4.
+    let item = |n: i64| decide::Pending {
+        item: n,
+        waits_for: String::new(),
+        allowed: vec![decide::Decision::ApprovePlan, decide::Decision::Cancel],
+        plan_version: Some(1),
+        hold_hash: None,
+        findings: 0,
+        waiting: true,
+        discussion: false,
+    };
+    let req = |n: i64| decide::ApprovalPending { request: n, agent: "tasks".into(), what: "run git push".into(), action_hash: "h".into() };
+    // One request alone, named: runs at once.
+    assert!(!approval_needs_confirmation("allow #9", 9, true, &[], &[req(9)]));
+    // A bare "approve" while plan #4 also waits: the interpreter may have
+    // meant either, so it is confirmed.
+    assert!(approval_needs_confirmation("approve", 9, true, &[item(4)], &[req(9)]));
+    // "approve 4" while item #4 and request #4 both wait: confirmed even
+    // though the number is named.
+    assert!(approval_needs_confirmation("approve 4", 4, true, &[item(4)], &[req(4)]));
+    // Named, no clash, an item waiting: runs.
+    assert!(!approval_needs_confirmation("allow #9", 9, true, &[item(4)], &[req(9)]));
+    // A voice note is always confirmed.
+    assert!(approval_needs_confirmation("allow #9", 9, false, &[], &[req(9)]));
 }

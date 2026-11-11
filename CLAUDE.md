@@ -734,6 +734,40 @@ JSON-parsed numbers.
   issue text reaches a session only inside the data fence. The PR body is built from code-owned fields, and the
   diff and all public text pass `tools/check-secrets.sh` first.
 
+## Rule 15 — "Ask me first" approvals (ADR-040)
+
+- A global `PreToolUse` hook (`nucleus approvals hook`, installed by
+  `tools/hooks/install-approvals-hook.sh`) holds sending email, moving or
+  deleting many mail messages at once, calendar invites to anyone but the
+  operator, form submissions on the configured sites, `git push` outside the
+  work pipeline, and deletes the ADR-041 delete guard escalates. When it
+  refuses a call with "waiting for approval #N", end your turn with exactly
+  that line. Do not retry, rephrase or work around the call. After the
+  approval, run exactly the same call once, unchanged.
+- A call the hook cannot resolve (a message piped from another command, an
+  expansion, a script that builds the message) is refused; rewrite it with
+  the destinations and the payload as arguments or files named in the
+  command.
+- Never answer an approval request yourself, and never touch what an
+  answer depends on: the hook refuses writes to `memory/approvals.db`, the
+  epoch marker, the installed hook files, Claude Code settings files, git's
+  hooks folder, and (until the settings are sealed) `nucleus.toml` and
+  `.env`; reads of the secrets under `~/.config/nucleus/`; running the hook
+  by hand; and typing an answer into a pane. `nucleus approvals allow`,
+  `rules add` and `seal` need the operator's terminal and a TOTP code typed
+  on it; in an interactive session the operator answers in the chat
+  (`allow #N` / `deny #N`, read from the prompt hook, never from the
+  transcript); background requests are answered on WhatsApp (through the
+  ADR-036 interpreter) or on the dashboard behind the ADR-040 §6
+  confirmation.
+- Every `git push` is also checked by git's pre-push hook
+  (`tools/hooks/approvals-pre-push.sh`): never push with `--no-verify`, a
+  changed `core.hooksPath` or `GIT_*` variables.
+- `memory/approvals.db` is written only through `nucleus_core::approvals`;
+  its rows carry a MAC under a key outside the workspace. A restore of
+  database snapshots runs `nucleus approvals epoch bump` (ADR-043 §4).
+  Details: `docs/ADR-040-implementation-notes.md`.
+
 ## When in doubt
 
 - `docs/SECRETS.md` — env-vs-toml policy + pre-commit audit

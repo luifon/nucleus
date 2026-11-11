@@ -428,6 +428,7 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
             crate::migrate::Migration { version: 10, name: "note details", step: crate::migrate::Step::Sql(SCHEMA_V10) },
             crate::migrate::Migration { version: 11, name: "last viewed", step: crate::migrate::Step::Sql(SCHEMA_V11) },
             crate::migrate::Migration { version: 12, name: "deferred notices", step: crate::migrate::Step::Sql(SCHEMA_V12) },
+            crate::migrate::Migration { version: 13, name: "approval confirmations", step: crate::migrate::Step::Sql(SCHEMA_V13) },
         ],
     )
     .await
@@ -490,8 +491,39 @@ const SCHEMA_V11: &str = "ALTER TABLE items ADD COLUMN last_viewed_at TEXT";
 /// nothing is sent).
 const SCHEMA_V12: &str = "ALTER TABLE item_messages ADD COLUMN wa_hold TEXT";
 
+/// Approval answers on WhatsApp (ADR-040 §4) use the same confirmation
+/// questions as item decisions: a question about an approval request has no
+/// item (`item_id` NULL) and binds to the request number and the action
+/// hash the operator was shown. SQLite cannot drop a NOT NULL constraint,
+/// so the table is rebuilt with its rows.
+const SCHEMA_V13: &str = "
+CREATE TABLE confirmations_v13 (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope        TEXT NOT NULL,
+    item_id      INTEGER REFERENCES items(id),
+    decision     TEXT NOT NULL,
+    plan_version INTEGER,
+    hold_hash    TEXT,
+    question     TEXT NOT NULL,
+    asked_by     TEXT NOT NULL,
+    answer_ref   TEXT,
+    state        TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    closed_at    TEXT,
+    approval_id  INTEGER,
+    action_hash  TEXT
+);
+INSERT INTO confirmations_v13 (id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state,
+                               created_at, expires_at, closed_at)
+    SELECT id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state,
+           created_at, expires_at, closed_at FROM confirmations;
+DROP TABLE confirmations;
+ALTER TABLE confirmations_v13 RENAME TO confirmations;
+CREATE INDEX idx_confirmations_scope ON confirmations(scope, state, id)";
+
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the item tables exist.
@@ -1699,6 +1731,7 @@ pub async fn inbound_finish(pool: &SqlitePool, msg_ref: &str, state: &str, error
 pub struct Confirmation {
     pub id: i64,
     pub scope: String,
+    /// The item; 0 for a question about an approval request.
     pub item_id: i64,
     pub decision: String,
     pub plan_version: Option<i64>,
@@ -1709,15 +1742,22 @@ pub struct Confirmation {
     pub state: String,
     pub created_at: String,
     pub expires_at: String,
+    /// A question about approval request `approval_id` (ADR-040), bound to
+    /// the action hash it showed.
+    pub approval_id: Option<i64>,
+    pub action_hash: Option<String>,
 }
 
-const CONFIRMATION_COLUMNS: &str =
-    "id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state, created_at, expires_at";
+const CONFIRMATION_COLUMNS: &str = "id, scope, COALESCE(item_id, 0) AS item_id, decision, plan_version, hold_hash, question, \
+     asked_by, answer_ref, state, created_at, expires_at, approval_id, action_hash";
 
 /// What a new confirmation binds to.
 pub struct NewConfirmation<'a> {
     pub scope: &'a str,
-    pub item_id: i64,
+    /// The item; `None` for a question about an approval request.
+    pub item_id: Option<i64>,
+    pub approval_id: Option<i64>,
+    pub action_hash: Option<&'a str>,
     pub decision: &'a str,
     pub plan_version: Option<i64>,
     pub hold_hash: Option<&'a str>,
@@ -1739,8 +1779,9 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
         .execute(&mut *tx)
         .await?;
     let id = sqlx::query(
-        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at,
+                                    approval_id, action_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11)",
     )
     .bind(c.scope)
     .bind(c.item_id)
@@ -1751,6 +1792,8 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     .bind(c.asked_by)
     .bind(&now)
     .bind(c.expires_at)
+    .bind(c.approval_id)
+    .bind(c.action_hash)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -1773,6 +1816,20 @@ pub async fn open_confirmation(pool: &SqlitePool, scope: &str, msg_ref: &str, no
     .bind(now)
     .fetch_optional(pool)
     .await?)
+}
+
+/// Close every open question created before `epoch_started_at` (ADR-043
+/// §4: a restore of snapshots starts a new authorization epoch, and the
+/// confirmations outstanding at the restore are asked again).
+pub async fn close_confirmations_before(pool: &SqlitePool, epoch_started_at: &str) -> Result<u64> {
+    let r = sqlx::query(
+        "UPDATE confirmations SET state = 'replaced', closed_at = ?2 WHERE state = 'pending' AND created_at < ?1",
+    )
+    .bind(epoch_started_at)
+    .bind(crate::timestamp::now())
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 /// Pending questions in `scope` that expired before `now`: marked

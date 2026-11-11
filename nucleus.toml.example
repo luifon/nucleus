@@ -414,3 +414,43 @@ max_runtime_hours = 12
 # output = 22.5
 # cache_read = 0.6
 # cache_write = 7.5
+
+# ADR-040 "ask me first" approvals. The PreToolUse hook
+# (tools/hooks/install-approvals-hook.sh) holds these actions until you answer:
+# sending email, moving or deleting many mail messages at once, calendar
+# invites to anyone but you, form submissions on form_sites, git push outside
+# the work pipeline, and deletes the ADR-041 delete guard escalates.
+# After `nucleus approvals seal` (terminal, with a TOTP code once one is set
+# up) the values of [approvals] and [approvals.dashboard] below, and the
+# operator addresses from .env, come from the seal in ~/.config/nucleus/:
+# edits here take effect only after sealing again.
+[approvals]
+# enabled = true
+# An approval allows that exact action once within this many minutes.
+# grant_minutes = 10
+# A request from background work (bots, reminder fires, tasks, pipeline
+# steps) closes after this many minutes without an answer.
+# background_expiry_minutes = 30
+# A request from your own interactive session also goes to WhatsApp after
+# this many minutes without an answer in its chat.
+# chat_whatsapp_after_minutes = 10
+# One mail tool call moving or deleting at least this many messages.
+# bulk_mail_threshold = 10
+# Origins whose form submissions need your approval. They name the services
+# you use, so set them in your own nucleus.toml only.
+# form_sites = ["https://forms.example.invalid"]
+
+# ADR-040 §6: Allow and Deny on the dashboard (and accepting a skill
+# suggestion) need a fresh confirmation. "totp" after
+# `nucleus approvals totp-setup` in a terminal; "none" refuses those routes.
+[approvals.dashboard]
+# confirmation = "none"
+# unlock_minutes = 15
+# totp_secret_file = "~/.config/nucleus/operator-totp"
+# secure_cookie = false
+
+# Code-owned WhatsApp texts. {n} = request number, {agent} = the agent's
+# registry name, {what} = a code-written phrase (kind and counts only),
+# {minutes}, {link} = the dashboard page (empty without NUCLEUS_PUBLIC_URL).
+[approvals.texts]
+# notice_background = "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here within {minutes} minutes. {link}"

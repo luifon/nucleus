@@ -14,6 +14,7 @@ import {
   Gauge,
   ListChecks,
   Inbox,
+  ShieldCheck,
   Menu,
   X,
   type LucideIcon,
@@ -30,6 +31,7 @@ import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
+import ApprovalsPage from "./pages/ApprovalsPage";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 
 type RouteEntry = {
@@ -51,6 +53,7 @@ export const ROUTES: RouteEntry[] = [
   { path: "/",          label: "dashboard", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/work",      label: "work",      icon: Inbox,           group: "daily",         impl: "scaffolded" },
+  { path: "/approvals", label: "approvals", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
   { path: "/reminders", label: "reminders", icon: Bell,            group: "manage",        impl: "scaffolded" },
@@ -124,6 +127,7 @@ export default function App() {
               <Route path="/reminders" element={<RemindersPage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/work" element={<WorkPage />} />
+              <Route path="/approvals" element={<ApprovalsPage />} />
               {/* The page was /intake before the rename; WhatsApp notices sent
                   before it still link there. */}
               <Route path="/intake" element={<LegacyWorkRedirect />} />
