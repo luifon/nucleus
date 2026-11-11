@@ -1016,7 +1016,11 @@ mod tests {
             assert_eq!(text.matches(w).count(), 1, "{w}: {text}");
         }
         // The lock is a real flock: held, a pass waits and then gives up.
-        let _held = ResolveLock::acquire(ws.path(), std::time::Duration::ZERO).await.unwrap();
+        // Take it with a wait, never a single try: a child that another
+        // test thread is forking (git) holds a copy of every descriptor,
+        // this lock's included, until it execs, so the flock can stay
+        // taken for a moment after the passes above dropped it.
+        let _held = ResolveLock::acquire(ws.path(), std::time::Duration::from_secs(10)).await.unwrap();
         assert!(ResolveLock::acquire(ws.path(), std::time::Duration::from_millis(100)).await.is_err());
     }
 
