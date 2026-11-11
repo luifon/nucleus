@@ -30,12 +30,14 @@
 //!   own account unlocks and locks; each value reference names its consumer
 //!   user ([`allowlist`]).
 //!
-//! The Vaultwarden adapter and the real browser (a Chrome process of the
-//! broker's own user driven over its own CDP pipe) implement
-//! [`store::SecretStore`] and [`browser::LoginBrowser`]. They are not part
-//! of this build: `nucleus broker serve` runs with stores that report
-//! "unreachable", so it refuses every secret verb. The behaviour above is
-//! tested against the fakes in [`testing`].
+//! The Vaultwarden adapter ([`vaultwarden`]) and the real browser (a
+//! Chrome process of the broker's own user per login, driven over its own
+//! CDP pipe, [`chrome`]) implement [`store::SecretStore`] and
+//! [`browser::LoginBrowser`]; the allowlist's `[store]` and `[browser]`
+//! sections turn them on. The behaviour above is tested against the fakes
+//! in [`testing`], the adapter against a fake server, and the browser driver
+//! against a scripted protocol peer; [`alert`] reports a locked broker with
+//! a waiting consumer.
 //!
 //! The OS user setup is in `docs/ADR-045-implementation-notes.md`.
 
@@ -52,6 +54,7 @@ pub mod server;
 pub mod service;
 pub mod storage_state;
 pub mod store;
+pub mod chrome;
 pub mod vaultwarden;
 #[cfg(test)]
 pub mod testing;

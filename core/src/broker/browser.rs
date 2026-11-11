@@ -5,9 +5,10 @@
 //! only the broker holds (Chrome started with `--remote-debugging-pipe`,
 //! so there is no TCP debugging port to attach to), with an in-memory
 //! browser context (CDP `Target.createBrowserContext`) so cookies are not
-//! written to a profile on disk. That implementation is not part of this
-//! build; [`super::login`] runs against this trait, and the tests use a
-//! fake ([`super::testing::FakeBrowser`]).
+//! written to a profile on disk. That implementation is
+//! [`super::chrome::ChromeBrowser`]; [`super::login`] runs against this
+//! trait, and the tests use fakes ([`super::testing::FakeBrowser`], and
+//! [`super::chrome::fake_cdp`] under the real driver).
 //!
 //! The trait reports every URL a navigation passed through, so the caller
 //! can check each redirect, and the URL of every frame from the top frame to
@@ -103,7 +104,7 @@ pub trait BrowserContext: Send {
     async fn close(self: Box<Self>);
 }
 
-/// The browser of this build: not built, so every login fails.
+/// No `[browser]` section in the allowlist: every login fails.
 pub struct NotBuiltBrowser;
 
 #[async_trait]

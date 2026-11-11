@@ -15,9 +15,9 @@
 //! the broker's own user ([`unlock_preflight`]); it checks all of that
 //! before it prompts.
 //!
-//! In this build `serve` runs with stores that report "unreachable" (the
-//! Vaultwarden adapter and the broker's browser are not built), so it
-//! refuses every secret verb.
+//! `serve` uses the Bitwarden-protocol adapter when the allowlist has a
+//! `[store]` section and the broker's own Chrome when it has `[browser]`;
+//! without them it refuses every secret verb.
 
 use crate::broker::{self, protocol::OutRequest};
 use anyhow::{Context, Result, bail};
@@ -193,12 +193,18 @@ async fn serve(socket: &std::path::Path, allowlist: &std::path::Path, mode: &str
     }
     let mode = u32::from_str_radix(mode, 8).context("--socket-mode is octal")?;
     let listener = broker::server::bind(socket, mode)?;
-    let b = Arc::new(broker::service::Broker::new(
-        Arc::new(broker::store::NotBuiltStore),
-        Arc::new(broker::browser::NotBuiltBrowser),
-        list,
-        vec![0, me],
-    ));
+    // The allowlist's [store] and [browser] sections choose the real
+    // adapter and browser; without them the broker refuses every secret
+    // verb (store unreachable) or fails every login.
+    let store: Arc<dyn broker::store::SecretStore> = match &list.store {
+        Some(cfg) => Arc::new(broker::vaultwarden::Vaultwarden::new(cfg, &[0, me])?),
+        None => Arc::new(broker::store::NotBuiltStore),
+    };
+    let browser: Arc<dyn broker::browser::LoginBrowser> = match &list.browser {
+        Some(cfg) => Arc::new(broker::chrome::ChromeBrowser::new(cfg.executable.clone(), &[0, me])?),
+        None => Arc::new(broker::browser::NotBuiltBrowser),
+    };
+    let b = Arc::new(broker::service::Broker::new(store, browser, list, vec![0, me]));
     tracing::info!(target: "nucleus::broker", socket = %socket.display(), "broker started, locked");
     broker::server::serve(listener, b, Arc::new(broker::peer::SystemProcessInfo)).await
 }

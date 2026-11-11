@@ -1780,6 +1780,7 @@ dependencies = [
  "reqwest",
  "rsa",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_yaml",
