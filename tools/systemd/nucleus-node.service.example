@@ -1,0 +1,37 @@
+# ADR-047 node daemon as a systemd *user* service (Linux nodes).
+#
+# Render: replace __USER_HOME__ with the home of the user the daemon runs as
+# (on a worker machine, the dedicated worker user of ADR-047 §6), then:
+#
+#   sed "s|__USER_HOME__|$HOME|g" tools/systemd/nucleus-node.service.example \
+#     > ~/.config/systemd/user/nucleus-node.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now nucleus-node.service
+#   loginctl enable-linger "$USER"     # run without a login session
+#
+# The daemon refuses to start unless nucleus.toml has [nodes] enabled = true
+# and [nodes] bind is this machine's tailnet address. systemd, like launchd,
+# gives a user service no login-shell PATH (CLAUDE.md Rule 5): PATH and
+# NUCLEUS_CLAUDE_BIN are set here.
+
+[Unit]
+Description=Nucleus node daemon (ADR-047)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__USER_HOME__/Development/nucleus
+ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus node serve
+Environment=NUCLEUS_LOG=info
+Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
+Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+# The daemon closes its sessions on SIGTERM; give it time to do so.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=no
+
+[Install]
+WantedBy=default.target

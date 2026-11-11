@@ -187,6 +187,8 @@ async fn tasks_run_needs_the_launch_token() {
             links: vec![],
             workdir: None,
             profile: nucleus_core::tasks::WorkerProfile::Agentic,
+            host_pin: None,
+            requirements: Default::default(),
         },
         &nucleus_core::tasks::Scope::Operator,
     )

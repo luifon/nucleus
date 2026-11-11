@@ -40,3 +40,7 @@ sha2 = "0.10"
 async-trait = { workspace = true }
 # The skill-learner store's private copy for a dry run (`open_snapshot`).
 tempfile = "3"
+# ADR-047 node daemon: the HTTP server, Ed25519 request signatures.
+axum = { workspace = true }
+ring = "0.17"
+base64 = "0.22"

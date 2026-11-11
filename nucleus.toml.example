@@ -414,3 +414,47 @@ max_runtime_hours = 12
 # output = 22.5
 # cache_read = 0.6
 # cache_write = 7.5
+
+# ADR-047 multi-machine nodes (stage 2). Off by default: every task runs on
+# this machine and `nucleus node serve` refuses to start. Machine names,
+# tailnet addresses and keys identify your setup and stay in nucleus.toml
+# (untracked); the values below are placeholders.
+[nodes]
+enabled = false
+# This machine's node name (tasks record it as `host`; pins name it).
+# name = "control"
+# Where `nucleus node serve` listens: this machine's tailnet address only.
+# bind = "100.64.0.10:7787"
+# Worker sessions this machine runs at once.
+# max_sessions = 4
+# A remote task's working directory must be inside one of these.
+# workdir_roots = ["~/Development"]
+# Executables probed on PATH for the capability report (missing = absent).
+# toolchains = ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
+# Declared capabilities: repos (reported when the path exists), logins,
+# Mac-only apps (reported on macOS when the .app exists).
+# repos = [{ name = "nucleus", path = "~/Development/nucleus" }]
+# logins = ["gh"]
+# mac_apps = ["Mail"]
+# How peers are identified: "localapi" (tailscaled socket; Linux) or "cli"
+# (`tailscale whois --json`; the macOS app).
+# identity = "localapi"
+# tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+# tailscale_bin = "tailscale"
+# This machine's signing key (`nucleus node keygen` creates it, mode 0600).
+# key_file = "~/.config/nucleus/node-key.pk8"
+# clock_skew_secs = 60
+# A daemon session no caller read for this long is closed.
+# orphan_after_mins = 15
+
+# Who may call this machine's daemon: tailnet identity AND key must match.
+# [[nodes.callers]]
+# name = "control"
+# tailscale_node = "control.example-tailnet.ts.net"
+# public_key = "<output of `nucleus node keygen` on that machine>"
+
+# Nodes this machine places tasks on (the control plane's list).
+# [[nodes.peers]]
+# name = "worker"
+# url = "http://100.64.0.20:7787"
+# tailscale_node = "worker.example-tailnet.ts.net"

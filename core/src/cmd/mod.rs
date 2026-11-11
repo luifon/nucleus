@@ -5,6 +5,7 @@
 //! suggestions) rather than on a service's state.
 
 pub mod events;
+pub mod node;
 pub mod work;
 pub mod session_search;
 pub mod session_send;

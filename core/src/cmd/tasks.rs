@@ -70,6 +70,15 @@ enum Cmd {
         /// Reference to attach, as `rel=target` (repeatable), e.g. `issue=org/repo#12`.
         #[arg(long = "link")]
         links: Vec<String>,
+        /// Pin the task to a node (ADR-047; needs `[nodes] enabled`).
+        /// Operator only.
+        #[arg(long)]
+        host: Option<String>,
+        /// What the task needs from its node, e.g.
+        /// `os:linux,toolchain:cargo,repo:nucleus,login:gh,app:Mail,ram:8192`
+        /// (ADR-047; needs `[nodes] enabled`). Operator only.
+        #[arg(long)]
+        requires: Option<String>,
     },
     /// List tasks, newest first.
     List {
@@ -172,7 +181,12 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let swept = tasks::sweep(&ws, &pool, &settings.tasks).await?;
 
     match cli.cmd {
-        Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links } => {
+        Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links, host, requires } => {
+            let requirements = match &requires {
+                Some(spec) => crate::node::placement::Requirements::parse(spec)?,
+                None => Default::default(),
+            };
+            check_placement_args(&scope, settings.nodes.enabled, host.as_deref(), &requirements)?;
             let (origin, origin_ref) = match &scope {
                 Scope::Operator => (origin.unwrap_or_else(|| "cli".into()), origin_ref),
                 Scope::Origin { origin: o, origin_ref: r } => {
@@ -219,6 +233,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     // choose where a worker runs or relax its posture.
                     workdir: None,
                     profile: tasks::WorkerProfile::Agentic,
+                    host_pin: host,
+                    requirements,
                 },
                 &scope,
             )
@@ -271,6 +287,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     t.created_at,
                     t.started_at.as_deref().unwrap_or("-"),
                     t.finished_at.as_deref().unwrap_or("-"));
+                if let Some(h) = &t.host {
+                    println!("runs on node {h}");
+                } else if let Some(h) = &t.host_pin {
+                    println!("pinned to node {h}");
+                }
                 if let Some(w) = &t.tmux_window {
                     println!("session window {w} in tmux session {}", settings.tasks.tmux_session);
                 }
@@ -330,6 +351,26 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     Ok(())
 }
 
+/// `--host` and `--requires` choose where a worker runs: the operator only
+/// (a chat session must not choose that), and only with nodes enabled.
+fn check_placement_args(
+    scope: &Scope,
+    nodes_enabled: bool,
+    host: Option<&str>,
+    requirements: &crate::node::placement::Requirements,
+) -> Result<()> {
+    if host.is_none() && requirements.is_empty() {
+        return Ok(());
+    }
+    if !matches!(scope, Scope::Operator) {
+        bail!("--host and --requires are for the operator; a chat session's task runs where Nucleus places it");
+    }
+    if !nodes_enabled {
+        bail!("--host and --requires need [nodes] enabled = true in nucleus.toml (ADR-047); every task runs on this machine");
+    }
+    Ok(())
+}
+
 fn line(t: &Task) -> String {
     let dur = duration(t).map(|d| format!(" · {d}")).unwrap_or_default();
     format!("{} {:<11} {}{}", t.short_id(), t.status, t.title, dur)
@@ -368,7 +409,24 @@ mod tests {
             kind: "general".into(),
             parent: None,
             links: vec![],
+            host: None,
+            requires: None,
         }
+    }
+
+    #[test]
+    fn placement_flags_are_for_the_operator_with_nodes_on() {
+        use crate::node::placement::Requirements;
+        let none = Requirements::default();
+        let req = Requirements::parse("os:linux").unwrap();
+        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
+        assert!(check_placement_args(&Scope::Operator, false, None, &none).is_ok());
+        assert!(check_placement_args(&chat, false, None, &none).is_ok());
+        assert!(check_placement_args(&Scope::Operator, false, Some("homelab"), &none).is_err());
+        assert!(check_placement_args(&Scope::Operator, false, None, &req).is_err());
+        assert!(check_placement_args(&chat, true, Some("homelab"), &none).is_err());
+        assert!(check_placement_args(&chat, true, None, &req).is_err());
+        assert!(check_placement_args(&Scope::Operator, true, Some("homelab"), &req).is_ok());
     }
 
     #[test]

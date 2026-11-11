@@ -1,7 +1,8 @@
 # ADR-047 — Multi-machine Nucleus: nodes, placement and vault sync
 
 Date: 2026-11-11
-Status: proposed (stage 1 done 2026-11-11)
+Status: proposed (stage 1 done 2026-11-11; stage 2 node daemon built 2026-11-11 behind
+`[nodes] enabled`, off by default — see [[ADR-047-implementation-notes]])
 
 **Relates to:**
 - [[ADR-011]] — the tailnet perimeter. Nodes talk only over the tailnet. The

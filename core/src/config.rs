@@ -31,6 +31,8 @@ pub struct Settings {
     pub tasks: TasksConfig,
     pub work: WorkConfig,
     pub ports: PortsConfig,
+    /// ADR-047 nodes; off by default.
+    pub nodes: NodesConfig,
 }
 
 /// Public-facing URLs for each tunnel-fronted service. All optional —
@@ -1497,6 +1499,159 @@ pub struct PortsConfig {
     pub nucleus_dashboard: u16,
 }
 
+/// Multi-machine nodes (ADR-047 stage 2). Off by default: with `enabled =
+/// false` no task is placed, every task runs on this machine as before, and
+/// `nucleus node serve` refuses to start. Machine names, tailnet addresses
+/// and keys identify the operator's setup, so they live only in the
+/// untracked `nucleus.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NodesConfig {
+    /// The switch. Off: single-machine behaviour, unchanged.
+    #[serde(default)]
+    pub enabled: bool,
+    /// This machine's node name (what tasks record as `host`, what a pin
+    /// names, and the caller name its signed requests carry).
+    #[serde(default = "default_node_name")]
+    pub name: String,
+    /// Where `nucleus node serve` listens: `<tailnet address>:<port>`. Only
+    /// a Tailscale address is accepted (100.64.0.0/10 or fd7a:115c:a1e0::/48).
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// Worker sessions this machine runs at once (daemon sessions, or local
+    /// tasks when the control plane places on itself).
+    #[serde(default = "default_node_max_sessions")]
+    pub max_sessions: u32,
+    /// Directories a remote task's working directory must be inside. Empty:
+    /// a remote task runs in this node's workspace root only.
+    #[serde(default)]
+    pub workdir_roots: Vec<String>,
+    /// Executables probed on PATH for the capability report. A missing one
+    /// is absent from the report.
+    #[serde(default = "default_node_toolchains")]
+    pub toolchains: Vec<String>,
+    /// Repositories this node holds; reported only when the path exists.
+    #[serde(default)]
+    pub repos: Vec<NodeRepo>,
+    /// Logins this node has (names only, declared by the operator).
+    #[serde(default)]
+    pub logins: Vec<String>,
+    /// Mac-only apps (`Mail`, …); reported only on macOS when
+    /// `/Applications/<name>.app` or `/System/Applications/<name>.app` exists.
+    #[serde(default)]
+    pub mac_apps: Vec<String>,
+    /// How the daemon and the client look up a tailnet peer: `localapi`
+    /// (tailscaled's LocalAPI socket) or `cli` (`tailscale whois --json`).
+    #[serde(default = "default_node_identity")]
+    pub identity: String,
+    #[serde(default = "default_tailscale_socket")]
+    pub tailscale_socket: String,
+    #[serde(default = "default_tailscale_bin")]
+    pub tailscale_bin: String,
+    /// The private Ed25519 key (PKCS#8) this machine signs node requests
+    /// with. `nucleus node keygen` writes it with mode 0600.
+    #[serde(default = "default_node_key_file")]
+    pub key_file: String,
+    /// A signed request older or newer than this is refused.
+    #[serde(default = "default_node_clock_skew")]
+    pub clock_skew_secs: u64,
+    /// A daemon session that no caller polled for this long is closed.
+    #[serde(default = "default_node_orphan_mins")]
+    pub orphan_after_mins: u64,
+    /// Who may call this machine's daemon.
+    #[serde(default)]
+    pub callers: Vec<NodeCaller>,
+    /// The nodes this machine places tasks on (the control plane's list).
+    #[serde(default)]
+    pub peers: Vec<NodePeer>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeRepo {
+    pub name: String,
+    pub path: String,
+}
+
+/// A caller the daemon accepts: both its tailnet identity and its key must
+/// match.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NodeCaller {
+    /// The caller's node name (the `name` in its own `[nodes]`).
+    pub name: String,
+    /// Its Tailscale node name (MagicDNS FQDN or the short machine name).
+    pub tailscale_node: String,
+    /// Optional Tailscale login the peer must belong to.
+    #[serde(default)]
+    pub tailscale_login: Option<String>,
+    /// Base64 Ed25519 public key (`nucleus node keygen` prints it).
+    pub public_key: String,
+}
+
+/// A node this machine sends work to.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NodePeer {
+    pub name: String,
+    /// `http://<tailnet address>:<port>`.
+    pub url: String,
+    /// The Tailscale node the URL's address must belong to; the client
+    /// checks it before every call.
+    pub tailscale_node: String,
+}
+
+fn default_node_name() -> String {
+    "local".into()
+}
+fn default_node_max_sessions() -> u32 {
+    4
+}
+fn default_node_toolchains() -> Vec<String> {
+    ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn default_node_identity() -> String {
+    "localapi".into()
+}
+fn default_tailscale_socket() -> String {
+    if cfg!(target_os = "macos") {
+        "/var/run/tailscaled.socket".into()
+    } else {
+        "/var/run/tailscale/tailscaled.sock".into()
+    }
+}
+fn default_tailscale_bin() -> String {
+    "tailscale".into()
+}
+fn default_node_key_file() -> String {
+    "~/.config/nucleus/node-key.pk8".into()
+}
+fn default_node_clock_skew() -> u64 {
+    60
+}
+fn default_node_orphan_mins() -> u64 {
+    15
+}
+
+impl Default for NodesConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every [nodes] field has a default")
+    }
+}
+
+impl NodesConfig {
+    pub fn peer(&self, name: &str) -> Option<&NodePeer> {
+        self.peers.iter().find(|p| p.name == name)
+    }
+
+    pub fn key_path(&self) -> PathBuf {
+        expand_home(&self.key_file)
+    }
+
+    pub fn workdir_root_paths(&self) -> Vec<PathBuf> {
+        self.workdir_roots.iter().map(|r| expand_home(r)).collect()
+    }
+}
+
 // Intermediate struct for what we read from nucleus.toml.
 #[derive(Debug, Deserialize)]
 struct TomlConfig {
@@ -1527,6 +1682,8 @@ struct TomlConfig {
     #[serde(default)]
     work: WorkConfig,
     ports: PortsConfig,
+    #[serde(default)]
+    nodes: NodesConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -1641,6 +1798,7 @@ impl Settings {
             tasks: toml.tasks,
             work: toml.work,
             ports: toml.ports,
+            nodes: toml.nodes,
         })
     }
 
@@ -1958,6 +2116,22 @@ mod work_rename_tests {
 #[cfg(test)]
 mod vault_config_tests {
     use super::*;
+
+    /// ADR-047: nodes are off unless enabled, in the example and by default.
+    #[test]
+    fn nodes_are_off_by_default() {
+        let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+        let nodes: NodesConfig = example["nodes"].clone().try_into().unwrap();
+        assert!(!nodes.enabled);
+        let d = NodesConfig::default();
+        assert!(!d.enabled && d.bind.is_none() && d.callers.is_empty() && d.peers.is_empty());
+        assert_eq!(nodes.toolchains, d.toolchains);
+        let on: NodesConfig = toml::from_str(
+            "enabled = true\nname = \"a\"\n[[peers]]\nname = \"b\"\nurl = \"http://100.64.0.2:7787\"\ntailscale_node = \"b\"\n",
+        )
+        .unwrap();
+        assert!(on.enabled && on.peer("b").is_some() && on.peer("c").is_none());
+    }
 
     /// The documented example and the code defaults must not drift.
     #[test]

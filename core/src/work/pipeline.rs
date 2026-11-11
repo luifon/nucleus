@@ -2225,6 +2225,10 @@ async fn start_task(
             links,
             workdir: Some(workdir.to_path_buf()),
             profile,
+            // The item's clone lives on this machine, so its tasks run here
+            // until clones move to the nodes (ADR-047 stage 2 notes).
+            host_pin: None,
+            requirements: Default::default(),
         },
         &Scope::Operator,
     )
