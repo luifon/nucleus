@@ -12,6 +12,16 @@
 #    loads, so a write list in the user file would reach every session,
 #    including the bots' narrow profiles. The global hooks and every other
 #    key stay.
+#    Then, unless nucleus.toml sets `[sandbox] user_fallback = false`, it
+#    merges the user-level fallback into the file (ADR-041 open question 6;
+#    `nucleus sandbox settings --user-fallback`): sandbox.enabled = true,
+#    failIfUnavailable = true, the interactive allowUnsandboxedCommands value
+#    and the denyWrite list every profile already has. No allowWrite. A
+#    session started without --settings (a deep link, the desktop app, an IDE
+#    extension, bash, an absolute path) then runs sandboxed to its working
+#    folder and the temp folder; every --settings (the bots, the `claude`
+#    function) is above the user file and keeps its own values. A missing
+#    settings file is created for it.
 # 2. Writes the output of `nucleus sandbox settings --profile interactive`
 #    to ~/.config/nucleus/sandbox/interactive.json (mode 0600). The `claude`
 #    function of tools/claude-wrapper.zsh passes that object as `--settings`
@@ -20,7 +30,8 @@
 #
 # Sessions that do not start through the zsh function (deep links, the
 # desktop app, IDE extensions, bash, an absolute path) do not get the
-# interactive settings; `nucleus sandbox doctor` lists them. Nucleus sessions
+# interactive settings, only the fallback; `nucleus sandbox doctor` lists
+# them. Nucleus sessions
 # pass their own profile's `--settings` (ADR-041 implementation notes,
 # "Launchers").
 #
@@ -39,7 +50,8 @@
 #   --workspace DIR   the Nucleus workspace (default $NUCLEUS_WORKSPACE_ROOT,
 #                     else the main checkout of this repository)
 #   --binary FILE     the nucleus binary (default <workspace>/target/release/nucleus)
-#   --uninstall       remove the interactive settings file and the owned keys.
+#   --uninstall       remove the interactive settings file and the owned keys
+#                     (the fallback included).
 #
 # Concurrent changes. The installer holds the lock shared by the Nucleus
 # settings installers (tools/lib/settings-lock.sh). Other programs (Claude
@@ -68,7 +80,7 @@ while [ $# -gt 0 ]; do
     --workspace) [ $# -ge 2 ] || die "--workspace needs a folder"; workspace="$2"; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
-    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,64p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -100,13 +112,31 @@ valid='
   and (.sandbox.filesystem.allowWrite | type == "array" and all(type == "string"))
   and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string"))'
 
+# The fallback: {} (off) or exactly these keys, the sandbox on,
+# failIfUnavailable on, a Boolean allowUnsandboxedCommands and a non-empty
+# denyWrite list, no allowWrite.
+valid_fallback='
+  . == {} or (
+    (keys == ["sandbox"])
+    and (.sandbox | keys == ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
+    and .sandbox.enabled == true and .sandbox.failIfUnavailable == true
+    and (.sandbox.allowUnsandboxedCommands | type == "boolean")
+    and (.sandbox.filesystem | keys == ["denyWrite"])
+    and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string")))'
+
 generated=""
+fallback="{}"
 if [ "$uninstall" -eq 0 ]; then
   generated="$("$binary" sandbox settings --profile interactive --workspace "$workspace")" \
     || die "\`nucleus sandbox settings --profile interactive\` failed; nothing changed"
   printf '%s' "$generated" | jq -e "$valid" >/dev/null 2>&1 \
     || die "the generated settings are not a complete interactive sandbox object; nothing changed"
   generated="$(printf '%s' "$generated" | jq -c .)"
+  fallback="$("$binary" sandbox settings --user-fallback --workspace "$workspace")" \
+    || die "\`nucleus sandbox settings --user-fallback\` failed; nothing changed"
+  printf '%s' "$fallback" | jq -e "$valid_fallback" >/dev/null 2>&1 \
+    || die "the generated user-level fallback is not a complete fallback object; nothing changed"
+  fallback="$(printf '%s' "$fallback" | jq -c .)"
 fi
 
 hops=0
@@ -127,8 +157,20 @@ settings_lock "$settings" || exit 1
 
 sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1; else sha256sum | cut -d' ' -f1; fi; }
 
-# 1. The user settings file: remove the owned keys.
-if [ -e "$settings" ]; then
+# 1. The user settings file: remove the owned keys, then merge the fallback.
+if [ ! -e "$settings" ] && [ "$fallback" != "{}" ]; then
+  tmp="$(mktemp "$(dirname "$settings")/.settings.sandbox-installer.XXXXXX")"
+  printf '%s' "$fallback" | jq . > "$tmp"
+  chmod 600 "$tmp"
+  rc=0
+  "$binary" sandbox replace-file --expect-absent "$tmp" "$settings" "$settings.sandbox-installer.bak" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp"
+    [ "$rc" -eq 3 ] && die "$settings appeared while the installer ran; not changed. Run it again."
+    die "creating $settings failed (exit $rc)"
+  fi
+  echo "settings: created $settings with the user-level fallback ($(printf '%s' "$fallback" | jq '.sandbox.filesystem.denyWrite | length') denyWrite entries)"
+elif [ -e "$settings" ]; then
   # One read: the content and its hash come from the same snapshot.
   snap="$(mktemp "${TMPDIR:-/tmp}/sandbox-installer.XXXXXX")"
   cat "$settings" > "$snap"
@@ -144,10 +186,14 @@ if [ -e "$settings" ]; then
           else . end)
       | if .sandbox == {} then del(.sandbox) else . end
     else . end'
-  updated="$(printf '%s' "$current" | jq "$strip")"
+  stripped="$(printf '%s' "$current" | jq "$strip")"
+  updated="$(printf '%s' "$stripped" | jq --argjson fb "$fallback" '. * $fb')"
   if [ "$(printf '%s' "$current" | jq -S .)" != "$(printf '%s' "$updated" | jq -S .)" ]; then
+    # Name every list entry removed (an entry the fallback puts back is not
+    # named).
     for list in allowWrite denyWrite; do
-      printf '%s' "$current" | jq -r --arg l "$list" '(.sandbox.filesystem[$l]? // []) | .[] | tostring' 2>/dev/null \
+      printf '%s' "$current" | jq -r --arg l "$list" --argjson fb "$fallback" \
+        '(.sandbox.filesystem[$l]? // []) - ($fb.sandbox.filesystem[$l]? // []) | .[] | tostring' 2>/dev/null \
         | while IFS= read -r e; do echo "removed from $settings: sandbox.filesystem.$list entry $e"; done
     done
     tmp="$(mktemp "$(dirname "$settings")/.settings.sandbox-installer.XXXXXX")"
@@ -160,9 +206,15 @@ if [ -e "$settings" ]; then
       [ "$rc" -eq 3 ] && die "$settings changed while the installer ran; not changed. Run it again."
       die "replacing $settings failed (exit $rc); not changed"
     fi
-    echo "settings: removed the sandbox keys from $settings (previous file: $settings.sandbox-installer.bak)"
-  else
+    if [ "$fallback" = "{}" ]; then
+      echo "settings: removed the sandbox keys from $settings (previous file: $settings.sandbox-installer.bak)"
+    else
+      echo "settings: wrote the user-level fallback into $settings (previous file: $settings.sandbox-installer.bak)"
+    fi
+  elif [ "$fallback" = "{}" ]; then
     echo "settings: $settings holds no sandbox key of the installer"
+  else
+    echo "settings: $settings already holds the user-level fallback"
   fi
 fi
 

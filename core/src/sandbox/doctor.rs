@@ -117,6 +117,8 @@ pub fn run(sys: &dyn System, sandbox: Option<&Sandbox>) -> Vec<Check> {
 fn launchers(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
     let Some(paths) = &s.paths else { return };
     let home = &paths.home;
+    let fallback = s.user_fallback_value();
+    let mut fallback_installed = false;
     for name in [".claude/settings.json", ".claude/settings.local.json"] {
         let file = home.join(name);
         let Some(text) = sys.read(&file) else { continue };
@@ -124,7 +126,9 @@ fn launchers(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
             out.push(check("user settings", Status::Warn, format!("{} is not valid JSON; not checked", file.display()), None));
             continue;
         };
-        user_settings(&file, &v, out);
+        // The fallback lives in settings.json only (the installer's file).
+        let expected = if name == ".claude/settings.json" { fallback.as_ref() } else { None };
+        fallback_installed |= user_settings(&file, &v, expected, out);
     }
     let interactive = home.join(super::INTERACTIVE_SETTINGS_FILE);
     let installed = match sys.read(&interactive) {
@@ -174,7 +178,32 @@ fn launchers(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
         )),
         (false, false) => out.push(check("claude function", Status::Info, format!("{} does not source tools/claude-wrapper.zsh", zshenv.display()), None)),
     }
-    if installed {
+    match (&fallback, fallback_installed) {
+        (Some(_), true) => out.push(check(
+            "user fallback",
+            Status::Ok,
+            "the user settings file turns the sandbox on for sessions started without --settings (working folder and temp folder writable, the common denyWrite)",
+            None,
+        )),
+        (Some(_), false) if installed => out.push(check(
+            "user fallback",
+            Status::Warn,
+            "[sandbox] user_fallback is on but the user settings file does not hold it: sessions started without --settings run unsandboxed",
+            Some("tools/sandbox/install-sandbox-settings.sh"),
+        )),
+        _ => {}
+    }
+    if installed && fallback_installed {
+        out.push(check(
+            "not covered",
+            Status::Info,
+            "sessions that do not start through the zsh `claude` function (`claude-cli://` deep links, the desktop app and IDE extensions, \
+             bash or sh, `command claude` or an absolute path) run with the user-level fallback: their working folder and the temp folder \
+             are writable, the common denyWrite applies, the network is confined, and a repository's own settings file can turn it off. \
+             Codex agents are not Claude Code",
+            None,
+        ));
+    } else if installed {
         out.push(check(
             "not covered",
             Status::Warn,
@@ -187,12 +216,44 @@ fn launchers(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
     }
 }
 
-/// Checks of one user-level settings file.
-fn user_settings(file: &Path, v: &serde_json::Value, out: &mut Vec<Check>) {
+/// Checks of one user-level settings file. `fallback` is the user-level
+/// fallback this file should hold (`settings.json` with `[sandbox]
+/// user_fallback` on). Returns whether the file holds it as rendered now.
+fn user_settings(file: &Path, v: &serde_json::Value, fallback: Option<&serde_json::Value>, out: &mut Vec<Check>) -> bool {
     let shown = file.display();
     let fs = v.pointer("/sandbox/filesystem");
-    let lists: Vec<&str> =
-        ["allowWrite", "denyWrite"].into_iter().filter(|k| fs.and_then(|f| f.get(*k)).is_some()).collect();
+    // The installer's keys of the file, in the fallback's form.
+    let owned = |v: &serde_json::Value| {
+        let sb = v.get("sandbox");
+        let mut o = serde_json::Map::new();
+        for k in ["enabled", "failIfUnavailable", "allowUnsandboxedCommands"] {
+            if let Some(x) = sb.and_then(|s| s.get(k)) {
+                o.insert(k.to_string(), x.clone());
+            }
+        }
+        if let Some(d) = sb.and_then(|s| s.pointer("/filesystem/denyWrite")) {
+            o.insert("filesystem".into(), serde_json::json!({ "denyWrite": d }));
+        }
+        serde_json::json!({ "sandbox": o })
+    };
+    let has_deny = fs.and_then(|f| f.get("denyWrite")).is_some();
+    let holds_fallback = fallback.is_some_and(|f| owned(v) == *f);
+    if let (Some(_), true, false) = (fallback, has_deny, holds_fallback) {
+        out.push(check(
+            "user settings",
+            Status::Warn,
+            format!("{shown} holds a user-level fallback that differs from what [sandbox] renders now"),
+            Some("tools/sandbox/install-sandbox-settings.sh"),
+        ));
+    }
+    // A denyWrite list is expected there only as the fallback's (it holds
+    // the list every profile has, so it widens nothing); an allowWrite list
+    // is never expected.
+    let lists: Vec<&str> = ["allowWrite", "denyWrite"]
+        .into_iter()
+        .filter(|k| fs.and_then(|f| f.get(*k)).is_some())
+        .filter(|k| !(*k == "denyWrite" && fallback.is_some()))
+        .collect();
     if !lists.is_empty() {
         out.push(check(
             "user settings",
@@ -240,6 +301,7 @@ fn user_settings(file: &Path, v: &serde_json::Value, out: &mut Vec<Check>) {
             None,
         ));
     }
+    holds_fallback
 }
 
 fn macos(sys: &dyn System, out: &mut Vec<Check>) {

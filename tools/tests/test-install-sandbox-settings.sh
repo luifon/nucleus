@@ -31,7 +31,11 @@ mkdir -p "$WS/memory"
 FAKE="$SCRATCH/fake-nucleus"
 GOOD='{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":true,"filesystem":{"allowWrite":["/v","~/.cargo"],"denyWrite":["/h/.claude/settings.json"]}}}'
 export GOOD
-# A stand-in `nucleus`: `sandbox settings` records its arguments and prints
+FB='{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":true,"filesystem":{"denyWrite":["/h/.claude/settings.json","/h/.config/nucleus"]}}}'
+export FB
+# A stand-in `nucleus`: `sandbox settings --user-fallback` prints
+# $FAKE_FALLBACK (default {}: the fallback off, as in the cases written
+# before it existed); `sandbox settings` records its arguments and prints
 # $FAKE_OUT (default $GOOD); `sandbox replace-file` runs the real binary,
 # after writing $RACE_EDIT into the target when it is set (an editor that
 # changed the file after the installer read it).
@@ -41,8 +45,9 @@ if [ "\$1 \$2" = "sandbox replace-file" ]; then
   if [ -n "\${RACE_EDIT:-}" ]; then printf '%s' "\$RACE_EDIT" > "\$6"; fi
   exec "$NUCLEUS_BIN" "\$@"
 fi
-echo "\$*" > "$SCRATCH/args"
 [ "\${FAKE_MODE:-}" = fail ] && exit 3
+case " \$* " in *" --user-fallback "*) fb="\${FAKE_FALLBACK:-}"; [ -n "\$fb" ] || fb='{}'; printf '%s\n' "\$fb"; exit 0 ;; esac
+echo "\$*" > "$SCRATCH/args"
 if [ -n "\${FAKE_OUT:-}" ]; then printf '%s\n' "\$FAKE_OUT"; exit 0; fi
 printf '%s\n' "\$GOOD"
 EOF
@@ -187,6 +192,57 @@ for other in tools/hooks/install-approvals-hook.sh tools/hooks/install-delete-gu
   grep -q 'settings_lock "\$settings"' "$REAL_REPO/$other" || fail "$other does not take the shared lock"
 done
 
+case_ "the fallback is merged into the user file; lists of an earlier install leave it"
+fresh
+cat > "$SETTINGS" <<'EOF'
+{"model": "x", "hooks": {"Stop": []},
+ "sandbox": {"enabled": false, "network": {"allowedDomains": ["example.com"]},
+             "filesystem": {"allowWrite": ["/hand/added"], "denyWrite": ["/old-deny", "/h/.config/nucleus"]}}}
+EOF
+chmod 600 "$SETTINGS"
+FAKE_FALLBACK="$FB" run
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+want='{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":true,"network":{"allowedDomains":["example.com"]},"filesystem":{"denyWrite":["/h/.claude/settings.json","/h/.config/nucleus"]}}'
+[ "$(jq -cS '.sandbox' "$SETTINGS")" = "$(printf '%s' "$want" | jq -cS .)" ] || fail "sandbox: $(jq -c '.sandbox' "$SETTINGS")"
+[ "$(jq -c '.hooks' "$SETTINGS")" = '{"Stop":[]}' ] || fail "hooks changed"
+echo "$OUT" | grep -q "allowWrite entry /hand/added" || fail "removed allowWrite entry not named: $OUT"
+echo "$OUT" | grep -q "denyWrite entry /old-deny" || fail "removed denyWrite entry not named: $OUT"
+if echo "$OUT" | grep -q "denyWrite entry /h/.config/nucleus"; then fail "an entry the fallback keeps was named as removed"; fi
+echo "$OUT" | grep -q "wrote the user-level fallback" || fail "output: $OUT"
+[ "$(mode_of "$SETTINGS")" = 600 ] || fail "mode $(mode_of "$SETTINGS")"
+before="$(sum "$SETTINGS")"
+FAKE_FALLBACK="$FB" run
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -q "already holds the user-level fallback" || fail "second run: $OUT"
+[ "$(sum "$SETTINGS")" = "$before" ] || fail "second run changed the file"
+
+case_ "the fallback creates a missing user file; uninstall removes it again"
+fresh
+FAKE_FALLBACK="$FB" run
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+[ "$(jq -cS . "$SETTINGS")" = "$(printf '%s' "$FB" | jq -cS .)" ] || fail "created: $(cat "$SETTINGS")"
+[ "$(mode_of "$SETTINGS")" = 600 ] || fail "mode $(mode_of "$SETTINGS")"
+run_uninstall
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+[ "$(jq -c . "$SETTINGS")" = '{}' ] || fail "left after uninstall: $(cat "$SETTINGS")"
+
+case_ "a fallback that is off, widened, weakened or incomplete is refused"
+fresh
+echo '{"model":"z"}' > "$SETTINGS"
+before="$(sum "$SETTINGS")"
+for out in 'not json' '{"sandbox":{"enabled":false}}' \
+  "$(printf '%s' "$FB" | jq -c '.sandbox.filesystem.allowWrite = ["/x"]')" \
+  "$(printf '%s' "$FB" | jq -c '.sandbox.failIfUnavailable = false')" \
+  "$(printf '%s' "$FB" | jq -c '.sandbox.filesystem.denyWrite = []')" \
+  "$(printf '%s' "$FB" | jq -c '.sandbox.excludedCommands = ["sh"]')" \
+  "$(printf '%s' "$FB" | jq -c '.permissions = {}')"; do
+  FAKE_FALLBACK="$out" run
+  [ "$RC" -ne 0 ] || fail "accepted: $out"
+  [ ! -e "$INTERACTIVE" ] || fail "interactive file written for $out"
+done
+echo "$OUT" | grep -q "not a complete fallback object" || fail "output: $OUT"
+[ "$(sum "$SETTINGS")" = "$before" ] || fail "file changed"
+
 case_ "a relative workspace is refused"
 OUT="$(HOME="$SCRATCH/home" "$INSTALL" --settings "$SETTINGS" --workspace rel --binary "$FAKE" 2>&1)"; RC=$?
 [ "$RC" -ne 0 ] || fail "exit 0"
@@ -212,7 +268,16 @@ jq -e --arg v "$SCRATCH/home/Vault" --arg m "$WS/memory" --arg t "$SCRATCH/home/
     and (.sandbox.filesystem.allowWrite | index("~/extra-target")) != null
     and (.sandbox.filesystem.denyWrite | index($m + "/approvals.db")) != null' "$INTERACTIVE" >/dev/null \
   || fail "settings: $(cat "$INTERACTIVE" 2>/dev/null)"
-[ ! -e "$SETTINGS" ] || fail "user file created"
+# The fallback is on by default: the user file is created with it, without
+# an allowWrite list, with the deny list every profile has.
+jq -e --arg m "$WS/memory" '.sandbox.enabled == true and .sandbox.failIfUnavailable == true
+    and (.sandbox.filesystem | has("allowWrite") | not)
+    and (.sandbox.filesystem.denyWrite | index($m + "/approvals.db")) != null' "$SETTINGS" >/dev/null \
+  || fail "user file: $(cat "$SETTINGS" 2>/dev/null)"
+printf '[sandbox]\nuser_fallback = false\n' >> "$WS/nucleus.toml"
+OUT="$(env -u NUCLEUS_WORKSPACE_ROOT HOME="$SCRATCH/home" "$INSTALL" --settings "$SETTINGS" --workspace "$WS" --binary "$NUCLEUS_BIN" 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+[ "$(jq -c . "$SETTINGS")" = '{}' ] || fail "user_fallback = false left: $(cat "$SETTINGS")"
 
 echo
 echo "$RUN cases, $FAILED failure(s)"

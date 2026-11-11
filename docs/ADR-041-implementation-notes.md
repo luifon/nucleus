@@ -679,7 +679,7 @@ session constructor picks one:
 | Write profile | Sessions | `allowWrite` | Extra `denyWrite` |
 |---|---|---|---|
 | `interactive` | the operator's sessions (`claude` function) | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, the build folders, the `npm_prefix` folders, `extra_write.interactive` | — |
-| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, `extra_write.agentic` | — |
+| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, `extra_write.agentic` | every entry of the workspace root except `memory/`, `.nucleus/` and `agentic_workspace_write` |
 | `utility` | `one_shot_utility` | `extra_write.utility` only | the Nucleus state trees |
 | `code` | `WorkerProfile::Code` (the issue pipeline's implementation worker, working folder = its clone) | the build folders, `extra_write.code` | the Nucleus state trees |
 | `no-bash` | `one_shot_no_tools`, `WorkerProfile::ReadOnly` | nothing (these sessions have no Bash) | the Nucleus state trees |
@@ -693,9 +693,10 @@ stop them writing vault notes, `.nucleus/` or `memory/` databases (review
 R2). A `denyWrite` entry takes precedence. The `code` worker's clone is under
 `[work] clones_dir` (`~/nucleus-work` by default), outside these trees; a
 `clones_dir` inside one of them makes the worker's own writes fail, which is
-visible, not a widening. The `agentic` profile keeps the working folder (the
-workspace) writable: its sessions write `memory/`, which is inside it, and a
-deny of the workspace would also deny `memory/`.
+visible, not a widening. The `agentic` profile cannot deny the working folder (the workspace): its
+sessions write `memory/`, which is inside it, and a deny of the workspace
+would also deny `memory/`. It denies the other entries of the workspace
+root instead (see "Agentic working-folder writes").
 
 The build folders are `toolchain_write` (`~/.cargo`, `~/.rustup`, `~/.npm`
 and sccache's cache: `~/Library/Caches/Mozilla.sccache` on macOS,
@@ -793,10 +794,8 @@ The `claude` function (ADR-032's wrapper, extended):
 Sessions the function does not reach run without the interactive sandbox.
 `nucleus sandbox doctor` reports this ("not covered", a warning) whenever the
 interactive file is installed, and reports a missing `~/.zshenv` line as a
-failure. A user-level `sandbox.enabled: true` (no lists) would sandbox those
-sessions to their working folder and the temp folder as a fallback; it is not
-installed by this change, because it also lacks the denies of this module and
-needs an operator decision.
+failure. Those sessions get the user-level fallback (open question 6,
+decided: see "User-level fallback" below).
 
 The doctor also checks, without changing anything:
 
@@ -897,6 +896,100 @@ The steps of stage 1, none of them run:
    entries into `[sandbox.extra_write] interactive`, and run the installer
    again (`doctor` warns while the file is out of date).
 
+### User-level fallback (open question 6, decided)
+
+Decision: the safer option, a fallback in the user settings file, on by
+default (`[sandbox] user_fallback = true`; `false` makes the installer
+remove it).
+
+`Sandbox::user_fallback_value` (`nucleus sandbox settings --user-fallback`,
+`{}` when off) renders:
+
+```json
+{"sandbox":{"enabled":true,"failIfUnavailable":true,
+  "allowUnsandboxedCommands":<interactive_allow_unsandboxed_commands>,
+  "filesystem":{"denyWrite":[<the deny list every profile has>]}}}
+```
+
+- No `allowWrite`: an array in the user file is merged into every session
+  and would widen the narrow profiles (review R1).
+- The `denyWrite` list is `deny_entries`, which every profile already has,
+  so merged into a session it denies nothing that session could write
+  (`q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none`
+  compares every profile's answers with and without it in the merge model).
+- The scalars are below every `--settings`: the bots (also `{"enabled":
+  false}` while the switch is off) and the `claude` function keep their own
+  values. `allowUnsandboxedCommands` follows the interactive value, so an
+  uncovered session behaves like an interactive one without the lists.
+- A session started without `--settings` then runs sandboxed: its working
+  folder and the temp folder are writable, the protected files are denied,
+  and the network is confined (Claude Code's default with the sandbox on).
+  Writes to `~/.cargo` or other build folders fail there; such work belongs
+  in a session started through the `claude` function.
+- Limits: a repository's own `.claude/settings.json` is above the user file
+  and can turn the fallback off for sessions in that repository; a deny
+  list rendered at install time goes out of date when the configuration
+  changes (only the uncovered sessions are affected; the doctor warns).
+
+The installer (`install-sandbox-settings.sh`) strips its owned keys as
+before and then merges the fallback (`. * $fallback`), refusing output that
+is not `{}` or exactly the form above (`allowWrite`, another key, an empty
+list or `failIfUnavailable: false` are refused and nothing changes). A
+missing user file is created for it (`replace-file --expect-absent`, mode
+0600). `--uninstall` removes it with the other owned keys. Removed list
+entries are named, except the ones the fallback puts back.
+
+The doctor: the fallback in `settings.json` as rendered now is `ok` ("user
+fallback"), a different one is a warning, a missing one is a warning when the
+interactive file is installed; an `allowWrite` list, a `denyWrite` list in
+`settings.local.json`, or any list with the fallback off still fail. With
+the fallback installed, "not covered" is information instead of a warning.
+
+Tests: `q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none`,
+`q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file`, and
+three installer cases (merge into an existing file with earlier lists, a
+created file and its uninstall, refused fallback outputs) plus the built
+binary case, which now checks the created user file and `user_fallback =
+false`.
+
+### Agentic working-folder writes (open question 7, decided)
+
+Decision: the safer option that keeps the working folder. An `agentic`
+session's working folder stays the workspace; its profile's `denyWrite` gets
+every entry of the workspace root except `memory/`, `.nucleus/`, the names
+in `[sandbox] agentic_workspace_write` (default empty) and an entry that
+holds an `allowWrite` path (`Sandbox::agentic_workspace_denies`). The
+workspace itself cannot be denied: the deny would also cover `memory/`.
+
+Moving those sessions to another working folder (the option the open
+question named) was not taken: Claude Code loads `CLAUDE.md`, the project
+skills and the project settings from the working folder, stores the
+transcripts under a project folder named after it (the session index, the
+skill-gap learner and the credential scan read the workspace's), and the
+skills and CLAUDE.md run `./target/release/nucleus` relative to it.
+
+- The workspace root is read at each render, which is each spawn
+  (`build_claude_args`, `nucleus sandbox settings` for WhatsApp). An entry
+  created after the spawn is not denied, and a new file can be created in
+  the root itself.
+- A root that cannot be read denies the whole workspace (and so `memory/`):
+  the session's writes fail where they would otherwise reach the source. A
+  workspace that does not exist adds nothing.
+- Denied now: the source folders, `target/` (the installed binary),
+  `generations/`, `.git`, `messaging/whatsapp/auth`, the root files. A
+  command that writes there (`git` with a write to `.git`, a build) fails in
+  an agentic session; `agentic_workspace_write` names entries to keep
+  writable.
+- The sandbox limits Bash commands only. The Edit and Write tools follow
+  permission rules, so this does not stop an agentic session's own Edit of
+  a source file.
+
+Tests: `q7_agentic_sessions_cannot_write_the_workspace_source` (deny list,
+merge-model answers for source, `target/`, `.git`, `memory/`, `.nucleus/`,
+a configured name, an `allowWrite` path inside the workspace, the vault,
+the root residual; other profiles unchanged; invalid names refused),
+`q7_an_unreadable_workspace_is_denied_whole`.
+
 ### Collect helper
 
 `nucleus sandbox collect [--days N] [--profile P] [--projects-dir D]
@@ -996,11 +1089,11 @@ Claude Code enforces them.
    with the vault. Not denied without an operator decision.
 5. The remote worker posture digest (ADR-047, `tasks::worker_posture`) does
    not include the sandbox profile or the switch.
-6. A user-level `sandbox.enabled: true` fallback for launchers the `claude`
-   function does not reach (see "Launchers").
-7. `agentic` sessions can write the whole workspace (their working folder),
-   source files included; narrowing that needs a working folder other than
-   the workspace for those sessions.
+6. Decided: the user-level fallback is installed (see "User-level
+   fallback").
+7. Decided: `agentic` sessions keep the workspace as their working folder
+   and their profile denies every workspace entry except `memory/`,
+   `.nucleus/` and configured names (see "Agentic working-folder writes").
 
 ### Verification done
 

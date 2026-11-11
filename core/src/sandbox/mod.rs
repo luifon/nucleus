@@ -18,9 +18,12 @@
 //!   [`INTERACTIVE_SETTINGS_FILE`], and the `claude` function of
 //!   `tools/claude-wrapper.zsh` passes that file's object at each start.
 //!
-//! The user settings file holds no write list. Claude Code merges array
-//! settings across every scope a session loads, so a list there would reach
-//! every session, the narrow bot profiles included.
+//! The user settings file holds no `allowWrite` list. Claude Code merges
+//! array settings across every scope a session loads, so a list there would
+//! reach every session, the narrow bot profiles included. It holds the
+//! user-level fallback ([`Sandbox::user_fallback_value`], `[sandbox]
+//! user_fallback`, on by default): the sandbox on, with the `denyWrite` list
+//! every profile has, for the sessions no launcher passes `--settings` to.
 //!
 //! No path of a particular machine is written here: every path comes from
 //! the configuration or the environment at run time.
@@ -140,6 +143,20 @@ pub struct SandboxConfig {
     pub extra_write: ExtraWrite,
     /// Extra `denyWrite` entries for every profile.
     pub extra_deny: Vec<String>,
+    /// The user-level fallback (ADR-041 open question 6): the installer
+    /// puts `sandbox.enabled: true`, `failIfUnavailable: true`, the
+    /// interactive `allowUnsandboxedCommands` value and the `denyWrite` list
+    /// every profile has into the user settings file, so a session that no
+    /// launcher gives `--settings` (a deep link, the desktop app, an IDE
+    /// extension, bash) runs sandboxed to its working folder and the temp
+    /// folder. On by default; `false` makes the installer remove it.
+    pub user_fallback: bool,
+    /// Top-level entries of the workspace the `agentic` profile may write
+    /// besides `memory/` and `.nucleus/` (ADR-041 open question 7). Every
+    /// other entry of the workspace root (the source folders, `target/`,
+    /// `.git`, `generations/`, …) is in that profile's `denyWrite`. Names
+    /// only (`news`), no path.
+    pub agentic_workspace_write: Vec<String>,
 }
 
 impl Default for SandboxConfig {
@@ -153,6 +170,8 @@ impl Default for SandboxConfig {
             npm_prefix: String::new(),
             extra_write: ExtraWrite::default(),
             extra_deny: Vec::new(),
+            user_fallback: true,
+            agentic_workspace_write: Vec::new(),
         }
     }
 }
@@ -400,6 +419,11 @@ impl Sandbox {
         for e in &c.extra_deny {
             check_syntax(e).with_context(|| format!("[sandbox] extra_deny: {e:?}"))?;
         }
+        for e in &c.agentic_workspace_write {
+            if e.is_empty() || e == "." || e == ".." || e.contains(['/', '\\', '*', '?', '[']) {
+                bail!("[sandbox] agentic_workspace_write: {e:?} must be the name of one entry of the workspace root, without a path or wildcard");
+            }
+        }
         Ok(())
     }
 
@@ -432,6 +456,9 @@ impl Sandbox {
         allow.extend(c.extra_write.for_profile(profile).iter().cloned());
         let mut deny = self.deny_entries(paths);
         deny.extend(Self::forbidden_trees(paths, profile).iter().map(|p| path_str(p)));
+        if profile == WriteProfile::Agentic {
+            deny.extend(self.agentic_workspace_denies(paths, &allow).iter().map(|p| path_str(p)));
+        }
         WriteLists { allow_write: dedup(allow), deny_write: dedup(deny) }
     }
 
@@ -468,6 +495,52 @@ impl Sandbox {
                 v
             }
         }
+    }
+
+    /// The entries of the workspace root an `agentic` session must not
+    /// write (ADR-041 open question 7). Claude Code makes the working folder
+    /// writable whatever the lists say, and an agentic session's working
+    /// folder is the workspace, so without these its Bash commands could
+    /// change the source, `target/` (the installed binary), `.git` or
+    /// `generations/`. The workspace itself cannot be denied: a deny takes
+    /// precedence and would also deny `memory/`. So every entry of the
+    /// workspace root is denied except `memory/`, `.nucleus/`, the names in
+    /// `agentic_workspace_write`, and an entry that holds an `allowWrite`
+    /// path. The root is read at each render (each spawn); an entry created
+    /// after the spawn is not denied, and a new file in the root itself can
+    /// be created. A workspace that cannot be read is denied whole, which
+    /// also denies `memory/`: the session's writes fail visibly instead of
+    /// reaching the source. A workspace that does not exist gives nothing.
+    fn agentic_workspace_denies(&self, paths: &Paths, allow: &[String]) -> Vec<PathBuf> {
+        let ws = &paths.workspace_root;
+        let mut keep: Vec<std::ffi::OsString> = vec!["memory".into(), crate::skills::PRIVATE_DIR.into()];
+        keep.extend(self.config.agentic_workspace_write.iter().map(std::ffi::OsString::from));
+        let allowed: Vec<PathBuf> = allow.iter().map(|e| expand_entry(e, &paths.home)).collect();
+        let entries = match std::fs::read_dir(ws) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => {
+                tracing::warn!(err = %e, workspace = %ws.display(), "sandbox: the workspace cannot be read; agentic sessions get it denied whole");
+                return vec![ws.clone()];
+            }
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return vec![ws.clone()];
+            };
+            let name = entry.file_name();
+            if keep.contains(&name) {
+                continue;
+            }
+            let p = ws.join(&name);
+            if allowed.iter().any(|a| a.starts_with(&p)) {
+                continue;
+            }
+            out.push(p);
+        }
+        out.sort();
+        out
     }
 
     /// The `denyWrite` list, the same for every profile: files whose change
@@ -545,6 +618,30 @@ impl Sandbox {
                 }
             }
         })
+    }
+
+    /// The user-level fallback the installer merges into the user settings
+    /// file (ADR-041 open question 6), or `None` when `[sandbox]
+    /// user_fallback` is false or there are no paths. It holds no
+    /// `allowWrite`: an array there is merged into every session, so it
+    /// would widen the narrow profiles (review R1). Its `denyWrite` is the
+    /// list every profile has already, so merged into a session it narrows
+    /// nothing that session could write. Its scalars are below every
+    /// `--settings`: Nucleus sessions and the `claude` function keep their
+    /// own values.
+    pub fn user_fallback_value(&self) -> Option<serde_json::Value> {
+        let paths = self.paths.as_ref()?;
+        if !self.config.user_fallback {
+            return None;
+        }
+        Some(serde_json::json!({
+            "sandbox": {
+                "enabled": true,
+                "failIfUnavailable": true,
+                "allowUnsandboxedCommands": self.config.interactive_allow_unsandboxed_commands,
+                "filesystem": { "denyWrite": dedup(self.deny_entries(paths)) },
+            }
+        }))
     }
 
     /// [`Self::settings_value`] as compact JSON, the `--settings` argument.
