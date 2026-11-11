@@ -42,14 +42,92 @@ pub struct Migration {
     pub step: Step,
 }
 
-/// Apply all unapplied migrations in order; returns how many ran.
+/// One database and the migration list this build applies to it. Every
+/// database migrated by this runner declares one `SCHEMA` constant next to
+/// its migrations; the `nucleus` binary lists them all (`nucleus
+/// schema-versions`), and an install compares that list with each
+/// database's `schema_migrations` ledger to decide which databases to
+/// snapshot first (ADR-043).
+pub struct Schema {
+    /// Path relative to the workspace root, e.g. `memory/tasks.db`.
+    pub db: &'static str,
+    pub migrations: &'static [Migration],
+}
+
+impl Schema {
+    pub fn versions(&self) -> Vec<i64> {
+        self.migrations.iter().map(|m| m.version).collect()
+    }
+}
+
+/// The ledger of Rust steps that started and have not been recorded as
+/// applied (ADR-043, review r3 H3). A `Rust` step commits its own changes
+/// before the runner records its version, so a crash or an error between
+/// the two leaves a changed database whose `schema_migrations` does not
+/// show it. The runner commits a row here before the step runs and removes
+/// it in the same transaction that records the version; a row left here is
+/// durable evidence that the step may have changed the database. A rollback
+/// never keeps such a database in place.
+pub const ATTEMPTS_TABLE: &str = "schema_migration_attempts";
+
+/// The registry of the running binary (`nucleus/src/schemas.rs`), when it
+/// installed one ([`install_registry`]).
+static REGISTRY: std::sync::OnceLock<&'static [&'static Schema]> = std::sync::OnceLock::new();
+
+/// Make `all` the only schemas [`migrate`] applies in this process (review
+/// r3 L1). The `nucleus` binary installs its registry at start, so a store
+/// whose schema is missing from the registry, or differs from the
+/// registered one, fails at its first open instead of running unprotected
+/// by the generations' snapshots. A second call is ignored.
+pub fn install_registry(all: &'static [&'static Schema]) {
+    let _ = REGISTRY.set(all);
+}
+
+/// Ok when `schema` is the registered schema of its database, or no
+/// registry is installed (tests of a single crate).
+pub fn check_registered(schema: &Schema) -> Result<()> {
+    match REGISTRY.get() {
+        Some(all) => check_in(all, schema),
+        None => Ok(()),
+    }
+}
+
+/// Ok when `schema` is the entry of `all` for its database, with the same
+/// versions and names.
+pub fn check_in(all: &[&Schema], schema: &Schema) -> Result<()> {
+    let Some(r) = all.iter().find(|r| r.db == schema.db) else {
+        return Err(anyhow!(
+            "{} is migrated but not registered in nucleus/src/schemas.rs, so no update snapshot would protect it (ADR-043)",
+            schema.db
+        ));
+    };
+    let same = r.migrations.len() == schema.migrations.len()
+        && r.migrations.iter().zip(schema.migrations).all(|(a, b)| a.version == b.version && a.name == b.name);
+    if !same {
+        return Err(anyhow!("the migrations of {} differ from the ones registered in nucleus/src/schemas.rs (ADR-043)", schema.db));
+    }
+    Ok(())
+}
+
+/// Apply every unapplied migration of `schema`; returns how many ran. The
+/// only entry point for a database of the workspace: the schema must be
+/// the registered one ([`check_registered`]).
+pub async fn migrate(pool: &SqlitePool, schema: &Schema) -> Result<usize> {
+    check_registered(schema)?;
+    migrate_steps(pool, schema.migrations).await
+}
+
+/// Apply all unapplied migrations in order; returns how many ran. Without
+/// the registry check: for tests that apply a prefix of a list, and for
+/// databases outside the workspace. A store of the workspace calls
+/// [`migrate`].
 ///
 /// Concurrency: two processes booting at once serialize on SQLite's write
 /// lock (`BEGIN IMMEDIATE` + the pool's 5s busy_timeout); the loser
 /// re-checks the ledger inside its transaction and skips. `Rust` steps
 /// race benignly (both may run; idempotency absorbs it; `INSERT OR
 /// IGNORE` records one row).
-pub async fn migrate(pool: &SqlitePool, migrations: &[Migration]) -> Result<usize> {
+pub async fn migrate_steps(pool: &SqlitePool, migrations: &[Migration]) -> Result<usize> {
     for w in migrations.windows(2) {
         if w[1].version <= w[0].version {
             return Err(anyhow!(
@@ -130,18 +208,56 @@ pub async fn migrate(pool: &SqlitePool, migrations: &[Migration]) -> Result<usiz
                 }
             }
             Step::Rust(f) => {
+                // Durable evidence before the step changes anything (review
+                // r3 H3); removed with the version row, in one transaction.
+                sqlx::query(&format!(
+                    "CREATE TABLE IF NOT EXISTS {ATTEMPTS_TABLE} (
+                        version    INTEGER PRIMARY KEY,
+                        name       TEXT NOT NULL,
+                        started_at TEXT NOT NULL
+                    )"
+                ))
+                .execute(pool)
+                .await
+                .with_context(|| format!("creating {ATTEMPTS_TABLE}"))?;
+                sqlx::query(&format!("INSERT OR REPLACE INTO {ATTEMPTS_TABLE} (version, name, started_at) VALUES (?1, ?2, ?3)"))
+                    .bind(m.version)
+                    .bind(m.name)
+                    .bind(chrono::Utc::now().to_rfc3339())
+                    .execute(pool)
+                    .await
+                    .with_context(|| format!("recording the start of migration v{} `{}`", m.version, m.name))?;
                 f(pool)
                     .await
                     .with_context(|| format!("migration v{} `{}`", m.version, m.name))?;
-                sqlx::query(
-                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                     VALUES (?1, ?2, ?3)",
-                )
-                .bind(m.version)
-                .bind(m.name)
-                .bind(chrono::Utc::now().to_rfc3339())
-                .execute(pool)
-                .await?;
+                let mut conn = pool.acquire().await?;
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+                let recorded = async {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+                         VALUES (?1, ?2, ?3)",
+                    )
+                    .bind(m.version)
+                    .bind(m.name)
+                    .bind(chrono::Utc::now().to_rfc3339())
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(&format!("DELETE FROM {ATTEMPTS_TABLE} WHERE version = ?1"))
+                        .bind(m.version)
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                match recorded {
+                    Ok(()) => {
+                        sqlx::query("COMMIT").execute(&mut *conn).await?;
+                    }
+                    Err(e) => {
+                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                        return Err(e);
+                    }
+                }
             }
         }
 
@@ -181,8 +297,8 @@ mod tests {
                 step: Step::Sql("ALTER TABLE t ADD COLUMN extra TEXT"),
             },
         ];
-        assert_eq!(migrate(&pool, &migrations).await.unwrap(), 2);
-        assert_eq!(migrate(&pool, &migrations).await.unwrap(), 0, "second run is a no-op");
+        assert_eq!(migrate_steps(&pool, &migrations).await.unwrap(), 2);
+        assert_eq!(migrate_steps(&pool, &migrations).await.unwrap(), 0, "second run is a no-op");
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
             .fetch_one(&pool)
             .await
@@ -202,8 +318,55 @@ mod tests {
         }
         let pool = mem_pool().await;
         let migrations = [Migration { version: 1, name: "rust-baseline", step: Step::Rust(step) }];
-        assert_eq!(migrate(&pool, &migrations).await.unwrap(), 1);
-        assert_eq!(migrate(&pool, &migrations).await.unwrap(), 0);
+        assert_eq!(migrate_steps(&pool, &migrations).await.unwrap(), 1);
+        assert_eq!(migrate_steps(&pool, &migrations).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn r3_h3_a_rust_step_leaves_durable_evidence_until_its_version_is_recorded() {
+        fn changes_then_fails(pool: &SqlitePool) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                sqlx::query("ALTER TABLE t DROP COLUMN v").execute(pool).await?;
+                anyhow::bail!("failed after its change committed")
+            })
+        }
+        fn changes(pool: &SqlitePool) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                sqlx::query("CREATE TABLE IF NOT EXISTS r (id INTEGER PRIMARY KEY)").execute(pool).await?;
+                Ok(())
+            })
+        }
+        let pool = mem_pool().await;
+        migrate_steps(&pool, &[v1_sql()]).await.unwrap();
+        let failing = [v1_sql(), Migration { version: 2, name: "rebuild", step: Step::Rust(changes_then_fails) }];
+        assert!(migrate_steps(&pool, &failing).await.is_err());
+        let ledger: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version").fetch_all(&pool).await.unwrap();
+        assert_eq!(ledger, vec![1], "the ledger does not show the committed change");
+        let attempts: Vec<i64> =
+            sqlx::query_scalar(&format!("SELECT version FROM {ATTEMPTS_TABLE}")).fetch_all(&pool).await.unwrap();
+        assert_eq!(attempts, vec![2], "the attempt row shows it");
+
+        let pool = mem_pool().await;
+        let ok = [v1_sql(), Migration { version: 2, name: "add", step: Step::Rust(changes) }];
+        migrate_steps(&pool, &ok).await.unwrap();
+        let left: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {ATTEMPTS_TABLE}")).fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 0, "recorded together with the version");
+    }
+
+    #[test]
+    fn r3_l1_the_registry_refuses_an_unregistered_or_different_schema() {
+        static A: [Migration; 1] = [Migration { version: 1, name: "a", step: Step::Sql("SELECT 1") }];
+        static A2: [Migration; 1] = [Migration { version: 1, name: "renamed", step: Step::Sql("SELECT 1") }];
+        static REG_A: Schema = Schema { db: "memory/a.db", migrations: &A };
+        static ALL: [&Schema; 1] = [&REG_A];
+        // The installed registry is process-wide; the check it runs is
+        // `check_in` (the `nucleus` binary's own registry is tested in
+        // nucleus/src/schemas.rs).
+        assert!(check_in(&ALL, &REG_A).is_ok());
+        let e = check_in(&ALL, &Schema { db: "memory/b.db", migrations: &A }).unwrap_err();
+        assert!(format!("{e}").contains("not registered"), "{e}");
+        let e = check_in(&ALL, &Schema { db: "memory/a.db", migrations: &A2 }).unwrap_err();
+        assert!(format!("{e}").contains("differ"), "{e}");
     }
 
     #[tokio::test]
@@ -214,7 +377,7 @@ mod tests {
             name: "broken",
             step: Step::Sql("CREATE TABLE good (id INTEGER); SYNTAX ERROR HERE"),
         }];
-        assert!(migrate(&pool, &migrations).await.is_err());
+        assert!(migrate_steps(&pool, &migrations).await.is_err());
         // The CREATE before the failure must have been rolled back.
         let exists: Option<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='good'",
@@ -238,6 +401,6 @@ mod tests {
             Migration { version: 2, name: "b", step: Step::Sql("SELECT 1") },
             Migration { version: 2, name: "dup", step: Step::Sql("SELECT 1") },
         ];
-        assert!(migrate(&pool, &migrations).await.is_err());
+        assert!(migrate_steps(&pool, &migrations).await.is_err());
     }
 }

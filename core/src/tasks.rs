@@ -515,49 +515,52 @@ const TASK_COLUMNS: &str = "id, kind, title, brief, origin, origin_ref, parent_i
     session_id, tmux_window, transcript_path, result, error, delivered_at, delivery_claimed_at, \
     delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile";
 
+/// Versioned migrations (ADR-020).
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration {
+        version: 1,
+        name: "baseline tasks ledger",
+        step: crate::migrate::Step::Sql(SCHEMA_V1),
+    },
+    crate::migrate::Migration {
+        version: 2,
+        name: "delivery claim, origin and session indexes",
+        step: crate::migrate::Step::Sql(SCHEMA_V2),
+    },
+    crate::migrate::Migration {
+        version: 3,
+        name: "run token, confirmed whatsapp delivery, discord outbox",
+        step: crate::migrate::Step::Sql(SCHEMA_V3),
+    },
+    crate::migrate::Migration {
+        version: 4,
+        name: "delivery given up, operator note",
+        step: crate::migrate::Step::Sql(SCHEMA_V4),
+    },
+    crate::migrate::Migration {
+        version: 5,
+        name: "worker directory and profile",
+        step: crate::migrate::Step::Sql(SCHEMA_V5),
+    },
+    crate::migrate::Migration {
+        version: 6,
+        name: "result digest by the chat session",
+        step: crate::migrate::Step::Sql(SCHEMA_V6),
+    },
+    crate::migrate::Migration {
+        version: 7,
+        name: "checked result notes",
+        step: crate::migrate::Step::Sql(SCHEMA_V7),
+    },
+];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: TASKS_DB_PATH, migrations: MIGRATIONS };
+
 /// Open (creating and migrating) tasks.db. Writers only.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(TASKS_DB_PATH)).await?;
-    crate::migrate::migrate(
-        &pool,
-        &[
-            crate::migrate::Migration {
-                version: 1,
-                name: "baseline tasks ledger",
-                step: crate::migrate::Step::Sql(SCHEMA_V1),
-            },
-            crate::migrate::Migration {
-                version: 2,
-                name: "delivery claim, origin and session indexes",
-                step: crate::migrate::Step::Sql(SCHEMA_V2),
-            },
-            crate::migrate::Migration {
-                version: 3,
-                name: "run token, confirmed whatsapp delivery, discord outbox",
-                step: crate::migrate::Step::Sql(SCHEMA_V3),
-            },
-            crate::migrate::Migration {
-                version: 4,
-                name: "delivery given up, operator note",
-                step: crate::migrate::Step::Sql(SCHEMA_V4),
-            },
-            crate::migrate::Migration {
-                version: 5,
-                name: "worker directory and profile",
-                step: crate::migrate::Step::Sql(SCHEMA_V5),
-            },
-            crate::migrate::Migration {
-                version: 6,
-                name: "result digest by the chat session",
-                step: crate::migrate::Step::Sql(SCHEMA_V6),
-            },
-            crate::migrate::Migration {
-                version: 7,
-                name: "checked result notes",
-                step: crate::migrate::Step::Sql(SCHEMA_V7),
-            },
-        ],
-    )
+    crate::migrate::migrate(&pool, &SCHEMA)
     .await
     .context("migrating tasks.db")?;
     Ok(pool)

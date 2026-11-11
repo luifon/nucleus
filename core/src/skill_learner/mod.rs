@@ -40,7 +40,7 @@ use std::path::Path;
 
 pub const DB_PATH: &str = "memory/skill_learner.db";
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
     version: 1,
     name: "adr038-skill-suggestions",
     step: crate::migrate::Step::Sql(
@@ -175,6 +175,9 @@ crate::migrate::Migration {
             ON candidate_evidence(candidate_id, session_id, from_pos, to_pos)",
     ),
 }];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 /// The v4 tables. Each is created under a temporary name, filled from the
 /// old table (same ids), and renamed over it.
@@ -316,7 +319,7 @@ async fn rebuild_v4_tx(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
@@ -339,7 +342,7 @@ pub async fn open_snapshot(workspace_root: &Path) -> Result<(tempfile::TempDir, 
         ro.close().await;
     }
     let pool = crate::db::open(&copy).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok((dir, pool))
 }
 

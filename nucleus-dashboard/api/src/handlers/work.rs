@@ -293,7 +293,7 @@ async fn detail(State(s): State<Arc<WorkState>>, Query(q): Query<DetailQ>) -> Re
     let question = if item.stage().is_terminal() {
         None
     } else {
-        pipeline::dashboard_question(&pool, item.id).await.map_err(WorkError::other)?.map(|c| WorkQuestion {
+        pipeline::dashboard_question(&pool, &s.workspace_root, item.id).await.map_err(WorkError::other)?.map(|c| WorkQuestion {
             id: c.id,
             decision: c.decision,
             plan_version: c.plan_version,

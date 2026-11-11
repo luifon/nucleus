@@ -10,6 +10,7 @@ members = [
     "chores/skill-gap-learner",
     "chores/vault-check",
     "chores/backup",
+    "chores/generations",
     "nucleus-dashboard/api",
     "nucleus",
     "tools/hooks/delete-guard",

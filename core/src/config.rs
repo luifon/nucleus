@@ -28,6 +28,8 @@ pub struct Settings {
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
     pub backup: BackupConfig,
+    /// Update generations and the check window (ADR-043).
+    pub generations: GenerationsConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
     pub approvals: ApprovalsConfig,
@@ -588,6 +590,253 @@ pub fn load_vault_search(workspace_root: &Path) -> Result<VaultSearchConfig> {
     };
     let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(partial.vault_search)
+}
+
+/// Update generations, snapshots and the check window (ADR-043). Every
+/// value is the same for every operator, so the table lives in
+/// `nucleus.toml`; all keys are optional.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationsConfig {
+    /// Where the generations and their database snapshots are kept: a path
+    /// relative to the workspace root, or absolute. It must be outside
+    /// `target/`, so neither the cleanup of `target/release/` by
+    /// `tools/build.sh` nor `cargo clean` removes it. Default `generations`.
+    #[serde(default = "default_generations_dir")]
+    pub dir: String,
+    /// Length of the check window that starts after every install, as
+    /// `<n>s`, `<n>m` or `<n>h`. Default `30m`.
+    #[serde(default = "default_check_window")]
+    pub check_window: String,
+    /// Time between two check rounds inside the window. Default `1m`.
+    #[serde(default = "default_check_interval")]
+    pub check_interval: String,
+    /// Longest time one check may run; a check that runs longer has
+    /// failed (a candidate that hangs). Default `2m`.
+    #[serde(default = "default_check_timeout")]
+    pub check_timeout: String,
+    /// The heartbeat's service checks (ADR-026) as a command run from the
+    /// workspace root; `{since}` is replaced by the window start in epoch
+    /// seconds. Empty: no service check. Default
+    /// `["tools/launchd/check.sh", "--since", "{since}"]`.
+    #[serde(default = "default_service_check")]
+    pub service_check: Vec<String>,
+    /// Where window alerts go: `whatsapp-dm` and/or `ntfy`. Every alert is
+    /// also appended to `<dir>/alerts.log`. Default `["whatsapp-dm"]`.
+    #[serde(default = "default_alert_channels")]
+    pub alert_channels: Vec<String>,
+    /// Check the code signature (`codesign --verify --strict` and the
+    /// signing authority of ADR-030) of a generation before it is moved
+    /// into `target/release/nucleus`. Default true.
+    #[serde(default = "default_true_generations")]
+    pub verify_signature: bool,
+    /// Restart the launchd jobs that keep a process of the binary running
+    /// after an install and after a rollback. Default true.
+    #[serde(default = "default_true_generations")]
+    pub restart_services: bool,
+    /// Largest database the self-test copies to rehearse the migrations a
+    /// build has not applied yet. A larger one is only read. Default 512 MiB.
+    #[serde(default = "default_rehearse_max_bytes")]
+    pub rehearse_max_bytes: u64,
+    /// Most installs one check window may chain (a failing build and the
+    /// fixes installed inside its window). Each keeps its binary and
+    /// snapshots until the window ends, so the chain is bounded; an install
+    /// beyond it is refused until the operator keeps the build or rolls it
+    /// back. Default 4.
+    #[serde(default = "default_chain_max_generations")]
+    pub chain_max_generations: usize,
+    /// Longest wait, at the start of a rollback that restores snapshots, for
+    /// the stopped launchd jobs to unload and for every other process that
+    /// has a database of the workspace open to exit (the writers lock,
+    /// `restore_gate`). A rollback that cannot get there changes nothing and
+    /// is tried again. Default `60s`.
+    #[serde(default = "default_writer_stop_timeout")]
+    pub writer_stop_timeout: String,
+}
+
+impl Default for GenerationsConfig {
+    fn default() -> Self {
+        Self {
+            dir: default_generations_dir(),
+            check_window: default_check_window(),
+            check_interval: default_check_interval(),
+            check_timeout: default_check_timeout(),
+            service_check: default_service_check(),
+            alert_channels: default_alert_channels(),
+            verify_signature: true,
+            restart_services: true,
+            rehearse_max_bytes: default_rehearse_max_bytes(),
+            chain_max_generations: default_chain_max_generations(),
+            writer_stop_timeout: default_writer_stop_timeout(),
+        }
+    }
+}
+
+/// The channels a window alert can use.
+pub const GENERATIONS_ALERT_CHANNELS: &[&str] = &["whatsapp-dm", "ntfy"];
+
+impl GenerationsConfig {
+    /// The generations directory as a physical path: `..` and `.` are
+    /// resolved, and every existing part has its symbolic links resolved
+    /// ([`physical_path`]), so two spellings of one directory compare equal.
+    pub fn dir_path(&self, workspace_root: &Path) -> PathBuf {
+        let p = expand_home(&self.dir);
+        physical_path(&if p.is_absolute() { p } else { workspace_root.join(p) })
+    }
+    pub fn window(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.check_window).context("[generations] check_window")
+    }
+    pub fn interval(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.check_interval).context("[generations] check_interval")
+    }
+    pub fn timeout(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.check_timeout).context("[generations] check_timeout")
+    }
+    pub fn writer_stop(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.writer_stop_timeout).context("[generations] writer_stop_timeout")
+    }
+    /// Every value parsed and checked, so a bad table fails at load.
+    pub fn validate(&self, workspace_root: &Path) -> Result<()> {
+        let window = self.window()?;
+        let interval = self.interval()?;
+        self.timeout()?;
+        self.writer_stop()?;
+        if interval > window {
+            bail!("[generations] check_interval ({}) is longer than check_window ({})", self.check_interval, self.check_window);
+        }
+        for c in &self.alert_channels {
+            if !GENERATIONS_ALERT_CHANNELS.contains(&c.as_str()) {
+                bail!("[generations] alert_channels: unknown channel {c:?} (known: {})", GENERATIONS_ALERT_CHANNELS.join(", "));
+            }
+        }
+        let dir = self.dir_path(workspace_root);
+        let target = physical_path(&workspace_root.join("target"));
+        if dir.starts_with(&target) {
+            bail!("[generations] dir {} is inside target/ ({}), which cargo and tools/build.sh clean", self.dir, dir.display());
+        }
+        if dir == physical_path(workspace_root) {
+            bail!("[generations] dir {} is the workspace root itself", self.dir);
+        }
+        if let Ok(n) = self.chain_max() {
+            if n < 2 {
+                bail!("[generations] chain_max_generations must be at least 2, got {n}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn chain_max(&self) -> Result<usize> {
+        Ok(self.chain_max_generations)
+    }
+}
+
+/// `path` with `.` and `..` resolved and every existing ancestor replaced by
+/// its canonical path (symbolic links resolved). Parts that do not exist yet
+/// are appended as written; a `..` after a missing part removes that part
+/// (a missing directory cannot be a symbolic link).
+pub fn physical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    let mut exists = true;
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::Prefix(_) => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if exists {
+                    match std::fs::canonicalize(&cur) {
+                        Ok(real) => cur = real,
+                        Err(_) => exists = false,
+                    }
+                }
+            }
+        }
+        if matches!(c, Component::ParentDir) && !exists {
+            // Back over a missing part: the rest may exist again.
+            exists = cur.exists();
+            if exists {
+                if let Ok(real) = std::fs::canonicalize(&cur) {
+                    cur = real;
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// `<n>s`, `<n>m` or `<n>h`, n > 0.
+pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
+    let t = text.trim();
+    let (num, unit) = t.split_at(t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len()));
+    let n: u64 = num.parse().with_context(|| format!("{text:?} is not <n>s, <n>m or <n>h"))?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => bail!("{text:?} is not <n>s, <n>m or <n>h"),
+    };
+    if secs == 0 {
+        bail!("{text:?} must be longer than zero");
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+fn default_generations_dir() -> String {
+    "generations".to_string()
+}
+fn default_writer_stop_timeout() -> String {
+    "60s".to_string()
+}
+fn default_check_window() -> String {
+    "30m".to_string()
+}
+fn default_check_interval() -> String {
+    "1m".to_string()
+}
+fn default_check_timeout() -> String {
+    "2m".to_string()
+}
+fn default_service_check() -> Vec<String> {
+    ["tools/launchd/check.sh", "--since", "{since}"].iter().map(|s| s.to_string()).collect()
+}
+fn default_alert_channels() -> Vec<String> {
+    vec!["whatsapp-dm".to_string()]
+}
+fn default_true_generations() -> bool {
+    true
+}
+fn default_chain_max_generations() -> usize {
+    4
+}
+fn default_rehearse_max_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+/// `[generations]` from `<workspace_root>/nucleus.toml`, read on its own:
+/// the install, the window supervisor and `nucleus rollback` need it
+/// without the rest of the settings (a window supervisor must work while
+/// the `.env` of a failed build is wrong). A missing file or table means
+/// the defaults; an invalid one is an error.
+pub fn load_generations(workspace_root: &Path) -> Result<GenerationsConfig> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        generations: Option<GenerationsConfig>,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let cfg = partial.generations.unwrap_or_default();
+    cfg.validate(workspace_root)?;
+    Ok(cfg)
 }
 
 fn default_vault_exclude() -> Vec<String> {
@@ -1721,6 +1970,8 @@ struct TomlConfig {
     #[serde(default)]
     backup: BackupConfig,
     #[serde(default)]
+    generations: GenerationsConfig,
+    #[serde(default)]
     tasks: TasksConfig,
     #[serde(default)]
     work: WorkConfig,
@@ -1835,6 +2086,8 @@ impl Settings {
             crate::approvals::seal::overlay(&mut a);
             a
         };
+        let generations = toml.generations;
+        generations.validate(&identity.workspace_root)?;
 
         Ok(Settings {
             identity,
@@ -1855,6 +2108,7 @@ impl Settings {
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,
             backup,
+            generations,
             tasks: toml.tasks,
             work: toml.work,
             approvals,
@@ -2360,5 +2614,57 @@ mod persona_tests {
         let (fm, rest) = split_frontmatter("just a body\n");
         assert!(fm.is_none());
         assert_eq!(rest, "just a body\n");
+    }
+}
+
+#[cfg(test)]
+mod generations_config_tests {
+    use super::*;
+
+    fn root_with(toml: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("nucleus.toml"), toml).unwrap();
+        t
+    }
+
+    #[test]
+    fn defaults_without_a_table() {
+        let t = root_with("");
+        let c = load_generations(t.path()).unwrap();
+        assert_eq!(c, GenerationsConfig::default());
+        assert_eq!(c.window().unwrap().as_secs(), 30 * 60);
+        assert_eq!(c.dir_path(t.path()), physical_path(t.path()).join("generations"));
+    }
+
+    #[test]
+    fn a_dir_that_reaches_target_through_a_symbolic_link_is_refused() {
+        // Review M2: a symbolic link alias of target/ passes a lexical check.
+        let t = root_with("[generations]\ndir = \"alias/kept\"");
+        std::fs::create_dir_all(t.path().join("target/release")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("target/release"), t.path().join("alias")).unwrap();
+        let e = load_generations(t.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("inside target/"), "{e:#}");
+        // `..` back out of a missing directory is resolved.
+        let p = physical_path(&t.path().join("missing/../target/x"));
+        assert!(p.starts_with(physical_path(&t.path().join("target"))), "{}", p.display());
+    }
+
+    #[test]
+    fn invalid_values_fail_at_load() {
+        for bad in [
+            "[generations]\ncheck_window = \"30\"",
+            "[generations]\ncheck_window = \"0m\"",
+            "[generations]\ncheck_window = \"1m\"\ncheck_interval = \"2m\"",
+            "[generations]\nalert_channels = [\"discord-home\"]",
+            "[generations]\ndir = \"target/generations\"",
+            "[generations]\ndir = \"scratch/../target/release/kept\"",
+            "[generations]\ndir = \"./target/../target/x\"",
+            "[generations]\nchain_max_generations = 1",
+            "[generations]\nunknown_key = 1",
+        ] {
+            assert!(load_generations(root_with(bad).path()).is_err(), "{bad}");
+        }
+        let ok = load_generations(root_with("[generations]\ncheck_window = \"45s\"\ncheck_interval = \"5s\"").path()).unwrap();
+        assert_eq!(ok.window().unwrap().as_secs(), 45);
     }
 }

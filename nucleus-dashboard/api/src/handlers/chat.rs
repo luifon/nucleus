@@ -187,7 +187,7 @@ async fn get_info(State(s): State<Arc<ChatState>>) -> Json<ChatInfo> {
 }
 
 /// Versioned migrations (ADR-020).
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
     version: 1,
     name: "baseline-obsidian-chat",
     step: nucleus_core::migrate::Step::Sql(
@@ -211,8 +211,11 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate:
     ),
 }];
 
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: "memory/chat.db", migrations: MIGRATIONS };
+
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
-    nucleus_core::migrate::migrate(pool, MIGRATIONS).await?;
+    nucleus_core::migrate::migrate(pool, &SCHEMA).await?;
     Ok(())
 }
 

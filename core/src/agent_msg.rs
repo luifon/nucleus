@@ -228,29 +228,33 @@ pub(crate) async fn wait_for_idle(target: &str, deadline: Duration) -> Result<()
     }
 }
 
+pub const AGENT_MESSAGES_DB_PATH: &str = "memory/agent_messages.db";
+
+/// Versioned migrations (ADR-020).
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+    version: 1,
+    name: "baseline agent_messages",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS agent_messages (\n\
+           id        INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+           at        TEXT    NOT NULL,\n\
+           sender    TEXT    NOT NULL,\n\
+           target    TEXT    NOT NULL,\n\
+           hop       INTEGER NOT NULL,\n\
+           preview   TEXT    NOT NULL,\n\
+           delivered INTEGER NOT NULL,\n\
+           error     TEXT\n\
+         );\n\
+         CREATE INDEX IF NOT EXISTS idx_agent_messages_at ON agent_messages(at DESC)",
+    ),
+}];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: AGENT_MESSAGES_DB_PATH, migrations: MIGRATIONS };
+
 async fn log_db(workspace_root: &Path) -> Result<SqlitePool> {
-    let pool = crate::db::open(&workspace_root.join("memory/agent_messages.db")).await?;
-    crate::migrate::migrate(
-        &pool,
-        &[crate::migrate::Migration {
-            version: 1,
-            name: "baseline agent_messages",
-            step: crate::migrate::Step::Sql(
-                "CREATE TABLE IF NOT EXISTS agent_messages (\n\
-                   id        INTEGER PRIMARY KEY AUTOINCREMENT,\n\
-                   at        TEXT    NOT NULL,\n\
-                   sender    TEXT    NOT NULL,\n\
-                   target    TEXT    NOT NULL,\n\
-                   hop       INTEGER NOT NULL,\n\
-                   preview   TEXT    NOT NULL,\n\
-                   delivered INTEGER NOT NULL,\n\
-                   error     TEXT\n\
-                 );\n\
-                 CREATE INDEX IF NOT EXISTS idx_agent_messages_at ON agent_messages(at DESC)",
-            ),
-        }],
-    )
-    .await?;
+    let pool = crate::db::open(&workspace_root.join(AGENT_MESSAGES_DB_PATH)).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 

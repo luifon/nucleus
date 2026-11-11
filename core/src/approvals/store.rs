@@ -88,16 +88,21 @@ ALTER TABLE rules ADD COLUMN automation TEXT;
 ALTER TABLE rules ADD COLUMN mac TEXT;
 ALTER TABLE requests ADD COLUMN prepush_at TEXT";
 
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration { version: 1, name: "approval requests", step: crate::migrate::Step::Sql(SCHEMA_V1) },
+    crate::migrate::Migration { version: 2, name: "row macs and automations", step: crate::migrate::Step::Sql(SCHEMA_V2) },
+];
+
+/// This database and its migrations (ADR-043). A restore of its snapshot
+/// brings back grants and requests as they were; the new authorization
+/// epoch the restore starts makes every one of them unusable
+/// ([`crate::authz_epoch`]).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: super::APPROVALS_DB_PATH, migrations: MIGRATIONS };
+
 /// Open (and migrate) approvals.db.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(super::APPROVALS_DB_PATH)).await?;
-    crate::migrate::migrate(
-        &pool,
-        &[
-            crate::migrate::Migration { version: 1, name: "approval requests", step: crate::migrate::Step::Sql(SCHEMA_V1) },
-            crate::migrate::Migration { version: 2, name: "row macs and automations", step: crate::migrate::Step::Sql(SCHEMA_V2) },
-        ],
-    )
+    crate::migrate::migrate(&pool, &SCHEMA)
     .await
     .context("migrating approvals.db")?;
     Ok(pool)

@@ -1911,6 +1911,46 @@ async fn no_to_a_confirmation_does_nothing() {
 }
 
 #[tokio::test]
+async fn a_confirmation_invalidated_by_a_snapshot_restore_does_nothing() {
+    // ADR-043 §4: a restore starts a new authorization epoch and closes every
+    // confirmation that was waiting; a later "yes" answers nothing.
+    let f = fixture().await;
+    accept_with_body(&f, 1, HIDDEN_BODY).await;
+    tick(&f).await;
+    inbound(&f, 1, "r1", "release").await;
+    tick(&f).await;
+    assert_eq!(confirmation_states(&f).await, ["pending"]);
+    assert_eq!(store::invalidate_open_confirmations(&f.ctx.db).await.unwrap(), 1);
+    inbound_dm(&f, "r2", "yes").await;
+    tick(&f).await;
+    assert_eq!(item1(&f).await.stage(), Stage::Held);
+    assert_eq!(confirmation_states(&f).await, ["invalidated"]);
+}
+
+#[tokio::test]
+async fn a_confirmation_asked_in_an_earlier_epoch_does_nothing_without_invalidation() {
+    // ADR-043 §4, review H4: a restore started a new epoch and stopped (a
+    // crash, a failed restore of another database) before it closed the open
+    // questions. The question it brought back is still `pending`, and a "yes"
+    // must not apply it.
+    let f = fixture().await;
+    accept_with_body(&f, 1, HIDDEN_BODY).await;
+    tick(&f).await;
+    inbound(&f, 1, "r1", "release").await;
+    tick(&f).await;
+    assert_eq!(confirmation_states(&f).await, ["pending"]);
+    crate::authz_epoch::bump(&f.ctx.ws, "restore interrupted before the invalidation").unwrap();
+    assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none(), "not open in the new epoch");
+    inbound_dm(&f, "r2", "yes").await;
+    tick(&f).await;
+    assert_eq!(item1(&f).await.stage(), Stage::Held, "the old answer released nothing");
+    // A claim of the old question in the new epoch is refused too (an answer
+    // that read it before the restore).
+    let id: i64 = sqlx::query_scalar("SELECT id FROM confirmations ORDER BY id LIMIT 1").fetch_one(&f.ctx.db).await.unwrap();
+    assert!(!store::claim_confirmation(&f.ctx.db, id, "r1", 1).await.unwrap());
+}
+
+#[tokio::test]
 async fn an_expired_confirmation_does_nothing() {
     let f = fixture().await;
     accept_with_body(&f, 1, HIDDEN_BODY).await;
@@ -3143,18 +3183,18 @@ async fn cancelling_typed_on_the_dashboard_asks_first_on_the_board() {
     assert_eq!(question, "Cancel item #1? Answer yes or no.");
     assert_eq!(item1(&f).await.stage(), Stage::Refinement);
     // The question is in the thread, open for this page, and not on WhatsApp.
-    let q = dashboard_question(&f.ctx.db, 1).await.unwrap().expect("an open question");
+    let q = dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().expect("an open question");
     assert_eq!((q.scope.as_str(), q.decision.as_str()), ("dashboard:1", "cancel"));
     assert!(thread_of(&f, "nucleus").await.iter().any(|(_, b)| b == &question));
     assert!(!outbound(&f).await.iter().any(|(_, b)| b.contains("Cancel item #1?")));
     // A WhatsApp "yes" does not answer the dashboard's question.
-    assert!(store::open_confirmation(&f.ctx.db, "dm", "", &crate::timestamp::now()).await.unwrap().is_none());
+    assert!(store::open_confirmation(&f.ctx.db, "dm", "", &crate::timestamp::now(), 0).await.unwrap().is_none());
 
     // No on the board: nothing is done.
     let r = dashboard_answer(&f.ctx, 1, q.id, false).await.unwrap();
     assert_eq!(r.outcome, Outcome::Declined { answer: "Nothing was done for item #1.".into() });
     assert_eq!(item1(&f).await.stage(), Stage::Refinement);
-    assert!(dashboard_question(&f.ctx.db, 1).await.unwrap().is_none());
+    assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none());
     // The same question cannot be answered twice.
     assert!(dashboard_answer(&f.ctx, 1, q.id, true).await.unwrap_err().downcast_ref::<Refusal>().is_some());
 
@@ -3170,7 +3210,7 @@ async fn cancelling_typed_on_the_dashboard_asks_first_on_the_board() {
     let f = fixture().await;
     with_plan_v2(&f).await;
     dashboard_message(&f.ctx, 1, "cancel it", ReplyKind::Text).await.unwrap();
-    let q = dashboard_question(&f.ctx.db, 1).await.unwrap().unwrap();
+    let q = dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().unwrap();
     let r = dashboard_answer(&f.ctx, 1, q.id, true).await.unwrap();
     assert_eq!(r.outcome, Outcome::Decided { item: 1, decision: Decision::Cancel });
     assert_eq!(r.item.stage(), Stage::Cancelled);
@@ -3246,7 +3286,7 @@ async fn a_canvas_answer_never_reaches_the_interpreter_whatever_its_key_says() {
     assert_eq!(f.interp.calls(), 0, "no interpreter ran");
     let it = item1(&f).await;
     assert_eq!((it.stage(), it.approved_version), (Stage::Refinement, None), "nothing was approved");
-    assert!(dashboard_question(&f.ctx.db, 1).await.unwrap().is_none());
+    assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none());
 }
 
 #[test]

@@ -1126,6 +1126,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "generations"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backup",
+ "chrono",
+ "clap",
+ "dotenvy",
+ "libc",
+ "nucleus-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1861,6 +1882,7 @@ dependencies = [
  "delete-guard",
  "discord",
  "distiller",
+ "generations",
  "gmail",
  "news-fetcher",
  "nucleus-core",
@@ -1869,6 +1891,7 @@ dependencies = [
  "serde_json",
  "skill-gap-learner",
  "sqlx",
+ "tempfile",
  "tokio",
  "vault-check",
 ]

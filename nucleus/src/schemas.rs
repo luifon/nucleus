@@ -1,0 +1,108 @@
+//! Every database the Rust services migrate, with its migration list
+//! (ADR-043). `nucleus schema-versions` prints it; an install compares it
+//! with each database's `schema_migrations` ledger to decide which
+//! databases to snapshot; `nucleus self-test` rehearses the pending
+//! migrations of each on a copy.
+//!
+//! A new database migrated by `nucleus_core::migrate` declares a `SCHEMA`
+//! constant next to its migrations, passes it to `migrate::migrate`, and is
+//! added here. `main` installs this list as the process's registry
+//! (`migrate::install_registry`), so a store whose schema is missing here,
+//! or differs from the entry here, fails at its first open (review r3 L1).
+//!
+//! `memory/whatsapp.db` is not here: the TypeScript WhatsApp bot owns its
+//! schema and is deployed outside the generations (ADR-043 §1, footnote 3).
+
+use nucleus_core::migrate::Schema;
+
+pub const ALL: &[&Schema] = &[
+    &nucleus_core::agent_msg::SCHEMA,
+    &nucleus_core::approvals::store::SCHEMA,
+    &nucleus_core::chore_state::SCHEMA,
+    &nucleus_core::session_index::SCHEMA,
+    &nucleus_core::skill_learner::SCHEMA,
+    &nucleus_core::tasks::SCHEMA,
+    &nucleus_core::usage::schema::SCHEMA,
+    &nucleus_core::vault::check::SCHEMA,
+    &nucleus_core::vault::index::SCHEMA,
+    &nucleus_core::work::store::SCHEMA,
+    &reminders::store::SCHEMA,
+    &discord::SCHEMA,
+    &gmail::SCHEMA,
+    &news_fetcher::store::SCHEMA,
+    &nucleus_dashboard::CHAT_SCHEMA,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review r3 L1: each registered schema is checked by what it does, not
+    /// by how its source is spelled. A fresh database migrated through the
+    /// production runner with the registered schema has exactly the
+    /// schema's versions in its ledger, and the registry refuses any other
+    /// schema for a database.
+    #[tokio::test]
+    async fn every_registered_schema_migrates_to_exactly_its_versions() {
+        let t = tempfile::tempdir().unwrap();
+        for s in ALL {
+            assert!(!s.migrations.is_empty(), "{} has no migrations", s.db);
+            nucleus_core::migrate::check_in(ALL, s).unwrap();
+            let path = t.path().join(s.db.replace('/', "_"));
+            let pool = nucleus_core::db::open(&path).await.unwrap();
+            let ran = nucleus_core::migrate::migrate_steps(&pool, s.migrations).await.unwrap();
+            assert_eq!(ran, s.migrations.len(), "{}", s.db);
+            let ledger: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version").fetch_all(&pool).await.unwrap();
+            assert_eq!(ledger, s.versions(), "{}: the ledger after a fresh migration", s.db);
+            let attempts: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM sqlite_master WHERE name = '{}'",
+                nucleus_core::migrate::ATTEMPTS_TABLE
+            ))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if attempts > 0 {
+                let open: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {}", nucleus_core::migrate::ATTEMPTS_TABLE))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(open, 0, "{}: a completed Rust step leaves no attempt row", s.db);
+            }
+            pool.close().await;
+        }
+        let mut dbs: Vec<&str> = ALL.iter().map(|s| s.db).collect();
+        dbs.sort_unstable();
+        dbs.dedup();
+        assert_eq!(dbs.len(), ALL.len(), "a database is listed twice");
+    }
+
+    /// The stores open their databases through the registered schema: the
+    /// production open functions, run against a temporary root with the
+    /// registry checked, leave each ledger at the registered versions.
+    #[tokio::test]
+    async fn the_production_stores_migrate_their_registered_schema() {
+        nucleus_core::migrate::install_registry(ALL);
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let opened = vec![
+            (nucleus_core::approvals::store::SCHEMA.db, nucleus_core::approvals::store::open(root).await.unwrap()),
+            (nucleus_core::tasks::SCHEMA.db, nucleus_core::tasks::open(root).await.unwrap()),
+            (nucleus_core::chore_state::SCHEMA.db, nucleus_core::chore_state::open(root).await.unwrap()),
+            (nucleus_core::session_index::SCHEMA.db, nucleus_core::session_index::open(root).await.unwrap()),
+            (nucleus_core::skill_learner::SCHEMA.db, nucleus_core::skill_learner::open(root).await.unwrap()),
+            (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
+            (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
+            (nucleus_core::work::store::SCHEMA.db, nucleus_core::work::store::open(root).await.unwrap()),
+            (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
+        ];
+        for (db, pool) in opened {
+            let s = ALL.iter().find(|s| s.db == db).unwrap_or_else(|| panic!("{db} is opened but not registered"));
+            let ledger: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version").fetch_all(&pool).await.unwrap();
+            assert_eq!(ledger, s.versions(), "{db}");
+            pool.close().await;
+        }
+    }
+}

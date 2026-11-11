@@ -134,7 +134,28 @@ for a in "$@"; do [ "$prev" = --target-dir ] && tdir="$a"; prev="$a"; done
 mkdir -p "$tdir/install-build/deps" "$tdir/release/deps" "$tdir/release/build" \
   "$tdir/release/.fingerprint" "$tdir/release/incremental"
 touch "$tdir/release/nucleus.d" "$tdir/release/.cargo-lock"
-echo "binary built at $$ $RANDOM" > "$tdir/install-build/deps/nucleus-0123"
+# The fake build is a script that answers `generations install` the way the
+# real one moves the build into place (ADR-043): copy to a temporary file in
+# target/release/, rename over target/release/nucleus.
+#   FAKE_GEN_INSTALL_EXIT=1   the install refuses the build
+cat > "$tdir/install-build/deps/nucleus-0123" <<SCRIPT
+#!/bin/sh
+# binary built at $$ $RANDOM
+if [ "\$1" = generations ] && [ "\$2" = install ]; then
+  echo "nucleus \$*" >> "\$FAKE_LOG/generations.log"
+  [ "\${FAKE_GEN_INSTALL_EXIT:-0}" = 0 ] || { echo "install refused" >&2; exit 1; }
+  bin=""; root=""; prev=""
+  for a in "\$@"; do
+    [ "\$prev" = --binary ] && bin="\$a"
+    [ "\$prev" = --root ] && root="\$a"
+    prev="\$a"
+  done
+  cp "\$bin" "\$root/target/release/.nucleus.gen.\$\$" && mv -f "\$root/target/release/.nucleus.gen.\$\$" "\$root/target/release/nucleus"
+  exit \$?
+fi
+exit 0
+SCRIPT
+chmod 755 "$tdir/install-build/deps/nucleus-0123"
 cp "$tdir/install-build/deps/nucleus-0123" "$tdir/install-build/nucleus"
 exit "${FAKE_CARGO_EXIT:-0}"
 EOF
@@ -211,6 +232,7 @@ run_script() {
     FAKE_CODESIGN_VERIFY_FAIL="${FAKE_CODESIGN_VERIFY_FAIL:-0}" \
     FAKE_SECURITY_NO_IDENTITY="${FAKE_SECURITY_NO_IDENTITY:-0}" \
     FAKE_CARGO_EXIT="${FAKE_CARGO_EXIT:-0}" \
+    FAKE_GEN_INSTALL_EXIT="${FAKE_GEN_INSTALL_EXIT:-0}" \
     bash "$script" "$@" 2>&1)"
   RC=$?
 }

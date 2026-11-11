@@ -1,12 +1,33 @@
 //! sqlx pool helpers. Each binary owns its own SQLite file under `nucleus/memory/`.
 
 use anyhow::Result;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
-use std::path::Path;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+/// Pool options that admit every connection through the restore gate
+/// (ADR-043 §4, `crate::restore_gate`): a new connection and every idle one
+/// handed out again check that no restore holds the database's root, so a
+/// process admitted before a restore stops writing when the gate closes.
+fn gated(path: &Path) -> Result<SqlitePoolOptions> {
+    crate::restore_gate::admit_db(path)?;
+    let Some(root) = crate::restore_gate::root_of_db(path) else { return Ok(SqlitePoolOptions::new()) };
+    let check = move |root: &PathBuf| crate::restore_gate::admit(root).map_err(|e| sqlx::Error::Protocol(format!("{e:#}")));
+    let (r1, r2) = (root.clone(), root);
+    Ok(SqlitePoolOptions::new()
+        .after_connect(move |_, _| {
+            let r = check(&r1);
+            Box::pin(async move { r })
+        })
+        .before_acquire(move |_, _| {
+            let r = check(&r2).map(|()| true);
+            Box::pin(async move { r })
+        }))
+}
+
 /// Open (or create) a SQLite DB at `path`. Parent dirs are created if needed.
-/// WAL mode + foreign keys on by default.
+/// WAL mode + foreign keys on by default. A database under `<root>/memory/`
+/// is opened only while no restore holds that root (ADR-043 §4).
 ///
 /// `busy_timeout`: several independent processes share files under
 /// `memory/` (reminders-tick writes into whatsapp.db's outbound_queue while
@@ -22,7 +43,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePool::connect_with(opts).await?;
+    let pool = gated(path)?.connect_with(opts).await?;
     Ok(pool)
 }
 
@@ -35,6 +56,6 @@ pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .read_only(true)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePool::connect_with(opts).await?;
+    let pool = gated(path)?.connect_with(opts).await?;
     Ok(pool)
 }

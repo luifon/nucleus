@@ -84,3 +84,6 @@ nucleus-dashboard/api/bindings/
 
 # Operator-private tree (ADR-032): private skills, loaded via --add-dir .nucleus
 /.nucleus
+
+# update generations and their database snapshots (ADR-043)
+/generations/

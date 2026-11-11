@@ -1782,7 +1782,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // A store at version 3, with rows.
         let pool = crate::db::open(&path).await.unwrap();
-        crate::migrate::migrate(&pool, &super::super::MIGRATIONS[..3]).await.unwrap();
+        crate::migrate::migrate_steps(&pool, &super::super::MIGRATIONS[..3]).await.unwrap();
         for (id, sup) in [(2, None), (1, Some(2))] {
             sqlx::query(
                 "INSERT INTO suggestions (id, kind, name, draft, rationale, origin, status, superseded_by, created_at, updated_at)

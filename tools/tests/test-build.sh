@@ -69,6 +69,28 @@ cmp -s "$SANDBOX/before" "$REPO/target/release/nucleus" || fail_test "binary cha
 assert_eq "$(find "$REPO/target/release" -name '.nucleus.new.*')" ""
 [ -d "$REPO/target/release/deps" ] || fail_test "cleanup ran after a failed install"
 
+test_case "the install goes through the new build's generations install (ADR-043)"
+setup_sandbox
+seed_installed
+stub_check
+run_script "$BUILD" --no-job-check
+assert_eq "$RC" 0
+assert_matches "$(log_of generations)" "^nucleus generations install --binary $REPO/target/release/\\.nucleus\\.new\\.[0-9]+ --root $REPO --built-at [0-9]+$"
+
+test_case "a refused install: exit non-zero, binary unchanged, no cleanup, no job check"
+setup_sandbox
+seed_installed
+stub_check
+add_job reminders-tick 60
+cp "$REPO/target/release/nucleus" "$SANDBOX/before"
+FAKE_GEN_INSTALL_EXIT=1 run_script "$BUILD"
+[ "$RC" -ne 0 ] || fail_test "exit code 0"
+assert_contains "$OUT" "the install of the new build failed"
+cmp -s "$SANDBOX/before" "$REPO/target/release/nucleus" || fail_test "binary changed"
+assert_eq "$(find "$REPO/target/release" -name '.nucleus.new.*')" ""
+[ -d "$REPO/target/release/deps" ] || fail_test "cleanup ran after a failed install"
+assert_eq "$(log_of check)" ""
+
 test_case "-p nucleus-core only builds: no install, no cleanup, no check"
 setup_sandbox
 seed_installed

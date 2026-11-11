@@ -14,6 +14,8 @@
 use anyhow::{Result, bail};
 use std::ffi::OsString;
 
+mod schemas;
+
 const USAGE: &str = "\
 nucleus — Nucleus services and operator tools
 
@@ -43,6 +45,13 @@ Operator tools:
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   actions <sub>         Nucleus's own actions from its stores (list|check)
 
+Updates (ADR-043):
+  generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
+  rollback              install the previous generation again
+  self-test             check this build without writing to the databases
+  schema-versions       the migration versions of every database, as JSON
+  --version             print the version
+
 Every command accepts --help.
 ";
 
@@ -62,6 +71,10 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // ADR-043 (review r3 L1): every store migrates only its registered
+    // schema, so a database missing from the registry fails at its first
+    // open instead of running without update snapshots.
+    nucleus_core::migrate::install_registry(schemas::ALL);
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
         print!("{USAGE}");
@@ -69,6 +82,17 @@ async fn main() -> Result<()> {
     }
     let cmd = argv.remove(1);
     let name = cmd.to_string_lossy().to_string();
+
+    // Read by the install and by every check round of the window (ADR-043):
+    // no tracing setup, no settings, no I/O.
+    if matches!(name.as_str(), "--version" | "-V" | "version") {
+        println!("nucleus {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    // ADR-043 §4: while a rollback restores database snapshots, no command
+    // that can write to them runs (the rollback and the checks still do).
+    nucleus_core::restore_gate::check(&name, &nucleus_core::restore_gate::roots_of_this_process())?;
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
@@ -83,7 +107,21 @@ async fn main() -> Result<()> {
     }
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills" | "approvals" | "actions") {
+    if matches!(
+        name.as_str(),
+        "tasks"
+            | "session-send"
+            | "session-search"
+            | "work"
+            | "events"
+            | "skills"
+            | "approvals"
+            | "actions"
+            | "generations"
+            | "rollback"
+            | "self-test"
+            | "schema-versions"
+    ) {
         nucleus_core::init_tracing_stderr();
     } else {
         nucleus_core::init_tracing();
@@ -121,6 +159,13 @@ async fn main() -> Result<()> {
         "events" => nucleus_core::cmd::events::run(sub).await,
         "approvals" => nucleus_core::cmd::approvals::run(sub).await,
         "actions" => nucleus_core::cmd::actions::run(sub).await,
+        "generations" => generations::run(sub).await,
+        "rollback" => generations::run_rollback(sub).await,
+        "self-test" => generations::run_self_test(sub, schemas::ALL).await,
+        "schema-versions" => {
+            no_args(&name, &sub, "print the migration versions of every database as JSON")?;
+            generations::print_schema_versions(schemas::ALL)
+        }
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())
