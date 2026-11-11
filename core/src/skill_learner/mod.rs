@@ -297,6 +297,33 @@ crate::migrate::Migration {
             UNIQUE (month, profile)
         )",
     ),
+},
+// ADR-042 review fixes: the work log as code-owned rows (the
+// `worklog.jsonl` file is a mirror for the `.nucleus` history, never read
+// back); the SHA-256 of every file code wrote or the operator approved, so
+// a reader can tell a file changed outside Nucleus; a generation per
+// automatic-mode target, so a mode change stops an attempt in flight.
+crate::migrate::Migration {
+    version: 9,
+    name: "adr042-review-fixes",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS work_log (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile    TEXT NOT NULL,
+            repo       TEXT NOT NULL,
+            key        TEXT NOT NULL,
+            entry      TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (profile, key)
+        );
+        CREATE TABLE IF NOT EXISTS trusted_files (
+            path        TEXT PRIMARY KEY,
+            sha256      TEXT NOT NULL,
+            recorded_by TEXT NOT NULL,
+            recorded_at TEXT NOT NULL
+        );
+        ALTER TABLE auto_targets ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+    ),
 }];
 
 /// The v4 tables. Each is created under a temporary name, filled from the

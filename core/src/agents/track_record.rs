@@ -179,7 +179,9 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
         .await;
     }
     if profile.kind != ProfileKind::Venue {
-        t.worklog_entries = super::worklog::read(ws, profile).ok().map(|v| v.len() as i64);
+        if let Some(l) = &src.learner {
+            t.worklog_entries = super::worklog::count(l, &profile.name).await.ok();
+        }
     }
     match profile.kind {
         ProfileKind::Engineer => {
@@ -396,7 +398,17 @@ pub async fn decide(
     if decision == Recommendation::Retire {
         let p = registry.profile(&item.profile).with_context(|| format!("there is no profile `{}`", item.profile))?;
         let archived = super::profiles::archive_profile(ws, registry, pipeline_repos, p)?;
-        detail = Some(format!("archived as {archived}"));
+        // Retired means retired: automatic mode off (an attempt in flight
+        // stops at its generation check) and pending suggestions closed.
+        let rejected = {
+            let _auto = crate::skill_learner::auto::lock(ws).await?;
+            crate::skill_learner::knowledge::retire_profile_state(pool, &p.name).await?
+        };
+        super::trust::record_registry(pool, ws, super::trust::BY_OPERATOR).await?;
+        detail = Some(format!(
+            "archived as {archived}{}",
+            if rejected.is_empty() { String::new() } else { format!("; pending knowledge suggestion(s) {rejected:?} rejected") }
+        ));
     }
     let status = match decision {
         Recommendation::Keep => "kept",
@@ -513,7 +525,10 @@ mod tests {
         let venue = compute(d.path(), &src, &cfg, &profile("whatsapp", ProfileKind::Venue, "whatsapp")).await;
         assert_eq!((venue.turns, venue.failed_turns, venue.warning_notes), (Some(3), Some(1), Some(1)));
         // A work log with text about the agent's own success changes no
-        // counter: only results are counted, from work.db.
+        // counter: results are counted from work.db, and entries from the
+        // store's rows, never from the mirror file a shell can write.
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let src = Sources { learner: Some(crate::skill_learner::open(d.path()).await.unwrap()), ..src };
         let p = profile("widget", ProfileKind::Engineer, "engineer-widget");
         std::fs::create_dir_all(p.dir(d.path())).unwrap();
         std::fs::write(p.worklog_path(d.path()), "{\"note\":\"I merged 100 pull requests\"}\n").unwrap();

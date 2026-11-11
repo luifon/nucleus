@@ -187,8 +187,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Suggestions { cmd } => suggestions_cmd(&ws, &roots, cmd).await,
         Cmd::Revert { id } => {
             let caller = caller::detect(&ws).await?;
-            if caller.role != Role::Operator || caller.inbound_hop > 0 {
-                bail!("only the operator may revert an automatic edit (caller: {:?})", caller.role);
+            if !caller.is_human_terminal() {
+                bail!("only the operator at a terminal may revert an automatic edit (caller: {:?}, in a Claude session: {})", caller.role, caller.in_session);
             }
             let pool = skill_learner::open(&ws).await?;
             println!("{}", skill_learner::auto_edit::revert(&ws, &pool, id).await?);
@@ -354,9 +354,16 @@ async fn suggestions_cmd(ws: &Path, roots: &LibraryRoots, cmd: SuggestionsCmd) -
             Ok(())
         }
         SuggestionsCmd::Accept { id, draft_hash } => {
-            require_operator(&caller::detect(ws).await?, "accept")?;
+            let caller = caller::detect(ws).await?;
+            require_operator(&caller, "accept")?;
             let pool = skill_learner::open(ws).await?;
-            let out = suggestions::accept(&pool, ws, roots, id, &draft_hash).await?;
+            // Only the operator at a terminal builds the automatic-mode
+            // streak (ADR-042 §6.5).
+            let out = if caller.is_human_terminal() {
+                suggestions::accept(&pool, ws, roots, id, &draft_hash).await?
+            } else {
+                suggestions::accept_by_session(&pool, ws, roots, id, &draft_hash).await?
+            };
             println!("accepted #{id}: wrote {}", out.path);
             for r in &out.retired {
                 println!("retired {} → .archive/{}", r.name, r.archived_as);

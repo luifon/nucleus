@@ -742,17 +742,36 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
 
     // ADR-042 §6: pending suggestions of targets in automatic mode, after
     // the second review and the code checks; then the digest of the edits.
+    // The reviewer is chosen by code: the Codex binary the operator
+    // recorded (`nucleus agents trust reviewer`). An unrecorded or changed
+    // binary stops the automatic edits for this run; suggestions wait.
     use nucleus_core::skill_learner::auto_edit;
-    let codex = auto_edit::CodexReviewer {
-        bin: settings.agents.codex_bin.clone(),
-        timeout: Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
-    };
-    let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
-    let roots = skills::LibraryRoots::for_workspace(workspace_root);
-    let reviewers = auto_edit::Reviewers { primary: &codex, fallback: &claude };
-    for line in auto_edit::process_pending(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, &reviewers).await {
-        tracing::info!("learn: {line}");
-        run.lines.push(line);
+    let codex = auto_edit::CodexReviewer::trusted(
+        &pool,
+        &settings.agents.codex_bin,
+        Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
+    )
+    .await;
+    match codex {
+        Ok(codex) => {
+            let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
+            let roots = skills::LibraryRoots::for_workspace(workspace_root);
+            let reviewers = auto_edit::Reviewers::new(&codex, &claude);
+            for line in auto_edit::process_pending(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, &reviewers).await {
+                tracing::info!("learn: {line}");
+                run.lines.push(line);
+            }
+        }
+        Err(e) => {
+            // Only worth a line when some target is in automatic mode.
+            let any_on = nucleus_core::skill_learner::auto::targets(&pool, settings.agents.auto_after_accepts)
+                .await
+                .map(|t| t.iter().any(|t| t.on))
+                .unwrap_or(false);
+            if any_on {
+                run.lines.push(format!("automatic edits did not run: {e:#}"));
+            }
+        }
     }
     if settings.skill_learner.notify {
         let sent = async {

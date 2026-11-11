@@ -2,9 +2,14 @@
 //! knowledge reviews, automatic mode, the track record.
 //!
 //! Who may do what is decided from the process tree (`crate::caller`):
-//! accept, reject, edit, automatic mode and reverts are the operator's; a
-//! session may file a knowledge suggestion only for the profile it runs as
-//! (ADR-042 §6.6), the operator for any profile.
+//! accept, reject, edit, turning automatic mode on, reverts, retirements and
+//! approving a changed file are the operator's at a terminal
+//! ([`Caller::is_human_terminal`]). A Claude session, also one the operator
+//! started, is a model that may have read outside text: it may file a
+//! knowledge suggestion, only for the profile it runs as (a Nucleus session)
+//! or for the engineer of the checkout it runs in (a session the operator
+//! started), and never decide one (ADR-042 §6.6). The operator at a
+//! terminal files for any profile.
 //!
 //! Examples:
 //!   nucleus agents list
@@ -140,6 +145,18 @@ pub(super) fn require_operator(caller: &Caller, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The operator at a terminal, with no Claude session in the process tree.
+pub(super) fn require_human(caller: &Caller, what: &str) -> Result<()> {
+    require_operator(caller, what)?;
+    if !caller.is_human_terminal() {
+        bail!(
+            "only the operator at a terminal may {what}: a Claude session (also one the operator started) may file \
+             suggestions but not decide them. Run the command in a terminal"
+        );
+    }
+    Ok(())
+}
+
 /// The agent label the caller runs as: a worker's task's label, else the
 /// label its session started with.
 pub(super) async fn caller_label(ws: &Path, caller: &Caller) -> Result<Option<String>> {
@@ -152,11 +169,22 @@ pub(super) async fn caller_label(ws: &Path, caller: &Caller) -> Result<Option<St
     Ok(caller.agent.clone())
 }
 
-/// ADR-042 §6.6: the operator files for any profile; a session only for
-/// the profile it runs as.
-pub fn may_file_for(caller_role: &Role, caller_label: Option<&str>, profile: &Profile) -> std::result::Result<(), String> {
-    match caller_role {
-        Role::Operator => Ok(()),
+/// ADR-042 §6.6: the operator at a terminal files for any profile; a
+/// Nucleus session only for the profile it runs as; a session the operator
+/// started only for the engineer of the checkout it runs in
+/// (`cwd_engineer`, resolved by code from the session's directory).
+pub fn may_file_for(caller: &Caller, caller_label: Option<&str>, cwd_engineer: Option<&str>, profile: &Profile) -> std::result::Result<(), String> {
+    if caller.inbound_hop > 0 {
+        return Err("this turn is reacting to an agent message; file from a turn of your own".into());
+    }
+    match &caller.role {
+        Role::Operator if caller.is_human_terminal() => Ok(()),
+        Role::Operator if cwd_engineer == Some(profile.name.as_str()) => Ok(()),
+        Role::Operator => Err(format!(
+            "a session the operator started may file only for the engineer of the repository it runs in ({}); the target is `{}`",
+            cwd_engineer.unwrap_or("none here"),
+            profile.name
+        )),
         Role::Unknown(why) => Err(format!("cannot tell who is calling ({why})")),
         Role::Detached => Err("a detached process may not file a knowledge suggestion".into()),
         _ if caller_label == Some(profile.agent_label.as_str()) => Ok(()),
@@ -256,7 +284,7 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
             Ok(())
         }
         KnowledgeCmd::Accept { id, draft_hash } => {
-            require_operator(&caller::detect(&e.ws).await?, "accept a knowledge suggestion")?;
+            require_human(&caller::detect(&e.ws).await?, "accept a knowledge suggestion")?;
             let s = knowledge::get(&pool, id).await?.with_context(|| format!("there is no knowledge suggestion #{id}"))?;
             let p = profile(e, &s.profile)?;
             let a = knowledge::accept(&pool, &e.ws, limit, p, id, &draft_hash, knowledge::DecidedBy::Operator).await?;
@@ -264,13 +292,13 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
             Ok(())
         }
         KnowledgeCmd::Reject { id, reason } => {
-            require_operator(&caller::detect(&e.ws).await?, "reject a knowledge suggestion")?;
+            require_human(&caller::detect(&e.ws).await?, "reject a knowledge suggestion")?;
             knowledge::reject(&pool, id, reason.as_deref()).await?;
             println!("rejected #{id}");
             Ok(())
         }
         KnowledgeCmd::Edit { id, file } => {
-            require_operator(&caller::detect(&e.ws).await?, "edit a knowledge suggestion")?;
+            require_human(&caller::detect(&e.ws).await?, "edit a knowledge suggestion")?;
             let s = knowledge::get(&pool, id).await?.with_context(|| format!("there is no knowledge suggestion #{id}"))?;
             let p = profile(e, &s.profile)?;
             knowledge::edit(&pool, &e.ws, limit, p, id, &read_text(&file)?).await?;
@@ -281,10 +309,21 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
             let caller = caller::detect(&e.ws).await?;
             let p = profile(e, &name)?;
             let label = caller_label(&e.ws, &caller).await?;
-            may_file_for(&caller.role, label.as_deref(), p).map_err(anyhow::Error::msg)?;
+            let cwd_engineer = match std::env::current_dir() {
+                Ok(dir) if caller.role == Role::Operator && !caller.is_human_terminal() => {
+                    let keys = crate::agents::repo_key::resolve(&dir).await.unwrap_or_default();
+                    crate::agents::profiles::engineer_for_keys(&e.registry.profiles, &keys).map(|p| p.name.clone())
+                }
+                _ => None,
+            };
+            may_file_for(&caller, label.as_deref(), cwd_engineer.as_deref(), p).map_err(anyhow::Error::msg)?;
             let (live, _) = knowledge::live(&e.ws, p)?;
             let kind = if live.trim().is_empty() { KnowledgeKind::First } else { KnowledgeKind::Change };
-            let origin = if caller.role == Role::Operator { KnowledgeOrigin::Manual } else { KnowledgeOrigin::Session };
+            // Only the operator at a terminal files as himself; a session's
+            // filing is a session's, with its transcript as the evidence that
+            // code verifies before an automatic edit.
+            let human = caller.is_human_terminal();
+            let origin = if human { KnowledgeOrigin::Manual } else { KnowledgeOrigin::Session };
             let id = knowledge::create(
                 &pool,
                 &e.ws,
@@ -298,7 +337,7 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
                     origin,
                     expected_base: Some(base.trim().to_lowercase()),
                     evidence: vec![NewKnowledgeEvidence {
-                        source: if caller.role == Role::Operator { KnowledgeSource::Manual } else { KnowledgeSource::Transcript },
+                        source: if human { KnowledgeSource::Manual } else { KnowledgeSource::Transcript },
                         reference: caller.session_id.clone(),
                         note: String::new(),
                         quotes,
@@ -332,15 +371,38 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn caller(role: Role, in_session: bool) -> Caller {
+        Caller { role, agent: None, session_id: None, inbound_hop: 0, in_session }
+    }
+
     #[test]
     fn a_session_files_only_for_its_own_profile() {
         let p = crate::agents::worklog::tests_support::engineer("widget");
-        assert!(may_file_for(&Role::Operator, None, &p).is_ok());
-        let worker = Role::Worker { task_id: Some("t".into()) };
-        assert!(may_file_for(&worker, Some("engineer-widget"), &p).is_ok());
-        assert!(may_file_for(&worker, Some("engineer-other"), &p).is_err());
-        assert!(may_file_for(&worker, None, &p).is_err());
-        assert!(may_file_for(&Role::Session { kind: "x".into() }, Some("whatsapp"), &p).is_err());
-        assert!(may_file_for(&Role::Detached, Some("engineer-widget"), &p).is_err());
+        assert!(may_file_for(&caller(Role::Operator, false), None, None, &p).is_ok());
+        let worker = caller(Role::Worker { task_id: Some("t".into()) }, true);
+        assert!(may_file_for(&worker, Some("engineer-widget"), None, &p).is_ok());
+        assert!(may_file_for(&worker, Some("engineer-other"), None, &p).is_err());
+        assert!(may_file_for(&worker, None, None, &p).is_err());
+        assert!(may_file_for(&caller(Role::Session { kind: "x".into() }, true), Some("whatsapp"), None, &p).is_err());
+        assert!(may_file_for(&caller(Role::Detached, false), Some("engineer-widget"), None, &p).is_err());
+    }
+
+    /// Review H1: a Claude session the operator started (role Operator,
+    /// a claude ancestor) may not decide suggestions or change automatic
+    /// mode, and files only for the engineer of the checkout it runs in.
+    #[test]
+    fn a_session_the_operator_started_cannot_decide_and_files_only_for_its_checkout() {
+        let p = crate::agents::worklog::tests_support::engineer("widget");
+        let op_session = caller(Role::Operator, true);
+        for what in ["accept a knowledge suggestion", "edit a knowledge suggestion", "turn automatic mode on", "retire a profile"] {
+            let e = require_human(&op_session, what).unwrap_err();
+            assert!(e.to_string().contains("at a terminal"), "{e}");
+        }
+        assert!(require_human(&caller(Role::Operator, false), "accept").is_ok());
+        assert!(may_file_for(&op_session, None, Some("widget"), &p).is_ok());
+        assert!(may_file_for(&op_session, None, Some("gadget"), &p).is_err(), "another repository's engineer");
+        assert!(may_file_for(&op_session, None, None, &p).is_err(), "outside any engineer's checkout");
+        let reacting = Caller { inbound_hop: 1, ..caller(Role::Operator, false) };
+        assert!(may_file_for(&reacting, None, None, &p).is_err());
     }
 }

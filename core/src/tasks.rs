@@ -350,6 +350,13 @@ pub struct TaskAgent {
     pub context: String,
 }
 
+/// The system prompt of a task's worker session: the worker rules, the
+/// profile's rules, and the agent profile's context (ADR-042) when the task
+/// runs as one.
+pub fn worker_system_prompt(profile: WorkerProfile, agent_context: Option<&str>) -> String {
+    format!("{WORKER_PROMPT}{}{}", profile.prompt(), agent_context.map(|c| format!("\n\n{c}")).unwrap_or_default())
+}
+
 /// Longest agent context a task carries. The knowledge file's own limit
 /// (`[agents] knowledge_max_chars`) is lower; this bounds the column.
 pub const MAX_AGENT_CONTEXT_CHARS: usize = 64_000;
@@ -589,8 +596,14 @@ fn validate(t: &mut NewTask) -> Result<()> {
         bail!("a task needs a brief");
     }
     if let Some(a) = &t.agent {
-        if !crate::agents::profiles::valid_name(&a.label) {
-            bail!("the agent label {:?} is not lowercase kebab-case", a.label);
+        // A label is a profile name with its kind prefix (`engineer-`), so
+        // it has its own limit: a valid name always gives a valid label.
+        if !crate::agents::profiles::valid_label(&a.label) {
+            bail!(
+                "the agent label {:?} is not lowercase kebab-case of at most {} characters",
+                a.label,
+                crate::agents::profiles::MAX_LABEL_CHARS
+            );
         }
         if a.context.chars().count() > MAX_AGENT_CONTEXT_CHARS {
             bail!("the agent context is longer than {MAX_AGENT_CONTEXT_CHARS} characters");
@@ -1324,11 +1337,7 @@ async fn drive_session(
         denied.extend(crate::agents::profiles::worker_denied_paths(workspace_root));
     }
     let profile = SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!(
-            "{WORKER_PROMPT}{}{}",
-            worker_profile.prompt(),
-            agent_context.as_deref().map(|c| format!("\n\n{c}")).unwrap_or_default()
-        ))
+        .system_prompt(worker_system_prompt(worker_profile, agent_context.as_deref()))
         .window_name(format!("task-{}", task.short_id()))
         .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
         .env(crate::caller::ENV_TASK_WORKER, task.id.clone())
@@ -2238,6 +2247,19 @@ mod tests {
             profile: WorkerProfile::Agentic,
             agent: None,
         }
+    }
+
+    /// Review M4: the label of an engineer with the longest valid name
+    /// (`engineer-` + 40 characters = 49) is accepted by task validation.
+    #[test]
+    fn the_longest_engineer_label_is_a_valid_task_label() {
+        let mut t = new_task("t");
+        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(40)), context: String::new() });
+        validate(&mut t).unwrap();
+        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(crate::agents::profiles::MAX_NAME_CHARS)), context: String::new() });
+        validate(&mut t).unwrap();
+        t.agent = Some(TaskAgent { label: "Not Kebab".into(), context: String::new() });
+        assert!(validate(&mut t).is_err());
     }
 
     /// Another contact on the DM allowlist (not the operator).

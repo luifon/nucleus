@@ -1200,6 +1200,23 @@ pub async fn accept(
     accept_locked(pool, workspace_root, roots, id, draft_hash, &library).await
 }
 
+/// [`accept`] by a Claude session the operator started (ADR-038 lets it
+/// accept): the same checks and write, but it does not count toward the
+/// streak that proposes automatic mode (ADR-042 §6.5). Only the operator's
+/// own decisions at a terminal or on the dashboard count; a session that
+/// read outside text must not build the proposal by accepting its own
+/// suggestions.
+pub async fn accept_by_session(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    id: i64,
+    draft_hash: &str,
+) -> Result<AcceptOutcome> {
+    let library = super::library_lock(workspace_root, std::time::Duration::from_secs(10)).await?;
+    accept_inner(pool, workspace_root, roots, id, draft_hash, &library).await
+}
+
 /// [`accept`] for a caller that already holds the library write lock, to
 /// keep it past the write (the dashboard holds it through its `.nucleus`
 /// commit, so the commit holds no other writer's change).

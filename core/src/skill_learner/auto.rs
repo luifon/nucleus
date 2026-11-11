@@ -5,12 +5,63 @@
 //! edit adds one to the streak; a reject, or an accept of an edited draft,
 //! sets it to zero. Automatic mode is *proposed* once the streak reaches
 //! `[agents] auto_after_accepts` (default 5) while the mode is off; only the
-//! operator turns it on. A revert of an automatic edit turns it off and
-//! sets the streak to zero.
+//! operator turns it on, from a terminal. A revert of an automatic edit
+//! turns it off and sets the streak to zero.
+//!
+//! Every mode change adds one to the target's `generation`. An automatic
+//! edit reads the generation before its second review and checks it again,
+//! with the mode and the daily limit, under [`lock`] right before it
+//! writes; turning the mode off, a revert and a retirement take the same
+//! lock. So an edit whose review was running when the operator turned the
+//! mode off is not written.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::path::Path;
+
+/// A held lock of the automatic edits (released on drop).
+pub struct AutoLock {
+    _file: std::fs::File,
+}
+
+/// Take the lock of the automatic edits (`memory/auto-edits.lock`). Not
+/// reentrant: a holder must not take it again.
+pub async fn lock(workspace_root: &Path) -> Result<AutoLock> {
+    let path = workspace_root.join("memory").join("auto-edits.lock");
+    tokio::task::spawn_blocking(move || {
+        use std::os::fd::AsRawFd;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        for _ in 0..600 {
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(AutoLock { _file: file });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        bail!("another process holds the automatic-edit lock")
+    })
+    .await?
+}
+
+/// The mode and generation of a target: (on, generation).
+pub async fn mode_and_generation(pool: &SqlitePool, kind: TargetKind, name: &str) -> Result<(bool, i64)> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT mode, generation FROM auto_targets WHERE target_kind = ?1 AND name = ?2")
+            .bind(kind.as_str())
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(m, g)| (m == "on", g)).unwrap_or((false, 0)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
@@ -112,9 +163,11 @@ pub async fn targets(pool: &SqlitePool, threshold: u32) -> Result<Vec<AutoTarget
         .collect())
 }
 
-/// Turn automatic mode on or off (the operator only; the caller checks).
-/// Turning it on requires the proposal (the streak reached the threshold).
-pub async fn set_mode(pool: &SqlitePool, kind: TargetKind, name: &str, on: bool, threshold: u32) -> Result<()> {
+/// Turn automatic mode on or off (the operator only; the caller checks),
+/// under [`lock`]. Turning it on requires the proposal (the streak reached
+/// the threshold). Either change adds one to the generation.
+pub async fn set_mode(pool: &SqlitePool, workspace_root: &Path, kind: TargetKind, name: &str, on: bool, threshold: u32) -> Result<()> {
+    let _lock = lock(workspace_root).await?;
     let t = target(pool, kind, name, threshold).await?;
     if on && !t.on && !t.proposed {
         bail!(
@@ -124,8 +177,9 @@ pub async fn set_mode(pool: &SqlitePool, kind: TargetKind, name: &str, on: bool,
         );
     }
     sqlx::query(
-        "INSERT INTO auto_targets (target_kind, name, mode, streak, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(target_kind, name) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+        "INSERT INTO auto_targets (target_kind, name, mode, streak, updated_at, generation) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT(target_kind, name) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at,
+                                                      generation = generation + 1",
     )
     .bind(kind.as_str())
     .bind(name)
@@ -137,11 +191,13 @@ pub async fn set_mode(pool: &SqlitePool, kind: TargetKind, name: &str, on: bool,
     Ok(())
 }
 
-/// A revert: automatic mode off, streak zero.
+/// A revert: automatic mode off, streak zero, a new generation. The caller
+/// holds [`lock`].
 pub async fn turn_off_after_revert(pool: &SqlitePool, kind: TargetKind, name: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO auto_targets (target_kind, name, mode, streak, updated_at) VALUES (?1, ?2, 'off', 0, ?3)
-         ON CONFLICT(target_kind, name) DO UPDATE SET mode = 'off', streak = 0, updated_at = excluded.updated_at",
+        "INSERT INTO auto_targets (target_kind, name, mode, streak, updated_at, generation) VALUES (?1, ?2, 'off', 0, ?3, 1)
+         ON CONFLICT(target_kind, name) DO UPDATE SET mode = 'off', streak = 0, updated_at = excluded.updated_at,
+                                                      generation = generation + 1",
     )
     .bind(kind.as_str())
     .bind(name)
@@ -165,7 +221,7 @@ mod tests {
             record_decision(&pool, k, "s", true, false).await.unwrap();
         }
         assert!(!target(&pool, k, "s", 5).await.unwrap().proposed);
-        assert!(set_mode(&pool, k, "s", true, 5).await.is_err());
+        assert!(set_mode(&pool, d.path(), k, "s", true, 5).await.is_err());
         record_decision(&pool, k, "s", true, false).await.unwrap();
         assert!(target(&pool, k, "s", 5).await.unwrap().proposed);
         // An edited accept or a reject starts the count again.
@@ -174,7 +230,7 @@ mod tests {
         for _ in 0..5 {
             record_decision(&pool, k, "s", true, false).await.unwrap();
         }
-        set_mode(&pool, k, "s", true, 5).await.unwrap();
+        set_mode(&pool, d.path(), k, "s", true, 5).await.unwrap();
         assert!(target(&pool, k, "s", 5).await.unwrap().on);
         turn_off_after_revert(&pool, k, "s").await.unwrap();
         let t = target(&pool, k, "s", 5).await.unwrap();

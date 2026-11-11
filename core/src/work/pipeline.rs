@@ -2207,7 +2207,7 @@ async fn start_task(
     if ev.source == "github" {
         links.push(("issue".to_string(), ev.external_id.clone()));
     }
-    let agent = engineer_agent(ctx, item)?;
+    let agent = engineer_agent(ctx, item).await?;
     let task = tasks::create(
         &ctx.tasks_db,
         NewTask {
@@ -2266,12 +2266,18 @@ fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profile
 
 /// The agent a stage task runs as: the engineer of the item's repository,
 /// with its knowledge appended to the worker's system prompt (ADR-042
-/// §3.6). Every pipeline repository has an engineer; an error (a broken
-/// private registry, an unreadable knowledge file) fails the step.
-fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
+/// §3.6), inside a data fence. Every pipeline repository has an engineer
+/// (a retired one's repository runs without). An error (a broken private
+/// registry, a knowledge file changed outside Nucleus, a directory of
+/// another repository) fails the step: knowledge that code cannot vouch
+/// for never reaches a worker.
+async fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
     let Some(p) = item_engineer(ctx, item)? else { return Ok(None) };
-    let knowledge = crate::agents::profiles::read_knowledge(&ctx.ws, &p.name)?;
-    let context = crate::agents::profiles::knowledge_context(&p, &knowledge).unwrap_or_default();
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let k = crate::agents::trust::trusted_knowledge(&ctx.ws, Some(&pool), &p).await;
+    pool.close().await;
+    let k = k?;
+    let context = crate::agents::profiles::knowledge_context(&p, &k.text, k.recorded_by.as_deref()).unwrap_or_default();
     Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
 }
 
@@ -2326,8 +2332,10 @@ async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
         classification: item.classification.clone(),
         review_comments: comments,
     };
-    let ws = ctx.ws.clone();
-    tokio::task::spawn_blocking(move || crate::agents::worklog::append(&ws, &profile, entry)).await??;
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let appended = crate::agents::worklog::append(&pool, &ctx.ws, &profile, entry).await;
+    pool.close().await;
+    appended?;
     store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
     Ok(())
 }

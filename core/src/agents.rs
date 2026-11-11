@@ -21,6 +21,8 @@ pub mod refs;
 pub mod repo_key;
 pub mod session_hook;
 pub mod track_record;
+pub mod trust;
+pub mod evidence;
 pub mod worklog;
 
 use anyhow::{Context, Result};

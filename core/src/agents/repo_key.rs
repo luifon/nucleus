@@ -46,7 +46,11 @@ pub fn parse_github_url(url: &str) -> Option<String> {
         path.to_string()
     };
     let path = rest.trim_start_matches('/').trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    // `.git` in any letter case (a char boundary: the suffix is ASCII).
+    let path = match path.len().checked_sub(4).and_then(|i| path.get(i..).map(|s| (i, s))) {
+        Some((i, s)) if i > 0 && s.eq_ignore_ascii_case(".git") => &path[..i],
+        _ => path,
+    };
     let mut parts = path.split('/');
     let (owner, name) = (parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -58,8 +62,10 @@ pub fn parse_github_url(url: &str) -> Option<String> {
 }
 
 fn is_github_host(host: &str) -> bool {
+    // `ssh.github.com` is GitHub's SSH endpoint on port 443: the same
+    // repository, so the same key.
     let h = host.to_ascii_lowercase();
-    h == "github.com" || h == "www.github.com"
+    h == "github.com" || h == "www.github.com" || h == "ssh.github.com"
 }
 
 /// A root commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
@@ -141,6 +147,8 @@ mod tests {
             format!("ssh://{u}github.com/acme/widget.git"),
             format!("ssh://{u}github.com:22/acme/widget"),
             "git://github.com/acme/widget".to_string(),
+            format!("ssh://{u}ssh.github.com:443/acme/widget.git"),
+            "  HTTPS://GITHUB.COM/ACME/WIDGET.GIT  ".to_string(),
         ] {
             assert_eq!(parse_github_url(&url).as_deref(), Some("acme/widget"), "{url}");
         }

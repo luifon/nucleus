@@ -9,7 +9,7 @@
 //!   nucleus engineers install-hook --settings <file> [--hooks-dir <dir>]
 
 use crate::agents::{Registry, pipeline_repos, profiles, repo_key};
-use crate::caller::{self, Role};
+use crate::caller;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -120,8 +120,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Add { repo, name, output, checkout } => {
             let caller = caller::detect(&ws).await?;
-            if caller.role != Role::Operator || caller.inbound_hop > 0 {
-                bail!("only the operator may add an engineer (caller: {:?})", caller.role);
+            if !caller.is_human_terminal() {
+                bail!("only the operator at a terminal may add an engineer (caller: {:?}, in a Claude session: {})", caller.role, caller.in_session);
             }
             let checkout_path = match &checkout {
                 Some(d) => Some(d.canonicalize().with_context(|| format!("{} is not a directory", d.display()))?.to_string_lossy().into_owned()),
@@ -153,6 +153,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     checkout: checkout_path,
                 },
             )?;
+            let pool = crate::skill_learner::open(&ws).await?;
+            crate::agents::trust::record_registry(&pool, &ws, crate::agents::trust::BY_OPERATOR).await?;
             println!("added engineer `{}` (agent label {})", p.name, p.agent_label);
             Ok(())
         }
@@ -181,8 +183,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::InstallHook { settings: file, hooks_dir, bin } => {
             let caller = caller::detect(&ws).await?;
-            if caller.role != Role::Operator || caller.inbound_hop > 0 {
-                bail!("only the operator may install the hook (caller: {:?})", caller.role);
+            if !caller.is_human_terminal() {
+                bail!("only the operator at a terminal may install the hook (caller: {:?}, in a Claude session: {})", caller.role, caller.in_session);
             }
             let hooks_dir = hooks_dir.unwrap_or_else(|| file.parent().map(|p| p.join("hooks")).unwrap_or_else(|| PathBuf::from("hooks")));
             let bin = bin.unwrap_or_else(|| ws.join("target/release/nucleus"));

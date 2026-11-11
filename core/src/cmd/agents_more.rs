@@ -1,7 +1,7 @@
 //! `nucleus agents` subcommands of ADR-042 §6 (automatic mode) and §8
 //! (the track record).
 
-use super::agents::{Env, require_operator};
+use super::agents::{Env, require_human, require_operator};
 use crate::caller;
 use crate::agents::{pipeline_repos, track_record};
 use crate::skill_learner::{self, auto::{self, TargetKind}, auto_edit};
@@ -25,6 +25,26 @@ pub enum MoreCmd {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
+    /// Record a file as checked by the operator, after a change made
+    /// outside Nucleus (a hand edit, a reviewer upgrade). Knowledge that
+    /// differs from its record is not loaded into sessions, and the
+    /// automatic edits do not run with an unrecorded registry or reviewer.
+    Trust {
+        #[command(subcommand)]
+        cmd: TrustCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TrustCmd {
+    /// A profile's knowledge file as it is now.
+    Knowledge { profile: String },
+    /// `.nucleus/agents/registry.toml` as it is now.
+    Registry,
+    /// The Codex binary of `[agents] codex_bin` as it is now.
+    Reviewer,
+    /// Show the records.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -90,20 +110,58 @@ impl From<KindArg> for TargetKind {
     }
 }
 
-/// The production reviewers: Codex, and a Claude session as fallback.
-pub fn reviewers(e: &Env) -> (auto_edit::CodexReviewer, auto_edit::ClaudeReviewer) {
-    (
-        auto_edit::CodexReviewer {
-            bin: e.settings.agents.codex_bin.clone(),
-            timeout: std::time::Duration::from_secs(e.settings.agents.reviewer_timeout_secs.max(30)),
-        },
+/// The production reviewers, chosen by code: Codex (the binary the
+/// operator recorded with `nucleus agents trust reviewer`), and a Claude
+/// session as fallback. An unrecorded or changed Codex binary is an error:
+/// the automatic edits do not run.
+pub async fn reviewers(e: &Env, pool: &sqlx::SqlitePool) -> Result<(auto_edit::CodexReviewer, auto_edit::ClaudeReviewer)> {
+    Ok((
+        auto_edit::CodexReviewer::trusted(
+            pool,
+            &e.settings.agents.codex_bin,
+            std::time::Duration::from_secs(e.settings.agents.reviewer_timeout_secs.max(30)),
+        )
+        .await?,
         auto_edit::ClaudeReviewer { workspace_root: e.ws.clone(), claude: e.settings.claude.clone() },
-    )
+    ))
 }
 
 pub(super) async fn run(e: &Env, cmd: MoreCmd) -> Result<()> {
     match cmd {
         MoreCmd::Auto { cmd } => auto_cmd(e, cmd).await,
+        MoreCmd::Trust { cmd } => {
+            use crate::agents::trust;
+            let pool = skill_learner::open(&e.ws).await?;
+            if !matches!(cmd, TrustCmd::List) {
+                require_human(&caller::detect(&e.ws).await?, "record a file as checked")?;
+            }
+            match cmd {
+                TrustCmd::Knowledge { profile } => {
+                    let p = super::agents::profile(e, &profile)?;
+                    crate::agents::profiles::check_identity(&e.ws, p, false)?;
+                    let sha = trust::record_knowledge(&pool, &e.ws, &p.name, trust::BY_OPERATOR).await?;
+                    println!("recorded the knowledge of `{}` ({sha})", p.name);
+                }
+                TrustCmd::Registry => {
+                    trust::record_registry(&pool, &e.ws, trust::BY_OPERATOR).await?;
+                    println!("recorded {}", crate::agents::profiles::registry_path(&e.ws).display());
+                }
+                TrustCmd::Reviewer => {
+                    let (path, sha) = trust::record_reviewer(&pool, &e.settings.agents.codex_bin).await?;
+                    println!("recorded {} ({sha})", path.display());
+                }
+                TrustCmd::List => {
+                    let rows: Vec<(String, String, String, String)> =
+                        sqlx::query_as("SELECT path, sha256, recorded_by, recorded_at FROM trusted_files ORDER BY path")
+                            .fetch_all(&pool)
+                            .await?;
+                    for (k, sha, by, at) in rows {
+                        println!("{k:<48} {} {by:<8} {at}", &sha[..12.min(sha.len())]);
+                    }
+                }
+            }
+            Ok(())
+        }
         MoreCmd::TrackRecord { json } => {
             let src = track_record::Sources::open(&e.ws).await;
             let mut all = Vec::new();
@@ -145,7 +203,7 @@ pub(super) async fn run(e: &Env, cmd: MoreCmd) -> Result<()> {
                     }
                 }
                 ReviewCmd::Decide { id, decision } => {
-                    require_operator(&caller::detect(&e.ws).await?, "decide a review item")?;
+                    require_human(&caller::detect(&e.ws).await?, "decide a review item")?;
                     let d = match decision {
                         DecisionArg::Keep => track_record::Recommendation::Keep,
                         DecisionArg::Split => track_record::Recommendation::Split,
@@ -190,22 +248,23 @@ async fn auto_cmd(e: &Env, cmd: AutoCmd) -> Result<()> {
             Ok(())
         }
         AutoCmd::On { kind, name } => {
-            require_operator(&caller::detect(&e.ws).await?, "turn automatic mode on")?;
-            auto::set_mode(&pool, kind.into(), &name, true, n).await?;
+            require_human(&caller::detect(&e.ws).await?, "turn automatic mode on")?;
+            auto::set_mode(&pool, &e.ws, kind.into(), &name, true, n).await?;
             println!("automatic mode is on for {} `{name}`", TargetKind::from(kind).as_str());
             Ok(())
         }
         AutoCmd::Off { kind, name } => {
+            // Turning it off only restricts: any operator caller may.
             require_operator(&caller::detect(&e.ws).await?, "turn automatic mode off")?;
-            auto::set_mode(&pool, kind.into(), &name, false, n).await?;
+            auto::set_mode(&pool, &e.ws, kind.into(), &name, false, n).await?;
             println!("automatic mode is off for {} `{name}`", TargetKind::from(kind).as_str());
             Ok(())
         }
         AutoCmd::Run => {
             require_operator(&caller::detect(&e.ws).await?, "run automatic edits")?;
-            let (codex, claude) = reviewers(e);
+            let (codex, claude) = reviewers(e, &pool).await?;
             let roots = crate::skills::LibraryRoots::for_workspace(&e.ws);
-            let r = auto_edit::Reviewers { primary: &codex, fallback: &claude };
+            let r = auto_edit::Reviewers::new(&codex, &claude);
             for line in auto_edit::process_pending(&e.ws, &pool, &e.settings.agents, &e.registry.profiles, &roots, &r).await {
                 println!("{line}");
             }
