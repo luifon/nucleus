@@ -219,6 +219,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     // choose where a worker runs or relax its posture.
                     workdir: None,
                     profile: tasks::WorkerProfile::Agentic,
+                    agent: None,
                 },
                 &scope,
             )
@@ -358,7 +359,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
     }
 
     fn start() -> Cmd {

@@ -667,6 +667,14 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         }
     };
 
+    // 6. ADR-042 knowledge reviews of every engineer and area profile:
+    // the work-log review when there are new results, the size review when
+    // it is due. Each files at most one knowledge suggestion; none writes a
+    // knowledge file.
+    if cfg.enabled {
+        knowledge_reviews(workspace_root, settings, &mut run).await;
+    }
+
     // One notice for the whole run.
     notify_suggestions(workspace_root, settings, &run.filed).await;
 
@@ -690,6 +698,105 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     match run.error {
         Some(e) => bail!("skill-gap-learner: {e}"),
         None => Ok(()),
+    }
+}
+
+async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut Nightly) {
+    let registry = match nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)) {
+        Ok(r) => r,
+        Err(e) => {
+            run.fail(format!("knowledge reviews: loading the agent profiles failed: {e:#}"));
+            return;
+        }
+    };
+    let pool = match skill_learner::open(workspace_root).await {
+        Ok(p) => p,
+        Err(e) => {
+            run.fail(format!("knowledge reviews: opening the store failed: {e:#}"));
+            return;
+        }
+    };
+    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone() };
+    let lines =
+        nucleus_core::agents::knowledge_review::run_due(workspace_root, &pool, &settings.agents, &registry.profiles, &model).await;
+    for line in lines {
+        tracing::info!("learn: {line}");
+        run.lines.push(line);
+    }
+
+    // ADR-042 §8: this month's track-record review items (once a month:
+    // a month that has them is left as it is).
+    match nucleus_core::agents::track_record::monthly_review(
+        workspace_root,
+        &pool,
+        &settings.agents,
+        &registry.profiles,
+        &nucleus_core::agents::track_record::this_month(),
+    )
+    .await
+    {
+        Ok(ids) if !ids.is_empty() => run.lines.push(format!("agent review: {} item(s) for this month", ids.len())),
+        Ok(_) => {}
+        Err(e) => run.fail(format!("the monthly agent review failed: {e:#}")),
+    }
+
+    // ADR-042 §6: pending suggestions of targets in automatic mode, after
+    // the second review and the code checks; then the digest of the edits.
+    // The reviewer is chosen by code: the Codex binary the operator
+    // recorded (`nucleus agents trust reviewer`). An unrecorded or changed
+    // binary stops the automatic edits for this run; suggestions wait.
+    use nucleus_core::skill_learner::auto_edit;
+    let codex = auto_edit::CodexReviewer::trusted(
+        &pool,
+        &settings.agents.codex_bin,
+        Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
+    )
+    .await;
+    match codex {
+        Ok(codex) => {
+            let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
+            let roots = skills::LibraryRoots::for_workspace(workspace_root);
+            let reviewers = auto_edit::Reviewers::new(&codex, &claude);
+            for line in auto_edit::process_pending(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, &reviewers).await {
+                tracing::info!("learn: {line}");
+                run.lines.push(line);
+            }
+        }
+        Err(e) => {
+            // Only worth a line when some target is in automatic mode.
+            let any_on = nucleus_core::skill_learner::auto::targets(&pool, settings.agents.auto_after_accepts)
+                .await
+                .map(|t| t.iter().any(|t| t.on))
+                .unwrap_or(false);
+            if any_on {
+                run.lines.push(format!("automatic edits did not run: {e:#}"));
+            }
+        }
+    }
+    if settings.skill_learner.notify {
+        let sent = async {
+            let Some((_, ids)) = auto_edit::digest(&pool, false).await? else { return anyhow::Ok(None) };
+            let Some(body) = auto_edit::digest_notice(&ids) else { return Ok(None) };
+            let store = skill_learner::store_id(&pool).await?;
+            let wa = nucleus_core::whatsapp_queue::open(workspace_root).await?;
+            let key = format!("agents-auto:digest:{store}:{}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+            let row = nucleus_core::whatsapp_queue::enqueue_text_once(
+                &wa,
+                nucleus_core::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+                &body,
+                "agents-auto",
+                &key,
+            )
+            .await?;
+            auto_edit::digest(&pool, true).await?;
+            Ok(Some(row))
+        }
+        .await;
+        match sent {
+            Ok(Some(row)) => tracing::info!("learn: queued the automatic-edit digest (outbound #{row})"),
+            Ok(None) => {}
+            Err(e) => run.fail(format!("the automatic-edit digest was not queued: {e:#}")),
+        }
     }
 }
 

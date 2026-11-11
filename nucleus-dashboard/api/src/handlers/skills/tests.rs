@@ -24,6 +24,8 @@ impl Fixture {
         Self { _tmp: tmp, ws, home, roots, pool }
     }
 
+    /// A state whose ADR-040 confirmation passes (the routes behind it are
+    /// tested here; the refusal in `accept_needs_the_operator_confirmation`).
     fn state(&self) -> Arc<SkillsState> {
         let mut st = SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone()));
         st.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests());

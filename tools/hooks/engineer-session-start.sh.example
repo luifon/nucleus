@@ -1,0 +1,26 @@
+#!/bin/bash
+# Nucleus: the repository engineer's knowledge for the operator's own Claude
+# Code sessions (ADR-042 §3.6). A machine-wide SessionStart hook.
+#
+# Installed by `nucleus engineers install-hook`, which fills the two
+# placeholders below and adds this script to the SessionStart hooks of the
+# settings file. Do not install it by hand.
+#
+# The hook prints the knowledge as additional context when the session's
+# directory is a checkout of a repository that has an engineer, and prints
+# nothing otherwise. Any problem prints nothing and exits 0: a hook error
+# must never block a session.
+NUCLEUS_WORKSPACE="__NUCLEUS_WORKSPACE__"
+NUCLEUS_BIN="__NUCLEUS_BIN__"
+
+# Every session Nucleus starts (bots, task workers, reminder fires) carries
+# NUCLEUS_SESSION. Those sessions get their profile from Nucleus itself, or
+# have none, so the hook skips them.
+[ -n "${NUCLEUS_SESSION:-}" ] && exit 0
+[ -x "$NUCLEUS_BIN" ] || exit 0
+input="$(cat)"
+# The nucleus binary reads its settings from the workspace; the session's
+# own directory travels in the hook input.
+cd "$NUCLEUS_WORKSPACE" 2>/dev/null || exit 0
+printf '%s' "$input" | "$NUCLEUS_BIN" engineers context --hook 2>/dev/null || true
+exit 0

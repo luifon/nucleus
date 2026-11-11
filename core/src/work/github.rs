@@ -551,6 +551,56 @@ pub async fn pr_state(gh: &dyn GhRunner, repo: &str, url: &str, branch: &str, au
     })
 }
 
+/// A comment on a pull request, before the collaborator filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrComment {
+    pub author: String,
+    pub body: String,
+    /// `review`, `review-comment` or `comment`.
+    pub kind: &'static str,
+    pub url: Option<String>,
+    pub at: Option<String>,
+}
+
+/// Most pages (100 each) read per comment list of a pull request.
+const PR_COMMENT_PAGES: u32 = 3;
+
+/// The reviews, line comments and conversation comments of pull request
+/// `number` in `repo`, oldest first within each list. Empty bodies (an
+/// approval without text) are skipped. The caller filters by author.
+pub async fn pr_comments(gh: &dyn GhRunner, repo: &str, number: u64) -> Result<Vec<PrComment>> {
+    let mut out = Vec::new();
+    for (path, kind, at_key) in [
+        (format!("repos/{repo}/pulls/{number}/reviews"), "review", "submitted_at"),
+        (format!("repos/{repo}/pulls/{number}/comments"), "review-comment", "created_at"),
+        (format!("repos/{repo}/issues/{number}/comments"), "comment", "created_at"),
+    ] {
+        for page in 1..=PR_COMMENT_PAGES {
+            let v = gh_json(gh, args(&["api", "-X", "GET", &path, "-f", "per_page=100", "-f", &format!("page={page}")])).await?;
+            let arr = v.as_array().cloned().with_context(|| format!("{path} did not return a list"))?;
+            let n = arr.len();
+            for c in arr {
+                let body = c["body"].as_str().unwrap_or_default().trim().to_string();
+                let author = c["user"]["login"].as_str().unwrap_or_default().to_string();
+                if body.is_empty() || author.is_empty() {
+                    continue;
+                }
+                out.push(PrComment {
+                    author,
+                    body,
+                    kind,
+                    url: c["html_url"].as_str().map(str::to_string),
+                    at: c[at_key].as_str().map(str::to_string),
+                });
+            }
+            if n < 100 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Open a DRAFT pull request. Never merges; never marks it ready.
 pub async fn create_draft_pr(
     gh: &dyn GhRunner,

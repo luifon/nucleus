@@ -6,6 +6,9 @@
 
 pub mod approvals;
 pub mod actions;
+pub mod agents;
+mod agents_more;
+pub mod engineers;
 pub mod events;
 pub mod work;
 pub mod session_search;

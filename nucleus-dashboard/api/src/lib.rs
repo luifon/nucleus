@@ -100,6 +100,12 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         app = app.nest("/reminders/api", handlers::reminders::router(state));
     }
 
+    // ADR-040 §6: one operator gate for every route that approves, accepts
+    // or unlocks.
+    let operator_gate = Arc::new(
+        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
+    );
+
     // Agents — the ADR-016 front door (supersedes the old /sessions tmux
     // inspector, which is deleted). Reads agents.toml and probes
     // liveness per agent. Tolerated-missing: if the registry can't load
@@ -110,6 +116,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 workspace_root: workspace_root.clone(),
                 registry,
                 identity: settings.identity.clone(),
+                pipeline_repos: nucleus_core::agents::pipeline_repos(&settings),
+                agents: settings.agents.clone(),
+                gate: operator_gate.clone(),
+                write_lock: tokio::sync::Mutex::new(()),
             });
             app = app.nest("/agents/api", handlers::agents::router(agents_state));
         }
@@ -206,11 +216,6 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // (committed), global = `$HOME/.claude/skills`, plus both archives. All
     // tolerated-missing. The reminders pool lets writes refuse to move a
     // skill a live reminder references.
-    // ADR-040 §6: one operator gate for every route that approves, accepts
-    // or unlocks.
-    let operator_gate = Arc::new(
-        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
-    );
     let mut skills_state = handlers::skills::SkillsState::new(&workspace_root, reminders_pool.clone());
     skills_state.gate = operator_gate.clone();
     let skills_state = Arc::new(skills_state);

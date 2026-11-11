@@ -44,6 +44,8 @@ Operator tools:
   approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
   delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
   actions <sub>         Nucleus's own actions from its stores (list|check)
+  engineers <sub>       per-repository engineers (list|add|resolve|show)
+  agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
 
 Updates (ADR-043):
   generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
@@ -121,6 +123,8 @@ async fn main() -> Result<()> {
             | "rollback"
             | "self-test"
             | "schema-versions"
+            | "engineers"
+            | "agents"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -166,6 +170,8 @@ async fn main() -> Result<()> {
             no_args(&name, &sub, "print the migration versions of every database as JSON")?;
             generations::print_schema_versions(schemas::ALL)
         }
+        "engineers" => nucleus_core::cmd::engineers::run(sub).await,
+        "agents" => nucleus_core::cmd::agents::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

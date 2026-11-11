@@ -1,6 +1,7 @@
 import { RefreshCw, Boxes } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import AgentTile from "@/components/agents/AgentTile";
+import ProfilesSection from "@/components/agents/ProfilesSection";
 import { usePolling } from "@/lib/hooks";
 import { listAgents, type AgentClass, type AgentView } from "@/lib/api";
 
@@ -53,6 +54,7 @@ export default function AgentsPage() {
         </div>
       ) : (
         <div className="space-y-7">
+          <ProfilesSection />
           {GROUPS.map((g) => {
             const inGroup = agents.data!.filter((a) => a.class === g.class);
             if (inGroup.length === 0) return null;

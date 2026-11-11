@@ -466,7 +466,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
     }
 
     #[tokio::test]
