@@ -141,6 +141,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 tier(scan::Tier::Pii),
                 tier(scan::Tier::Auto)
             );
+            let conf = |c: &str| {
+                report.groups.iter().filter(|g| g.tier == scan::Tier::Decision && g.confidence.as_deref() == Some(c)).count()
+            };
+            println!("  decision: {} high confidence, {} medium, {} low", conf("high"), conf("medium"), conf("low"));
             for (reason, n) in &report.auto_counts {
                 println!("  auto {reason}: {n}");
             }
@@ -277,6 +281,9 @@ pub fn show_text(g: &scan::Group) -> String {
     s.push_str(&format!("  tier: {:?}", g.tier));
     if !g.decision.is_empty() {
         s.push_str(&format!(" ({})", g.decision.join(", ")));
+    }
+    if let Some(c) = &g.confidence {
+        s.push_str(&format!(" [{c} confidence]"));
     }
     if let Some(a) = &g.auto {
         s.push_str(&format!(" (auto: {a})"));

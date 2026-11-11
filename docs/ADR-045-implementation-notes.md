@@ -67,13 +67,33 @@ text.
 | Recovery and backup codes after a recovery-code label | every text |
 | Promoted values (second pass) | every text, as whole tokens |
 
+- **Labeled values are trimmed and judged** (`detect::trim_value`,
+  `detect::code_or_placeholder`). A value of the labeled shape or of the
+  vault `label: value` rule loses surrounding whitespace, a quote or
+  backtick pair, a leading quote, and at its end quotes, backticks,
+  backslashes, `,` `;` `.` `:` and a closing bracket without its opening
+  partner (`!` and `?` stay); it ends before a `, ` or `; ` clause. It is
+  then dropped when it is code (a call, member access or indexing whose
+  first name starts in lowercase, `_` or `$`; a snake_case,
+  SCREAMING_CASE, camelCase or PascalCase identifier; a `$`, `${…}`,
+  `%NAME%`, `$env:` or `@name` variable; a template slot such as `{{…}}`,
+  `#{…}`, `%(x)s`, `<…>`; a type name such as `Option<String>`, `&str`,
+  `string[]`, `[u8; 32]`, `a | b`; a code operator; a leading keyword such
+  as `await`, `new`, `Some`), a reference (`$(…)`, a path, a single word), or
+  a stand-in: the vault's `is_placeholder`, a mask (`xxx`, `***`, `...`),
+  words such as `changeme`, `your_`, `example`, `dummy`, `redacted`, `fake`,
+  `sample`, or a common documentation value (`hunter2`, `abc123`,
+  `12345678`, …). The labeled shape's value must still pass `looks_random`
+  after the trim. Provider shapes are kept except values with `example` in
+  them (`AKIA…EXAMPLE`); an e-mail address keeps a documentation domain and
+  is classified as personal information.
 - **Promotion.** A first-pass value is searched everywhere in the second
-  pass only when it is a provider shape, a `.env` credential value, a value
-  in a vault credential note, or a labeled value or recovery code with no
-  whitespace that passes `secret_filter::looks_random`, and it has at least
-  8 characters (6 with letters and digits). Other labeled values (a word or
-  a phrase after `senha:` or `token:`) stay single findings where they were
-  written.
+  pass only when it is a provider shape, a `.env` credential value or a
+  value in a vault credential note, and it has at least 8 characters (6 with
+  letters and digits). A value found only by a `label: value` rule or the
+  recovery-code rule is never promoted, however random it looks: those
+  rules also match code and tool output, and a promoted value is searched
+  in every store. It stays a single finding where it was written.
 - **Whole tokens.** A `.env` or promoted value matches only when the
   characters before and after it are not `[A-Za-z0-9_-]`.
 - **No merged ranges.** Hits of several rules on exactly the same range are
@@ -101,8 +121,17 @@ shows:
 
 Groups are ordered and numbered by tier:
 
-1. **decision**: in a vault credential note, a provider shape, a `.env`
-   credential, or a random labeled value;
+1. **decision**: a provider shape or a `.env` credential value (confidence
+   `high`); a value in a vault credential note, or a random value labeled
+   with the name of a `.env` credential variable, an older value from
+   before a rotation (`medium`); a random labeled value found outside the
+   session transcripts and indexes — in the prompt histories, the memory
+   notes, the databases or the vault (`low`). A label-only match in a
+   Claude Code or Codex session transcript or a session index (model
+   output, tool output, code review) is not a decision reason; such a group
+   is tier `review` unless another reason holds. Decision groups are sorted
+   by confidence, then by the number of reasons, then by how many places
+   hold the value;
 2. **review**: other findings without an auto reason;
 3. **pii**: an e-mail address, JID or phone number (not a credential; the
    operator still decides);
@@ -156,10 +185,13 @@ refused before a path is built from it.
 
 ### Marks, `show` and the dry-run plan
 
-The marks template lists the groups by tier. Decision, review and pii
-groups are `"unmarked"`; auto groups are `"not_secret"` with `# auto:
-<reason>`. Each line's comment shows the masked form, `env:` name, label,
-counts per store and vault file names. The operator sets each group to
+The marks template lists the groups by tier, the decision groups first under
+one heading per confidence (`# high confidence: <n>`). Decision, review and
+pii groups are `"unmarked"`; auto groups are `"not_secret"` with `# auto:
+<reason>`. Each line's comment shows the confidence and reasons (decision
+groups), the masked form (kinds and length), `env:` name, label, the total
+count of places and stores, counts per store and vault file names. The scan
+prints the decision count per confidence. The operator sets each group to
 `"important"`, `"unimportant"` or `"not_secret"` and may change any
 pre-filled one.
 
@@ -734,7 +766,7 @@ fallback, and the "what needs you" page itself (ADR-046 branch).
 | M3 lock and guessing from detached processes | workspace uid cannot lock or unlock; back-off doubles across blocks up to a day; failed-unlock counter in `status`; alert not built (§4 writer) | `failed_unlocks_back_off_and_the_back_off_grows` |
 | M4 stores not scanned | store discovery (worktree project folders, both histories, Codex sessions, T2 notes, every `session_index*.db`, every `memory/*.db`); `not_scanned` list | `discovers_every_store`, `finds_every_copy_and_groups_by_fingerprint`, `dry_run_plan_lists_every_copy_and_changes_nothing` |
 | M5 no "not a credential" mark | `not_secret` mark: no action, counted | `not_secret_is_left_everywhere` |
-| M6 noise | D1 promotion rule, D2 whole tokens, D3 no merged ranges; G1 `env:` names and older values, G2 labels, G3 tiers; A1–A4 auto reasons with counts; `secrets show` | `only_random_or_credential_values_are_promoted`, `literals_match_only_as_whole_tokens`, `overlapping_different_ranges_stay_separate`, `env_values_are_found_and_named`, `auto_classification_and_tiers`, `public_repo_values`, `detect::tests::labels` |
+| M6 noise | D1 promotion rule, D2 whole tokens, D3 no merged ranges; G1 `env:` names and older values, G2 labels, G3 tiers; A1–A4 auto reasons with counts; `secrets show` | `label_only_values_are_not_promoted`, `label_only_session_text_is_review_and_decisions_are_ordered`, `detect::tests::{values_are_trimmed_of_quotes_and_trailing_punctuation, code_values_are_rejected, placeholders_and_examples_are_rejected, credentials_are_not_taken_for_code, labeled_hits_are_trimmed_and_code_dropped}`, `literals_match_only_as_whole_tokens`, `overlapping_different_ranges_stay_separate`, `env_values_are_found_and_named`, `auto_classification_and_tiers`, `public_repo_values`, `detect::tests::labels` |
 | L1 JSON keys | keys scanned; `#<n>` segments; `in_key` | `json_keys_are_scanned_and_not_copied_into_pointers` |
 | L2 file-only protection check | `check_protected_path` checks every ancestor (sticky directories accepted), canonical paths only; used for the allowlist, consumers, the unlock binary | `allowlist::tests::load_refuses_a_writable_ancestor` |
 | L3 identity by pid | not changed (audit token / pidfd); the uid boundary of H1 and M2 makes it a further layer | — |

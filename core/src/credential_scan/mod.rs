@@ -11,8 +11,10 @@
 //! [`crate::secret_filter`], the credential values of `.env`, the
 //! `label: value` rule of the vault's credential-note detector
 //! ([`crate::vault::exclude::credential_value_spans`]) and a recovery-code
-//! rule. A second pass searches every store for the first-pass values that
-//! are credentials by shape, `.env`, credential note or randomness, as whole
+//! rule. A value captured after a label is trimmed and dropped when it is
+//! code or a placeholder ([`detect::code_or_placeholder`]). A second pass
+//! searches every store for the first-pass values that are credentials by
+//! shape, `.env` or credential note (never a label-only match), as whole
 //! tokens, so a value found in a vault note is also found where a
 //! transcript quotes it.
 //!
@@ -25,8 +27,9 @@
 //! `.nucleus` repository by a `.gitignore` the scan writes).
 //!
 //! Groups are ordered by tier (needs a decision, other, personal
-//! information, auto-classified as not a secret) and named after their
-//! `.env` variable and label where known. `nucleus secrets cleanup`
+//! information, auto-classified as not a secret), decision groups by
+//! confidence, and named after their `.env` variable and label where known.
+//! A label-only match in a session transcript or index is not a decision. `nucleus secrets cleanup`
 //! ([`cleanup`]) reads the operator's marks (important, unimportant or
 //! not_secret for every group) and writes a dry-run plan: the transcript
 //! lines, index rows and database cells that the cleanup would redact, and
