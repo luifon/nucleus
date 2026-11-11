@@ -130,3 +130,23 @@ pub const LOCAL_STORAGE: &str = r#"/*nucleus:local_storage*/(() => {
     return out;
   } catch (e) { return null; }
 })()"#;
+
+/// Empty every password field of this frame before the live view shows the
+/// page (review M3), and tell the page (`input` and `change` events) so a
+/// framework that keeps the value in its own state forgets it too. Returns
+/// the number of password fields that are still not empty (the page put
+/// the value back): the broker then refuses to show the page.
+pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/(() => {
+  const getAttr = (el, a) => Element.prototype.getAttribute.call(el, a);
+  const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  const fields = Array.prototype.filter.call(
+    Document.prototype.querySelectorAll.call(document, "input"),
+    el => (getAttr(el, "type") || "").toLowerCase() === "password");
+  for (const el of fields) {
+    if (value.get.call(el) === "") continue;
+    value.set.call(el, "");
+    EventTarget.prototype.dispatchEvent.call(el, new Event("input", { bubbles: true }));
+    EventTarget.prototype.dispatchEvent.call(el, new Event("change", { bubbles: true }));
+  }
+  return fields.filter(el => value.get.call(el) !== "").length;
+})()"#;

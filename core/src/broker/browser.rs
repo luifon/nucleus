@@ -100,8 +100,39 @@ pub trait BrowserContext: Send {
     async fn submit(&mut self, handle: &FieldHandle, expected: &Url) -> Result<Submitted, BrowserError>;
     /// Cookies and per-origin storage of the whole context.
     async fn storage_state(&mut self) -> Result<StorageState, BrowserError>;
+    /// Start the screencast of the login page for the live login view
+    /// (ADR-045 §6) and return the handle that reads its frames and sends
+    /// the operator's input to that page only. Before the first frame every
+    /// password field of every frame is emptied, and a page where one stays
+    /// filled is refused (review M3: the store's password must never show
+    /// in a frame, for example through a "show password" toggle). A
+    /// context that cannot show its page answers an error (the step is
+    /// then not offered).
+    async fn live_view(&mut self) -> Result<std::sync::Arc<dyn LiveView>, BrowserError> {
+        Err(BrowserError("this browser has no live view".into()))
+    }
     /// Close the context and discard its state.
     async fn close(self: Box<Self>);
+}
+
+/// The live view of one login page: its screencast frames and the
+/// operator's input to it. It reaches the page through the broker's own
+/// connection to its own browser; nothing else can address it.
+#[async_trait]
+pub trait LiveView: Send + Sync {
+    /// The newest frame with a sequence number above `after`, waiting up to
+    /// `wait` for one.
+    async fn frame(&self, after: u64, wait: std::time::Duration) -> Option<super::protocol::Frame>;
+    /// Send checked input events to the login page, in order.
+    async fn input(&self, events: &[super::protocol::InputEvent]) -> Result<(), BrowserError>;
+    /// Stop the screencast (the step ended).
+    async fn stop(&self);
+    /// The top frame is still on the page the live view started on (its
+    /// URL without query or fragment): input is accepted only then
+    /// (review M4).
+    fn on_held_page(&self) -> bool {
+        true
+    }
 }
 
 /// No `[browser]` section in the allowlist: every login fails.

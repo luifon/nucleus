@@ -59,13 +59,38 @@ pub async fn request_to_broker(socket: &Path, broker_uid: u32, req: &OutRequest<
 }
 
 async fn exchange(mut stream: UnixStream, req: &OutRequest<'_>) -> Result<Response> {
-    let mut line = zeroize::Zeroizing::new(serde_json::to_vec(req)?);
-    line.push(b'\n');
+    let line = request_line(req)?;
     stream.write_all(&line).await?;
     let mut reader = BufReader::new(stream);
     let mut resp = zeroize::Zeroizing::new(String::new());
     reader.read_line(&mut resp).await?;
     serde_json::from_str(&resp).context("the broker's response is not valid")
+}
+
+/// A buffer of fixed capacity that refuses to grow: a growing `Vec` leaves
+/// the freed copies of what it held (the master password) on the heap
+/// (review M5).
+struct Fixed(zeroize::Zeroizing<Vec<u8>>);
+
+impl std::io::Write for Fixed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > self.0.capacity() {
+            return Err(std::io::Error::other("the request is too large"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The request as one line, in one zeroed allocation that never moved.
+pub fn request_line(req: &OutRequest<'_>) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut out = Fixed(zeroize::Zeroizing::new(Vec::with_capacity(super::protocol::MAX_REQUEST_BYTES + 1)));
+    serde_json::to_writer(&mut out, req).context("the request is too large")?;
+    std::io::Write::write_all(&mut out, b"\n").context("the request is too large")?;
+    Ok(out.0)
 }
 
 /// The value of `reference`, for a registered executable.
@@ -78,5 +103,23 @@ pub async fn value(socket: &Path, reference: &str) -> Result<super::secret::Secr
             resp.error.unwrap_or_default(),
             resp.message.unwrap_or_default()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review M5: the line is written into its first allocation (the
+    /// capacity never changed, so nothing was copied and freed), and an
+    /// oversized request is refused rather than grown.
+    #[test]
+    fn the_request_line_never_reallocates() {
+        let master = "m".repeat(4000);
+        let line = request_line(&OutRequest::Unlock { master: &master }).unwrap();
+        assert_eq!(line.capacity(), super::super::protocol::MAX_REQUEST_BYTES + 1);
+        assert!(line.ends_with(b"\n") && line.len() > 4000);
+        let huge = "m".repeat(super::super::protocol::MAX_REQUEST_BYTES);
+        assert!(request_line(&OutRequest::Unlock { master: &huge }).is_err());
     }
 }

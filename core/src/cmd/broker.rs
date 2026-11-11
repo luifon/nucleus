@@ -6,6 +6,10 @@
 //!   /usr/local/libexec/nucleus/nucleus broker unlock             (operator's own OS user)
 //!   nucleus broker login <reference> [--storage-state <file>]
 //!
+//! A login that stops at a second step the operator must do waits there:
+//! the broker holds the page for the dashboard's live login view (ADR-045
+//! §6), and `login` waits for the step's end (`login_continue`).
+//!
 //! There is no `value` subcommand: registered code paths call
 //! `nucleus_core::broker::client::value` in their own process, and no
 //! command prints a value.
@@ -135,7 +139,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Lock => {
-            let r = broker::client::request(&cli.socket, &OutRequest::Lock).await?;
+            // The broker refuses everyone but the operator's OS user and the
+            // dashboard's own user; the socket's owner is checked first.
+            let uid = broker::client::broker_uid(&cli.socket)?;
+            let r = broker::client::request_to_broker(&cli.socket, uid, &OutRequest::Lock).await?;
             if !r.ok {
                 bail!("{}", refusal(&r));
             }
@@ -143,7 +150,25 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Login { reference, storage_state } => {
-            let r = broker::client::request(&cli.socket, &OutRequest::Login { reference: &reference }).await?;
+            let mut r = broker::client::request(&cli.socket, &OutRequest::Login { reference: &reference }).await?;
+            if let (Some("needs_operator"), Some(step)) = (r.error.as_deref(), r.step.clone()) {
+                // ADR-045 §6: the broker holds the page; the operator finishes
+                // the step in the dashboard's live login view and the login
+                // continues from there.
+                record_operator_step(true).await;
+                let link = std::env::var("NUCLEUS_PUBLIC_URL")
+                    .ok()
+                    .map(|u| u.trim().trim_end_matches('/').to_string())
+                    .filter(|u| !u.is_empty())
+                    .map(|u| format!(" ({u}/logins?step={step})"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "the login for {reference} waits for the operator at a second step (a code, a CAPTCHA or an approval): \
+                     the operator finishes it in the dashboard's live login view{link}; waiting up to {} minutes",
+                    broker::service::STEP_LIFETIME.as_secs() / 60
+                );
+                r = broker::client::request(&cli.socket, &OutRequest::LoginContinue { step: &step }).await?;
+            }
             if r.error.as_deref() == Some("locked") {
                 // ADR-045 §4: the wait becomes a "what needs you" item and
                 // one WhatsApp alert per locked period.

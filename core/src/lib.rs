@@ -43,6 +43,7 @@ pub mod migrate;
 pub mod needs_you;
 pub mod node;
 pub mod ntfy;
+pub mod local_peer;
 pub mod proc_tree;
 pub mod runlog;
 pub mod sandbox;

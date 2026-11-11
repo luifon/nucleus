@@ -2037,9 +2037,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64",
  "bollard",
  "chrono",
  "futures",
+ "libc",
  "news-fetcher",
  "nucleus-core",
  "reminders",
@@ -2054,6 +2056,7 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

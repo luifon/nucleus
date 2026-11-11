@@ -56,6 +56,9 @@ pub const QUIET: Duration = Duration::from_millis(750);
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(50);
 const WORLD: &str = "nucleus-broker";
+/// The login page's viewport while the live view shows it (CSS pixels).
+pub const LIVE_WIDTH: u32 = 1280;
+pub const LIVE_HEIGHT: u32 = 800;
 
 #[derive(Default)]
 struct Guard {
@@ -74,6 +77,10 @@ struct Guard {
     errors: Vec<String>,
     /// Types of targets kept paused because they cannot be armed.
     held: Vec<String>,
+    /// The live view (ADR-045 §6): the newest screencast frame of the main
+    /// page, and a wake-up for readers waiting for one.
+    frame: Option<crate::broker::protocol::Frame>,
+    frames: Arc<tokio::sync::Notify>,
 }
 
 impl Guard {
@@ -202,6 +209,25 @@ fn handle_event(cdp: &Arc<Cdp>, guard: &Arc<Mutex<Guard>>, ev: Event) {
                     g.push_nav(u);
                 }
             }
+        }
+        "Page.screencastFrame" => {
+            // Frames of the main page only; each is acknowledged, or the
+            // browser stops sending.
+            let mut g = guard.lock().unwrap();
+            if ev.session.is_none() || ev.session != g.main_session() {
+                return;
+            }
+            cdp.send_nowait("Page.screencastFrameAck", json!({ "sessionId": p["sessionId"].clone() }), ev.session.as_deref());
+            let Some(data) = p["data"].as_str() else { return };
+            let seq = g.frame.as_ref().map(|f| f.seq).unwrap_or(0) + 1;
+            let dim = |k: &str| p["metadata"][k].as_f64().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.round() as u32);
+            g.frame = Some(crate::broker::protocol::Frame {
+                seq,
+                jpeg: data.to_string(),
+                width: dim("deviceWidth").unwrap_or(LIVE_WIDTH),
+                height: dim("deviceHeight").unwrap_or(LIVE_HEIGHT),
+            });
+            g.frames.notify_waiters();
         }
         "Page.frameStartedLoading" | "Page.frameStoppedLoading" | "Page.loadEventFired" | "Page.lifecycleEvent" => {
             let mut g = guard.lock().unwrap();
@@ -595,6 +621,45 @@ impl BrowserContext for CdpContext {
         Ok(StorageState { cookies, origins })
     }
 
+    async fn live_view(&mut self) -> Result<Arc<dyn crate::broker::browser::LiveView>, BrowserError> {
+        let main = self.main_session()?;
+        // Review M3: no frame may show the store's password. Every password
+        // field of every frame is emptied first; a frame that cannot be
+        // checked, or a field the page fills again, refuses the live view.
+        let mut still_filled = 0i64;
+        for (id, (_, _, session)) in self.frames().await? {
+            let ctx = self.world(&session, &id).await?;
+            let r = self
+                .cdp
+                .send("Runtime.evaluate", json!({ "expression": scripts::CLEAR_PASSWORDS, "contextId": ctx, "returnByValue": true }), Some(&session))
+                .await
+                .map_err(err)?;
+            still_filled += r["result"]["value"].as_i64().ok_or_else(|| err("the password fields could not be checked"))?;
+        }
+        if still_filled > 0 {
+            return Err(err("a password field stays filled on the held page; the live view would show it"));
+        }
+        let held = self.current_url().await?;
+        self.cdp
+            .send(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": LIVE_WIDTH, "height": LIVE_HEIGHT, "deviceScaleFactor": 1, "mobile": false }),
+                Some(&main),
+            )
+            .await
+            .map_err(err)?;
+        self.cdp
+            .send(
+                "Page.startScreencast",
+                json!({ "format": "jpeg", "quality": 70, "maxWidth": LIVE_WIDTH, "maxHeight": LIVE_HEIGHT, "everyNthFrame": 1 }),
+                Some(&main),
+            )
+            .await
+            .map_err(err)?;
+        let frames = self.guard.lock().unwrap().frames.clone();
+        Ok(Arc::new(CdpLiveView { cdp: self.cdp.clone(), guard: self.guard.clone(), frames, held }))
+    }
+
     async fn close(self: Box<Self>) {
         if !self.browser_context.is_empty() {
             let _ = self.cdp.send("Target.disposeBrowserContext", json!({ "browserContextId": self.browser_context }), None).await;
@@ -614,6 +679,173 @@ impl Drop for CdpContext {
         let f = self.on_close.get_mut().ok().and_then(Option::take);
         if let Some(f) = f {
             f();
+        }
+    }
+}
+
+/// The live view of a held login page (ADR-045 §6): the screencast frames
+/// the guard keeps, and input dispatched on the main page's own session,
+/// the only target it addresses.
+pub struct CdpLiveView {
+    cdp: Arc<Cdp>,
+    guard: Arc<Mutex<Guard>>,
+    frames: Arc<tokio::sync::Notify>,
+    /// The page the step was held on.
+    held: Url,
+}
+
+/// The same document path: origin and path, without query or fragment (a
+/// wrong code that reloads the code page keeps the step's input open).
+fn same_path(a: &Url, b: &Url) -> bool {
+    a.origin() == b.origin() && a.path() == b.path()
+}
+
+impl CdpLiveView {
+    /// The top frame's last URL (committed or requested) is still the held
+    /// page's path.
+    fn on_held(&self) -> bool {
+        self.guard.lock().unwrap().nav.last().is_some_and(|u| same_path(u, &self.held))
+    }
+}
+
+/// The Windows virtual key code CDP needs for a key's default action
+/// (Enter submits, Backspace deletes): named keys, letters and digits.
+fn virtual_key(key: &str, code: &str) -> Option<i64> {
+    let named = match key {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Control" => 17,
+        "Alt" => 18,
+        "Escape" => 27,
+        " " => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Delete" => 46,
+        "Meta" => 91,
+        _ => 0,
+    };
+    if named != 0 {
+        return Some(named);
+    }
+    if let Some(c) = code.strip_prefix("Key").filter(|c| c.len() == 1) {
+        return c.chars().next().map(|c| c.to_ascii_uppercase() as i64);
+    }
+    if let Some(d) = code.strip_prefix("Digit").filter(|d| d.len() == 1) {
+        return d.chars().next().map(|c| c as i64);
+    }
+    None
+}
+
+/// One checked input event as a CDP command on the page.
+pub fn input_command(ev: &crate::broker::protocol::InputEvent) -> (&'static str, Value) {
+    use crate::broker::protocol::InputEvent;
+    match ev {
+        InputEvent::Mouse { action, x, y, button, clicks, delta_x, delta_y, modifiers } => {
+            let ty = match action.as_str() {
+                "down" => "mousePressed",
+                "up" => "mouseReleased",
+                "wheel" => "mouseWheel",
+                _ => "mouseMoved",
+            };
+            let mut p = json!({ "type": ty, "x": x, "y": y, "modifiers": modifiers, "button": button.as_deref().unwrap_or("none") });
+            if matches!(ty, "mousePressed" | "mouseReleased") {
+                p["clickCount"] = json!((*clicks).max(1));
+            }
+            if ty == "mouseWheel" {
+                p["deltaX"] = json!(delta_x);
+                p["deltaY"] = json!(delta_y);
+            }
+            ("Input.dispatchMouseEvent", p)
+        }
+        InputEvent::Key { action, key, code, text, modifiers } => {
+            let down = action == "down";
+            let text = text.clone().or_else(|| (down && key == "Enter").then(|| "\r".to_string()));
+            let ty = if !down {
+                "keyUp"
+            } else if text.is_some() {
+                "keyDown"
+            } else {
+                "rawKeyDown"
+            };
+            let mut p = json!({ "type": ty, "key": key, "code": code, "modifiers": modifiers });
+            if let Some(vk) = virtual_key(key, code) {
+                p["windowsVirtualKeyCode"] = json!(vk);
+            }
+            if let (true, Some(t)) = (down, text) {
+                p["text"] = json!(t.clone());
+                p["unmodifiedText"] = json!(t);
+            }
+            ("Input.dispatchKeyEvent", p)
+        }
+        InputEvent::Text { text } => ("Input.insertText", json!({ "text": text })),
+    }
+}
+
+#[async_trait]
+impl crate::broker::browser::LiveView for CdpLiveView {
+    async fn frame(&self, after: u64, wait: Duration) -> Option<crate::broker::protocol::Frame> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Registered before the check, so a frame between the check and
+            // the wait is not missed.
+            let notified = self.frames.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(f) = self.guard.lock().unwrap().frame.as_ref().filter(|f| f.seq > after) {
+                return Some(f.clone());
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    async fn input(&self, events: &[crate::broker::protocol::InputEvent]) -> Result<(), BrowserError> {
+        use crate::broker::protocol::InputEvent;
+        // One check per batch: a batch that starts on the held page is
+        // sent whole (its Enter may navigate); the next one is refused.
+        if !self.on_held() {
+            return Err(err("the page moved on from the login step"));
+        }
+        let (main, (w, h)) = {
+            let g = self.guard.lock().unwrap();
+            (
+                g.main_session().ok_or_else(|| err("the login page is gone"))?,
+                // Review L5: before the first frame, the viewport set by
+                // live_view bounds the clicks.
+                g.frame.as_ref().map(|f| (f.width as f64, f.height as f64)).unwrap_or((LIVE_WIDTH as f64, LIVE_HEIGHT as f64)),
+            )
+        };
+        for ev in events {
+            ev.check().map_err(err)?;
+            // A click lands inside the page's viewport or nowhere.
+            if let InputEvent::Mouse { x, y, .. } = ev {
+                if *x > w || *y > h {
+                    return Err(err("a mouse event outside the page"));
+                }
+            }
+            let (method, params) = input_command(ev);
+            self.cdp.send(method, params, Some(&main)).await.map_err(err)?;
+        }
+        Ok(())
+    }
+
+    fn on_held_page(&self) -> bool {
+        self.on_held()
+    }
+
+    async fn stop(&self) {
+        let main = self.guard.lock().unwrap().main_session();
+        if let Some(main) = main {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Page.stopScreencast", json!({}), Some(&main))).await;
         }
     }
 }

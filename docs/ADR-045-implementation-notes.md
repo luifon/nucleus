@@ -12,6 +12,9 @@ These changes build [ADR-045](ADR-045-browser-logins-through-the-secret-store.md
 4. The broker's own Chrome over the DevTools protocol (Part 4).
 5. The locked-broker item and alert (§4, ADR-046) (Part 5).
 6. The cleanup's redaction step (§5 step 3) (Part 6).
+7. The dashboard lock, the failed-unlock item, the live login view, and an
+   optional dashboard unlock that is off by default (§4, §6, ADR-040 §6)
+   (Part 7).
 
 No test contacts Vaultwarden, creates an OS user, or reads or writes real
 transcripts, indexes or vault notes: the adapter runs against a fake server,
@@ -384,26 +387,19 @@ Part 4 implements this list (`ChromeBrowser`); it was the brief for it:
 
 ### Not built yet
 
-- The live login view (§6). A `needs_operator` login closes the context; the
-  second step is lost until the live view exists. The operator-step line
-  of the "what needs you" list comes from the login client's record (below)
-  until there is a store for operator steps.
-- An alert for repeated failed unlocks (§4 review M3): `status` counts them;
-  no item or message is raised.
-- The dashboard unlock and live-view input past the operator confirmation.
-  Since the integration with ADR-040 (2026-11-11) the routes `POST
-  /broker/api/unlock` and `POST /broker/api/live-view/input` check the
-  dashboard's `OperatorGate` (401 locked, 403 no confirmation method or a
-  cross-site request); past it they answer 501, because the broker accepts
-  an unlock only from the operator's own OS user and the live view is not
-  built. The placeholder `core/src/operator_confirmation.rs` is removed.
-  Tests: `handlers::broker::tests`.
 - The visible-window fallback for device-bound passkeys (§6): the broker's
   browser is always headless.
 - macOS code-signing checks of the consumer (hardened runtime, cdhash by
   audit token) and identification by audit token or pidfd instead of pid.
   With the consumer running as its own OS user they are a further layer,
   not the boundary.
+- The routing of an operator step to the working session's chat and to
+  WhatsApp after 10 minutes (§6): `nucleus broker login` prints the wait
+  (with the logins page link) to the session, and the step is listed in
+  "what needs you"; no message is sent for it.
+
+The live login view, the dashboard unlock and lock, and the failed-unlock
+item are built: Part 7.
 
 ## Part 3 — the secret-store adapter
 
@@ -650,7 +646,7 @@ Code: `core/src/broker/alert.rs`; `status` fields in
   socket exists), after a `nucleus broker login` refused with `locked`, and
   by hand with `nucleus broker alert-check`.
 - `memory/broker_waits.db` is migrated by the ADR-020 runner
-  (`alert::SCHEMA`, v1 `adr045-broker-waits`) and listed in the ADR-043
+  (`alert::SCHEMA`, v1 `adr045-broker-waits`, v2 adds the failed unlocks, Part 7) and listed in the ADR-043
   registry (`nucleus/src/schemas.rs`), so an install snapshots it like the
   other stores.
 - `alert::open_waits()` lists the open rows (`id`, `waiting`, `opened_at`),
@@ -728,15 +724,278 @@ Code: `core/src/credential_scan/redact.rs`; `nucleus secrets cleanup
   contents are not overwritten on disk (nor in backups and snapshots made
   before the cleanup).
 
+## Part 7 — the dashboard unlock, the failed-unlock item and the live login view
+
+Code: `core/src/broker/{service,protocol,login,browser,alert}.rs`,
+`core/src/broker/chrome/context.rs` (`CdpLiveView`), `core/src/local_peer.rs`,
+`core/src/cmd/broker.rs` (`login`),
+`nucleus-dashboard/api/src/handlers/broker.rs`, the dashboard's logins page
+(`nucleus-dashboard/web/src/pages/LoginsPage.tsx`, `lib/liveView.ts`,
+`components/OperatorConfirm.tsx`). Tests: `broker::live_tests`,
+`broker::alert::tests`, `local_peer::tests`, dashboard
+`handlers::broker::tests`, `web/src/lib/liveView.test.ts`; real Chrome:
+`chrome::real_tests::real_browser_live_view_finishes_a_second_step`
+(ignored here, run on the Mac).
+
+### The dashboard as a broker caller
+
+**Default (review of Part 7, recommended default; the operator can switch
+it):** the allowlist has no `[dashboard]`, or has one without `unlock`.
+The master password is typed only in a terminal of the operator's own OS
+user (`/usr/local/libexec/nucleus/nucleus broker unlock`, locally or over
+`ssh` from the phone or laptop), as in Part 2. The workspace user's
+dashboard (the one every session can reach) is never a broker dashboard:
+its logins page shows the state and says to unlock and lock in a terminal.
+
+The live view and the dashboard lock are offered only by a dashboard that
+runs as **its own OS user** (for example `_nucleus-dashboard`), from the
+root-owned copy of `nucleus`, behind the tailnet proxy:
+
+```toml
+[dashboard]
+uid = 281                                         # the dashboard's own OS user
+executable = "/usr/local/libexec/nucleus/nucleus" # the root-owned copy
+# unlock = true                                   # opt in: unlock from that dashboard too
+```
+
+The allowlist refuses a `[dashboard]` uid that is a client (the workspace
+user), the operator, root or a consumer. So the boundary is the uid, which
+no workspace-user process can take (review H2: before, any workspace-user
+process outside a session's ancestry that ran the registered binary passed
+as the dashboard and could lock, guess unlocks, watch the step and type
+into it). The executable (protected, checked at each request) and an
+ancestry without an agent stay as further layers.
+
+| Verb | Allowed caller |
+|---|---|
+| `unlock` | the operator's uid; the dashboard only with `unlock = true` |
+| `lock` | the operator's uid, or the dashboard |
+| `steps`, `step_frame`, `step_input` | the dashboard only |
+| `status` | clients, the operator and the dashboard; `dashboard` and `dashboard_unlock` say what **the caller** may do |
+| `login_continue` | a client uid |
+
+- `unlock` while unlocked answers `already_unlocked` and tries nothing
+  (review M6: a guess while unlocked would never reach the failed-unlock
+  item).
+- The terminal and the dashboard have **separate back-offs** (5 failures,
+  60 s doubling up to a day): failed dashboard unlocks cannot block the
+  terminal. Both count in `failed_unlocks` and `failed_in_episode`, and a
+  success resets both.
+- `nucleus broker lock` now checks the socket's owner and peer like
+  `unlock` before it sends.
+
+**How to switch.**
+
+- *Live view and lock from the dashboard user* (unlock still in a
+  terminal): create the dashboard's OS user, add `[dashboard]` with its
+  uid, run that dashboard as described under "OS user setup", and restart
+  the broker (it reads the allowlist at start).
+- *Unlock from that dashboard as well*: add `unlock = true` to
+  `[dashboard]`. Only that dashboard (its own OS user, its own protected
+  page directory, hardened, reached from another device) then shows the
+  unlock field.
+- *Back to the default*: remove `unlock` (or the whole section) and
+  restart the broker.
+
+### Dashboard routes
+
+`/broker/api/state` (no confirmation: locked or unlocked, store reachable,
+waiting, failed unlocks, open steps, and whether the broker accepts this
+dashboard and its unlock). Every other route runs two checks before
+anything is sent:
+
+1. **Through the proxy, from another device** (`local_peer::proxy_refusal`,
+   review M1). These routes are served only on the dashboard's **proxy
+   socket** (`NUCLEUS_DASHBOARD_PROXY_SOCKET`, a Unix socket of mode 0600
+   that the tailnet proxy, running as root, connects to). A request is
+   accepted only when it came over that socket, the socket's peer
+   credentials name a proxy uid (`NUCLEUS_DASHBOARD_PROXY_UIDS`, default
+   `0`), and the client the proxy forwarded (the last `X-Forwarded-For`
+   entry, the one the proxy writes) is not an address of this machine
+   (`getifaddrs`, loopback included). Anything else answers 403
+   `not_through_proxy`: a connection to the loopback TCP port from any
+   process of any user, a process of this machine going through the proxy
+   (`curl $NUCLEUS_PUBLIC_URL/broker/api/lock` arrives from the machine's
+   own tailnet address), a missing or unreadable forwarded client. So the
+   live view is used from the phone or another computer on the tailnet,
+   never from the machine that runs the sessions. The earlier loopback
+   ancestry check (`session_reason`, review M1, M2) is removed: a detached
+   process or any request through the proxy passed it, and on macOS an
+   empty `lsof` answer passed as "another user".
+2. **ADR-040 §6** (`OperatorGate`, 401/403 as for approvals).
+
+The unlock route also asks the broker's `status` first and refuses (403
+`not_allowed`) unless `dashboard_unlock` is true, before it reads the body:
+the workspace user's dashboard never receives a master password.
+
+Then the request goes to the broker after the owner check of
+`client::broker_uid` / `request_to_broker`, at every request
+(`SocketBroker`; `NUCLEUS_BROKER_SOCKET` overrides the default path).
+
+| Route | Broker verb |
+|---|---|
+| `POST /broker/api/unlock` `{master}` | `unlock` |
+| `POST /broker/api/lock` | `lock` |
+| `GET /broker/api/steps` | `steps` |
+| `GET /broker/api/live-view/{step}/frame?after=<seq>` | `step_frame` (waits up to 2 s for a newer frame) |
+| `POST /broker/api/live-view/{step}/input` `{events}` | `step_input` |
+
+Broker refusals map to HTTP codes (`not_allowed` 403, `bad_unlock` 422,
+`locked` 409, `store_unreachable` 503, `step_ended` 410, `bad_request` 400,
+others 502); the message is the broker's fixed text. The wire types are
+ts-rs (`BrokerView`, `BrokerUnlockReq`, `LoginStep`, `LiveFrame`,
+`LiveFrameResp`, `LiveInputEvent`, `LiveInputReq`).
+
+### The master password on the dashboard path
+
+Only with `[dashboard] unlock = true`, on the dashboard of its own OS user.
+
+- The page keeps it in the input element only (no React state), reads it
+  once when sent and clears the field first. The field is a text field
+  drawn as dots (`-webkit-text-security: disc`), so the browser does not
+  offer to save it as a password (review L3), and it is not inside a
+  `<form>`.
+- The route reads the body (JSON only, at most 16 KiB) chunk by chunk into
+  one zeroed buffer of fixed capacity (no growth, so no freed copy), parses
+  it into a `Secret` with `deny_unknown_fields`, answers a body that does
+  not parse with a fixed message, and sends it once on one connection. The
+  request line is written into one zeroed allocation of fixed capacity that
+  refuses to grow (`client::request_line`, review M5). It is never logged,
+  stored or echoed; `TraceLayer` logs no bodies.
+- A dashboard started with the proxy socket hardens itself at start
+  (`broker::harden`: `RLIMIT_CORE` 0, `PR_SET_DUMPABLE` 0 on Linux,
+  `PT_DENY_ATTACH` on macOS) and refuses to start unless its page directory
+  (`NUCLEUS_DASHBOARD_WEB_DIST`), every file in it and every directory above
+  it belong to root or to its own user and are not writable by group or
+  others (review H1: a page the workspace user can rewrite could send the
+  typed password anywhere).
+- Residuals: the browser's own copies (the JavaScript string until
+  collected), hyper's receive buffers, and serde_json's scratch buffer when
+  the password has escapes are not zeroed.
+
+### Failed unlocks (review M3)
+
+`status` carries `failed_in_episode` (failed unlocks in this locked period).
+`broker_waits` gets two columns (migration v2 `adr045-broker-failed-unlocks`:
+`failed`, `failed_alert_outbound_id`). A locked period with a failed unlock
+opens its row like a waiting consumer does, and queues one WhatsApp alert of
+its own (`FAILED_ALERT_TEXT`, dedup `broker-failed-unlock:<episode>`). The
+"what needs you" line of such a row names the failed unlocks. The minute
+tick runs the check, and a failed unlock from the dashboard runs it at once.
+
+### Operator steps and the live login view
+
+- `login::login_or_hold`: a login that ends at a one-time-code field keeps
+  its context instead of closing it (`Outcome::Held`). The broker starts the
+  context's live view (`BrowserContext::live_view`) and records a step
+  (random id, reference, 15-minute deadline). At most 2 steps are held; a
+  third `needs_operator` closes its page and has no step. A browser without a
+  live view (the fakes of `testing`) closes it too.
+- The `login` response is `needs_operator` with `step`. `nucleus broker
+  login` then tells the session that the operator finishes the step in the
+  logins page (with `NUCLEUS_PUBLIC_URL/logins?step=<id>` when set), records
+  the "what needs you" line, and waits with `login_continue`.
+- A task per step checks the held page every 2 s (`login::step_check`):
+  the top frame outside the reference's origins ends it as
+  `destination_refused`; a code or password field still present keeps
+  waiting; otherwise the page moved past the login. The broker then fetches
+  the item again (nothing is kept while the step waits; locked or
+  unreachable ends the step), refuses a state that holds the password
+  (`secret_in_state`), and limits it to the reference's origins (the same
+  `hand_over` as a login). The deadline (`operator_step_expired`) and a lock
+  (`locked`) end it too. On every end the screencast stops and the browser
+  closes; the outcome waits 5 minutes for `login_continue`, which collects it
+  once.
+- The request restriction and the egress proxy of Part 4 stay on while the
+  operator acts: a click that leads to another origin is blocked.
+- **No filled password in a frame** (review M3). Before the screencast
+  starts, `live_view` empties every password field of every frame
+  (`scripts::CLEAR_PASSWORDS`, in the isolated world, with `input` and
+  `change` events so a framework forgets its copy) and counts the ones
+  still filled. A frame that cannot be checked, or a page that puts the
+  password back, refuses the live view: the login answers `needs_operator`
+  without a step and the page closes. A "show password" toggle then shows
+  an empty field.
+- **The step ends at once for frames and input** (review M4). Each step has
+  an `ended` flag, set by a lock (before it answers), by the watch task as
+  soon as `step_check` returns anything but "waiting" (before the state is
+  checked and the browser closes), and read with the deadline by every
+  frame and input request. Input is accepted only while the top frame is
+  still on the held page (same origin and path; a wrong code that reloads
+  the code page keeps it open): once the page navigated (to the account
+  home, or to another code page of the permitted origins), `step_input`
+  answers `step_ended`. Each input batch is checked once before it is sent,
+  so the Enter that submits the code is delivered whole.
+- **Done means moved on** (review L2): `step_check` ends the step only when
+  the top frame left the held page *and* shows no code or password field.
+  A page that only lost its fields keeps waiting. **Not covered:** a click
+  on the site's logo or "cancel" that leads to another page without login
+  fields still ends the step, with the cookies of a session that is not
+  logged in.
+- At most 2 steps: the count and the insert happen under one lock (review
+  L1). Before the first frame, clicks are bounded by the 1280 × 800
+  viewport the live view sets (review L5).
+- **CDP.** `live_view` sets the page's viewport to 1280 × 800
+  (`Emulation.setDeviceMetricsOverride`) and starts `Page.startScreencast`
+  (JPEG, quality 70) on the main page's session. The guard keeps the newest
+  `Page.screencastFrame` of that session only, acknowledges each one, and
+  wakes waiting readers. Input is sent on the main page's session only, as
+  `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` (with the Windows
+  key code for named keys, letters and digits; Enter types `\r`) and
+  `Input.insertText`.
+- **Input bounds** (`InputEvent::check`, in the broker and again in the
+  route): at most 64 events; mouse `move|down|up|wheel`, coordinates 0–8192
+  and inside the last frame's viewport, buttons `left|middle|right|none`, at
+  most 3 clicks; keys `down|up` with names of at most 32 characters and no
+  control characters, text of at most 4; text events of at most 256
+  characters without control characters; modifiers 0–15; unknown fields
+  refused.
+- **Nothing of it reaches the workspace user.** The steps, frames and input
+  verbs answer only the dashboard's own OS user; any process of the
+  workspace user gets `not_allowed` at the broker, and `not_through_proxy`
+  or a confirmation refusal at a dashboard. A session learns only that a
+  login waits (the step id, which grants nothing).
+- The "what needs you" operator-step line points to the logins page; the
+  locked-broker line says to unlock in a terminal of the operator's
+  account.
+
+### Tests
+
+| What | Test |
+|---|---|
+| Live view flow (fake CDP peer, real driver) | `live_tests::the_operator_finishes_a_second_step_in_the_live_view`: the login stops at the code page with a step; the dashboard lists it, receives a frame of the code page (and none when nothing is newer), types the code and Enter; every input goes to the main page's session as CDP input; the code is posted to the permitted site; the waiting client receives only the reference's cookies; frames are acknowledged, the screencast stops and the browser closes; the ended step answers `step_ended` and cannot be collected twice |
+| Only the dashboard user | `only_the_registered_dashboard_reaches_the_live_view`: a session, a session running the dashboard's executable, a detached workspace-user process running it, the dashboard user under a claude ancestor or with another executable, and the operator's own user are refused for steps, frames and input; without `[dashboard]` the dashboard's uid is unknown; an executable the dashboard user owns is refused |
+| H2 | `a_detached_workspace_process_gets_no_dashboard_verb` (lock, unlock, steps, frames, input: all refused, no guess counted, no input sent); `allowlist::tests::parses_and_validates` (`[dashboard]` as the workspace user, the operator or root refused; `unlock` defaults to false) |
+| Default and switch | `the_dashboard_unlock_is_off_by_default` (status says `dashboard` but not `dashboard_unlock`; the unlock is refused untried; the terminal unlocks; the workspace user's status has neither); `the_dashboard_unlocks_and_locks_when_its_unlock_is_on` |
+| Back-off, M6 | `dashboard_failures_never_block_the_terminal_and_no_unlock_while_unlocked` |
+| M3 | `the_live_view_never_shows_the_filled_password` (single-page login with a code field under the filled password field and "show password" on: no frame holds the password; a page that refills it gets no step and closes) |
+| M4 | `a_lock_closes_frames_and_input_at_once` (with a 30 s poll: refused right after the lock answers); `input_stops_when_the_page_leaves_the_held_login_page` (the logged-in page before the check runs; another code page of the origins: the step waits, input is refused) |
+| Input bounds | `out_of_bounds_input_reaches_nothing` (each bound, a point outside the viewport, unknown fields) |
+| Step ends | `a_step_ends_on_lock_and_on_expiry`, `a_step_that_leaves_the_origins_hands_nothing_over` |
+| Failed-unlock item | `alert::tests::failed_unlocks_open_the_item_and_alert_once` |
+| M1 policy | `local_peer::tests::only_another_device_through_the_proxy_passes` (direct connection, another uid on the socket, no or unreadable forwarded client, this machine's tailnet, loopback, v4-mapped and v6 addresses, a forged earlier entry: refused) |
+| M5 | `client::tests::the_request_line_never_reallocates` |
+| Routes | dashboard `handlers::broker::tests::covered_routes_refuse_without_the_confirmation`; `covered_routes_refuse_what_did_not_come_from_another_device_through_the_proxy` (the production check: loopback TCP, uid 501 on the socket, forwarded from this machine, every local address, no forwarded client: 403 and nothing sent); `the_proxy_socket_reports_its_peer_uid` (a real Unix socket served with `ProxyPeer`: the peer uid decides); `the_unlock_flow_sends_the_password_once_and_never_echoes_it` (also: unlock off, or a dashboard the broker does not accept, refused before the body is read, only `status` sent); `the_live_view_flow`; `the_socket_broker_sends_nothing_to_a_socket_that_is_not_the_brokers` |
+| Page helpers | `web/src/lib/liveView.test.ts` (pointer mapping with letterbox, keys, modifiers, paste, batches) |
+| Real Chrome | `chrome::real_tests::real_browser_live_view_finishes_a_second_step` (`#[ignore]`, fails without `NUCLEUS_TEST_CHROME`) |
+
+Not tested here: the page against a real broker, the dashboard started as
+its own OS user behind a real Caddy (the proxy check and the Unix-socket
+wiring are tested with synthetic peers), the page-directory check at start
+and `harden()` in the dashboard, the `CLEAR_PASSWORDS` JavaScript itself
+(the fake applies its effect; real Chrome runs it on the Mac), and the
+real-Chrome test (run on the Mac). The MAX_STEPS race (L1) has no test.
+
 ## "What needs you" items (ADR-046, integration 2026-11-11)
 
 `needs_you::sources::BrokerLogins` reports two kinds of `login` line:
 
 - each open row of `memory/broker_waits.db` (`alert::open_waits`, Part 5):
   `login #<row> · the login broker is locked and refused N requests since
-  it was locked → unlock it with nucleus broker unlock …`, with the row's
-  `opened_at` as its time and `/needs-you?login=<row>` as its route (there
-  is no logins page). The row number is the same item the WhatsApp
+  it was locked → unlock it on the logins page, or with nucleus broker
+  unlock …`, with the row's `opened_at` as its time and
+  `/logins?wait=<row>` as its route; a row with failed unlocks names them
+  instead (Part 7). The row number is the same item the WhatsApp
   alert announced; the minute tick keeps `waiting` current and closes the
   row on an unlock. No store: no line, and the read creates none. The
   source no longer asks the broker's socket itself: the store is the one
@@ -744,7 +1003,8 @@ Code: `core/src/credential_scan/redact.rs`; `nucleus secrets cleanup
 - the last `nucleus broker login` stopped at `needs_operator` and no login
   succeeded since: the login client records the time in chore state
   (`broker:operator-step`) and clears it on a success. This line is
-  unnumbered and names no reference; the operator logs in with
+  unnumbered and names no reference; it points to the logins page, where
+  the operator finishes the step in the live view (Part 7), or logs in with
   `tools/playwright-auth`.
 
 Test: `needs_you::sources::connected_tests::logins_that_need_the_operator_are_listed`
@@ -805,6 +1065,28 @@ sudo install -o root -g wheel -m 0755 target/release/nucleus /usr/local/libexec/
   a root `LaunchDaemon` that creates the directory).
 - The broker runs as a `LaunchDaemon` with `UserName` `_nucleus-broker`,
   `--socket-mode 660`, and the Rule 5 environment (`PATH`).
+- The live view, the dashboard lock and the optional dashboard unlock
+  (Part 7) need a **fifth** OS user, the logins dashboard (for example
+  `_nucleus-dashboard`, created like `_nucleus-broker` and added to
+  `_nucleus-broker-clients`), and `[dashboard]` with its uid. That
+  dashboard runs as a `LaunchDaemon` (root-owned plist, `UserName` the
+  dashboard user; a systemd unit with `User=` on Linux), not as a
+  LaunchAgent of the workspace user, which could edit it. It runs the
+  root-owned copy (`/usr/local/libexec/nucleus/nucleus dashboard`) with
+  `NUCLEUS_DASHBOARD_PROXY_SOCKET` (for example
+  `/var/run/nucleus-dashboard/proxy.sock`, in a directory of that user),
+  `NUCLEUS_DASHBOARD_WEB_DIST` pointing to a root-owned copy of `web/dist`
+  (`sudo install -d -o root -g wheel -m 0755 …` and copy the built files),
+  its own workspace settings, and its own ADR-040 §6 TOTP secret in its own
+  home (the workspace user can read the workspace dashboard's secret, ADR-040
+  §7, so that cookie is not a separate layer there). It still listens on a
+  loopback TCP port of its own (its settings' `[ports] nucleus_dashboard`),
+  but the broker routes are served only on the socket. The tailnet proxy gives it its own site, for example
+  `reverse_proxy unix//var/run/nucleus-dashboard/proxy.sock`, without
+  `trusted_proxies` (so the proxy writes `X-Forwarded-For` itself). The
+  workspace user's dashboard (`tools/launchd/nucleus-dashboard.plist.example`,
+  `target/release/nucleus`) stays as it is and never becomes a broker
+  dashboard (review L4).
 - A value consumer is a root-owned copy too (ADR-028 §2), run by a
   `LaunchDaemon` as its `consumer_uid` (`UserName`, or root). The workspace
   user cannot start or inject into it. Sign it with the hardened runtime
@@ -820,6 +1102,26 @@ chain reads as incomplete and `unlock`, `lock` and `value` are refused. The
 operator unlocks from an SSH session of the operator's own account.
 
 ## Residuals
+
+- **The dashboard path (Part 7).** By default nothing of the master
+  password goes near the workspace user: it is typed only in a terminal of
+  the operator's own account. The broker accepts as its dashboard only a
+  dashboard of its own OS user; no workspace-user process (a session, a
+  detached `tmux` window, a reminder condition, an injected library in a
+  workspace-user process) can lock, unlock, guess, watch a step or type
+  into it (review H2). The routes are served only to another device through
+  the tailnet proxy (review M1). What remains: the logins dashboard user,
+  root and the proxy are trusted; a compromised tailnet device with the
+  operator's confirmation cookie can use the live view and the lock; with
+  `unlock = true`, the master password is typed into that dashboard's page
+  (served from a root-owned directory, hardened process), so that page is
+  a second place where it can be captured, outside the workspace user's
+  reach. The earlier residual text ("it still needs the master password …
+  and the operator confirmation cookie") overstated the old design and no
+  longer applies.
+- The site's own page may keep the filled password in its script state and
+  show it again after the broker emptied the field; the step is then still
+  shown. Such a page already has the password (see the last residual).
 
 - The value verb no longer has the same-user residual of ADR-028 §2 and
   ADR-045 Consequences: no process of the workspace user can receive a
@@ -859,7 +1161,8 @@ operator unlocks from an SSH session of the operator's own account.
 | Nothing on disk | `hardening_sets_no_core_dumps` (runs `harden()` in a child process: core limit 0 soft and hard, not dumpable on Linux). `socket_round_trip_with_peer_credentials` shows only the socket in the socket's directory with the fake store and browser; the real store and browser are not built and need their own check. |
 | Outage | `unreachable_store_refuses_everything`; adapter: `vaultwarden::tests::wrong_password_wrong_org_and_outage` |
 | Store adapter | `vaultwarden::tests::unlocks_fetches_by_reference_and_never_sends_the_master_password` (request bodies and headers: each fetch hits the server, the master password is never sent; what stays in memory is not observable here), `an_expiring_token_is_renewed_with_the_refresh_token`, `the_broker_runs_on_the_adapter`, `the_store_section_is_validated`, `a_prelogin_downgrade_is_refused_before_the_hash_is_sent`, `an_oversized_answer_is_refused`; `vaultwarden::crypto::tests::*` (`kdf_pin_refuses_weaker_or_other_answers`); `allowlist::tests::store_needs_a_kdf_pin` |
-| Dashboard confirmation | `operator_confirmation::tests::fails_closed_until_adr040`; dashboard `handlers::broker::tests::both_routes_refuse_without_the_confirmation` |
+| Dashboard confirmation | dashboard `handlers::broker::tests::covered_routes_refuse_without_the_confirmation`, `covered_routes_refuse_what_did_not_come_from_another_device_through_the_proxy` (Part 7) |
+| Operator step | `live_tests::*` (Part 7); real Chrome: `real_browser_live_view_finishes_a_second_step` |
 | Locked start: item and alert | `broker::alert::tests::one_item_and_one_alert_per_locked_period` (one row and one DM alert per locked period, closed on unlock, new on a new period), `without_whatsapp_the_item_is_still_listed_and_alerted_later`, `the_broker_reports_its_locked_period` |
 | Locked start | `starts_locked_and_the_operator_unlocks` (refusal while locked, counters, the workspace user and sessions cannot unlock or lock, login only for clients); `failed_unlocks_back_off_and_the_back_off_grows`; `the_unlock_client_sends_nothing_to_a_socket_that_is_not_the_brokers` |
 | No value in context | `login_hands_back_only_storage_state_for_the_reference_origins` (exact cookie and origin lists with other sites and subdomains present in the context); `store_and_browser_errors_reach_the_caller_as_codes_only`; `storage_state::tests::finds_the_password_in_any_common_encoding`, `chrome::tests::a_site_that_stores_the_password_hands_back_nothing` (review M1) |
@@ -869,8 +1172,9 @@ operator unlocks from an SSH session of the operator's own account.
 Not tested here: hostile page scripts against a real browser (written in
 `chrome::real_tests`, needs Chrome: run on the Mac), the adapter against a
 real Vaultwarden (never contacted by design; first check on the operator's
-server after Gate −1), the operator step and its routing, the passkey
-fallback, and the "what needs you" page itself (ADR-046 branch).
+server after Gate −1), the operator step's routing to the session chat and
+WhatsApp, the passkey fallback, and the "what needs you" page itself
+(ADR-046 branch). The operator step's live view is tested in Part 7.
 
 ## Review fixes
 
@@ -924,3 +1228,27 @@ Review of the adapter, the browser, the alert and the redaction.
 | T3 names overclaim | renamed; the collection limit described as the server's | — |
 | T4 untested fail-closed claims | failing `Fetch.enable`, workers and unknown target types, storage holding the password, prelogin downgrade | as above |
 | T5 redaction fixture | a value whose labeled copies are all removed, a concurrent reader, mtime-only and inode-only changes | as above; a writer holding a file open is covered by `require_quiet`, not by the per-file check |
+
+## Review fixes, Part 7
+
+Review of the dashboard unlock, the failed-unlock item and the live login
+view. Applied default: dashboard unlock off, unlock in a terminal of the
+operator's OS user, live view only from a dashboard of its own OS user
+(see "The dashboard as a broker caller" for how to switch).
+
+| Finding | Change | Test |
+|---|---|---|
+| H1 password typed into a page the workspace user can rewrite | dashboard unlock off by default (`[dashboard] unlock`); the unlock route refuses before reading the body unless the broker allows this dashboard to unlock; a dashboard with the proxy socket refuses to start unless its page directory is protected | `the_dashboard_unlock_is_off_by_default`, `the_unlock_flow_sends_the_password_once_and_never_echoes_it` |
+| H2 any workspace-user process passes `dashboard_only` | `[dashboard]` uid must be its own OS user (not a client, the operator, root or a consumer); `status` per caller; separate dashboard back-off; `broker lock` checks the socket owner | `a_detached_workspace_process_gets_no_dashboard_verb`, `dashboard_failures_never_block_the_terminal_and_no_unlock_while_unlocked`, `allowlist::tests::parses_and_validates` |
+| M1 peer check bypassed through Caddy | broker routes only on the proxy Unix socket: peer uid a proxy uid, forwarded client not this machine; the loopback ancestry check removed | `only_another_device_through_the_proxy_passes`, `covered_routes_refuse_what_did_not_come_from_another_device_through_the_proxy`, `the_proxy_socket_reports_its_peer_uid` |
+| M2 macOS resolver fails open | the resolver is removed (decisions rest on the socket's peer uid) | as M1 |
+| M3 filled password in a frame | password fields emptied before the live view; a refilled field refuses it | `the_live_view_never_shows_the_filled_password` |
+| M4 input and frames after the step ended | `ended` flag (lock, check result, deadline); input only on the held page | `a_lock_closes_frames_and_input_at_once`, `input_stops_when_the_page_leaves_the_held_login_page` |
+| M5 unhardened dashboard, unzeroed copies | `harden()` with the proxy socket; fixed-capacity body and request-line buffers. **Not changed:** hyper's buffers, serde_json's scratch buffer, the browser's copies | `the_request_line_never_reallocates` |
+| M6 silent guesses while unlocked | `already_unlocked` | `dashboard_failures_never_block_the_terminal_and_no_unlock_while_unlocked` |
+| L1 MAX_STEPS race | count and insert under one lock | — |
+| L2 "done" without moving on | the held URL must change too; a logo or "cancel" click is **not** covered | covered indirectly (`input_stops_when_the_page_leaves_the_held_login_page`: a field-less moment on the held page does not end it) |
+| L3 browser saves the master password | text field drawn as dots | — (browser) |
+| L4 plist template | documented: the workspace dashboard's template stays; the logins dashboard is a separate LaunchDaemon (no template yet) | — |
+| L5 coordinates before the first frame | bounded by the live viewport | — |
+| Tests that did not test their claim | the session-peer test replaced by tests of the production proxy check and the real socket wiring; the dashboard positive caller is now a separate uid; lock and navigation checked for immediate refusal | as above |

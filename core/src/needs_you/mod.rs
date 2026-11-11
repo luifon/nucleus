@@ -103,11 +103,14 @@ pub enum LoginNeed {
     /// locked period: row `wait` of `memory/broker_waits.db`
     /// (`broker::alert`), the line's number. One WhatsApp alert went out
     /// for it.
-    BrokerLocked { wait: i64, waiting: u64 },
+    /// `failed`: unlocks that failed in the period (a wrong master
+    /// password; review M3), alerted once on WhatsApp too.
+    BrokerLocked { wait: i64, waiting: u64, failed: u64 },
     /// The last `nucleus broker login` stopped at a step only the operator
     /// can do (a one-time code, a CAPTCHA, a phone approval), and no login
-    /// succeeded since. The live view (ADR-045 §6) is not built. There is
-    /// no store of operator steps, so this line carries no number.
+    /// succeeded since. The broker holds the page for the dashboard's live
+    /// login view (ADR-045 §6). The step's id is not stored, so this line
+    /// carries no number.
     OperatorStep,
 }
 
@@ -236,23 +239,32 @@ impl Pending {
                 format!("approve or deny #{request}"),
                 format!("/approvals?request={request}"),
             ),
-            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting } } => w(
+            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed: 0 } } => w(
                 wait,
                 format!(
                     "the login broker is locked and refused {} since it was locked",
                     plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
                 ),
                 "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
-                // No page of its own: the list itself, with the item's number.
-                format!("/needs-you?login={wait}"),
+                format!("/logins?wait={wait}"),
+            ),
+            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed } } => w(
+                wait,
+                format!(
+                    "the login broker is locked; {} failed and it refused {} since it was locked",
+                    plural(failed.min(i64::MAX as u64) as i64, "unlock", "unlocks"),
+                    plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
+                ),
+                "if those unlocks were not yours, someone is trying the master password: check the broker log, then unlock it yourself".into(),
+                format!("/logins?wait={wait}"),
             ),
             Pending::Login { need: LoginNeed::OperatorStep } => Written {
                 numbered: false,
                 ..w(
                     2,
                     "a login stopped at a step only you can do".into(),
-                    "log in with tools/playwright-auth, then run the waiting task again".into(),
-                    "/needs-you".into(),
+                    "finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again".into(),
+                    "/logins".into(),
                 )
             },
             Pending::WorkPlan { item, version } => w(
@@ -606,12 +618,16 @@ mod tests {
                 "approval #5 · delete escalation waits → approve or deny #5",
             ),
             (
-                Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2 } },
+                Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2, failed: 0 } },
                 "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
             ),
             (
+                Pending::Login { need: LoginNeed::BrokerLocked { wait: 4, waiting: 0, failed: 1 } },
+                "login #4 · the login broker is locked; 1 unlock failed and it refused 0 requests since it was locked → if those unlocks were not yours, someone is trying the master password: check the broker log, then unlock it yourself",
+            ),
+            (
                 Pending::Login { need: LoginNeed::OperatorStep },
-                "login · a login stopped at a step only you can do → log in with tools/playwright-auth, then run the waiting task again",
+                "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
             ),
             (
                 Pending::WorkPlan { item: 12, version: 2 },
