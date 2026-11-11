@@ -82,11 +82,20 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             } else {
                 request
             };
-            let Some(p) = areas.iter().find(|p| p.name == name) else {
+            let pool = crate::skill_learner::open(&ws).await?;
+            // The folder and the permission come from the registry bytes
+            // whose hash was checked (review M1).
+            let trusted = crate::agents::trust::trusted_profiles(
+                &pool,
+                &ws,
+                &Registry::load_from(ws.join("agents.toml"))?,
+                &pipeline_repos(&settings),
+            )
+            .await?;
+            let Some(p) = trusted.iter().find(|p| p.kind == profiles::ProfileKind::Area && p.name == name) else {
                 let names: Vec<&str> = areas.iter().map(|p| p.name.as_str()).collect();
                 bail!("there is no area agent `{name}` (areas: {})", if names.is_empty() { "none".into() } else { names.join(", ") });
             };
-            let pool = crate::skill_learner::open(&ws).await?;
             let t = crate::agents::profile_task::area_session(&ws, &pool, p, &request).await?;
             let task = crate::cmd::tasks::start_profile_task(&ws, &settings, t, &requested_by).await?;
             println!(

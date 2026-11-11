@@ -104,6 +104,7 @@ async fn ws() -> Ws {
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), SKILL).unwrap();
     private_git::commit_paths(&private, &["agents", ".claude"], "fixture").unwrap();
+    crate::agents::evidence::ledgers_for_test(&ws).await;
     let pool = crate::skill_learner::open(&ws).await.unwrap();
     crate::agents::trust::record_knowledge(&pool, &ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
     for item in [3, 5] {

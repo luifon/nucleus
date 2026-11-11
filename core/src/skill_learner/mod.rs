@@ -379,6 +379,27 @@ crate::migrate::Migration {
         ALTER TABLE knowledge_reviews_v10 RENAME TO knowledge_reviews;
         CREATE INDEX IF NOT EXISTS knowledge_reviews_profile ON knowledge_reviews(profile, pass)",
     ),
+},
+// ADR-042 review fixes (H1, M4): the ADR-040 request a draft-pr
+// publication waits on, and where each accepted knowledge change was
+// learned (so content learned for one repository is never published to
+// another).
+crate::migrate::Migration {
+    version: 11,
+    name: "adr042-publication-approvals-sources",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE repo_outputs ADD COLUMN approval_request INTEGER;
+        CREATE TABLE IF NOT EXISTS knowledge_sources (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile       TEXT NOT NULL,
+            suggestion_id INTEGER NOT NULL,
+            source        TEXT NOT NULL,
+            reference     TEXT,
+            repository    TEXT,
+            recorded_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS knowledge_sources_profile ON knowledge_sources(profile)",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

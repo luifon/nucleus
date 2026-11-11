@@ -434,6 +434,7 @@ max_runtime_hours = 12
 # session_review_idle_mins = 30   # a session is reviewed once its transcript was quiet this long
 # session_review_max_chars = 40000
 # output_check_secs = 3600        # how often the work tick checks engineers' repository output (draft-pr, local)
+# session_review_exclude_dirs = []  # folders whose Claude Code sessions the nightly review never reads (other automation's worktrees)
 
 # ADR-027 WhatsApp connection circuit breaker. Defaults are sane; every
 # value is optional. ladder_ms = reconnect backoff per consecutive quick

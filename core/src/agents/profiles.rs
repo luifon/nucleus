@@ -637,9 +637,25 @@ fn read_private(workspace_root: &Path) -> Result<Option<PrivateRegistry>> {
 /// without a private registry. A pipeline repository seen for the first
 /// time gets its binding stored (and committed in `.nucleus/`).
 pub fn load(workspace_root: &Path, registry: &Registry, pipeline_repos: &[String]) -> Result<Vec<Profile>> {
+    ensure_real_dirs(workspace_root, None)?;
+    let text = read_regular(&registry_path(workspace_root), MAX_REGISTRY_BYTES)?;
+    load_from_text(workspace_root, registry, pipeline_repos, text.as_deref())
+}
+
+/// [`load`] from the private registry text `private` (`None`: there is
+/// none), read once by the caller. A caller that checked the text's hash
+/// ([`super::trust::trusted_profiles`]) builds the profiles from exactly
+/// the bytes it checked, never from a second read of the file.
+pub fn load_from_text(
+    workspace_root: &Path,
+    registry: &Registry,
+    pipeline_repos: &[String],
+    private: Option<&str>,
+) -> Result<Vec<Profile>> {
+    let parsed = || private.map(parse_registry).transpose();
     let (profiles, new) = build(
         registry,
-        read_private(workspace_root)?,
+        parsed()?,
         &read_bindings(workspace_root)?,
         pipeline_repos,
         &profile_dirs(workspace_root),
@@ -650,8 +666,7 @@ pub fn load(workspace_root: &Path, registry: &Registry, pipeline_repos: &[String
     // Again under the lock: another process may have bound them first.
     let _lock = lock_registry(workspace_root)?;
     let mut bindings = read_bindings(workspace_root)?;
-    let (profiles, new) =
-        build(registry, read_private(workspace_root)?, &bindings, pipeline_repos, &profile_dirs(workspace_root))?;
+    let (profiles, new) = build(registry, parsed()?, &bindings, pipeline_repos, &profile_dirs(workspace_root))?;
     if !new.is_empty() {
         let names: Vec<String> = new.iter().map(|b| format!("{} → {}", b.github, b.name)).collect();
         bindings.extend(new);

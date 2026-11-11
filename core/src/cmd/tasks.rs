@@ -184,6 +184,10 @@ pub async fn start_profile_task(
         requires: None,
     };
     let scope = authorize(&caller, &probe)?;
+    if let Scope::Origin { .. } = &scope {
+        let lids = crate::whatsapp_queue::accepted_operator_lids(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await;
+        profile_scope_allowed(&scope, crate::whatsapp_queue::allowed_dm_digits().first().map(String::as_str), &lids)?;
+    }
     let (origin, origin_ref) = match &scope {
         Scope::Operator => ("cli".to_string(), None),
         Scope::Origin { origin, origin_ref } => (origin.clone(), Some(origin_ref.clone())),
@@ -217,6 +221,25 @@ pub async fn start_profile_task(
     .await?;
     tasks::launch_worker(ws, &pool, &task.id).await?;
     Ok(task)
+}
+
+/// Engineer questions and area sessions carry the operator's private
+/// knowledge, and their result goes back to the chat that asked (review
+/// M2). From a chat, only the operator's own identity may start one (the
+/// `isOperatorId` rule: his phone digits or one of his LIDs); another
+/// allowed contact's DM is refused in code, whatever its session was told.
+pub(crate) fn profile_scope_allowed(scope: &Scope, operator_phone: Option<&str>, operator_lids: &[String]) -> Result<()> {
+    match scope {
+        Scope::Operator => Ok(()),
+        Scope::Origin { origin, origin_ref }
+            if origin == "whatsapp-dm" && crate::whatsapp_queue::is_operator_chat_in(origin_ref, operator_phone, operator_lids) =>
+        {
+            Ok(())
+        }
+        Scope::Origin { .. } => bail!(
+            "only the operator may ask an engineer or start an area agent; this chat is not the operator's own DM"
+        ),
+    }
 }
 
 /// Entry point for `nucleus tasks`. `args` includes argv[0].
@@ -478,6 +501,26 @@ fn duration(t: &Task) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_operators_own_chat_may_start_a_profile_task() {
+        let phone = Some("5511999990000");
+        let lids = vec!["123456789012345".to_string()];
+        let chat = |r: &str| Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: r.into() };
+        assert!(profile_scope_allowed(&Scope::Operator, phone, &lids).is_ok());
+        assert!(profile_scope_allowed(&chat("5511999990000@s.whatsapp.net"), phone, &lids).is_ok());
+        assert!(profile_scope_allowed(&chat("123456789012345@lid"), phone, &lids).is_ok());
+        // Another allowed contact's DM is refused in code (review M2).
+        assert!(profile_scope_allowed(&chat("5511888880000@s.whatsapp.net"), phone, &lids).is_err());
+        assert!(profile_scope_allowed(&chat("999999999999999@lid"), phone, &lids).is_err());
+        // A LID is never matched by phone digits, a group never counts, and
+        // without a configured operator nobody is the operator.
+        assert!(profile_scope_allowed(&chat("123456789012345@s.whatsapp.net"), phone, &lids).is_err());
+        assert!(profile_scope_allowed(&chat("5511999990000-1@g.us"), phone, &lids).is_err());
+        assert!(profile_scope_allowed(&chat("5511999990000@s.whatsapp.net"), None, &[]).is_err());
+        let other = Scope::Origin { origin: "discord-home".into(), origin_ref: "5511999990000".into() };
+        assert!(profile_scope_allowed(&other, phone, &lids).is_err());
+    }
 
     fn caller(role: Role, hop: u8) -> Caller {
         Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }

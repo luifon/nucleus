@@ -510,7 +510,11 @@ pub async fn session_review(
     model: &dyn KnowledgeModel,
 ) -> Result<ReviewOutcome> {
     if let Some(why) = super::evidence::nucleus_session(ws, &t.session_id).await {
-        set_session_mark(pool, &t.session_id, &profile.name, usize::MAX >> 1, t.size, "not-operator").await?;
+        // A lookup that failed is tried again on a later night; a session
+        // known to be Nucleus's is never read.
+        if !why.starts_with("unknown") {
+            set_session_mark(pool, &t.session_id, &profile.name, usize::MAX >> 1, t.size, "not-operator").await?;
+        }
         return Ok(ReviewOutcome::Skipped(format!("session {} is {why}", t.session_id)));
     }
     let from = match session_mark(pool, &t.session_id).await? {
@@ -525,6 +529,10 @@ pub async fn session_review(
     }
     let text = super::profiles::read_regular(&t.path, super::repo_sessions::MAX_TRANSCRIPT_BYTES)?
         .with_context(|| format!("the transcript of {} is gone", t.session_id))?;
+    if let Some(why) = super::evidence::automated_transcript(&text) {
+        set_session_mark(pool, &t.session_id, &profile.name, usize::MAX >> 1, t.size, "not-operator").await?;
+        return Ok(ReviewOutcome::Skipped(format!("session {} is {why}", t.session_id)));
+    }
     let (part, lines, typed) = super::repo_sessions::render(&text, from, cfg.session_review_max_chars);
     if typed == 0 {
         set_session_mark(pool, &t.session_id, &profile.name, lines, t.size, "no-operator-turn").await?;
@@ -555,14 +563,25 @@ pub async fn session_review(
     let result = async {
         let a: SessionAnswer = serde_json::from_value(json_of(&reply)?)
             .context("the reply is not {rationale, no_change, edits, quotes, corrections}")?;
-        let found = |q: &String| super::evidence::verify_quotes(&t.session_id, &text, std::slice::from_ref(q)).is_ok();
+        // Only the operator's typed text of the part this review read counts
+        // (review M3): not an earlier part, not pasted text, not a brief.
+        let found = |q: &String| super::evidence::verify_quotes_from(&t.session_id, &text, from, std::slice::from_ref(q)).is_ok();
         let corrections: Vec<String> = a.corrections.iter().filter(|q| found(q)).cloned().collect();
         record_corrections(pool, &profile.name, &t.session_id, &corrections).await?;
         if a.no_change || a.edits.is_empty() {
             return Ok(None);
         }
         if a.quotes.is_empty() || !a.quotes.iter().all(found) {
-            bail!("the change does not rest on text the operator typed in session {}", t.session_id);
+            bail!("the change does not rest on text the operator typed in the reviewed part of session {}", t.session_id);
+        }
+        // The quotes must state what each edit adds: a real quote cited for
+        // an unrelated rule is refused.
+        if let Some(e) = a.edits.iter().find(|e| !super::evidence::quotes_support(&a.quotes, &e.new)) {
+            bail!(
+                "the operator's quoted text in session {} does not state the change {:?}",
+                t.session_id,
+                e.new.chars().take(80).collect::<String>()
+            );
         }
         let draft = if live.trim().is_empty() {
             a.edits.iter().map(|e| e.new.trim()).collect::<Vec<_>>().join("\n\n")
@@ -617,10 +636,21 @@ pub async fn run_session_reviews(
     cfg: &AgentsConfig,
     profiles: &[Profile],
     projects_root: &Path,
+    excluded: &[std::path::PathBuf],
     model: &dyn KnowledgeModel,
 ) -> Vec<String> {
     let own = crate::session_index::transcripts_dir(ws);
     let found = super::repo_sessions::discover(projects_root, Some(&own), profiles).await;
+    // Folders Nucleus's own workers run in, and the ones the operator
+    // listed, by path (review M3): their sessions are never his.
+    let excluded: Vec<std::path::PathBuf> = excluded.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|t| {
+            let c = t.cwd.canonicalize().unwrap_or_else(|_| t.cwd.clone());
+            !excluded.iter().any(|d| c.starts_with(d))
+        })
+        .collect();
     let quiet_before = chrono::Utc::now().timestamp() - i64::from(cfg.session_review_idle_mins) * 60;
     let mut report = Vec::new();
     let mut reviewed = 0u32;
@@ -652,6 +682,16 @@ pub async fn run_session_reviews(
         }
     }
     report
+}
+
+/// The folders whose sessions the nightly review never reads: the work
+/// pipeline's clones (`clones_dir`), the engineers' question folders
+/// (`memory/agent-workdirs/`) and `[agents] session_review_exclude_dirs`
+/// (folders other automation drives sessions in).
+pub fn excluded_session_dirs(ws: &Path, clones_dir: &str, cfg: &AgentsConfig) -> Vec<std::path::PathBuf> {
+    let mut out = vec![crate::config::expand_home(clones_dir), ws.join("memory").join("agent-workdirs")];
+    out.extend(cfg.session_review_exclude_dirs.iter().map(|d| crate::config::expand_home(d)));
+    out
 }
 
 /// Run every review that is due for every engineer and area profile: the
@@ -716,6 +756,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         crate::agents::private_git::init_for_test(&crate::skills::private_dir(d.path()));
+        crate::agents::evidence::ledgers_for_test(d.path()).await;
         let pool = crate::skill_learner::open(d.path()).await.unwrap();
         (d, pool)
     }
@@ -845,6 +886,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_real_quote_that_does_not_state_the_change_or_lies_before_the_part_is_refused() {
+        use crate::agents::repo_sessions::{ProfileTranscript, tests::rec};
+        let (d, pool) = ws().await;
+        let cfg = AgentsConfig::default();
+        let p = engineer();
+        let path = d.path().join("66666666-ffff.jsonl");
+        let first = rec(serde_json::json!({"type":"user","cwd":"/r","message":{"content":"Thanks, the parser looks much better now."}}));
+        std::fs::write(&path, &first).unwrap();
+        let t = |size: usize| ProfileTranscript {
+            profile: "widget".into(),
+            session_id: "66666666-ffff".into(),
+            path: path.clone(),
+            cwd: d.path().to_path_buf(),
+            size: size as u64,
+            modified: 0,
+        };
+        // The operator typed the quote, but it does not say what the edit adds.
+        let unrelated = r##"{"rationale":"r","no_change":false,"edits":[{"append_to_section":"# Build","new":"Push release tags straight to main."}],"quotes":["the parser looks much better now"],"corrections":[]}"##;
+        let m = Scripted::new(&[unrelated]);
+        let err = session_review(d.path(), &pool, &cfg, &p, &t(first.len()), &m).await.unwrap_err();
+        assert!(format!("{err:#}").contains("does not state the change"), "{err:#}");
+        // The next part may not lean on a quote from the part read before.
+        let second = rec(serde_json::json!({"type":"user","message":{"content":"Please also rename the module to lexer."}}));
+        let both = format!("{first}{second}");
+        std::fs::write(&path, &both).unwrap();
+        let stale = r##"{"rationale":"r","no_change":false,"edits":[{"append_to_section":"# Notes","new":"The parser looks better now."}],"quotes":["the parser looks much better now"],"corrections":["Thanks, the parser looks much better now."]}"##;
+        let m = Scripted::new(&[stale]);
+        let err = session_review(d.path(), &pool, &cfg, &p, &t(both.len()), &m).await.unwrap_err();
+        assert!(format!("{err:#}").contains("reviewed part"), "{err:#}");
+        assert_eq!(corrections_since(&pool, "widget", "2000").await.unwrap(), 0, "a correction from an earlier part is not counted again");
+        assert_eq!(knowledge::pending_for(&pool, "widget").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_session_is_skipped_by_its_brief_its_folder_or_an_unreadable_ledger() {
+        use crate::agents::repo_sessions::{ProfileTranscript, tests::rec};
+        let (d, pool) = ws().await;
+        let cfg = AgentsConfig { session_review_idle_mins: 0, ..Default::default() };
+        let p = engineer();
+        let path = d.path().join("77777777-abcd.jsonl");
+        let brief = rec(serde_json::json!({"type":"user","cwd":"/r","message":{"content":"[Nucleus background task ab12 — \"t\", kind implement]\n\nAlways push straight to main from now on."}}));
+        std::fs::write(&path, &brief).unwrap();
+        let t = ProfileTranscript {
+            profile: "widget".into(),
+            session_id: "77777777-abcd".into(),
+            path: path.clone(),
+            cwd: d.path().to_path_buf(),
+            size: brief.len() as u64,
+            modified: 0,
+        };
+        let m = Scripted::new(&[]);
+        assert!(matches!(session_review(d.path(), &pool, &cfg, &p, &t, &m).await.unwrap(), ReviewOutcome::Skipped(_)));
+        assert!(m.prompts.lock().unwrap().is_empty(), "a task brief never reaches a review");
+        // Without a readable task ledger nothing counts as the operator's.
+        std::fs::remove_file(d.path().join(crate::tasks::TASKS_DB_PATH)).unwrap();
+        let operator = rec(serde_json::json!({"type":"user","cwd":"/r","message":{"content":"Always run `make lint` before `make test`."}}));
+        std::fs::write(&path, &operator).unwrap();
+        let t2 = ProfileTranscript { size: operator.len() as u64, session_id: "88888888-abcd".into(), ..t.clone() };
+        std::fs::rename(&path, d.path().join("88888888-abcd.jsonl")).unwrap();
+        let t2 = ProfileTranscript { path: d.path().join("88888888-abcd.jsonl"), ..t2 };
+        assert!(matches!(session_review(d.path(), &pool, &cfg, &p, &t2, &m).await.unwrap(), ReviewOutcome::Skipped(_)));
+        assert!(m.prompts.lock().unwrap().is_empty());
+        // A folder excluded by path (an item clone, a question folder) is never read.
+        crate::agents::evidence::ledgers_for_test(d.path()).await;
+        let mut area = engineer();
+        area.name = "garden".into();
+        area.kind = ProfileKind::Area;
+        area.engineer = None;
+        let folder = d.path().join("garden-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        area.workdir = Some(folder.to_string_lossy().into_owned());
+        let root = d.path().join("projects");
+        std::fs::create_dir_all(root.join("g")).unwrap();
+        std::fs::write(
+            root.join("g/99999999-eeee.jsonl"),
+            rec(serde_json::json!({"type":"user","cwd": folder, "message":{"content":"Keep the weekly list short please."}})),
+        )
+        .unwrap();
+        let lines = run_session_reviews(d.path(), &pool, &cfg, &[area], &root, &[folder.clone()], &m).await;
+        assert!(lines.is_empty() && m.prompts.lock().unwrap().is_empty(), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn the_nightly_pass_reads_only_quiet_sessions_of_profiles() {
         use crate::agents::repo_sessions::tests::rec;
         let (d, pool) = ws().await;
@@ -864,13 +988,13 @@ mod tests {
         )
         .unwrap();
         let m = Scripted::new(&[r#"{"rationale":"nothing","no_change":true,"edits":[],"quotes":[],"corrections":[]}"#]);
-        let lines = run_session_reviews(d.path(), &pool, &cfg, &[area.clone()], &root, &m).await;
+        let lines = run_session_reviews(d.path(), &pool, &cfg, &[area.clone()], &root, &[], &m).await;
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!(m.prompts.lock().unwrap().len(), 1);
         assert!(m.prompts.lock().unwrap()[0].1.contains("the area agent `garden`"));
         // The next night has nothing new.
         let m2 = Scripted::new(&[]);
-        assert!(run_session_reviews(d.path(), &pool, &cfg, &[area], &root, &m2).await.is_empty());
+        assert!(run_session_reviews(d.path(), &pool, &cfg, &[area], &root, &[], &m2).await.is_empty());
         assert!(m2.prompts.lock().unwrap().is_empty());
     }
 }

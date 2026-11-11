@@ -708,6 +708,7 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
             &settings.agents,
             &registry.profiles,
             &root,
+            &nucleus_core::agents::knowledge_review::excluded_session_dirs(workspace_root, &settings.work.clones_dir, &settings.agents),
             &model,
         )
         .await;

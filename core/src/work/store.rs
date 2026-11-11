@@ -2132,6 +2132,18 @@ pub async fn meta(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT value FROM meta WHERE key = ?1").bind(key).fetch_optional(pool).await?)
 }
 
+/// Remove every `revertpoll:<id>` row of an item the revert poll no longer
+/// watches (`watched`): its poll time is not needed again (review L8).
+pub async fn prune_revert_polls(pool: &SqlitePool, watched: &[i64]) -> Result<u64> {
+    let keep: Vec<String> = watched.iter().map(|i| format!("'revertpoll:{i}'")).collect();
+    let sql = if keep.is_empty() {
+        "DELETE FROM meta WHERE key LIKE 'revertpoll:%'".to_string()
+    } else {
+        format!("DELETE FROM meta WHERE key LIKE 'revertpoll:%' AND key NOT IN ({})", keep.join(","))
+    };
+    Ok(sqlx::query(&sql).execute(pool).await?.rows_affected())
+}
+
 pub async fn set_meta(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
     sqlx::query("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .bind(key)

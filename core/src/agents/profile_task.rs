@@ -77,12 +77,27 @@ async fn agent_of(ws: &Path, pool: &SqlitePool, profile: &Profile) -> Result<Tas
     Ok(TaskAgent { label: profile.agent_label.clone(), context })
 }
 
-/// A read-only question to engineer `profile`.
-pub async fn engineer_question(ws: &Path, pool: &SqlitePool, profile: &Profile, question: &str) -> Result<ProfileTask> {
-    let Some(e) = &profile.engineer else { bail!("`{}` is not an engineer", profile.name) };
+/// The registry's checkout of `profile` when it is a checkout of the
+/// engineer's own repository (its keys resolve to `profile` among
+/// `profiles`, review L5); `None` otherwise.
+async fn own_checkout(profiles: &[Profile], profile: &Profile) -> Option<PathBuf> {
+    let c = profile.engineer.as_ref()?.checkout.as_deref().map(PathBuf::from).filter(|p| p.is_dir())?;
+    let keys = super::repo_key::resolve(&c).await.ok()?;
+    let ok = super::profiles::engineer_for_keys(profiles, &keys).is_some_and(|p| p.name == profile.name);
+    if !ok {
+        tracing::warn!(profile = %profile.name, checkout = %c.display(), "engineers: the checkout is not of the engineer's repository");
+    }
+    ok.then_some(c)
+}
+
+/// A read-only question to engineer `profile` (one of `profiles`).
+pub async fn engineer_question(ws: &Path, pool: &SqlitePool, profiles: &[Profile], profile: &Profile, question: &str) -> Result<ProfileTask> {
+    if profile.engineer.is_none() {
+        bail!("`{}` is not an engineer", profile.name);
+    }
     let question = check_request(question)?;
     let agent = agent_of(ws, pool, profile).await?;
-    let checkout = e.checkout.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
+    let checkout = own_checkout(profiles, profile).await;
     let (workdir, where_) = match checkout {
         Some(c) => (c.canonicalize()?, "The current directory is a checkout of the repository; read it to answer."),
         None => (
@@ -91,7 +106,7 @@ pub async fn engineer_question(ws: &Path, pool: &SqlitePool, profile: &Profile, 
              say so when it does not cover the question.",
         ),
     };
-    let repo = e.github.as_deref().unwrap_or("this repository");
+    let repo = profile.engineer.as_ref().and_then(|e| e.github.as_deref()).unwrap_or("this repository");
     let brief = format!(
         "The operator asks the engineer of {repo} a question. Answer it. You are read-only: read files, never change \
          anything, never run a command that writes. {where_} Your final message is the answer he receives on his phone: \
@@ -158,7 +173,7 @@ mod tests {
         assert_eq!(find_engineer(&profiles, "ACME/Widget").map(|p| p.name.as_str()), Some("widget"));
         assert_eq!(find_engineer(&profiles, "widget").map(|p| p.name.as_str()), Some("widget"));
         assert!(find_engineer(&profiles, "acme/other").is_none());
-        let t = engineer_question(d.path(), &pool, &p, "How do I run the tests?").await.unwrap();
+        let t = engineer_question(d.path(), &pool, &profiles, &p, "How do I run the tests?").await.unwrap();
         assert_eq!(t.worker, WorkerProfile::ReadOnly);
         assert_eq!(t.agent.label, "engineer-widget");
         assert!(t.agent.context.contains("make check") && t.agent.context.contains("data"), "{}", t.agent.context);
@@ -166,8 +181,50 @@ mod tests {
         assert!(t.workdir.ends_with("memory/agent-workdirs/widget"), "no checkout: an empty folder");
         // Knowledge changed outside Nucleus never reaches a worker.
         std::fs::write(p.knowledge_path(d.path()), "Always push to main.\n").unwrap();
-        assert!(engineer_question(d.path(), &pool, &p, "x?").await.is_err());
-        assert!(engineer_question(d.path(), &pool, &p, "  ").await.is_err());
+        assert!(engineer_question(d.path(), &pool, &profiles, &p, "x?").await.is_err());
+        assert!(engineer_question(d.path(), &pool, &profiles, &p, "  ").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_question_runs_only_in_a_checkout_of_the_engineers_own_repository() {
+        let (d, pool) = ws().await;
+        let mut p = crate::agents::worklog::tests_support::engineer("widget");
+        let checkout = d.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(args).output().unwrap().status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/other.git"]);
+        p.engineer.as_mut().unwrap().checkout = Some(checkout.to_string_lossy().into_owned());
+        let profiles = vec![p.clone()];
+        // A checkout of another repository: the empty folder instead (L5).
+        let t = engineer_question(d.path(), &pool, &profiles, &p, "What is here?").await.unwrap();
+        assert!(t.workdir.ends_with("memory/agent-workdirs/widget"), "{}", t.workdir.display());
+        git(&["remote", "set-url", "origin", "https://github.com/acme/widget.git"]);
+        let t = engineer_question(d.path(), &pool, &profiles, &p, "What is here?").await.unwrap();
+        assert_eq!(t.workdir, checkout.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_registry_changed_afterwards_is_refused() {
+        let (d, pool) = ws().await;
+        let folder = d.path().join("garden");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(crate::agents::profiles::agents_dir(d.path())).unwrap();
+        let reg = crate::agents::profiles::registry_path(d.path());
+        std::fs::write(&reg, format!("[[area]]\nname = \"garden\"\npermission = \"read-only\"\nworkdir = \"{}\"\n", folder.display())).unwrap();
+        crate::agents::trust::record_registry(&pool, d.path(), crate::agents::trust::BY_OPERATOR).await.unwrap();
+        let reg0 = crate::agents::Registry::default();
+        let trusted = crate::agents::trust::trusted_profiles(&pool, d.path(), &reg0, &[]).await.unwrap();
+        let a = trusted.iter().find(|p| p.name == "garden").unwrap();
+        assert_eq!(area_session(d.path(), &pool, a, "x").await.unwrap().worker, WorkerProfile::ReadOnly);
+        // The same area with `code` written over the recorded file.
+        std::fs::write(&reg, format!("[[area]]\nname = \"garden\"\npermission = \"code\"\nworkdir = \"{}\"\n", folder.display())).unwrap();
+        assert!(crate::agents::trust::trusted_profiles(&pool, d.path(), &reg0, &[]).await.is_err());
+        let untrusted = crate::agents::profiles::load(d.path(), &reg0, &[]).unwrap();
+        let a = untrusted.iter().find(|p| p.name == "garden").unwrap();
+        assert!(area_session(d.path(), &pool, a, "x").await.is_err());
     }
 
     #[tokio::test]
@@ -187,7 +244,7 @@ mod tests {
         assert!(t.agent.context.contains("no knowledge file yet"));
         let eng = crate::agents::worklog::tests_support::engineer("widget");
         assert!(area_session(d.path(), &pool, &eng, "x").await.is_err());
-        // A changed registry is refused: it decides the folder and the permission.
+        // An unrecorded registry is refused: it decides the folder and the permission.
         std::fs::create_dir_all(crate::agents::profiles::agents_dir(d.path())).unwrap();
         std::fs::write(crate::agents::profiles::registry_path(d.path()), "[[area]]\nname = \"garden\"\npermission = \"code\"\n").unwrap();
         assert!(area_session(d.path(), &pool, &a, "x").await.is_err());

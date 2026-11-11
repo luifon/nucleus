@@ -1405,6 +1405,10 @@ pub struct AgentsConfig {
     /// How often the work tick checks whether an engineer's repository
     /// output (§3.4) is out of date, in seconds.
     pub output_check_secs: u64,
+    /// Folders whose Claude Code sessions the nightly review never reads
+    /// (`~/` is expanded): sessions other automation drives through the
+    /// interactive CLI there are not the operator's typing.
+    pub session_review_exclude_dirs: Vec<String>,
 }
 
 impl Default for AgentsConfig {
@@ -1422,6 +1426,7 @@ impl Default for AgentsConfig {
             session_review_idle_mins: 30,
             session_review_max_chars: 40_000,
             output_check_secs: 3_600,
+            session_review_exclude_dirs: Vec::new(),
         }
     }
 }

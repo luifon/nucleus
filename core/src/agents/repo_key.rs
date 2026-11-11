@@ -75,8 +75,14 @@ pub fn valid_commit(s: &str) -> bool {
 
 /// Run git in `dir` without the system or global configuration, hooks or
 /// the file-system monitor, and with no inherited `GIT_*` variable.
+///
+/// The binary is the process's pinned git (`crate::work::tools::git_pin`,
+/// review L4), its hash checked right before the spawn: this runs from the
+/// work tick and on any folder a transcript names.
 async fn git(dir: &Path, args: &[&str]) -> Result<Option<String>> {
-    let mut cmd = tokio::process::Command::new("git");
+    let pin = crate::work::tools::git_pin()?;
+    pin.verify().map_err(|e| anyhow::anyhow!("git changed since Nucleus started: {e}"))?;
+    let mut cmd = tokio::process::Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
         if k.starts_with("GIT_") {

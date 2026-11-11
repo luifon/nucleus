@@ -120,11 +120,18 @@ impl ActionIdentity {
                 Some(site) => format!("submit a form on {site}"),
                 None => "submit a web form".to_string(),
             },
+            ActionKind::GitPush if self.tool == ENGINEER_OUTPUT_TOOL => {
+                "publish an engineer's knowledge to its repository (a draft pull request)".to_string()
+            }
             ActionKind::GitPush => "run git push".to_string(),
             ActionKind::Delete => "delete files outside its working folder".to_string(),
         }
     }
 }
+
+/// The `tool` of an engineer's repository output (ADR-042 §3.4): Nucleus
+/// code, not a session's tool call, asks the operator before it publishes.
+pub const ENGINEER_OUTPUT_TOOL: &str = "nucleus-engineer-output";
 
 /// The action hash (ADR-040 §2).
 pub fn action_hash(id: &ActionIdentity) -> String {

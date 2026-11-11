@@ -2501,6 +2501,16 @@ fn agent_profiles(ctx: &Ctx) -> Result<Vec<crate::agents::profiles::Profile>> {
     crate::agents::profiles::load(&ctx.ws, &registry, &repos)
 }
 
+/// [`agent_profiles`] from the private registry bytes whose hash was
+/// checked (review M1): what decides where an engineer writes.
+pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Result<Vec<crate::agents::profiles::Profile>> {
+    let path = ctx.ws.join("agents.toml");
+    let registry =
+        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
+    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
+    crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
+}
+
 /// The engineer of the item's repository.
 fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
     let profiles = agent_profiles(ctx).context("loading the agent profiles (ADR-042)")?;
@@ -3308,7 +3318,9 @@ async fn step_in_review(ctx: &Ctx, item: &Item) -> Result<()> {
 /// never changes the item.
 async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
     let interval = ctx.cfg.github.poll_interval_secs.max(30) as i64;
-    for id in store::merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await? {
+    let watched = store::merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?;
+    store::prune_revert_polls(&ctx.db, &watched).await?;
+    for id in watched {
         let key = format!("revertpoll:{id}");
         if let Some(t) = store::meta(&ctx.db, &key).await? {
             if chrono::DateTime::parse_from_rfc3339(&t)
@@ -3340,7 +3352,16 @@ async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
 /// `CLAUDE.local.md` ([`super::engineer_pr::run_all`]).
 async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
     let key = "engineer-output:last";
-    if !force {
+    // An approval the operator just granted is used before it expires.
+    let granted = match crate::skill_learner::open_read_only(&ctx.ws).await {
+        Ok(Some(pool)) => {
+            let g = super::engineer_pr::granted_waiting(&ctx.ws, &pool).await;
+            pool.close().await;
+            g
+        }
+        _ => false,
+    };
+    if !force && !granted {
         if let Ok(Some(t)) = store::meta(&ctx.db, key).await {
             if chrono::DateTime::parse_from_rfc3339(&t)
                 .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < ctx.agents.output_check_secs as i64)
@@ -3350,15 +3371,12 @@ async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
         }
     }
     let _ = store::set_meta(&ctx.db, key, &crate::timestamp::now()).await;
-    let profiles = match agent_profiles(ctx) {
-        Ok(p) => p,
-        Err(e) => {
-            r.errors.push(format!("engineers' output: {e:#}"));
+    // A cheap look first: most workspaces have no engineer with output.
+    match agent_profiles(ctx) {
+        Ok(p) if !p.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) => {
             return;
         }
-    };
-    if !profiles.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) {
-        return;
+        _ => {}
     }
     let pool = match crate::skill_learner::open(&ctx.ws).await {
         Ok(p) => p,
@@ -3367,7 +3385,16 @@ async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
             return;
         }
     };
-    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None).await {
+    // The profiles used are parsed from the registry bytes that were checked.
+    let profiles = match trusted_agent_profiles(ctx, &pool).await {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            pool.close().await;
+            return;
+        }
+    };
+    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None, false).await {
         if line.contains(": failed (") || line.contains(": blocked (") {
             r.errors.push(format!("engineer output {line}"));
         } else if !line.ends_with(": unchanged") {

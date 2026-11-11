@@ -233,12 +233,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             } else {
                 question
             };
-            let Some(p) = crate::agents::profile_task::find_engineer(&registry.profiles, &engineer) else {
-                let names: Vec<&str> = registry.profiles.iter().filter(|p| p.kind == profiles::ProfileKind::Engineer).map(|p| p.name.as_str()).collect();
+            let pool = crate::skill_learner::open(&ws).await?;
+            // The checkout and the knowledge come from the registry bytes
+            // whose hash was checked (review M1).
+            let trusted = crate::agents::trust::trusted_profiles(&pool, &ws, &Registry::load_from(ws.join("agents.toml"))?, &repos).await?;
+            let Some(p) = crate::agents::profile_task::find_engineer(&trusted, &engineer) else {
+                let names: Vec<&str> = trusted.iter().filter(|p| p.kind == profiles::ProfileKind::Engineer).map(|p| p.name.as_str()).collect();
                 bail!("there is no engineer `{engineer}` (engineers: {})", if names.is_empty() { "none".into() } else { names.join(", ") });
             };
-            let pool = crate::skill_learner::open(&ws).await?;
-            let t = crate::agents::profile_task::engineer_question(&ws, &pool, p, &question).await?;
+            let t = crate::agents::profile_task::engineer_question(&ws, &pool, &trusted, p, &question).await?;
             let task = crate::cmd::tasks::start_profile_task(&ws, &settings, t, &requested_by).await?;
             println!(
                 "asked the engineer {} (task {}). The answer goes to {} when it is ready; check it with: nucleus tasks status {}",
@@ -260,8 +263,13 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             }
             let ctx = crate::work::pipeline::Ctx::open(&ws, &settings).await?;
+            // The work tick's lock: one output run at a time (review L6).
+            let Some(_lock) = crate::work::pipeline::try_lock(&ws, "poll")? else {
+                bail!("the work tick is running; try again in a minute");
+            };
             let pool = crate::skill_learner::open(&ws).await?;
-            let lines = crate::work::engineer_pr::run_all(&ctx, &pool, &registry.profiles, name.as_deref()).await;
+            let trusted = crate::agents::trust::trusted_profiles(&pool, &ws, &Registry::load_from(ws.join("agents.toml"))?, &repos).await?;
+            let lines = crate::work::engineer_pr::run_all(&ctx, &pool, &trusted, name.as_deref(), true).await;
             if lines.is_empty() {
                 println!("no engineer has output draft-pr or local");
             }

@@ -129,8 +129,8 @@ Each engineer has a per-repository output setting with three values:
 | Value | What Nucleus writes into the repository |
 |---|---|
 | `off` | nothing |
-| `draft-pr` | CLAUDE.md changes, proposed as a draft pull request |
-| `local` | a `CLAUDE.local.md` file in the checkout, never committed |
+| `draft-pr` | CLAUDE.md, rules, skills and hooks, proposed as a draft pull request after the operator approves the exact change |
+| `local` | a `CLAUDE.local.md` file and skills in the checkout, never committed |
 
 - `draft-pr` is for the operator's own repositories. The draft pull
   request is opened by Nucleus code, as every ADR-036 network step is; no
@@ -153,23 +153,42 @@ Each engineer has a per-repository output setting with three values:
   - only facts about the whole repository → CLAUDE.md, which has a size
     limit of its own.
 
-  Code routes by the knowledge file's own structure: a section whose
-  heading is `Paths: <glob>, …` becomes `.claude/rules/nucleus-<slug>.md`
-  with `paths` frontmatter; every other section goes into one managed block
-  of CLAUDE.md (between `nucleus-engineer:begin` and `:end` markers; the
-  rest of the file is kept), at most `[agents] claude_md_max_chars`.
-  Procedures and machine-checkable rules are not generated from knowledge:
-  they stay skills (through suggestions), hooks, tests and lints the
-  operator writes. Under `local` the same sections go into one managed
-  block of `CLAUDE.local.md`.
-- Only accepted knowledge is written (its trusted hash), with the registry
-  that names the setting and the checkout at its recorded hash. The
-  `draft-pr` change is one commit on `nucleus/engineer-<name>`, built from
-  the mirror without a working tree, scanned by the secret guard, pushed
-  leased on the commit Nucleus pushed last (a branch Nucleus did not push
-  blocks), and opened as a draft pull request, or pushed to the open one.
-  The work tick checks the output at most once per
-  `[agents] output_check_secs`; `nucleus engineers publish` runs it now.
+  Code routes by the knowledge file's own structure, never by guessing
+  what a sentence is: a section whose heading is `Paths: <glob>, …` becomes
+  `.claude/rules/nucleus-<slug>.md` with `paths` frontmatter; a section
+  whose heading is `Procedure: <what it does>` becomes the skill
+  `.claude/skills/nucleus-<slug>/SKILL.md` (the heading is its quoted
+  `description`; it must have `When to invoke`, `Steps` and `Failure
+  modes` sub-sections, Rule 11, or the output is blocked); a section whose
+  heading is `Hook: <template>` enables one of a fixed set of code-owned
+  hook templates with values code checks (today `check-before-commit` with
+  a `command:` line: one build or test runner from a fixed list, at most 8
+  plain words); every other section goes into one managed block of
+  CLAUDE.md (between `nucleus-engineer:begin` and `:end` markers; the rest
+  of the file is kept), at most `[agents] claude_md_max_chars`. A model
+  never writes shell text into a hook. Tests and lints are not generated.
+  Under `local` the general and path sections go into one managed block of
+  `CLAUDE.local.md` and procedures become excluded skills in the checkout;
+  hooks are never written locally (a hook runs commands, so it reaches a
+  checkout only through a reviewed pull request).
+- Only accepted knowledge is written (its trusted hash), with the profiles
+  built from the registry bytes whose recorded hash was checked. Nothing
+  reaches a repository without the operator: every `draft-pr` publication
+  is an ADR-040 approval request (background route: WhatsApp DM and
+  dashboard) that shows the repository and its visibility, the branch, the
+  base commit, the exact files and the whole diff (code-built; the
+  knowledge text appears only inside the diff, in a data fence). The
+  operator approves that exact change once; knowledge an automatic edit
+  wrote (§6) is never published on its own, and a public repository needs
+  the approval every time. Knowledge has its sources recorded at accept;
+  content recorded for another repository is never published. The change
+  is one commit on `nucleus/engineer-<name>`, built from the mirror without
+  a working tree, scanned by the secret guard, pushed leased on the commit
+  Nucleus pushed last (a branch Nucleus did not push blocks), and opened as
+  a draft pull request, or pushed to the open one. The work tick checks the
+  output at most once per `[agents] output_check_secs` (at once after a
+  grant); `nucleus engineers publish` runs it now and asks again after an
+  expired or denied request.
 
 #### 3.5 Work log
 

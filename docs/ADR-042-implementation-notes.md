@@ -265,12 +265,94 @@ in; the learner reads the operator's sessions under it). `nucleus areas run
 Which areas exist is the operator's choice in the private registry
 (footnote 8); this repository names none.
 
+## Review fixes, second round (2026-11-11)
+
+Design choices made by these fixes; each one fails closed.
+
+- **Every publication is an approval request (H1, M4).** `engineer_pr::propose`
+  builds the commit, runs the secret guard, then submits an ADR-040 request
+  (`approvals::hook::submit_local`, route `background`, kind `git_push`,
+  tool `nucleus-engineer-output`). The identity binds the repository, its
+  visibility, the branch, the base commit, the tree, the knowledge hash, every
+  file with its content hash and the whole diff (`git::diff_text`, at most
+  256 KB; a larger change blocks rather than showing a cut). The notes are
+  code-built lines: the target, the visibility (a visibility `gh` cannot
+  read is shown as "UNKNOWN (treated as PUBLIC)"), who recorded the
+  knowledge (an automatic edit is named as such), the recorded sources, the
+  file list, and the diff inside a fence whose nonce is derived from the
+  diff (`briefs::Fence::derived`), so the same change hashes the same on
+  every tick. The push runs only on `Outcome::Granted`, which consumes the
+  grant. While a request waits, the tick does no network step; a denied or
+  expired request is not asked again by the tick (the state says how to ask
+  again), only by `nucleus engineers publish` from a terminal. A grant makes
+  the next tick run the output without waiting for `output_check_secs`.
+  The approval is required for every repository, private or public: it is
+  the simpler rule and the stricter one. Saved rules (ADR-040 §3) never
+  apply (they exist for form submissions only).
+- **Sources (M4).** `knowledge::accept` records each evidence of the
+  accepted suggestion in `knowledge_sources` (skill_learner.db v11) with the
+  repository it was learned for: an engineer's sessions, work log and
+  checkout are its own repository's (code attributes them by repository
+  keys), an area's are `area:<name>`, the operator's own text has none. A
+  publication with any source recorded for another repository is blocked:
+  the registry pointing an engineer at a different (for example public)
+  repository cannot carry the old repository's content there. The sources
+  are listed in the approval request. The text inside the knowledge file is
+  not marked per sentence; the record is per accepted change.
+- **Registry bytes (M1).** `trust::verified_registry_text` reads the
+  registry once and checks its hash; `trust::trusted_profiles` builds the
+  profiles from exactly those bytes (`profiles::load_from_text`). The work
+  tick's output, `engineers ask`, `engineers publish` and `areas run` use it.
+- **Operator only (M2).** `cmd::tasks::profile_scope_allowed` refuses a chat
+  scope that is not the operator's own identity (`whatsapp_queue::is_operator_chat`:
+  the first `WHATSAPP_ALLOWED_DM_JIDS` entry's digits, or a LID from
+  `WHATSAPP_OPERATOR_LIDS` or the bot's live verification), the Rust form of
+  `isOperatorId`. The DM prompt says contacts are refused; the refusal is
+  code.
+- **Learner evidence (M3).** The session check fails closed: a missing or
+  unreadable tasks.db or whatsapp.db makes the session "unknown", not the
+  operator's (it is tried again on a later night, not marked). A transcript
+  whose first typed turn is a Nucleus task brief or whose `entrypoint` is
+  `sdk-*` is skipped. `typed_text` drops `<pasted_content>` spans, records
+  with `pastedContents`, and task briefs. Folders are skipped by path:
+  `[work] clones_dir`, `memory/agent-workdirs/` and the new
+  `[agents] session_review_exclude_dirs` (folders other automation drives
+  sessions in through the interactive CLI, which code cannot recognise on
+  its own). A quote counts only from the reviewed part
+  (`evidence::verify_quotes_from`), and the quotes must contain each edit's
+  claim (`evidence::quotes_support`: every meaningful word of the edit's
+  text, up to one in five for rewording, and every identifier, path or
+  number exactly); otherwise the change is refused. Corrections count only
+  from the reviewed part too.
+- **Skills and hooks (part B).** See §3.4 of the ADR. Hook templates are
+  code (`repo_output::HookTemplate`); knowledge picks one and gives a
+  `command:` that `check_hook_command` accepts (a program from
+  `HOOK_PROGRAMS`, at most 8 words of `[A-Za-z0-9._:=@+-/]`, no absolute
+  path, no `..`, no `-c`/`-e`/`exec`-style word). The script single-quotes
+  the words. The project `.claude/settings.json` is changed only when it is
+  already in the form Nucleus writes (pretty JSON as serde prints it);
+  otherwise the output blocks rather than reformatting the owner's file.
+  Only entries whose command runs `.claude/hooks/nucleus-*` are Nucleus's.
+  Hooks are not written by `local` output.
+- **Lows.** L1: a `nucleus-*` rule, skill or hook in the base is removed
+  only when it carries this engineer's managed comment. L2: knowledge with a
+  block marker is refused. L3: the rule body is kept in `RuleFile`. L4:
+  `repo_key::git` runs the pinned git, hash checked before the spawn. L5:
+  `engineers ask` uses the checkout only when its keys resolve to the
+  engineer, else the empty folder. L6: `engineers publish` takes the work
+  tick's `poll` lock. L7: an engineer's checkout under an area folder is
+  the engineer's. L8: `find_revert` also queries the head branch
+  `revert-<n>-<branch>`; `revertpoll:<id>` rows of items no longer watched
+  are deleted. A removal in `git::commit_files` now goes through
+  `update-index --index-info` (the old `--force-remove` needs a working
+  tree and failed on the bare mirror).
+
 ## Not done
 
-1. **Routing knowledge to skills and hooks (§3.4).** Code routes `Paths:`
-   sections to `.claude/rules` and the rest to CLAUDE.md. It never turns
-   knowledge into a skill, a hook, a test or a lint; those come from skill
-   suggestions or the operator.
+1. **Tests and lints from knowledge (§3.4).** Code routes `Paths:`,
+   `Procedure:` and `Hook:` sections; it never generates a test or a lint.
+   One hook template exists (`check-before-commit`); a hook that needs other
+   shell text is the operator's to write.
 2. **ADR-040 (done at integration, 2026-11-11).** The dashboard's accept
    routes (skill and knowledge suggestions) check ADR-040's `OperatorGate`,
    the same gate as the approvals page: a browser unlocked with a TOTP code

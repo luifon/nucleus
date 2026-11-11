@@ -99,6 +99,14 @@ impl Fence {
         Fence { nonce: uuid::Uuid::new_v4().simple().to_string()[..16].to_string() }
     }
 
+    /// A fence whose nonce is derived from `seed` (the text it will wrap):
+    /// the same text gets the same markers, so a code-built approval request
+    /// hashes the same each time it is built. The text cannot carry the
+    /// nonce: [`Fence::wrap`] replaces it, and the text decides it.
+    pub fn derived(seed: &str) -> Self {
+        Fence { nonce: crate::agents::trust::sha256_hex(format!("nucleus fence v1\n{seed}").as_bytes())[..16].to_string() }
+    }
+
     #[cfg(test)]
     fn with_nonce(n: &str) -> Self {
         Fence { nonce: n.to_string() }

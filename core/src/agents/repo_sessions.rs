@@ -10,7 +10,8 @@
 //!   resolve to an engineer ([`super::profiles::engineer_for_keys`]): its
 //!   sessions belong to that engineer;
 //! - an area agent's `workdir` (or a folder under it): its sessions belong
-//!   to that area.
+//!   to that area, unless the folder is a checkout of an engineer's
+//!   repository (the engineer wins).
 //!
 //! A transcript's working directory is read from its own records (`cwd`),
 //! never from the encoded directory name, which loses `/` versus `-`.
@@ -97,17 +98,20 @@ impl<'a> Resolver<'a> {
         let canon = cwd.canonicalize().ok();
         let mut found = None;
         if let Some(c) = &canon {
-            // The longest area folder that contains the directory.
-            found = self
-                .areas
-                .iter()
-                .filter(|(_, w)| c.starts_with(w))
-                .max_by_key(|(_, w)| w.as_os_str().len())
-                .map(|(n, _)| n.clone());
+            // A checkout of an engineer's repository is the engineer's, even
+            // under an area folder (review L7): an area folder such as `~`
+            // must not take every repository's sessions.
+            if let Ok(keys) = super::repo_key::resolve(c).await {
+                found = super::profiles::engineer_for_keys(self.profiles, &keys).map(|p| p.name.clone());
+            }
             if found.is_none() {
-                if let Ok(keys) = super::repo_key::resolve(c).await {
-                    found = super::profiles::engineer_for_keys(self.profiles, &keys).map(|p| p.name.clone());
-                }
+                // The longest area folder that contains the directory.
+                found = self
+                    .areas
+                    .iter()
+                    .filter(|(_, w)| c.starts_with(w))
+                    .max_by_key(|(_, w)| w.as_os_str().len())
+                    .map(|(n, _)| n.clone());
             }
         }
         self.cache.insert(cwd.to_path_buf(), found.clone());
@@ -260,8 +264,27 @@ pub(crate) mod tests {
         area.kind = ProfileKind::Area;
         area.engineer = None;
         area.workdir = Some(area_dir.to_string_lossy().into_owned());
-        let found = discover(&root, Some(&root.join("p-own")), &[area]).await;
+        let found = discover(&root, Some(&root.join("p-own")), &[area.clone()]).await;
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].profile.as_str(), found[0].session_id.as_str()), ("garden", "11111111-aaaa"));
+        // A checkout of an engineer's repository under the area folder is
+        // the engineer's.
+        let checkout = area_dir.join("widget");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(args).output().unwrap().status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/widget.git"]);
+        std::fs::create_dir_all(root.join("p-widget")).unwrap();
+        std::fs::write(
+            root.join("p-widget/44444444-dddd.jsonl"),
+            rec(serde_json::json!({"type":"user","cwd": checkout, "message":{"content":"hello there"}})),
+        )
+        .unwrap();
+        let eng = crate::agents::worklog::tests_support::engineer("widget");
+        let found = discover(&root, Some(&root.join("p-own")), &[area, eng]).await;
+        let w = found.iter().find(|t| t.session_id == "44444444-dddd").expect("found");
+        assert_eq!(w.profile, "widget");
     }
 }

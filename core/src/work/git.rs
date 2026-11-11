@@ -1114,6 +1114,28 @@ pub async fn added_text(mirror: &Path, base_sha: &str, sha: &str, max_bytes: usi
     Ok(Some(out))
 }
 
+/// The whole diff of `sha` against `base_sha` (three lines of context, as
+/// a reviewer reads it), at most `max_bytes`; `None` when longer.
+pub async fn diff_text(mirror: &Path, base_sha: &str, sha: &str, max_bytes: usize) -> Result<Option<String>> {
+    let Some(raw) = run_capped(
+        mirror,
+        &[format!("--git-dir={}", mirror.display())],
+        &["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--text", base_sha, sha],
+        &[],
+        max_bytes,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+}
+
+/// The tree id of commit `sha`.
+pub async fn tree_of(mirror: &Path, sha: &str) -> Result<String> {
+    Ok(mirror_ok(mirror, &["rev-parse", &format!("{sha}^{{tree}}")]).await?.trim().to_string())
+}
+
 /// The file names and added lines of a `git diff -U0` text. `---` / `+++`
 /// are file headers only outside a hunk (after `diff --git`, before the
 /// first `@@`); inside a hunk every line starting with `+` is an added line,
@@ -1319,9 +1341,18 @@ pub async fn commit_files(mirror: &Path, base_sha: &str, files: &[(String, Optio
                 }
             }
             None => {
-                let up = mirror_git(mirror, &[], &["update-index", "--force-remove", "--", path], &env).await?;
-                if !up.ok {
-                    bail!("git update-index failed: {}", up.stderr);
+                // `--force-remove` needs a working tree; a zero mode through
+                // `--index-info` removes the entry from the private index.
+                use tokio::io::AsyncWriteExt;
+                let mut cmd = git_command(mirror, &[format!("--git-dir={}", mirror.display())], &["update-index", "--index-info"], &env)?;
+                cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+                let mut child = cmd.spawn().context("running git update-index")?;
+                let mut stdin = child.stdin.take().context("no stdin")?;
+                stdin.write_all(format!("0 0000000000000000000000000000000000000000\t{path}\n").as_bytes()).await?;
+                drop(stdin);
+                let out = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output()).await.context("git update-index timed out")??;
+                if !out.status.success() {
+                    bail!("git update-index failed: {}", String::from_utf8_lossy(&out.stderr).trim());
                 }
             }
         }
