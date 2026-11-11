@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod broker;
 pub mod chat;
 pub mod dashboard;
 pub mod diary;

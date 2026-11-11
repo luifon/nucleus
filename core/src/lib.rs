@@ -19,6 +19,7 @@
 
 pub mod agent_msg;
 pub mod agents;
+pub mod broker;
 pub mod caller;
 pub mod chore_state;
 pub mod claude;
@@ -34,6 +35,7 @@ pub mod work;
 pub mod memory;
 pub mod migrate;
 pub mod ntfy;
+pub mod operator_confirmation;
 pub mod proc_tree;
 pub mod runlog;
 pub mod secret_filter;

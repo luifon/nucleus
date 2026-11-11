@@ -112,6 +112,7 @@ async fn main() -> Result<()> {
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
         "secrets" => nucleus_core::cmd::secrets::run(sub).await,
+        "broker" => nucleus_core::cmd::broker::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())
