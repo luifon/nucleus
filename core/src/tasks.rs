@@ -1325,12 +1325,13 @@ async fn drive_session(
         }
     };
 
-    let result = follow(pool, task, sup, &mut session, offset).await;
+    let result = follow(workspace_root, pool, task, sup, &mut session, offset).await;
     let _ = session.close().await;
     result
 }
 
 async fn follow(
+    workspace_root: &Path,
     pool: &SqlitePool,
     task: &Task,
     sup: &mut Supervisor,
@@ -1341,12 +1342,35 @@ async fn follow(
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
+    // The session ended a turn waiting for an approval (ADR-040): the text
+    // it ended with, re-checked until the answer arrives or the request
+    // closes.
+    let mut waiting: Option<String> = None;
+    let mut last_wait_check = Instant::now();
+    let session_id = session.session_id().to_string();
     loop {
         // Read what the session appended.
         match read_from(&transcript, offset, identity).await {
             Read::Data(chunk, end) => {
                 offset = end;
                 for ev in tracker.feed(&chunk) {
+                    if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0 } = &ev {
+                        match crate::approvals::route::session_wait(workspace_root, &session_id, text).await {
+                            Ok(Some(crate::approvals::route::SessionWait::Waiting(n))) => {
+                                add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}")).await?;
+                                waiting = Some(text.clone());
+                                continue;
+                            }
+                            Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
+                                return Ok(Outcome::Failed(format!("approval #{request} {why}")));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return Ok(Outcome::Failed(format!("the approval state could not be read: {e:#}")));
+                            }
+                        }
+                    }
+                    waiting = None;
                     if let Some(o) = on_event(pool, task, ev).await? {
                         return Ok(o);
                     }
@@ -1364,6 +1388,16 @@ async fn follow(
 
         if let Some(o) = sup.check(pool).await? {
             return Ok(o);
+        }
+        if let Some(text) = &waiting {
+            if last_wait_check.elapsed() >= Duration::from_secs(5) {
+                last_wait_check = Instant::now();
+                if let Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) =
+                    crate::approvals::route::session_wait(workspace_root, &session_id, text).await
+                {
+                    return Ok(Outcome::Failed(format!("approval #{request} {why}")));
+                }
+            }
         }
         if last_alive_check.elapsed() >= Duration::from_secs(10) {
             last_alive_check = Instant::now();

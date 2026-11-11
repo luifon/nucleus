@@ -219,3 +219,152 @@ pub async fn needs_you(pool: &SqlitePool, epoch: &str) -> Result<Vec<NeedsYouLin
         })
         .collect())
 }
+
+/// What a session that ended its turn with "waiting for approval #N" is
+/// waiting for (the task worker asks, ADR-040 Consequences: background work
+/// waits up to the expiry, then fails that step).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionWait {
+    /// Keep the session: the request is open, or its decision message is
+    /// still to be typed or was just typed (the next turn is coming).
+    Waiting(i64),
+    /// The request closed without a way forward: fail the step.
+    Closed { request: i64, why: String },
+}
+
+/// The request number in a "waiting for approval #N" line of `text`.
+pub fn waiting_request_of(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let i = lower.rfind("waiting for approval #")?;
+    let digits: String = lower[i + "waiting for approval #".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// What session `session_id`, whose turn ended with `final_text`, waits
+/// for; `None` when the text names no request of this session.
+pub async fn session_wait(workspace_root: &Path, session_id: &str, final_text: &str) -> Result<Option<SessionWait>> {
+    let Some(n) = waiting_request_of(final_text) else { return Ok(None) };
+    let Some(pool) = store::open_read_only(workspace_root).await? else { return Ok(None) };
+    let row = store::get(&pool, n).await?;
+    pool.close().await;
+    let Some(r) = row.filter(|r| r.session_id == session_id) else { return Ok(None) };
+    let typing = matches!(r.notify.as_str(), "pending" | "sent");
+    let expired_by_clock = r.state == "pending"
+        && r.expires_at.as_deref().is_some_and(|e| crate::timestamp::to_sortable(e) <= crate::timestamp::to_sortable(&crate::timestamp::now()));
+    Ok(Some(match r.state.as_str() {
+        "pending" if expired_by_clock => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
+        "pending" => SessionWait::Waiting(n),
+        "expired" => SessionWait::Closed { request: n, why: "expired without an answer from the operator".into() },
+        "granted" | "denied" | "revoked" if typing => SessionWait::Waiting(n),
+        "used" => return Ok(None),
+        other => SessionWait::Closed {
+            request: n,
+            why: format!("is {other} and its answer could not be typed into the session ({})", r.notify_error.unwrap_or_default()),
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approvals::{hook::CallerContext, ActionIdentity, ActionKind, Delivery, Route};
+
+    #[test]
+    fn the_waiting_line_names_the_request() {
+        assert_eq!(waiting_request_of("Pushed nothing. waiting for approval #12"), Some(12));
+        assert_eq!(waiting_request_of("Waiting for approval #3."), Some(3));
+        assert_eq!(waiting_request_of("done"), None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_waits_while_open_and_fails_once_expired() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let cfg = ApprovalsConfig::default();
+        let id = ActionIdentity {
+            kind: ActionKind::GitPush,
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "git push"}),
+            destinations: vec![],
+            payload: vec![],
+            cwd: "/w".into(),
+            session_id: "worker-session".into(),
+            agent: "tasks".into(),
+            site: None,
+            fields_hash: None,
+            notes: vec![],
+        };
+        let ctx = CallerContext { route: Route::Background, agent: "tasks".into(), delivery: Delivery::Pane("%7".into()), operator: false };
+        crate::approvals::hook::submit(d.path(), &cfg, &id, None, None, &ctx).await.unwrap();
+        let text = "waiting for approval #1";
+        assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting(1)));
+        assert_eq!(session_wait(d.path(), "another-session", text).await.unwrap(), None);
+        let pool = store::open(d.path()).await.unwrap();
+        // Approved: the decision message is due, the next turn is coming.
+        let ep = crate::approvals::epoch::current(d.path()).unwrap();
+        let dec = store::Decision { allow: true, expected_hash: None, via: "terminal", cause: "t", notify: true };
+        store::decide(&pool, &ep.token, &cfg, 1, &dec).await.unwrap().unwrap();
+        assert_eq!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Waiting(1)));
+        // A second request that expires.
+        let mut id2 = id.clone();
+        id2.input = serde_json::json!({"command": "git push other"});
+        crate::approvals::hook::submit(d.path(), &cfg, &id2, None, None, &ctx).await.unwrap();
+        sqlx::query("UPDATE requests SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = 2").execute(&pool).await.unwrap();
+        assert!(matches!(
+            session_wait(d.path(), "worker-session", "waiting for approval #2").await.unwrap(),
+            Some(SessionWait::Closed { request: 2, .. })
+        ));
+        // The decision message reaches the pane through the tick; with no
+        // tmux pane it is recorded as failed, and the worker stops waiting.
+        for _ in 0..store::MAX_NOTIFY_ATTEMPTS {
+            store::mark_notified(&pool, 1, Some("pane gone")).await.unwrap();
+        }
+        assert!(matches!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Closed { request: 1, .. })));
+    }
+
+    #[test]
+    fn notices_carry_code_built_fields_only() {
+        let cfg = ApprovalsConfig::default();
+        let r = Request {
+            id: 4,
+            kind: "email_send".into(),
+            state: "pending".into(),
+            route: "background".into(),
+            session_id: "s".into(),
+            agent: "discord".into(),
+            cwd: "/w".into(),
+            tool: "Bash".into(),
+            what: "send an email to 2 recipients".into(),
+            identity_json: "{\"destinations\":[\"x@example.invalid\"]}".into(),
+            action_hash: "h".into(),
+            manifest_json: None,
+            manifest_hash: None,
+            site: None,
+            delivery: None,
+            epoch: "e".into(),
+            created_at: "t".into(),
+            expires_at: None,
+            whatsapp_at: None,
+            chat_answer_at: None,
+            decided_at: None,
+            decided_via: None,
+            decided_ref: None,
+            grant_expires_at: None,
+            used_at: None,
+            closed_at: None,
+            close_reason: None,
+            notify: "none".into(),
+            notify_attempts: 0,
+            notified_at: None,
+            notify_error: None,
+        };
+        let text = notice_text(&cfg, Some("https://dash.example.invalid/"), &r);
+        assert_eq!(
+            text,
+            "🔐 Approval #4: discord wants to send an email to 2 recipients. Answer \"allow #4\" or \"deny #4\" here within 30 \
+             minutes. https://dash.example.invalid/approvals?request=4"
+        );
+        assert!(!notice_text(&cfg, None, &r).contains("http"));
+        assert!(decision_message(&cfg, &Request { state: "granted".into(), ..r.clone() }).unwrap().starts_with(TYPED_PREFIX));
+    }
+}
