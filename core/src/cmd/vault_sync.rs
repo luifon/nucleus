@@ -7,6 +7,8 @@
 //!   nucleus vault-sync conflicts [--json] the conflicts left for the operator
 //!   nucleus vault-sync stignore [--print] write (or print) the credential block of .stignore
 //!   nucleus vault-sync commit            primary: commit the vault's git history now
+//!   nucleus vault-sync history-purge [--path <rel>]...
+//!                                        primary: remove credential content from the history
 //!
 //! Everything but `status` refuses to run unless `[vault_sync] enabled` and
 //! `[nodes] enabled` are both true. Nucleus never installs, configures or
@@ -16,10 +18,10 @@
 //! `run` writes `syncing` and runs the gate at start, then every
 //! `poll_secs` asks Syncthing again: a node that loses every peer works from
 //! its local copy, and one that gets a peer back runs the gate again. At
-//! start and at every `history_cron` match it refreshes the `.stignore`
-//! block; on the primary it also runs the conflict resolver every
-//! `resolve_every_secs` and commits the vault's git history at every
-//! `history_cron` match.
+//! start and at every poll it refreshes the `.stignore` block (reading only
+//! the notes that changed); on the primary it also runs the conflict
+//! resolver every `resolve_every_secs` and commits the vault's git history
+//! at every `history_cron` match.
 //!
 //! Who may run what is decided from the process tree (CLAUDE.md Rule 13):
 //! `run` only from a terminal or detached (a service manager); the commands
@@ -74,6 +76,16 @@ enum Cmd {
     },
     /// Primary: commit the vault's git history now.
     Commit,
+    /// Primary: remove credential content from the vault's git history:
+    /// rewrite every commit without the notes that are credential notes now
+    /// (and the paths given), then drop every unreachable object.
+    HistoryPurge {
+        /// A vault-relative file or folder to remove from every commit too.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Who may run `cmd`, from the caller's origin. Pure.
@@ -159,9 +171,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             } else {
                 let changed = stignore::write(&vault, &ex)?;
                 println!(
-                    ".stignore {}: {} name patterns, {} flagged notes",
+                    ".stignore {}: {} name patterns, {} folded names, {} flagged notes",
                     if changed { "updated" } else { "unchanged" },
                     ex.globs.len(),
+                    ex.names.len(),
                     ex.notes.len()
                 );
             }
@@ -172,6 +185,26 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let out = commit_history(&settings, &ws, &vault).await?;
             println!("{}", describe_commit(&out));
             crate::chore_state::set_watermark(&ws, HISTORY_WATERMARK, &chrono::Utc::now().to_rfc3339()).await?;
+            Ok(())
+        }
+        Cmd::HistoryPurge { paths, json } => {
+            require_primary(&cfg)?;
+            let h = history::History::new(&cfg.git_bin, &ws, &cfg.history_git_dir, &vault)?;
+            let content_regex = settings.vault_search.credential_content_regex.clone();
+            let rules = Exclusions::new(&[], &content_regex)?;
+            let v = vault.clone();
+            let ex = tokio::task::spawn_blocking(move || stignore::collect(&v, &content_regex)).await??;
+            let r = h.purge(&ex, &rules, &paths).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else if r.rewritten {
+                println!(
+                    "vault history: removed {} file versions from {} commits; unreachable objects dropped",
+                    r.removed, r.commits
+                );
+            } else {
+                println!("vault history: no credential content in {} commits; unreachable objects dropped", r.commits);
+            }
             Ok(())
         }
         Cmd::Resolve { json } => {
@@ -227,7 +260,9 @@ fn describe_commit(out: &history::CommitOutcome) -> String {
 
 async fn resolve_pass(settings: &Settings, ws: &Path, vault: &Path) -> Result<conflict::ResolveReport> {
     let cfg = &settings.vault_sync;
-    let ex = Exclusions::load(ws)?;
+    // The floor and the content rules only: a conflict copy under a
+    // `[vault_search] exclude` folder syncs and is resolved like any other.
+    let ex = Exclusions::new(&[], &settings.vault_search.credential_content_regex)?;
     let h = if cfg.history { Some(history::History::new(&cfg.git_bin, ws, &cfg.history_git_dir, vault)?) } else { None };
     let pool = conflict::open(ws).await?;
     let r = conflict::resolve(vault, ws, &ex, h.as_ref(), &pool).await;
@@ -237,12 +272,13 @@ async fn resolve_pass(settings: &Settings, ws: &Path, vault: &Path) -> Result<co
 
 fn print_resolve(r: &conflict::ResolveReport) {
     println!(
-        "vault conflicts: {} merged, {} contained, {} left for you, {} closed, {} retried later",
+        "vault conflicts: {} merged, {} contained, {} left for you, {} closed, {} retried later, {} failed",
         r.merged.len(),
         r.contained.len(),
         r.reported.len(),
         r.closed,
-        r.retry
+        r.retry,
+        r.failed
     );
     for p in &r.merged {
         println!("  merged: {p}");
@@ -252,17 +288,34 @@ fn print_resolve(r: &conflict::ResolveReport) {
     }
 }
 
-async fn refresh_stignore(settings: &Settings, vault: &Path) {
-    let content_regex = settings.vault_search.credential_content_regex.clone();
+/// Refresh the `.stignore` block. The collector keeps what it read, so a
+/// refresh at every poll reads only the notes that changed.
+async fn refresh_stignore(collector: &mut Option<stignore::Collector>, settings: &Settings, vault: &Path) {
+    let mut c = match collector.take() {
+        Some(c) => c,
+        None => match stignore::Collector::new(&settings.vault_search.credential_content_regex) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("vault sync: .stignore refresh failed: {e:#}");
+                return;
+            }
+        },
+    };
     let v = vault.to_path_buf();
     let r = tokio::task::spawn_blocking(move || {
-        let ex = stignore::collect(&v, &content_regex)?;
-        stignore::write(&v, &ex)
+        let r = c.collect(&v).and_then(|ex| stignore::write(&v, &ex));
+        (c, r)
     })
     .await;
     match r {
-        Ok(Ok(changed)) => tracing::info!(changed, "vault sync: .stignore block refreshed"),
-        Ok(Err(e)) => tracing::error!("vault sync: .stignore refresh failed: {e:#}"),
+        Ok((c, r)) => {
+            *collector = Some(c);
+            match r {
+                Ok(true) => tracing::info!("vault sync: .stignore block updated"),
+                Ok(false) => {}
+                Err(e) => tracing::error!("vault sync: .stignore refresh failed: {e:#}"),
+            }
+        }
         Err(e) => tracing::error!("vault sync: .stignore refresh failed: {e}"),
     }
 }
@@ -284,7 +337,8 @@ async fn run_monitor(settings: &Settings, ws: &Path, vault: &Path) -> Result<()>
     let poll = Duration::from_secs(cfg.poll_secs.max(1));
     let resolve_every = Duration::from_secs(cfg.resolve_every_secs.max(1));
     // Credential notes leave the sync before anything else happens.
-    refresh_stignore(settings, vault).await;
+    let mut collector: Option<stignore::Collector> = None;
+    refresh_stignore(&mut collector, settings, vault).await;
     let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
         tokio::select! {
@@ -303,9 +357,11 @@ async fn run_monitor(settings: &Settings, ws: &Path, vault: &Path) -> Result<()>
                     }
                 }
             }
+            // A renamed credential note, or a new note a credential was
+            // pasted into, leaves the sync within one poll.
+            refresh_stignore(&mut collector, settings, vault).await;
             match history_due(ws, &cfg.history_cron).await {
                 Ok(true) => {
-                    refresh_stignore(settings, vault).await;
                     if cfg.primary && cfg.history {
                         match commit_history(settings, ws, vault).await {
                             Ok(out) => tracing::info!("{}", describe_commit(&out)),
@@ -321,7 +377,7 @@ async fn run_monitor(settings: &Settings, ws: &Path, vault: &Path) -> Result<()>
                 _ = tokio::time::sleep(poll) => {}
                 _ = &mut shutdown => return Ok(()),
             }
-            match gate::monitor_step(&api, cfg, &file).await {
+            match gate::monitor_step(&api, cfg, &params, &file).await {
                 Ok(gate::MonitorEvent::Reconnected) => {
                     tracing::info!("vault sync: a peer is reachable again; running the sync gate");
                     break;
@@ -371,7 +427,13 @@ mod tests {
         assert!(authorize(&worker, &Cmd::Run).is_err());
         assert!(authorize(&worker, &Cmd::Status { json: false }).is_ok());
         assert!(authorize(&worker, &Cmd::Conflicts { json: true }).is_ok());
-        for c in [Cmd::Resolve { json: false }, Cmd::Commit, Cmd::Stignore { print: false }, Cmd::Gate] {
+        for c in [
+            Cmd::Resolve { json: false },
+            Cmd::Commit,
+            Cmd::Stignore { print: false },
+            Cmd::Gate,
+            Cmd::HistoryPurge { paths: vec![], json: false },
+        ] {
             assert!(authorize(&worker, &c).is_err());
             assert!(authorize(&op, &c).is_ok());
             assert!(authorize(&Origin::Terminal, &c).is_ok());

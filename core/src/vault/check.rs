@@ -256,6 +256,25 @@ struct Loaded {
     files_excluded: i64,
 }
 
+/// A Syncthing conflict copy may be listed: neither it nor its note is a
+/// credential note (by the note's path, or by either's content), so the
+/// finding names no credential note. A copy that cannot be read is still
+/// listed (its note is checked); one that is not a note is listed by name.
+fn conflict_listable(root: &super::fsx::Root, ex: &Exclusions, f: &VaultFile) -> bool {
+    let Some(name) = super::sync::conflict::parse_name(&f.rel) else { return false };
+    if ex.path_excluded(&name.original) {
+        return false;
+    }
+    let flagged = |raw: &Path| matches!(root.read_note(raw), Ok(Some(t)) if ex.content_excluded(&t));
+    if f.is_markdown() && f.size <= super::MAX_NOTE_BYTES && flagged(&f.raw_rel) {
+        return false;
+    }
+    match super::sync::conflict::original_raw(&f.raw_rel) {
+        Some(raw) => !flagged(&raw),
+        None => true,
+    }
+}
+
 fn load(vault: &Path, ex: &Exclusions) -> Result<Loaded> {
     let walk = scan::walk(vault, ex)?;
     let root = &walk.root;
@@ -273,19 +292,12 @@ fn load(vault: &Path, ex: &Exclusions) -> Result<Loaded> {
     for f in walk.files.iter().cloned() {
         l.targets.push(f.rel.clone());
         if super::sync::conflict::is_conflict_file(&f.rel) {
-            // A copy of a credential note stays unlisted like the note.
-            if f.is_markdown() && f.size <= super::MAX_NOTE_BYTES {
-                match root.read_note(&f.raw_rel) {
-                    Ok(Some(t)) if ex.content_excluded(&t) => {
-                        l.files_excluded += 1;
-                        continue;
-                    }
-                    Ok(Some(_)) => {}
-                    _ => continue,
-                }
+            if conflict_listable(root, ex, &f) {
+                l.reportable.push(f.rel.clone());
+                l.conflicts.push(f);
+            } else {
+                l.files_excluded += 1;
             }
-            l.reportable.push(f.rel.clone());
-            l.conflicts.push(f);
             continue;
         }
         if !f.is_markdown() {
@@ -316,6 +328,19 @@ fn load(vault: &Path, ex: &Exclusions) -> Result<Loaded> {
         l.reportable.push(f.rel.clone());
         let parsed = note::parse(&f.rel, &text);
         l.notes.push(Note { file: f, parsed, text });
+    }
+    // Conflict copies under a `[vault_search] exclude` folder sync like any
+    // file; they are listed too (the floor and the content rules still
+    // apply).
+    if let Some(floor) = ex.floor_and_content() {
+        let seen: std::collections::HashSet<String> = l.conflicts.iter().map(|f| f.rel.clone()).collect();
+        let all = scan::walk(vault, &floor)?;
+        for f in all.files {
+            if super::sync::conflict::is_conflict_file(&f.rel) && !seen.contains(&f.rel) && conflict_listable(&all.root, &floor, &f) {
+                l.reportable.push(f.rel.clone());
+                l.conflicts.push(f);
+            }
+        }
     }
     Ok(l)
 }
@@ -2009,6 +2034,37 @@ mod tests {
         }
         assert!(!r.findings.iter().any(|f| f.path.as_deref().is_some_and(|p| p.contains("Box"))));
         assert!(summary_line(&r.counts, None).contains("1 sync conflict"));
+    }
+
+    /// Review L5, L6, L10: a clean copy of a credential note is not listed
+    /// (nor the note named); an unreadable copy is listed, not dropped; a
+    /// copy under a `[vault_search] exclude` folder is listed.
+    #[test]
+    fn sync_conflict_listing_edges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path();
+        write(vault, "4-Areas/Box/setup.md", "# Box\n\nPassword: hunter2hunter2\n");
+        write(vault, "4-Areas/Box/setup.sync-conflict-20261111-101800-HOMELAB.md", "# Box\n\nshared\n");
+        write(vault, "3-Projects/Beta/a.md", "# A\n");
+        let bad = vault.join("3-Projects/Beta/a.sync-conflict-20261111-101900-HOMELAB.md");
+        std::fs::write(&bad, [0xff, 0xfe, b'x']).unwrap();
+        write(vault, "attachments/n.md", "# N\n");
+        write(vault, "attachments/n.sync-conflict-20261111-102000-HOMELAB.md", "# N\n\nother\n");
+        let ex = Exclusions::new(&["attachments/**".to_string()], "").unwrap();
+        let r = run(vault, &ex, &opts(false)).unwrap();
+        let c = of(&r, KIND_SYNC_CONFLICT);
+        let paths: Vec<_> = c.iter().filter_map(|f| f.path.clone()).collect();
+        assert_eq!(
+            paths.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+            [
+                "3-Projects/Beta/a.sync-conflict-20261111-101900-HOMELAB.md",
+                "attachments/n.sync-conflict-20261111-102000-HOMELAB.md"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(!r.findings.iter().any(|f| f.path.as_deref().is_some_and(|p| p.contains("Box"))
+            || f.related.iter().any(|p| p.contains("Box"))), "{:?}", r.findings);
     }
 
     /// A missing or empty `created:` is reported (apart: `missing:` and

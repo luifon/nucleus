@@ -10,16 +10,17 @@
 //!   `[vault_sync] read_wait_secs`, none on the dashboard) and then fails.
 //!   This is "no vault work until synced".
 //! - **synced** — nothing to report.
-//! - **local** — no peer was reachable: the read goes ahead and reports the
-//!   local copy's age (the time since this machine was last confirmed in
-//!   sync with a peer).
+//! - **local** — no peer was reachable, or the sync with a connected peer
+//!   did not finish (or stayed out of sync) for `sync_timeout_secs`: the
+//!   read goes ahead and reports the local copy's age (the time since this
+//!   machine was last confirmed in sync with a peer).
 //!
 //! A missing state file, or one the monitor has not refreshed for
 //! `state_stale_secs`, is reported too: the copy's age is then unknown or
 //! as of the last refresh.
 
 use crate::config::{NodesConfig, VaultSyncConfig};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,9 @@ pub struct SyncState {
     pub since: DateTime<Utc>,
     /// When the gate or the monitor last wrote this state.
     pub updated_at: DateTime<Utc>,
-    /// The peer being synced with (syncing) or in sync with (synced).
+    /// The peer being synced with (syncing), in sync with (synced), or
+    /// connected but stuck (local; the monitor does not run the gate again
+    /// for it until it is in sync).
     pub peer: Option<String>,
     /// The last time this machine was confirmed in sync with a peer.
     pub last_synced_at: Option<DateTime<Utc>>,
@@ -141,6 +144,19 @@ pub fn age(d: chrono::Duration) -> String {
     }
 }
 
+/// The guard's error while the gate runs (as opposed to a configuration
+/// that cannot be read): its text is safe to show to a client.
+#[derive(Debug)]
+pub struct GateRunning(pub String);
+
+impl std::fmt::Display for GateRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GateRunning {}
+
 /// The guard every vault read calls first. `Ok(None)`: go ahead quietly.
 /// `Ok(Some(line))`: go ahead and report the line with the result. `Err`:
 /// the gate is still running after `wait` (the whole `read_wait_secs` when
@@ -170,7 +186,7 @@ pub async fn guard_with(
             Readiness::Notice(n) => return Ok(Some(n)),
             Readiness::Wait(why) => {
                 if tokio::time::Instant::now() >= deadline {
-                    bail!("{why}; try again shortly");
+                    return Err(GateRunning(format!("{why}; try again shortly")).into());
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }

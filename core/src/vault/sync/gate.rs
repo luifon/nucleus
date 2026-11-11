@@ -4,22 +4,34 @@
 //! has synced. The gate writes `syncing` (vault reads wait), then asks
 //! Syncthing every `poll_secs`: the first connected peer in hierarchy order
 //! (the primary first, then the others as listed in `[[vault_sync.peers]]`)
-//! is the one it syncs with, and the vault counts as synced when the folder
-//! is `idle` with nothing left to pull and its completion against that peer
-//! is 100%. If no peer is reachable within `reach_timeout_secs` (or the
-//! reachable peer does not finish within `sync_timeout_secs`), the gate
-//! writes `local`: the node works from its local copy and every vault read
+//! that shares the folder is the one it syncs with. The vault counts as
+//! synced when this machine has nothing left to pull (the folder is `idle`,
+//! `need` is 0) **and** there is evidence that the peer's index has
+//! arrived: the peer's `remoteState` is `valid` and the connection has been
+//! up for at least [`GateParams::index_settle`]. Right after a connection
+//! comes up, local `need` is 0 only because the peer's changes are not
+//! known yet; the settle time covers that window. The peer's own
+//! completion (what the peer still needs) does not hold this machine back.
+//! A connected peer whose completion cannot be read, or that does not
+//! share the folder (`notSharing`, `paused`), is skipped for the next one.
+//! If no peer is reachable within `reach_timeout_secs` (or the reachable
+//! peer does not finish within `sync_timeout_secs`), the gate writes
+//! `local`: the node works from its local copy and every vault read
 //! reports the copy's age.
 //!
 //! **Monitor.** After the gate, [`monitor_step`] runs every `poll_secs`:
 //! while synced it refreshes the time of the last confirmed sync; when every
-//! peer drops it writes `local`; when a peer comes back to a node working
-//! from its local copy it reports a reconnect, and the caller runs the gate
-//! again.
+//! peer drops it writes `local`; when the folder stays connected but out of
+//! sync for longer than `sync_timeout_secs` (an error state, a file that
+//! cannot be pulled, a long backlog) it writes `local` too, naming that
+//! peer, and does not run the gate again for the same stuck peer; when a
+//! peer comes back to a node working from its local copy (or the stuck
+//! peer is in sync again) it reports a reconnect, and the caller runs the
+//! gate again.
 
 use super::state::{Phase, StateFile, SyncState};
-use super::syncthing::{same_device, Api};
-use crate::config::{VaultSyncConfig, VaultSyncPeer};
+use super::syncthing::{same_device, Api, Connected};
+use crate::config::VaultSyncConfig;
 use anyhow::Result;
 use chrono::Utc;
 use std::time::Duration;
@@ -29,14 +41,23 @@ pub struct GateParams {
     pub reach_timeout: Duration,
     pub sync_timeout: Duration,
     pub poll: Duration,
+    /// How long a connection must have been up before an empty local
+    /// `need` counts as in sync (the peer's index has had time to arrive).
+    pub index_settle: Duration,
 }
+
+/// The default [`GateParams::index_settle`]: Syncthing exchanges cluster
+/// configuration and the index within seconds of connecting.
+pub const INDEX_SETTLE: Duration = Duration::from_secs(20);
 
 impl GateParams {
     pub fn from_config(cfg: &VaultSyncConfig) -> Self {
+        let poll = Duration::from_secs(cfg.poll_secs.max(1));
         Self {
             reach_timeout: Duration::from_secs(cfg.reach_timeout_secs),
             sync_timeout: Duration::from_secs(cfg.sync_timeout_secs),
-            poll: Duration::from_secs(cfg.poll_secs.max(1)),
+            poll,
+            index_settle: INDEX_SETTLE.max(poll * 2),
         }
     }
 }
@@ -56,23 +77,35 @@ pub enum Observation {
     InSync { peer: String },
 }
 
-pub async fn observe(api: &dyn Api, cfg: &VaultSyncConfig) -> Result<Observation> {
+pub async fn observe(api: &dyn Api, cfg: &VaultSyncConfig, index_settle: Duration) -> Result<Observation> {
     let connected = api.connected().await?;
-    let order = cfg.gate_order();
-    let Some(peer) = first_connected(&order, &connected) else {
-        return Ok(Observation::NoPeer);
-    };
-    let status = api.folder_status(&cfg.folder_id).await?;
-    let completion = api.completion(&cfg.folder_id, &peer.device_id).await?;
-    if status.state == "idle" && status.need_items == 0 && completion.complete() {
-        Ok(Observation::InSync { peer: peer.name.clone() })
-    } else {
-        Ok(Observation::Syncing { peer: peer.name.clone() })
+    let now = Utc::now();
+    for peer in cfg.gate_order() {
+        let Some(conn) = find_connected(&connected, &peer.device_id) else { continue };
+        let completion = match api.completion(&cfg.folder_id, &peer.device_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(peer = %peer.name, "vault sync gate: skipping a peer whose completion cannot be read: {e:#}");
+                continue;
+            }
+        };
+        if matches!(completion.remote_state.as_deref(), Some("notSharing" | "paused")) {
+            continue;
+        }
+        let status = api.folder_status(&cfg.folder_id).await?;
+        let settled = conn.started_at.is_none_or(|t| (now - t).to_std().unwrap_or_default() >= index_settle);
+        let index_in = completion.remote_state.as_deref().is_none_or(|s| s == "valid") && settled;
+        return Ok(if status.state == "idle" && status.need_items == 0 && index_in {
+            Observation::InSync { peer: peer.name.clone() }
+        } else {
+            Observation::Syncing { peer: peer.name.clone() }
+        });
     }
+    Ok(Observation::NoPeer)
 }
 
-fn first_connected<'a>(order: &[&'a VaultSyncPeer], connected: &[String]) -> Option<&'a VaultSyncPeer> {
-    order.iter().copied().find(|p| connected.iter().any(|c| same_device(c, &p.device_id)))
+fn find_connected<'a>(connected: &'a [Connected], device: &str) -> Option<&'a Connected> {
+    connected.iter().find(|c| same_device(&c.device, device))
 }
 
 /// Run the gate: write `syncing`, then `synced` or `local`.
@@ -95,7 +128,7 @@ pub async fn run_gate(api: &dyn Api, cfg: &VaultSyncConfig, params: &GateParams,
     let mut sync_deadline: Option<tokio::time::Instant> = None;
     loop {
         let elapsed_reach = started.elapsed() >= params.reach_timeout;
-        match observe(api, cfg).await {
+        match observe(api, cfg, params.index_settle).await {
             Ok(Observation::InSync { peer }) => {
                 let now = Utc::now();
                 state = SyncState {
@@ -115,7 +148,7 @@ pub async fn run_gate(api: &dyn Api, cfg: &VaultSyncConfig, params: &GateParams,
                 let deadline = *sync_deadline.get_or_insert_with(|| tokio::time::Instant::now() + params.sync_timeout);
                 if tokio::time::Instant::now() >= deadline {
                     let reason = format!("sync with {peer} did not finish within {} s", params.sync_timeout.as_secs());
-                    return go_local(file, &mut state, reason);
+                    return go_local(file, &mut state, reason, Some(peer));
                 }
                 state.peer = Some(peer);
                 state.updated_at = Utc::now();
@@ -124,12 +157,12 @@ pub async fn run_gate(api: &dyn Api, cfg: &VaultSyncConfig, params: &GateParams,
             Ok(Observation::NoPeer) => {
                 if elapsed_reach && sync_deadline.is_none() {
                     let reason = format!("no peer reachable within {} s", params.reach_timeout.as_secs());
-                    return go_local(file, &mut state, reason);
+                    return go_local(file, &mut state, reason, None);
                 }
                 if let Some(d) = sync_deadline {
                     // The peer we were syncing with dropped.
                     if elapsed_reach || tokio::time::Instant::now() >= d {
-                        return go_local(file, &mut state, "the peer dropped before the sync finished".into());
+                        return go_local(file, &mut state, "the peer dropped before the sync finished".into(), None);
                     }
                 }
                 state.peer = None;
@@ -139,7 +172,7 @@ pub async fn run_gate(api: &dyn Api, cfg: &VaultSyncConfig, params: &GateParams,
             Err(e) => {
                 if elapsed_reach {
                     let reason = format!("Syncthing's API did not answer ({e:#})");
-                    return go_local(file, &mut state, reason);
+                    return go_local(file, &mut state, reason, None);
                 }
             }
         }
@@ -147,12 +180,15 @@ pub async fn run_gate(api: &dyn Api, cfg: &VaultSyncConfig, params: &GateParams,
     }
 }
 
-fn go_local(file: &StateFile, state: &mut SyncState, reason: String) -> Result<GateOutcome> {
+/// Write `local`. `stuck_with`: a peer that is connected but whose sync
+/// did not finish; the monitor does not run the gate again for it until it
+/// is in sync or another peer connects.
+fn go_local(file: &StateFile, state: &mut SyncState, reason: String, stuck_with: Option<String>) -> Result<GateOutcome> {
     let now = Utc::now();
     state.phase = Phase::Local;
     state.since = now;
     state.updated_at = now;
-    state.peer = None;
+    state.peer = stuck_with;
     state.reason = Some(reason.clone());
     file.write(state)?;
     tracing::warn!(%reason, "vault sync gate: working from the local copy");
@@ -173,19 +209,31 @@ pub enum MonitorEvent {
 }
 
 /// One monitor pass after the gate.
-pub async fn monitor_step(api: &dyn Api, cfg: &VaultSyncConfig, file: &StateFile) -> Result<MonitorEvent> {
+pub async fn monitor_step(api: &dyn Api, cfg: &VaultSyncConfig, params: &GateParams, file: &StateFile) -> Result<MonitorEvent> {
     let Some(mut state) = file.read()? else { return Ok(MonitorEvent::Reconnected) };
-    let obs = observe(api, cfg).await;
+    let obs = observe(api, cfg, params.index_settle).await;
     let now = Utc::now();
     match (state.phase, obs) {
         // A gate that did not finish (the process stopped): run it again.
         (Phase::Syncing, _) => Ok(MonitorEvent::Reconnected),
         (Phase::Local, Ok(Observation::NoPeer)) | (Phase::Local, Err(_)) => {
             state.updated_at = now;
+            state.peer = None;
             file.write(&state)?;
             Ok(MonitorEvent::Steady)
         }
-        (Phase::Local, Ok(_)) => Ok(MonitorEvent::Reconnected),
+        (Phase::Local, Ok(Observation::InSync { .. })) => Ok(MonitorEvent::Reconnected),
+        (Phase::Local, Ok(Observation::Syncing { peer })) => {
+            if state.peer.as_deref() == Some(peer.as_str()) {
+                // Still stuck with the same peer: keep working locally
+                // rather than blocking reads with another gate.
+                state.updated_at = now;
+                file.write(&state)?;
+                Ok(MonitorEvent::Steady)
+            } else {
+                Ok(MonitorEvent::Reconnected)
+            }
+        }
         (Phase::Synced, Ok(Observation::InSync { peer })) => {
             state.updated_at = now;
             state.peer = Some(peer.clone());
@@ -195,6 +243,15 @@ pub async fn monitor_step(api: &dyn Api, cfg: &VaultSyncConfig, file: &StateFile
             Ok(MonitorEvent::Steady)
         }
         (Phase::Synced, Ok(Observation::Syncing { peer })) => {
+            let behind = state.last_synced_at.map(|t| (now - t).to_std().unwrap_or_default());
+            if behind.is_none_or(|b| b > params.sync_timeout) {
+                let reason = format!(
+                    "connected to {peer}, but the vault has not been in sync for more than {} s",
+                    params.sync_timeout.as_secs()
+                );
+                go_local(file, &mut state, reason, Some(peer))?;
+                return Ok(MonitorEvent::WentLocal);
+            }
             // Ordinary traffic: still connected, catching up.
             state.updated_at = now;
             state.peer = Some(peer);
@@ -202,11 +259,11 @@ pub async fn monitor_step(api: &dyn Api, cfg: &VaultSyncConfig, file: &StateFile
             Ok(MonitorEvent::Steady)
         }
         (Phase::Synced, Ok(Observation::NoPeer)) => {
-            go_local(file, &mut state, "every peer disconnected".into())?;
+            go_local(file, &mut state, "every peer disconnected".into(), None)?;
             Ok(MonitorEvent::WentLocal)
         }
         (Phase::Synced, Err(e)) => {
-            go_local(file, &mut state, format!("Syncthing's API did not answer ({e:#})"))?;
+            go_local(file, &mut state, format!("Syncthing's API did not answer ({e:#})"), None)?;
             Ok(MonitorEvent::WentLocal)
         }
     }
@@ -216,6 +273,7 @@ pub async fn monitor_step(api: &dyn Api, cfg: &VaultSyncConfig, file: &StateFile
 mod tests {
     use super::super::syncthing::{fake, Http};
     use super::*;
+    use crate::config::VaultSyncPeer;
     use std::sync::{Arc, Mutex};
 
     fn cfg() -> VaultSyncConfig {
@@ -235,6 +293,7 @@ mod tests {
             reach_timeout: Duration::from_millis(400),
             sync_timeout: Duration::from_millis(800),
             poll: Duration::from_millis(20),
+            index_settle: Duration::from_secs(20),
         }
     }
 
@@ -365,18 +424,101 @@ mod tests {
         .await;
         let c = cfg();
         run_gate(&api, &c, &quick(), &file).await.unwrap();
-        assert_eq!(monitor_step(&api, &c, &file).await.unwrap(), MonitorEvent::Steady);
+        assert_eq!(monitor_step(&api, &c, &quick(), &file).await.unwrap(), MonitorEvent::Steady);
         w.lock().unwrap().connected.clear();
-        assert_eq!(monitor_step(&api, &c, &file).await.unwrap(), MonitorEvent::WentLocal);
+        assert_eq!(monitor_step(&api, &c, &quick(), &file).await.unwrap(), MonitorEvent::WentLocal);
         let s = file.read().unwrap().unwrap();
         assert_eq!(s.phase, Phase::Local);
         assert!(s.last_synced_at.is_some(), "the last sync is kept for the age report");
-        assert_eq!(monitor_step(&api, &c, &file).await.unwrap(), MonitorEvent::Steady);
+        assert_eq!(monitor_step(&api, &c, &quick(), &file).await.unwrap(), MonitorEvent::Steady);
         w.lock().unwrap().connected.push("DEV-DESK".into());
-        assert_eq!(monitor_step(&api, &c, &file).await.unwrap(), MonitorEvent::Reconnected);
+        assert_eq!(monitor_step(&api, &c, &quick(), &file).await.unwrap(), MonitorEvent::Reconnected);
         // The reconnect runs the gate again: reads wait while it runs.
         w.lock().unwrap().completion.insert("DEV-DESK".into(), 100.0);
         let out = run_gate(&api, &c, &quick(), &file).await.unwrap();
         assert_eq!(out, GateOutcome::Synced { peer: "desk".into() });
+    }
+
+    /// Review M2: right after the connection comes up (or before the peer's
+    /// cluster configuration arrived) an empty local `need` is not "synced";
+    /// the peer's own completion does not hold this machine back.
+    #[tokio::test]
+    async fn in_sync_needs_local_need_zero_and_the_peers_index() {
+        let (w, api, _ws, _file) = setup(fake::World {
+            connected: vec!["DEV-PRIMARY".into()],
+            state: "idle".into(),
+            completion: [("DEV-PRIMARY".to_string(), 40.0)].into(),
+            connected_for: [("DEV-PRIMARY".to_string(), 2)].into(),
+            ..Default::default()
+        })
+        .await;
+        let c = cfg();
+        let settle = Duration::from_secs(20);
+        let syncing = Observation::Syncing { peer: "primary".into() };
+        let in_sync = Observation::InSync { peer: "primary".into() };
+        assert_eq!(observe(&api, &c, settle).await.unwrap(), syncing, "connected 2 s ago");
+        w.lock().unwrap().connected_for.insert("DEV-PRIMARY".into(), 60);
+        w.lock().unwrap().remote_state.insert("DEV-PRIMARY".into(), "unknown".into());
+        assert_eq!(observe(&api, &c, settle).await.unwrap(), syncing, "the peer's configuration has not arrived");
+        w.lock().unwrap().remote_state.insert("DEV-PRIMARY".into(), "valid".into());
+        assert_eq!(observe(&api, &c, settle).await.unwrap(), in_sync, "the peer at 40% does not hold us back");
+        w.lock().unwrap().need_files = 2;
+        assert_eq!(observe(&api, &c, settle).await.unwrap(), syncing, "this machine still needs files");
+    }
+
+    /// Review L7: a connected peer whose completion fails or that does not
+    /// share the folder is skipped for the next one in order.
+    #[tokio::test]
+    async fn a_peer_that_cannot_be_read_is_skipped() {
+        let (w, api, _ws, file) = setup(fake::World {
+            connected: vec!["DEV-PRIMARY".into(), "DEV-LAPTOP".into(), "DEV-DESK".into()],
+            state: "idle".into(),
+            completion_fails: vec!["DEV-PRIMARY".into()],
+            remote_state: [("DEV-LAPTOP".to_string(), "notSharing".to_string())].into(),
+            ..Default::default()
+        })
+        .await;
+        let out = run_gate(&api, &cfg(), &quick(), &file).await.unwrap();
+        assert_eq!(out, GateOutcome::Synced { peer: "desk".into() });
+        w.lock().unwrap().connected = vec!["DEV-PRIMARY".into()];
+        assert_eq!(observe(&api, &cfg(), Duration::ZERO).await.unwrap(), Observation::NoPeer);
+    }
+
+    /// Review M3: connected but out of sync for longer than the sync
+    /// timeout degrades to the local copy (reads report the age), without a
+    /// new gate for the same stuck peer; back in sync runs the gate again.
+    #[tokio::test]
+    async fn a_stuck_folder_degrades_to_local() {
+        let (w, api, ws, file) = setup(fake::World {
+            connected: vec!["DEV-PRIMARY".into()],
+            state: "idle".into(),
+            ..Default::default()
+        })
+        .await;
+        let c = cfg();
+        let p = quick();
+        run_gate(&api, &c, &p, &file).await.unwrap();
+        {
+            let mut w = w.lock().unwrap();
+            w.state = "error".into();
+            w.need_files = 1;
+        }
+        assert_eq!(monitor_step(&api, &c, &p, &file).await.unwrap(), MonitorEvent::Steady, "within the timeout");
+        tokio::time::sleep(p.sync_timeout + Duration::from_millis(50)).await;
+        assert_eq!(monitor_step(&api, &c, &p, &file).await.unwrap(), MonitorEvent::WentLocal);
+        let s = file.read().unwrap().unwrap();
+        assert_eq!(s.phase, Phase::Local);
+        assert!(s.reason.as_deref().unwrap().contains("not been in sync"), "{s:?}");
+        let mut nodes = crate::config::NodesConfig::default();
+        nodes.enabled = true;
+        let n = super::super::state::guard_with(ws.path(), &nodes, &c, false).await.unwrap();
+        assert!(n.is_some_and(|n| n.contains("local copy")));
+        assert_eq!(monitor_step(&api, &c, &p, &file).await.unwrap(), MonitorEvent::Steady, "no new gate for the same stuck peer");
+        {
+            let mut w = w.lock().unwrap();
+            w.state = "idle".into();
+            w.need_files = 0;
+        }
+        assert_eq!(monitor_step(&api, &c, &p, &file).await.unwrap(), MonitorEvent::Reconnected);
     }
 }

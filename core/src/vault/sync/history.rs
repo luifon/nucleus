@@ -12,17 +12,22 @@
 //! - git runs from a canonical path pinned by SHA-256 for the run
 //!   ([`crate::work::tools::Pin`]), with no global or system config, hooks
 //!   off, no prompt, and a cleared environment.
-//! - Credential notes stay out: the floor patterns and the content-flagged
-//!   notes of [`super::stignore::collect`] are written to the repository's
-//!   `info/exclude` before every commit, and a tracked note that became a
-//!   credential note is removed from the index (its earlier commits keep
-//!   it; the notes say how to purge). Syncthing's own files and conflict
-//!   copies are not committed.
+//! - Credential notes stay out: the floor patterns, the folded credential
+//!   names and the content-flagged notes of [`super::stignore::collect`]
+//!   are written to the repository's `info/exclude` before every commit. A
+//!   tracked note that became a credential note is removed from the index
+//!   **before** `git add`, so its new content is never written as an object.
+//!   Syncthing's own files and conflict copies are not committed.
+//! - [`History::purge`] (`nucleus vault-sync history-purge`) removes
+//!   credential content that reached the repository anyway (a commit made
+//!   before a note was flagged, a path the operator names): it rewrites
+//!   every commit without those files and drops every unreachable object.
 //!
 //! Restore a note: `git --git-dir <dir> --work-tree <vault> log -- <path>`,
 //! then `git … checkout <commit> -- <path>` (or `<commit>^` for a deleted
 //! note).
 
+use super::super::exclude::{fold, Exclusions, GlobSet};
 use super::stignore::Excluded;
 use crate::work::tools::{resolve_bin, Pin};
 use anyhow::{bail, Context, Result};
@@ -67,7 +72,9 @@ impl History {
             workspace_root.join(git_dir)
         };
         let vault = vault.canonicalize().with_context(|| format!("vault {}", vault.display()))?;
-        if git_dir.starts_with(&vault) {
+        // Compared canonically: a path through a symlink into the vault is
+        // inside it.
+        if canonical_prefix(&git_dir).starts_with(&vault) {
             bail!("[vault_sync] history_git_dir must be outside the vault (it would sync)");
         }
         Ok(Self { git, git_dir, vault })
@@ -78,6 +85,11 @@ impl History {
     }
 
     async fn git(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.git_with(args, &[], None).await
+    }
+
+    /// git with extra environment and, optionally, bytes on stdin.
+    async fn git_with(&self, args: &[&str], envs: &[(&str, &str)], input: Option<Vec<u8>>) -> Result<std::process::Output> {
         let mut cmd = self.git.command()?;
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -88,13 +100,37 @@ impl History {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // A note path is a path, never pathspec magic (`*`, `:(...)`).
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .envs(envs.iter().copied())
             .args(["-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false"])
             .args(args)
             .current_dir(&self.vault)
-            .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
-        let out = cmd.output().await.context("running git")?;
+        let Some(input) = input else {
+            cmd.stdin(std::process::Stdio::null());
+            return cmd.output().await.context("running git");
+        };
+        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().context("running git")?;
+        let mut stdin = child.stdin.take().context("git stdin")?;
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let r = stdin.write_all(&input).await;
+            drop(stdin);
+            r
+        });
+        let out = child.wait_with_output().await.context("running git")?;
+        writer.await?.context("writing to git")?;
         Ok(out)
+    }
+
+    async fn git_with_ok(&self, args: &[&str], envs: &[(&str, &str)], input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        let out = self.git_with(args, envs, input).await?;
+        if !out.status.success() {
+            bail!("git {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
     }
 
     async fn git_ok(&self, args: &[&str]) -> Result<String> {
@@ -135,7 +171,7 @@ impl History {
             s.push_str(g);
             s.push('\n');
         }
-        for n in &ex.notes {
+        for n in ex.names.iter().chain(&ex.notes) {
             s.push('/');
             s.push_str(&gitignore_escape(n));
             s.push('\n');
@@ -151,8 +187,9 @@ impl History {
     pub async fn commit(&self, ex: &Excluded, message: &str) -> Result<CommitOutcome> {
         self.ensure_init().await?;
         self.write_excludes(ex)?;
-        self.git_ok(&["add", "-A"]).await?;
-        // A tracked note that is now excluded leaves the index.
+        // A tracked note that is now excluded leaves the index first: once
+        // it is untracked and ignored, `add` skips it, so its new content
+        // (the credential) is never written as an object.
         let ignored = self.git_ok(&["ls-files", "-z", "-c", "-i", "--exclude-standard"]).await?;
         let ignored: Vec<&str> = ignored.split('\0').filter(|s| !s.is_empty()).collect();
         for chunk in ignored.chunks(200) {
@@ -160,6 +197,7 @@ impl History {
             args.extend(chunk.iter().copied());
             self.git_ok(&args).await?;
         }
+        self.git_ok(&["add", "-A"]).await?;
         let names = self.git_ok(&["diff", "--cached", "--name-only", "-z"]).await?;
         let files = names.split('\0').filter(|s| !s.is_empty()).count();
         if files == 0 {
@@ -191,6 +229,175 @@ impl History {
             return Ok(None);
         }
         Ok(String::from_utf8(out.stdout).ok())
+    }
+}
+
+/// What [`History::purge`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PurgeReport {
+    /// Commits in the history.
+    pub commits: usize,
+    /// File versions removed from the commits.
+    pub removed: usize,
+    /// The commits were rewritten (their IDs changed).
+    pub rewritten: bool,
+}
+
+impl History {
+    /// Remove credential content from the repository: every commit is
+    /// rewritten without the files that are credential notes **now** (`ex`'s
+    /// floor names, matched folded; its listed notes and names; any
+    /// version of a note whose content `rules` flags) and without `paths`
+    /// (vault-relative files or folders the operator names). Then every
+    /// object no commit reaches is dropped (`reflog expire`, `gc --prune=now`),
+    /// which also removes a credential blob an earlier commit wrote and
+    /// unstaged. Commit dates and messages are kept; commit IDs change.
+    pub async fn purge(&self, ex: &Excluded, rules: &Exclusions, paths: &[String]) -> Result<PurgeReport> {
+        let mut report = PurgeReport::default();
+        if !self.git_dir.join("HEAD").is_file() {
+            return Ok(report);
+        }
+        let head = self.git(&["rev-parse", "-q", "--verify", "HEAD"]).await?;
+        if head.status.success() {
+            let old_head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+            let commits: Vec<String> = self
+                .git_ok(&["rev-list", "--reverse", "--topo-order", "HEAD"])
+                .await?
+                .lines()
+                .map(str::to_string)
+                .collect();
+            report.commits = commits.len();
+            let listed: Vec<&str> = ex.notes.iter().chain(&ex.names).chain(paths).map(|p| p.trim_matches('/')).collect();
+            // The floor without its dot-entry rule (`.obsidian/` is kept),
+            // matched on folded names like ADR-035.
+            let floor = GlobSet::new(&ex.globs)?;
+            let named = |path: &str| {
+                floor.matches(&fold(path))
+                    || listed.iter().any(|l| path == *l || path.strip_prefix(*l).is_some_and(|r| r.starts_with('/')))
+            };
+            // Every commit's files; the content of each Markdown blob is
+            // read once.
+            let mut trees: Vec<Vec<(String, String, String)>> = Vec::new();
+            let mut to_read: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for c in &commits {
+                let raw = self.git_with_ok(&["ls-tree", "-r", "-z", "--full-tree", c], &[], None).await?;
+                let mut entries = Vec::new();
+                for e in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                    let e = String::from_utf8_lossy(e);
+                    let Some((meta, path)) = e.split_once('\t') else { continue };
+                    let mut m = meta.split(' ');
+                    let (Some(mode), Some(_kind), Some(sha)) = (m.next(), m.next(), m.next()) else { continue };
+                    if path.to_ascii_lowercase().ends_with(".md") && seen.insert(sha.to_string()) {
+                        to_read.push(sha.to_string());
+                    }
+                    entries.push((mode.to_string(), sha.to_string(), path.to_string()));
+                }
+                trees.push(entries);
+            }
+            let flagged = self.flagged_blobs(&to_read, rules).await?;
+            let mut changed = false;
+            let mut kept_trees = Vec::new();
+            for entries in trees {
+                let before = entries.len();
+                let kept: Vec<_> = entries.into_iter().filter(|(_, sha, path)| !named(path) && !flagged.contains(sha)).collect();
+                report.removed += before - kept.len();
+                changed |= kept.len() != before;
+                kept_trees.push(kept);
+            }
+            if changed {
+                let index = self.git_dir.join("nucleus-purge-index");
+                let index_s = index.to_string_lossy().into_owned();
+                let mut parent: Option<String> = None;
+                for (c, kept) in commits.iter().zip(kept_trees) {
+                    let env = [("GIT_INDEX_FILE", index_s.as_str())];
+                    self.git_with_ok(&["read-tree", "--empty"], &env, None).await?;
+                    let mut info = Vec::new();
+                    for (mode, sha, path) in &kept {
+                        info.extend_from_slice(format!("{mode} {sha}\t{path}").as_bytes());
+                        info.push(0);
+                    }
+                    self.git_with_ok(&["update-index", "-z", "--index-info"], &env, Some(info)).await?;
+                    let tree = String::from_utf8_lossy(&self.git_with_ok(&["write-tree"], &env, None).await?).trim().to_string();
+                    let meta = self.git_with_ok(&["log", "-1", "--format=%aI%x00%cI%x00%B", c], &[], None).await?;
+                    let meta = String::from_utf8_lossy(&meta).into_owned();
+                    let mut parts = meta.splitn(3, '\0');
+                    let (ad, cd, msg) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("vault history"));
+                    let mut args = vec!["commit-tree", tree.as_str()];
+                    if let Some(p) = &parent {
+                        args.extend(["-p", p.as_str()]);
+                    }
+                    let msg = msg.trim_end().to_string();
+                    args.extend(["-m", msg.as_str()]);
+                    let env = [("GIT_AUTHOR_DATE", ad), ("GIT_COMMITTER_DATE", cd)];
+                    let new = self.git_with_ok(&args, &env, None).await?;
+                    parent = Some(String::from_utf8_lossy(&new).trim().to_string());
+                }
+                let _ = std::fs::remove_file(&index);
+                let branch = self.git_ok(&["symbolic-ref", "-q", "HEAD"]).await?.trim().to_string();
+                let new_head = parent.context("no commit rewritten")?;
+                self.git_ok(&["update-ref", &branch, &new_head, &old_head]).await?;
+                // The index follows the new HEAD (it may still name a
+                // removed blob).
+                self.git_ok(&["read-tree", "HEAD"]).await?;
+                report.rewritten = true;
+            }
+        }
+        self.git_ok(&["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"]).await?;
+        self.git_ok(&["gc", "-q", "--prune=now"]).await?;
+        Ok(report)
+    }
+
+    /// Which of these blobs hold credential content (`rules`' content
+    /// detector), read in batches with `git cat-file --batch`.
+    async fn flagged_blobs(&self, shas: &[String], rules: &Exclusions) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in shas.chunks(256) {
+            let mut input = Vec::new();
+            for s in chunk {
+                input.extend_from_slice(s.as_bytes());
+                input.push(b'\n');
+            }
+            let data = self.git_with_ok(&["cat-file", "--batch"], &[], Some(input)).await?;
+            let mut rest: &[u8] = &data;
+            while !rest.is_empty() {
+                let nl = rest.iter().position(|b| *b == b'\n').context("git cat-file: truncated header")?;
+                let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+                rest = &rest[nl + 1..];
+                let mut h = header.split(' ');
+                let (Some(sha), Some(kind), Some(size)) = (h.next(), h.next(), h.next()) else { continue };
+                let size: usize = size.parse().context("git cat-file: size")?;
+                let body = rest.get(..size).context("git cat-file: truncated object")?;
+                rest = rest.get(size + 1..).unwrap_or(&[]);
+                if kind == "blob" && size as u64 <= super::super::MAX_NOTE_BYTES {
+                    if let Ok(text) = std::str::from_utf8(body) {
+                        if rules.content_excluded(text) {
+                            out.insert(sha.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `p` with its longest existing ancestor canonicalized (symlinks
+/// resolved) and the rest appended.
+fn canonical_prefix(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            return rest.into_iter().rev().fold(c, |acc, n: std::ffi::OsString| acc.join(n));
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(n), Some(parent)) => {
+                rest.push(n);
+                cur = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
     }
 }
 
@@ -239,6 +446,7 @@ fn tz() -> chrono_tz::Tz {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stignore::floor_globs;
     use super::*;
     use chrono::TimeZone;
 
@@ -290,6 +498,70 @@ mod tests {
         let head = h.git_ok(&["ls-files"]).await.unwrap();
         assert!(!head.contains("2026-11-11.md"), "{head}");
         assert!(h.git_dir().starts_with(ws.path()));
+        // Review M5: and its new content was never written as an object.
+        assert!(!all_objects(&h).await.contains("ghp_"), "the credential blob is in the object store");
+    }
+
+    /// Every object in the repository, reachable or not, as text.
+    async fn all_objects(h: &History) -> String {
+        let out = h.git_with_ok(&["cat-file", "--batch-all-objects", "--batch"], &[], None).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The purge removes credential content that reached the history
+    /// (here: committed before the note was flagged, and a path the
+    /// operator names) from every commit and the object store, and keeps
+    /// the rest of the history.
+    #[tokio::test]
+    async fn purge_removes_credential_content_from_every_commit() {
+        let ws = tempfile::tempdir().unwrap();
+        let v = tempfile::tempdir().unwrap();
+        write(v.path(), "3-Projects/Alpha/plan.md", "# plan\n");
+        write(v.path(), "2-Daily-Notes/2026-11-11.md", "# day\n\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n");
+        write(v.path(), "0-Inbox/vpn.md", "# vpn\n\nshared-word-zebra\n");
+        write(v.path(), ".obsidian/app.json", "{}\n");
+        let h = History::new("git", ws.path(), "memory/vault_history.git", v.path()).unwrap();
+        // An exclusion list from before the detector knew this note.
+        let none = Excluded { globs: floor_globs(), notes: vec![], names: vec![] };
+        h.commit(&none, "vault history").await.unwrap();
+        write(v.path(), "3-Projects/Alpha/plan.md", "# plan\n\nstep two\n");
+        h.commit(&none, "vault history").await.unwrap();
+        assert!(all_objects(&h).await.contains("ghp_"));
+
+        let rules = Exclusions::new(&[], "").unwrap();
+        let r = h.purge(&excluded(v.path()), &rules, &["0-Inbox/vpn.md".to_string()]).await.unwrap();
+        assert!(r.rewritten, "{r:?}");
+        assert_eq!(r.commits, 2);
+        assert_eq!(r.removed, 4, "two files in each of two commits: {r:?}");
+        let objects = all_objects(&h).await;
+        assert!(!objects.contains("ghp_") && !objects.contains("zebra"), "{objects}");
+        let log = h.commits_of("3-Projects/Alpha/plan.md", 10).await.unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(h.show(&log[1], "3-Projects/Alpha/plan.md").await.unwrap().as_deref(), Some("# plan\n"));
+        assert_eq!(h.show(&log[0], ".obsidian/app.json").await.unwrap().as_deref(), Some("{}\n"), "dot folders stay");
+        // The next commit works on the rewritten history, and a second
+        // purge has nothing to rewrite (the operator moved the named note
+        // out of the vault).
+        std::fs::remove_file(v.path().join("0-Inbox/vpn.md")).unwrap();
+        write(v.path(), "3-Projects/Alpha/plan.md", "# plan\n\nstep three\n");
+        assert!(matches!(h.commit(&excluded(v.path()), "vault history").await.unwrap(), CommitOutcome::Committed { .. }));
+        let again = h.purge(&excluded(v.path()), &rules, &["0-Inbox/vpn.md".to_string()]).await.unwrap();
+        assert!(!again.rewritten, "{again:?}");
+    }
+
+    /// Review L8: a note path with pathspec characters is read literally.
+    #[tokio::test]
+    async fn note_paths_are_literal_pathspecs() {
+        let ws = tempfile::tempdir().unwrap();
+        let v = tempfile::tempdir().unwrap();
+        write(v.path(), "a/x[1].md", "one\n");
+        write(v.path(), "a/x1.md", "other\n");
+        let h = History::new("git", ws.path(), "memory/vault_history.git", v.path()).unwrap();
+        h.commit(&excluded(v.path()), "vault history").await.unwrap();
+        write(v.path(), "a/x1.md", "other two\n");
+        h.commit(&excluded(v.path()), "vault history").await.unwrap();
+        assert_eq!(h.commits_of("a/x[1].md", 10).await.unwrap().len(), 1);
+        assert_eq!(h.commits_of("a/*", 10).await.unwrap().len(), 0);
     }
 
     #[test]
@@ -297,6 +569,12 @@ mod tests {
         let v = tempfile::tempdir().unwrap();
         let abs = v.path().canonicalize().unwrap().join(".history");
         assert!(History::new("git", v.path(), abs.to_str().unwrap(), v.path()).is_err());
+        // Review L9: also through a symlink into the vault.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("memory")).unwrap();
+        std::os::unix::fs::symlink(v.path(), ws.path().join("memory/linked")).unwrap();
+        assert!(History::new("git", ws.path(), "memory/linked/history.git", v.path()).is_err());
+        assert!(History::new("git", ws.path(), "memory/vault_history.git", v.path()).is_ok());
     }
 
     #[test]

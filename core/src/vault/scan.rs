@@ -105,6 +105,12 @@ pub struct Walk {
     /// only so a link that points at an excluded note still resolves; they
     /// are never read, reported, or indexed.
     pub excluded: Vec<String>,
+    /// The topmost path-excluded files and folders as stored on disk (a
+    /// folder's contents are not listed), outside dot folders. The ADR-047
+    /// `.stignore` block names those the floor matches only after
+    /// [`super::exclude::fold`] (full-width letters, invisible characters),
+    /// which Syncthing's and git's own patterns would miss.
+    pub excluded_raw: Vec<PathBuf>,
 }
 
 impl Walk {
@@ -122,7 +128,7 @@ impl Walk {
 /// walk is skipped rather than followed.
 pub fn walk(root: &Path, ex: &Exclusions) -> Result<Walk> {
     let dir = Root::open(root).with_context(|| format!("cannot read the vault at {}", root.display()))?;
-    let mut out = Walk { root: dir, files: Vec::new(), excluded: Vec::new() };
+    let mut out = Walk { root: dir, files: Vec::new(), excluded: Vec::new(), excluded_raw: Vec::new() };
     // (raw relative folder, NFC relative folder)
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(PathBuf::new(), PathBuf::new())];
     while let Some((raw_dir, rel_dir)) = stack.pop() {
@@ -148,6 +154,7 @@ pub fn walk(root: &Path, ex: &Exclusions) -> Result<Walk> {
             match id.kind {
                 Kind::Dir => {
                     if ex.path_excluded(&rel) {
+                        out.excluded_raw.push(raw_path.clone());
                         collect_excluded(&out.root, &raw_path, &rel_path, &mut out.excluded);
                     } else {
                         stack.push((raw_path, rel_path));
@@ -155,6 +162,7 @@ pub fn walk(root: &Path, ex: &Exclusions) -> Result<Walk> {
                 }
                 Kind::File => {
                     if ex.path_excluded(&rel) {
+                        out.excluded_raw.push(raw_path.clone());
                         out.excluded.push(rel);
                     } else {
                         let abs = root.join(&raw_path);
@@ -167,6 +175,7 @@ pub fn walk(root: &Path, ex: &Exclusions) -> Result<Walk> {
     }
     out.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     out.excluded.sort();
+    out.excluded_raw.sort();
     Ok(out)
 }
 

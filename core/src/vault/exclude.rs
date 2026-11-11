@@ -46,6 +46,10 @@ pub const FLOOR: &[&str] = &[
 pub struct Exclusions {
     globs: Vec<Glob>,
     content: Option<Regex>,
+    /// `[vault_search] credential_content_regex` as configured.
+    content_regex: String,
+    /// The configuration added path globs beyond the floor.
+    has_extra: bool,
     /// Stable description of the rules, stored with the index so a config
     /// change forces a full rebuild.
     fingerprint: String,
@@ -90,7 +94,7 @@ impl Exclusions {
         };
         let fingerprint =
             format!("{DETECTOR_VERSION}\n{}\n{}", patterns.join("\n"), content_regex);
-        Ok(Self { globs, content, fingerprint })
+        Ok(Self { globs, content, content_regex: content_regex.to_string(), has_extra: !extra.is_empty(), fingerprint })
     }
 
     /// True when a vault-relative path (forward slashes) is excluded by a
@@ -116,6 +120,17 @@ impl Exclusions {
                 .content
                 .as_ref()
                 .is_some_and(|re| re.is_match(text) || re.is_match(&folded))
+    }
+
+    /// The same rules without `[vault_search] exclude`: the floor and the
+    /// content rules. `None` when the configuration adds no path glob.
+    /// Files under a search exclude still sync (ADR-047), so the sync
+    /// conflicts in them are looked at with these rules.
+    pub fn floor_and_content(&self) -> Option<Self> {
+        if !self.has_extra {
+            return None;
+        }
+        Self::new(&[], &self.content_regex).ok()
     }
 
     pub fn fingerprint(&self) -> &str {
