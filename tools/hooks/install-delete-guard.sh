@@ -97,6 +97,9 @@ if [ -z "$nucleus_root" ]; then
 fi
 allow=("$nucleus_root/memory" "${allow[@]+"${allow[@]}"}")
 
+# SHA-256 of standard input: shasum (macOS, Perl on Linux) or GNU sha256sum.
+sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; }
+
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 wrapper="$dest/delete-guard.sh"
@@ -147,7 +150,7 @@ done
 trap 'rmdir "$lock" 2>/dev/null || true' EXIT
 
 if [ -e "$settings" ]; then
-  before_sum="$(shasum -a 256 < "$settings")"
+  before_sum="$(sum256 < "$settings")"
   current="$(cat "$settings")"
 else
   before_sum=""
@@ -179,8 +182,10 @@ else
   tmp="$(mktemp "$(dirname "$settings")/.settings.delete-guard.XXXXXX")"
   printf '%s\n' "$updated" > "$tmp"
   if [ -e "$settings" ]; then
-    chmod "$(stat -f '%Lp' "$settings" 2>/dev/null || stat -c '%a' "$settings")" "$tmp"
-    now_sum="$(shasum -a 256 < "$settings")"
+    # GNU stat first: on Linux `stat -f` is file-system status and succeeds
+    # with other output; BSD stat (macOS) has no -c and falls through.
+    chmod "$(stat -c '%a' "$settings" 2>/dev/null || stat -f '%Lp' "$settings")" "$tmp"
+    now_sum="$(sum256 < "$settings")"
     if [ "$now_sum" != "$before_sum" ]; then
       rm -f "$tmp"
       die "$settings changed while the installer ran; not changed. Run it again."

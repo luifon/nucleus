@@ -143,12 +143,80 @@ pub fn resolve(cwd: &Path, written: &str) -> Target {
     }
 }
 
+/// Paths whose meaning depends on the process that opens them: procfs
+/// (`/proc/self`, `/proc/thread-self`, `/proc/<pid>/cwd|root|fd`) and the
+/// descriptor folders (`/dev/fd`, `/dev/stdin|stdout|stderr`, which on
+/// Linux are links into `/proc/self`). The guard would resolve them in its
+/// own process, not in the shell that runs the command.
+fn process_bound(p: &Path) -> bool {
+    p.starts_with("/proc")
+        || p.starts_with("/dev/fd")
+        || ["/dev/stdin", "/dev/stdout", "/dev/stderr"].iter().any(|d| p == Path::new(d))
+}
+
+/// `written` (in folder `cwd`) reaches a process-bound path: as written,
+/// or through any symlink on the way, chains included (the links are read,
+/// not followed, so `/proc/self` is never resolved in the guard). Too many
+/// links count as reaching one.
+pub fn process_relative(cwd: &Path, written: &str) -> bool {
+    use std::collections::VecDeque;
+    use std::ffi::OsStr;
+    let start = if written.starts_with('/') { PathBuf::from(written) } else { cwd.join(written) };
+    let mut queue: VecDeque<OsString> = start.components().filter_map(|c| match c {
+        Component::Normal(n) => Some(n.to_os_string()),
+        Component::ParentDir => Some(OsString::from("..")),
+        _ => None,
+    }).collect();
+    let mut cur = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(c) = queue.pop_front() {
+        if c == OsStr::new("..") {
+            cur.pop();
+            continue;
+        }
+        let next = cur.join(&c);
+        if process_bound(&next) {
+            return true;
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    return true;
+                }
+                let Ok(tgt) = std::fs::read_link(&next) else { return true };
+                if tgt.is_absolute() {
+                    cur = PathBuf::from("/");
+                }
+                let parts: Vec<OsString> = tgt.components().filter_map(|c| match c {
+                    Component::Normal(n) => Some(n.to_os_string()),
+                    Component::ParentDir => Some(OsString::from("..")),
+                    _ => None,
+                }).collect();
+                for p in parts.into_iter().rev() {
+                    queue.push_front(p);
+                }
+            }
+            _ => cur = next,
+        }
+    }
+    process_bound(&cur)
+}
+
+/// What `opened` returns for a process-bound path: `read_regular` refuses
+/// it.
+const PROCESS_BOUND_MARK: &str = "/proc/.delete-guard-process-bound";
+
 /// The path the kernel opens for `rel` written in `cwd`: every component,
 /// the last one too, resolved through symlinks, and `..` taken from the real
 /// folder (review finding R2-H6). Use it for every file the guard reads in
 /// place of the command (input redirections, `xargs -a`, sourced files, SQL
 /// files, the files of the emulated `cat`, `grep`, `ls`) and for `git -C`.
 pub fn opened(cwd: &Path, rel: &str) -> PathBuf {
+    if process_relative(cwd, rel) {
+        // Resolved in the guard's process it would name another file.
+        return PathBuf::from(PROCESS_BOUND_MARK);
+    }
     resolve(cwd, rel).followed()
 }
 
@@ -171,6 +239,9 @@ pub const MAX_READ: u64 = 16 * 1024 * 1024;
 /// `MAX_READ` bytes.
 pub fn read_regular(p: &Path) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::OpenOptionsExt;
+    if p.starts_with("/proc") {
+        return Err("the file is read through /proc or /dev/fd, which name another file in the guard's process than in the command's; write the real path".into());
+    }
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)

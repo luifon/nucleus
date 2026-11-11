@@ -29,6 +29,7 @@ pub mod glob;
 pub mod guard;
 pub mod inline;
 pub mod model;
+pub mod overwrite;
 pub mod policy;
 pub mod sql;
 pub mod tokens;

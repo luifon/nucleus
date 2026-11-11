@@ -74,9 +74,21 @@ pub fn list(op: &Op, ctx: &Ctx) -> Listing {
         } => rsync(cwd, sources, dest, *links),
         Op::Truncate { targets, how } => truncate(targets, how),
         Op::Sqlite { db, statements } => sqlite(db, statements),
+        Op::Overwrite { dests, how } => crate::overwrite::list(dests, how),
+        Op::GitRm { cwd, pathspecs, cached } => crate::overwrite::git_rm(cwd, pathspecs, *cached),
+        Op::GitStash { cwd, which } => crate::overwrite::git_stash(cwd, *which),
         Op::External { line, why } => Listing::items(vec![Item::external(line.clone(), why)]),
         Op::Unlisted { what, why } => Listing::unlisted(format!("{what}: {why}")),
     }
+}
+
+pub fn kind_name(meta: &std::fs::Metadata) -> &'static str {
+    kind_of(meta)
+}
+
+/// `walk_tree` for the overwrite listing.
+pub fn walk_tree_pub(root: &Path, written: Option<&PathBuf>, out: &mut Listing) -> bool {
+    walk_tree(root, written, out)
 }
 
 fn kind_of(meta: &std::fs::Metadata) -> &'static str {

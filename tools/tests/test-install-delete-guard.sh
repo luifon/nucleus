@@ -45,7 +45,8 @@ fresh() {
 
 entries() { jq '[.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("delete-guard.sh"))] | length' "$SETTINGS"; }
 hook_cmd() { jq -r '[.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("delete-guard.sh"))][0].command' "$SETTINGS"; }
-mode() { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"; }
+# GNU stat first (on Linux `stat -f` is file-system status and succeeds).
+mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
 case_ "no settings file: creates it with one Bash entry, copies the files, writes the config"
 fresh
@@ -63,11 +64,11 @@ grep -q "^allowed = \[\"$SCRATCH/nucleus/memory\"\]$" "$CONFIG" || fail "allowed
 [ "$(mode "$CONFIG")" = 600 ] || fail "config mode"
 
 case_ "second run: still one entry, settings not written"
-before="$(shasum "$SETTINGS")"
+before="$(cksum < "$SETTINGS")"
 run
 [ "$RC" -eq 0 ] || fail "exit $RC"
 [ "$(entries)" = 1 ] || fail "entries: $(entries)"
-[ "$(shasum "$SETTINGS")" = "$before" ] || fail "settings changed"
+[ "$(cksum < "$SETTINGS")" = "$before" ] || fail "settings changed"
 case "$OUT" in *"already up to date"*"not changed"*) ;; *) fail "output: $OUT" ;; esac
 
 case_ "the hook command runs the wrapper, which passes the input and the answer"
@@ -128,10 +129,10 @@ run
 case_ "invalid JSON: not changed, exit 1"
 fresh
 printf '{"broken": ' > "$SETTINGS"
-before="$(shasum "$SETTINGS")"
+before="$(cksum < "$SETTINGS")"
 run
 [ "$RC" -eq 1 ] || fail "exit $RC"
-[ "$(shasum "$SETTINGS")" = "$before" ] || fail "file changed"
+[ "$(cksum < "$SETTINGS")" = "$before" ] || fail "file changed"
 [ ! -e "$CONFIG" ] || fail "config written although settings failed"
 
 case_ "existing config: not changed, exit 0"
@@ -146,10 +147,10 @@ case_ "a held lock: not changed, exit 1"
 fresh
 echo '{}' > "$SETTINGS"
 mkdir "$SETTINGS.delete-guard.lock"
-before="$(shasum "$SETTINGS")"
+before="$(cksum < "$SETTINGS")"
 run
 [ "$RC" -eq 1 ] || fail "exit $RC"
-[ "$(shasum "$SETTINGS")" = "$before" ] || fail "file changed"
+[ "$(cksum < "$SETTINGS")" = "$before" ] || fail "file changed"
 rmdir "$SETTINGS.delete-guard.lock"
 
 case_ "--uninstall: removes only the guard entry"

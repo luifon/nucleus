@@ -62,6 +62,151 @@ pub enum Source {
     Stdin,
 }
 
+/// The edited files of an in-place edit: `perl -i[ext]`, `ruby -i[ext]`
+/// (the rest of the option cluster is the backup extension) and `gawk -i
+/// inplace` / `--include=inplace`. `None`: the command does not edit in
+/// place. The result holds argument indices. Without `-e` (perl, ruby) or
+/// `-f`/`-e`/`--source` (gawk) the first operand is the program; gawk
+/// operands `name=value` are assignments, not files.
+pub fn inplace_files(lang: Lang, args: &[Option<String>]) -> Result<Option<Vec<usize>>, String> {
+    let mut inplace = false;
+    let mut code_given = false;
+    let mut i = 0;
+    match lang {
+        Lang::Perl | Lang::Ruby => {
+            let valued: &str = if lang == Lang::Perl { "IMmxCFdD" } else { "rICEFKTWx" };
+            let digits: &str = if lang == Lang::Perl { "l0" } else { "0" };
+            let flags: &str = if lang == Lang::Perl { "napswWXtTuUvcS" } else { "napswvdcyhSUl" };
+            while i < args.len() {
+                let Some(a) = &args[i] else { break };
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a == "-" || !a.starts_with('-') {
+                    break;
+                }
+                if a.starts_with("--") {
+                    i += 1;
+                    continue;
+                }
+                let cs: Vec<char> = a[1..].chars().collect();
+                let mut k = 0;
+                while k < cs.len() {
+                    let c = cs[k];
+                    if c == 'e' || (c == 'E' && lang == Lang::Perl) {
+                        code_given = true;
+                        if k + 1 == cs.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if c == 'i' {
+                        inplace = true;
+                        break;
+                    }
+                    if digits.contains(c) {
+                        k += 1;
+                        while k < cs.len() && cs[k].is_ascii_hexdigit() {
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if valued.contains(c) {
+                        if k + 1 == cs.len() && matches!(c, 'I' | 'r' | 'C' | 'E' | 'F' | 'W' | 'x') && lang == Lang::Ruby {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if !flags.contains(c) {
+                        if inplace {
+                            return Err(format!("the option -{c}"));
+                        }
+                        return Ok(None);
+                    }
+                    k += 1;
+                }
+                i += 1;
+            }
+        }
+        Lang::Awk => {
+            while i < args.len() {
+                let Some(a) = &args[i] else { break };
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a == "-" || !a.starts_with('-') {
+                    break;
+                }
+                if let Some(long) = a.strip_prefix("--") {
+                    let (k, v) = match long.split_once('=') {
+                        Some((k, v)) => (k, Some(v.to_string())),
+                        None => (long, None),
+                    };
+                    let takes = matches!(k, "include" | "file" | "source" | "exec" | "assign" | "field-separator" | "load");
+                    let value = if takes && v.is_none() {
+                        i += 1;
+                        args.get(i).cloned().flatten()
+                    } else {
+                        v
+                    };
+                    match k {
+                        "include" if matches!(value.as_deref(), Some("inplace" | "inplace.awk")) => inplace = true,
+                        "file" | "source" | "exec" => code_given = true,
+                        _ => {}
+                    }
+                    if k == "exec" {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let cs: Vec<char> = a[1..].chars().collect();
+                let c = cs[0];
+                let attached: String = cs[1..].iter().collect();
+                if matches!(c, 'F' | 'v' | 'f' | 'i' | 'e' | 'E' | 'l') {
+                    let value = if attached.is_empty() {
+                        i += 1;
+                        args.get(i).cloned().flatten()
+                    } else {
+                        Some(attached)
+                    };
+                    match c {
+                        'i' if matches!(value.as_deref(), Some("inplace" | "inplace.awk")) => inplace = true,
+                        'f' | 'e' | 'E' => code_given = true,
+                        _ => {}
+                    }
+                    i += 1;
+                    if c == 'E' {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        _ => return Ok(None),
+    }
+    if !inplace {
+        return Ok(None);
+    }
+    let mut files: Vec<usize> = (i..args.len()).collect();
+    if !code_given && !files.is_empty() {
+        files.remove(0);
+    }
+    if lang == Lang::Awk {
+        files.retain(|&j| {
+            args[j].as_deref().is_none_or(|w| {
+                let name = w.split_once('=').map(|(n, _)| n);
+                !name.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        });
+    }
+    Ok(Some(files))
+}
+
 /// Find the program text in the arguments. `args` are literal values; `None`
 /// marks an argument that is not literal. `Err` names what cannot be read.
 pub fn code_args(lang: Lang, args: &[Option<String>]) -> Result<Source, String> {
@@ -168,7 +313,7 @@ pub fn code_args(lang: Lang, args: &[Option<String>]) -> Result<Source, String> 
         Lang::Perl | Lang::Ruby => {
             // Letters whose value is the rest of the cluster, letters that
             // take only digits, and plain flags.
-            let valued: &str = if lang == Lang::Perl { "iIMmxCFdD" } else { "rICEFKTWx" };
+            let valued: &str = if lang == Lang::Perl { "iIMmxCFdD" } else { "irICEFKTWx" };
             let digits: &str = if lang == Lang::Perl { "l0" } else { "0" };
             let flags: &str = if lang == Lang::Perl { "napswWXtTuUvcS" } else { "napswvdcyhSUl" };
             let mut script = false;
@@ -274,7 +419,9 @@ pub fn code_args(lang: Lang, args: &[Option<String>]) -> Result<Source, String> 
                     return Err("an awk argument is not literal".into());
                 };
                 match a.as_str() {
-                    "-F" | "-v" => i += 2,
+                    // `-i lib` loads a library (gawk; `-i inplace` edits in
+                    // place, see `inplace_files`).
+                    "-F" | "-v" | "-i" | "--include" => i += 2,
                     "-f" | "--file" => return Ok(Source::Script),
                     "-e" | "--source" => {
                         codes.push(lit(i + 1)?);
@@ -286,7 +433,7 @@ pub fn code_args(lang: Lang, args: &[Option<String>]) -> Result<Source, String> 
                         }
                         return Ok(Source::Code(codes));
                     }
-                    _ if a.starts_with("-F") || a.starts_with("-v") => i += 1,
+                    _ if a.starts_with("-F") || a.starts_with("-v") || a.starts_with("-i") || a.starts_with("--include=") => i += 1,
                     _ if a.starts_with("--source=") => {
                         codes.push(a["--source=".len()..].to_string());
                         i += 1;

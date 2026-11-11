@@ -6,7 +6,9 @@ Layer 2 (the write sandbox) is not part of this change.
 
 The second revision follows an adversarial review of the first commit. The
 design rules it applies, and the findings each one answers, are in "Design
-rules" below.
+rules" below. The third revision (2026-11-11) adds overwrites (ADR-041 §1.2,
+operator decision of 2026-11-11; see "Overwrites and their dry runs") and
+makes the guard pass on Linux (see "Linux").
 
 ## What was built
 
@@ -151,7 +153,7 @@ ends with `))` and is an arithmetic expression; otherwise nested subshells
 | `git branch -D`, `-d -f`, `-f <name> [<start>]`, `-M`/`-C <old> <new>`, `git checkout -B`, `git switch -C`, `git tag -d`, `git tag -f`, `git update-ref [-d]` | Each ref with its commit; a moved ref lists the commits that leave it. |
 | `git reset --soft|--mixed|--keep|--merge <commit>`, `git reset <commit>` (R2-M3) | Like `git branch -f`: `HEAD at <sha> moves to <sha>` and each commit that leaves it. A first operand that is not a commit is a path (unstaging) and passes. |
 | `git reflog expire|delete`, `git gc --prune=<any date other than 2.weeks.ago>`, `git gc --prune`, `git prune`, `git update-ref --stdin` | The operator (not listed). |
-| `git filter-branch`, `git filter-repo`, `git read-tree -u` with `-m` or `--reset`, `git checkout-index -f`, `git submodule deinit -f`, `git merge|rebase|am|cherry-pick|revert --abort`, `git stash drop|clear` (R2-M3) | The operator (not listed). |
+| `git filter-branch`, `git filter-repo`, `git read-tree -u` with `-m` or `--reset`, `git checkout-index -f`, `git submodule deinit -f`, `git merge|rebase|am|cherry-pick|revert --abort` (R2-M3) | The operator (not listed). |
 | `git worktree remove` | The worktree folder, as `rm -r`. |
 | git aliases (`git <alias>`) | Looked up with read-only `git config --get alias.<name>`; a `!` alias is walked as shell code at the top of the work tree, other aliases as git arguments. |
 | `git push --force`, `-f`, `--force-with-lease`, `+ref`, `--delete`, `:ref`, `--mirror`, `--prune` | The target is a remote repository: always the operator. |
@@ -186,6 +188,28 @@ options refused), `command`, `builtin`, `exec`, `nohup`, `time`, `nice`,
 coreutils and findutils name the guard knows (`grm`, `genv`, `gtimeout`,
 …). `parallel` with a deleting template and `chroot`/`nsenter`/`unshare`
 with a deleting command are refused (H7).
+
+## Overwrites and their dry runs
+
+ADR-041 §1.2 counts overwrites as deletes (operator decision, 2026-11-11).
+They are detected by the walker, listed by the guard's own reads (`src/overwrite.rs`;
+nothing is run), and gated by the same token flow, limits and operator
+cases as deletes. A destination that does not exist is not an overwrite:
+the command passes (it is still a writer for rule 10 of the refusals).
+Lines have the form `overwrite <kind> <path> (<program>)`.
+
+| Form | Dry run |
+|---|---|
+| `mv SRC… DEST` (GNU and BSD options; `-f`, `-T`, `-t DIR`, `--target-directory=DIR`, `-b`, `-S`, `-u`, `-v`) | The final destination of each source is worked out as `mv` does: `-t DIR` and a last operand that is a folder (followed through a link) give `DIR/<basename>`, `-T` or two operands give the last operand. An existing entry there is listed; the entry is replaced, so a symlink there is listed as the link, and a folder with its contents (rename(2) refuses a non-empty folder, so the list can be longer than what is lost, never shorter). A missing source, `-n`, `--no-clobber`, `--update=none` and `--exchange` overwrite nothing. |
+| `cp SRC… DEST` (`-a -r -R -f -p -P -L -H -l -s -T -t --parents --remove-destination …`) | Same destination rules; `--parents` appends the written source path. A regular-file source is written through a destination symlink (the real file is listed and checked, with the written path), except with `--remove-destination`, `-l` and `-s`, which replace the entry. `cp -r` of a folder into an existing folder lists every non-folder entry of the source tree whose counterpart exists at the destination (folders merge). `cp` without `-r` skips a folder source. `-n` and `--update=none` overwrite nothing. |
+| `install SRC… DEST` (GNU and BSD options, `-t`, `-T`, `-D`, `-m/-o/-g` values) | As `mv`: the destination entry is replaced. `install -d` overwrites nothing. |
+| `dd of=FILE` | An existing regular file (followed through a link), also with `conv=notrunc` (bytes are overwritten). `conv=notrunc` with `oflag=append` only appends and passes. `of=` a block device: the operator. Character devices (`/dev/null`) and a new file pass. A non-literal operand is refused. |
+| `sed -i`, `sed --in-place[=SUF]` (GNU rules for `gsed` and on Linux: `-iSUF` attached, `-in` is `-i` with suffix `n`), `sed -i EXT` / `-I EXT` (BSD rules on macOS: the extension is the next word) | Each edited file: the operands after the script (all operands with `-e`/`-f`/`--expression`/`--file`). sed replaces a symlink with the edited copy, so a link is listed as the link; with `--follow-symlinks` the file it points to. A missing file is not listed (sed fails on it). An unknown sed option next to `-i` is refused. |
+| `perl -i[EXT]`, `ruby -i[EXT]` (clusters such as `-pi`, `-i.bak`, `-0777 -i`) | The operands after the options (after the script when there is no `-e`). The inline code is still checked for delete calls. |
+| `gawk -i inplace`, `awk -i inplace`, `--include=inplace` | The operands after the program (all with `-f`/`-e`/`--source`), without `name=value` assignments. |
+| `sponge FILE` (moreutils) | An existing regular file, through a link; `-a` appends. Like `tee`, it is a writer only when it creates a file, so `sort f \| sponge f` is a listed overwrite. |
+| `git rm [-r] [-f] PATHSPEC…` | Read-only `git ls-files --cached -- PATHSPEC…` in the command's folder: `git rm <kind> <path>` per tracked file (a superset when `-r` is missing and a pathspec names a folder: git then refuses the whole command). `--cached`: `untrack <path> (git rm --cached: index only, the file stays)`, checked against the allowed folders as the repository's item. `-n`/`--dry-run` passes; `--pathspec-from-file`: the operator. `git -c … rm` is refused like the other deleting subcommands. |
+| `git stash drop [stash@{n}|n]`, `git stash clear` | The stash reflog file (`git rev-parse --git-path logs/refs/stash`, read by the guard): `stash stash@{n} at <sha>: <message>` per dropped entry. No stash: nothing is lost (git fails). Any other stash name: the operator. |
 
 `TRUNCATE`, `UPDATE` and `REPLACE` are not in the ADR's list; they are
 included because they delete or overwrite rows.
@@ -273,6 +297,18 @@ tools pass. Refused, with a request to rewrite the command:
     character or an escape GNU xargs decodes (`\a \b \f \n \r \t \v \\`,
     `\NNN` octal, `\xHH` hex; R2-M6). Decoded values are split on the
     decoded character.
+15. **Process-bound paths** (Linux, found in the third revision): an
+    operand, a redirection target, a file the guard reads in place of the
+    command (`< file`, `xargs -a`, `source`, …), a `cd` folder or a `git -C`
+    folder that reaches `/proc` (`/proc/self`, `/proc/thread-self`,
+    `/proc/<pid>/cwd|root|fd`) or `/dev/fd`, `/dev/stdin|stdout|stderr`, as
+    written or through any symlink on the way (links are read, not
+    followed, chains included; more than 40 links count as reaching one).
+    Resolved in the guard's own process these name the guard's working
+    folder and descriptors, so `rm /proc/self/cwd/victim` was listed as a
+    file in the guard's folder while the shell deletes the one in its own.
+    A `cd` there makes the folder unknown. Output redirections to `/dev/*`
+    (`> /dev/null`, `> /dev/stderr`) still pass: they write no file.
 
 Also refused: a command the bash grammar cannot parse, `xargs` whose names
 come from the caller's input. Every refusal asks for a plain form and
@@ -387,14 +423,26 @@ yet):
   shell snapshot) are not resolved; an `rm` alias there is not seen.
 - The hook process's environment is Claude Code's; variables exported by the
   shell snapshot (for example `GIT_DIR`) are not seen by the guard.
+- Overwrites are gated like deletes, so an overwrite outside the allowed
+  folders goes to the operator, which refuses it until ADR-040 is built:
+  `cp target/release/x ~/.local/bin/x` onto an existing file is refused
+  today, as `rm ~/.local/bin/x` is. An overwrite after a writer in the same
+  command is refused (rule 10): `cargo build && cp a b` with an existing
+  `b` must run as two commands. A destination an earlier step of the same
+  command creates is overwritten unlisted (the check sees it missing).
+- `mv` onto an existing non-empty folder lists the folder's contents, though
+  rename(2) refuses it; `git rm` without `-r` lists a folder pathspec's
+  files, though git refuses it. Both lists are longer than what is lost.
 - Forms not detected (each is a writer, so a later delete in the same
-  command is refused, but the form itself passes): `mv` and `cp` onto
-  existing files, `dd`, `shred`, `sed -i`, `git rm`, `podman` beyond the
+  command is refused, but the form itself passes): `shred`, `podman` beyond the
   docker forms and `system reset`/`machine rm`, `find -fprint` truncating
   its file (refused next to a delete, otherwise a writer), SQL functions
-  that delete when called from a `SELECT` on a server, and (R2-M7):
+  that delete when called from a `SELECT` on a server, in-place edits by
+  other programs (formatters with `--write`/`-w`, `ex`/`vim` scripts,
+  `git apply`, `patch`), `git stash pop` (drops the entry after applying),
+  and (R2-M7):
   `ln -sf <src> <file>` and `ln -f <src> <file>` (an existing regular file
-  is replaced), `install <src> <file>`, `tar xf <archive>` and
+  is replaced), `tar xf <archive>` and
   `unzip -o <archive>` over existing files, `sed -n 'w <file>'` (BSD sed
   opens `w` files for writing at start, so the file is emptied), `sed
   's/x/rm victim/e'` (GNU sed runs the result as a command), `ex -sc '!rm
@@ -420,8 +468,10 @@ yet):
   refused by that rule; `rm` of such a folder is listed like any delete.
 - Each docker daemon other than a local Unix socket (TCP, SSH, a context
   with another endpoint) goes to the operator.
-- Not tested on Linux yet (the homelab); the Trash hint names
-  `~/.local/share/Trash/files` there.
+- The overwrite option sets of the BSD tools (macOS `sed -i EXT`, `mv
+  -h`, `cp -c -X`, BSD `install -B -f -M`) are read from their manual pages;
+  the third revision ran on Linux only, so the macOS-only branches have no
+  test run yet (see "Verification not done yet").
 - ADR-041 open question 1 (whether ADR-003's `Bash(rm:*)` denylist entry
   stays) is not decided by this change.
 
@@ -442,7 +492,50 @@ hook today.
 - R2-H7: `sqlite3 t.db -init init.sql 'SELECT 1'` (options after the database name), `sqlite3 :memory: "SELECT edit('x','rm victim')"`, `sqlite3 :memory: "SELECT writefile('victim','')"`, `sqlite3 t.db "SELECT load_extension('./evil')"`.
 - R2-H8: `ssh host <<'EOF'` / `rm -rf /srv/x` / `EOF` (also `echo 'rm -rf /srv/x' | ssh host`, `ssh host 'bash -s' <<'EOF' …`, `ssh -o RemoteCommand='rm -rf /srv/x' host`): ssh with the remote code on standard input or in an option.
 
+## Linux
+
+Tested on the homelab (Linux 7.2, glibc, GNU coreutils/findutils/sed,
+git at `/usr/bin/git`, bash) on 2026-11-11. What was Linux-specific:
+
+- **Build**: the crate linked the system SQLite (`-lsqlite3`), and Linux
+  machines without the development package (`libsqlite3-dev` /
+  `sqlite3-devel`) have only `libsqlite3.so.0`, so the build failed at link
+  time. `rusqlite` now uses `bundled`; the `nucleus` build already linked
+  the bundled copy through sqlx, so the hook binary is self-contained on
+  both systems.
+- **Installer and its tests**: `stat -f '%Lp'` (BSD) was tried first; GNU
+  `stat -f` is file-system status and succeeds with other output, so the
+  mode copy failed. GNU `stat -c '%a'` is now tried first (BSD stat has no
+  `-c`). The installer's SHA-256 falls back to `sha256sum` where `shasum`
+  is missing; the test script compares with `cksum`.
+- **/proc and /dev/fd**: see item 15 of the refusals.
+- **Trash**: the refusal text recommends `~/.local/share/Trash/files/`
+  (freedesktop.org Trash specification) on every system but macOS
+  (`~/.Trash/`); a test checks it on Linux.
+- **GNU forms**: `find` is GNU on Linux (GNU rounding of times), xargs
+  reads GNU options (`-r`, `-d`, `-a`) on every system, and `sed` reads GNU
+  options on Linux. No other test needed a Linux change.
+
 ## Verification done
+
+- Round 3 (Linux, 2026-11-11): `cargo test -p delete-guard`: 76 tests, all
+  passing (the 66 earlier ones unchanged except that `git stash drop|clear`
+  is now listed rather than sent to the operator). New: `ow_…` tests for
+  every overwrite form above (destinations that exist and do not, `-n`,
+  `-t`, `-T`, `--parents`, `cp -r` merges, symlinked destinations written
+  through or replaced, `dd` onto a file and `/dev/null`, GNU `sed -i`
+  clusters and `--follow-symlinks`, `perl -i`, `ruby -i`, `gawk -i
+  inplace`, `sponge`, `git rm` with and without `--cached`, `git stash
+  drop|clear` with and without entries, the token flow and an earlier
+  writer), each checking that the dry run changed no file and no stash
+  entry; `linux_process_bound_paths_are_refused` and
+  `linux_trash_hint_is_freedesktop`. `cargo check -p nucleus` passes.
+  `tools/tests/test-install-delete-guard.sh`: 13 cases, all passing on
+  Linux after the `stat` fix (6 failed before). The built binary was also
+  run with `check` against a scratch folder and a temporary HOME for the
+  `/proc` forms and common GNU forms (`rm --one-file-system
+  --preserve-root=all`, `find -delete`, `find -print0 | xargs -0 -r rm`,
+  `xargs -d '\n' -a`, `install -Dm755`, `cp -a`, `mv -vt`, `sed -i -E`).
 
 - Round 2: `cargo test -p delete-guard`: 66 tests. The `r2_…` tests in
   `src/tests.rs` use the round-2 review's demonstrating commands for R2-M1
@@ -484,5 +577,8 @@ hook today.
 - A live check that Claude Code 2.1.322 blocks a Bash call when the hook
   entry has `"onFailure": "block"` and the hook fails or times out; only the
   documentation was read (see "What Claude Code does when the hook fails").
-- Linux (the homelab).
+- The overwrite forms on macOS: the BSD option branches (`sed -i EXT`,
+  `install` on macOS) have not run; the next macOS run of `cargo test -p
+  delete-guard` covers the shared code, and the BSD `sed` case in
+  `ow_in_place_edits`.
 - Everything that depends on ADR-040.

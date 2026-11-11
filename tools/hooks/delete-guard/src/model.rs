@@ -80,6 +80,23 @@ pub enum Op {
         db: Target,
         statements: Vec<String>,
     },
+    /// `mv`/`cp`/`install` onto existing paths, `dd of=`, in-place edits
+    /// (`sed -i`, `perl -i`, `ruby -i`, `gawk -i inplace`, `sponge`).
+    Overwrite {
+        dests: Vec<crate::overwrite::Dest>,
+        how: String,
+    },
+    /// `git rm [--cached] <pathspec>…`.
+    GitRm {
+        cwd: PathBuf,
+        pathspecs: Vec<String>,
+        cached: bool,
+    },
+    /// `git stash drop [<n>]` (`Some(n)`) or `git stash clear` (`None`).
+    GitStash {
+        cwd: PathBuf,
+        which: Option<usize>,
+    },
     /// A target outside every folder by nature: a remote, a database server,
     /// another machine, a container. Always the operator.
     External {

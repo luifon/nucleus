@@ -15,9 +15,11 @@ path = "src/main.rs"
 brush-parser = "0.4"
 libc = "0.2"
 regex = { workspace = true }
-# Read-only SQLite for the sqlite3 dry run (links the system library, like
-# chores/backup).
-rusqlite = { version = "0.32", features = ["hooks"] }
+# Read-only SQLite for the sqlite3 dry run. `bundled` compiles SQLite into
+# the binary: the hook runs on machines without SQLite's development library
+# (Linux without libsqlite3-dev / sqlite3-devel), and the `nucleus` build
+# already links the bundled copy through sqlx.
+rusqlite = { version = "0.32", features = ["hooks", "bundled"] }
 sha1 = "0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }

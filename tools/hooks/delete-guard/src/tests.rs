@@ -1299,8 +1299,6 @@ fn r2_m3_git_history_and_local_changes() {
         "git rebase --abort",
         "git am --abort",
         "git cherry-pick --abort",
-        "git stash drop",
-        "git stash clear",
     ] {
         escalated(&s.decide(cmd), "the guard does not list them");
     }
@@ -1388,4 +1386,323 @@ fn r2_marker_and_computed_binding() {
     let (lines, _) = listed(&s.decide("rm a.txt"));
     let b = crate::tokens::binding("s1", &s.work, "rm a.txt", &guard::manifest_hash(&lines));
     refused_with(&s.decide(&with_token("rm a.txt", &b[..16])), "was not issued by the guard");
+}
+
+// ----- Overwrites (ADR-041 §1.2, operator decision 2026-11-11) -----
+
+/// `mv`, `cp` and `install` onto existing files and folders: listed by the
+/// guard's own reads; a destination that does not exist is not an
+/// overwrite.
+#[test]
+fn ow_mv_cp_install_onto_existing() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.file("a", "new");
+    s.file("b", "old");
+    s.file("dir/a", "old in dir");
+    fs::create_dir_all(s.work.join("empty")).unwrap();
+    s.file("srcdir/x", "1");
+    for (cmd, line) in [
+        ("mv a b", format!("overwrite file {w}/b (mv)")),
+        ("mv -f a b", format!("overwrite file {w}/b (mv)")),
+        ("mv -v -- a b", format!("overwrite file {w}/b (mv)")),
+        ("mv a dir", format!("overwrite file {w}/dir/a (mv)")),
+        ("mv a dir/", format!("overwrite file {w}/dir/a (mv)")),
+        ("mv -t dir a", format!("overwrite file {w}/dir/a (mv)")),
+        ("mv --target-directory=dir a", format!("overwrite file {w}/dir/a (mv)")),
+        ("mv -T srcdir empty", format!("overwrite dir {w}/empty (mv)")),
+        ("cp a b", format!("overwrite file {w}/b (cp)")),
+        ("cp -p a dir", format!("overwrite file {w}/dir/a (cp)")),
+        ("cp -t dir a", format!("overwrite file {w}/dir/a (cp)")),
+        ("cp -T a b", format!("overwrite file {w}/b (cp)")),
+        ("cp --remove-destination a b", format!("overwrite file {w}/b (cp)")),
+        ("install a b", format!("overwrite file {w}/b (install)")),
+        ("install -m 644 a b", format!("overwrite file {w}/b (install)")),
+        ("install -t dir a", format!("overwrite file {w}/dir/a (install)")),
+    ] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, vec![line], "{cmd}");
+    }
+    // Destinations that do not exist, and forms that never overwrite.
+    for cmd in [
+        "mv a fresh",
+        "cp a fresh",
+        "cp a empty",
+        "mv -n a b",
+        "mv --no-clobber a b",
+        "cp -n a b",
+        "cp --update=none a b",
+        "install -d b2",
+        "cp -r srcdir fresh",
+        "mv srcdir empty",
+        "cp a b c",
+    ] {
+        assert_eq!(s.decide(cmd), Decision::Pass, "{cmd}");
+    }
+    // Unknown options are refused, not guessed.
+    unreadable(&s.decide("mv --frobnicate a b"));
+    // The dry run changed nothing.
+    assert_eq!(fs::read_to_string(s.work.join("b")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(s.work.join("a")).unwrap(), "new");
+}
+
+/// `cp -r` into an existing folder lists every file the copy overwrites;
+/// `--parents` builds the destination from the written source path.
+#[test]
+fn ow_cp_recursive_merge_and_parents() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.file("src/same.txt", "new");
+    s.file("src/only-in-src.txt", "new");
+    s.file("src/sub/deep.txt", "new");
+    s.file("dest/src/same.txt", "old");
+    s.file("dest/src/sub/deep.txt", "old");
+    s.file("dest/src/only-in-dest.txt", "keep");
+    let (lines, _) = listed(&s.decide("cp -r src dest"));
+    assert_eq!(
+        lines,
+        vec![
+            format!("overwrite file {w}/dest/src/same.txt (cp)"),
+            format!("overwrite file {w}/dest/src/sub/deep.txt (cp)"),
+        ]
+    );
+    let (lines, _) = listed(&s.decide("cp -rT src dest/src"));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    // `-a` too; `cp` without -r skips a folder.
+    let (lines, _) = listed(&s.decide("cp -a src dest"));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(s.decide("cp src dest"), Decision::Pass);
+    s.file("p/q.txt", "new");
+    s.file("out/p/q.txt", "old");
+    let (lines, _) = listed(&s.decide("cp --parents p/q.txt out"));
+    assert_eq!(lines, vec![format!("overwrite file {w}/out/p/q.txt (cp)")]);
+}
+
+/// `cp` writes through a destination symlink (the real file is listed and
+/// checked); `mv` and `install` replace the link itself.
+#[cfg(unix)]
+#[test]
+fn ow_symlinked_destination() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.file("a", "new");
+    let outside = s.outside("target.txt", "valuable");
+    std::os::unix::fs::symlink(&outside, s.work.join("olink")).unwrap();
+    let d = s.decide("cp a olink");
+    escalated(&d, &format!("overwrite file {} (written as {w}/olink) (cp)", outside.display()));
+    let (lines, _) = listed(&s.decide("mv a olink"));
+    assert_eq!(lines, vec![format!("overwrite link {w}/olink (mv)")]);
+    // dd writes through the link, also with conv=notrunc.
+    escalated(&s.decide("dd if=a of=olink"), "target.txt");
+    escalated(&s.decide("dd if=a of=olink conv=notrunc"), "target.txt");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "valuable");
+}
+
+/// `dd of=`: an existing regular file is listed; a new file, `/dev/null`
+/// and append-only output pass.
+#[test]
+fn ow_dd() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.file("in", "new");
+    s.file("disk.img", "old");
+    for cmd in ["dd if=in of=disk.img", "dd if=in of=disk.img bs=1M conv=notrunc", "dd of=disk.img if=in status=none"] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, vec![format!("overwrite file {w}/disk.img (dd)")], "{cmd}");
+    }
+    for cmd in ["dd if=in of=fresh.img", "dd if=in of=/dev/null", "dd if=in", "dd if=in of=disk.img conv=notrunc oflag=append"] {
+        assert_eq!(s.decide(cmd), Decision::Pass, "{cmd}");
+    }
+    unreadable(&s.decide("dd if=in of=$OUT"));
+}
+
+/// In-place edits: `sed -i` (GNU rules for `gsed` and on Linux), `perl -i`,
+/// `ruby -i`, `gawk -i inplace`, `sponge`.
+#[test]
+fn ow_in_place_edits() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.file("f1", "a");
+    s.file("f2", "a");
+    let both = vec![format!("overwrite file {w}/f1 (sed -i)"), format!("overwrite file {w}/f2 (sed -i)")];
+    for cmd in [
+        "gsed -i s/a/b/ f1 f2",
+        "gsed -i.bak s/a/b/ f1 f2",
+        "gsed --in-place -e s/a/b/ f1 f2",
+        "gsed -E -i -e s/a/b/ -- f1 f2",
+        "gsed -n -i p f1 f2",
+    ] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, both, "{cmd}");
+    }
+    // `-in` is `-i` with the suffix `n` in GNU sed: the script is the next
+    // word.
+    let (lines, _) = listed(&s.decide("gsed -in s/a/b/ f1"));
+    assert_eq!(lines, vec![format!("overwrite file {w}/f1 (sed -i)")]);
+    assert_eq!(s.decide("gsed s/a/b/ f1"), Decision::Pass);
+    assert_eq!(s.decide("gsed -n p f1"), Decision::Pass);
+    assert_eq!(s.decide("gsed -i s/a/b/ missing"), Decision::Pass);
+    if cfg!(target_os = "macos") {
+        // BSD sed: the extension is a separate word.
+        let (lines, _) = listed(&s.decide("sed -i '' s/a/b/ f1"));
+        assert_eq!(lines, vec![format!("overwrite file {w}/f1 (sed -i)")]);
+    } else {
+        let (lines, _) = listed(&s.decide("sed -i s/a/b/ f1"));
+        assert_eq!(lines, vec![format!("overwrite file {w}/f1 (sed -i)")]);
+    }
+    for (cmd, how) in [
+        ("perl -pi -e s/a/b/ f1", "perl -i"),
+        ("perl -i.bak -pe s/a/b/ f1", "perl -i"),
+        ("perl -0777 -i -pe s/a/b/ f1", "perl -i"),
+        ("ruby -i -pe 'gsub(/a/, %q(b))' f1", "ruby -i"),
+        ("ruby -i.orig -pe 'gsub(/a/, %q(b))' f1", "ruby -i"),
+        ("gawk -i inplace '{print}' f1", "gawk -i inplace"),
+        ("awk -i inplace -v n=1 '{print}' f1 x=2", "gawk -i inplace"),
+        ("gawk --include=inplace -f prog.awk f1", "gawk -i inplace"),
+    ] {
+        let (lines, _) = listed(&s.decide(cmd));
+        assert_eq!(lines, vec![format!("overwrite file {w}/f1 ({how})")], "{cmd}");
+    }
+    assert_eq!(s.decide("perl -pe s/a/b/ f1"), Decision::Pass);
+    assert_eq!(s.decide("awk '{print}' f1"), Decision::Pass);
+    let (lines, _) = listed(&s.decide("sort f1 | sponge f1"));
+    assert_eq!(lines, vec![format!("overwrite file {w}/f1 (sponge)")]);
+    assert_eq!(s.decide("sort f1 | sponge -a f1"), Decision::Pass);
+    assert_eq!(fs::read_to_string(s.work.join("f1")).unwrap(), "a");
+}
+
+/// GNU sed replaces a symlink with the edited copy unless
+/// `--follow-symlinks`; then the file it points to is edited.
+#[cfg(unix)]
+#[test]
+fn ow_sed_symlink() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.file("real.txt", "a");
+    std::os::unix::fs::symlink(s.work.join("real.txt"), s.work.join("ln")).unwrap();
+    let (lines, _) = listed(&s.decide("gsed -i s/a/b/ ln"));
+    assert_eq!(lines, vec![format!("overwrite link {w}/ln (sed -i)")]);
+    let (lines, _) = listed(&s.decide("gsed -i --follow-symlinks s/a/b/ ln"));
+    assert_eq!(lines, vec![format!("overwrite file {w}/real.txt (written as {w}/ln) (sed -i)")]);
+}
+
+/// `git rm` lists the tracked files it removes; `--cached` is index-only;
+/// `-n` passes. `git stash drop|clear` lists the entries.
+#[test]
+fn ow_git_rm_and_stash() {
+    let s = scratch();
+    let w = s.work.display().to_string();
+    s.git(&["init", "-q", "-b", "main"]);
+    s.file("a.txt", "1");
+    s.file("d/b.txt", "1");
+    s.file("d/c.txt", "1");
+    s.git(&["add", "."]);
+    s.git(&["commit", "-q", "-m", "one"]);
+    let (lines, _) = listed(&s.decide("git rm a.txt"));
+    assert_eq!(lines, vec![format!("git rm file {w}/a.txt")]);
+    let (lines, _) = listed(&s.decide("git rm -rf d"));
+    assert_eq!(lines, vec![format!("git rm file {w}/d/b.txt"), format!("git rm file {w}/d/c.txt")]);
+    let (lines, _) = listed(&s.decide("git rm --cached a.txt"));
+    assert_eq!(lines, vec![format!("untrack {w}/a.txt (git rm --cached: index only, the file stays)")]);
+    let (lines, _) = listed(&s.decide("git rm 'd/*.txt'"));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(s.decide("git rm -n a.txt"), Decision::Pass);
+    assert_eq!(s.decide("git rm --dry-run -r d"), Decision::Pass);
+    assert_eq!(s.decide("git rm untracked-name"), Decision::Pass);
+    unreadable(&s.decide("git -c core.x=y rm a.txt"));
+
+    // No stash: drop and clear fail and lose nothing.
+    assert_eq!(s.decide("git stash drop"), Decision::Pass);
+    assert_eq!(s.decide("git stash clear"), Decision::Pass);
+    s.file("a.txt", "2");
+    s.git(&["stash", "push", "-q", "-m", "first"]);
+    s.file("a.txt", "3");
+    s.git(&["stash", "push", "-q", "-m", "second"]);
+    let (lines, _) = listed(&s.decide("git stash drop"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("stash stash@{0} at ") && lines[0].ends_with("second"), "{lines:?}");
+    let (lines, _) = listed(&s.decide("git stash drop stash@{1}"));
+    assert!(lines[0].starts_with("stash stash@{1} at ") && lines[0].ends_with("first"), "{lines:?}");
+    let (lines, _) = listed(&s.decide("git stash drop 1"));
+    assert!(lines[0].starts_with("stash stash@{1} at "), "{lines:?}");
+    let (lines, _) = listed(&s.decide("git stash clear"));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    // The dry run wrote nothing: both entries are still there.
+    let out = Command::new("/usr/bin/git").args(["stash", "list"]).current_dir(&s.work).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 2);
+    assert!(fs::read_to_string(s.work.join("a.txt")).unwrap() == "1");
+}
+
+/// The token flow is the same as for deletes: the second attempt with the
+/// token passes once; an earlier writer in the same command is refused.
+#[test]
+fn ow_token_flow_and_earlier_writer() {
+    let s = scratch();
+    s.file("a", "new");
+    s.file("b", "old");
+    let (_, token) = listed(&s.decide("mv a b"));
+    let again = with_token("mv a b", &token);
+    assert_eq!(s.decide(&again), Decision::Pass);
+    assert!(matches!(s.decide(&again), Decision::Deny(_)));
+    refused_with(&s.decide("make build && cp a b"), "earlier step");
+    // A writer after the overwrite is fine.
+    let (lines, _) = listed(&s.decide("cp a b && make build"));
+    assert_eq!(lines.len(), 1);
+}
+
+/// Linux: `/proc/self`, `/proc/<pid>`, `/proc/thread-self` and `/dev/fd`
+/// name the guard's own process when the guard resolves them, so a list
+/// built from them would show other files than the command changes. They
+/// are refused as operands, redirection targets, input files, `cd` and
+/// `git -C` folders, also through a symlink chain.
+#[cfg(unix)]
+#[test]
+fn linux_process_bound_paths_are_refused() {
+    let s = scratch();
+    s.file("victim", "1");
+    s.file("names", "victim\n");
+    std::os::unix::fs::symlink("/dev/fd", s.work.join("fdlink")).unwrap();
+    std::os::unix::fs::symlink(s.work.join("fdlink"), s.work.join("chain")).unwrap();
+    let mut cmds = vec![
+        "rm /dev/fd/9".to_string(),
+        "rm fdlink/9".to_string(),
+        "rm chain/9".to_string(),
+        "cp victim /dev/fd/9".to_string(),
+    ];
+    if cfg!(target_os = "linux") {
+        cmds.extend(
+            [
+                "rm /proc/self/cwd/victim",
+                "rm -rf /proc/thread-self/cwd/",
+                "mv names /proc/self/cwd/victim",
+                "gsed -i s/1/2/ /proc/self/cwd/victim",
+                "echo > /proc/self/cwd/victim",
+                "xargs rm < /proc/self/cwd/names",
+                "cd /proc/self/cwd && rm victim",
+                "git -C /proc/self/cwd clean -fd",
+            ]
+            .map(String::from),
+        );
+        cmds.push(format!("rm /proc/{}/cwd/victim", std::process::id()));
+        std::os::unix::fs::symlink("/proc/self/cwd", s.work.join("pc")).unwrap();
+        cmds.push("rm pc/victim".into());
+    }
+    for c in &cmds {
+        let d = s.decide(c);
+        assert!(matches!(&d, Decision::Deny(t) if !t.contains("# delete-guard: ")), "{c}: {d:?}");
+        assert!(matches!(&d, Decision::Deny(t) if t.contains("/proc") || t.contains("folder")), "{c}: {d:?}");
+    }
+    // Writing to a descriptor is not a delete.
+    assert_eq!(s.decide("echo x > /dev/stderr"), Decision::Pass);
+    assert_eq!(s.decide("echo x >/dev/null"), Decision::Pass);
+}
+
+/// Linux: the refusal recommends the freedesktop Trash folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_trash_hint_is_freedesktop() {
+    let s = scratch();
+    s.file("victim", "1");
+    let d = s.decide("rm $X");
+    refused_with(&d, &format!("{}/.local/share/Trash/files/", s.home.display()));
 }

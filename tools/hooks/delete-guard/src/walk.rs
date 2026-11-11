@@ -28,6 +28,7 @@ use crate::gitro;
 use crate::guarded::Guarded;
 use crate::inline::{self, Lang, Source};
 use crate::model::{DockerKind, Op, RefChange, XargsSpec};
+use crate::overwrite::{Dest, Mode};
 use crate::sql;
 use crate::words::{self, Unresolved};
 use brush_parser::ast;
@@ -705,6 +706,9 @@ impl<'e> Walker<'e> {
         if let Some(why) = self.guarded_path(&cwd, &text) {
             return self.refuse(what, format!("the redirection target {text} {why}; the guard refuses commands that write its own files"));
         }
+        if fsx::process_relative(&cwd, &text) {
+            return self.refuse(what, format!("the redirection target {text} goes through /proc or /dev/fd, which name another file in the guard's process than in the command's; write the real path"));
+        }
         let t = fsx::resolve(&cwd, &text);
         let existing = std::fs::metadata(t.followed())
             .map(|m| m.is_file() && m.len() > 0)
@@ -1027,6 +1031,8 @@ impl<'e> Walker<'e> {
         self.skip_functions = false;
         let rest = &args[1..];
         let base = program_name(&name);
+        // GNU option rules: Homebrew's `g` prefix, or any system but macOS.
+        let gnu = name.rsplit('/').next() != Some(base.as_str()) || !cfg!(target_os = "macos");
         match base.as_str() {
             "sudo" | "doas" | "env" | "command" | "builtin" | "exec" | "nohup" | "time" | "nice"
             | "timeout" | "stdbuf" | "noglob" | "nocorrect" | "-" | "arch" | "caffeinate"
@@ -1112,11 +1118,10 @@ impl<'e> Walker<'e> {
                     self.writer_step(what);
                 }
             }
-            "sed" => {
-                if rest.iter().any(|a| self.lit(a).is_ok_and(|t| t.starts_with("-i") || t.starts_with("--in-place") || (t.starts_with('-') && !t.starts_with("--") && t.contains('i')))) {
-                    self.writer_step(what);
-                }
-            }
+            "sed" => self.sed(gnu, rest, scope, what),
+            "mv" | "cp" | "install" => self.copy_move(&base, gnu, rest, scope, what),
+            "dd" => self.dd(rest, scope, what),
+            "sponge" => self.sponge(rest, scope, what),
             "hash" if rest.iter().any(|a| self.lit(a).map(|t| t.starts_with("-p") || t.contains('=')).unwrap_or(true)) => {
                 self.refuse(what, "`hash -p` / `hash name=path` maps a command name to another program; run the program by its own name")
             }
@@ -1124,6 +1129,9 @@ impl<'e> Walker<'e> {
             n => {
                 if let Some(lang) = Lang::for_program(n) {
                     self.inline(lang, rest, scope, stdin, what);
+                    if matches!(lang, Lang::Perl | Lang::Ruby) || matches!(n, "gawk" | "awk") {
+                        self.inplace(lang, rest, scope, what);
+                    }
                 }
                 self.writer_step(what);
             }
@@ -1146,7 +1154,10 @@ impl<'e> Walker<'e> {
         }
         scope.cwd = match (target, &scope.cwd) {
             (None, _) => Some(self.env.home.clone()),
+            // A folder under /proc or /dev/fd is the guard's, not the shell's.
+            (Some(Ok(t)), Some(cwd)) if fsx::process_relative(cwd, &t) => None,
             (Some(Ok(t)), Some(cwd)) if t != "-" => Some(fsx::cd_target(cwd, &t, physical)),
+            (Some(Ok(t)), None) if t.starts_with('/') && fsx::process_relative(Path::new("/"), &t) => None,
             (Some(Ok(t)), None) if t.starts_with('/') => Some(fsx::cd_target(Path::new("/"), &t, physical)),
             _ => None,
         };
@@ -1547,7 +1558,13 @@ impl<'e> Walker<'e> {
             }
             let expanded = words::parse(&a.raw, self.home()).and_then(|p| p.expand(&cwd, self.noglob));
             match expanded {
-                Ok(list) => out.extend(list.iter().map(|s| fsx::resolve(&cwd, s))),
+                Ok(list) => {
+                    if let Some(p) = list.iter().find(|s| fsx::process_relative(&cwd, s)) {
+                        self.refuse(what, format!("{p} goes through /proc or /dev/fd, which name another file in the guard's process than in the command's; write the real path"));
+                        return None;
+                    }
+                    out.extend(list.iter().map(|s| fsx::resolve(&cwd, s)))
+                }
                 Err(Unresolved(why)) => {
                     self.refuse(what, format!("an operand {why}; write the paths literally (globs are fine)"));
                     return None;
@@ -1946,6 +1963,9 @@ impl<'e> Walker<'e> {
                     let Some(Ok(d)) = lits.get(i + 1) else {
                         return self.refuse(what, "git -C without a literal folder");
                     };
+                    if fsx::process_relative(&cwd, d) {
+                        return self.refuse(what, format!("git -C {d} goes through /proc or /dev/fd, which name another folder in the guard's process than in the command's; write the real path"));
+                    }
                     // chdir(2) resolves the folder physically (R2-H6).
                     cwd = fsx::cd_target(&cwd, d, true);
                     i += 2;
@@ -1989,8 +2009,9 @@ impl<'e> Walker<'e> {
         let deleting = matches!(
             sub.as_str(),
             "clean" | "reset" | "checkout" | "switch" | "restore" | "branch" | "tag" | "update-ref"
-                | "reflog" | "gc" | "prune" | "push" | "worktree"
-        ) || !GIT_BUILTINS.contains(&sub.as_str());
+                | "reflog" | "gc" | "prune" | "push" | "worktree" | "rm"
+        ) || (sub == "stash" && matches!(lits.get(i + 1), Some(Ok(w)) if w == "drop" || w == "clear"))
+            || !GIT_BUILTINS.contains(&sub.as_str());
         if deleting {
             if let Some(c) = config_changed.clone() {
                 return self.refuse(what, format!("`{c}` changes which repository or settings git uses; run the git command without it"));
@@ -2112,11 +2133,13 @@ impl<'e> Walker<'e> {
                 }
             }
             "push" => self.git_push(&args, &cwd, what),
+            "rm" => self.git_rm(&args, &cwd, what),
+            "stash" => self.git_stash(&args, &cwd, what),
             "filter-branch" | "filter-repo" => self.op(
                 Op::Unlisted { what: what.trim().into(), why: format!("git {sub} rewrites history and can delete commits and files; the guard does not list them") },
                 what,
             ),
-            "read-tree" | "checkout-index" | "submodule" | "merge" | "rebase" | "am" | "cherry-pick" | "revert" | "stash" => {
+            "read-tree" | "checkout-index" | "submodule" | "merge" | "rebase" | "am" | "cherry-pick" | "revert" => {
                 let words_: Vec<String> = self.lits(&args).into_iter().flatten().collect();
                 let has = |long: &str, short: char| words_.iter().any(|w| w == long || (short != ' ' && w.starts_with('-') && !w.starts_with("--") && w.contains(short)));
                 let loses = match sub.as_str() {
@@ -2124,7 +2147,6 @@ impl<'e> Walker<'e> {
                     "read-tree" => has("-u", 'u') && (has("--reset", ' ') || has("-m", 'm')),
                     "checkout-index" => has("--force", 'f'),
                     "submodule" => words_.first().is_some_and(|w| w == "deinit") && has("--force", 'f'),
-                    "stash" => words_.first().is_some_and(|w| w == "drop" || w == "clear"),
                     _ => has("--abort", ' '),
                 };
                 if loses {
@@ -2993,6 +3015,466 @@ impl<'e> Walker<'e> {
             Ok(None) => {}
             Err(why) => self.refuse(what, format!("the shell code on its input cannot be read exactly: {why}")),
         }
+    }
+
+    // ----- overwrites (ADR-041 §1.2, operator decision 2026-11-11) -----
+
+    /// Keep the destinations where something exists now; the dry run checks
+    /// again. A destination that does not exist is not an overwrite.
+    fn overwrite(&mut self, dests: Vec<Dest>, how: &str, what: &str) {
+        let dests: Vec<Dest> = dests
+            .into_iter()
+            .filter(|d| std::fs::symlink_metadata(&d.target.real).is_ok() || std::fs::metadata(d.target.followed()).is_ok())
+            .collect();
+        if !dests.is_empty() {
+            self.op(Op::Overwrite { dests, how: how.to_string() }, what);
+        }
+    }
+
+    /// One literal option value as an operand word.
+    fn value_arg(&self, rest: &[Arg], i: &mut usize, attached: &str) -> Option<Arg> {
+        if attached.is_empty() {
+            *i += 1;
+            rest.get(*i).cloned()
+        } else {
+            Some(Arg::word(&shell_quote(attached)))
+        }
+    }
+
+    /// `mv`, `cp` and `install` (GNU and BSD options): every source's final
+    /// destination (`-t DIR`, `-T`, a last operand that is a folder, `cp
+    /// --parents`) that exists is overwritten. `-n`, `--update=none`,
+    /// `mv --exchange` and `install -d` overwrite nothing.
+    fn copy_move(&mut self, prog: &str, gnu: bool, rest: &[Arg], scope: &Scope, what: &str) {
+        let mut operands: Vec<Arg> = Vec::new();
+        let mut target_dir: Option<Arg> = None;
+        let (mut no_target_dir, mut no_clobber, mut recursive, mut follow_all, mut follow_cmd) = (false, false, false, false, false);
+        let (mut no_deref, mut replace, mut parents, mut nothing_lost) = (false, false, false, false);
+        let (flags, valued): (&str, &str) = match prog {
+            "mv" => ("bfinuvTZh", "tS"),
+            "cp" => ("abdfHilLnPpRrsTuvxZcX", "tS"),
+            _ if gnu => ("bcCdDpsvTZ", "gmoSt"),
+            _ => ("bCcdDMpsSUvT", "Bfgmot"),
+        };
+        let mut i = 0;
+        let mut ended = false;
+        while i < rest.len() {
+            let a = &rest[i];
+            let t = match self.lit(a) {
+                Ok(t) if !ended => t,
+                _ => {
+                    operands.push(a.clone());
+                    i += 1;
+                    continue;
+                }
+            };
+            if t == "--" {
+                ended = true;
+            } else if let Some(long) = t.strip_prefix("--") {
+                let (k, v) = match long.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (long, None),
+                };
+                match (prog, k) {
+                    (_, "target-directory") => {
+                        target_dir = self.value_arg(rest, &mut i, v.unwrap_or(""));
+                        if target_dir.is_none() {
+                            return self.refuse(what, format!("{prog} --target-directory without a folder"));
+                        }
+                    }
+                    (_, "no-target-directory") => no_target_dir = true,
+                    (_, "suffix") | ("install", "mode" | "owner" | "group" | "strip-program") => {
+                        if v.is_none() {
+                            i += 1;
+                        }
+                    }
+                    ("mv" | "cp", "no-clobber") => no_clobber = true,
+                    ("mv" | "cp", "update") => no_clobber |= matches!(v, Some("none" | "none-fail")),
+                    ("mv", "exchange") => nothing_lost = true,
+                    ("cp", "archive") => {
+                        recursive = true;
+                        no_deref = true;
+                    }
+                    ("cp", "recursive") => recursive = true,
+                    ("cp", "dereference") => follow_all = true,
+                    ("cp", "no-dereference") => no_deref = true,
+                    ("cp", "remove-destination" | "link" | "symbolic-link") => replace = true,
+                    ("cp", "parents") => parents = true,
+                    ("install", "directory") => nothing_lost = true,
+                    (_, "force" | "interactive" | "verbose" | "backup" | "strip-trailing-slashes" | "context" | "debug")
+                    | ("mv", "no-copy")
+                    | ("cp", "preserve" | "no-preserve" | "reflink" | "sparse" | "one-file-system" | "attributes-only" | "copy-contents" | "keep-directory-symlink")
+                    | ("install", "compare" | "preserve-timestamps" | "strip" | "preserve-context") => {}
+                    _ => return self.refuse(what, format!("the {prog} option {t} is not known to the guard")),
+                }
+            } else if t.len() > 1 && t.starts_with('-') {
+                let cs: Vec<char> = t[1..].chars().collect();
+                for (k, &c) in cs.iter().enumerate() {
+                    if valued.contains(c) {
+                        let attached: String = cs[k + 1..].iter().collect();
+                        let v = self.value_arg(rest, &mut i, &attached);
+                        if c == 't' {
+                            if v.is_none() {
+                                return self.refuse(what, format!("{prog} -t without a folder"));
+                            }
+                            target_dir = v;
+                        }
+                        break;
+                    }
+                    if !flags.contains(c) {
+                        return self.refuse(what, format!("the {prog} option -{c} is not known to the guard"));
+                    }
+                    match (prog, c) {
+                        (_, 'T') => no_target_dir = true,
+                        ("mv" | "cp", 'n') => no_clobber = true,
+                        ("cp", 'a') => {
+                            recursive = true;
+                            no_deref = true;
+                        }
+                        ("cp", 'r' | 'R') => recursive = true,
+                        ("cp", 'L') => follow_all = true,
+                        ("cp", 'H') => follow_cmd = true,
+                        ("cp", 'P' | 'd') => no_deref = true,
+                        ("cp", 'l' | 's') => replace = true,
+                        ("install", 'd') => nothing_lost = true,
+                        _ => {}
+                    }
+                }
+            } else {
+                operands.push(a.clone());
+            }
+            i += 1;
+        }
+        if no_clobber || nothing_lost {
+            return self.writer_step(what);
+        }
+        let Some(cwd) = scope.cwd.clone() else {
+            return self.no_cwd(what);
+        };
+        let Some(mut all) = self.targets(&mut operands, scope, what) else { return };
+        let dir = match target_dir {
+            Some(a) => {
+                let Some(mut t) = self.targets(&mut [a], scope, what) else { return };
+                if t.len() != 1 {
+                    return self.refuse(what, format!("the {prog} target folder must be one path"));
+                }
+                t.pop()
+            }
+            None => None,
+        };
+        let mut single = None;
+        let dir = match dir {
+            Some(d) => Some(d),
+            None => {
+                let Some(last) = all.pop() else { return self.writer_step(what) };
+                if all.is_empty() {
+                    return self.writer_step(what);
+                }
+                if no_target_dir || !std::fs::metadata(last.followed()).map(|m| m.is_dir()).unwrap_or(false) {
+                    if all.len() != 1 {
+                        // Several sources onto one non-folder: the program fails.
+                        return self.writer_step(what);
+                    }
+                    single = Some(last);
+                    None
+                } else {
+                    Some(last)
+                }
+            }
+        };
+        let mut dests = Vec::new();
+        for src in &all {
+            let fin = match (&dir, &single) {
+                (Some(d), _) => {
+                    let base = if parents {
+                        src.written.trim_start_matches('/').to_string()
+                    } else {
+                        match src.written.trim_end_matches('/').rsplit('/').next() {
+                            Some(b) if !b.is_empty() => b.to_string(),
+                            _ => continue,
+                        }
+                    };
+                    fsx::resolve(&cwd, &format!("{}/{base}", d.written.trim_end_matches('/')))
+                }
+                (None, Some(s)) => s.clone(),
+                (None, None) => continue,
+            };
+            let mode = if prog == "cp" {
+                let deref = !no_deref && (follow_all || follow_cmd || !recursive) || src.trailing_slash;
+                let sm = if deref { std::fs::metadata(src.followed()) } else { std::fs::symlink_metadata(&src.real) };
+                let Ok(sm) = sm else { continue };
+                if sm.is_dir() {
+                    if !recursive {
+                        continue; // cp omits a folder without -r
+                    }
+                    Mode::Merge { source: src.followed(), follow: follow_all, replace }
+                } else if replace || sm.file_type().is_symlink() {
+                    Mode::Replace
+                } else {
+                    Mode::WriteThrough
+                }
+            } else {
+                if std::fs::symlink_metadata(src.acted()).is_err() || src.acted() == fin.acted() {
+                    continue; // a missing source, or onto itself: the program fails
+                }
+                Mode::Replace
+            };
+            dests.push(Dest { target: fin, mode });
+        }
+        self.overwrite(dests, prog, what);
+        self.writer_step(what);
+    }
+
+    /// `dd of=FILE`: an existing regular file is overwritten (followed
+    /// through a link); a block device goes to the operator. `conv=notrunc`
+    /// with `oflag=append` only appends.
+    fn dd(&mut self, rest: &[Arg], scope: &Scope, what: &str) {
+        let (mut of, mut notrunc, mut append) = (None, false, false);
+        for a in rest {
+            let t = match self.lit(a) {
+                Ok(t) => t,
+                Err(why) => return self.refuse(what, format!("a dd operand is not literal ({why})")),
+            };
+            if let Some(v) = t.strip_prefix("of=") {
+                of = Some(v.to_string());
+            } else if let Some(v) = t.strip_prefix("conv=") {
+                notrunc |= v.split(',').any(|x| x == "notrunc");
+            } else if let Some(v) = t.strip_prefix("oflag=") {
+                append |= v.split(',').any(|x| x == "append");
+            }
+        }
+        if let Some(of) = of.filter(|_| !(notrunc && append)) {
+            let Some(mut t) = self.targets(&mut [Arg::word(&shell_quote(&of))], scope, what) else { return };
+            let t = t.remove(0);
+            use std::os::unix::fs::FileTypeExt;
+            match std::fs::metadata(t.followed()) {
+                Ok(m) if m.file_type().is_block_device() => self.op(
+                    Op::Unlisted { what: what.trim().into(), why: format!("dd writes the block device {}; every file system on it can be lost", t.followed().display()) },
+                    what,
+                ),
+                Ok(m) if m.is_file() => self.overwrite(vec![Dest { target: t, mode: Mode::WriteThrough }], "dd", what),
+                _ => {}
+            }
+        }
+        self.writer_step(what);
+    }
+
+    /// `sponge FILE` (moreutils) rewrites the file; `-a` appends. Like
+    /// `tee`, it is a writer only when it creates a file, so `sort f |
+    /// sponge f` is a listed overwrite, not a writer next to it.
+    fn sponge(&mut self, rest: &[Arg], scope: &Scope, what: &str) {
+        let (opts, mut raws) = self.split_options(rest);
+        if opts.iter().any(|o| o == "-a") {
+            return self.writer_step(what);
+        }
+        if let Some(targets) = self.targets(&mut raws, scope, what) {
+            let (existing, new): (Vec<_>, Vec<_>) = targets
+                .into_iter()
+                .partition(|t| std::fs::metadata(t.followed()).map(|m| m.is_file()).unwrap_or(false));
+            let dests = existing.into_iter().map(|t| Dest { target: t, mode: Mode::WriteThrough }).collect();
+            self.overwrite(dests, "sponge", what);
+            if !new.is_empty() {
+                self.writer_step(what);
+            }
+        }
+    }
+
+    /// The files of an in-place edit (`files` are argument indices).
+    fn edit_files(&mut self, rest: &[Arg], files: &[usize], follow: bool, how: &str, scope: &Scope, what: &str) {
+        let mut raws: Vec<Arg> = files.iter().filter_map(|i| rest.get(*i).cloned()).collect();
+        if raws.is_empty() {
+            return self.writer_step(what);
+        }
+        if let Some(targets) = self.targets(&mut raws, scope, what) {
+            let dests = targets.into_iter().map(|t| Dest { target: t, mode: Mode::Edit { follow } }).collect();
+            self.overwrite(dests, how, what);
+        }
+        self.writer_step(what);
+    }
+
+    /// `sed -i` / `sed --in-place` (GNU), `sed -i EXT` / `-I EXT` (BSD).
+    /// Without `-e`/`-f` the first operand is the script; the rest are the
+    /// edited files.
+    fn sed(&mut self, gnu: bool, rest: &[Arg], scope: &Scope, what: &str) {
+        let (mut inplace, mut follow, mut script_given) = (false, false, false);
+        let mut unknown: Option<String> = None;
+        let mut operands: Vec<usize> = Vec::new();
+        let mut i = 0;
+        let mut ended = false;
+        while i < rest.len() {
+            let t = match self.lit(&rest[i]) {
+                Ok(t) if !ended => t,
+                _ => {
+                    operands.push(i);
+                    i += 1;
+                    continue;
+                }
+            };
+            if t == "--" {
+                ended = true;
+            } else if let Some(long) = t.strip_prefix("--") {
+                let (k, has_v) = match long.split_once('=') {
+                    Some((k, _)) => (k, true),
+                    None => (long, false),
+                };
+                match k {
+                    "in-place" => inplace = true,
+                    "follow-symlinks" => follow = true,
+                    "expression" | "file" => {
+                        script_given = true;
+                        if !has_v {
+                            i += 1;
+                        }
+                    }
+                    "line-length" => {
+                        if !has_v {
+                            i += 1;
+                        }
+                    }
+                    "quiet" | "silent" | "debug" | "posix" | "regexp-extended" | "separate" | "sandbox"
+                    | "unbuffered" | "null-data" | "zero-terminated" | "help" | "version" => {}
+                    _ => unknown = Some(t.clone()),
+                }
+            } else if t.len() > 1 && t.starts_with('-') {
+                let cs: Vec<char> = t[1..].chars().collect();
+                for (k, &c) in cs.iter().enumerate() {
+                    let attached = k + 1 < cs.len();
+                    match c {
+                        'e' | 'f' => {
+                            script_given = true;
+                            if !attached {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        'l' => {
+                            if !attached {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        // GNU: the rest of the cluster is the backup suffix
+                        // (`-in` is `-i` with suffix `n`). BSD: the
+                        // extension is required, attached or the next word.
+                        'i' | 'I' if gnu && c == 'i' => {
+                            inplace = true;
+                            break;
+                        }
+                        'i' | 'I' if !gnu => {
+                            inplace = true;
+                            if !attached {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        'n' | 'r' | 'E' | 's' | 'u' | 'z' => {}
+                        'a' if !gnu => {}
+                        _ => unknown = Some(format!("-{c}")),
+                    }
+                }
+            } else {
+                operands.push(i);
+            }
+            i += 1;
+        }
+        if !inplace {
+            return;
+        }
+        if let Some(u) = unknown {
+            return self.refuse(what, format!("the sed option {u} is not known to the guard"));
+        }
+        let files: Vec<usize> = if script_given { operands } else { operands.into_iter().skip(1).collect() };
+        self.edit_files(rest, &files, follow, "sed -i", scope, what);
+    }
+
+    /// `perl -i` / `ruby -i` and `gawk -i inplace`: the edited files.
+    fn inplace(&mut self, lang: Lang, rest: &[Arg], scope: &Scope, what: &str) {
+        let args: Vec<Option<String>> = rest.iter().map(|a| self.lit(a).ok()).collect();
+        let how = match lang {
+            Lang::Perl => "perl -i",
+            Lang::Ruby => "ruby -i",
+            _ => "gawk -i inplace",
+        };
+        match inline::inplace_files(lang, &args) {
+            Ok(Some(files)) => self.edit_files(rest, &files, false, how, scope, what),
+            Ok(None) => {}
+            Err(why) => self.refuse(what, format!("the guard cannot read the {how} arguments ({why})")),
+        }
+    }
+
+    /// `git rm [--cached] <pathspec>…`.
+    fn git_rm(&mut self, args: &[Arg], cwd: &Path, what: &str) {
+        let (mut cached, mut dry, mut ended) = (false, false, false);
+        let mut specs: Vec<Arg> = Vec::new();
+        for a in args {
+            let t = match self.lit(a) {
+                Ok(t) => t,
+                Err(why) => return self.refuse(what, format!("a git rm argument is not literal ({why})")),
+            };
+            if ended || !t.starts_with('-') || t == "-" {
+                specs.push(a.clone());
+                continue;
+            }
+            match t.as_str() {
+                "--" => ended = true,
+                "--cached" => cached = true,
+                "--dry-run" => dry = true,
+                "--force" | "--quiet" | "--ignore-unmatch" | "--sparse" | "--pathspec-file-nul" | "-r" => {}
+                _ if t.starts_with("--pathspec-from-file") => {
+                    return self.op(Op::Unlisted { what: what.trim().into(), why: "the paths come from a file".into() }, what);
+                }
+                _ if !t.starts_with("--") => {
+                    for c in t[1..].chars() {
+                        match c {
+                            'n' => dry = true,
+                            'r' | 'f' | 'q' => {}
+                            _ => return self.refuse(what, format!("the git rm option -{c} is not known to the guard")),
+                        }
+                    }
+                }
+                _ => return self.refuse(what, format!("the git rm option {t} is not known to the guard")),
+            }
+        }
+        if dry {
+            return;
+        }
+        let s = Scope { cwd: Some(cwd.to_path_buf()) };
+        let Some(pathspecs) = self.expand_all(&specs, &s, what) else { return };
+        if !pathspecs.is_empty() {
+            self.op(Op::GitRm { cwd: cwd.to_path_buf(), pathspecs, cached }, what);
+        }
+        self.writer_step(what);
+    }
+
+    /// `git stash drop [<stash>]` and `git stash clear`.
+    fn git_stash(&mut self, args: &[Arg], cwd: &Path, what: &str) {
+        let words_: Vec<String> = match self.lits(args).into_iter().collect() {
+            Ok(w) => w,
+            Err(why) => return self.refuse(what, format!("a git stash argument is not literal ({why})")),
+        };
+        match words_.first().map(String::as_str) {
+            Some("clear") => self.op(Op::GitStash { cwd: cwd.to_path_buf(), which: None }, what),
+            Some("drop") => {
+                let named: Vec<&String> = words_[1..].iter().filter(|w| !w.starts_with('-')).collect();
+                let n = match named.first() {
+                    None => Some(0),
+                    Some(w) => {
+                        let inner = w
+                            .strip_prefix("refs/stash@{")
+                            .or_else(|| w.strip_prefix("stash@{"))
+                            .and_then(|r| r.strip_suffix('}'))
+                            .unwrap_or(w);
+                        inner.parse::<usize>().ok()
+                    }
+                };
+                match n {
+                    Some(n) => self.op(Op::GitStash { cwd: cwd.to_path_buf(), which: Some(n) }, what),
+                    None => self.op(Op::Unlisted { what: what.trim().into(), why: "the stash entry is not named as stash@{n}".into() }, what),
+                }
+            }
+            _ => {}
+        }
+        self.writer_step(what);
     }
 
     fn inline(&mut self, lang: Lang, rest: &[Arg], scope: &Scope, stdin: Stdin, what: &str) {
