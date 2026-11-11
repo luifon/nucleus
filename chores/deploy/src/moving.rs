@@ -349,7 +349,9 @@ fn open_ro(db: &Path) -> Result<Connection> {
 fn count(c: &Connection, sql: &str) -> Result<Option<i64>> {
     match c.query_row(sql, [], |r| r.get::<_, i64>(0)) {
         Ok(n) => Ok(Some(n)),
-        Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.contains("no such table") || m.contains("no such column") => Ok(None),
+        // The variant depends on rusqlite's features (SqliteFailure, or
+        // SqlInputError with modern_sqlite): match the message.
+        Err(e) if { let m = e.to_string(); m.contains("no such table") || m.contains("no such column") } => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

@@ -700,3 +700,41 @@ fn an_export_names_its_target() {
     assert!(format!("{:#}", moving::export(&src, &t.path().join("b"), &opts).unwrap_err()).contains("--target"));
     assert!(nucleus_core::restore_gate::closed(&src).is_none());
 }
+
+/// Review M5 and M7: the import counts the approval rules that no longer
+/// verify, and keeps the ACL of the tasks.db it replaces (the signer's
+/// read access).
+#[test]
+fn the_import_reports_unverified_rules_and_keeps_the_signer_acl() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let src = source(t.path());
+    let dst = target(t.path());
+    let ap = Connection::open(src.join("memory/approvals.db")).unwrap();
+    ap.execute_batch(
+        "CREATE TABLE rules (id INTEGER PRIMARY KEY, agent TEXT, site TEXT, kind TEXT, created_at TEXT, created_via TEXT,
+           from_request INTEGER, revoked_at TEXT, automation TEXT, mac TEXT);
+         INSERT INTO rules (agent, site, kind, created_at, created_via, mac) VALUES ('reminder:1', 's', 'k', 'now', 'terminal', 'sealed-elsewhere');",
+    )
+    .unwrap();
+    drop(ap);
+    // The homelab's tasks.db with the signer's ACL (here: user nobody).
+    let own = Connection::open(dst.join("memory/tasks.db")).unwrap();
+    own.execute_batch("CREATE TABLE tasks (id TEXT);").unwrap();
+    drop(own);
+    let acl = std::process::Command::new("setfacl").args(["-m", "u:nobody:r"]).arg(dst.join("memory/tasks.db")).status();
+    let with_acl = acl.is_ok_and(|s| s.success());
+    let bundle = t.path().join("b");
+    export(&src, &bundle);
+    let notes = match moving::import(&dst, &bundle, &io_for(&bundle, true)).unwrap() {
+        ImportOutcome::Done { notes, .. } => notes,
+        other => panic!("{other:?}"),
+    };
+    assert!(notes.iter().any(|n| n.contains("1 of 1 saved approval rule")), "{notes:?}");
+    if with_acl {
+        let out = std::process::Command::new("getfacl").arg("-p").arg(dst.join("memory/tasks.db")).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("user:nobody:r--"), "{}", String::from_utf8_lossy(&out.stdout));
+    } else {
+        eprintln!("setfacl is not available here; the ACL part is not checked");
+    }
+}

@@ -303,7 +303,7 @@ pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
     for root in roots {
         if let Some(g) = closed(root) {
             bail!(
-                "a database restore or a control-plane move holds {} ({}, since {}: {}); `nucleus {command}` does not run until it ends",
+                "a database restore is in progress in {}, or a control-plane move fenced it ({}, since {}: {}); `nucleus {command}` does not run until it ends",
                 root.display(),
                 g.txn,
                 g.since,
