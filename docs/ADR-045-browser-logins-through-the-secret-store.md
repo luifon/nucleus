@@ -190,8 +190,11 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   ADR-040 §6 (one confirmation unlocks that browser for 15 minutes). The
   task continues when the page moves past the login.
 - When the task comes from a session he is working in, the request goes to
-  that session's chat instead of WhatsApp or the dashboard. It goes to
-  WhatsApp after 10 minutes without an answer.
+  that session's chat instead of WhatsApp. It goes to WhatsApp after 10
+  minutes (ADR-040's `chat_whatsapp_after_minutes`) without an answer: the
+  step has not ended. When the task is background work, the request goes
+  to WhatsApp at once. Which of the two is decided from the process tree,
+  as for approvals.
 - Every request also appears in the "what needs you" view (ADR-046).
 - Device-bound passkeys cannot work in a remote browser. The fallback is a
   visible browser window on the machine that runs the task.

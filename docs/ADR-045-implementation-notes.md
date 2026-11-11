@@ -393,10 +393,6 @@ Part 4 implements this list (`ChromeBrowser`); it was the brief for it:
   audit token) and identification by audit token or pidfd instead of pid.
   With the consumer running as its own OS user they are a further layer,
   not the boundary.
-- The routing of an operator step to the working session's chat and to
-  WhatsApp after 10 minutes (§6): `nucleus broker login` prints the wait
-  (with the logins page link) to the session, and the step is listed in
-  "what needs you"; no message is sent for it.
 
 The live login view, the dashboard unlock and lock, and the failed-unlock
 item are built: Part 7.
@@ -892,9 +888,32 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
   third `needs_operator` closes its page and has no step. A browser without a
   live view (the fakes of `testing`) closes it too.
 - The `login` response is `needs_operator` with `step`. `nucleus broker
-  login` then tells the session that the operator finishes the step in the
-  logins page (with `NUCLEUS_PUBLIC_URL/logins?step=<id>` when set), records
-  the "what needs you" line, and waits with `login_continue`.
+  login` then routes the step (below), records the "what needs you" line,
+  and waits with `login_continue`.
+- **Routing (§6, built 2026-11-11; `broker::steps`).** The route comes from
+  the process tree with the approvals hook's `CallerContext::detect`: the
+  operator's interactive session is **chat**, everything else (bots,
+  reminder fires, task workers, pipeline steps, a detached process) is
+  **background**. A chat login tells its session to tell the operator in
+  the chat now (with `NUCLEUS_PUBLIC_URL/logins?step=<id>` when set) and
+  that WhatsApp follows after `[approvals] chat_whatsapp_after_minutes`
+  (default 10); a background login tells the session the operator was told
+  on WhatsApp. Each step is a row of `operator_steps` in
+  `memory/broker_waits.db` (migration 3: step id, route, opened, notice due,
+  the notice's outbound row, end and reason). A background row's notice is
+  due at once and queued while the row is opened; a chat row's is due after
+  the chat minutes. When `login_continue` returns, the client records the
+  end (`logged_in`, or the broker's error code); a step that ended is
+  answered and never gets a notice. The reminders minute tick
+  (`steps::tick`) queues due notices and first closes a row older than the
+  broker's step lifetime plus a minute as `expired`, so a step whose client
+  died is not announced late. Notices are code-owned (`NOTICE_BACKGROUND`,
+  `NOTICE_CHAT_WAITING`) with the logins-page link on its own line, queued
+  once per step (dedup `broker-step:<id>`, source `broker`) to the
+  operator's DM through `outbound_queue`; they never name the reference.
+  Without the bot's database the row waits for a tick that has one. The
+  operator answering in the chat in words does not end the step: only the
+  step's end does.
 - A task per step checks the held page every 2 s (`login::step_check`):
   the top frame outside the reference's origins ends it as
   `destination_refused`; a code or password field still present keeps
@@ -973,6 +992,7 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
 | Input bounds | `out_of_bounds_input_reaches_nothing` (each bound, a point outside the viewport, unknown fields) |
 | Step ends | `a_step_ends_on_lock_and_on_expiry`, `a_step_that_leaves_the_origins_hands_nothing_over` |
 | Failed-unlock item | `alert::tests::failed_unlocks_open_the_item_and_alert_once` |
+| Operator-step routing | `steps::tests::*`: a background step reaches WhatsApp at once and once; a chat step only after the chat minutes (and the setting decides them); a step that ended in time, or whose client died, never does; without the bot's queue the notice waits for a tick that has it; the session text and the notices (no reference in a notice) |
 | M1 policy | `local_peer::tests::only_another_device_through_the_proxy_passes` (direct connection, another uid on the socket, no or unreadable forwarded client, this machine's tailnet, loopback, v4-mapped and v6 addresses, a forged earlier entry: refused) |
 | M5 | `client::tests::the_request_line_never_reallocates` |
 | Routes | dashboard `handlers::broker::tests::covered_routes_refuse_without_the_confirmation`; `covered_routes_refuse_what_did_not_come_from_another_device_through_the_proxy` (the production check: loopback TCP, uid 501 on the socket, forwarded from this machine, every local address, no forwarded client: 403 and nothing sent); `the_proxy_socket_reports_its_peer_uid` (a real Unix socket served with `ProxyPeer`: the peer uid decides); `the_unlock_flow_sends_the_password_once_and_never_echoes_it` (also: unlock off, or a dashboard the broker does not accept, refused before the body is read, only `status` sent); `the_live_view_flow`; `the_socket_broker_sends_nothing_to_a_socket_that_is_not_the_brokers` |
@@ -1172,8 +1192,10 @@ operator unlocks from an SSH session of the operator's own account.
 Not tested here: hostile page scripts against a real browser (written in
 `chrome::real_tests`, needs Chrome: run on the Mac), the adapter against a
 real Vaultwarden (never contacted by design; first check on the operator's
-server after Gate −1), the operator step's routing to the session chat and
-WhatsApp, the passkey fallback, and the "what needs you" page itself
+server after Gate −1), the route decision of a real
+`nucleus broker login` from an interactive session (the process-tree
+detection is the approvals hook's, tested there; the routing is tested with
+each route given), the passkey fallback, and the "what needs you" page itself
 (ADR-046 branch). The operator step's live view is tested in Part 7.
 
 ## Review fixes

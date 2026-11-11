@@ -23,6 +23,7 @@ the authority on behaviour.
 | Hook logic (PreToolUse, UserPromptSubmit) | `core/src/approvals/hook.rs` |
 | WhatsApp notices, typed decision messages, tick, ADR-046 lines | `core/src/approvals/route.rs` |
 | TOTP (RFC 6238) | `core/src/approvals/totp.rs` |
+| Passkeys (WebAuthn): verifier, store, enrollment, software authenticator for tests | `core/src/approvals/passkey/` (`mod.rs`, `cbor.rs`, `soft.rs`, `tests.rs`) |
 | CLI `nucleus approvals …` | `core/src/cmd/approvals.rs` |
 | WhatsApp answers through the ADR-036 interpreter | `core/src/work/decide.rs`, `core/src/work/pipeline.rs`, `core/src/work/store.rs` (v13) |
 | Task workers waiting for an answer | `core/src/tasks.rs` (`Turns`, `follow`, `follow_remote`) |
@@ -348,10 +349,17 @@ database, so ADR-043's snapshots never contain it.
 ### Operator confirmation on the dashboard (ADR-040 §6, footnote 5)
 
 - Covered routes in this build: `POST /approvals/api/decide`,
-  `POST /approvals/api/rules/revoke`, and `POST /skills/api/suggestions/accept`
-  (ADR-038). The broker unlock and live login view of ADR-045 and ADR-046's
-  actions do not exist yet; they must call the same `OperatorGate::check`.
-- Method: **TOTP** (`confirmation = "totp"`). `nucleus approvals totp-setup`
+  `POST /approvals/api/rules/revoke`, `POST /skills/api/suggestions/accept`
+  (ADR-038), `POST /agents/api/knowledge/accept` (ADR-042), and the broker
+  unlock and live login view input of ADR-045. Every one calls
+  `OperatorGate::check`.
+- Methods: `[approvals.dashboard] confirmation` lists them: `"totp"`,
+  `"passkey"`, `"totp,passkey"` or `"none"`. A configured method that is
+  not set up does not count; with no usable method every covered route is
+  refused (fails closed). `GET /approvals/api/unlock` reports the usable
+  `methods`, whether a passkey can be registered (`passkey_registration`)
+  and why a configured method is not usable.
+- **TOTP** (`confirmation` contains `totp`). `nucleus approvals totp-setup`
   (terminal only) writes a 20-byte secret, base32, to
   `[approvals.dashboard] totp_secret_file` (default
   `~/.config/nucleus/operator-totp`, refused inside the workspace) with mode
@@ -364,6 +372,72 @@ database, so ADR-043's snapshots never contain it.
   terminal; every lockout queues a code-built WhatsApp notice (review M6).
   The counter is global: a device that keeps sending wrong codes keeps the
   dashboard locked, and the notice tells the operator.
+- **Passkeys** (`confirmation` contains `passkey`; `approvals::passkey`).
+  - Relying party: `passkey_origin` and `passkey_rp_id`, empty by default;
+    `Settings::load` fills them from `NUCLEUS_PUBLIC_URL` (the origin is its
+    scheme, host and port; the id is the host) before the seal overlay, so
+    `nucleus approvals seal` records the resolved values and a session that
+    later edits `.env` does not move the relying party. The origin must be
+    `https` (or `http://localhost`); the id must be the origin's host or a
+    parent domain of it with a dot. The three passkey fields are left out of
+    the sealed text while empty, so a seal written before this build still
+    verifies; it then has no relying party, and passkeys are refused until
+    the operator seals again.
+  - Store: `passkey_file` (default `~/.config/nucleus/operator-passkeys`),
+    JSON, mode 0600, read only when it is a regular file its owner alone can
+    read, changed under an exclusive `flock` on `<file>.lock` and replaced
+    through `<file>.tmp`. It holds the operator's random user handle, each
+    passkey's id, public key, counter, label, relying-party id and times,
+    and the open enrollment (only the SHA-256 of its code). The hook refuses
+    reads and writes of the file and both sidecars, by path and by the name
+    `operator-passkeys` (`seal::Protected`). At most 10 passkeys.
+  - Registration needs an enrollment code. `nucleus approvals
+    passkey-enroll` runs only in a terminal (no Claude session above it)
+    and, once a TOTP secret exists, with a TOTP code typed on it. Without a
+    TOTP secret the first enrollment is trust on first use, like the first
+    `totp-setup`; once a passkey exists and there is still no TOTP secret,
+    enrolling another is refused (set up TOTP, or remove the passkeys). The
+    code (80 random bits, printed as `XXXX-XXXX-XXXX-XXXX`) is single use,
+    lives 10 minutes, and five wrong codes cancel it. On the approvals page
+    the operator enters it under "register a passkey": `POST
+    /approvals/api/passkey/register/options` checks the code (a wrong one
+    counts) and returns the creation options (ES256 and EdDSA, user
+    verification required, resident key preferred, attestation `none`,
+    the registered passkeys excluded); the browser runs
+    `navigator.credentials.create`; `POST /approvals/api/passkey/register`
+    checks the client data (`webauthn.create`, the issued challenge, the
+    configured origin, not cross-origin), the authenticator data (the
+    relying-party id hash, user present, user verified, an attested
+    credential whose id matches) and the code again, uses the code up and
+    stores the key. Attestation is not checked: what is trusted is the
+    terminal's code, not the authenticator's maker. Registering does not
+    unlock the browser. Every registration queues a code-owned WhatsApp
+    notice (`PASSKEY_REGISTERED_TEXT`).
+  - Confirmation: `POST /approvals/api/passkey/options` returns the request
+    options (a new challenge, the relying-party id, the registered
+    passkeys, user verification required); the browser runs
+    `navigator.credentials.get`; `POST /approvals/api/passkey/unlock`
+    checks the client data (`webauthn.get`, challenge, origin, not
+    cross-origin), the relying-party id hash, user presence and
+    verification, the user handle when one is sent, the signature over
+    `authenticatorData ‖ SHA-256(clientDataJSON)` with the stored key
+    (ring: ECDSA P-256 SHA-256, Ed25519), and the counter, then issues the
+    same cookie as a TOTP code.
+  - Counter: when the stored or the received counter is not zero, the
+    received one must be greater. A counter that did not grow refuses the
+    confirmation, leaves the stored counter as it was and queues a
+    code-owned WhatsApp notice (`PASSKEY_COUNTER_TEXT`). Synced passkeys
+    that always report 0 keep working.
+  - Challenges: 32 random bytes, in the dashboard's memory, single use,
+    bound to their ceremony (registration or confirmation), valid 5
+    minutes; at most 16 wait (a new one drops the oldest). A dashboard
+    restart drops them.
+  - `nucleus approvals passkey-list` lists the passkeys;
+    `passkey-remove <id prefix or label>` (terminal only: it only stops
+    things) removes one.
+  - The page (`OperatorConfirm`, `web/src/lib/passkey.ts`) converts the
+    base64url options to buffers and back; it shows "use passkey" only where
+    the browser supports WebAuthn.
 - Reading: the needs-you lines and the counts are open on the tailnet; the
   list and a request's detail hide the resolved action (recipients,
   command, files, manifest, working folder, session) unless the browser is
@@ -371,10 +445,21 @@ database, so ADR-043's snapshots never contain it.
 - The unlock is a random 32-byte token kept in the dashboard's memory with
   its expiry (`unlock_minutes`, default 15), sent as the cookie
   `nucleus_operator_unlock` with `HttpOnly; SameSite=Strict; Path=/` (and
-  `Secure` with `secure_cookie = true`). Cross-site requests are refused
-  before the cookie is read. A dashboard restart drops every unlock.
-- With `confirmation = "none"` (the default) or a secret that is missing or
-  readable by others, every covered route is refused: fails closed.
+  `Secure` with `secure_cookie = true`), whichever method confirmed.
+  Cross-site requests are refused before the cookie or a request body is
+  read. A dashboard restart drops every unlock.
+- Tests: `approvals::passkey::tests` (a software authenticator,
+  `passkey::soft`, with real ES256 and Ed25519 keys: registration and
+  assertion, each check of both ceremonies refusing, the counter rules,
+  challenge reuse, ceremony mix-up, expiry and the cap, enrollment expiry
+  and cancellation, the relying party from the config or the public URL,
+  the store's mode check and removal), `approvals::passkey::cbor::tests`,
+  `approvals::seal::tests::the_passkey_relying_party_is_sealed_and_an_older_seal_still_verifies`
+  and `protected_paths_cover_the_store_secrets_and_settings`, and the
+  dashboard routes in `handlers::approvals::tests` (a passkey unlocks like
+  a code and TOTP stays; a passkey alone; registration needs the code, the
+  configured origin and the same site; the WhatsApp notices), and
+  `web/src/lib/passkey.test.ts` for the page's conversions.
 
 ## The delete guard integration point (ADR-041 §1.5)
 
@@ -441,6 +526,11 @@ Nothing was installed on any machine. To enable:
 5. `nucleus approvals totp-setup` in a terminal (the terminal's `allow` and
    `rules add` need it; the dashboard buttons need it with
    `[approvals.dashboard] confirmation = "totp"` and a dashboard restart).
+   For passkeys: `confirmation = "totp,passkey"` (or `"passkey"`), the
+   dashboard served over HTTPS at `NUCLEUS_PUBLIC_URL` (or
+   `passkey_origin`), seal, restart the dashboard, then
+   `nucleus approvals passkey-enroll` and "register a passkey" on the
+   approvals page.
 6. `nucleus approvals seal` in a terminal, after every change of the
    approval settings.
 7. During the ADR-041 sandbox rollout, add the `denyRead`/`denyWrite`
@@ -449,12 +539,15 @@ Nothing was installed on any machine. To enable:
 
 ## What fails closed, and what is open
 
-- **Passkeys (WebAuthn): not built.** A passkey needs a relying-party id,
-  which is the dashboard's public origin (`NUCLEUS_PUBLIC_URL` host versus
-  the tailnet name), and that is not decided. `confirmation = "passkey"`
-  refuses every covered route.
-- **Without TOTP set up**, Allow/Deny and suggestion accept are refused on
-  the dashboard (WhatsApp, the session chat and the terminal still work).
+- **Passkeys (WebAuthn): built** (above). Not tested against a real
+  browser and authenticator here: the verifier is tested with a software
+  authenticator and the page's conversions with a fake
+  `navigator.credentials`. RS256 keys (some Windows Hello authenticators)
+  are refused: only ES256 and EdDSA. A passkey whose relying party is a
+  parent domain needs `passkey_rp_id` set by hand.
+- **Without a usable method** (no TOTP secret, no registered passkey, no
+  valid relying party), Allow/Deny and suggestion accept are refused on the
+  dashboard (WhatsApp, the session chat and the terminal still work).
 - **Same-user residuals.** Listed in ADR-040 §7: a session that reads the
   key or the TOTP secret, a program that writes a protected file without
   naming it, a valid row or epoch marker written back, a hidden typed

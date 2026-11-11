@@ -16,7 +16,7 @@ import { KIND_LABEL, identityView, isOpen, linkedRequest, timeLeft } from "@/lib
 
 // "Ask me first" approvals (ADR-040). Reading needs nothing beyond the
 // tailnet (ADR-015); Allow and Deny need this browser's unlock, a fresh
-// TOTP confirmation that lasts [approvals.dashboard] unlock_minutes
+// TOTP or passkey confirmation that lasts [approvals.dashboard] unlock_minutes
 // (ADR-040 §6). The list refreshes every POLL_MS while requests are open.
 const POLL_MS = 10_000;
 
