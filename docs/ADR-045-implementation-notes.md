@@ -1301,6 +1301,28 @@ root-owned manifest at a fixed path (`--manifest`, default
   every process of a shared user could read the TOTP secret and open the
   socket.
 
+**A node keeps the logins site** (ADR-047). After the move the Mac is a
+node, and a node's Caddy is removed unless a site still needs it. Browser
+logins are a Mac capability, so `tools/caddy/install.sh` counts the logins
+dashboard as such a site. It reads `NUCLEUS_MACHINE_ROLE` from `.env` or
+the environment (the ADR-047 branch's names): `control` or empty serves the
+dashboard site (`SERVE_DASHBOARD=1`); `node` does not (`SERVE_DASHBOARD=0`)
+and then needs no `NUCLEUS_PUBLIC_URL`; any other value exits 2. On a node:
+
+- with `NUCLEUS_LOGINS_PUBLIC_URL` set, the Caddyfile starts with a comment
+  line and holds only the logins site (and the
+  `NUCLEUS_EXTRA_TAILNET_SERVICES` sites); the script exits 0;
+- with neither the logins URL nor extra services, it writes no Caddyfile,
+  deletes an existing one (its content listed first) and exits 3, which
+  `tools/launchd/install.sh` on the ADR-047 branch reads as "remove this
+  machine's Caddy".
+
+Tests: `tools/tests/test-caddy-install.sh` (5 cases, the installer copied
+into a scratch workspace with a stand-in `tailscale`: control with both
+sites; node with the logins URL; node with extra services only; node with
+nothing to serve (listed, deleted, exit 3); another role value refused).
+The four role cases fail with the first-round script.
+
 **The proxy's user** (fix round L8). The socket is mode 0600 in the state
 folder (the dashboard user, 0700), so only root can connect to it as the
 proxy; `--proxy-uids` names the uids the dashboard accepts and does not
