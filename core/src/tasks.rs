@@ -441,6 +441,13 @@ ALTER TABLE tasks ADD COLUMN profile TEXT NOT NULL DEFAULT 'agentic'";
 const SCHEMA_V6: &str = "
 ALTER TABLE tasks ADD COLUMN delivery_inbox_ref INTEGER";
 
+/// v7: code-written notes on a result (ADR-044): tool failures the result
+/// does not mention and statements about Nucleus's actions no store
+/// confirms. One note per line; NULL for none. Delivered with the result
+/// (below the WhatsApp digest, the notice and the Discord message).
+const SCHEMA_V7: &str = "
+ALTER TABLE tasks ADD COLUMN result_notes TEXT";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
@@ -485,6 +492,11 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
                 name: "result digest by the chat session",
                 step: crate::migrate::Step::Sql(SCHEMA_V6),
             },
+            crate::migrate::Migration {
+                version: 7,
+                name: "checked result notes",
+                step: crate::migrate::Step::Sql(SCHEMA_V7),
+            },
         ],
     )
     .await
@@ -516,6 +528,26 @@ async fn add_event_on(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Store a running task's result notes (ADR-044), before its terminal
+/// transition.
+async fn set_result_notes(pool: &SqlitePool, task_id: &str, notes: &str) -> Result<()> {
+    sqlx::query("UPDATE tasks SET result_notes = ?2 WHERE id = ?1 AND status = 'running'")
+        .bind(task_id)
+        .bind(notes)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A task's result notes (ADR-044), one per line; `None` for none.
+pub async fn result_notes(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
+    let v: Option<Option<String>> = sqlx::query_scalar("SELECT result_notes FROM tasks WHERE id = ?1")
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(v.flatten().filter(|n| !n.trim().is_empty()))
 }
 
 pub async fn add_event(pool: &SqlitePool, task_id: &str, kind: &str, message: &str) -> Result<()> {
@@ -1173,7 +1205,24 @@ pub async fn run_worker(
             tracing::info!(task = task.short_id(), "task finished by another process — worker exits");
             return Ok(());
         }
-        Ok(Outcome::Done(text)) => (TaskStatus::Done, Some(text), None),
+        Ok(Outcome::Done { text, tool_failures }) => {
+            // ADR-044: check the result before it is delivered; the notes
+            // are stored before the terminal transition, so every delivery
+            // (the worker's or a sweep's) carries them.
+            let notes = crate::checked_output::reply_notes(
+                workspace_root,
+                &settings.checked_output,
+                &crate::checked_output::ListScope::Operator,
+                &text,
+                &tool_failures,
+                sup.claimed_at,
+            )
+            .await;
+            if !notes.is_empty() {
+                set_result_notes(&pool, &task.id, &notes.join("\n")).await?;
+            }
+            (TaskStatus::Done, Some(text), None)
+        }
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
         Err(e) => (TaskStatus::Failed, None, Some(format!("{e:#}"))),
     };
@@ -1185,7 +1234,9 @@ pub async fn run_worker(
 }
 
 enum Outcome {
-    Done(String),
+    /// The final text, and the tools whose failed calls in the task's turns
+    /// no later success answered (ADR-044).
+    Done { text: String, tool_failures: Vec<String> },
     Failed(String),
     /// Another process finished the task (cancel, sweep): stop, write nothing.
     Superseded,
@@ -1198,6 +1249,9 @@ struct Supervisor {
     task_id: String,
     pid: u32,
     started: Instant,
+    /// Wall-clock time of the claim: the ADR-044 statement check matches
+    /// the result's statements with rows recorded since then.
+    claimed_at: chrono::DateTime<chrono::Utc>,
     limit: Duration,
     limit_hours: u32,
     last_beat: Instant,
@@ -1209,6 +1263,7 @@ impl Supervisor {
             task_id: task_id.to_string(),
             pid,
             started: Instant::now(),
+            claimed_at: chrono::Utc::now(),
             limit: Duration::from_secs(cfg.max_runtime_hours.max(1) as u64 * 3600),
             limit_hours: cfg.max_runtime_hours.max(1),
             last_beat: Instant::now(),
@@ -1341,14 +1396,27 @@ async fn follow(
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
+    // ADR-044: the task's result answers the brief across all its turns, so
+    // the failures of every turn count.
+    let mut failures: Vec<String> = Vec::new();
     loop {
         // Read what the session appended.
         match read_from(&transcript, offset, identity).await {
             Read::Data(chunk, end) => {
                 offset = end;
                 for ev in tracker.feed(&chunk) {
+                    if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
+                        for f in tool_failures {
+                            if !failures.contains(f) {
+                                failures.push(f.clone());
+                            }
+                        }
+                    }
                     if let Some(o) = on_event(pool, task, ev).await? {
-                        return Ok(o);
+                        return Ok(match o {
+                            Outcome::Done { text, .. } => Outcome::Done { text, tool_failures: failures },
+                            o => o,
+                        });
                     }
                 }
             }
@@ -1387,7 +1455,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
             add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started"))
                 .await?;
         }
-        TrackEvent::TurnEnd { final_text, pending_bg } if pending_bg > 0 => {
+        TrackEvent::TurnEnd { final_text, pending_bg, .. } if pending_bg > 0 => {
             // The model ended its turn while background work runs; the next
             // turn continues the task.
             let note = final_text.unwrap_or_default();
@@ -1403,7 +1471,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
             if let Some(what) = infra_failure_description(&text) {
                 return Ok(Some(Outcome::Failed(format!("{what}: {}", clip(&text, 300)))));
             }
-            return Ok(Some(Outcome::Done(text)));
+            return Ok(Some(Outcome::Done { text, tool_failures: Vec::new() }));
         }
         _ => {}
     }
@@ -1503,7 +1571,7 @@ fn public_url() -> Option<String> {
 /// `task:<id>`, marked as not written by the operator, every line prefixed)
 /// with its code-owned note that tells the session to write the digest; the
 /// session's reply is what the operator gets.
-fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
+fn digest_request_body(t: &Task, public_url: Option<&str>, notes: &[String]) -> String {
     let mut out = format!(
         "Background task {} ({:?}) ended with status {}.\nFull result: ./target/release/nucleus tasks output {}",
         t.short_id(),
@@ -1530,6 +1598,13 @@ fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
         }
         (_, _, Some(e)) => out.push_str(&format!("\nReason: {}", clip(e, 1_000))),
         _ => {}
+    }
+    if !notes.is_empty() {
+        out.push_str(&format!(
+            "\nChecks by Nucleus on this result (code-written; Nucleus adds them below your reply, so do not \
+             repeat them):\n{}",
+            notes.join("\n")
+        ));
     }
     out
 }
@@ -1800,7 +1875,11 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let Some(reason) = reason else { return Ok(()) };
                     let chat = whatsapp_chat(workspace_root, &t).await?;
                     let sender = format!("task:{}", t.short_id());
-                    let body = result_notice(&t, &cfg.texts, public_url().as_deref());
+                    let notes = result_notes(pool, &t.id).await?.into_iter().collect::<Vec<_>>();
+                    let body = crate::checked_output::notes::with_notes(
+                        &result_notice(&t, &cfg.texts, public_url().as_deref()),
+                        &notes,
+                    );
                     // A digest that arrives between the read above and this
                     // insert keeps the key; the notice is then not queued.
                     let o = crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key).await?;
@@ -2102,6 +2181,9 @@ async fn deliver_inner(
 ) -> Result<Delivered> {
     let key = format!("task:{}:{}", t.id, t.status);
     let sender = format!("task:{}", t.short_id());
+    // ADR-044: code-written notes on the result go out with every message
+    // that carries or replaces it.
+    let notes: Vec<String> = result_notes(pool, &t.id).await?.into_iter().collect();
     match t.origin.as_str() {
         "whatsapp-dm" => {
             let chat = whatsapp_chat(workspace_root, t).await?;
@@ -2116,7 +2198,8 @@ async fn deliver_inner(
                 // key. The session is not asked again; it already has the
                 // result.
                 let key = format!("{key}:message:r{redrives}");
-                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &result_notice(t, &cfg.texts, public_url().as_deref()), &sender, &key)
+                let body = crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, public_url().as_deref()), &notes);
+                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key)
                     .await
                     .map(|q| Delivered::Queued { outbound_id: q, note: format!("whatsapp outbound #{q} (notice)") })
             } else {
@@ -2124,10 +2207,11 @@ async fn deliver_inner(
                     &wa,
                     &chat,
                     &sender,
-                    &digest_request_body(t, public_url().as_deref()),
+                    &digest_request_body(t, public_url().as_deref(), &notes),
                     &sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
+                    Some(notes.join("\n").as_str()),
                 )
                 .await
                 .map(|i| Delivered::Requested { inbox_id: i, note: format!("chat-session inbox #{i}: digest requested") })
@@ -2141,7 +2225,11 @@ async fn deliver_inner(
                 .filter(|c| !c.trim().is_empty())
                 .context("DISCORD_HOME_CHANNEL_ID is not set")?;
             let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
-            let body = rules.redact(&clip(&outcome_message(t, &cfg.texts), DISCORD_MAX_CHARS)).text;
+            // The notes stay whole; the result is cut to leave room for them.
+            let note_text = notes.join("\n");
+            let room = if note_text.is_empty() { DISCORD_MAX_CHARS } else { DISCORD_MAX_CHARS.saturating_sub(note_text.chars().count() + 2) };
+            let body = crate::checked_output::notes::with_notes(&clip(&outcome_message(t, &cfg.texts), room), &notes);
+            let body = rules.redact(&body).text;
             let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
                 let channel = channel.clone();
                 async move { crate::discord_sdk::send_message_once(&channel, &b, true, &nonce).await }
@@ -2475,6 +2563,43 @@ mod tests {
         let t = get(pool, &t.id, &Scope::Operator).await.unwrap();
         deliver(d.path(), pool, &cfg(), &t).await;
         get(pool, &t.id, &Scope::Operator).await.unwrap()
+    }
+
+    /// ADR-044: a result's notes go with the digest request (a section the
+    /// session is told not to repeat), as the request's reply notes (the bot
+    /// adds them below the digest), and into the notice that replaces a
+    /// missing digest.
+    #[tokio::test]
+    async fn result_notes_travel_with_every_whatsapp_message_of_the_result() {
+        let (d, pool) = temp_pool().await;
+        let t = create(&pool, dm_task("report", "5511999999999@s.whatsapp.net"), &Scope::Operator).await.unwrap();
+        claim(&pool, &t.id, 1, 6).await.unwrap();
+        let notes = "⚠️ A step failed: Bash\n⚠️ Not found in the records: a reminder scheduled";
+        set_result_notes(&pool, &t.id, notes).await.unwrap();
+        finish(&pool, &t.id, TaskStatus::Done, Some("All done."), None).await.unwrap();
+        assert_eq!(result_notes(&pool, &t.id).await.unwrap().as_deref(), Some(notes));
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        deliver(d.path(), &pool, &cfg(), &t).await;
+        let wa = crate::whatsapp_queue::open(d.path()).await.unwrap();
+        let (payload, reply_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
+        assert!(payload.contains("Checks by Nucleus") && payload.ends_with(notes), "{payload}");
+        assert_eq!(reply_notes.as_deref(), Some(notes));
+        // The session could not take the request: the notice carries them.
+        sqlx::query("UPDATE session_inbox SET status = 'failed'").execute(&wa).await.unwrap();
+        wa.close().await;
+        sweep(d.path(), &pool, &cfg()).await.unwrap();
+        let rows = outbound_rows(d.path()).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(format!("{rows:?}").contains("A step failed: Bash"), "{rows:?}");
+        // A task without notes has none anywhere.
+        let (d2, pool2) = temp_pool().await;
+        let t2 = finished_dm_task(&d2, &pool2, "42 lines").await;
+        assert_eq!(result_notes(&pool2, &t2.id).await.unwrap(), None);
+        let wa = crate::whatsapp_queue::open(d2.path()).await.unwrap();
+        let (payload, reply_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
+        assert!(!payload.contains("Checks by Nucleus") && reply_notes.is_none(), "{payload}");
     }
 
     /// The result goes to the origin chat session only; the operator's
@@ -2952,16 +3077,16 @@ mod tests {
         );
         assert!(result_notice(&t, &texts, Some("https://dash.example.invalid/"))
             .ends_with("in the terminal.\nhttps://dash.example.invalid/tasks?task=0123456789abcdef"));
-        let body = digest_request_body(&t, Some("https://dash.example.invalid"));
+        let body = digest_request_body(&t, Some("https://dash.example.invalid"), &[]);
         assert_eq!(
             body,
             "Background task 01234567 (\"T\") ended with status done.\nFull result: ./target/release/nucleus tasks \
              output 01234567\nDashboard: https://dash.example.invalid/tasks?task=0123456789abcdef\nResult:\nr"
         );
         t.result = Some("x".repeat(INJECT_MAX_CHARS + 10));
-        let body = digest_request_body(&t, None);
+        let body = digest_request_body(&t, None, &[]);
         assert!(body.contains("cut at 6000 characters") && !body.contains("Dashboard:"), "{body}");
         t.status = "failed".into();
-        assert!(digest_request_body(&t, None).ends_with("\nReason: boom"));
+        assert!(digest_request_body(&t, None, &[]).ends_with("\nReason: boom"));
     }
 }

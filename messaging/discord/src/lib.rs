@@ -132,7 +132,17 @@ impl Handler {
         let reply = if result.reply.trim().is_empty() {
             "(no response)".to_string()
         } else {
-            result.reply.clone()
+            // ADR-044: code adds its notes (tool failures the reply does not
+            // mention, action statements no store confirms) before it is sent.
+            nucleus_core::checked_output::check_reply(
+                &self.workspace_root,
+                &self.settings.checked_output,
+                &nucleus_core::checked_output::ListScope::Operator,
+                &result.reply,
+                &result.tool_failures,
+                result.turn_started,
+            )
+            .await
         };
         send_chunked(&http, job.channel_id, &reply).await?;
 
@@ -525,6 +535,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         let sessions = sessions.clone();
         let db_pool = pool.clone();
         let root = workspace_root.clone();
+        let checked = settings.checked_output.clone();
         tokio::spawn(async move {
             loop {
                 let _lock = nucleus_core::compaction_lock::wait_for_daily_compaction(&root, AGENT_NAME).await;
@@ -536,7 +547,12 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                     }
                 };
                 let stats = sessions
-                    .daily_compact(AGENT_NAME, stored, nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET)
+                    .daily_compact(
+                        AGENT_NAME,
+                        stored,
+                        nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET,
+                        nucleus_core::checked_output::operator_action_list(&root, &checked).await.as_deref(),
+                    )
                     .await;
                 tracing::info!(
                     "discord: daily compaction done — considered={} compacted={} skipped={} failed={}",

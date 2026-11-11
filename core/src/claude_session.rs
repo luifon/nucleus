@@ -242,6 +242,11 @@ pub struct Session {
     /// What the most recent typed submit of this session observed (how the
     /// harness recorded the prompt, typing stalls). `None` before the first.
     last_submit: Option<SubmitOutcome>,
+    /// Where and when the turn of the most recent `ask` started: the
+    /// transcript offset its records follow and the time (ADR-044, the
+    /// reply check reads the turn's tool failures and matches statements
+    /// from that time). `None` before the first ask.
+    last_turn: Option<(u64, chrono::DateTime<chrono::Utc>)>,
 }
 
 /// What `Session::ask` persists on its first success when the spawn opted
@@ -440,6 +445,7 @@ impl Session {
             spawn_opts: opts,
             daily: None,
             last_submit: None,
+            last_turn: None,
         })
     }
 
@@ -555,6 +561,9 @@ impl Session {
     /// Refuses a message over [`MAX_TYPED_PROMPT_BYTES`] before typing.
     pub async fn ask(&mut self, message: &str, opts: AskOptions) -> Result<String> {
         check_prompt_size(message)?;
+        // A retry below belongs to the same turn: its start stays the first
+        // attempt's.
+        self.last_turn = None;
         let reply = self.ask_once(message, &opts).await?;
         let Some(kind) = classify_infra_reply(&reply) else {
             self.record_daily_session().await;
@@ -688,6 +697,9 @@ impl Session {
         let from = wait_for_transcript_quiet(&self.transcript_path, opts.quiescent_window)
             .await
             .unwrap_or(self.cursor);
+        if self.last_turn.is_none() {
+            self.last_turn = Some((from, chrono::Utc::now()));
+        }
         let payload = with_date_preamble(message);
         // Size the transcript BEFORE sending: growth past this mark is proof
         // claude accepted the message.
@@ -780,6 +792,22 @@ impl Session {
     /// pasted content is also logged when it happens.
     pub fn last_submit(&self) -> Option<&SubmitOutcome> {
         self.last_submit.as_ref()
+    }
+
+    /// When the turn of the most recent `ask` started (ADR-044).
+    pub fn last_turn_started(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.last_turn.map(|(_, at)| at)
+    }
+
+    /// The tool failures of the most recent `ask`'s turn that no later
+    /// success of the same tool answered (ADR-044 §1). Empty before the
+    /// first ask or when the transcript cannot be read.
+    pub fn last_turn_tool_failures(&self) -> Vec<String> {
+        let Some((from, _)) = self.last_turn else { return Vec::new() };
+        crate::checked_output::tool_failures_in_transcript(&self.transcript_path, from, None).unwrap_or_else(|e| {
+            tracing::warn!(err = %e, "reading the turn's tool failures failed");
+            Vec::new()
+        })
     }
 
     /// Send one Escape (stop the running turn or compaction) and wait until
@@ -936,6 +964,9 @@ pub struct AskResult {
     pub elapsed: Duration,
     /// True if a fresh session was spawned for this call.
     pub was_cold_spawn: bool,
+    /// When the turn started and its unanswered tool failures (ADR-044).
+    pub turn_started: chrono::DateTime<chrono::Utc>,
+    pub tool_failures: Vec<String>,
 }
 
 impl SessionPool {
@@ -1057,8 +1088,11 @@ impl SessionPool {
         }
 
         let session = guard.session.as_mut().expect("session ensured above");
+        let started = chrono::Utc::now();
         let reply = session.ask(message, ask_opts).await?;
         let session_id = session.session_id().to_string();
+        let turn_started = session.last_turn_started().unwrap_or(started);
+        let tool_failures = session.last_turn_tool_failures();
         guard.last_active = Instant::now();
 
         Ok(AskResult {
@@ -1066,6 +1100,8 @@ impl SessionPool {
             session_id,
             elapsed: t0.elapsed(),
             was_cold_spawn: was_cold,
+            turn_started,
+            tool_failures,
         })
     }
 
@@ -1130,17 +1166,24 @@ impl SessionPool {
     /// map. A failure is recorded in the agent's diary and the pass goes on;
     /// the session stays as it was; nobody is messaged. No chat is started
     /// after `budget`, and each step's timeout is cut to what is left of it.
+    ///
+    /// `actions` (ADR-044 §2) is the code-built list of the actions Nucleus
+    /// recorded ([`crate::checked_output::action_list`]); the summary turn
+    /// gets it after [`SUMMARY_PROMPT`], so the summary states what was sent,
+    /// scheduled or pushed from the stores. `None`: the prompt alone.
     pub async fn daily_compact(
         &self,
         agent_name: &str,
         stored: Vec<StoredSession>,
         budget: Duration,
+        actions: Option<&str>,
     ) -> CompactionStats {
         let deadline = Instant::now() + budget;
         let mut stats = CompactionStats::default();
+        let prompt = summary_prompt(actions);
         for s in stored {
             stats.considered += 1;
-            match self.compact_one(&s, agent_name, deadline).await {
+            match self.compact_one(&s, agent_name, deadline, &prompt).await {
                 Ok(true) => stats.compacted += 1,
                 Ok(false) => stats.skipped += 1,
                 Err(e) => {
@@ -1160,7 +1203,7 @@ impl SessionPool {
     }
 
     /// One chat of [`Self::daily_compact`]. `Ok(false)` = skipped.
-    async fn compact_one(&self, s: &StoredSession, agent_name: &str, deadline: Instant) -> Result<bool> {
+    async fn compact_one(&self, s: &StoredSession, agent_name: &str, deadline: Instant, prompt: &str) -> Result<bool> {
         let active = s
             .last_active
             .is_some_and(|t| chrono::Utc::now() - t <= chrono::Duration::hours(24));
@@ -1216,7 +1259,7 @@ impl SessionPool {
         let result: Result<()> = async {
             let session = guard.session.as_mut().expect("session ensured above");
             let reply = session
-                .ask(SUMMARY_PROMPT, AskOptions {
+                .ask(prompt, AskOptions {
                     max_wait: step(COMPACTION_SUMMARY_WAIT, "the summary turn")?,
                     quiescent_window: Duration::from_secs(5),
                     await_turn_complete: true,
@@ -1346,6 +1389,16 @@ const SUMMARY_PROMPT: &str =
      Bullets for observations worth keeping beyond today that are NOT yet \
      recorded anywhere: decisions, corrections, recurring user preferences, \
      unresolved threads. Write none if everything durable is already recorded.";
+
+/// The summary turn's prompt: [`SUMMARY_PROMPT`], then the action list
+/// when there is one (ADR-044 §2). Mirror of `summaryPrompt` in the
+/// WhatsApp bot's chat_engine.ts.
+pub fn summary_prompt(actions: Option<&str>) -> String {
+    match actions.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => format!("{SUMMARY_PROMPT}\n\n{a}"),
+        None => SUMMARY_PROMPT.to_string(),
+    }
+}
 
 /// Poll `path` from byte `from` until a `compact_boundary` record appears
 /// (true) or `timeout` passes (false).
@@ -3656,7 +3709,7 @@ mod tests {
             // Recent, but its transcript does not exist: 0 turns.
             StoredSession::new("small".into(), uuid::Uuid::new_v4().to_string(), &recent),
         ];
-        let stats = pool.daily_compact("test", stored, Duration::from_secs(60)).await;
+        let stats = pool.daily_compact("test", stored, Duration::from_secs(60), None).await;
         assert_eq!(stats, CompactionStats { considered: 3, compacted: 0, skipped: 3, failed: 0 });
         assert!(pool.entries.read().await.is_empty(), "no slot was claimed");
     }

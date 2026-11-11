@@ -271,6 +271,14 @@ permission_stall_secs = 120
 # [whatsapp.texts.infra_reasons]
 # usage_limit = "the account reached its usage limit"
 
+# ADR-044 notes the WhatsApp bot adds below a reply (also under
+# [whatsapp.texts]); {tool} = a tool name, {action} = an action label.
+# step_failed = "⚠️ A step failed: {tool}"
+# action_not_found = "⚠️ Not found in the records: {action}"
+# action_not_checkable = "ℹ️ Not checkable: {action}"
+# [whatsapp.texts.action_labels]
+# whatsapp_message = "a WhatsApp message sent"
+
 # ADR-033 background task workers (`nucleus tasks`). Internal safety limits:
 # a task past max_concurrent waits queued for a slot; a worker past
 # max_runtime_hours (counted from the moment it takes a slot) is stopped and
@@ -299,6 +307,27 @@ max_runtime_hours = 12
 # result text. {status} = the status line, {link} = a new line with the task's
 # dashboard page (empty without NUCLEUS_PUBLIC_URL).
 # result_notice = "{status}\nThe chat could not summarize the result. Ask for it here, or run `nucleus tasks output {id}` in the terminal.{link}"
+
+# ADR-044 checked session output. Before a session's reply is sent (Discord,
+# dashboard chat, skill-fires, task results; WhatsApp uses [whatsapp.texts]),
+# code adds notes: a tool failure the reply does not mention, and a statement
+# about Nucleus's own actions ("sent", "scheduled", "pushed") that no store
+# confirms or that no store can confirm. A statement is matched with rows
+# recorded since lookback_mins before its turn started (earlier_lookback_hours
+# when it names an earlier time, "yesterday"). The action list given to the
+# daily summary turn and the WhatsApp DM session covers list_hours.
+# [checked_output]
+# lookback_mins = 10
+# earlier_lookback_hours = 168
+# list_hours = 24
+# list_max_entries = 150
+# [checked_output.texts]
+# step_failed = "⚠️ A step failed: {tool}"
+# not_found = "⚠️ Not found in the records: {action}"
+# not_checkable = "ℹ️ Not checkable: {action}"
+# check_failed = "⚠️ The statements about actions in this reply were not checked: {error}"
+# [checked_output.texts.labels]
+# push = "a push"
 
 # ADR-036 work items and the issue pipeline (`nucleus work`, dashboard
 # /work). Off unless enabled and at least one repo is listed. An issue enters

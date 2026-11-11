@@ -428,6 +428,7 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
             crate::migrate::Migration { version: 10, name: "note details", step: crate::migrate::Step::Sql(SCHEMA_V10) },
             crate::migrate::Migration { version: 11, name: "last viewed", step: crate::migrate::Step::Sql(SCHEMA_V11) },
             crate::migrate::Migration { version: 12, name: "deferred notices", step: crate::migrate::Step::Sql(SCHEMA_V12) },
+            crate::migrate::Migration { version: 13, name: "action times", step: crate::migrate::Step::Sql(SCHEMA_V13) },
         ],
     )
     .await
@@ -490,8 +491,16 @@ const SCHEMA_V11: &str = "ALTER TABLE items ADD COLUMN last_viewed_at TEXT";
 /// nothing is sent).
 const SCHEMA_V12: &str = "ALTER TABLE item_messages ADD COLUMN wa_hold TEXT";
 
+/// When the pipeline pushed an item's branch, opened its draft pull request
+/// and posted its issue comment (ADR-044): the action list and the check of
+/// statements in replies read these.
+const SCHEMA_V13: &str = "
+ALTER TABLE items ADD COLUMN pushed_at TEXT;
+ALTER TABLE items ADD COLUMN pr_opened_at TEXT;
+ALTER TABLE items ADD COLUMN comment_posted_at TEXT";
+
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the item tables exist.
@@ -1227,6 +1236,9 @@ const SETTABLE: &[&str] = &[
     "stale_reason",
     "base_sha",
     "pushed_sha",
+    "pushed_at",
+    "pr_opened_at",
+    "comment_posted_at",
     "hold_stage",
     "hold_json",
     "hold_hash",

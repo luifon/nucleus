@@ -2687,7 +2687,13 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
     let mut lease = item.pushed_sha.clone();
     match (&at_remote, &item.pushed_sha) {
         (Some(r), _) if *r == sha => {
-            store::update(&ctx.db, item.id, Stage::Pr, vec![("pushed_sha", sha.clone().into())]).await?;
+            let mut set = vec![("pushed_sha", sha.clone().into())];
+            // ADR-044: a push made before a crash, recognized now; its time
+            // is when it was recognized.
+            if item.pushed_sha.as_deref() != Some(sha.as_str()) {
+                set.push(("pushed_at", crate::timestamp::now().into()));
+            }
+            store::update(&ctx.db, item.id, Stage::Pr, set).await?;
             already_pushed = true;
         }
         (Some(r), None) => {
@@ -2749,9 +2755,16 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
             return Ok(());
         }
         git::push(&mirror, &remote, &sha, &branch, item.id, &remote_default, lease.as_deref()).await?;
-        store::update(&ctx.db, item.id, Stage::Pr, vec![("pushed_sha", sha.clone().into())]).await?;
+        store::update(
+            &ctx.db,
+            item.id,
+            Stage::Pr,
+            vec![("pushed_sha", sha.clone().into()), ("pushed_at", crate::timestamp::now().into())],
+        )
+        .await?;
     }
     let viewer = ctx.viewer().await?.to_string();
+    let mut opened_now = false;
     let url = match github::find_pr(&*ctx.gh, &item.repo, &branch, &viewer).await? {
         Some(u) => u,
         None => {
@@ -2759,11 +2772,19 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
             if !tools_unchanged(ctx, item, "the pull request").await? {
                 return Ok(());
             }
+            opened_now = true;
             github::create_draft_pr(&*ctx.gh, &item.repo, &branch, &base_ref, &title, &body).await?
         }
     };
-    if item.pr_url.as_deref() != Some(url.as_str())
-        && !store::update(&ctx.db, item.id, Stage::Pr, vec![("pr_url", Val::from(url.clone()))]).await?
+    // ADR-044: when the pipeline opened the pull request (a pull request
+    // found from an earlier attempt keeps the time that attempt recorded,
+    // or none when it crashed before recording it).
+    let mut pr_set = vec![("pr_url", Val::from(url.clone()))];
+    if opened_now {
+        pr_set.push(("pr_opened_at", crate::timestamp::now().into()));
+    }
+    if (opened_now || item.pr_url.as_deref() != Some(url.as_str()))
+        && !store::update(&ctx.db, item.id, Stage::Pr, pr_set).await?
     {
         return Ok(());
     }
@@ -2852,7 +2873,11 @@ async fn post_pr_link(ctx: &Ctx, item: &Item, ev: &Event, url: &str, first: &Rev
         Stage::Pr,
         StageEvent::Finished,
         "draft PR open; link posted on the issue",
-        vec![("comment_state", "posted".into()), ("comment_url", Val::Text(posted))],
+        vec![
+            ("comment_state", "posted".into()),
+            ("comment_url", Val::Text(posted)),
+            ("comment_posted_at", crate::timestamp::now().into()),
+        ],
     )
     .await?
     {

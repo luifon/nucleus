@@ -189,6 +189,15 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         name: "daily-session-to-core",
         step: nucleus_core::migrate::Step::Sql("DROP TABLE IF EXISTS reminder_daily_session"),
     },
+    // When a reminder was cancelled (ADR-044): the action list and the
+    // check of "I cancelled the reminder" in a reply read it. Not named
+    // `cancelled_at`: the legacy cleanup in `ensure_schema` drops a column
+    // of that name.
+    nucleus_core::migrate::Migration {
+        version: 9,
+        name: "cancel-time",
+        step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT"),
+    },
 ];
 
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
@@ -1056,10 +1065,11 @@ pub async fn advance_after_fire(pool: &SqlitePool, reminder_id: i64) -> Result<(
 pub async fn cancel(pool: &SqlitePool, id: i64) -> Result<bool> {
     let res = sqlx::query(
         "UPDATE reminders
-            SET status = 'cancelled', next_fire_at = NULL
+            SET status = 'cancelled', next_fire_at = NULL, cancel_recorded_at = ?2
           WHERE id = ?1 AND status IN ('active', 'pending', 'paused')",
     )
     .bind(id)
+    .bind(Utc::now().to_rfc3339())
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
@@ -1395,6 +1405,26 @@ mod seed_tests {
         let rows = system_rows(&pool, "test-seed").await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "cancelled");
+    }
+
+    /// ADR-044: a cancel records when it happened (the action list and the
+    /// check of "I cancelled the reminder" read it); a second cancel does
+    /// not move it.
+    #[tokio::test]
+    async fn cancel_records_its_time() {
+        let pool = temp_pool("cancel-time").await;
+        seed_reminders(&pool, TEST_SEEDS).await.unwrap();
+        let id = system_rows(&pool, "test-seed").await[0].id;
+        let before = Utc::now();
+        assert!(cancel(&pool, id).await.unwrap());
+        let at: Option<String> = sqlx::query_scalar("SELECT cancel_recorded_at FROM reminders WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let at = DateTime::parse_from_rfc3339(&at.expect("recorded")).unwrap().with_timezone(&Utc);
+        assert!(at >= before - chrono::Duration::seconds(1));
+        assert!(!cancel(&pool, id).await.unwrap(), "already cancelled");
     }
 
     /// The default seed set is the ADR-026 heartbeat only, with its

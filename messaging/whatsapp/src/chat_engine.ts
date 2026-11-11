@@ -69,6 +69,7 @@ import { TurnTracker, turnsSinceCompaction, type TrackEvent } from "./turn_track
 import type { InboundRow, TurnKind, TurnStore } from "./turn_store.js";
 
 import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
+import { noteLines, unmentionedFailures, withNotes, type ActionStores } from "./checked_output.js";
 import { normalizeNewlines } from "./reply_context.js";
 
 export { DEFAULT_TEXTS };
@@ -129,6 +130,12 @@ export interface PoolSpec {
   /** ADR-033: sessions of this pool get a task scope (NUCLEUS_TASK_SCOPE)
    *  bound to their chat. Only the DM pool. */
   taskScope?: boolean;
+  /** ADR-044: the pool's sessions are the operator's. Their replies are
+   *  checked against all of Nucleus's recorded actions, and a session gets
+   *  the action list in its start text (appended to the system prompt when
+   *  it is spawned or resumed). Other pools are checked against their own
+   *  chat's messages only and get no list at start. Only the DM pool. */
+  operatorActions?: boolean;
 }
 
 export interface Outbox {
@@ -204,6 +211,18 @@ export interface EngineDeps {
   apiRetryDelayMs?: number;
   /** Poll interval of the daily compaction's waits (tests shorten it). */
   compactionPollMs?: number;
+  /** ADR-044: the stores of Nucleus's actions (`nucleus actions`). Unset:
+   *  replies get only the tool-failure notes, and no action list is given
+   *  to a session (tests that do not exercise it). */
+  actions?: ActionStores;
+}
+
+/** The summary turn's prompt (ADR-025): SUMMARY_PROMPT, then the action
+ *  list when there is one (ADR-044 §2). Mirror of `summary_prompt` in
+ *  core/src/claude_session.rs. */
+export function summaryPrompt(actions: string | null | undefined): string {
+  const a = actions?.trim();
+  return a ? `${SUMMARY_PROMPT}\n\n${a}` : SUMMARY_PROMPT;
 }
 
 /** The final text a DM chat session ends its turn with after `nucleus
@@ -357,6 +376,9 @@ interface ReplyRequest {
   inboxId: number;
   key: string;
   sender: string;
+  /** Code-written note lines the producer attached (a task result's
+   *  ADR-044 notes), added below the reply; null for none. */
+  notes: string | null;
   /** When it was typed (released from the hold). */
   since: number;
   /** Its answer was queued or recorded as missing. */
@@ -372,6 +394,7 @@ interface HeldContext {
   body: string;
   inboxId: number;
   replyKey: string;
+  replyNotes: string | null;
   done: (ok: boolean, err?: string) => void;
 }
 
@@ -503,9 +526,10 @@ class ChatActor {
     inboxId: number,
     done: (ok: boolean, err?: string) => void,
     replyKey: string | null = null,
+    replyNotes: string | null = null,
   ): void {
     if (replyKey) {
-      this.held.push({ sender, enqueuedAt, body, inboxId, replyKey, done });
+      this.held.push({ sender, enqueuedAt, body, inboxId, replyKey, replyNotes, done });
       this.releaseHeld();
       return;
     }
@@ -529,7 +553,14 @@ class ChatActor {
       this.e.log.info({ chatId: this.chatId, inbox: h.inboxId }, "chat: reply request already answered by its producer — typed as information");
       this.typeContext(h.sender, h.enqueuedAt, h.body, h.inboxId, h.done, TASK_NOTICED_NOTE, null);
     } else {
-      const req: ReplyRequest = { inboxId: h.inboxId, key: h.replyKey, sender: h.sender, since: this.now(), settled: false };
+      const req: ReplyRequest = {
+        inboxId: h.inboxId,
+        key: h.replyKey,
+        sender: h.sender,
+        notes: h.replyNotes,
+        since: this.now(),
+        settled: false,
+      };
       this.activeReply = req;
       this.typeContext(h.sender, h.enqueuedAt, h.body, h.inboxId, h.done, TASK_DIGEST_NOTE, req);
     }
@@ -611,7 +642,7 @@ class ChatActor {
     }
     return { scope, opts: {
       workspaceRoot: this.pool.workspaceRoot,
-      appendSystemPrompt: this.pool.appendSystemPrompt,
+      appendSystemPrompt: this.startText(),
       permissionMode: this.pool.permissionMode,
       disallowedTools: this.pool.disallowedTools,
       allowedTools: this.pool.allowedTools,
@@ -624,6 +655,20 @@ class ChatActor {
       sessionKind: "chat",
       env,
     } };
+  }
+
+  /** The system prompt a session of this chat starts with: the pool's,
+   *  then, for the operator's pool, the code-built action list (ADR-044
+   *  §2.2), read from the stores at each spawn or resume. Appended to the
+   *  system prompt rather than typed: it costs no turn, and a resumed
+   *  session gets the current list because the system prompt is given at
+   *  every launch. */
+  private startText(): string | undefined {
+    const base = this.pool.appendSystemPrompt;
+    if (!this.pool.operatorActions || !this.e.actions) return base;
+    const list = this.e.actions.list(null);
+    if (!list) return base;
+    return base ? `${base}\n\n${list}` : list;
   }
 
   /** Make `scope` this chat's only valid task scope (none when null): the
@@ -866,7 +911,7 @@ class ChatActor {
         this.e.log.info({ chatId: this.chatId, trigger: ev.trigger, turnOpen: this.open !== null }, "chat: session compacted");
         break;
       case "turn_end":
-        this.endTurn(ev.final_text, ev.pending_bg, s);
+        this.endTurn(ev.final_text, ev.pending_bg, s, ev.tool_failures ?? []);
         break;
       case "enqueued":
         break;
@@ -933,19 +978,51 @@ class ChatActor {
     }
   }
 
-  private endTurn(finalText: string | null, pendingBg: number, s: EngineSession): void {
+  private endTurn(finalText: string | null, pendingBg: number, s: EngineSession, toolFailures: string[] = []): void {
     const open = this.open;
     this.open = null;
     if (!open) return;
     this.lastActive = this.now();
     try {
-      this.finishTurn(open, finalText, pendingBg, s);
+      this.finishTurn(open, finalText, pendingBg, s, toolFailures);
     } finally {
       this.releaseHeld();
     }
   }
 
-  private finishTurn(open: OpenTurn, finalText: string | null, pendingBg: number, s: EngineSession): void {
+  /** ADR-044: `text` with the code-written notes below it — the tool
+   *  failures of the turn it does not mention, the action statements no
+   *  store confirms or that cannot be checked (`statements`; a digest's
+   *  statements restate the task's, which were checked when it ended), and
+   *  the notes a reply request carries. The result goes through the same
+   *  delivery path as the reply alone. */
+  private checked(
+    open: OpenTurn,
+    text: string,
+    toolFailures: readonly string[],
+    o: { statements: boolean; extra?: string | null },
+  ): string {
+    const check =
+      o.statements && this.e.actions
+        ? this.e.actions.check(text, open.startedAt, this.pool.operatorActions ? null : this.chatId)
+        : null;
+    const lines = noteLines(this.texts, unmentionedFailures(text, toolFailures), check);
+    for (const l of (o.extra ?? "").split("\n")) {
+      if (l.trim() && !lines.includes(l)) lines.push(l);
+    }
+    if (lines.length > 0) {
+      this.e.log.info({ chatId: this.chatId, turn: open.id.slice(0, 8), notes: lines.length }, "chat: reply checked — notes added");
+    }
+    return withNotes(text, lines);
+  }
+
+  private finishTurn(
+    open: OpenTurn,
+    finalText: string | null,
+    pendingBg: number,
+    s: EngineSession,
+    toolFailures: string[] = [],
+  ): void {
     if (open.abandoned) {
       // Reported and closed at the ceiling. Messages the turn read after that
       // still get its final text, so nothing typed later goes unanswered.
@@ -954,7 +1031,7 @@ class ChatActor {
       const late = open.refs.filter((r) => open_.has(r));
       if (late.length > 0 && finalText !== null && classifyInfraReply(finalText) === null) {
         const q = this.e.turns.getInbound(late[0]);
-        this.send(finalText, q?.quotedJson ?? null, "chat-reply");
+        this.send(this.checked(open, finalText, toolFailures, { statements: true }), q?.quotedJson ?? null, "chat-reply");
         this.answered(late);
       }
       return;
@@ -971,7 +1048,8 @@ class ChatActor {
         this.replyFailed(reply, why);
         return;
       }
-      const id = this.sendReply(reply, finalText!, null, reply.sender);
+      const text = this.checked(open, finalText!, toolFailures, { statements: false, extra: reply.notes });
+      const id = this.sendReply(reply, text, null, reply.sender);
       this.e.turns.endTurn(open.id, { status: "done", finalOutboundId: id, replyChars: finalText!.length });
       this.e.log.info({ chatId: this.chatId, turn: open.id.slice(0, 8), inbox: reply.inboxId, replyChars: finalText!.length }, "chat: task digest queued");
       return;
@@ -1017,9 +1095,10 @@ class ChatActor {
 
     // With a digest in it, the answer keeps the task-result source, so the
     // target policy's task-result checks apply to it.
+    const text = this.checked(open, finalText, toolFailures, { statements: true, extra: reply?.notes });
     const id = reply
-      ? this.sendReply(reply, finalText, quote?.quotedJson ?? null, reply.sender)
-      : this.send(finalText, quote?.quotedJson ?? null, "chat-reply");
+      ? this.sendReply(reply, text, quote?.quotedJson ?? null, reply.sender)
+      : this.send(text, quote?.quotedJson ?? null, "chat-reply");
     this.e.turns.endTurn(open.id, { status: "done", finalOutboundId: id, replyChars: finalText.length });
     this.answered(open.refs);
     this.e.log.info(
@@ -1297,7 +1376,11 @@ class ChatActor {
       }
       const s = await this.ensureSession(true);
       typed = true;
-      const reply = await s.ask(SUMMARY_PROMPT, {
+      // ADR-044 §2.1: the summary turn gets the code-built list of the
+      // actions recorded for this chat, so the summary does not have to
+      // reconstruct what was sent, scheduled or pushed.
+      const list = this.e.actions?.list(this.pool.operatorActions ? null : this.chatId) ?? null;
+      const reply = await s.ask(summaryPrompt(list), {
         maxWaitMs: step(COMPACTION_STEPS.summaryMs, "the summary turn"),
         quiescentMs: 5_000,
         awaitTurnComplete: true,
@@ -1414,7 +1497,7 @@ export class ChatEngine {
   injectContext(
     chatId: string,
     pool: string,
-    msg: { sender: string; enqueuedAt: string; body: string; replyKey?: string | null },
+    msg: { sender: string; enqueuedAt: string; body: string; replyKey?: string | null; replyNotes?: string | null },
     inboxId: number,
     done: (ok: boolean, err?: string) => void,
   ): void {
@@ -1422,7 +1505,15 @@ export class ChatEngine {
       done(false, `invalid sender ${JSON.stringify(msg.sender)}`);
       return;
     }
-    this.actor(chatId, pool).injectContext(msg.sender, msg.enqueuedAt, msg.body, inboxId, done, msg.replyKey ?? null);
+    this.actor(chatId, pool).injectContext(
+      msg.sender,
+      msg.enqueuedAt,
+      msg.body,
+      inboxId,
+      done,
+      msg.replyKey ?? null,
+      msg.replyNotes ?? null,
+    );
   }
 
   async tick(): Promise<void> {

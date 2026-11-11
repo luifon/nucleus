@@ -1106,6 +1106,23 @@ async fn deliver_skill_fire(
             "stripped pre-marker narration from skill-fire reply"
         );
     }
+    // ADR-044: after the post is cut (so nothing above the marker reaches
+    // a channel), code adds its notes: tool failures the post does not
+    // mention, statements about Nucleus's actions no store confirms. The
+    // session never writes these itself.
+    let reply = if is_silent_reply(&reply) {
+        reply
+    } else {
+        nucleus_core::checked_output::check_reply(
+            workspace_root,
+            &settings.checked_output,
+            &nucleus_core::checked_output::ListScope::Operator,
+            &reply,
+            &outcome.tool_failures,
+            outcome.turn_started,
+        )
+        .await
+    };
 
     // A sweep that found nothing is bookkeeping; a reply with content is
     // what the distiller should see.

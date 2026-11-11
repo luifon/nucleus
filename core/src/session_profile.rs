@@ -280,15 +280,20 @@ impl SessionProfile {
             .spawn()
             .await
             .with_context(|| format!("spawning one-shot session ({label})"))?;
+        let started = chrono::Utc::now();
         let raw = session.ask(message, ask).await;
         let session_id = session.session_id().to_string();
+        // ADR-044: read before close(), from the ask's own start (a daily
+        // session's transcript holds earlier fires too).
+        let turn_started = session.last_turn_started().unwrap_or(started);
+        let tool_failures = session.last_turn_tool_failures();
         // Capture before close(); the transcript persists after the tmux
         // window dies, so the caller can inspect how the session ended.
         let transcript_path = session.transcript_path().to_path_buf();
         let _ = session.close().await;
         let reply = raw.with_context(|| format!("one-shot ask() failed ({label})"))?;
         let ended_clean = transcript_ends_with_clean_reply_async(&transcript_path).await;
-        Ok(OneShotOutcome { reply, session_id, transcript_path, ended_clean })
+        Ok(OneShotOutcome { reply, session_id, transcript_path, ended_clean, turn_started, tool_failures })
     }
 }
 
@@ -304,6 +309,10 @@ pub struct OneShotOutcome {
     /// model's monologue under the operator's identity (a daily-report fire,
     /// 2026-05-25 and 2026-05-26).
     pub ended_clean: bool,
+    /// When the ask's turn started, and the tools whose failed calls in it
+    /// no later success answered (ADR-044 §1).
+    pub turn_started: chrono::DateTime<chrono::Utc>,
+    pub tool_failures: Vec<String>,
 }
 
 /// Pool profile for interactive conversational venues (Discord, dashboard

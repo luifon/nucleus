@@ -110,6 +110,7 @@ pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
             ("reply_status", "reply_status TEXT"),
             ("reply_outbound_id", "reply_outbound_id INTEGER"),
             ("reply_error", "reply_error TEXT"),
+            ("reply_notes", "reply_notes TEXT"),
         ],
     )
     .await?;
@@ -193,6 +194,11 @@ pub async fn enqueue_inbox(
 /// message instead queues it under the same `reply_key`, so the chat gets
 /// one of the two, never both under that key. `dedup_key` makes the request
 /// itself idempotent. Returns the inbox row id.
+///
+/// `reply_notes` (ADR-044) are code-written note lines the bot adds below
+/// the session's reply before it queues it (a task result's failure and
+/// statement notes); `None` for none.
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_reply_request(
     pool: &SqlitePool,
     chat: &str,
@@ -201,9 +207,18 @@ pub async fn enqueue_reply_request(
     source: &str,
     dedup_key: &str,
     reply_key: &str,
+    reply_notes: Option<&str>,
 ) -> Result<i64> {
     let mut conn = pool.acquire().await?;
-    inbox_insert(&mut conn, chat, sender, body, source, Some(dedup_key), Some(reply_key)).await
+    let id = inbox_insert(&mut conn, chat, sender, body, source, Some(dedup_key), Some(reply_key)).await?;
+    if let Some(n) = reply_notes.filter(|n| !n.trim().is_empty()) {
+        sqlx::query("UPDATE session_inbox SET reply_notes = ?2 WHERE id = ?1 AND reply_notes IS NULL")
+            .bind(id)
+            .bind(n)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(id)
 }
 
 /// What a producer reads of a reply request (ADR-033). The bot writes
@@ -719,7 +734,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
         let pool = open(dir.path()).await.unwrap();
-        let req = || enqueue_reply_request(&pool, "dm", "task:ab12cd34", "result", "task:ab12cd34", "k:context", "k:message");
+        let req = || enqueue_reply_request(&pool, "dm", "task:ab12cd34", "result", "task:ab12cd34", "k:context", "k:message", None);
         let first = req().await.unwrap();
         assert_eq!(req().await.unwrap(), first, "a retried request returns the same row");
         let m: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_inbox").fetch_one(&pool).await.unwrap();

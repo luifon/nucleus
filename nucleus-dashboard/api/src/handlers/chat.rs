@@ -30,6 +30,8 @@ pub struct ChatState {
     pub ask_options: AskOptions,
     /// Settings posture for the one-shot title generator.
     pub claude: ClaudeConfig,
+    /// ADR-044: the reply check's windows and note texts.
+    pub checked_output: nucleus_core::config::CheckedOutputConfig,
     pub persona_display_name: String,
     /// Turns and titles running for a chat after their request returned.
     pub background: Background,
@@ -419,10 +421,22 @@ async fn complete_turn(
         s.vault_path, message
     );
 
-    let ask_result = s
+    let mut ask_result = s
         .sessions
         .ask(&chat.id, &prompt, chat.claude_session_id.clone(), s.ask_options.clone())
         .await?;
+    // ADR-044: code adds its notes (tool failures the reply does not
+    // mention, action statements no store confirms) before the reply is
+    // stored and shown.
+    ask_result.reply = nucleus_core::checked_output::check_reply(
+        &s.workspace_root,
+        &s.checked_output,
+        &nucleus_core::checked_output::ListScope::Operator,
+        &ask_result.reply,
+        &ask_result.tool_failures,
+        ask_result.turn_started,
+    )
+    .await;
 
     let assistant_now = Utc::now().to_rfc3339();
     let _gate = s.commit_gate.write().await;

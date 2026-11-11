@@ -22,6 +22,7 @@ import {
   MAX_CONTEXT_CHARS,
   neutralizeMarkers,
   readNew,
+  summaryPrompt,
   type EngineSession,
   type TurnsConfig,
 } from "./chat_engine.js";
@@ -30,6 +31,7 @@ import { MAX_TYPED_INPUT_BYTES, SUMMARY_PROMPT, type SubmitResult } from "./clau
 import { lockBody, takeCompactionLock } from "./compaction_lock.js";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { InboundGate, sha256Hex, TurnStore } from "./turn_store.js";
+import type { ActionStores, CheckResult } from "./checked_output.js";
 
 type Script = (s: FakeSession, payload: string, marker: string) => void | Promise<void>;
 
@@ -61,12 +63,16 @@ class FakeSession implements EngineSession {
   say(text: string, stop: "end_turn" | "tool_use"): void {
     this.append({ type: "assistant", message: { id: `m${++this.msg}`, stop_reason: stop, content: [{ type: "text", text }] } });
   }
-  tool(id: string, bg = false, opts: { description?: string; refused?: boolean } = {}): void {
+  tool(id: string, bg = false, opts: { description?: string; refused?: boolean; name?: string } = {}): void {
     const input: Record<string, unknown> = { command: "x", run_in_background: bg };
     if (opts.description) input.description = opts.description;
     this.append({
       type: "assistant",
-      message: { id: `m${++this.msg}`, stop_reason: "tool_use", content: [{ type: "tool_use", id, name: "Bash", input }] },
+      message: {
+        id: `m${++this.msg}`,
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id, name: opts.name ?? "Bash", input }],
+      },
     });
     this.append({
       type: "user",
@@ -146,7 +152,12 @@ const CFG: TurnsConfig = {
   texts: { ...DEFAULT_TEXTS, ack: "ACK" },
 };
 
-function setup(script: Script, cfg: TurnsConfig = CFG, at?: { dir: string }) {
+function setup(
+  script: Script,
+  cfg: TurnsConfig = CFG,
+  at?: { dir: string },
+  extra: { actions?: ActionStores; operatorActions?: boolean } = {},
+) {
   const dir = at?.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), "nucleus-engine-"));
   const dbPath = path.join(dir, "whatsapp.db");
   const store = new ChatSessionStore(dbPath);
@@ -155,6 +166,7 @@ function setup(script: Script, cfg: TurnsConfig = CFG, at?: { dir: string }) {
   const sessions: FakeSession[] = [];
   const spawnEnv: Array<Record<string, string>> = [];
   const spawnResume: Array<string | undefined> = [];
+  const spawnPrompts: Array<string | undefined> = [];
   const flags = { failResume: false };
   const replyFailed: number[] = [];
   const engine = new ChatEngine(
@@ -170,6 +182,7 @@ function setup(script: Script, cfg: TurnsConfig = CFG, at?: { dir: string }) {
       spawn: async (opts) => {
         spawnEnv.push(opts.env ?? {});
         spawnResume.push(opts.resumeSessionId);
+        spawnPrompts.push(opts.appendSystemPrompt);
         if (flags.failResume && opts.resumeSessionId) throw new Error("resume failed");
         const s = new FakeSession(dir, script, opts.resumeSessionId);
         sessions.push(s);
@@ -178,9 +191,18 @@ function setup(script: Script, cfg: TurnsConfig = CFG, at?: { dir: string }) {
       transcriptPath: (_root, id) => path.join(dir, `${id}.jsonl`),
       apiRetryDelayMs: 50,
       compactionPollMs: 25,
+      actions: extra.actions,
     },
     {
-      dm: { name: "dm", workspaceRoot: dir, tmuxSession: "nucleus-test-dm", idleTimeoutMs: 60_000, taskScope: true },
+      dm: {
+        name: "dm",
+        workspaceRoot: dir,
+        tmuxSession: "nucleus-test-dm",
+        idleTimeoutMs: 60_000,
+        taskScope: true,
+        appendSystemPrompt: "PERSONA",
+        operatorActions: extra.operatorActions,
+      },
     },
   );
   const sent = () =>
@@ -193,7 +215,22 @@ function setup(script: Script, cfg: TurnsConfig = CFG, at?: { dir: string }) {
       await new Promise((r) => setTimeout(r, 25));
     }
   };
-  return { engine, turns, store, sessions, sent, until, dir, dbPath, spawnEnv, spawnResume, outbound, flags, replyFailed };
+  return {
+    engine,
+    turns,
+    store,
+    sessions,
+    sent,
+    until,
+    dir,
+    dbPath,
+    spawnEnv,
+    spawnResume,
+    spawnPrompts,
+    outbound,
+    flags,
+    replyFailed,
+  };
 }
 
 const CHAT = "5511999999999@s.whatsapp.net";
@@ -411,11 +448,16 @@ function keyed(dbPath: string, key = DIGEST_KEY): { id: number; body: string; so
   return r;
 }
 
-const injectDigest = (t: ReturnType<typeof setup>, inbox: number, onDone: (ok: boolean) => void = () => {}) =>
+const injectDigest = (
+  t: ReturnType<typeof setup>,
+  inbox: number,
+  onDone: (ok: boolean) => void = () => {},
+  replyNotes: string | null = null,
+) =>
   t.engine.injectContext(
     CHAT,
     "dm",
-    { sender: "task:ab12cd34", enqueuedAt: "2026-11-08T12:00:00Z", body: "result", replyKey: DIGEST_KEY },
+    { sender: "task:ab12cd34", enqueuedAt: "2026-11-08T12:00:00Z", body: "result", replyKey: DIGEST_KEY, replyNotes },
     inbox,
     onDone,
   );
@@ -1484,4 +1526,149 @@ test("the compaction lock holds pid and start time and is removed only by its ow
   fs.writeFileSync(mine.path, lockBody(1, 1));
   mine.release();
   assert.equal(fs.readFileSync(mine.path, "utf8"), lockBody(1, 1));
+});
+
+// ── ADR-044: checked session output ──
+
+/** A fake of the stores of Nucleus's actions: `check` answers with
+ *  `result`, `list` with a fixed list; both record their calls. */
+function fakeActions(result: CheckResult = { findings: [] }, list = "[nucleus: actions recorded]\n- 2026-11-11 09:00 · WhatsApp message · outbound #7") {
+  const checks: Array<{ reply: string; turnStartedMs: number; chat: string | null }> = [];
+  const lists: Array<string | null> = [];
+  const stores: ActionStores = {
+    check(reply, turnStartedMs, chat) {
+      checks.push({ reply, turnStartedMs, chat });
+      return result;
+    },
+    list(chat) {
+      lists.push(chat);
+      return list;
+    },
+  };
+  return { stores, checks, lists, list };
+}
+
+/** A turn that calls one tool (failing or not) and ends with `reply`. */
+const toolTurn = (reply: string, failed: boolean, name = "WebFetch"): Script => (s, payload) => {
+  if (payload === "/compact") return s.compacted();
+  s.prompt(payload);
+  s.tool("tf1", false, { refused: failed, name });
+  s.say(reply, "end_turn");
+  s.end();
+};
+
+const replyBody = (t: ReturnType<typeof setup>) => t.sent().find((m) => m.source === "chat-reply")?.body;
+
+test("a tool failure the reply does not mention adds a note below the reply", async () => {
+  const t = setup(toolTurn("Here is the summary of the page.", true));
+  t.engine.receive(msg("summarize the page", "F1"));
+  await t.until(() => replyBody(t) !== undefined);
+  assert.equal(replyBody(t), "Here is the summary of the page.\n\n⚠️ A step failed: WebFetch");
+});
+
+test("a reply that mentions the failure gets no note", async () => {
+  const t = setup(toolTurn("The page could not be fetched; here is what I know.", true));
+  t.engine.receive(msg("summarize the page", "F2"));
+  await t.until(() => replyBody(t) !== undefined);
+  assert.equal(replyBody(t), "The page could not be fetched; here is what I know.");
+});
+
+test("a turn without a tool failure sends the reply unchanged", async () => {
+  const t = setup(toolTurn("Here is the summary of the page.", false));
+  t.engine.receive(msg("summarize the page", "F3"));
+  await t.until(() => replyBody(t) !== undefined);
+  assert.equal(replyBody(t), "Here is the summary of the page.");
+});
+
+test("action statements the stores do not confirm get notes; the DM is checked in the operator's scope", async () => {
+  const a = fakeActions({
+    findings: [
+      { kind: "whatsapp_message", verdict: "confirmed" },
+      { kind: "reminder_scheduled", reference: "12", verdict: "not_found" },
+      { kind: "discord_message", verdict: "not_checkable" },
+    ],
+  });
+  const t = setup(toolTurn("Scheduled #12, sent it, posted on Discord.", false), CFG, undefined, {
+    actions: a.stores,
+    operatorActions: true,
+  });
+  const before = Date.now();
+  t.engine.receive(msg("do it", "S1"));
+  await t.until(() => replyBody(t) !== undefined);
+  assert.equal(
+    replyBody(t),
+    "Scheduled #12, sent it, posted on Discord.\n\n⚠️ Not found in the records: a reminder scheduled (#12)\nℹ️ Not checkable: a Discord message sent",
+  );
+  assert.equal(a.checks.length, 1);
+  assert.equal(a.checks[0].chat, null, "the operator's DM is checked against every action");
+  assert.equal(a.checks[0].reply, "Scheduled #12, sent it, posted on Discord.");
+  assert.ok(a.checks[0].turnStartedMs >= before - 1000, "matched from the turn's start");
+});
+
+test("a statement check that cannot run adds its note; the reply is still sent", async () => {
+  const a = fakeActions({ error: "a store could not be read" });
+  const t = setup(toolTurn("I sent it.", false), CFG, undefined, { actions: a.stores, operatorActions: true });
+  t.engine.receive(msg("send it", "S2"));
+  await t.until(() => replyBody(t) !== undefined);
+  assert.equal(
+    replyBody(t),
+    "I sent it.\n\n⚠️ The statements about actions in this reply were not checked: a store could not be read",
+  );
+});
+
+test("a chat outside the operator's pool is checked against its own messages only", async () => {
+  const a = fakeActions();
+  const t = setup(toolTurn("Sent.", false), CFG, undefined, { actions: a.stores, operatorActions: false });
+  t.engine.receive(msg("send it", "S3"));
+  await t.until(() => replyBody(t) !== undefined);
+  assert.equal(a.checks[0].chat, CHAT);
+  assert.equal(t.spawnPrompts[0], "PERSONA", "no action list at start outside the operator's pool");
+});
+
+test("the DM session starts with the action list, when spawned and when resumed", async () => {
+  const a = fakeActions();
+  const t = setup(answering, CFG, undefined, { actions: a.stores, operatorActions: true });
+  t.engine.receive(msg("hi", "L1"));
+  await t.until(() => t.sent().some((m) => m.source === "chat-reply"));
+  assert.equal(t.spawnPrompts[0], `PERSONA\n\n${a.list}`);
+  await t.engine.shutdown();
+  // A new process resumes the stored session; its start text is built again.
+  const t2 = setup(answering, CFG, { dir: t.dir }, { actions: a.stores, operatorActions: true });
+  t2.engine.receive(msg("again", "L2"));
+  await t2.until(() => t2.sent().filter((m) => m.source === "chat-reply").length === 2);
+  assert.equal(t2.spawnResume[0], t.store.lookup(CHAT));
+  assert.equal(t2.spawnPrompts[0], `PERSONA\n\n${a.list}`);
+  assert.deepEqual(a.lists, [null, null], "the operator's list, read at each start");
+});
+
+test("the daily compaction's summary turn gets the action list", async () => {
+  const a = fakeActions();
+  const t = setup(answering, CFG, undefined, { actions: a.stores, operatorActions: true });
+  t.engine.receive(msg("hi", "C1"));
+  await t.until(() => t.sent().some((m) => m.source === "chat-reply"));
+  t.sessions[0].turns(12);
+  await t.until(() => turnRows(t.dbPath) === 13);
+  const r = await t.engine.compactAll(() => {}, 60_000);
+  assert.equal(r.compacted, 1);
+  assert.deepEqual(t.sessions[0].asked, [`${SUMMARY_PROMPT}\n\n${a.list}`]);
+  assert.equal(summaryPrompt(null), SUMMARY_PROMPT);
+});
+
+test("a task digest gets the task's notes below it and is not statement-checked again", async () => {
+  const a = fakeActions({ findings: [{ kind: "task_started", verdict: "not_found" }] });
+  const t = setup(
+    async (s, payload) => {
+      s.prompt(payload);
+      s.say("Report done; I started the follow-up task.", "end_turn");
+      s.end();
+    },
+    CFG,
+    undefined,
+    { actions: a.stores, operatorActions: true },
+  );
+  const inbox = replyRequest(t.dbPath);
+  injectDigest(t, inbox, () => {}, "⚠️ A step failed: Bash");
+  await t.until(() => keyed(t.dbPath) !== undefined);
+  assert.equal(keyed(t.dbPath)!.body, "Report done; I started the follow-up task.\n\n⚠️ A step failed: Bash");
+  assert.equal(a.checks.length, 0, "the task's statements were checked when the task ended");
 });
