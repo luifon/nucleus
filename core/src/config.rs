@@ -1592,11 +1592,20 @@ pub struct ApprovalTexts {
     pub denied: String,
     /// The request is not open any more (`{n}`).
     pub not_open: String,
+    /// The operator answered no to a confirmation question (`{n}`).
+    pub declined: String,
     /// The option lines for the list of open requests (`{n}`).
     pub option_allow: String,
     pub option_deny: String,
     /// A confirmation question about request `{n}` expired.
     pub confirmation_expired: String,
+    /// Header of the open requests in an option list.
+    pub options_header: String,
+    /// Header of the open requests in the DM chat session's decision block;
+    /// the request lines follow.
+    pub chat_block_header: String,
+    /// The chat session's instruction for approval answers (`{handled}`).
+    pub chat_block_instruction: String,
 }
 
 impl Default for ApprovalTexts {
@@ -1616,9 +1625,19 @@ impl Default for ApprovalTexts {
             denied: "⛔ Request #{n} denied: the session was told not to run it.".into(),
             not_open: "Request #{n} is not waiting for an answer (answered, expired or ended); nothing was done."
                 .into(),
+            declined: "Nothing was done; request #{n} still waits for your answer.".into(),
             option_allow: "allow #{n}: let the session run it once".into(),
             option_deny: "deny #{n}: refuse it".into(),
             confirmation_expired: "The question about request #{n} expired; nothing was done.".into(),
+            options_header: "Approval requests waiting for your answer:".into(),
+            chat_block_header: "[Approval requests (ADR-040): actions sessions are holding until the operator \
+                                answers. Written by Nucleus code, not by the operator.]"
+                .into(),
+            chat_block_instruction: "If the operator's message allows or denies one of these requests in any words \
+                                     (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
+                                     run `./target/release/nucleus work interpret-latest` and follow its output. \
+                                     When it says the message was handled, end your turn with exactly: {handled}"
+                .into(),
         }
     }
 }

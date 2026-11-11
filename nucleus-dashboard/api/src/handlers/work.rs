@@ -58,6 +58,9 @@ pub struct WorkState {
     /// Reads text typed on an item page while the item waits for the
     /// operator (`decide::SessionInterpreter` in production).
     pub interpreter: Arc<dyn Interpreter>,
+    /// `[approvals]`: the work context carries it (ADR-040 answers share
+    /// the interpreter path); the dashboard's item pages never use it.
+    pub approvals: nucleus_core::config::ApprovalsConfig,
 }
 
 pub fn router(state: Arc<WorkState>) -> Router {
@@ -195,6 +198,8 @@ impl From<DashboardOutcome> for WorkReplyResult {
             Outcome::Unclear { answer } => ("unclear", None, false, Some(answer)),
             Outcome::Declined { answer } => ("declined", None, false, Some(answer)),
             Outcome::Refused { answer } => ("refused", None, false, Some(answer)),
+            // Dashboard item pages never read approval answers.
+            Outcome::Approval { answer, .. } => ("refused", None, false, Some(answer)),
         };
         WorkReplyResult { item: o.item, outcome: outcome.into(), decision, reaches_agent, note }
     }
@@ -332,6 +337,7 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         viewer: tokio::sync::OnceCell::new(),
         interpreter: s.interpreter.clone(),
         public_url: s.public_url.clone(),
+        approvals: s.approvals.clone(),
     })
 }
 
@@ -520,6 +526,7 @@ mod tests {
             tasks: Default::default(),
             public_url: None,
             interpreter: Arc::new(Rules::default()),
+            approvals: Default::default(),
         })
     }
 
@@ -583,7 +590,14 @@ mod tests {
     fn enabled_state_with(dir: &std::path::Path, interpreter: Arc<dyn Interpreter>) -> Arc<WorkState> {
         let mut work = nucleus_core::config::WorkConfig { enabled: true, ..Default::default() };
         work.github.gh_bin = "sh".into();
-        Arc::new(WorkState { workspace_root: dir.to_path_buf(), work, tasks: Default::default(), public_url: None, interpreter })
+        Arc::new(WorkState {
+            workspace_root: dir.to_path_buf(),
+            work,
+            tasks: Default::default(),
+            public_url: None,
+            interpreter,
+            approvals: Default::default(),
+        })
     }
 
     /// An operator-accepted event (`nucleus events emit --accept`, no

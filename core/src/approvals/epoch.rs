@@ -50,6 +50,11 @@ fn fresh() -> Result<Epoch> {
     Ok(Epoch { token: super::random_hex(32)?, started_at: crate::timestamp::now() })
 }
 
+/// The current epoch when the marker exists; never creates it.
+pub fn existing(workspace_root: &Path) -> Option<Epoch> {
+    parse(&std::fs::read_to_string(path(workspace_root)).ok()?)
+}
+
 /// The current epoch; creates it when the file does not exist yet.
 pub fn current(workspace_root: &Path) -> Result<Epoch> {
     let p = path(workspace_root);
