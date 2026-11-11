@@ -31,6 +31,7 @@ Services (run by launchd):
   backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore)
   news-fetcher          feed pull + profile ranking → widget feed
   dashboard             web dashboard + API
+  node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -174,6 +175,7 @@ async fn main() -> Result<()> {
         }
         "engineers" => nucleus_core::cmd::engineers::run(sub).await,
         "agents" => nucleus_core::cmd::agents::run(sub).await,
+        "node" => nucleus_core::cmd::node::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

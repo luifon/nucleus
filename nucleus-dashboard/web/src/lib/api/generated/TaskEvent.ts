@@ -8,6 +8,7 @@ export type TaskEvent = { id: number, task_id: string, at: string,
  * created | queued_for_slot | started | progress | background |
  * runtime_guard | done | failed | cancelled | interrupted |
  * delivery_queued | digest_requested | digest_queued | digest_missing |
- * delivered | delivery_failed | delivery_given_up | delivery_noted
+ * delivered | delivery_failed | delivery_given_up | delivery_noted |
+ * placed | placement
  */
 kind: string, message: string, };

@@ -1,7 +1,8 @@
 # ADR-047 — Multi-machine Nucleus: nodes, placement and vault sync
 
 Date: 2026-11-11
-Status: proposed (stage 1 done 2026-11-11)
+Status: proposed (stage 1 done 2026-11-11; stage 2 node daemon built 2026-11-11 behind
+`[nodes] enabled`, off by default — see [[ADR-047-implementation-notes]])
 
 **Relates to:**
 - [[ADR-011]] — the tailnet perimeter. Nodes talk only over the tailnet. The
@@ -55,7 +56,12 @@ tailnet.
 - It reports its capabilities: OS, CPU and RAM, toolchains, repos, logins,
   Mac-only apps. It reports its health.
 - Callers are checked with Tailscale's identity lookup plus a signed
-  request.
+  request. The identity is the full node name with its login or tag, never a
+  self-reported short name. The control plane's signing key is held by a
+  signer broker that runs as its own OS user and signs a session request
+  only for that task's own worker process; sessions of the operator's user
+  cannot read it. The broker trusts the task ledger, which that user can
+  write: like ADR-033's checks, this is not isolation.
 
 Orca stays only for coordinating build workers. It is not Nucleus's
 transport, for three reasons: its CLI changes between releases, it needs
@@ -74,6 +80,13 @@ Defaults:
 | Homelab | All work-pipeline tasks (the `/work` page: eval, refinement, implementation), builds, `cargo test`, heavy project work. A project joins the pipeline when the operator labels its issues with the configured label (ADR-036). |
 | Mac | Apple Mail, EventKit, the notch widget, browser logins (until their collections are shared to the homelab, ADR-045), interactive sessions. |
 | Either | Everything else, on the node with more free capacity. |
+
+A task that states no requirement and no pin runs on the control plane; a
+task leaves it only when it opts in with a pin or a requirement of its own.
+Work bound to the control plane's databases, the vault or the Mac declares
+it (`needs:db`, `needs:vault`, `needs:mac`, a Mac-only app), and every task a
+chat session starts declares the databases and the vault (stage-2 review,
+2026-11-11).
 
 ### 3. Per-machine pins
 

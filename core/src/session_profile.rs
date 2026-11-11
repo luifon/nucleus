@@ -215,6 +215,12 @@ impl SessionProfile {
         self
     }
 
+    /// Read-only view of the resolved spawn options (posture comparisons,
+    /// ADR-047 review L5). Spawning still goes through [`Self::spawn`].
+    pub fn spawn_options(&self) -> &SpawnOptions {
+        &self.spawn
+    }
+
     /// The options a profile resolved to. Test-only: production call sites
     /// go through [`Self::spawn`] / [`Self::run_one_shot`] so the daily-session
     /// wiring can't be skipped.

@@ -1902,6 +1902,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
+ "base64",
  "brush-parser",
  "chrono",
  "chrono-tz",
@@ -1917,6 +1919,7 @@ dependencies = [
  "memchr",
  "regex",
  "reqwest",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

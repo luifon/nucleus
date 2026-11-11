@@ -616,6 +616,45 @@ mod tests {
         assert_eq!(session_id_from_args(&args(&["--resume"])), None);
     }
 
+    /// Linux (ADR-047 nodes): the `/proc` reader sees the start environment
+    /// of an ancestor, so a process below a marked worker is that worker's,
+    /// whatever its own environment says.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_reader_finds_the_marked_ancestor() {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "env -u NUCLEUS_SESSION -u NUCLEUS_TASK_WORKER sleep 30 & echo $!; wait"])
+            .env(ENV_SESSION, SESSION_WORKER)
+            .env(crate::caller::ENV_TASK_WORKER, "feedface")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let sleep_pid: i32 = line.trim().parse().unwrap();
+        // `$!` is known before the background job has exec'd sleep.
+        for _ in 0..200 {
+            if std::fs::read_to_string(format!("/proc/{sleep_pid}/comm")).is_ok_and(|c| c.trim() == "sleep") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // `env -u` execs sleep with the marker removed from its own environment.
+        let own = node_of(sleep_pid, sys::args(sleep_pid));
+        assert!(own.env.as_ref().is_some_and(|e| !e.contains_key(ENV_SESSION)), "{own:?}");
+        let got = classify(&snapshot_of(sleep_pid));
+        unsafe { libc::kill(sleep_pid, libc::SIGKILL) };
+        let _ = child.wait();
+        match got {
+            Origin::Nucleus(n) => {
+                assert_eq!(n.kind, SESSION_WORKER);
+                assert_eq!(n.worker.as_deref(), Some("feedface"));
+            }
+            other => panic!("expected the marked sh ancestor, got {other:?}"),
+        }
+    }
+
     /// The live snapshot of the test process: its chain ends at the root,
     /// and whatever runs the tests (a terminal, an operator session, CI) is
     /// never a Nucleus session unless the test runs inside one.

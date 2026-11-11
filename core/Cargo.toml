@@ -47,3 +47,7 @@ brush-parser = "0.4"
 hmac = "0.12"
 sha1 = "0.10"
 data-encoding = "2"
+# ADR-047 node daemon: the HTTP server, Ed25519 request signatures.
+axum = { workspace = true }
+ring = "0.17"
+base64 = "0.22"

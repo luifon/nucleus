@@ -10,6 +10,7 @@ pub mod agents;
 mod agents_more;
 pub mod engineers;
 pub mod events;
+pub mod node;
 pub mod work;
 pub mod session_search;
 pub mod session_send;

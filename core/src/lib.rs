@@ -39,6 +39,7 @@ pub mod work;
 pub mod memory;
 pub mod migrate;
 pub mod needs_you;
+pub mod node;
 pub mod ntfy;
 pub mod proc_tree;
 pub mod runlog;
