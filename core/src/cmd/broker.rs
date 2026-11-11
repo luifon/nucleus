@@ -2,6 +2,7 @@
 //!
 //!   nucleus broker serve --allowlist <file> [--socket <path>]   (as the broker's OS user)
 //!   nucleus broker status | lock                                 (operator terminal)
+//!   nucleus broker alert-check                                   (reminders tick)
 //!   /usr/local/libexec/nucleus/nucleus broker unlock             (operator's own OS user)
 //!   nucleus broker login <reference> [--storage-state <file>]
 //!
@@ -64,6 +65,10 @@ enum Cmd {
     },
     /// Forget the unlocked account.
     Lock,
+    /// Check whether the broker is locked with a waiting consumer and, once
+    /// per locked period, record the "what needs you" item and queue the
+    /// WhatsApp alert (the reminders tick runs this every minute).
+    AlertCheck,
     /// Log in for a reference and merge the storage state into the shared
     /// file the session browsers load (ADR-022).
     Login {
@@ -116,6 +121,19 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("unlocked");
             Ok(())
         }
+        Cmd::AlertCheck => {
+            let root = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
+            match broker::alert::check(&root, &cli.socket).await? {
+                None => println!("no broker socket at {}", cli.socket.display()),
+                Some(c) => println!(
+                    "{}{}{} closed",
+                    c.opened.map(|n| format!("item #{n} opened; ")).unwrap_or_default(),
+                    c.alerted.map(|n| format!("alert queued (outbound #{n}); ")).unwrap_or_default(),
+                    c.closed
+                ),
+            }
+            Ok(())
+        }
         Cmd::Lock => {
             let r = broker::client::request(&cli.socket, &OutRequest::Lock).await?;
             if !r.ok {
@@ -126,6 +144,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Login { reference, storage_state } => {
             let r = broker::client::request(&cli.socket, &OutRequest::Login { reference: &reference }).await?;
+            if r.error.as_deref() == Some("locked") {
+                // ADR-045 §4: the wait becomes a "what needs you" item and
+                // one WhatsApp alert per locked period.
+                let root = crate::config::Settings::load().and_then(|s| s.workspace_root());
+                if let Err(e) = async { broker::alert::check(&root?, &cli.socket).await }.await {
+                    tracing::warn!(target: "nucleus::broker", "locked-broker alert: {e:#}");
+                }
+            }
             let (Some(state), Some(origins)) = (r.storage_state.clone(), r.origins.clone()) else {
                 bail!("{}", refusal(&r));
             };

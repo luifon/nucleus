@@ -41,6 +41,7 @@
 //!
 //! The OS user setup is in `docs/ADR-045-implementation-notes.md`.
 
+pub mod alert;
 pub mod allowlist;
 pub mod browser;
 pub mod client;

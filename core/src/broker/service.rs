@@ -39,6 +39,10 @@ struct Inner {
     /// The unlocked account. `None`: locked. Held only in memory.
     unlocked: Option<Arc<dyn UnlockedStore>>,
     refused_while_locked: u64,
+    /// The current locked period (new at start and at each lock) and the
+    /// secret requests refused in it.
+    episode: String,
+    waiting: u64,
     /// Failed unlocks since the last block (or success).
     failed_in_row: u32,
     /// Failed unlocks since start.
@@ -91,7 +95,8 @@ pub fn redact_for_log(text: &str) -> String {
 impl Broker {
     /// A broker that starts locked.
     pub fn new(store: Arc<dyn SecretStore>, browser: Arc<dyn LoginBrowser>, allowlist: Allowlist, exe_owners: Vec<u32>) -> Self {
-        Self { store, browser, allowlist, exe_owners, inner: Mutex::new(Inner::default()) }
+        let inner = Inner { episode: uuid::Uuid::new_v4().to_string(), ..Inner::default() };
+        Self { store, browser, allowlist, exe_owners, inner: Mutex::new(inner) }
     }
 
     /// Handle one request. Every outcome is written to the audit log
@@ -154,6 +159,8 @@ impl Broker {
                 refused_while_locked: inner.refused_while_locked,
                 failed_unlocks: inner.failed_unlocks,
                 unlock_blocked_secs: blocked,
+                locked_episode: inner.unlocked.is_none().then(|| inner.episode.clone()),
+                waiting: if inner.unlocked.is_none() { inner.waiting } else { 0 },
             }),
             ..Response::ok()
         }
@@ -211,7 +218,11 @@ impl Broker {
 
     async fn lock(&self, caller: &Caller) -> Result<Response, Refusal> {
         self.operator_only(caller)?;
-        self.inner.lock().await.unlocked = None;
+        let mut inner = self.inner.lock().await;
+        if inner.unlocked.take().is_some() {
+            inner.episode = uuid::Uuid::new_v4().to_string();
+            inner.waiting = 0;
+        }
         Ok(Response::ok())
     }
 
@@ -223,6 +234,7 @@ impl Broker {
                 Some(u) => u.clone(),
                 None => {
                     inner.refused_while_locked += 1;
+                    inner.waiting += 1;
                     return Err(Refusal::Locked);
                 }
             }
