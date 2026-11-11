@@ -240,17 +240,24 @@ name = "backup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "axum",
  "chrono",
  "chrono-tz",
  "clap",
+ "hmac",
+ "libc",
  "nucleus-core",
  "reminders",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
 ]
 

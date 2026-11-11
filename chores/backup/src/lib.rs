@@ -28,6 +28,7 @@
 //! `backup.last_run` holds the last run's result as JSON.
 
 pub mod guard;
+pub mod offsite;
 pub mod plan;
 pub mod restic;
 pub mod sqlite;
@@ -95,6 +96,11 @@ enum Cmd {
         #[arg(long)]
         read_data_subset: Option<String>,
     },
+    /// The off-site copy of the homelab's repositories (ADR-039 amendment).
+    Offsite {
+        #[command(subcommand)]
+        cmd: OffsiteCmd,
+    },
     /// Restore a snapshot into an empty directory. SQLite databases are moved
     /// from the staging copy back to their original place under that directory.
     Restore {
@@ -110,8 +116,29 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum OffsiteCmd {
+    /// The homelab job (systemd timer, as the broker's registered consumer):
+    /// copy each repository to the bucket and write the status file.
+    Run {
+        /// The job's configuration (owned by root or the consumer user).
+        #[arg(long, default_value = offsite::DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+    /// Read the status file and update the "what needs you" items and
+    /// alerts (the scheduled `backup run` does this on every wake).
+    Report,
+    /// Print the status file.
+    Status,
+}
+
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    // The homelab job reads only its own protected configuration, never the
+    // workspace's settings.
+    if let Cmd::Offsite { cmd: OffsiteCmd::Run { config } } = &cli.cmd {
+        return offsite::run_job(config).await;
+    }
     let settings = Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let cfg = settings.backup.clone();
@@ -119,12 +146,48 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     if let Cmd::Status = cli.cmd {
         return print_status(&ws).await;
     }
+    if let Cmd::Offsite { cmd } = &cli.cmd {
+        let setting = cfg.offsite_status.as_deref().context("[backup] offsite_status is not set")?;
+        let loc = offsite::status_location(setting, cfg.repository.as_deref())?;
+        return match cmd {
+            OffsiteCmd::Report => {
+                let alerts = Alerts { enabled: cfg.notify, target: reminders::operator_whatsapp_dm() };
+                let n = offsite::report(&ws, &loc, &cfg, &alerts, Utc::now()).await?;
+                for i in nucleus_core::backup_offsite::open_items(&ws).await? {
+                    println!("open: #{} {:?} since {}", i.id, i.problem, i.since);
+                }
+                println!("{n} alert(s) queued");
+                Ok(())
+            }
+            OffsiteCmd::Status => {
+                match offsite::read_status_text(&loc, cfg.ssh_connect_timeout_secs).await? {
+                    Some(t) => print!("{t}"),
+                    None => println!("no status file yet"),
+                }
+                Ok(())
+            }
+            OffsiteCmd::Run { .. } => unreachable!(),
+        };
+    }
     let ctx = expand_context(&settings, &ws)?;
     if let Cmd::Plan = cli.cmd {
         return print_plan(&cfg, &ctx);
     }
 
     if let Cmd::Run { scheduled: true, .. } = cli.cmd {
+        // The off-site report runs on every wake, whatever this machine's
+        // own backup does; its failure never stops the backup.
+        if let Some(setting) = cfg.offsite_status.as_deref() {
+            let alerts = Alerts { enabled: cfg.notify, target: reminders::operator_whatsapp_dm() };
+            let res = async {
+                let loc = offsite::status_location(setting, cfg.repository.as_deref())?;
+                offsite::report(&ws, &loc, &cfg, &alerts, Utc::now()).await
+            }
+            .await;
+            if let Err(e) = res {
+                tracing::warn!("backup: off-site report: {e:#}");
+            }
+        }
         if cfg.repository.is_none() && cfg.hdd_uuid.is_none() {
             // A clone without a homelab: the job is installed with the
             // others and does nothing. One of the two set is a
@@ -174,7 +237,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             exit_code(code)
         }
         Cmd::Restore { to, snapshot, paths } => restore(&job, &to, &snapshot, &paths).await,
-        Cmd::Status | Cmd::Plan => unreachable!(),
+        Cmd::Status | Cmd::Plan | Cmd::Offsite { .. } => unreachable!(),
     }
 }
 
@@ -645,11 +708,11 @@ struct Schedule {
     alerts: Alerts,
 }
 
-struct Alerts {
+pub struct Alerts {
     /// `[backup] notify`.
-    enabled: bool,
+    pub enabled: bool,
     /// The operator's WhatsApp DM (first `WHATSAPP_ALLOWED_DM_JIDS` entry).
-    target: Option<String>,
+    pub target: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -745,18 +808,22 @@ async fn finish_scheduled(
     bail!("backup failed: {}", report.reason())
 }
 
-async fn notify(ws: &Path, alerts: &Alerts, source: &str, text: &str) -> Result<()> {
+/// Queue one alert to the operator's DM, once per `source`. True when it
+/// was queued now.
+async fn notify(ws: &Path, alerts: &Alerts, source: &str, text: &str) -> Result<bool> {
     if !alerts.enabled {
-        return Ok(());
+        return Ok(false);
     }
     let Some(target) = &alerts.target else {
         tracing::warn!("backup: WHATSAPP_ALLOWED_DM_JIDS is empty; alert not sent");
-        return Ok(());
+        return Ok(false);
     };
     let pool = nucleus_core::whatsapp_queue::open(ws).await?;
-    let queued = reminders::store::enqueue_whatsapp_once(&pool, target, text, source).await?;
+    let queued = reminders::store::enqueue_whatsapp_once(&pool, target, text, source).await;
+    pool.close().await;
+    let queued = queued?;
     tracing::info!(source, queued = queued.is_some(), "backup: alert");
-    Ok(())
+    Ok(queued.is_some())
 }
 
 async fn print_status(ws: &Path) -> Result<()> {

@@ -193,7 +193,7 @@ homelab: `restic -r <path> --password-file <root-only file> restore latest
   signed `nucleus` binary, which holds the Full Disk Access grant (ADR-030).
 - The homelab's HDD holds both the homelab's repository and this one. A
   failure of that disk loses the backups, not the Mac's data. A second,
-  off-site copy is not part of this decision.
+  off-site copy is not part of this decision; the amendment below adds it.
 
 ## Rejected
 
@@ -213,9 +213,12 @@ homelab: `restic -r <path> --password-file <root-only file> restore latest
 
 ## Amendment: off-site copy (2026-11-11)
 
-**Status:** proposed. Decided by the operator; not set up.
+**Status:** accepted (2026-11-11). Built; see
+[ADR-039-implementation-notes.md](ADR-039-implementation-notes.md).
 
-**Relates to:** [[ADR-045]] (the storage key is kept in the secret store),
+**Relates to:** [[ADR-045]] (the storage key is kept in the secret store
+and reaches the job only through the broker's value verb), [[ADR-046]] (a
+failed or overdue off-site copy is listed in the "what needs you" view),
 [[ADR-047]] (stage 3 moves the control plane to the homelab).
 
 ### Context
@@ -227,54 +230,134 @@ that limit and leaves the off-site copy out of the original decision. The
 limit matters more once the control plane moves to the homelab (ADR-047,
 stage 3), because the homelab then holds the live data as well.
 
+A mirror of the backup disk was considered first. The operator will not add
+a second disk soon, so the off-site copy is the only second copy of the
+repositories.
+
 ### Decision
 
-1. **Mirroring on the 8 TB HDD.** The backup disk is mirrored, so the
-   failure of one disk does not lose the repositories. To be set up soon.
-2. **An off-site copy of the internal backups** at an off-site object
-   storage provider, within that provider's free tier (10 GB).
+1. **One off-site copy, no mirror disk.** Every restic repository on the
+   homelab's backup disk (the homelab's own repository and this ADR's
+   repository) is copied to one private bucket at an off-site object storage
+   provider, within that provider's free tier (10 GB). This is the only
+   second copy: after a failure of the homelab's backup disk, a restore
+   downloads from the bucket.
+2. **`restic copy`, nightly, on the homelab.** `nucleus backup offsite run`
+   runs from a systemd timer on the homelab. For each repository listed in
+   its configuration file it runs `restic copy` into its own repository
+   under the bucket (a path prefix per source repository), creating it the
+   first time with the source's chunker parameters. The sources are read
+   without a lock (`--no-lock`), so the job never writes into a source
+   repository and cannot block the backup that writes it; the timer runs
+   outside the ADR-039 backup's window. After a successful copy the
+   off-site repository applies its own age-based retention (`forget
+   --keep-daily/weekly/monthly --prune`, by default the ADR-039 policy
+   above) and does not grow without limit. It never mirrors what a source
+   still holds: the off-site copy must survive a source that was lost,
+   replaced or damaged.
+
+   **A changed source stops the run.** The job records each source's
+   repository id and snapshot list at every run. A source that was
+   re-initialised or replaced (another id), lists no snapshot, has an
+   unreadable snapshot file, a snapshot dated in the future, or lost its
+   newest recorded snapshot or more than half of the recorded ones, stops
+   the run before anything is uploaded or pruned, with a failed run and an
+   alert, until the operator checks it and accepts it.
 3. **Encrypted before upload.** restic encrypts the data before it leaves
-   the homelab, so the provider stores only ciphertext.
+   the homelab, so the provider stores only ciphertext. Each off-site
+   repository uses the password of its source repository.
 4. **The provider's application key is kept in the secret store**, in the
-   operational account (ADR-045), not in `.env`. The backup job is a
-   registered code path that gets it through the broker's value verb
-   (ADR-045 §3).
-5. **The restic password does not move.** It stays in the places of the
-   Password section above (the Mac's login Keychain, a root-only file on
-   the homelab, the operator's copy outside both machines). It is recovery
-   material: a restore may be needed when the secret store is unavailable,
-   so it does not depend on the broker (ADR-045 §1).
+   homelab's operational account (ADR-045), not in `.env` or a file. The job
+   is a registered consumer of the broker's value verb (ADR-045 §3): a
+   root-owned executable running as the reference's consumer OS user, never
+   the workspace user. It fetches the key at the start of each run, passes
+   it only in the environment of the restic processes that reach the bucket
+   (and signs its own usage requests with it), and fails closed when
+   the broker is locked, the store is unreachable or the key is missing: no
+   upload happens without the key, and nothing falls back to another source.
+5. **The restic passwords do not move.** They stay where the Password
+   section above keeps them (for this repository: the Mac's login Keychain,
+   a root-only file on the homelab, the operator's copy outside both
+   machines; the homelab's own repository keeps its root-only file). They
+   are recovery material: a restore may be needed when the secret store is
+   unavailable, so they do not depend on the broker (ADR-045 §1). The job
+   names the password files in its configuration; restic reads them.
+6. **Size limit.** Before uploading, the job reads what the bucket holds
+   from the provider's API with the same key (every version of every
+   object, so unused restic data and hidden versions count, and the parts of
+   unfinished uploads) and adds an upper bound of the run's upload (the
+   source data of the snapshots to copy). Above the configured limit
+   (default 9 GB, below the 10 GB free tier) it uploads nothing and the run
+   fails. Above the warning level (default 80 % of the limit) it uploads and
+   raises a warning, so the operator acts before the limit is reached. A
+   prune repacks at most what stays under the limit. The bucket's lifecycle
+   keeps only the latest version of each object.
+7. **Failures reach the operator twice.** The job runs as the consumer
+   user and does not write the workspace's stores. It writes a code-owned
+   status file (failure kinds, counts, sizes; no paths, names or command
+   output). The workspace side reads it each time the ADR-039 scheduled job
+   wakes (locally, or over the same SSH connection the HDD guard uses) and
+   turns a failed run, a size warning, or no run for 30 hours into a "what
+   needs you" item (ADR-046) and a WhatsApp alert through the ADR-039 alert
+   path (once per failed run, once per warning or overdue period; a
+   recovery note after a failure).
+8. **Configuration.** The job reads a configuration file owned by root (or
+   by the consumer user) that no other user can write: the bucket's
+   repository URL, the source repositories and their password files, the
+   broker socket and the key references, the size limit. The workspace's
+   `nucleus.toml` and `.env` do not configure the upload, so the workspace
+   user cannot redirect it.
 
 ### Consequences
 
 - The internal backups survive the loss of the homelab's backup disk and of
   the homelab itself.
-- The off-site copy must stay within the free tier's 10 GB.
+- With no mirror, a failure of the backup disk leaves one copy, at the
+  provider, until the disk is replaced and the next nightly runs fill it.
+  The restore after such a failure downloads from the bucket.
+- The off-site copy must stay within the free tier's 10 GB; the job stops
+  uploading at the configured limit rather than exceed it.
 - After a homelab restart the off-site upload fails until the operator
   unlocks the broker; the locked broker is reported in the "what needs you"
-  view and by a WhatsApp alert (ADR-045 §4, ADR-046).
+  view and by a WhatsApp alert (ADR-045 §4, ADR-046), and the failed run by
+  its own item and alert.
+- A restore from the bucket needs only the restic password and a key with
+  read access to the bucket; it does not need the broker.
 
 ### Rejected alternatives
 
 - **The key in `.env`.** Rejected by the operator: the key goes into the
   operational secret store account.
+- **A mirror of the backup disk.** The operator will not add a second disk
+  soon (2026-11-11). It would protect against the disk's failure only, not
+  against the loss of the homelab.
+- **A sync of the repository directories** (an object-storage sync tool).
+  It copies whatever is on the disk, including a half-written or damaged
+  repository, and its deletes follow the source; `restic copy` reads the
+  source through restic and writes only complete snapshots.
+- **The upload configured from the workspace.** A session of the workspace
+  user could point the job at another bucket or another password file.
 
 ### Open questions / footnotes
 
-1. The mirroring method (filesystem RAID or a second disk with a copy job)
-   and its date.
-2. How the off-site copy is made (restic `copy` to a second repository, or
-   a sync of the repository directory) and on what schedule.
-3. Which repositories go off-site when the two together pass 10 GB.
+1. Which repositories go off-site when the two together pass the limit.
+   Until the operator decides, the run fails and uploads nothing.
+2. Restore drill frequency from the bucket (manual, see the implementation
+   notes).
 
 ### Verification
 
-- With the mirror built, removing one disk leaves both repositories
-  readable and `restic check` passes.
 - After an upload, the off-site objects hold no plaintext (a search for a
   known file's content in the uploaded objects finds nothing).
 - A restore from the off-site copy to an empty directory on another machine
   succeeds with the restic password.
 - The application key is absent from `.env`, from tracked files and from
-  logs; a locked broker makes the upload fail with an alert.
+  logs; a locked broker makes the upload fail with an item and an alert, and
+  nothing is uploaded.
+- A source repository that is re-initialised, emptied or damaged makes the
+  run fail without a change to the bucket, and the off-site snapshots stay.
+- A bucket whose stored bytes plus the upload pass the limit makes the run fail
+  without an upload; one above the warning level uploads and warns.
+- A snapshot forgotten in the source repository stays off-site until the
+  off-site retention's own policy drops it by age.
 - The off-site usage reported by the provider stays under 10 GB.

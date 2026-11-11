@@ -180,6 +180,29 @@ impl Source for VaultConflicts {
     }
 }
 
+/// ADR-039 amendment: the off-site copy's open items
+/// ([`crate::backup_offsite::open_items`], `memory/backup_offsite.db`),
+/// numbered by their row. `nucleus backup offsite report` keeps that store
+/// current from the homelab job's status file and queues the alerts.
+pub struct OffsiteBackup {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for OffsiteBackup {
+    fn name(&self) -> &'static str {
+        "off-site backup"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        Ok(crate::backup_offsite::open_items(&self.workspace_root)
+            .await?
+            .into_iter()
+            .map(|i| Entry::new(Pending::OffsiteBackup { id: i.id, problem: i.problem }).since(i.since))
+            .collect())
+    }
+}
+
 /// ADR-045 logins that need the operator:
 ///
 /// - each open locked period with waiting consumers, from the locked-broker

@@ -28,7 +28,7 @@ Services (run by launchd):
   discord               Discord bot daemon
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
-  backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore)
+  backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
   news-fetcher          feed pull + profile ranking → widget feed
   dashboard             web dashboard + API
   node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)

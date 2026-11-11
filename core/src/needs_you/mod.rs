@@ -59,6 +59,9 @@ pub enum Kind {
     AutoEdit,
     /// ADR-047 §5 vault sync conflicts the resolver could not merge.
     VaultConflict,
+    /// ADR-039 amendment: the off-site backup copy failed, is near its size
+    /// limit, or has not run.
+    Backup,
     /// ADR-006 reminders whose last fire failed.
     FailedFire,
     /// Job applications that need action.
@@ -78,6 +81,7 @@ impl Kind {
             Kind::AgentReview => "agent review",
             Kind::AutoEdit => "automatic edit",
             Kind::VaultConflict => "vault conflict",
+            Kind::Backup => "backup",
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
         }
@@ -164,6 +168,9 @@ pub enum Pending {
     /// ADR-047 §5: open row `id` of `vault_sync.db` `conflicts`. The note's
     /// path never reaches the line.
     VaultConflict { id: i64 },
+    /// ADR-039 amendment: open row `id` of `backup_offsite.db`
+    /// `offsite_items`.
+    OffsiteBackup { id: i64, problem: crate::backup_offsite::Problem },
     /// ADR-006: the reminder's last `failures` occurrences in a row failed
     /// (a delivery that used up its retries, or a broken watcher), read from
     /// its fire log. `paused` when it was paused for it (a broken watcher of
@@ -205,6 +212,7 @@ impl Pending {
             Pending::AgentReview { .. } => Kind::AgentReview,
             Pending::AutoEdit { .. } => Kind::AutoEdit,
             Pending::VaultConflict { .. } => Kind::VaultConflict,
+            Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
         }
@@ -310,6 +318,24 @@ impl Pending {
                 format!("merge it by hand; `nucleus vault-sync conflicts` shows #{id}"),
                 format!("/vault?conflict={id}"),
             ),
+            Pending::OffsiteBackup { id, problem } => {
+                use crate::backup_offsite::Problem;
+                let (state, recommendation) = match problem {
+                    Problem::Failed { runs } => (
+                        format!("the off-site backup copy failed ({runs} in a row)"),
+                        "read the job's journal on the homelab (journalctl -u nucleus-backup-offsite); unlock the broker if it is locked".to_string(),
+                    ),
+                    Problem::NearLimit { percent } => (
+                        format!("the off-site copy is at {percent}% of its size limit"),
+                        "decide which repositories go off-site, or raise the limit".to_string(),
+                    ),
+                    Problem::Overdue => (
+                        "no off-site backup run was reported recently".to_string(),
+                        "check the off-site timer on the homelab".to_string(),
+                    ),
+                };
+                w(id, state, recommendation, format!("/needs-you?backup={id}"))
+            }
             Pending::FailedFire { reminder, failures, paused, one_shot } => {
                 let state = if paused {
                     format!("paused after {}", plural(failures, "failed fire", "failed fires in a row"))
@@ -529,6 +555,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::AgentReviews { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -557,6 +584,7 @@ mod tests {
                 "agent reviews",
                 "automatic edits",
                 "vault conflicts",
+                "off-site backup",
                 "job applications"
             ]
         );
@@ -628,6 +656,18 @@ mod tests {
             (
                 Pending::VaultConflict { id: 6 },
                 "vault conflict #6 · a sync conflict the resolver could not merge → merge it by hand; `nucleus vault-sync conflicts` shows #6",
+            ),
+            (
+                Pending::OffsiteBackup { id: 7, problem: crate::backup_offsite::Problem::Failed { runs: 2 } },
+                "backup #7 · the off-site backup copy failed (2 in a row) → read the job's journal on the homelab (journalctl -u nucleus-backup-offsite); unlock the broker if it is locked",
+            ),
+            (
+                Pending::OffsiteBackup { id: 8, problem: crate::backup_offsite::Problem::NearLimit { percent: 84 } },
+                "backup #8 · the off-site copy is at 84% of its size limit → decide which repositories go off-site, or raise the limit",
+            ),
+            (
+                Pending::OffsiteBackup { id: 9, problem: crate::backup_offsite::Problem::Overdue },
+                "backup #9 · no off-site backup run was reported recently → check the off-site timer on the homelab",
             ),
             (
                 Pending::FailedFire { reminder: 21, failures: 2, paused: false, one_shot: false },
