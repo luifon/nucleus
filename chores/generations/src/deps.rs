@@ -2,14 +2,16 @@
 //! window and rollback logic run in tests against a temporary root with no
 //! code signing, no launchd and no messages.
 //!
-//! Production implementations: [`Codesign`] (ADR-030's check),
-//! [`LaunchdServices`] (restart of the jobs that keep a process of the
-//! binary), [`ChannelAlerter`] (WhatsApp DM through the outbound queue,
-//! ntfy) and [`DetachedLauncher`] (the window supervisor as its own
-//! session).
+//! Production implementations: [`Codesign`] (ADR-030's check, by the
+//! designated requirement), [`LaunchdServices`] (stop, start, restart and
+//! health of the launchd jobs), [`ChannelAlerter`] (WhatsApp DM through the
+//! outbound queue, ntfy) and [`DetachedLauncher`] (the window supervisor as
+//! its own session).
 
 use crate::store::{self, Layout};
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,10 +22,38 @@ pub trait Verifier: Send + Sync {
     fn verify(&self, path: &Path) -> Result<()>;
 }
 
+/// One launchd job that runs the binary, as `launchctl print` shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceState {
+    pub label: String,
+    /// KeepAlive: a process should always run.
+    pub resident: bool,
+    pub loaded: bool,
+    pub pid: Option<i64>,
+    /// How many times launchd started it.
+    pub runs: u64,
+    /// The exit status of its last run, when it has exited at least once.
+    pub last_exit: Option<i64>,
+}
+
 pub trait Services: Send + Sync {
     /// Restart every service that keeps a process of `installed_bin`
     /// running, so it runs the file now at that path. Returns the names.
     fn restart(&self, installed_bin: &Path) -> Result<Vec<String>>;
+
+    /// Stop every Nucleus job that can write to the databases: the jobs that
+    /// run `installed_bin`, and the jobs that start it as a command (the
+    /// WhatsApp bot). Ok only when none of them runs and no process of
+    /// `installed_bin` is left. On failure the jobs this call stopped are
+    /// started again before the error is returned. Returns the labels
+    /// stopped, for [`Services::start_writers`].
+    fn stop_writers(&self, installed_bin: &Path) -> Result<Vec<String>>;
+
+    /// Start the jobs [`Services::stop_writers`] stopped.
+    fn start_writers(&self, labels: &[String]) -> Result<Vec<String>>;
+
+    /// The state of every job that runs `installed_bin`.
+    fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>>;
 }
 
 pub trait Alerter: Send + Sync {
@@ -46,59 +76,115 @@ pub struct Deps<'a> {
 
 // ── commands with a deadline ───────────────────────────────────────────────
 
+/// Bytes kept of each output stream of a check; the rest is read and
+/// dropped, so a check that writes without end uses neither memory nor
+/// disk beyond this (review M1).
+pub const OUTPUT_CAP: usize = 1 << 20;
+
 #[derive(Debug, Clone)]
 pub struct CmdOutput {
     pub ok: bool,
+    /// The first [`OUTPUT_CAP`] bytes of stdout.
     pub stdout: String,
+    /// True when stdout was longer than [`OUTPUT_CAP`].
+    pub stdout_truncated: bool,
     /// The end of stdout and stderr, for messages.
     pub tail: String,
     pub timed_out: bool,
 }
 
-/// Run `program args` in `cwd` with a deadline. On timeout the whole
-/// process group is killed (a hung candidate may have children).
+/// What a reader thread kept of one stream.
+struct Kept {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+}
+
+fn read_bounded(mut r: impl Read) -> Kept {
+    let mut head = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        total += n as u64;
+        if head.len() < OUTPUT_CAP {
+            let take = n.min(OUTPUT_CAP - head.len());
+            head.extend_from_slice(&buf[..take]);
+        }
+        tail.extend_from_slice(&buf[..n]);
+        if tail.len() > 2 * 4096 {
+            tail.drain(..tail.len() - 4096);
+        }
+    }
+    Kept { head, tail, total }
+}
+
+fn kill_group(pgid: u32) {
+    // SAFETY: a signal to the child's own process group; ESRCH (no such
+    // group) is ignored.
+    unsafe {
+        libc::kill(-(pgid as i32), libc::SIGKILL);
+    }
+}
+
+/// Run `program args` in `cwd` with a deadline, in its own process group.
+/// Its output goes through pipes into bounded buffers ([`OUTPUT_CAP`]). On
+/// timeout, and also after a normal exit, the whole process group is killed,
+/// so no descendant of the check is left running.
 pub fn run_with_timeout(program: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Result<CmdOutput> {
     use std::os::unix::process::CommandExt;
-    let mut out = tempfile::tempfile()?;
-    let mut err = tempfile::tempfile()?;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?;
+    let pgid = child.id();
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+    let out = child.stdout.take().expect("piped stdout");
+    let err = child.stderr.take().expect("piped stderr");
+    std::thread::spawn(move || {
+        let _ = tx_out.send(read_bounded(out));
+    });
+    std::thread::spawn(move || {
+        let _ = tx_err.send(read_bounded(err));
+    });
     let started = Instant::now();
     let (ok, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
             break (status.success(), false);
         }
         if started.elapsed() >= timeout {
-            // SAFETY: signal to the child's own process group.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            kill_group(pgid);
             let _ = child.wait();
             break (false, true);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let read = |f: &mut std::fs::File| -> String {
-        use std::io::{Read, Seek};
-        let mut s = String::new();
-        let _ = f.seek(std::io::SeekFrom::Start(0));
-        let _ = f.read_to_string(&mut s);
-        s
-    };
-    let stdout = read(&mut out);
-    let stderr = read(&mut err);
-    let mut tail = format!("{}{}", stdout.trim_end(), if stderr.trim().is_empty() { String::new() } else { format!("\n{}", stderr.trim_end()) });
+    // Descendants that outlive the check are killed with it.
+    kill_group(pgid);
+    let wait = Duration::from_secs(2);
+    let empty = || Kept { head: Vec::new(), tail: b"(output not read: a process outside the check's group keeps it open)".to_vec(), total: 0 };
+    let o = rx_out.recv_timeout(wait).unwrap_or_else(|_| empty());
+    let e = rx_err.recv_timeout(wait).unwrap_or_else(|_| empty());
+    let stdout = String::from_utf8_lossy(&o.head).into_owned();
+    let stdout_truncated = o.total > o.head.len() as u64;
+    let out_tail = String::from_utf8_lossy(&o.tail).into_owned();
+    let err_tail = String::from_utf8_lossy(&e.tail).into_owned();
+    let mut tail =
+        format!("{}{}", out_tail.trim_end(), if err_tail.trim().is_empty() { String::new() } else { format!("\n{}", err_tail.trim_end()) });
     if timed_out {
         tail = format!("no answer within {}s. {tail}", timeout.as_secs());
     }
-    Ok(CmdOutput { ok, stdout, tail: last_chars(tail.trim(), 400), timed_out })
+    Ok(CmdOutput { ok, stdout, stdout_truncated, tail: last_chars(tail.trim(), 400), timed_out })
 }
 
 pub fn last_chars(s: &str, n: usize) -> String {
@@ -108,16 +194,93 @@ pub fn last_chars(s: &str, n: usize) -> String {
 
 // ── code signing ───────────────────────────────────────────────────────────
 
-/// `codesign --verify --strict` plus the signing authority, as
-/// `tools/build.sh verify` checks it.
+/// `codesign --verify --strict` plus the designated requirement that the
+/// Full Disk Access grant is tied to (ADR-030): the code identifier and the
+/// hash of the leaf certificate, not only the certificate's common name
+/// (review M8).
+///
+/// The expected requirement is `NUCLEUS_CODESIGN_REQUIREMENT` when set,
+/// else the one pinned in `<dir>/signing.json`. The first verification pins
+/// the requirement of the installed binary (the one the grant was given
+/// to) when it has the expected identifier and a certificate leaf hash, else
+/// the requirement of the first verified build.
 pub struct Codesign {
     pub authority: String,
+    pub identifier: String,
+    pub requirement: Option<String>,
+    pub pin: PathBuf,
+    pub installed: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SigningPin {
+    pub format: u32,
+    pub requirement: String,
+    pub pinned_at: String,
+    pub from: String,
 }
 
 impl Codesign {
-    pub fn from_env() -> Self {
-        Self { authority: std::env::var("NUCLEUS_CODESIGN_CN").unwrap_or_else(|_| "Nucleus Code Signing".to_string()) }
+    pub fn from_env(l: &Layout) -> Self {
+        Self {
+            authority: std::env::var("NUCLEUS_CODESIGN_CN").unwrap_or_else(|_| "Nucleus Code Signing".to_string()),
+            identifier: std::env::var("NUCLEUS_CODESIGN_ID").unwrap_or_else(|_| "dev.nucleus".to_string()),
+            requirement: std::env::var("NUCLEUS_CODESIGN_REQUIREMENT").ok().filter(|r| !r.trim().is_empty()),
+            pin: l.signing_pin(),
+            installed: l.installed_bin(),
+        }
     }
+
+    fn expected(&self, candidate_dr: &str) -> Result<String> {
+        if let Some(r) = &self.requirement {
+            return Ok(r.clone());
+        }
+        if let Some(p) = store::read_json::<SigningPin>(&self.pin)? {
+            return Ok(p.requirement);
+        }
+        let (requirement, from) = match designated_requirement(&self.installed) {
+            Ok(dr) if check_requirement_shape(&dr, &self.identifier).is_ok() => (dr, self.installed.display().to_string()),
+            _ => (candidate_dr.to_string(), "the first verified build".to_string()),
+        };
+        store::write_json(&self.pin, &SigningPin { format: store::FORMAT, requirement: requirement.clone(), pinned_at: store::now(), from })?;
+        Ok(requirement)
+    }
+}
+
+/// The designated requirement of a signed file (`codesign -d -r-`).
+pub fn designated_requirement(path: &Path) -> Result<String> {
+    let out = Command::new("codesign").args(["-d", "-r-"]).arg(path).output()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    parse_designated(&text).ok_or_else(|| anyhow!("{} has no designated requirement", path.display()))
+}
+
+pub fn parse_designated(text: &str) -> Option<String> {
+    text.lines().find_map(|l| l.trim().strip_prefix("designated => ")).map(|s| s.trim().to_string())
+}
+
+/// A requirement the grant can rely on names the code identifier and the
+/// leaf certificate's hash.
+pub fn check_requirement_shape(dr: &str, identifier: &str) -> Result<()> {
+    if !dr.contains(&format!("identifier \"{identifier}\"")) && !dr.contains(&format!("identifier {identifier} ")) {
+        bail!("the designated requirement `{dr}` does not name the code identifier {identifier:?}");
+    }
+    if !dr.contains("certificate leaf = H\"") {
+        bail!("the designated requirement `{dr}` does not pin the leaf certificate hash");
+    }
+    Ok(())
+}
+
+/// `codesign --verify --strict -R=<requirement>`.
+pub fn verify_requirement(path: &Path, requirement: &str) -> Result<()> {
+    let out = Command::new("codesign").args(["--verify", "--strict"]).arg(format!("-R={requirement}")).arg(path).output()?;
+    if !out.status.success() {
+        bail!(
+            "{} does not satisfy the requirement its Full Disk Access grant is tied to ({requirement}): {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 impl Verifier for Codesign {
@@ -132,7 +295,9 @@ impl Verifier for Codesign {
         if auth != self.authority {
             bail!("{} is signed by '{auth}', expected '{}': its Full Disk Access grant does not apply", path.display(), self.authority);
         }
-        Ok(())
+        let dr = designated_requirement(path)?;
+        check_requirement_shape(&dr, &self.identifier).with_context(|| format!("{}", path.display()))?;
+        verify_requirement(path, &self.expected(&dr)?)
     }
 }
 
@@ -146,19 +311,87 @@ impl Verifier for NoVerify {
 
 // ── services ───────────────────────────────────────────────────────────────
 
-/// The launchd jobs in `~/Library/LaunchAgents/<prefix>.*.plist`.
+/// The launchd jobs in `~/Library/LaunchAgents/<prefix>.*.plist` that have a
+/// template in `tools/launchd/` (Nucleus's own jobs, as
+/// `tools/launchd/check.sh` selects them).
 pub struct LaunchdServices {
     pub agents_dir: PathBuf,
+    pub templates_dir: PathBuf,
     pub prefix: String,
+    /// How long a stop waits for the jobs and the binary's processes to end.
+    pub stop_timeout: Duration,
 }
 
+/// Jobs never stopped by a restore: the proxy (it runs no Nucleus code) and
+/// the window supervisor's own job.
+const NOT_WRITERS: &[&str] = &["caddy", "generations-supervisor"];
+
 impl LaunchdServices {
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env(root: &Path) -> Result<Self> {
         let home = std::env::var("HOME").context("HOME is not set")?;
         Ok(Self {
             agents_dir: Path::new(&home).join("Library/LaunchAgents"),
+            templates_dir: root.join("tools/launchd"),
             prefix: std::env::var("NUCLEUS_LAUNCHD_PREFIX").unwrap_or_else(|_| "dev.nucleus".to_string()),
+            stop_timeout: Duration::from_secs(60),
         })
+    }
+
+    fn domain() -> String {
+        format!("gui/{}", unsafe { libc::getuid() })
+    }
+
+    /// (label, plist as JSON) of every Nucleus job.
+    fn jobs(&self) -> Result<Vec<(String, serde_json::Value)>> {
+        let mut out = Vec::new();
+        let entries = match std::fs::read_dir(&self.agents_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for e in entries {
+            let path = e?.path();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(service) = name.strip_prefix(&format!("{}.", self.prefix)).and_then(|n| n.strip_suffix(".plist")) else { continue };
+            if !self.templates_dir.join(format!("{service}.plist.example")).exists() {
+                continue;
+            }
+            let out_json = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&path).output()?;
+            if !out_json.status.success() {
+                bail!("{name}: plutil failed");
+            }
+            let v: serde_json::Value = serde_json::from_slice(&out_json.stdout).with_context(|| format!("{name}: not a plist"))?;
+            out.push((format!("{}.{service}", self.prefix), v));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn service_of<'a>(&self, label: &'a str) -> &'a str {
+        label.strip_prefix(&format!("{}.", self.prefix)).unwrap_or(label)
+    }
+
+    fn print(label: &str) -> Option<String> {
+        let out = Command::new("launchctl").args(["print", &format!("{}/{label}", Self::domain())]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+/// The program a job runs.
+fn program_of(plist: &serde_json::Value) -> Option<&str> {
+    plist
+        .get("ProgramArguments")
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|p| p.as_str())
+        .or_else(|| plist.get("Program").and_then(|p| p.as_str()))
+}
+
+fn keeps_alive(plist: &serde_json::Value) -> bool {
+    match plist.get("KeepAlive") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Object(_)) => true,
+        _ => false,
     }
 }
 
@@ -168,50 +401,56 @@ impl LaunchdServices {
 /// are not restarted.
 pub fn resident_label(plist: &serde_json::Value, installed_bin: &Path) -> Option<String> {
     let label = plist.get("Label")?.as_str()?;
-    let program = plist
-        .get("ProgramArguments")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|p| p.as_str())
-        .or_else(|| plist.get("Program").and_then(|p| p.as_str()))?;
-    if Path::new(program) != installed_bin {
+    if Path::new(program_of(plist)?) != installed_bin {
         return None;
     }
-    let keep_alive = match plist.get("KeepAlive") {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::Object(_)) => true,
-        _ => false,
+    keeps_alive(plist).then(|| label.to_string())
+}
+
+/// The fields of `launchctl print <job>` the health check reads.
+pub fn parse_print(label: &str, resident: bool, text: &str) -> ServiceState {
+    let field = |k: &str| {
+        text.lines().find_map(|l| {
+            let l = l.trim();
+            l.strip_prefix(&format!("{k} = ")).map(|v| v.trim().to_string())
+        })
     };
-    keep_alive.then(|| label.to_string())
+    let pid = field("pid").and_then(|v| v.parse().ok());
+    let runs = field("runs").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let last_exit = field("last exit code").and_then(|v| {
+        if v.starts_with("(never exited)") {
+            None
+        } else {
+            v.split_whitespace().next().and_then(|n| n.parse().ok()).or(Some(-1))
+        }
+    });
+    ServiceState { label: label.to_string(), resident, loaded: true, pid, runs, last_exit }
+}
+
+/// Processes whose command line runs `bin` (other than this process).
+pub fn processes_of(bin: &Path) -> Vec<(i64, String)> {
+    let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else { return Vec::new() };
+    let me = std::process::id() as i64;
+    let bin = bin.display().to_string();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pid, cmd) = l.split_once(' ')?;
+            let pid: i64 = pid.parse().ok()?;
+            let cmd = cmd.trim_start();
+            (pid != me && (cmd == bin || cmd.starts_with(&format!("{bin} ")))).then(|| (pid, cmd.to_string()))
+        })
+        .collect()
 }
 
 impl Services for LaunchdServices {
     fn restart(&self, installed_bin: &Path) -> Result<Vec<String>> {
-        let uid = unsafe { libc::getuid() };
         let mut restarted = Vec::new();
         let mut errors = Vec::new();
-        let entries = match std::fs::read_dir(&self.agents_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(restarted),
-            Err(e) => return Err(e.into()),
-        };
-        for e in entries {
-            let path = e?.path();
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !name.starts_with(&format!("{}.", self.prefix)) || !name.ends_with(".plist") {
-                continue;
-            }
-            let out = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&path).output()?;
-            if !out.status.success() {
-                errors.push(format!("{name}: plutil failed"));
-                continue;
-            }
-            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-                errors.push(format!("{name}: not a plist"));
-                continue;
-            };
+        for (_, v) in self.jobs()? {
             if let Some(label) = resident_label(&v, installed_bin) {
-                let target = format!("gui/{uid}/{label}");
+                let target = format!("{}/{label}", Self::domain());
                 let ok = Command::new("launchctl").args(["kickstart", "-k", &target]).status().map(|s| s.success()).unwrap_or(false);
                 if ok { restarted.push(label) } else { errors.push(format!("{label}: kickstart -k failed")) }
             }
@@ -221,12 +460,96 @@ impl Services for LaunchdServices {
         }
         Ok(restarted)
     }
+
+    fn stop_writers(&self, installed_bin: &Path) -> Result<Vec<String>> {
+        let mut stopped = Vec::new();
+        let result = (|| -> Result<()> {
+            for (label, _) in self.jobs()? {
+                if NOT_WRITERS.contains(&self.service_of(&label)) || Self::print(&label).is_none() {
+                    continue;
+                }
+                let out = Command::new("launchctl").args(["bootout", &format!("{}/{label}", Self::domain())]).output()?;
+                if !out.status.success() && Self::print(&label).is_some() {
+                    bail!("launchctl bootout {label} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+                stopped.push(label);
+            }
+            let deadline = Instant::now() + self.stop_timeout;
+            loop {
+                let loaded: Vec<&String> = stopped.iter().filter(|l| Self::print(l).is_some()).collect();
+                let procs = processes_of(installed_bin);
+                if loaded.is_empty() && procs.is_empty() {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "the writers did not stop within {}s: jobs still loaded {:?}, processes of {} still running {:?}",
+                        self.stop_timeout.as_secs(),
+                        loaded,
+                        installed_bin.display(),
+                        procs
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })();
+        match result {
+            Ok(()) => Ok(stopped),
+            Err(e) => {
+                let _ = self.start_writers(&stopped);
+                Err(e.context("the restore needs every writer stopped; the stopped jobs were started again"))
+            }
+        }
+    }
+
+    fn start_writers(&self, labels: &[String]) -> Result<Vec<String>> {
+        let mut started = Vec::new();
+        let mut errors = Vec::new();
+        for label in labels {
+            let plist = self.agents_dir.join(format!("{label}.plist"));
+            let out = Command::new("launchctl").args(["bootstrap", &Self::domain()]).arg(&plist).output()?;
+            if out.status.success() || Self::print(label).is_some() {
+                started.push(label.clone());
+            } else {
+                errors.push(format!("{label}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+        }
+        if !errors.is_empty() {
+            bail!("started {:?}; failed: {}", started, errors.join("; "));
+        }
+        Ok(started)
+    }
+
+    fn health(&self, installed_bin: &Path) -> Result<Vec<ServiceState>> {
+        let mut out = Vec::new();
+        for (label, v) in self.jobs()? {
+            if program_of(&v).map(Path::new) != Some(installed_bin) {
+                continue;
+            }
+            let resident = keeps_alive(&v);
+            out.push(match Self::print(&label) {
+                Some(text) => parse_print(&label, resident, &text),
+                None => ServiceState { label, resident, loaded: false, pid: None, runs: 0, last_exit: None },
+            });
+        }
+        Ok(out)
+    }
 }
 
-/// `[generations] restart_services = false`.
+/// `[generations] restart_services = false`: no service is managed. A
+/// restore then stops nothing; the gate file still refuses commands.
 pub struct NoRestart;
 impl Services for NoRestart {
     fn restart(&self, _: &Path) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn stop_writers(&self, _: &Path) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn start_writers(&self, _: &[String]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn health(&self, _: &Path) -> Result<Vec<ServiceState>> {
         Ok(Vec::new())
     }
 }
@@ -307,12 +630,13 @@ where
 
 // ── supervisor launch ──────────────────────────────────────────────────────
 
-/// Starts `<bin> generations supervise --root <root>` in its own session
-/// (setsid), with its output in `<dir>/supervisor.log`, so it outlives the
-/// shell that ran the install. The launchd job
-/// `tools/launchd/generations-supervisor.plist.example` starts the same
-/// file every minute as well, which resumes a window after a reboot; a
-/// second supervisor exits at once (`supervisor.lock`).
+/// Starts `<bin> generations supervise --root <root> --dir <dir>` in its
+/// own session (setsid), with its output in `<dir>/supervisor.log`, so it
+/// outlives the shell that ran the install. The launchd job
+/// `tools/launchd/generations-supervisor.plist.example` starts the
+/// supervisor every minute as well, through the location file
+/// (`memory/generations-location`), which resumes a window or a transaction
+/// after a reboot; a second supervisor exits at once (`supervisor.lock`).
 pub struct DetachedLauncher;
 
 impl Launcher for DetachedLauncher {
@@ -322,6 +646,8 @@ impl Launcher for DetachedLauncher {
         let mut cmd = Command::new(bin);
         cmd.args(["generations", "supervise", "--root"])
             .arg(&layout.root)
+            .arg("--dir")
+            .arg(&layout.dir)
             .current_dir(&layout.root)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -344,6 +670,14 @@ impl Launcher for DetachedLauncher {
 mod tests {
     use super::*;
 
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
     #[test]
     fn only_resident_jobs_of_the_installed_binary_restart() {
         let bin = Path::new("/w/target/release/nucleus");
@@ -358,14 +692,80 @@ mod tests {
     #[test]
     fn a_hung_command_is_killed_at_the_deadline() {
         let t = tempfile::tempdir().unwrap();
-        let script = t.path().join("hang.sh");
-        std::fs::write(&script, "#!/bin/sh\necho started\nsleep 30\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = script(t.path(), "hang.sh", "echo started\nsleep 30");
         let started = Instant::now();
-        let out = run_with_timeout(&script, &[], t.path(), Duration::from_millis(500)).unwrap();
+        let out = run_with_timeout(&s, &[], t.path(), Duration::from_millis(500)).unwrap();
         assert!(out.timed_out && !out.ok);
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(out.tail.contains("started"));
+    }
+
+    #[test]
+    fn a_noisy_check_is_bounded_and_its_descendants_are_killed() {
+        // Review M1: a check that writes without end, and one that leaves a
+        // writing descendant behind, use bounded memory and no disk, and
+        // nothing of them keeps running.
+        let t = tempfile::tempdir().unwrap();
+        let noisy = script(t.path(), "noisy.sh", "yes 'a line of output from a broken self-test'");
+        let out = run_with_timeout(&noisy, &[], t.path(), Duration::from_secs(2)).unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.stdout.len(), OUTPUT_CAP, "stdout is kept up to the cap");
+        assert!(out.stdout_truncated);
+        assert!(out.tail.chars().count() <= 400);
+
+        let marker = t.path().join("child-ran");
+        let leaver = script(
+            t.path(),
+            "leaver.sh",
+            &format!("(sleep 2; touch '{}') &\necho parent done\nexit 0", marker.display()),
+        );
+        let out = run_with_timeout(&leaver, &[], t.path(), Duration::from_secs(10)).unwrap();
+        assert!(out.ok && !out.timed_out, "{}", out.tail);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "the descendant left behind by the check was killed with its group");
+    }
+
+    #[test]
+    fn launchctl_print_fields_are_read() {
+        let text = "gui/501/p.discord = {\n\tstate = running\n\truns = 7\n\tpid = 4242\n\tlast exit code = 1\n}";
+        let s = parse_print("p.discord", true, text);
+        assert_eq!((s.pid, s.runs, s.last_exit), (Some(4242), 7, Some(1)));
+        let never = "\tstate = not running\n\truns = 0\n\tlast exit code = (never exited)\n";
+        let s = parse_print("p.tick", false, never);
+        assert_eq!((s.pid, s.runs, s.last_exit), (None, 0, None));
+    }
+
+    #[test]
+    fn the_designated_requirement_must_pin_identifier_and_certificate() {
+        let good = "identifier \"dev.nucleus\" and anchor apple generic and certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"";
+        assert!(check_requirement_shape(good, "dev.nucleus").is_ok());
+        let other_id = good.replace("dev.nucleus", "dev.other");
+        assert!(check_requirement_shape(&other_id, "dev.nucleus").is_err(), "another code identifier");
+        let cn_only = "identifier \"dev.nucleus\" and certificate leaf[subject.CN] = \"Nucleus Code Signing\"";
+        assert!(check_requirement_shape(cn_only, "dev.nucleus").is_err(), "a common name is not a certificate identity");
+        assert_eq!(
+            parse_designated("Executable=/x\ndesignated => identifier \"a\" and certificate leaf = H\"ab\"\n").as_deref(),
+            Some("identifier \"a\" and certificate leaf = H\"ab\"")
+        );
+    }
+
+    #[test]
+    fn a_build_with_another_identifier_fails_the_pinned_requirement() {
+        // Review M8, with real codesign and ad-hoc signatures on copies of a
+        // system executable in a temporary directory: the requirement check
+        // tells two identifiers apart.
+        let t = tempfile::tempdir().unwrap();
+        let sign = |name: &str, id: &str| {
+            let p = t.path().join(name);
+            std::fs::copy("/usr/bin/true", &p).unwrap();
+            let ok = Command::new("codesign").args(["--force", "--sign", "-", "--identifier", id]).arg(&p).status().unwrap().success();
+            assert!(ok, "ad-hoc signing failed");
+            p
+        };
+        let a = sign("a", "dev.nucleus");
+        let b = sign("b", "dev.other");
+        assert!(verify_requirement(&a, "identifier \"dev.nucleus\"").is_ok());
+        let e = verify_requirement(&b, "identifier \"dev.nucleus\"").unwrap_err();
+        assert!(format!("{e:#}").contains("Full Disk Access"), "{e:#}");
     }
 }

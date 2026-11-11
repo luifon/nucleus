@@ -2,13 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   ADR-043 window supervisor. The install starts the supervisor itself; this
-  job starts it again every minute and at login, so an open check window
-  continues after a reboot or a crash of the supervisor. It runs
-  generations/supervisor/nucleus, the copy of the rollback target's binary,
-  never target/release/nucleus (the build under check). A second supervisor
-  exits at once (supervisor.lock), and with no open window the supervisor
-  exits 0. Before the first window there is no copy yet and the job exits 0.
-  The path assumes the default [generations] dir.
+  job starts it again every minute and at login, so an open check window, and
+  an install or rollback that a crash or a reboot interrupted (txn.json), are
+  continued. The generations directory is read from
+  memory/generations-location, which every install writes with the
+  configured [generations] dir, so the job needs neither nucleus.toml nor the
+  default path. It runs <dir>/supervisor/nucleus, the copy of the rollback
+  target's binary, never target/release/nucleus (the build under check). A
+  second supervisor exits at once (supervisor.lock); with no open window and
+  no transaction the supervisor exits 0. Before the first install there is no
+  location file and the job exits 0.
 -->
 <plist version="1.0">
 <dict>
@@ -18,7 +21,7 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>sup="__USER_HOME__/Development/nucleus/generations/supervisor/nucleus"; [ -x "$sup" ] || exit 0; exec "$sup" generations supervise --root "__USER_HOME__/Development/nucleus"</string>
+        <string>root="__USER_HOME__/Development/nucleus"; loc="$root/memory/generations-location"; [ -f "$loc" ] || exit 0; dir="$(cat "$loc")"; sup="$dir/supervisor/nucleus"; [ -x "$sup" ] || exit 0; exec "$sup" generations supervise --root "$root" --dir "$dir"</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__USER_HOME__/Development/nucleus</string>

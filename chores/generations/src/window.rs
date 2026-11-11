@@ -37,6 +37,26 @@ pub struct Window {
     pub ended_at: Option<i64>,
     #[serde(default)]
     pub outcome: Option<String>,
+    /// The validated `[generations]` settings when the window opened. The
+    /// supervisor uses them when `nucleus.toml` cannot be read later, so a
+    /// broken settings file never stops the window (review M4).
+    #[serde(default)]
+    pub settings: Option<nucleus_core::config::GenerationsConfig>,
+    /// The state of each service job when the supervisor first looked, so a
+    /// round sees the runs and exits since the window started (review H7).
+    #[serde(default)]
+    pub service_baseline: Option<Vec<crate::deps::ServiceState>>,
+    /// An alert about unreadable settings was sent for this window.
+    #[serde(default)]
+    pub settings_alerted: bool,
+    /// A rollback attempt that changed nothing failed (writers that did not
+    /// stop, a snapshot that failed its check); the supervisor tries again
+    /// at the next interval. Holds the last error.
+    #[serde(default)]
+    pub rollback_retry: Option<String>,
+    /// When the next rollback attempt may run.
+    #[serde(default)]
+    pub rollback_retry_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +150,11 @@ impl Window {
             alerted: false,
             ended_at: None,
             outcome: None,
+            settings: None,
+            service_baseline: None,
+            settings_alerted: false,
+            rollback_retry: None,
+            rollback_retry_at: None,
         }
     }
 
@@ -202,6 +227,38 @@ impl Window {
     }
 }
 
+/// The service check of a round (review H7): every job that runs the binary
+/// is loaded; a resident job has a process; and no job has exited with a
+/// failure, or been restarted twice or more, since the window started.
+/// `baseline` is the state when the supervisor first looked.
+pub fn evaluate_services(baseline: &[crate::deps::ServiceState], now: &[crate::deps::ServiceState]) -> CheckResult {
+    let mut fails = Vec::new();
+    for s in now {
+        let base_runs = baseline.iter().find(|b| b.label == s.label).map(|b| b.runs).unwrap_or(0);
+        let new_runs = s.runs.saturating_sub(base_runs);
+        if !s.loaded {
+            fails.push(format!("{}: not loaded", s.label));
+            continue;
+        }
+        if s.resident && s.pid.is_none() {
+            fails.push(format!("{}: not running (last exit {})", s.label, s.last_exit.map(|e| e.to_string()).unwrap_or_else(|| "none".into())));
+            continue;
+        }
+        if new_runs > 0 && s.last_exit.is_some_and(|e| e != 0) {
+            fails.push(format!("{}: exited with {} since the window started", s.label, s.last_exit.unwrap_or_default()));
+            continue;
+        }
+        if s.resident && new_runs >= 2 {
+            fails.push(format!("{}: restarted {new_runs} times since the window started", s.label));
+        }
+    }
+    CheckResult {
+        name: "service-health".into(),
+        ok: fails.is_empty(),
+        detail: if fails.is_empty() { format!("{} jobs healthy", now.len()) } else { fails.join("; ") },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +311,32 @@ mod tests {
         assert_eq!(w.next(61), Next::RollBack(EndReason::Operator));
         w.close(Status::RolledBack, 62, "operator");
         assert_eq!(w.next(63), Next::Done);
+    }
+
+    #[test]
+    fn crashing_services_fail_the_service_check() {
+        use crate::deps::ServiceState;
+        let st = |label: &str, resident: bool, pid: Option<i64>, runs: u64, last_exit: Option<i64>| ServiceState {
+            label: label.into(),
+            resident,
+            loaded: true,
+            pid,
+            runs,
+            last_exit,
+        };
+        let base = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
+        let healthy = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 5, Some(1))];
+        assert!(evaluate_services(&base, &healthy).ok, "an exit before the window does not count");
+        let dead = vec![st("discord", true, None, 2, Some(101)), st("tick", false, None, 5, Some(1))];
+        assert!(!evaluate_services(&base, &dead).ok, "a resident job with no process");
+        let looping = vec![st("discord", true, Some(12), 3, Some(0)), st("tick", false, None, 5, Some(1))];
+        assert!(!evaluate_services(&base, &looping).ok, "a resident job restarted twice");
+        let tick_fails = vec![st("discord", true, Some(10), 1, None), st("tick", false, None, 6, Some(1))];
+        let r = evaluate_services(&base, &tick_fails);
+        assert!(!r.ok && r.detail.contains("tick: exited with 1"), "{}", r.detail);
+        let mut unloaded = healthy.clone();
+        unloaded[1].loaded = false;
+        assert!(!evaluate_services(&base, &unloaded).ok);
     }
 
     #[test]

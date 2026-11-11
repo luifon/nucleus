@@ -21,6 +21,7 @@
 pub mod agent_msg;
 pub mod agents;
 pub mod authz_epoch;
+pub mod restore_gate;
 pub mod caller;
 pub mod chore_state;
 pub mod claude;

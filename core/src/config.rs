@@ -634,6 +634,13 @@ pub struct GenerationsConfig {
     /// build has not applied yet. A larger one is only read. Default 512 MiB.
     #[serde(default = "default_rehearse_max_bytes")]
     pub rehearse_max_bytes: u64,
+    /// Most installs one check window may chain (a failing build and the
+    /// fixes installed inside its window). Each keeps its binary and
+    /// snapshots until the window ends, so the chain is bounded; an install
+    /// beyond it is refused until the operator keeps the build or rolls it
+    /// back. Default 4.
+    #[serde(default = "default_chain_max_generations")]
+    pub chain_max_generations: usize,
 }
 
 impl Default for GenerationsConfig {
@@ -648,6 +655,7 @@ impl Default for GenerationsConfig {
             verify_signature: true,
             restart_services: true,
             rehearse_max_bytes: default_rehearse_max_bytes(),
+            chain_max_generations: default_chain_max_generations(),
         }
     }
 }
@@ -656,9 +664,12 @@ impl Default for GenerationsConfig {
 pub const GENERATIONS_ALERT_CHANNELS: &[&str] = &["whatsapp-dm", "ntfy"];
 
 impl GenerationsConfig {
+    /// The generations directory as a physical path: `..` and `.` are
+    /// resolved, and every existing part has its symbolic links resolved
+    /// ([`physical_path`]), so two spellings of one directory compare equal.
     pub fn dir_path(&self, workspace_root: &Path) -> PathBuf {
         let p = expand_home(&self.dir);
-        if p.is_absolute() { p } else { workspace_root.join(p) }
+        physical_path(&if p.is_absolute() { p } else { workspace_root.join(p) })
     }
     pub fn window(&self) -> Result<std::time::Duration> {
         parse_duration(&self.check_window).context("[generations] check_window")
@@ -683,11 +694,62 @@ impl GenerationsConfig {
             }
         }
         let dir = self.dir_path(workspace_root);
-        if dir.starts_with(workspace_root.join("target")) {
-            bail!("[generations] dir {} is inside target/, which cargo and tools/build.sh clean", dir.display());
+        let target = physical_path(&workspace_root.join("target"));
+        if dir.starts_with(&target) {
+            bail!("[generations] dir {} is inside target/ ({}), which cargo and tools/build.sh clean", self.dir, dir.display());
+        }
+        if dir == physical_path(workspace_root) {
+            bail!("[generations] dir {} is the workspace root itself", self.dir);
+        }
+        if let Ok(n) = self.chain_max() {
+            if n < 2 {
+                bail!("[generations] chain_max_generations must be at least 2, got {n}");
+            }
         }
         Ok(())
     }
+
+    pub fn chain_max(&self) -> Result<usize> {
+        Ok(self.chain_max_generations)
+    }
+}
+
+/// `path` with `.` and `..` resolved and every existing ancestor replaced by
+/// its canonical path (symbolic links resolved). Parts that do not exist yet
+/// are appended as written; a `..` after a missing part removes that part
+/// (a missing directory cannot be a symbolic link).
+pub fn physical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    let mut exists = true;
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::Prefix(_) => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if exists {
+                    match std::fs::canonicalize(&cur) {
+                        Ok(real) => cur = real,
+                        Err(_) => exists = false,
+                    }
+                }
+            }
+        }
+        if matches!(c, Component::ParentDir) && !exists {
+            // Back over a missing part: the rest may exist again.
+            exists = cur.exists();
+            if exists {
+                if let Ok(real) = std::fs::canonicalize(&cur) {
+                    cur = real;
+                }
+            }
+        }
+    }
+    cur
 }
 
 /// `<n>s`, `<n>m` or `<n>h`, n > 0.
@@ -727,6 +789,9 @@ fn default_alert_channels() -> Vec<String> {
 }
 fn default_true_generations() -> bool {
     true
+}
+fn default_chain_max_generations() -> usize {
+    4
 }
 fn default_rehearse_max_bytes() -> u64 {
     512 * 1024 * 1024
@@ -2335,7 +2400,20 @@ mod generations_config_tests {
         let c = load_generations(t.path()).unwrap();
         assert_eq!(c, GenerationsConfig::default());
         assert_eq!(c.window().unwrap().as_secs(), 30 * 60);
-        assert_eq!(c.dir_path(t.path()), t.path().join("generations"));
+        assert_eq!(c.dir_path(t.path()), physical_path(t.path()).join("generations"));
+    }
+
+    #[test]
+    fn a_dir_that_reaches_target_through_a_symbolic_link_is_refused() {
+        // Review M2: a symbolic link alias of target/ passes a lexical check.
+        let t = root_with("[generations]\ndir = \"alias/kept\"");
+        std::fs::create_dir_all(t.path().join("target/release")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("target/release"), t.path().join("alias")).unwrap();
+        let e = load_generations(t.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("inside target/"), "{e:#}");
+        // `..` back out of a missing directory is resolved.
+        let p = physical_path(&t.path().join("missing/../target/x"));
+        assert!(p.starts_with(physical_path(&t.path().join("target"))), "{}", p.display());
     }
 
     #[test]
@@ -2346,6 +2424,9 @@ mod generations_config_tests {
             "[generations]\ncheck_window = \"1m\"\ncheck_interval = \"2m\"",
             "[generations]\nalert_channels = [\"discord-home\"]",
             "[generations]\ndir = \"target/generations\"",
+            "[generations]\ndir = \"scratch/../target/release/kept\"",
+            "[generations]\ndir = \"./target/../target/x\"",
+            "[generations]\nchain_max_generations = 1",
             "[generations]\nunknown_key = 1",
         ] {
             assert!(load_generations(root_with(bad).path()).is_err(), "{bad}");

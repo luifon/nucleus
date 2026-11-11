@@ -705,7 +705,7 @@ pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -
     let origin = Origin::Dashboard { item: n };
     let scope = origin.scope();
     let waiting = pending_for(ctx, &item).is_some_and(|p| p.waiting);
-    let question = store::open_confirmation(&ctx.db, &scope, "", &arrived_at).await?.is_some();
+    let question = store::open_confirmation(&ctx.db, &scope, "", &arrived_at, epoch(ctx)?).await?.is_some();
     let canvas = kind == ReplyKind::Canvas || decide::is_canvas_discussion(text);
     if canvas || !(waiting || question) {
         let r = reply(ctx, n, text, "dashboard").await?;
@@ -746,7 +746,7 @@ pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Re
     let now = crate::timestamp::now();
     let origin = Origin::Dashboard { item: n };
     let msg_ref = dashboard_ref(n)?;
-    let open = store::open_confirmation(&ctx.db, &origin.scope(), &msg_ref, &now).await?.filter(|c| c.id == question);
+    let open = store::open_confirmation(&ctx.db, &origin.scope(), &msg_ref, &now, epoch(ctx)?).await?.filter(|c| c.id == question);
     let Some(c) = open else {
         return refuse(format!("The question about item #{n} is no longer open (answered, replaced or expired); nothing was done."));
     };
@@ -757,8 +757,15 @@ pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Re
 }
 
 /// The open confirmation question of item `n`'s dashboard page, if any.
-pub async fn dashboard_question(db: &SqlitePool, n: i64) -> Result<Option<store::Confirmation>> {
-    store::open_confirmation(db, &decide::dashboard_scope(n), "", &crate::timestamp::now()).await
+pub async fn dashboard_question(db: &SqlitePool, ws: &std::path::Path, n: i64) -> Result<Option<store::Confirmation>> {
+    let epoch = crate::authz_epoch::current(ws)?;
+    store::open_confirmation(db, &decide::dashboard_scope(n), "", &crate::timestamp::now(), epoch).await
+}
+
+/// The current authorization epoch (ADR-043 §4). An unreadable epoch file
+/// is an error, so no confirmation is treated as open (fail closed).
+fn epoch(ctx: &Ctx) -> Result<u64> {
+    crate::authz_epoch::current(&ctx.ws)
 }
 
 /// The [`store::inbound_receive`] key of one dashboard message or answer.
@@ -911,7 +918,7 @@ async fn report_interrupted(ctx: &Ctx) -> Result<()> {
 
 /// The confirmation question open in the DM, if any.
 async fn open_dm_question(ctx: &Ctx) -> Result<Option<i64>> {
-    Ok(store::open_confirmation(&ctx.db, "dm", "", &crate::timestamp::now()).await?.map(|c| c.id))
+    Ok(store::open_confirmation(&ctx.db, "dm", "", &crate::timestamp::now(), epoch(ctx)?).await?.map(|c| c.id))
 }
 
 /// Interpret one stored row once, on the chat session's request.
@@ -1042,7 +1049,7 @@ async fn handle_message(
     // message arrived; otherwise it is neither shown nor replaced. One whose
     // order cannot be confirmed (a missing WhatsApp timestamp) is shown, so
     // an answer to it is recognized and the question asked again.
-    let (open, unverified) = match store::open_confirmation(&ctx.db, &scope, msg_ref, &now).await? {
+    let (open, unverified) = match store::open_confirmation(&ctx.db, &scope, msg_ref, &now, epoch(ctx)?).await? {
         Some(c) => match question_seen(ctx, origin, &c, arrived).await? {
             Seen::Yes => (Some(c), false),
             Seen::Unverified => (Some(c), true),
@@ -1154,7 +1161,7 @@ async fn settle(
         store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
         return Ok(Outcome::Declined { answer: body });
     }
-    if !store::claim_confirmation(&ctx.db, c.id, msg_ref).await? {
+    if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
         return unclear(ctx, origin, pending, None, late, text, msg_ref).await;
     }
     let Some(decision) = Decision::parse(&c.decision) else { bail!("confirmation {} has an unknown decision", c.id) };
@@ -1368,6 +1375,7 @@ async fn decided(
             question: &question,
             asked_by: msg_ref,
             expires_at: &expires,
+            epoch: epoch(ctx)?,
         },
     )
     .await?;

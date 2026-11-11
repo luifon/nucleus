@@ -4,33 +4,40 @@
 //! `<copy> generations install --binary <copy> --root <root>`. With
 //! `generations.lock` held, this:
 //!
-//! 1. identifies the installed generation by the hash of
+//! 1. completes a transaction a crash left in the journal ([`crate::txn`]);
+//! 2. checks that the generations directory belongs to this root and is
+//!    the one recorded while a window or a transaction is open (M3);
+//! 3. identifies the installed generation by the hash of
 //!    `target/release/nucleus`; an installed file that matches no
-//!    generation is adopted as one (the first install that keeps
-//!    generations, or a file installed by other means);
-//! 2. reads the candidate's `--version` and `schema-versions`; a candidate
+//!    generation is adopted as one;
+//! 4. reads the candidate's `--version` and `schema-versions`; a candidate
 //!    that cannot answer is not installed;
-//! 3. stores the candidate as generation N;
-//! 4. snapshots every database whose ledger lacks a version of the
-//!    candidate, into the previous generation's directory; a failed
-//!    snapshot stops the install;
-//! 5. moves a copy of generation N over `target/release/nucleus`;
-//! 6. opens the check window (or a new one in the chain of an open window,
-//!    when the install is a fix inside the window);
-//! 7. removes the oldest generations beyond [`store::KEEP`], never one that
-//!    the open window or the installed binary needs.
+//! 5. refuses an install beyond `chain_max_generations` inside one window,
+//!    and one without free space for its copies plus a later rollback (M7);
+//! 6. stores the candidate as generation N, with the registered databases
+//!    that do not exist yet (`absent_before`, H6);
+//! 7. snapshots every database whose ledger lacks a version of the
+//!    candidate, into the previous generation's directory;
+//! 8. copies the rollback target's binary to `supervisor/nucleus`;
+//! 9. writes the journal (H1), then [`resume`]: moves a copy of generation
+//!    N over `target/release/nucleus` by one rename of a verified copy,
+//!    writes `state.json` and the window, removes generations beyond
+//!    [`store::KEEP`], and removes the journal.
 //!
-//! After the lock is released it restarts the services and starts the
-//! window supervisor from the rollback target's binary. Any failure before
-//! step 5 leaves `target/release/nucleus` unchanged and removes what the
-//! install created.
+//! Any failure before the rename leaves `target/release/nucleus` unchanged
+//! and removes what the install created. A failure after the rename leaves
+//! the journal; the window supervisor (started from the target's binary)
+//! completes the remaining steps. After the lock is released the install
+//! restarts the services and starts the window supervisor.
 
 use crate::deps::{Deps, run_with_timeout};
 use crate::schema::{self, SchemaVersions};
 use crate::store::{self, GenerationRecord, Layout, State};
+use crate::txn::{self, Op, Txn};
 use crate::window::{Status, Window};
 use anyhow::{Context, Result, bail};
 use nucleus_core::config::GenerationsConfig;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,13 +68,80 @@ pub struct Report {
     pub supervisor: Result<(), String>,
 }
 
+/// The journal of an install.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallTxn {
+    pub generation: u64,
+    pub previous: Option<u64>,
+    /// `state.json` after the install.
+    pub state_after: State,
+    /// The window the install opens (or records as abandoned).
+    pub window: Option<Window>,
+    /// The id of the open window this install supersedes.
+    pub supersedes: Option<String>,
+}
+
+/// The candidate's binary was not moved into place: the install can be
+/// undone without touching the installed binary.
+#[derive(Debug)]
+pub struct NotMoved(pub String);
+impl std::fmt::Display for NotMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotMoved {}
+
+/// The workspace root a generations directory belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Owner {
+    format: u32,
+    root: PathBuf,
+}
+
+/// Check and record that `l.dir` is this root's generations directory, and
+/// that no window or transaction is open in another directory recorded for
+/// this root (review M3).
+pub fn claim_directory(l: &Layout) -> Result<()> {
+    let root = nucleus_core::config::physical_path(&l.root);
+    match store::read_json::<Owner>(&l.owner_path())? {
+        Some(o) if nucleus_core::config::physical_path(&o.root) != root => {
+            bail!("{} belongs to the workspace {}, not {}", l.dir.display(), o.root.display(), root.display())
+        }
+        Some(_) => {}
+        None => store::write_json(&l.owner_path(), &Owner { format: store::FORMAT, root: root.clone() })?,
+    }
+    if let Some(old) = store::recorded_location(&l.root)? {
+        if nucleus_core::config::physical_path(&old) != nucleus_core::config::physical_path(&l.dir) {
+            let other = Layout::new(&l.root, &old);
+            let open_window = store::read_json::<Window>(&other.window_path()).ok().flatten().is_some_and(|w| w.is_open());
+            if open_window || other.txn_path().exists() {
+                bail!(
+                    "[generations] dir changed to {} while a check window or a transaction is open in {}; end it there first (`{} generations status --dir {}`)",
+                    l.dir.display(),
+                    old.display(),
+                    other.supervisor_bin().display(),
+                    old.display()
+                );
+            }
+        }
+    }
+    store::write_atomic(&l.location_file(), format!("{}\n", l.dir.display()).as_bytes())
+}
+
 pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) -> Result<Report> {
     std::fs::create_dir_all(&l.dir)?;
     let lock = store::FileLock::acquire(&l.lock_path())?;
+    match txn::recover(l, deps).context("an earlier install or rollback is not finished, and completing it failed; nothing was installed")? {
+        txn::Recovered::Nothing => {}
+        other => eprintln!("completed an interrupted transaction first: {other:?}"),
+    }
+    claim_directory(l)?;
+    store::write_json(&l.settings_path(), cfg)?;
     let mut state = store::load_state(l)?;
     let window = store::read_json::<Window>(&l.window_path())?;
 
-    // 1. The installed generation.
+    // The installed generation.
     let mut adopted = None;
     let previous = match store::identify_installed(l, &state)? {
         Some(n) => Some(n),
@@ -79,7 +153,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         None => None,
     };
 
-    // 2. The candidate answers.
+    // The candidate answers.
     let version = probe(&args.binary, &["--version"], &l.root)?.trim().to_string();
     let schemas = SchemaVersions::parse(&probe(&args.binary, &["schema-versions"], &l.root)?)?;
     let sha = store::sha256_file(&args.binary)?;
@@ -101,7 +175,6 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         }
     }
 
-    // 3. Generation N.
     let n = state.last_number.max(l.generations()?.last().copied().unwrap_or(0)) + 1;
     let open = window.as_ref().filter(|w| w.is_open());
     let (target, chain) = match (open, previous) {
@@ -111,6 +184,32 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         (None, Some(p)) => (Some(p), vec![n]),
         (None, None) => (None, vec![n]),
     };
+    if open.is_some() && chain.len() > cfg.chain_max_generations {
+        bail!(
+            "the open check window already chains {} installs ([generations] chain_max_generations = {}); keep the build or roll it back first: nothing was installed",
+            chain.len() - 1,
+            cfg.chain_max_generations
+        );
+    }
+    let changes = schema::changes(&l.root, &schemas).context("reading the database ledgers")?;
+    // Space: the generation's copy, the temporary file of the rename, the
+    // snapshots, and what a rollback of the whole chain copies later.
+    let bin_bytes = std::fs::metadata(&args.binary)?.len();
+    let mut rollback_dbs: Vec<String> = changes.iter().map(|c| c.db.clone()).collect();
+    if let Some(w) = open {
+        if let Ok(p) = crate::rollback::plan(l, w.target, &w.chain) {
+            rollback_dbs.extend(p.dbs());
+        }
+    }
+    rollback_dbs.sort();
+    rollback_dbs.dedup();
+    let snapshot_bytes: u64 = changes.iter().map(|c| store::db_bytes(&l.root.join(&c.db))).sum();
+    let reserve: u64 = rollback_dbs.iter().map(|d| store::db_bytes(&l.root.join(d))).sum::<u64>() + bin_bytes;
+    store::require_space(&l.dir, 3 * bin_bytes + snapshot_bytes + reserve, "the install and a later rollback")
+        .context("nothing was installed")?;
+
+    let absent_before: Vec<String> =
+        schemas.databases.iter().filter(|d| !l.root.join(&d.db).exists()).map(|d| d.db.clone()).collect();
     let mut record = GenerationRecord {
         format: store::FORMAT,
         number: n,
@@ -124,6 +223,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         installed_over: previous,
         snapshots: None,
         rolled_back_at: None,
+        absent_before,
     };
     let staging = l.dir.join(format!(".staging-gen-{n:06}"));
     let _ = std::fs::remove_dir_all(&staging);
@@ -140,33 +240,32 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.context(format!("storing generation {n}")));
     }
-    let undo_gen = |l: &Layout| {
+    // Removes what this install created. The snapshot directory is removed
+    // only once this install has made it (`take` refuses an existing one).
+    let snapshots_made = std::cell::Cell::new(false);
+    let undo = |l: &Layout| {
+        if let (Some(p), true) = (previous, snapshots_made.get()) {
+            let _ = std::fs::remove_dir_all(l.snapshot_dir(p, n));
+        }
         let _ = std::fs::remove_dir_all(l.gen_dir(n));
     };
 
-    // 4. Snapshots, stored with the generation installed before.
-    let changes = match schema::changes(&l.root, &schemas) {
-        Ok(c) => c,
-        Err(e) => {
-            undo_gen(l);
-            return Err(e.context("reading the database ledgers"));
-        }
-    };
+    // Snapshots, stored with the generation installed before.
     let mut snapshot_dbs = Vec::new();
     if !changes.is_empty() {
         match previous {
             Some(p) => match crate::snapshot::take(l, p, n, &changes) {
                 Ok(r) => {
+                    snapshots_made.set(true);
                     snapshot_dbs = r.databases.clone();
                     record.snapshots = Some(r);
                     if let Err(e) = store::write_json(&l.gen_record(n), &record) {
-                        let _ = std::fs::remove_dir_all(l.snapshot_dir(p, n));
-                        undo_gen(l);
+                        undo(l);
                         return Err(e);
                     }
                 }
                 Err(e) => {
-                    undo_gen(l);
+                    undo(l);
                     return Err(e.context("snapshot before the install failed; the installed binary is unchanged"));
                 }
             },
@@ -177,37 +276,26 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         }
     }
 
-    // 5. The move into the fixed path.
-    if let Err(e) = store::replace_by_rename(&l.gen_bin(n), &l.installed_bin(), |tmp| deps.verifier.verify(tmp)) {
-        if let Some(p) = previous {
-            let _ = std::fs::remove_dir_all(l.snapshot_dir(p, n));
-        }
-        undo_gen(l);
-        return Err(e.context("moving the build into place; the installed binary is unchanged"));
-    }
-    state.last_number = n;
-    state.installed = Some(n);
-    if state.known_good.is_none() && target.is_none() {
+    // The window, and the supervisor copy it needs, before the rename.
+    let mut state_after = state.clone();
+    state_after.last_number = n;
+    state_after.installed = Some(n);
+    if state_after.known_good.is_none() && target.is_none() {
         // The very first generation has nothing to be checked against.
-        state.known_good = Some(n);
+        state_after.known_good = Some(n);
     }
-    store::write_json(&l.state_path(), &state)?;
-
-    // 6. The window.
     let mut no_window = None;
     let mut new_window = None;
+    let mut window_rec = None;
     if let Some(t) = target {
-        let supervisor_ok = supervisor_protocol(l, t);
-        let length = cfg.window()?.as_secs();
-        let interval = cfg.interval()?.as_secs();
-        if let Some(mut old) = window.clone().filter(|w| w.is_open()) {
-            old.close(Status::Superseded, chrono::Utc::now().timestamp(), format!("generation {n} installed inside the window"));
-            store::append_line(&l.windows_log(), &serde_json::to_string(&old)?)?;
-        }
-        let mut w = Window::new(n, t, chain.clone(), chrono::Utc::now().timestamp(), length, interval);
-        match supervisor_ok {
+        let mut w = Window::new(n, t, chain.clone(), chrono::Utc::now().timestamp(), cfg.window()?.as_secs(), cfg.interval()?.as_secs());
+        w.settings = Some(cfg.clone());
+        match supervisor_protocol(l, t) {
             Ok(()) => {
-                store::replace_by_rename(&l.gen_bin(t), &l.supervisor_bin(), |_| Ok(()))?;
+                if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
+                    undo(l);
+                    return Err(e.context("preparing the window supervisor; the installed binary is unchanged"));
+                }
                 new_window = Some(w.clone());
             }
             Err(why) => {
@@ -215,16 +303,43 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                 no_window = Some(why);
             }
         }
-        store::write_json(&l.window_path(), &w)?;
-        if !w.is_open() {
-            store::append_line(&l.windows_log(), &serde_json::to_string(&w)?)?;
-        }
+        window_rec = Some(w);
     } else {
         no_window = Some("this is the first generation; there is nothing to roll back to".to_string());
     }
 
-    // 7. Rotation.
-    let removed = rotate(l, &state, new_window.as_ref())?;
+    // The journal, then the steps.
+    let it = InstallTxn {
+        generation: n,
+        previous,
+        state_after,
+        window: window_rec,
+        supersedes: open.map(|w| w.id.clone()),
+    };
+    let t = Txn { format: store::FORMAT, id: format!("i-{n}"), started_at: store::now(), settings: cfg.clone(), op: Op::Install(Box::new(it.clone())) };
+    if let Err(e) = txn::save(l, &t) {
+        undo(l);
+        let _ = txn::finish(l);
+        return Err(e.context("writing the install journal; the installed binary is unchanged"));
+    }
+    let removed = match resume(l, deps, &t, &it) {
+        Ok(removed) => removed,
+        Err(e) => {
+        if e.downcast_ref::<NotMoved>().is_some() {
+            abandon(l, &it)?;
+            return Err(e.context("the installed binary is unchanged"));
+        }
+        drop(lock);
+        let started = new_window.as_ref().map(|_| deps.launcher.start_supervisor(&l.supervisor_bin(), l));
+        return Err(e.context(format!(
+            "generation {n} is installed but the install did not finish; the window supervisor completes it from the journal{}",
+            match started {
+                Some(Err(se)) => format!(" (starting it failed: {se:#}; the generations-supervisor launchd job starts it within a minute)"),
+                _ => String::new(),
+            }
+        )));
+        }
+    };
     drop(lock);
 
     let restarted = deps.services.restart(&l.installed_bin()).map_err(|e| format!("{e:#}"));
@@ -247,6 +362,65 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     })
 }
 
+/// The steps of an install whose journal is written. Every step can be
+/// repeated. A [`NotMoved`] error means the candidate is not in place and
+/// the install can be undone ([`abandon`]).
+pub fn resume(l: &Layout, deps: &Deps, _t: &Txn, it: &InstallTxn) -> Result<Vec<u64>> {
+    let n = it.generation;
+    let want = store::load_record(l, n).map_err(|e| anyhow::Error::new(NotMoved(format!("{e:#}"))))?.sha256;
+    let installed = store::sha256_file(&l.installed_bin()).ok();
+    if installed.as_deref() != Some(want.as_str()) {
+        let previous_sha = match it.previous {
+            Some(p) => Some(store::load_record(l, p)?.sha256),
+            None => None,
+        };
+        if installed.is_some() && installed != previous_sha {
+            return Err(anyhow::Error::new(NotMoved(
+                "target/release/nucleus was replaced outside the generations while the install was interrupted".into(),
+            )));
+        }
+        // One rename of a verified copy (ADR-030).
+        if let Err(e) = store::replace_by_rename(&l.gen_bin(n), &l.installed_bin(), |tmp| deps.verifier.verify(tmp)) {
+            if store::sha256_file(&l.installed_bin()).ok().as_deref() != Some(want.as_str()) {
+                return Err(anyhow::Error::new(NotMoved(format!("moving the build into place: {e:#}"))));
+            }
+            // The rename happened; only a later step (the directory sync)
+            // failed. The install continues.
+        }
+    }
+    store::write_json(&l.state_path(), &it.state_after)?;
+    let current = store::read_json::<Window>(&l.window_path())?;
+    if let (Some(id), Some(mut old)) = (&it.supersedes, current.clone()) {
+        if &old.id == id && old.is_open() {
+            old.close(Status::Superseded, chrono::Utc::now().timestamp(), format!("generation {n} installed inside the window"));
+            store::append_line(&l.windows_log(), &serde_json::to_string(&old)?)?;
+        }
+    }
+    if let Some(w) = &it.window {
+        let already = current.as_ref().is_some_and(|c| c.id == w.id);
+        if !already {
+            store::write_json(&l.window_path(), w)?;
+            if !w.is_open() {
+                store::append_line(&l.windows_log(), &serde_json::to_string(w)?)?;
+            }
+        }
+    }
+    let w = store::read_json::<Window>(&l.window_path())?;
+    let removed = rotate(l, &it.state_after, w.as_ref())?;
+    txn::finish(l)?;
+    Ok(removed)
+}
+
+/// Undo an install whose candidate was never moved into place: remove its
+/// generation, its snapshots and the journal. The window file is unchanged.
+pub fn abandon(l: &Layout, it: &InstallTxn) -> Result<()> {
+    if let Some(p) = it.previous {
+        let _ = std::fs::remove_dir_all(l.snapshot_dir(p, it.generation));
+    }
+    let _ = std::fs::remove_dir_all(l.gen_dir(it.generation));
+    txn::finish(l)
+}
+
 /// Run the candidate with `args` and return its stdout; any failure stops
 /// the install.
 fn probe(bin: &Path, args: &[&str], root: &Path) -> Result<String> {
@@ -254,6 +428,9 @@ fn probe(bin: &Path, args: &[&str], root: &Path) -> Result<String> {
     let out = run_with_timeout(bin, &a, root, PROBE_TIMEOUT)?;
     if !out.ok {
         bail!("`{} {}` failed: {}", bin.display(), args.join(" "), out.tail);
+    }
+    if out.stdout_truncated {
+        bail!("`{} {}` printed more than {} bytes", bin.display(), args.join(" "), crate::deps::OUTPUT_CAP);
     }
     Ok(out.stdout)
 }
@@ -288,6 +465,7 @@ fn adopt(l: &Layout, state: &mut State) -> Result<u64> {
         installed_over: None,
         snapshots: None,
         rolled_back_at: None,
+        absent_before: Vec::new(),
     };
     store::write_json(&staging.join("generation.json"), &rec)?;
     std::fs::rename(&staging, l.gen_dir(n))?;

@@ -3,7 +3,13 @@
 //! ```text
 //! <dir>/                          [generations] dir, default <root>/generations
 //!   state.json                    last number, installed and known-good generation
+//!   txn.json                      the install or rollback in progress (journal);
+//!                                 its steps are resumed by the next supervisor
 //!   window.json                   the current check window (supervisor-owned)
+//!   settings.json                 the last valid [generations] settings
+//!   owner.json                    the workspace root this directory belongs to
+//!   signing.json                  the pinned designated requirement (ADR-030)
+//!   rounds.log                    every check round, one JSON line per round
 //!   windows.log                   one JSON line per window that ended
 //!   alerts.log                    every alert, also when a channel failed
 //!   generations.lock              flock: install, rollback, state and window writes
@@ -23,8 +29,12 @@
 //! ```
 //!
 //! Every JSON file is written to a temporary file in the same directory,
-//! synced and renamed over the old one. Every change of `state.json` or
-//! `window.json` happens while `generations.lock` is held.
+//! synced and renamed over the old one. Every change of `state.json`,
+//! `txn.json` or `window.json` happens while `generations.lock` is held.
+//!
+//! `<root>/memory/generations-location` holds the absolute path of the
+//! directory, so the launchd job finds the supervisor of a configured
+//! directory after a reboot without reading `nucleus.toml`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -41,7 +51,7 @@ pub const FORMAT: u32 = 1;
 /// The protocol a supervisor speaks (`nucleus generations protocol`). An
 /// install starts a supervisor from an older generation only when that
 /// generation prints this number.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Generations kept (ADR-043 §6).
 pub const KEEP: usize = 3;
@@ -97,6 +107,25 @@ impl Layout {
     }
     pub fn supervisor_log(&self) -> PathBuf {
         self.dir.join("supervisor.log")
+    }
+    pub fn txn_path(&self) -> PathBuf {
+        self.dir.join("txn.json")
+    }
+    pub fn settings_path(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+    pub fn owner_path(&self) -> PathBuf {
+        self.dir.join("owner.json")
+    }
+    pub fn signing_pin(&self) -> PathBuf {
+        self.dir.join("signing.json")
+    }
+    pub fn rounds_log(&self) -> PathBuf {
+        self.dir.join("rounds.log")
+    }
+    /// `<root>/memory/generations-location`.
+    pub fn location_file(&self) -> PathBuf {
+        location_file(&self.root)
     }
 
     /// Generation numbers present on disk, ascending.
@@ -154,6 +183,11 @@ pub struct GenerationRecord {
     /// Set when this generation was rolled back.
     #[serde(default)]
     pub rolled_back_at: Option<String>,
+    /// Databases of this build's registry that did not exist when it was
+    /// installed. A rollback of a chain that starts here removes them
+    /// (moves them aside), because the target never had them (review H6).
+    #[serde(default)]
+    pub absent_before: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -395,6 +429,66 @@ pub fn identify_installed(l: &Layout, state: &State) -> Result<Option<u64>> {
 
 pub fn now() -> String {
     nucleus_core::timestamp::now()
+}
+
+/// `<root>/memory/generations-location`.
+pub fn location_file(root: &Path) -> PathBuf {
+    root.join("memory/generations-location")
+}
+
+/// The generations directory recorded for `root`, if any.
+pub fn recorded_location(root: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::read_to_string(location_file(root)) {
+        Ok(t) if !t.trim().is_empty() => Ok(Some(PathBuf::from(t.trim()))),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", location_file(root).display())),
+    }
+}
+
+/// Bytes free for this user on the file system that holds `path` (or its
+/// nearest existing ancestor).
+pub fn free_bytes(path: &Path) -> Result<u64> {
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        if !p.pop() {
+            bail!("no existing ancestor of {}", path.display());
+        }
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes())?;
+    // SAFETY: statvfs fills the struct it is given; the path is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("statvfs {}", p.display()));
+    }
+    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// Size of a database file with its `-wal` file, 0 when missing.
+pub fn db_bytes(path: &Path) -> u64 {
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    size(path) + size(Path::new(&wal))
+}
+
+/// Space kept free after every planned write: room for the journal, the
+/// records and the logs (review M7).
+pub const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// Fail unless `needed` bytes plus [`SPACE_MARGIN`] are free where `path` is.
+pub fn require_space(path: &Path, needed: u64, what: &str) -> Result<()> {
+    let free = free_bytes(path)?;
+    if free < needed.saturating_add(SPACE_MARGIN) {
+        bail!(
+            "not enough free space for {what}: {} MiB needed (with {} MiB kept free), {} MiB free on the file system of {}",
+            needed.div_ceil(1 << 20),
+            SPACE_MARGIN >> 20,
+            free >> 20,
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

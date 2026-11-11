@@ -91,7 +91,7 @@ pub fn restore(snapshot: &Path, live: &Path) -> Result<()> {
 }
 
 /// Writes in one table that a restore loses.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TableDiff {
     pub table: String,
     /// Rows present now and not in the snapshot.
@@ -100,6 +100,24 @@ pub struct TableDiff {
     pub changed: u64,
     /// Rows in the snapshot that are gone now.
     pub removed: u64,
+    /// Rows present in both that hold a value (other than the column's
+    /// default) in a column the snapshot does not have: the restore drops
+    /// those values (review M6).
+    #[serde(default)]
+    pub dropped_values: u64,
+    /// The columns of `dropped_values`.
+    #[serde(default)]
+    pub dropped_columns: Vec<String>,
+    /// How the rows were compared when not by a key both versions share, or
+    /// why the table could not be compared (review M5).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl TableDiff {
+    fn has_loss(&self) -> bool {
+        self.added + self.changed + self.removed + self.dropped_values > 0 || self.note.is_some()
+    }
 }
 
 /// Writes in one database that a restore loses.
@@ -107,58 +125,67 @@ pub struct TableDiff {
 pub struct DbDiff {
     pub db: String,
     pub tables: Vec<TableDiff>,
+    /// Set when the database could not be compared at all.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl DbDiff {
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty()
+        self.tables.is_empty() && self.note.is_none()
     }
+}
+
+/// The comparison of `now` with `then`, or a [`DbDiff`] that says why there
+/// is none. A comparison never stops a rollback: the copy of the live
+/// database is kept either way (review M5).
+pub fn diff_or_note(db: &str, now: &Path, then: Option<&Path>) -> DbDiff {
+    let res = match then {
+        Some(t) => diff(db, now, t),
+        None => diff_against_nothing(db, now),
+    };
+    res.unwrap_or_else(|e| DbDiff { db: db.to_string(), tables: Vec::new(), note: Some(format!("not compared: {e:#}")) })
+}
+
+/// Every row of `now` counts as added: the database did not exist at the
+/// baseline and the rollback moves it aside.
+fn diff_against_nothing(db: &str, now: &Path) -> Result<DbDiff> {
+    let c = Connection::open_with_flags(now, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let mut out = Vec::new();
+    for (t, _) in tables(&c, "main")? {
+        let added = count(&c, &format!("SELECT count(*) FROM main.{}", q(&t)))?;
+        if added > 0 {
+            out.push(TableDiff { table: t, added, ..Default::default() });
+        }
+    }
+    Ok(DbDiff { db: db.to_string(), tables: out, note: None })
 }
 
 /// Compare a consistent copy of the live database (`now`) with the snapshot
 /// taken before the install (`then`), table by table. Tables the migrations
 /// added count all their rows as added; `schema_migrations` and SQLite's
 /// internal tables are left out. Only tables with a difference are listed.
+///
+/// Rows are matched by the primary key when both versions declare the same
+/// one, else by rowid when both are rowid tables, else by their content in
+/// the columns both versions have (then a changed row counts as one removed
+/// and one added, and the table carries a note). A table that cannot be
+/// compared is listed with the error as its note.
 pub fn diff(db: &str, now: &Path, then: &Path) -> Result<DbDiff> {
     let c = Connection::open_with_flags(now, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     c.execute("ATTACH DATABASE ?1 AS snap", [then.to_string_lossy().as_ref()])?;
     let now_tables = tables(&c, "main")?;
     let then_tables = tables(&c, "snap")?;
     let mut out = Vec::new();
-    for (t, without_rowid) in &now_tables {
+    for (t, now_wr) in &now_tables {
         let d = match then_tables.iter().find(|(n, _)| n == t) {
-            None => TableDiff { table: t.clone(), added: count(&c, &format!("SELECT count(*) FROM main.{}", q(t)))?, changed: 0, removed: 0 },
-            Some(_) => {
-                let cols = common_columns(&c, t)?;
-                if cols.is_empty() {
-                    continue;
-                }
-                let list = cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
-                let tq = q(t);
-                if *without_rowid {
-                    TableDiff {
-                        table: t.clone(),
-                        added: count(&c, &format!("SELECT count(*) FROM (SELECT {list} FROM main.{tq} EXCEPT SELECT {list} FROM snap.{tq})"))?,
-                        changed: 0,
-                        removed: count(&c, &format!("SELECT count(*) FROM (SELECT {list} FROM snap.{tq} EXCEPT SELECT {list} FROM main.{tq})"))?,
-                    }
-                } else {
-                    TableDiff {
-                        table: t.clone(),
-                        added: count(&c, &format!("SELECT count(*) FROM main.{tq} WHERE rowid NOT IN (SELECT rowid FROM snap.{tq})"))?,
-                        changed: count(
-                            &c,
-                            &format!(
-                                "SELECT count(*) FROM (SELECT rowid, {list} FROM main.{tq} WHERE rowid IN (SELECT rowid FROM snap.{tq}) \
-                                 EXCEPT SELECT rowid, {list} FROM snap.{tq})"
-                            ),
-                        )?,
-                        removed: count(&c, &format!("SELECT count(*) FROM snap.{tq} WHERE rowid NOT IN (SELECT rowid FROM main.{tq})"))?,
-                    }
-                }
-            }
+            None => count(&c, &format!("SELECT count(*) FROM main.{}", q(t)))
+                .map(|added| TableDiff { table: t.clone(), added, ..Default::default() })
+                .unwrap_or_else(|e| TableDiff { table: t.clone(), note: Some(format!("not compared: {e:#}")), ..Default::default() }),
+            Some((_, then_wr)) => table_diff(&c, t, !*now_wr && !*then_wr)
+                .unwrap_or_else(|e| TableDiff { table: t.clone(), note: Some(format!("not compared: {e:#}")), ..Default::default() }),
         };
-        if d.added + d.changed + d.removed > 0 {
+        if d.has_loss() {
             out.push(d);
         }
     }
@@ -166,11 +193,97 @@ pub fn diff(db: &str, now: &Path, then: &Path) -> Result<DbDiff> {
         if !now_tables.iter().any(|(n, _)| n == t) {
             let removed = count(&c, &format!("SELECT count(*) FROM snap.{}", q(t)))?;
             if removed > 0 {
-                out.push(TableDiff { table: t.clone(), added: 0, changed: 0, removed });
+                out.push(TableDiff { table: t.clone(), removed, ..Default::default() });
             }
         }
     }
-    Ok(DbDiff { db: db.to_string(), tables: out })
+    Ok(DbDiff { db: db.to_string(), tables: out, note: None })
+}
+
+/// One column of `pragma_table_info`.
+struct Col {
+    name: String,
+    pk: i64,
+    default: Option<String>,
+}
+
+fn columns(c: &Connection, schema: &str, table: &str) -> Result<Vec<Col>> {
+    let mut stmt = c.prepare(&format!("SELECT name, pk, dflt_value FROM pragma_table_info(?1, '{schema}') ORDER BY cid"))?;
+    let v = stmt
+        .query_map([table], |r| Ok(Col { name: r.get(0)?, pk: r.get(1)?, default: r.get(2)? }))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(v)
+}
+
+fn primary_key(cols: &[Col]) -> Vec<String> {
+    let mut pk: Vec<&Col> = cols.iter().filter(|c| c.pk > 0).collect();
+    pk.sort_by_key(|c| c.pk);
+    pk.into_iter().map(|c| c.name.clone()).collect()
+}
+
+fn table_diff(c: &Connection, t: &str, both_rowid: bool) -> Result<TableDiff> {
+    let now_cols = columns(c, "main", t)?;
+    let then_cols = columns(c, "snap", t)?;
+    let then_names: Vec<&str> = then_cols.iter().map(|c| c.name.as_str()).collect();
+    let common: Vec<String> = now_cols.iter().filter(|c| then_names.contains(&c.name.as_str())).map(|c| c.name.clone()).collect();
+    let added_cols: Vec<&Col> = now_cols.iter().filter(|c| !then_names.contains(&c.name.as_str())).collect();
+    let tq = q(t);
+    let (pk_now, pk_then) = (primary_key(&now_cols), primary_key(&then_cols));
+    let key: Option<Vec<String>> = if !pk_now.is_empty() && pk_now == pk_then {
+        Some(pk_now.iter().map(|k| q(k)).collect())
+    } else if both_rowid {
+        Some(vec!["rowid".to_string()])
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        // No key both versions share: compare the rows by content.
+        if common.is_empty() {
+            return Ok(TableDiff { table: t.to_string(), note: Some("not compared: no column in common".into()), ..Default::default() });
+        }
+        let list = common.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        return Ok(TableDiff {
+            table: t.to_string(),
+            added: count(c, &format!("SELECT count(*) FROM (SELECT {list} FROM main.{tq} EXCEPT SELECT {list} FROM snap.{tq})"))?,
+            removed: count(c, &format!("SELECT count(*) FROM (SELECT {list} FROM snap.{tq} EXCEPT SELECT {list} FROM main.{tq})"))?,
+            note: Some("compared by content: the versions share no key; a changed row counts as removed and added".into()),
+            ..Default::default()
+        });
+    };
+    let on = key.iter().map(|k| format!("m.{k} IS s.{k}")).collect::<Vec<_>>().join(" AND ");
+    let differs = common
+        .iter()
+        .filter(|c| !key.contains(&q(c)))
+        .map(|c| format!("m.{0} IS NOT s.{0}", q(c)))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let changed = if differs.is_empty() {
+        0
+    } else {
+        count(c, &format!("SELECT count(*) FROM main.{tq} m JOIN snap.{tq} s ON {on} WHERE {differs}"))?
+    };
+    let mut d = TableDiff {
+        table: t.to_string(),
+        added: count(c, &format!("SELECT count(*) FROM main.{tq} m WHERE NOT EXISTS (SELECT 1 FROM snap.{tq} s WHERE {on})"))?,
+        changed,
+        removed: count(c, &format!("SELECT count(*) FROM snap.{tq} s WHERE NOT EXISTS (SELECT 1 FROM main.{tq} m WHERE {on})"))?,
+        ..Default::default()
+    };
+    if !added_cols.is_empty() {
+        let holds = added_cols
+            .iter()
+            .map(|col| match &col.default {
+                Some(dflt) => format!("m.{} IS NOT ({dflt})", q(&col.name)),
+                None => format!("m.{} IS NOT NULL", q(&col.name)),
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        d.dropped_values = count(c, &format!("SELECT count(*) FROM main.{tq} m JOIN snap.{tq} s ON {on} WHERE {holds}"))?;
+        if d.dropped_values > 0 {
+            d.dropped_columns = added_cols.iter().map(|c| c.name.clone()).collect();
+        }
+    }
+    Ok(d)
 }
 
 /// Ordinary tables of a schema: (name, WITHOUT ROWID). Virtual tables and
@@ -197,22 +310,12 @@ fn tables(c: &Connection, schema: &str) -> Result<Vec<(String, bool)>> {
         .collect())
 }
 
-fn common_columns(c: &Connection, table: &str) -> Result<Vec<String>> {
-    let cols = |schema: &str| -> Result<Vec<String>> {
-        let mut stmt = c.prepare(&format!("SELECT name FROM pragma_table_info(?1, '{schema}')"))?;
-        let v = stmt.query_map([table], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(v)
-    };
-    let then = cols("snap")?;
-    Ok(cols("main")?.into_iter().filter(|c| then.contains(c)).collect())
-}
-
 fn count(c: &Connection, sql: &str) -> Result<u64> {
     let n: i64 = c.query_row(sql, [], |r| r.get(0)).with_context(|| sql.to_string())?;
     Ok(n as u64)
 }
 
-fn q(ident: &str) -> String {
+pub(crate) fn q(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
@@ -221,16 +324,39 @@ pub fn exists_and_opens(path: &Path) -> Result<()> {
     open_existing(path).map(|_| ())
 }
 
-/// The newest snapshot file of `db` among `dirs`, searched in order; the
-/// first directory that holds it wins.
-pub fn find_in(dirs: &[PathBuf], db: &str) -> Result<Option<PathBuf>> {
-    for d in dirs {
-        let set = store::load_snapshot_set(d)?;
-        if let Some(s) = set.databases.iter().find(|s| s.db == db) {
-            return Ok(Some(d.join(&s.file)));
+/// A snapshot about to be restored must open and pass `quick_check`
+/// before anything is changed (preflight of a rollback).
+pub fn verify(snapshot: &Path) -> Result<()> {
+    let c = Connection::open_with_flags(snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("opening {}", snapshot.display()))?;
+    let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        bail!("{} failed quick_check: {check}", snapshot.display());
+    }
+    Ok(())
+}
+
+/// Move a live database and its `-wal`, `-shm` and `-journal` files into
+/// `dest_dir` (a database the rollback target never had, review H6). The
+/// writers are stopped. Moving a file that is already gone is not an error,
+/// so a resumed rollback can repeat it.
+pub fn move_aside(live: &Path, dest_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut from = live.as_os_str().to_owned();
+        from.push(suffix);
+        let from = PathBuf::from(from);
+        let name = from.file_name().context("database path has no file name")?.to_owned();
+        match std::fs::rename(&from, dest_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("moving {} aside", from.display())),
         }
     }
-    Ok(None)
+    if let Some(parent) = live.parent() {
+        store::sync_dir(parent)?;
+    }
+    store::sync_dir(dest_dir)
 }
 
 #[cfg(test)]
@@ -274,8 +400,8 @@ mod tests {
         assert_eq!(
             d.tables,
             vec![
-                TableDiff { table: "fresh".into(), added: 1, changed: 0, removed: 0 },
-                TableDiff { table: "items".into(), added: 1, changed: 1, removed: 1 },
+                TableDiff { table: "fresh".into(), added: 1, ..Default::default() },
+                TableDiff { table: "items".into(), added: 1, changed: 1, removed: 1, ..Default::default() },
             ]
         );
 
@@ -286,6 +412,60 @@ mod tests {
         assert_eq!(crate::schema::ledger(&c).unwrap(), vec![1]);
         let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode, "wal", "the live database stays in WAL mode");
+    }
+
+    fn db_with(path: &Path, sql: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Connection::open(path).unwrap().execute_batch(sql).unwrap();
+    }
+
+    #[test]
+    fn a_rowid_layout_migration_is_compared_by_the_primary_key() {
+        // Review M5 (reproduction F): the snapshot's table is WITHOUT ROWID,
+        // the migrated one is a rowid table with the same primary key.
+        let t = tempfile::tempdir().unwrap();
+        let then = t.path().join("then.db");
+        let now = t.path().join("now.db");
+        db_with(&then, "CREATE TABLE items(id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO items VALUES('1','same'),('2','old');");
+        db_with(&now, "CREATE TABLE items(id TEXT PRIMARY KEY, v TEXT); INSERT INTO items VALUES('1','same'),('2','new'),('3','added');");
+        let d = diff("memory/a.db", &now, &then).unwrap();
+        assert_eq!(d.tables, vec![TableDiff { table: "items".into(), added: 1, changed: 1, ..Default::default() }]);
+
+        // No key in common: compared by content, with a note, never an error.
+        let now2 = t.path().join("now2.db");
+        db_with(&now2, "CREATE TABLE items(id TEXT, v TEXT) WITHOUT ROWID; INSERT INTO items VALUES('1','same');".replace(" WITHOUT ROWID", "").as_str());
+        let d = diff("memory/a.db", &now2, &then).unwrap();
+        assert_eq!((d.tables[0].added, d.tables[0].removed), (0, 1));
+        assert!(d.tables[0].note.as_deref().unwrap().contains("by content"));
+
+        // A database that cannot be compared still yields a report.
+        let broken = t.path().join("broken.db");
+        std::fs::write(&broken, b"not a database").unwrap();
+        let d = diff_or_note("memory/a.db", &broken, Some(&then));
+        assert!(d.note.as_deref().unwrap().starts_with("not compared"), "{d:?}");
+        assert!(!d.is_empty());
+    }
+
+    #[test]
+    fn values_in_an_added_column_are_reported_as_lost() {
+        // Review M6 (reproduction E): an existing row changed only in a
+        // column the migration added.
+        let t = tempfile::tempdir().unwrap();
+        let then = t.path().join("then.db");
+        let now = t.path().join("now.db");
+        db_with(&then, "CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO items VALUES(1,'same'),(2,'same');");
+        db_with(
+            &now,
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT, extra TEXT, n INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO items VALUES(1,'same','only lost write',0),(2,'same',NULL,0);",
+        );
+        let d = diff("memory/a.db", &now, &then).unwrap();
+        assert_eq!(d.tables.len(), 1, "{d:?}");
+        assert_eq!((d.tables[0].changed, d.tables[0].dropped_values), (0, 1));
+        assert_eq!(d.tables[0].dropped_columns, vec!["extra".to_string(), "n".to_string()]);
+        let text = crate::rollback::describe_lost(&[d]);
+        assert!(!text.contains("no writes"), "{text}");
+        assert!(text.contains("1 rows with values in columns added since the snapshot (extra, n)"), "{text}");
     }
 
     #[test]

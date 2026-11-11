@@ -19,12 +19,14 @@
 
 pub mod deps;
 pub mod install;
+pub mod reconcile;
 pub mod rollback;
 pub mod schema;
 pub mod selftest;
 pub mod snapshot;
 pub mod store;
 pub mod supervisor;
+pub mod txn;
 pub mod window;
 
 use anyhow::{Context, Result, bail};
@@ -60,15 +62,22 @@ enum Cmd {
         #[arg(long)]
         source_rev: Option<String>,
     },
-    /// Run the window supervisor until no window is open.
+    /// Run the window supervisor until no window and no transaction is open.
     Supervise {
         #[arg(long)]
         root: Option<PathBuf>,
+        /// The generations directory; without it, `nucleus.toml`, then
+        /// `memory/generations-location`.
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
-    /// Show the generations, their snapshots and the check window.
+    /// Show the generations, their snapshots, the check window and any
+    /// unfinished transaction.
     Status {
         #[arg(long)]
         root: Option<PathBuf>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -76,11 +85,15 @@ enum Cmd {
     Keep {
         #[arg(long)]
         root: Option<PathBuf>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
     /// Roll the build under check back now ("roll back now").
     RollbackNow {
         #[arg(long)]
         root: Option<PathBuf>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
     /// Print the window supervisor protocol of this build.
     Protocol,
@@ -107,6 +120,30 @@ fn layout(root: &Path, cfg: &GenerationsConfig) -> Layout {
     Layout::new(root, &cfg.dir_path(root))
 }
 
+/// The layout and settings of a recovery command (supervise, status, keep,
+/// rollback-now). They work when `nucleus.toml` cannot be read (review
+/// M4): the directory comes from `--dir`, else the settings, else
+/// `memory/generations-location`; the settings come from `nucleus.toml`,
+/// else the last valid copy in `<dir>/settings.json`, else the defaults.
+fn locate(root: &Path, dir: Option<PathBuf>) -> Result<(Layout, GenerationsConfig)> {
+    let loaded = nucleus_core::config::load_generations(root);
+    let dir = match (dir, &loaded) {
+        (Some(d), _) => nucleus_core::config::physical_path(&d),
+        (None, Ok(cfg)) => cfg.dir_path(root),
+        (None, Err(e)) => store::recorded_location(root)?
+            .with_context(|| format!("[generations] cannot be read ({e:#}) and no generations directory is recorded; pass --dir"))?,
+    };
+    let l = Layout::new(root, &dir);
+    let cfg = match loaded {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[generations] cannot be read ({e:#}); using the last valid settings");
+            store::read_json::<GenerationsConfig>(&l.settings_path())?.unwrap_or_default()
+        }
+    };
+    Ok((l, cfg))
+}
+
 struct Production {
     verifier: Box<dyn deps::Verifier>,
     services: Box<dyn deps::Services>,
@@ -117,8 +154,8 @@ struct Production {
 impl Production {
     fn new(l: &Layout, cfg: &GenerationsConfig) -> Result<Self> {
         Ok(Self {
-            verifier: if cfg.verify_signature { Box::new(Codesign::from_env()) } else { Box::new(NoVerify) },
-            services: if cfg.restart_services { Box::new(LaunchdServices::from_env()?) } else { Box::new(NoRestart) },
+            verifier: if cfg.verify_signature { Box::new(Codesign::from_env(l)) } else { Box::new(NoVerify) },
+            services: if cfg.restart_services { Box::new(LaunchdServices::from_env(&l.root)?) } else { Box::new(NoRestart) },
             alerter: ChannelAlerter { root: l.root.clone(), log: l.alerts_log(), channels: cfg.alert_channels.clone() },
             launcher: DetachedLauncher,
         })
@@ -150,28 +187,29 @@ fn run_sync(cli: Cli) -> Result<()> {
             print_install(&l, &r);
             Ok(())
         }
-        Cmd::Supervise { root } => {
+        Cmd::Supervise { root, dir } => {
             let root = resolve_root(root)?;
-            let cfg = nucleus_core::config::load_generations(&root)?;
-            let l = layout(&root, &cfg);
+            let (l, cfg) = locate(&root, dir)?;
+            // An unfinished transaction is completed with the settings it
+            // started with.
+            let cfg = txn::load(&l).ok().flatten().map(|t| t.settings).unwrap_or(cfg);
             let p = Production::new(&l, &cfg)?;
             let loader = || nucleus_core::config::load_generations(&root);
             supervisor::supervise(&l, &loader, &p.deps())
         }
-        Cmd::Status { root, json } => {
+        Cmd::Status { root, dir, json } => {
             let root = resolve_root(root)?;
-            let cfg = nucleus_core::config::load_generations(&root)?;
-            status(&layout(&root, &cfg), json)
+            let (l, _) = locate(&root, dir)?;
+            status(&l, json)
         }
-        Cmd::Keep { root } => answer(root, window::Decision::Keep),
-        Cmd::RollbackNow { root } => answer(root, window::Decision::RollBackNow),
+        Cmd::Keep { root, dir } => answer(root, dir, window::Decision::Keep),
+        Cmd::RollbackNow { root, dir } => answer(root, dir, window::Decision::RollBackNow),
     }
 }
 
-fn answer(root: Option<PathBuf>, d: window::Decision) -> Result<()> {
+fn answer(root: Option<PathBuf>, dir: Option<PathBuf>, d: window::Decision) -> Result<()> {
     let root = resolve_root(root)?;
-    let cfg = nucleus_core::config::load_generations(&root)?;
-    let l = layout(&root, &cfg);
+    let (l, _) = locate(&root, dir)?;
     let w = supervisor::answer(&l, d)?;
     // No supervisor holds its lock: start one from the rollback target's copy,
     // so the answer is applied now instead of at the next launchd start.
@@ -223,13 +261,17 @@ fn print_install(l: &Layout, r: &install::Report) {
 fn status(l: &Layout, json: bool) -> Result<()> {
     let state = store::load_state(l)?;
     let window = store::read_json::<window::Window>(&l.window_path())?;
+    let journal = txn::load(l)?;
     let mut gens = Vec::new();
     for n in l.generations()? {
         gens.push(store::load_record(l, n)?);
     }
     if json {
-        println!("{}", serde_json::json!({ "state": state, "generations": gens, "window": window }));
+        println!("{}", serde_json::json!({ "state": state, "generations": gens, "window": window, "transaction": journal }));
         return Ok(());
+    }
+    if let Some(t) = &journal {
+        println!("unfinished transaction {} (started {}): the window supervisor completes it", t.id, t.started_at);
     }
     for g in &gens {
         let mut marks = Vec::new();
@@ -282,6 +324,7 @@ fn rollback_sync(root: Option<PathBuf>) -> Result<()> {
     let p = Production::new(&l, &cfg)?;
     let report = {
         let _lock = store::FileLock::acquire(&l.lock_path())?;
+        txn::recover(&l, &p.deps()).context("an earlier install or rollback is not finished, and completing it failed")?;
         if let Some(w) = store::read_json::<window::Window>(&l.window_path())?.filter(|w| w.is_open()) {
             drop(_lock);
             supervisor::answer(&l, window::Decision::RollBackNow)?;
@@ -300,11 +343,11 @@ fn rollback_sync(root: Option<PathBuf>) -> Result<()> {
             bail!("generation {previous}, installed before {installed}, is no longer kept");
         }
         let plan = rollback::plan(&l, previous, &[installed])?;
-        if !plan.restores.is_empty() {
+        if !plan.actions.is_empty() {
             let lost = rollback::preview_lost(&l, &plan)?;
             println!(
                 "generation {installed} changed the schema of {}. A rollback to generation {previous} restores their snapshots and loses these writes:\n{}",
-                plan.restores.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", "),
+                plan.dbs().join(", "),
                 rollback::describe_lost(&lost)
             );
             bail!(
@@ -313,8 +356,15 @@ fn rollback_sync(root: Option<PathBuf>) -> Result<()> {
         }
         rollback::run(
             &l,
+            &cfg,
             &p.deps(),
-            &rollback::Request { target: previous, chain: vec![installed], reason: "nucleus rollback".into(), restore_allowed: false },
+            &rollback::Request {
+                target: previous,
+                chain: vec![installed],
+                reason: "nucleus rollback".into(),
+                restore_allowed: false,
+                window_id: None,
+            },
         )?
     };
     println!("rolled back from generation {} to {}; binary only, no data lost", report.from, report.target);

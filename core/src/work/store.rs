@@ -423,6 +423,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 10, name: "note details", step: crate::migrate::Step::Sql(SCHEMA_V10) },
     crate::migrate::Migration { version: 11, name: "last viewed", step: crate::migrate::Step::Sql(SCHEMA_V11) },
     crate::migrate::Migration { version: 12, name: "deferred notices", step: crate::migrate::Step::Sql(SCHEMA_V12) },
+    crate::migrate::Migration { version: 13, name: "confirmation epoch", step: crate::migrate::Step::Sql(SCHEMA_V13) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -493,8 +494,17 @@ const SCHEMA_V11: &str = "ALTER TABLE items ADD COLUMN last_viewed_at TEXT";
 /// nothing is sent).
 const SCHEMA_V12: &str = "ALTER TABLE item_messages ADD COLUMN wa_hold TEXT";
 
+/// The authorization epoch a confirmation was asked in (ADR-043 §4). A
+/// confirmation counts as open only in the epoch it was asked in
+/// ([`open_confirmation`], [`claim_confirmation`]), so a question that a
+/// snapshot restore brings back is refused even when the restore stopped
+/// before it closed the open questions. Rows that exist when this runs get
+/// epoch 0: in a later epoch they are refused, and the operator is asked
+/// again.
+const SCHEMA_V13: &str = "ALTER TABLE confirmations ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0";
+
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the item tables exist.
@@ -1712,10 +1722,12 @@ pub struct Confirmation {
     pub state: String,
     pub created_at: String,
     pub expires_at: String,
+    /// The authorization epoch it was asked in (ADR-043 §4).
+    pub epoch: i64,
 }
 
 const CONFIRMATION_COLUMNS: &str =
-    "id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state, created_at, expires_at";
+    "id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state, created_at, expires_at, epoch";
 
 /// What a new confirmation binds to.
 pub struct NewConfirmation<'a> {
@@ -1728,6 +1740,8 @@ pub struct NewConfirmation<'a> {
     /// The operator message the question answers.
     pub asked_by: &'a str,
     pub expires_at: &'a str,
+    /// The current authorization epoch (`authz_epoch::current`).
+    pub epoch: u64,
 }
 
 /// Ask a confirmation: an earlier open question in the same scope is
@@ -1742,8 +1756,8 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
         .execute(&mut *tx)
         .await?;
     let id = sqlx::query(
-        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at, epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
     )
     .bind(c.scope)
     .bind(c.item_id)
@@ -1754,6 +1768,7 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     .bind(c.asked_by)
     .bind(&now)
     .bind(c.expires_at)
+    .bind(epoch_i64(c.epoch)?)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -1762,18 +1777,23 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     Ok(id)
 }
 
+fn epoch_i64(epoch: u64) -> Result<i64> {
+    i64::try_from(epoch).context("authorization epoch out of range")
+}
+
 /// The open question in `scope` that operator message `msg_ref` may answer:
-/// pending, not expired at `now`, and not being answered by another
-/// message.
-pub async fn open_confirmation(pool: &SqlitePool, scope: &str, msg_ref: &str, now: &str) -> Result<Option<Confirmation>> {
+/// pending, not expired at `now`, asked in the current authorization epoch
+/// `epoch` (ADR-043 §4), and not being answered by another message.
+pub async fn open_confirmation(pool: &SqlitePool, scope: &str, msg_ref: &str, now: &str, epoch: u64) -> Result<Option<Confirmation>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CONFIRMATION_COLUMNS} FROM confirmations
-          WHERE scope = ?1 AND state = 'pending' AND expires_at > ?3 AND (answer_ref IS NULL OR answer_ref = ?2)
+          WHERE scope = ?1 AND state = 'pending' AND expires_at > ?3 AND (answer_ref IS NULL OR answer_ref = ?2) AND epoch = ?4
           ORDER BY id DESC LIMIT 1"
     ))
     .bind(scope)
     .bind(msg_ref)
     .bind(now)
+    .bind(epoch_i64(epoch)?)
     .fetch_optional(pool)
     .await?)
 }
@@ -1799,13 +1819,16 @@ pub async fn expire_confirmations(pool: &SqlitePool, scope: &str, now: &str) -> 
 }
 
 /// Record that operator message `msg_ref` is being applied as the answer
-/// to confirmation `id`. False when the question is no longer open for it.
-pub async fn claim_confirmation(pool: &SqlitePool, id: i64, msg_ref: &str) -> Result<bool> {
+/// to confirmation `id`. False when the question is no longer open for it,
+/// or was asked in another authorization epoch than `epoch` (ADR-043 §4).
+pub async fn claim_confirmation(pool: &SqlitePool, id: i64, msg_ref: &str, epoch: u64) -> Result<bool> {
     let res = sqlx::query(
-        "UPDATE confirmations SET answer_ref = ?2 WHERE id = ?1 AND state = 'pending' AND (answer_ref IS NULL OR answer_ref = ?2)",
+        "UPDATE confirmations SET answer_ref = ?2
+          WHERE id = ?1 AND state = 'pending' AND (answer_ref IS NULL OR answer_ref = ?2) AND epoch = ?3",
     )
     .bind(id)
     .bind(msg_ref)
+    .bind(epoch_i64(epoch)?)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)

@@ -2,10 +2,16 @@
 //!
 //! It runs from `<dir>/supervisor/nucleus`, a copy of the rollback target's
 //! binary, never from the candidate. It holds `supervisor.lock` for its
-//! lifetime (one supervisor at a time), runs the checks against the
-//! installed candidate as child processes with a deadline, sends the
-//! alerts, applies the operator's answers recorded in `window.json`, and
-//! performs the rollback. It exits when no window is open.
+//! lifetime (one supervisor at a time). On every pass it first completes a
+//! transaction a crash left in the journal ([`crate::txn::recover`]), then
+//! runs the checks against the installed candidate as child processes with
+//! a deadline, sends the alerts, applies the operator's answers recorded in
+//! `window.json`, and performs the rollback. It exits when no window and no
+//! transaction is open.
+//!
+//! The settings come from `nucleus.toml` on every pass; when it cannot be
+//! read, the settings stored with the window are used and one alert is sent
+//! (review M4).
 //!
 //! Every change of `window.json` is made with `generations.lock` held. The
 //! checks run without it; a round whose window was replaced meanwhile (a
@@ -17,7 +23,7 @@
 use crate::deps::{Deps, run_with_timeout};
 use crate::rollback;
 use crate::store::{self, Layout};
-use crate::window::{AlertKind, CheckResult, EndReason, Next, Round, Status, Window};
+use crate::window::{AlertKind, CheckResult, EndReason, Next, Round, Status, Window, evaluate_services};
 use anyhow::Result;
 use nucleus_core::config::GenerationsConfig;
 use std::time::Duration;
@@ -26,8 +32,11 @@ use std::time::Duration;
 /// operator are seen within this time).
 const POLL: Duration = Duration::from_secs(1);
 
+/// Pause between two attempts at completing an interrupted transaction.
+const RECOVERY_RETRY: Duration = Duration::from_secs(5);
+
 /// The check commands of one round.
-pub fn run_round(l: &Layout, cfg: &GenerationsConfig, w: &Window) -> Result<Round> {
+pub fn run_round(l: &Layout, cfg: &GenerationsConfig, w: &Window, deps: &Deps) -> Result<Round> {
     let started_at = chrono::Utc::now().timestamp();
     let timeout = cfg.timeout()?;
     let bin = l.installed_bin();
@@ -45,6 +54,13 @@ pub fn run_round(l: &Layout, cfg: &GenerationsConfig, w: &Window) -> Result<Roun
         let program = if std::path::Path::new(first).is_absolute() { first.into() } else { l.root.join(first) };
         let args = rest.iter().map(|a| a.replace("{since}", &w.started_at.to_string())).collect();
         run("services", &program, args);
+    }
+    // The launchd jobs that run the binary: loaded, alive, no failed exit
+    // and no restart loop since the window started (review H7).
+    match deps.services.health(&bin) {
+        Ok(now) if !now.is_empty() => checks.push(evaluate_services(w.service_baseline.as_deref().unwrap_or(&[]), &now)),
+        Ok(_) => {}
+        Err(e) => checks.push(CheckResult { name: "service-health".into(), ok: false, detail: format!("{e:#}") }),
     }
     Ok(Round { started_at, finished_at: chrono::Utc::now().timestamp(), checks })
 }
@@ -103,10 +119,19 @@ pub mod texts {
 
     pub fn rolled_back(r: &rollback::Report, why: &str) -> String {
         let mut s = format!("↩️ Rolled back from generation {} to {} ({why}).", r.from, r.target);
-        if r.restored.is_empty() {
+        if r.restored.is_empty() && r.removed.is_empty() {
             s.push_str(" Binary only; no data was lost.");
         } else {
-            s.push_str(&format!(" Restored: {}. Writes lost:\n{}", r.restored.join(", "), rollback::describe_lost(&r.lost)));
+            if !r.restored.is_empty() {
+                s.push_str(&format!(" Restored: {}.", r.restored.join(", ")));
+            }
+            if !r.removed.is_empty() {
+                s.push_str(&format!(" Moved aside (created after the rollback target): {}.", r.removed.join(", ")));
+            }
+            s.push_str(&format!(" Writes lost:\n{}", rollback::describe_lost(&r.lost)));
+            if !r.reconciled.is_empty() {
+                s.push_str(&format!("\nQueued work checked against what already happened:\n{}", crate::reconcile::describe(&r.reconciled)));
+            }
             if let Some(d) = &r.replaced_dir {
                 s.push_str(&format!("\nThe databases before the restore are kept in {}.", d.display()));
             }
@@ -125,22 +150,73 @@ pub mod texts {
         )
     }
 
+    pub fn rollback_blocked(w: &Window, e: &str) -> String {
+        format!(
+            "🛑 The rollback of generation {} to {} cannot start: {e}. Nothing was changed; it is tried again every check interval.",
+            w.candidate, w.target
+        )
+    }
+
+    pub fn recovery_failed(e: &anyhow::Error) -> String {
+        format!("🛑 An interrupted install or rollback could not be completed yet: {e:#}. It is tried again; `nucleus generations status` shows the journal.")
+    }
+
+    pub fn install_abandoned(generation: u64, why: &str) -> String {
+        format!("⚠️ The install of generation {generation} was interrupted before the build was moved into place and was undone ({why}). The installed binary is unchanged.")
+    }
+
+    pub fn settings_unreadable(e: &anyhow::Error) -> String {
+        format!("⚠️ [generations] in nucleus.toml cannot be read ({e:#}). The check window continues with the settings it started with.")
+    }
+
     pub fn abandoned(w: &Window, why: &str) -> String {
         format!("⚠️ The check window of generation {} stopped: {why}. No automatic rollback.", w.candidate)
     }
 }
 
-/// Run until no window is open. Returns when the supervisor ends.
+/// Run until no window and no transaction is open. Returns when the
+/// supervisor ends.
 pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>, deps: &Deps) -> Result<()> {
     let Some(_running) = store::FileLock::try_acquire(&l.supervisor_lock())? else {
         eprintln!("another window supervisor runs; exiting");
         return Ok(());
     };
     let mut running = Some(_running);
+    let mut recovery_alerted: Option<String> = None;
     loop {
-        let cfg = cfg_loader()?;
         let now = chrono::Utc::now().timestamp();
         let lock = store::FileLock::acquire(&l.lock_path())?;
+
+        // 1. A transaction a crash left unfinished (reviews H1, H2).
+        if l.txn_path().exists() {
+            let id = crate::txn::load(l).ok().flatten().map(|t| t.id).unwrap_or_default();
+            match crate::txn::recover(l, deps) {
+                Ok(done) => {
+                    drop(lock);
+                    recovery_alerted = None;
+                    match done {
+                        crate::txn::Recovered::RollbackCompleted(report, why) => deps.alerter.alert(
+                            &format!("{id}:recovered-rollback"),
+                            &texts::rolled_back(&report, &format!("{why}; completed after an interruption")),
+                        ),
+                        crate::txn::Recovered::InstallAbandoned { generation, why } => {
+                            deps.alerter.alert(&format!("{id}:install-abandoned"), &texts::install_abandoned(generation, &why))
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    drop(lock);
+                    if recovery_alerted.as_deref() != Some(id.as_str()) {
+                        deps.alerter.alert(&format!("{id}:recovery-failed"), &texts::recovery_failed(&e));
+                        recovery_alerted = Some(id);
+                    }
+                    std::thread::sleep(RECOVERY_RETRY);
+                }
+            }
+            continue;
+        }
+
         let Some(mut w) = store::read_json::<Window>(&l.window_path())? else {
             drop(running.take());
             drop(lock);
@@ -151,6 +227,24 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
             drop(lock);
             return Ok(());
         }
+
+        // 2. The settings (review M4).
+        let cfg = match cfg_loader() {
+            Ok(c) => c,
+            Err(e) => {
+                let fallback = w
+                    .settings
+                    .clone()
+                    .or_else(|| store::read_json::<GenerationsConfig>(&l.settings_path()).ok().flatten())
+                    .unwrap_or_default();
+                if !w.settings_alerted {
+                    w.settings_alerted = true;
+                    store::write_json(&l.window_path(), &w)?;
+                    deps.alerter.alert(&format!("{}:settings", w.id), &texts::settings_unreadable(&e));
+                }
+                fallback
+            }
+        };
         if w.apply_lengths(cfg.window()?.as_secs(), cfg.interval()?.as_secs()) {
             store::write_json(&l.window_path(), &w)?;
         }
@@ -161,6 +255,11 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
             drop(lock);
             deps.alerter.alert(&format!("{}:abandoned", w.id), &texts::abandoned(&w, &why));
             continue;
+        }
+        // The services' state when the window started (review H7).
+        if w.service_baseline.is_none() {
+            w.service_baseline = Some(deps.services.health(&l.installed_bin()).unwrap_or_default());
+            store::write_json(&l.window_path(), &w)?;
         }
         match w.next(now) {
             Next::Done => {
@@ -182,6 +281,8 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                     EndReason::WindowEnd => "checks passed at the end of the window",
                 });
                 finish(l, &w)?;
+                // The chain is no longer protected (review M7).
+                let _ = crate::install::rotate(l, &state, Some(&w));
                 drop(lock);
                 // Alert-first: a build that never failed is accepted silently.
                 if reason == EndReason::Operator || w.alerted {
@@ -189,6 +290,11 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                 }
             }
             Next::RollBack(reason) => {
+                if w.rollback_retry_at.is_some_and(|at| now < at) {
+                    drop(lock);
+                    std::thread::sleep(POLL);
+                    continue;
+                }
                 let why = match reason {
                     EndReason::Operator => "the operator asked to roll back now".to_string(),
                     EndReason::WindowEnd => format!(
@@ -196,30 +302,48 @@ pub fn supervise(l: &Layout, cfg_loader: &dyn Fn() -> Result<GenerationsConfig>,
                         w.last_round.as_ref().map(|r| r.failed_names().join(", ")).unwrap_or_default()
                     ),
                 };
-                let req = rollback::Request { target: w.target, chain: w.chain.clone(), reason: why.clone(), restore_allowed: true };
-                match rollback::run(l, deps, &req) {
+                let req = rollback::Request {
+                    target: w.target,
+                    chain: w.chain.clone(),
+                    reason: why.clone(),
+                    restore_allowed: true,
+                    window_id: Some(w.id.clone()),
+                };
+                match rollback::run(l, &cfg, deps, &req) {
                     Ok(report) => {
-                        w.close(Status::RolledBack, chrono::Utc::now().timestamp(), why.clone());
-                        finish(l, &w)?;
                         drop(lock);
                         deps.alerter.alert(&format!("{}:rolled-back", w.id), &texts::rolled_back(&report, &why));
                     }
-                    Err(e) => {
-                        w.close(Status::Abandoned, chrono::Utc::now().timestamp(), format!("rollback failed: {e:#}"));
-                        finish(l, &w)?;
+                    Err(e) if e.downcast_ref::<rollback::NotStarted>().is_some() => {
+                        // Nothing changed: the window stays open and the
+                        // rollback is tried again after one interval.
+                        let msg = format!("{e:#}");
+                        let first = w.rollback_retry.is_none();
+                        w.rollback_retry = Some(msg.clone());
+                        w.rollback_retry_at = Some(now + w.interval_secs as i64);
+                        store::write_json(&l.window_path(), &w)?;
                         drop(lock);
-                        deps.alerter.alert(&format!("{}:rollback-failed", w.id), &texts::rollback_failed(&w, &e));
+                        if first {
+                            deps.alerter.alert(&format!("{}:rollback-blocked", w.id), &texts::rollback_blocked(&w, &msg));
+                        }
+                    }
+                    Err(e) => {
+                        // The journal holds the rollback; the next pass
+                        // completes it.
+                        drop(lock);
+                        deps.alerter.alert(&format!("{}:rollback-interrupted", w.id), &texts::rollback_failed(&w, &e));
                     }
                 }
             }
             Next::RunChecks { .. } => {
                 drop(lock);
-                let round = run_round(l, &cfg, &w)?;
+                let round = run_round(l, &cfg, &w, deps)?;
                 let lock = store::FileLock::acquire(&l.lock_path())?;
                 let Some(mut current) = store::read_json::<Window>(&l.window_path())? else { continue };
                 if current.id != w.id || !current.is_open() {
                     continue; // replaced by a fix, or answered meanwhile
                 }
+                let _ = store::append_line(&l.rounds_log(), &serde_json::json!({ "window": current.id, "round": round }).to_string());
                 let snapshot_dbs = snapshot_dbs(l, &current);
                 let alert = current.record(round.clone());
                 store::write_json(&l.window_path(), &current)?;
@@ -255,7 +379,7 @@ fn installed_mismatch(l: &Layout, w: &Window) -> Option<String> {
 
 /// The databases a rollback of this window would restore.
 fn snapshot_dbs(l: &Layout, w: &Window) -> Vec<String> {
-    rollback::plan(l, w.target, &w.chain).map(|p| p.restores.into_iter().map(|(d, _)| d).collect()).unwrap_or_default()
+    rollback::plan(l, w.target, &w.chain).map(|p| p.dbs()).unwrap_or_default()
 }
 
 /// Record an operator answer for the open window. The supervisor applies it.

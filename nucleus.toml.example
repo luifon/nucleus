@@ -420,7 +420,13 @@ max_runtime_hours = 12
 # schema a new build changes, and starts a check window after every install.
 # A window supervisor started from the previous generation runs the checks;
 # a failed check alerts at once, and a build still failing at the end of the
-# window is rolled back. Every key is optional.
+# window is rolled back. Every key is optional. `dir` must resolve (after
+# symbolic links and `..`) outside target/. `chain_max_generations` bounds the
+# installs one window may chain (a failing build and its fixes). With
+# `restart_services`, a rollback that restores snapshots stops the Nucleus
+# launchd jobs first and refuses when they do not stop; the signature check
+# compares the designated requirement (identifier and leaf certificate hash)
+# with NUCLEUS_CODESIGN_REQUIREMENT, or with the one pinned at the first check.
 # [generations]
 # dir = "generations"
 # check_window = "30m"
@@ -431,3 +437,4 @@ max_runtime_hours = 12
 # verify_signature = true
 # restart_services = true
 # rehearse_max_bytes = 536870912
+# chain_max_generations = 4
