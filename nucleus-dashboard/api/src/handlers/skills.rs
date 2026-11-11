@@ -61,6 +61,9 @@ pub struct SkillsState {
     /// `memory/reminders.db`. Writes refuse to run without it, because they
     /// cannot check which reminders reference a skill.
     pub reminders: Option<SqlitePool>,
+    /// The operator confirmation of ADR-040 §6: accepting a suggestion
+    /// needs this browser's unlock.
+    pub gate: std::sync::Arc<super::operator_gate::OperatorGate>,
     write_lock: tokio::sync::Mutex<()>,
 }
 
@@ -74,7 +77,9 @@ impl SkillsState {
     }
 
     pub fn with_roots(roots: LibraryRoots, private_repo: PathBuf, reminders: Option<SqlitePool>) -> Self {
-        Self { roots, private_repo, reminders, write_lock: tokio::sync::Mutex::new(()) }
+        // Fail closed until the caller passes the dashboard's gate.
+        let gate = std::sync::Arc::new(super::operator_gate::OperatorGate::new(Default::default()));
+        Self { roots, private_repo, reminders, gate, write_lock: tokio::sync::Mutex::new(()) }
     }
 
     /// The workspace root (the parent of `.nucleus`).
@@ -955,6 +960,8 @@ pub enum SkillsError {
     Forbidden(String),
     /// 422 — a suggestion draft failed core's checks; `issues` lists them.
     Invalid { message: String, issues: Vec<String> },
+    /// 401/403 — the operator confirmation of ADR-040 §6 is missing.
+    Gate(super::operator_gate::GateError),
 }
 
 impl From<JsonRejection> for SkillsError {
@@ -988,6 +995,12 @@ impl IntoResponse for SkillsError {
                 issues = list;
                 (StatusCode::UNPROCESSABLE_ENTITY, message)
             }
+            Self::Gate(g) => match g {
+                super::operator_gate::GateError::Locked(m) => (StatusCode::UNAUTHORIZED, m),
+                super::operator_gate::GateError::Unavailable(m) | super::operator_gate::GateError::CrossSite(m) => {
+                    (StatusCode::FORBIDDEN, m)
+                }
+            },
         };
         (code, Json(SkillsErrorBody { error, reminders, issues })).into_response()
     }
