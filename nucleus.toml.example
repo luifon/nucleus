@@ -608,3 +608,38 @@ enabled = false
 # url = "http://100.64.0.20:7787"
 # tailscale_node = "worker.example-tailnet.ts.net"
 # tailscale_tag = "tag:nucleus-node"
+
+# ─── ADR-047 §5: the vault on every node (Syncthing) ─────────────────────
+# Off by default; on only with [nodes] enabled too. Nucleus never installs or
+# configures Syncthing: it reads its REST API on loopback with
+# NUCLEUS_SYNCTHING_API_KEY (.env). `nucleus vault-sync run` is the gate and
+# monitor; see docs/ADR-047-implementation-notes.md ("Vault sync").
+[vault_sync]
+enabled = false
+# This machine resolves conflicts and keeps the vault's git history.
+primary = false
+syncthing_url = "http://127.0.0.1:8384"
+# The vault's Syncthing folder ID.
+folder_id = ""
+# Sync gate: wait this long for any peer, then work from the local copy.
+reach_timeout_secs = 120
+# Sync gate: a reachable peer gets this long to finish.
+sync_timeout_secs = 900
+poll_secs = 5
+# A vault read during the gate waits this long, then fails.
+read_wait_secs = 30
+# A state the monitor has not refreshed for this long is reported.
+state_stale_secs = 300
+# Primary only:
+resolve_every_secs = 60
+history = true
+history_cron = "0 * * * *"
+history_git_dir = "memory/vault_history.git"
+git_bin = "git"
+
+# The other machines, in hierarchy order: the one with primary = true is
+# tried first (on every machine but the primary), then the rest as listed.
+# [[vault_sync.peers]]
+# name = "homelab"
+# device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
+# primary = true

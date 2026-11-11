@@ -25,6 +25,7 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::usage::schema::SCHEMA,
     &nucleus_core::vault::check::SCHEMA,
     &nucleus_core::vault::index::SCHEMA,
+    &nucleus_core::vault::sync::conflict::SCHEMA,
     &nucleus_core::work::store::SCHEMA,
     &reminders::store::SCHEMA,
     &discord::SCHEMA,
@@ -95,6 +96,7 @@ mod tests {
             (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
             (nucleus_core::work::store::SCHEMA.db, nucleus_core::work::store::open(root).await.unwrap()),
+            (nucleus_core::vault::sync::conflict::SCHEMA.db, nucleus_core::vault::sync::conflict::open(root).await.unwrap()),
             (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
         ];
         for (db, pool) in opened {

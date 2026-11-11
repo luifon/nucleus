@@ -2,7 +2,9 @@
 
 Date: 2026-11-11
 Status: proposed (stage 1 done 2026-11-11; stage 2 node daemon built 2026-11-11 behind
-`[nodes] enabled`, off by default — see [[ADR-047-implementation-notes]])
+`[nodes] enabled`, off by default; the §5 vault-sync code built 2026-11-11 behind
+`[vault_sync] enabled` and `[nodes] enabled`, off by default, Syncthing itself not
+installed — see [[ADR-047-implementation-notes]])
 
 **Relates to:**
 - [[ADR-011]] — the tailnet perimeter. Nodes talk only over the tailnet. The

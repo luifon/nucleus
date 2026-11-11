@@ -48,6 +48,7 @@ never includes it.
 | knowledge suggestion | `KnowledgeSuggestions` (skill_learner.db, read-only; ADR-042) | status `pending`; the rationale is the dashboard-only source text |
 | agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
 | automatic edit | `AutoEdits` (skill_learner.db, read-only; ADR-042 §6) | applied in the last 24 hours (`AUTO_EDIT_HOURS`) and not reverted; the line names only the edit id, whether a skill or an agent's knowledge changed, and `nucleus skills revert <id>` |
+| vault conflict | `VaultConflicts` (vault_sync.db, read-only; ADR-047 §5) | `conflicts` rows with `state = 'open'`; the line names the row id only |
 | job application | not built (no store on main) | — |
 
 A refinement item waits for the operator only when no turn runs, the

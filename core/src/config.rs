@@ -41,6 +41,9 @@ pub struct Settings {
     pub ports: PortsConfig,
     /// ADR-047 nodes; off by default.
     pub nodes: NodesConfig,
+    /// ADR-047 §5 vault sync; off by default, and on only together with
+    /// `[nodes] enabled`.
+    pub vault_sync: VaultSyncConfig,
 }
 
 /// Public-facing URLs for each tunnel-fronted service. All optional —
@@ -2316,6 +2319,185 @@ impl NodesConfig {
     }
 }
 
+/// ADR-047 §5: the vault on every node, kept in sync by Syncthing. Nucleus
+/// never installs or configures Syncthing; it reads its REST API (the sync
+/// gate), resolves conflict copies on the primary, writes the `.stignore`
+/// block for credential notes and keeps the primary's git history of the
+/// vault. Effective only when both this `enabled` and `[nodes] enabled` are
+/// true ([`VaultSyncConfig::active`]).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VaultSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// This machine is the primary: it resolves conflicts and keeps the
+    /// vault's git history. Exactly one machine of the sync is.
+    #[serde(default)]
+    pub primary: bool,
+    /// Syncthing's REST API on this machine. Only a loopback address is
+    /// accepted; the API key is `NUCLEUS_SYNCTHING_API_KEY` in `.env`.
+    #[serde(default = "default_syncthing_url")]
+    pub syncthing_url: String,
+    /// The Syncthing folder ID of the vault.
+    #[serde(default)]
+    pub folder_id: String,
+    /// The other machines of the sync, in hierarchy order. The one marked
+    /// `primary` is tried first (on every machine but the primary), then
+    /// the others in the order listed.
+    #[serde(default)]
+    pub peers: Vec<VaultSyncPeer>,
+    /// Sync gate: how long to wait for any peer to be reachable before
+    /// working from the local copy.
+    #[serde(default = "default_vs_reach_timeout")]
+    pub reach_timeout_secs: u64,
+    /// Sync gate: how long a reachable peer may take to bring the folder to
+    /// idle and 100% before the node works from its local copy anyway.
+    #[serde(default = "default_vs_sync_timeout")]
+    pub sync_timeout_secs: u64,
+    /// How often the gate and the monitor ask Syncthing.
+    #[serde(default = "default_vs_poll")]
+    pub poll_secs: u64,
+    /// A vault read during the gate waits this long for it, then fails.
+    #[serde(default = "default_vs_read_wait")]
+    pub read_wait_secs: u64,
+    /// A sync state not refreshed for this long (the monitor stopped) is
+    /// reported as unknown.
+    #[serde(default = "default_vs_state_stale")]
+    pub state_stale_secs: u64,
+    /// Primary: how often the monitor runs the conflict resolver.
+    #[serde(default = "default_vs_resolve_every")]
+    pub resolve_every_secs: u64,
+    /// Primary: keep the vault's git history.
+    #[serde(default = "default_true_bool")]
+    pub history: bool,
+    /// Primary: when the history is committed (5-field cron in
+    /// `NUCLEUS_TZ`). Default hourly.
+    #[serde(default = "default_vs_history_cron")]
+    pub history_cron: String,
+    /// Primary: the history's git directory, relative to the workspace
+    /// root (outside the vault, so nothing of it syncs).
+    #[serde(default = "default_vs_history_dir")]
+    pub history_git_dir: String,
+    /// The git executable for the history, pinned by SHA-256 per run.
+    #[serde(default = "default_vs_git_bin")]
+    pub git_bin: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VaultSyncPeer {
+    pub name: String,
+    /// The peer's Syncthing device ID.
+    pub device_id: String,
+    /// The peer is the primary.
+    #[serde(default)]
+    pub primary: bool,
+}
+
+fn default_syncthing_url() -> String {
+    "http://127.0.0.1:8384".into()
+}
+fn default_vs_reach_timeout() -> u64 {
+    120
+}
+fn default_vs_sync_timeout() -> u64 {
+    900
+}
+fn default_vs_poll() -> u64 {
+    5
+}
+fn default_vs_read_wait() -> u64 {
+    30
+}
+fn default_vs_state_stale() -> u64 {
+    300
+}
+fn default_vs_resolve_every() -> u64 {
+    60
+}
+fn default_vs_history_cron() -> String {
+    "0 * * * *".into()
+}
+fn default_vs_history_dir() -> String {
+    "memory/vault_history.git".into()
+}
+fn default_vs_git_bin() -> String {
+    "git".into()
+}
+
+impl Default for VaultSyncConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every [vault_sync] field has a default")
+    }
+}
+
+impl VaultSyncConfig {
+    /// On only with `[nodes] enabled` too.
+    pub fn active(&self, nodes: &NodesConfig) -> bool {
+        self.enabled && nodes.enabled
+    }
+
+    /// The peers in the order the sync gate tries them: the primary first,
+    /// then the others as listed.
+    pub fn gate_order(&self) -> Vec<&VaultSyncPeer> {
+        let mut out: Vec<&VaultSyncPeer> = self.peers.iter().filter(|p| p.primary).collect();
+        out.extend(self.peers.iter().filter(|p| !p.primary));
+        out
+    }
+
+    /// The configuration the sync code needs to run.
+    pub fn validate(&self) -> Result<()> {
+        if self.folder_id.trim().is_empty() {
+            bail!("[vault_sync] folder_id is empty: name the vault's Syncthing folder ID");
+        }
+        if self.peers.is_empty() {
+            bail!("[[vault_sync.peers]] is empty: the sync gate has no peer to sync with");
+        }
+        let primaries = self.peers.iter().filter(|p| p.primary).count();
+        match (self.primary, primaries) {
+            (true, 0) | (false, 1) => {}
+            (true, _) => bail!("[vault_sync] primary is true here, so no [[vault_sync.peers]] entry may be primary"),
+            (false, 0) => bail!("exactly one [[vault_sync.peers]] entry must be primary = true (the gate tries it first)"),
+            (false, _) => bail!("only one [[vault_sync.peers]] entry may be primary = true"),
+        }
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.peers {
+            if p.device_id.trim().is_empty() {
+                bail!("[[vault_sync.peers]] {}: device_id is empty", p.name);
+            }
+            if !seen.insert(p.device_id.trim().to_uppercase()) {
+                bail!("[[vault_sync.peers]] {}: device_id is listed twice", p.name);
+            }
+        }
+        if self.poll_secs == 0 {
+            bail!("[vault_sync] poll_secs must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// `[nodes]` and `[vault_sync]` as `<workspace_root>/nucleus.toml` states
+/// them now, read on their own like [`load_vault_search`], so the dashboard
+/// sees a changed switch without a restart. A missing file means the
+/// defaults (off); an unreadable or invalid file is an error.
+pub fn load_vault_sync(workspace_root: &Path) -> Result<(NodesConfig, VaultSyncConfig)> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        nodes: NodesConfig,
+        #[serde(default)]
+        vault_sync: VaultSyncConfig,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((NodesConfig::default(), VaultSyncConfig::default()))
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((partial.nodes, partial.vault_sync))
+}
+
 // Intermediate struct for what we read from nucleus.toml.
 #[derive(Debug, Deserialize)]
 struct TomlConfig {
@@ -2358,6 +2540,8 @@ struct TomlConfig {
     ports: PortsConfig,
     #[serde(default)]
     nodes: NodesConfig,
+    #[serde(default)]
+    vault_sync: VaultSyncConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -2497,6 +2681,7 @@ impl Settings {
             needs_you: toml.needs_you,
             ports: toml.ports,
             nodes: toml.nodes,
+            vault_sync: toml.vault_sync,
         })
     }
 

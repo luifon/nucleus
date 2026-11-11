@@ -56,6 +56,8 @@ pub enum Kind {
     /// ADR-042 §6 automatic edits of a skill or of an agent's knowledge, in
     /// the last 24 hours: kept unless the operator reverts one.
     AutoEdit,
+    /// ADR-047 §5 vault sync conflicts the resolver could not merge.
+    VaultConflict,
     /// ADR-006 reminders whose last fire failed.
     FailedFire,
     /// Job applications that need action.
@@ -74,6 +76,7 @@ impl Kind {
             Kind::KnowledgeSuggestion => "knowledge suggestion",
             Kind::AgentReview => "agent review",
             Kind::AutoEdit => "automatic edit",
+            Kind::VaultConflict => "vault conflict",
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
         }
@@ -155,6 +158,9 @@ pub enum Pending {
     /// ADR-042 §6: automatic edit `id`, applied in the last 24 hours and not
     /// reverted (the daily digest of automatic edits).
     AutoEdit { id: i64, target: AutoEditTarget },
+    /// ADR-047 §5: open row `id` of `vault_sync.db` `conflicts`. The note's
+    /// path never reaches the line.
+    VaultConflict { id: i64 },
     /// ADR-006: the reminder's last `failures` occurrences in a row failed
     /// (a delivery that used up its retries, or a broken watcher), read from
     /// its fire log. `paused` when it was paused for it (a broken watcher of
@@ -195,6 +201,7 @@ impl Pending {
             Pending::KnowledgeSuggestion { .. } => Kind::KnowledgeSuggestion,
             Pending::AgentReview { .. } => Kind::AgentReview,
             Pending::AutoEdit { .. } => Kind::AutoEdit,
+            Pending::VaultConflict { .. } => Kind::VaultConflict,
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
         }
@@ -292,6 +299,12 @@ impl Pending {
                 },
                 format!("keep it, or undo it with `nucleus skills revert {id}`"),
                 format!("/agents?auto_edit={id}"),
+            ),
+            Pending::VaultConflict { id } => w(
+                id,
+                "a sync conflict the resolver could not merge".into(),
+                format!("merge it by hand; `nucleus vault-sync conflicts` shows #{id}"),
+                format!("/vault?conflict={id}"),
             ),
             Pending::FailedFire { reminder, failures, paused, one_shot } => {
                 let state = if paused {
@@ -511,6 +524,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
         Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AgentReviews { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
         Box::new(NotBuilt { name: "job applications" }),
     ]
 }
@@ -538,6 +552,7 @@ mod tests {
                 "knowledge suggestions",
                 "agent reviews",
                 "automatic edits",
+                "vault conflicts",
                 "job applications"
             ]
         );
@@ -605,6 +620,10 @@ mod tests {
             (
                 Pending::AutoEdit { id: 12, target: AutoEditTarget::Knowledge },
                 "automatic edit #12 · an agent's knowledge was changed automatically → keep it, or undo it with `nucleus skills revert 12`",
+            ),
+            (
+                Pending::VaultConflict { id: 6 },
+                "vault conflict #6 · a sync conflict the resolver could not merge → merge it by hand; `nucleus vault-sync conflicts` shows #6",
             ),
             (
                 Pending::FailedFire { reminder: 21, failures: 2, paused: false, one_shot: false },

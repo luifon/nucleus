@@ -205,6 +205,7 @@ Findings:
 | `unknown_source` | A `source:` value outside `source_vocabulary`, grouped by value. An entry ending in `*` is a prefix; `a+b` passes when each part does. The shipped vocabulary names only the writers Nucleus ships plus generic origins; operators add their own. |
 | `empty_file` | A 0-byte file, a note with no text after its frontmatter, or a canvas with no nodes. |
 | `oversized` | A note larger than 2 MiB; it is not read or checked. |
+| `sync_conflict` | A Syncthing `.sync-conflict` copy that the ADR-047 resolver left (not only appends, or the note is gone); it names its note. A conflict copy is not analysed as a note. A copy of a credential note is not listed. Counted in `sync_conflicts`. |
 
 A `duplicate_name`, `dated_series`, `similar_title` or `duplicate_content`
 finding is suppressed when every member note matches `duplicate_exempt`

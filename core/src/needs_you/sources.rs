@@ -153,6 +153,33 @@ impl Source for ApprovalRequests {
     }
 }
 
+/// ADR-047 §5 vault sync conflicts the resolver reported and could not
+/// merge (`vault_sync.db` `conflicts`, state `open`). The line carries the
+/// row id only; the note's path and the reason stay in
+/// `nucleus vault-sync conflicts`.
+pub struct VaultConflicts {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for VaultConflicts {
+    fn name(&self) -> &'static str {
+        "vault conflicts"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        use crate::vault::sync::conflict;
+        let path = self.workspace_root.join(conflict::DB_PATH);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let pool = crate::db::open_read_only(&path).await?;
+        let rows = conflict::list_open(&pool).await;
+        pool.close().await;
+        Ok(rows?.into_iter().map(|c| Entry::new(Pending::VaultConflict { id: c.id }).since(c.detected_at)).collect())
+    }
+}
+
 /// How the login source reads the broker's state (ADR-045 `status`).
 #[async_trait::async_trait]
 pub trait BrokerStatus: Send + Sync {
@@ -581,6 +608,38 @@ mod connected_tests {
         // A marker that does not verify: the source is unreadable, not empty.
         std::fs::write(d.path().join(crate::approvals::epoch::EPOCH_PATH), "{\"epoch\":9}").unwrap();
         assert!(src.pending().await.is_err());
+    }
+
+    /// ADR-047 §5: open conflicts are listed by id, closed ones are not,
+    /// and no path reaches a line.
+    #[tokio::test]
+    async fn open_vault_conflicts_are_listed_without_their_paths() {
+        let d = ws();
+        let src = VaultConflicts { workspace_root: d.path().to_path_buf() };
+        assert!(src.pending().await.unwrap().is_empty());
+        assert!(!d.path().join(crate::vault::sync::conflict::DB_PATH).exists(), "a read creates no store");
+        let pool = crate::vault::sync::conflict::open(d.path()).await.unwrap();
+        for (path, state) in [("NOTE-PATH-A.sync-conflict-x.md", "open"), ("NOTE-PATH-B.sync-conflict-y.md", "closed")] {
+            sqlx::query(
+                "INSERT INTO conflicts (conflict_path, note_path, device, stamp, reason, state, detected_at)
+                 VALUES (?1, 'NOTE-PATH.md', 'DEV', '20261111-100000', 'REASON-TEXT', ?2, '2026-11-11T10:00:00.000Z')",
+            )
+            .bind(path)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+        let list = collect(&[Box::new(src) as Box<dyn Source>], &CredentialRules::default()).await;
+        assert_eq!(list.lines.len(), 1);
+        assert_eq!(list.lines[0].kind, Kind::VaultConflict);
+        assert_eq!(
+            list.lines[0].text,
+            "vault conflict #1 · a sync conflict the resolver could not merge → merge it by hand; `nucleus vault-sync conflicts` shows #1"
+        );
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains("NOTE-PATH") && !json.contains("REASON-TEXT") && !json.contains("DEV"), "{json}");
     }
 
     struct FixedBroker(Option<crate::broker::protocol::BrokerState>);

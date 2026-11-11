@@ -15,6 +15,13 @@
 //! as a search hit. `/file` and `/recent` take and return vault-relative
 //! paths only.
 //!
+//! ADR-047 vault sync: the routes that read the vault (`/recent`, `/file`,
+//! `/buckets`, `/search`) pass the sync gate's read guard first. While this
+//! machine syncs they answer 503 (no vault work until synced); when it works
+//! from its local copy they answer normally and carry the copy's age in the
+//! `X-Nucleus-Vault-Copy` header. Off unless `[vault_sync]` and `[nodes]`
+//! are both enabled.
+//!
 //! This process never writes `memory/vault_index.db` (ADR-020): before a
 //! search it brings the index up to date by running the index writer,
 //! `nucleus vault-search --reindex`, as a subprocess, then reads the index
@@ -278,14 +285,40 @@ impl VaultState {
 }
 
 pub fn router(state: Arc<VaultState>) -> Router {
-    Router::new()
+    let reads = Router::new()
         .route("/recent", get(list_recent))
         .route("/file", get(get_file))
         .route("/buckets", get(list_buckets))
         .route("/search", get(search))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), sync_guard));
+    Router::new()
+        .merge(reads)
         .route("/check/latest", get(check_latest))
         .route("/check/runs", get(check_runs))
         .with_state(state)
+}
+
+/// The header that carries the local copy's age (ADR-047).
+pub const VAULT_COPY_HEADER: &str = "x-nucleus-vault-copy";
+
+/// ADR-047 read guard for the routes that read the vault.
+async fn sync_guard(
+    State(s): State<Arc<VaultState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match nucleus_core::vault::sync::state::read_guard(&s.workspace_root, false).await {
+        Err(e) => VaultError::Unavailable(format!("{e:#}")).into_response(),
+        Ok(None) => next.run(req).await,
+        Ok(Some(notice)) => {
+            let mut r = next.run(req).await;
+            let ascii: String = notice.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect();
+            if let Ok(v) = HeaderValue::from_str(&ascii) {
+                r.headers_mut().insert(VAULT_COPY_HEADER, v);
+            }
+            r
+        }
+    }
 }
 
 /// Responses carrying note content or paths are not cached.
@@ -723,6 +756,50 @@ mod tests {
 
         let (_, headers, _) = get_raw(&app, "/check/runs").await;
         assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    }
+
+    /// ADR-047: while the machine syncs, the vault routes answer 503; on a
+    /// local copy they answer and carry its age; the check routes are not
+    /// gated. Off without both switches.
+    #[tokio::test]
+    async fn vault_reads_pass_the_sync_guard() {
+        use nucleus_core::vault::sync::state::{Phase, StateFile, SyncState};
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _root, ws) = app(tmp.path());
+        let (status, headers, _) = get_raw(&app, "/file?path=3-Projects/Alpha/index.md").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(VAULT_COPY_HEADER).is_none());
+
+        write(&ws, "nucleus.toml", "[vault_search]\nexclude = []\n[nodes]\nenabled = true\n[vault_sync]\nenabled = true\n");
+        let now = chrono::Utc::now();
+        let mut st = SyncState {
+            phase: Phase::Syncing,
+            since: now,
+            updated_at: now,
+            peer: Some("primary".into()),
+            last_synced_at: None,
+            last_synced_peer: None,
+            reason: None,
+        };
+        let file = StateFile::of(&ws);
+        file.write(&st).unwrap();
+        for uri in ["/file?path=3-Projects/Alpha/index.md", "/recent", "/buckets", "/search?q=rocket"] {
+            let (status, _, body) = get_raw(&app, uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+            assert!(body.contains("syncing"), "{body}");
+        }
+        assert_eq!(get_raw(&app, "/check/runs").await.0, StatusCode::OK);
+
+        st.phase = Phase::Local;
+        st.reason = Some("no peer reachable within 120 s".into());
+        st.last_synced_at = Some(now - chrono::Duration::hours(26));
+        st.last_synced_peer = Some("primary".into());
+        file.write(&st).unwrap();
+        let (status, headers, body) = get_raw(&app, "/file?path=3-Projects/Alpha/index.md").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("rocket engine hub"));
+        let age = headers.get(VAULT_COPY_HEADER).unwrap().to_str().unwrap();
+        assert!(age.contains("last synced 1 d 2 h ago with primary"), "{age}");
     }
 
     /// H1: excluded notes cannot be opened or listed; paths are relative.

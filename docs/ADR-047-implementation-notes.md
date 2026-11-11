@@ -1,9 +1,10 @@
-# ADR-047 — implementation notes (stage 2: the node daemon)
+# ADR-047 — implementation notes (stage 2: the node daemon; §5: vault sync)
 
 Date: 2026-11-11 (review fixes the same day: see "Review fixes")
 Scope: the stage-2 build of [[ADR-047-multi-machine-nodes]]: `nucleus node`,
-caller authentication, capabilities, placement and the task `host`. The sync
-gate and Syncthing (§5) are not part of this build.
+caller authentication, capabilities, placement and the task `host`; and the
+Nucleus side of the vault sync (§5), in "Vault sync" below. Syncthing itself is
+not installed or configured by this build.
 
 ## Switch
 
@@ -251,7 +252,9 @@ compiled here.
 
 ## Not in this build / open
 
-- Sync gate, Syncthing, the conflict resolver and the vault history (§5).
+- Installing and configuring Syncthing, the folder and device pairing, the
+  service units for `nucleus vault-sync run`, and the tailnet rules for the
+  Syncthing port (§7). The §5 code is built (see "Vault sync").
 - Per-machine `git`/`gh` pins (§3) and pipeline tasks on the homelab: a
   pipeline task runs where its clone is, which is still the control plane.
   Moving clones to nodes is the next step for "pipeline → homelab".
@@ -286,3 +289,189 @@ compiled here.
 | L8 copy permissions | 0600 |
 | L9 cancel latency | 15 s polls; sweep closes remote sessions |
 | L10 capacity | the node's own running tasks count |
+
+## Vault sync (§5)
+
+Built 2026-11-11, behind `[vault_sync] enabled` **and** `[nodes] enabled`
+(both default `false`). With either off nothing changes: no read waits or
+reports anything, and every `nucleus vault-sync` command but `status` refuses
+to run. Nucleus never installs, configures or starts Syncthing; it reads
+Syncthing's REST API on loopback with `NUCLEUS_SYNCTHING_API_KEY` (`.env`).
+
+### Code map
+
+| Piece | Where |
+|---|---|
+| Config `[vault_sync]`, `[[vault_sync.peers]]`, `load_vault_sync` | `core/src/config.rs` (`VaultSyncConfig`) |
+| Syncthing REST client (read-only, loopback only) and the fake API for tests | `core/src/vault/sync/syncthing.rs` |
+| Sync gate and monitor | `core/src/vault/sync/gate.rs` |
+| Gate state file and the read guard | `core/src/vault/sync/state.rs` |
+| Conflict resolver and `memory/vault_sync.db` | `core/src/vault/sync/conflict.rs` |
+| `.stignore` credential block | `core/src/vault/sync/stignore.rs` |
+| The primary's git history of the vault | `core/src/vault/sync/history.rs` |
+| CLI `nucleus vault-sync run\|gate\|status\|resolve\|conflicts\|stignore\|commit` | `core/src/cmd/vault_sync.rs` |
+| Vault check `sync_conflict` finding (vault_check.db v3) | `core/src/vault/check.rs`, `chores/vault-check` |
+| Read guard on the vault reads | `core/src/cmd/vault_search.rs`, `chores/vault-check`, `nucleus-dashboard/api/src/handlers/vault.rs` |
+
+### Sync gate
+
+`nucleus vault-sync run` (a terminal or a service; never a Nucleus or
+Claude Code session) writes `syncing` to `memory/vault_sync/state.json` at
+start and runs the gate. Every `poll_secs` (5 s) it reads
+`/rest/system/connections`, `/rest/db/status` and `/rest/db/completion`.
+The peer it syncs with is the first **connected** one in hierarchy order:
+the `[[vault_sync.peers]]` entry with `primary = true` first, then the
+others as listed (`gate_order`). The vault is synced when the folder state
+is `idle` with nothing left to pull and the completion against that peer is
+100% with no bytes or deletes left. If the primary connects while the gate
+waits on another peer, the gate switches to it.
+
+- No peer reachable within `reach_timeout_secs` (120 s), or Syncthing's API
+  not answering for that long → `local`.
+- A reachable peer that does not finish within `sync_timeout_secs` (900 s)
+  → `local` too, with that reason, so a stuck transfer cannot stop vault
+  work for ever.
+
+After the gate the monitor keeps asking: synced and still in sync refreshes
+the time of the last confirmed sync; every peer gone (or the API silent)
+writes `local`; a peer back on a node in `local` runs the gate again
+("reconnect"). The state keeps the last confirmed sync across restarts.
+
+Footnote 1 of the ADR (timeouts, order beyond the primary) is still open:
+the values above are defaults in `nucleus.toml`, and the order beyond the
+primary is the listed order.
+
+### What a vault read does
+
+The read guard (`vault::sync::state::read_guard`, deciding with the pure
+`assess`) runs before:
+
+- `nucleus vault-search` (also `--reindex`): during the gate it waits up to
+  `read_wait_secs` (30 s), then fails with "the vault is syncing"; on a local
+  copy the text output starts with a line like `(vault sync: working from the
+  local copy for 12 min (no peer reachable within 120 s); last synced 3 h 5
+  min ago with homelab)` and the JSON carries `vault_copy`;
+- `nucleus vault-check`: the same wait; the notice goes to stderr;
+- the dashboard's `/vault/api/recent`, `/file`, `/buckets`, `/search`: no
+  wait — 503 during the gate; on a local copy the answer is normal and
+  carries the line in the `X-Nucleus-Vault-Copy` header. `/check/*` reads the
+  check database only and is not gated.
+
+A missing state file ("the sync gate has not run on this machine") and a
+state the monitor has not refreshed for `state_stale_secs` (300 s) are
+reported the same way and never block. **Not covered:** reads and writes
+that sessions make with their own file tools, and the TypeScript brain-dump
+writer; they do not pass the guard. The guard is the code paths Nucleus
+owns.
+
+### Conflict resolver (primary)
+
+`run` on the primary runs a pass every `resolve_every_secs` (60 s);
+`nucleus vault-sync resolve` runs one by hand. For every
+`<stem>.sync-conflict-<date>-<time>-<device>.<ext>` copy in the vault
+(through the ADR-035 walk, so excluded paths are never touched):
+
+1. Same text, or one copy is the other plus lines at the end → the longer
+   one is kept.
+2. Otherwise the resolver looks for the common earlier version in the
+   primary's git history: the newest committed version of the note (last
+   50 commits) that **both** copies start with, at a line boundary. Found →
+   the note becomes that version plus both additions in time order: by
+   their `## HH:MM` headings when every added block has one, else the
+   addition of the copy that was changed earlier (modification times) goes
+   first. An empty earlier version never counts.
+3. Anything else → reported: an open row in `memory/vault_sync.db`
+   `conflicts` (one per conflict file, re-detection does not duplicate it,
+   closed when the file is gone). `nucleus vault-sync conflicts` lists them;
+   the weekly vault check lists the files as `sync_conflict`. Also reported:
+   a non-note conflict file, a copy over the size limit, a note that is
+   gone.
+
+A merge rewrites the note through a temporary file in its folder and a
+rename, only when the note is still the file that was read (device, inode,
+size, nanosecond mtime; otherwise the next pass retries). Each resolved
+conflict copy is moved out of the vault to
+`memory/vault_sync/resolved/<time>/<path>` (never deleted) and recorded in
+`resolutions`; Syncthing propagates the removal. A conflict copy of a note
+whose content the credential detector flags is neither merged nor listed
+(counted only). `vault_sync.db` has one writer, this module.
+
+**ADR-046 (integration, 2026-11-11):** `needs_you::sources::VaultConflicts`
+lists every open row of `conflicts` as a `vault conflict` item with a
+code-owned line ("vault conflict #N · a sync conflict the resolver could
+not merge → merge it by hand; `nucleus vault-sync conflicts` shows #N"); the
+note's path and the reason stay out of the line and the daily message.
+`vault_sync.db` declares its `SCHEMA` and is in the ADR-043 registry.
+
+### Credential notes and `.stignore`
+
+`nucleus vault-sync stignore` (and `run`, at start and at every
+`history_cron` match, on every node) writes a block between
+`// BEGIN nucleus vault-sync` and `// END nucleus vault-sync` in the vault's
+`.stignore`; the operator's other lines are kept, unbalanced markers are
+refused, a non-regular `.stignore` is refused. The block holds the ADR-035
+credential name floor as `(?i)` patterns (without the dot-entry rule:
+`.obsidian/` syncs) and every note the content detector (plus
+`[vault_search] credential_content_regex`) flags, as an escaped rooted path.
+`[vault_search] exclude` (attachments) is a search setting and is not
+copied.
+
+**Limits:** the name floor stops a credential-named note before it ever
+syncs. A note that becomes a credential note by its content is synced as
+soon as it is written, before the next refresh; the refresh then stops
+further changes from leaving this machine, but peers keep the copy they
+have. Files under `.obsidian/` are not scanned.
+
+### Vault history (primary)
+
+`run` on the primary commits at every `history_cron` match (default hourly;
+footnote 4 is still open) and at its first start; `nucleus vault-sync commit`
+commits now. The repository is `history_git_dir` (default
+`memory/vault_history.git`, refused inside the vault) with the vault as its
+work tree. git is resolved from `git_bin` and pinned by SHA-256 for the run
+(`work::tools::Pin`), and runs with a cleared environment, no global or
+system config, hooks off, no prompt, a code-owned identity. Before every
+commit `info/exclude` is rewritten: Syncthing's own files, conflict copies,
+the credential floor and the content-flagged notes; a tracked note that
+became a credential note is removed from the index (its earlier commits
+still hold it: purge with `git filter-repo` if that matters). The schedule
+watermark is `vault-sync.history` in chore_state.
+
+Restore: `git --git-dir memory/vault_history.git --work-tree <vault> log --
+<path>`, then `checkout <commit> -- <path>` (for a deleted note, the commit
+before the deletion).
+
+### Tests
+
+A fake Syncthing REST API (axum on 127.0.0.1, the same routes and JSON
+shapes, the API key checked) and temporary vaults and workspaces; no
+Syncthing, no real vault, no `memory/*.db`. Covered: loopback-only URL and
+key refusal; device ID matching; the gate syncing with the primary first,
+falling back to the next peer in order, timing out to the local copy with
+no peer, with a stuck peer and with the API down; the monitor going local
+on a disconnect and reporting a reconnect, after which the gate runs again;
+the read guard waiting, failing, going ahead and reporting the copy's age
+(also on the dashboard, with 503 during the gate); conflict-name parsing;
+two daily appends merged in time order; untimed appends in modification
+order; the newest common history version chosen; same-paragraph edits and
+diverging copies without history reported; a resolver pass merging,
+reporting, skipping a credential copy, moving the copy out, not duplicating
+rows and closing a row when the file is gone; the `.stignore` block (floor,
+content-flagged notes, escaping, operator lines kept, idempotent, symlink
+refused); the history committing a change and a deletion restorably,
+keeping out credentials, Syncthing files and conflict copies, dropping a
+note that became a credential note, and its schedule; the vault check's
+`sync_conflict` finding and count; command authorization. The dashboard's
+web tests were updated for the new count but not run here (no
+`node_modules` in this worktree).
+
+### Open
+
+- Footnote 3 (review of unusual changes) is not built: the history is the
+  only protection against a bad change from another machine.
+- The ADR-046 view and its daily message (the conflicts table is ready as a
+  source).
+- No service template for `nucleus vault-sync run` (`tools/launchd/install.sh`
+  installs every template it finds; add one with the Syncthing set-up).
+- Session file tools and the TypeScript brain-dump writer do not pass the
+  read guard.

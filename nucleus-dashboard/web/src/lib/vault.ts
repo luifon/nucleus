@@ -46,6 +46,7 @@ export const FINDING_KINDS: { kind: string; label: string }[] = [
   { kind: "unknown_source", label: "unknown source" },
   { kind: "empty_file", label: "empty files" },
   { kind: "oversized", label: "oversized, not checked" },
+  { kind: "sync_conflict", label: "sync conflicts, not merged" },
 ];
 
 export type FindingGroup = { kind: string; label: string; findings: VaultFinding[] };
@@ -72,6 +73,7 @@ export const COUNT_COLUMNS: { key: keyof CheckCounts; label: string }[] = [
   { key: "unknown_source", label: "unknown source" },
   { key: "empty_files", label: "empty files" },
   { key: "oversized", label: "oversized" },
+  { key: "sync_conflicts", label: "sync conflicts" },
   { key: "fixed", label: "fixed" },
 ];
 
