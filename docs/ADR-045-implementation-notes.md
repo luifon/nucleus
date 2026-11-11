@@ -155,6 +155,54 @@ UUID or a long number after a secret label stays a decision (many API
 tokens are UUIDs); this deviates from the review's A2 on purpose. The scan
 prints the count of groups per auto reason.
 
+### Keys that are public by design
+
+`credential_scan::public_keys` classifies two provider shapes by what the
+key is. Nothing of a value or a claim reaches the report, the marks file,
+`show` or the output: the check returns a fixed kind.
+
+- **Supabase API keys** (`supabase_key`, on every value; recorded in
+  `ValueFacts::public`). The JWT payload is decoded in memory (base64url,
+  at most 8 KiB, zeroed after) and read for `iss` and `role`. The issuer
+  must be `supabase`, `supabase-demo` (self-hosted defaults) or
+  `https://<ref>.supabase.co/…` (the host must end in `.supabase.co` with a
+  project part before it). Role `anon` → tier `auto`, reason
+  `supabase-anon`, whatever other reasons the group has (a `.env` credential
+  value, a credential note, a label): the key is in every web client of the
+  project and grants only what row-level security allows. Role
+  `service_role` → reason `supabase-service-role` added, confidence `high`.
+  Other roles (a user's session token, `authenticated`) and other issuers
+  stay as before (provider shape, `high`). The role claim is read without
+  the signature check: it is in the signed part, so a token whose role was
+  changed no longer verifies.
+- **Google browser keys** (`google_browser_context`, on each
+  `credential-google` finding; recorded in `Finding::browser_key`). The text
+  before the key, on the same line, shows a browser key when the key is the
+  `key=` parameter of a `maps.googleapis.com/maps/api/js` URL or its label
+  names maps (`GOOGLE_MAPS_API_KEY=`, `googleMapsApiKey:`) → `maps-js`; or
+  when its label is `apiKey`/`api_key` and an `authDomain` on
+  `firebaseapp.com` or `web.app` is within 400 bytes → `firebase-web`. When
+  any finding of a group has such a context, the reasons `provider-shape`,
+  `random-labeled` and `env-credential` are dropped and the group gets
+  `review = "google-browser-key:<context>"`: tier `review`, never
+  `not_secret`, because the HTTP referrer restriction that makes the key
+  safe is set in the Google Cloud console and the key does not show it. A
+  credential note or an older `.env` value keeps the group a decision. The
+  marks line says `# google-browser-key:<context> (public in web pages;
+  check its HTTP referrer restriction)`; the scan prints the count per
+  review reason.
+- Every other provider shape is unchanged.
+
+Tests: `public_keys::tests::*` (roles and issuers, look-alike hosts, a
+session token, malformed tokens, each browser context and the contexts that
+are not one) and
+`scan::tests::public_by_design_keys_are_classified_by_what_they_are`
+(synthetic tokens through a full scan: `anon` as a `.env` value and in a
+vault note is `auto`, `service_role` is a high decision, a session token
+stays a provider shape, the Maps and Firebase keys are `review`, a bare key
+stays a decision, and the report, the marks file and `show` hold no value,
+no token part and no claim).
+
 ### What the report holds
 
 - The stores read (id, kind, path), the vault path, the `not_scanned` list

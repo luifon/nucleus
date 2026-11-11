@@ -145,6 +145,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 report.groups.iter().filter(|g| g.tier == scan::Tier::Decision && g.confidence.as_deref() == Some(c)).count()
             };
             println!("  decision: {} high confidence, {} medium, {} low", conf("high"), conf("medium"), conf("low"));
+            let mut reviews: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for g in report.groups.iter().filter(|g| g.tier == scan::Tier::Review) {
+                if let Some(r) = &g.review {
+                    *reviews.entry(r.as_str()).or_insert(0) += 1;
+                }
+            }
+            for (reason, n) in &reviews {
+                println!("  review {reason}: {n}");
+            }
             for (reason, n) in &report.auto_counts {
                 println!("  auto {reason}: {n}");
             }
@@ -295,6 +304,9 @@ pub fn show_text(g: &scan::Group) -> String {
     }
     if let Some(p) = &g.pii {
         s.push_str(&format!(" (pii: {p})"));
+    }
+    if let Some(r) = &g.review {
+        s.push_str(&format!(" (review: {r}; public in web pages, check its HTTP referrer restriction)"));
     }
     s.push('\n');
     s.push_str(&format!("  length {}; {}\n", g.length, g.shape));
