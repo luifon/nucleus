@@ -37,6 +37,64 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The store of the commands a reminder may run (ADR-041 fix round M7):
+/// in every profile's `denyWrite` list, written only by the `reminders`
+/// CLI from the operator's terminal and by the tick.
+pub const REMINDER_COMMANDS_DB_PATH: &str = "memory/reminder-commands.db";
+
+/// Names in the workspace root that tools load or run when they exist
+/// (Claude Code instructions and settings, cargo and rustup configuration,
+/// shell and package-manager hooks, git attributes and submodules, build
+/// files). An `agentic` session gets each denied whether or not it exists,
+/// so it cannot create one (review M4); `agentic_workspace_write` cannot
+/// name one, and an `allowWrite` entry cannot be inside one.
+pub const AGENTIC_DENIED_ROOT_NAMES: &[&str] = &[
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    ".claude",
+    ".mcp.json",
+    ".cargo",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "target",
+    ".envrc",
+    ".direnv",
+    ".env.local",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    "package.json",
+    ".tool-versions",
+    "mise.toml",
+    ".mise.toml",
+    ".python-version",
+    ".nvmrc",
+    ".node-version",
+    ".git",
+    ".gitmodules",
+    ".gitattributes",
+    ".gitignore",
+    ".pre-commit-config.yaml",
+    "Makefile",
+    "justfile",
+    "flake.nix",
+    "shell.nix",
+    ".vscode",
+    ".idea",
+];
+
+/// The entries of `.nucleus/` an `agentic` session may write (review M7):
+/// the agents' registry, knowledge and work logs (`agents/`) and the
+/// private repository's objects and refs (`.git`, without its hooks and
+/// configuration). Every other entry is denied; `.claude` (the private
+/// skills and settings, which sessions and reminder commands run) is
+/// denied whether or not it exists.
+pub const AGENTIC_PRIVATE_WRITE: &[&str] = &["agents", ".git"];
+
 /// The write lists a session gets, by what the session does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WriteProfile {
@@ -423,6 +481,21 @@ impl Sandbox {
             if e.is_empty() || e == "." || e == ".." || e.contains(['/', '\\', '*', '?', '[']) {
                 bail!("[sandbox] agentic_workspace_write: {e:?} must be the name of one entry of the workspace root, without a path or wildcard");
             }
+            if AGENTIC_DENIED_ROOT_NAMES.contains(&e.as_str()) || e == "memory" || e == crate::skills::PRIVATE_DIR {
+                bail!("[sandbox] agentic_workspace_write: {e:?} is a name tools load or run, or Nucleus state; it stays denied to agentic sessions");
+            }
+        }
+        // Review M4, M5: an agentic `allowWrite` entry inside a name that
+        // stays denied would have no effect; refuse it instead.
+        let ws = &paths.workspace_root;
+        for e in c.extra_write.for_profile(WriteProfile::Agentic) {
+            let p = expand_entry(e, &paths.home);
+            if let Some(n) = AGENTIC_DENIED_ROOT_NAMES.iter().find(|n| p.starts_with(ws.join(n))) {
+                bail!("[sandbox] extra_write.agentic: {e:?} is inside {n:?}, which stays denied to agentic sessions");
+            }
+            if p == *ws {
+                bail!("[sandbox] extra_write.agentic: {e:?} is the workspace itself; name its entries in agentic_workspace_write");
+            }
         }
         Ok(())
     }
@@ -449,7 +522,20 @@ impl Sandbox {
                 allow.extend(self.build_dirs(paths));
                 allow.extend(self.npm_prefix_dirs(paths));
             }
-            WriteProfile::Agentic => nucleus_state(&mut allow),
+            WriteProfile::Agentic => {
+                // The explicit list (review M7): `memory/`, the private
+                // tree's entries in AGENTIC_PRIVATE_WRITE, the vault and
+                // Tier-2 memory.
+                allow.push(path_str(&ws.join("memory")));
+                let private = crate::skills::private_dir(ws);
+                allow.extend(AGENTIC_PRIVATE_WRITE.iter().map(|n| path_str(&private.join(n))));
+                if let Some(v) = &paths.vault {
+                    allow.push(path_str(v));
+                }
+                if let Some(t) = &paths.tier2 {
+                    allow.push(path_str(t));
+                }
+            }
             WriteProfile::Code => allow.extend(self.build_dirs(paths)),
             WriteProfile::Utility | WriteProfile::NoBash => {}
         }
@@ -497,49 +583,54 @@ impl Sandbox {
         }
     }
 
-    /// The entries of the workspace root an `agentic` session must not
-    /// write (ADR-041 open question 7). Claude Code makes the working folder
-    /// writable whatever the lists say, and an agentic session's working
-    /// folder is the workspace, so without these its Bash commands could
-    /// change the source, `target/` (the installed binary), `.git` or
-    /// `generations/`. The workspace itself cannot be denied: a deny takes
-    /// precedence and would also deny `memory/`. So every entry of the
-    /// workspace root is denied except `memory/`, `.nucleus/`, the names in
-    /// `agentic_workspace_write`, and an entry that holds an `allowWrite`
-    /// path. The root is read at each render (each spawn); an entry created
-    /// after the spawn is not denied, and a new file in the root itself can
-    /// be created. A workspace that cannot be read is denied whole, which
-    /// also denies `memory/`: the session's writes fail visibly instead of
-    /// reaching the source. A workspace that does not exist gives nothing.
+    /// What an `agentic` session must not write in the workspace (ADR-041
+    /// open question 7, fix round M4, M5, M7). Claude Code makes the
+    /// working folder (the workspace) and every `--add-dir` folder
+    /// (`.nucleus/`) writable whatever the lists say, and a deny takes
+    /// precedence, so a deny of the workspace would also deny `memory/`.
+    /// The writable part is therefore an explicit list, and everything
+    /// else that exists is denied:
+    ///
+    /// - every entry of the workspace root except `memory/`, `.nucleus/` and
+    ///   the names in `agentic_workspace_write`;
+    /// - every name of [`AGENTIC_DENIED_ROOT_NAMES`], whether or not it
+    ///   exists, so a session cannot create one;
+    /// - for an `allowWrite` path inside the workspace (`ws/a/b`), only that
+    ///   path is exempt: every other entry of `ws/a` is denied (review M5);
+    /// - every entry of `.nucleus/` except [`AGENTIC_PRIVATE_WRITE`], and
+    ///   `.nucleus/.claude` whether or not it exists.
+    ///
+    /// The folders are read at each render (each spawn). Claude Code's
+    /// lists cannot deny a name that is not known at the spawn without
+    /// denying the folder, so a new entry with another name can still be
+    /// created in the workspace root, in `.nucleus/` and in a folder on the
+    /// way to an `allowWrite` path; no tool loads such a name. A folder that
+    /// cannot be read is denied whole (the workspace: also `memory/`), so
+    /// the session's writes fail where they would otherwise reach the
+    /// source. A workspace that does not exist gives nothing.
     fn agentic_workspace_denies(&self, paths: &Paths, allow: &[String]) -> Vec<PathBuf> {
         let ws = &paths.workspace_root;
+        let private = crate::skills::private_dir(ws);
         let mut keep: Vec<std::ffi::OsString> = vec!["memory".into(), crate::skills::PRIVATE_DIR.into()];
         keep.extend(self.config.agentic_workspace_write.iter().map(std::ffi::OsString::from));
-        let allowed: Vec<PathBuf> = allow.iter().map(|e| expand_entry(e, &paths.home)).collect();
-        let entries = match std::fs::read_dir(ws) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(e) => {
-                tracing::warn!(err = %e, workspace = %ws.display(), "sandbox: the workspace cannot be read; agentic sessions get it denied whole");
-                return vec![ws.clone()];
+        let allowed: Vec<PathBuf> = allow.iter().map(|e| expand_entry(e.trim_end_matches("/**"), &paths.home)).collect();
+        if let Err(e) = std::fs::metadata(ws) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Vec::new();
             }
-        };
-        let mut out = Vec::new();
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return vec![ws.clone()];
-            };
-            let name = entry.file_name();
-            if keep.contains(&name) {
-                continue;
-            }
-            let p = ws.join(&name);
-            if allowed.iter().any(|a| a.starts_with(&p)) {
-                continue;
-            }
-            out.push(p);
         }
+        let mut out = Vec::new();
+        if deny_except(ws, &|n| keep.iter().any(|k| k == n), &allowed, &mut out).is_err() {
+            tracing::warn!(workspace = %ws.display(), "sandbox: the workspace cannot be read; agentic sessions get it denied whole");
+            return vec![ws.clone()];
+        }
+        out.extend(AGENTIC_DENIED_ROOT_NAMES.iter().map(|n| ws.join(n)));
+        if private.is_dir() && deny_except(&private, &|n| AGENTIC_PRIVATE_WRITE.iter().any(|k| std::ffi::OsStr::new(k) == n), &allowed, &mut out).is_err() {
+            out.push(private.clone());
+        }
+        out.push(private.join(".claude"));
         out.sort();
+        out.dedup();
         out
     }
 
@@ -567,6 +658,11 @@ impl Sandbox {
             ws.join(format!("{}-shm", crate::approvals::APPROVALS_DB_PATH)),
             ws.join(format!("{}-journal", crate::approvals::APPROVALS_DB_PATH)),
             ws.join(crate::authz_epoch::EPOCH_PATH),
+            // The commands reminders may run outside the sandbox (review M7).
+            ws.join(REMINDER_COMMANDS_DB_PATH),
+            ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-wal")),
+            ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-shm")),
+            ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-journal")),
             // The workspace configuration (ADR-040 refuses writes to it until
             // the settings are sealed).
             ws.join("nucleus.toml"),
@@ -662,6 +758,34 @@ impl SandboxSpec {
     pub fn settings_arg(&self) -> String {
         self.sandbox.settings_json(self.profile)
     }
+}
+
+/// Push every entry of `dir` that is not kept by name and holds no
+/// `allowed` path; descend into an entry on the way to an `allowed` path
+/// and deny its other entries (review M5: an allowed path exempts only
+/// itself). An entry that is exactly an `allowed` path is left out. An
+/// error reading `dir` is returned; a folder below it that cannot be read
+/// is denied whole.
+fn deny_except(dir: &Path, keep: &dyn Fn(&std::ffi::OsStr) -> bool, allowed: &[PathBuf], out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if keep(&name) {
+            continue;
+        }
+        let p = dir.join(&name);
+        if allowed.iter().any(|a| *a == p) {
+            continue;
+        }
+        if allowed.iter().any(|a| a.starts_with(&p)) {
+            let is_dir = std::fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false);
+            if !is_dir || deny_except(&p, &|_| false, allowed, out).is_err() {
+                out.push(p);
+            }
+            continue;
+        }
+        out.push(p);
+    }
+    Ok(())
 }
 
 fn path_str(p: &Path) -> String {

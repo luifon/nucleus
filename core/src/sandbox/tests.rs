@@ -64,8 +64,10 @@ fn each_profile_gets_its_own_allow_list() {
         assert!(i.contains(&e), "{e} in {i:?}");
     }
 
+    // Review M7: the explicit list of the private tree, not all of it.
     let a = sb.lists(WriteProfile::Agentic).allow_write;
-    assert_eq!(a, nucleus_state.to_vec(), "agentic: Nucleus state only");
+    let agentic = [s(&f.ws.join("memory")), s(&f.ws.join(".nucleus/agents")), s(&f.ws.join(".nucleus/.git")), s(&f.vault), s(&f.tier2)];
+    assert_eq!(a, agentic.to_vec(), "agentic: the explicit Nucleus state list only");
 
     let c = sb.lists(WriteProfile::Code).allow_write;
     assert!(c.contains(&"~/.cargo".to_string()) && c.contains(&"~/.cache/code-only".to_string()), "{c:?}");
@@ -829,7 +831,7 @@ fn q7_agentic_sessions_cannot_write_the_workspace_source() {
     for e in ["core", "target", ".git", "generations", "Cargo.toml"] {
         assert!(d.contains(&s(&f.ws.join(e))), "{e} in {d:?}");
     }
-    for e in ["memory", ".nucleus", "news", "chores"] {
+    for e in ["memory", ".nucleus", "news"] {
         assert!(!d.contains(&s(&f.ws.join(e))), "{e} must stay writable: {d:?}");
     }
     let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
@@ -840,11 +842,12 @@ fn q7_agentic_sessions_cannot_write_the_workspace_source() {
     assert!(!w(f.ws.join(".git/HEAD")));
     assert!(!w(f.ws.join("Cargo.toml")));
     assert!(w(f.ws.join("memory/tasks.db")));
-    assert!(w(f.ws.join(".nucleus/data.json")));
+    assert!(w(f.ws.join(".nucleus/agents/registry.toml")));
     assert!(w(f.ws.join("news/today.json")));
     assert!(w(f.ws.join("chores/out/a.txt")));
     assert!(w(f.vault.join("note.md")));
-    // The residual: a new file in the workspace root itself.
+    // The residual: a new file with a name no tool loads, in the workspace
+    // root itself.
     assert!(w(f.ws.join("new-file.txt")));
     // The other profiles are unchanged: the interactive profile can write
     // the source, the narrow ones are denied the whole workspace already.
@@ -853,6 +856,73 @@ fn q7_agentic_sessions_cannot_write_the_workspace_source() {
     // A name with a path or a wildcard is refused.
     for bad in ["a/b", "..", ".", "", "x*"] {
         let cfg = SandboxConfig { agentic_workspace_write: vec![bad.into()], ..Default::default() };
+        assert!(Sandbox::new(cfg, paths(&f)).is_err(), "{bad:?} accepted");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn m4_names_tools_load_are_denied_whether_or_not_they_exist() {
+    let f = fixture();
+    for d in ["memory", ".nucleus/.claude/skills/x", ".nucleus/agents", ".nucleus/secrets", "core"] {
+        std::fs::create_dir_all(f.ws.join(d)).unwrap();
+    }
+    let sb = sandbox(&f, SandboxConfig { enabled: true, ..Default::default() });
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
+    let add = [f.vault.clone(), f.ws.join(".nucleus")];
+    let w = |t: PathBuf| may_write(&eff, &f.ws, &add, &f.home, &t);
+    // Review M4: none of these exist, and none can be created.
+    for n in ["CLAUDE.local.md", ".cargo/config.toml", "rust-toolchain.toml", ".envrc", ".npmrc", ".mcp.json", ".claude/settings.json", ".gitattributes", "mise.toml"] {
+        assert!(!f.ws.join(n).exists());
+        assert!(!w(f.ws.join(n)), "{n} is writable");
+    }
+    // A name no tool loads can still be created in the root (the residual).
+    assert!(w(f.ws.join("notes.txt")));
+    // Review M7: the private skills (existing or new) and the other entries
+    // of `.nucleus/` are denied; its agents folder is not.
+    assert!(!w(f.ws.join(".nucleus/.claude/skills/x/run.sh")));
+    assert!(!w(f.ws.join(".nucleus/secrets/x")));
+    assert!(w(f.ws.join(".nucleus/agents/a/worklog.md")));
+    // Review M7: the reminder-command store, for every profile.
+    for p in WriteProfile::ALL {
+        let d = sb.lists(p).deny_write;
+        assert!(d.contains(&s(&f.ws.join(REMINDER_COMMANDS_DB_PATH))), "{p:?}");
+        assert!(d.contains(&s(&f.ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-wal")))), "{p:?}");
+    }
+    assert!(!w(f.ws.join(REMINDER_COMMANDS_DB_PATH)));
+    assert!(w(f.ws.join("memory/reminders.db")));
+    let fallback = sb.user_fallback_value().unwrap();
+    assert!(fallback.to_string().contains(&s(&f.ws.join(REMINDER_COMMANDS_DB_PATH))));
+    // A denied name cannot be kept writable.
+    for name in [".cargo", "target", "CLAUDE.md", "memory", ".nucleus"] {
+        let cfg = SandboxConfig { agentic_workspace_write: vec![name.into()], ..Default::default() };
+        assert!(Sandbox::new(cfg, paths(&f)).is_err(), "{name:?} accepted");
+    }
+}
+
+/// Review M5: an `allowWrite` path inside a source folder exempts only
+/// that path; the folder's other entries (the source, `target/release`)
+/// stay denied.
+#[test]
+fn m5_an_allowed_path_exempts_only_itself() {
+    let f = fixture();
+    for d in ["memory", "chores/reminders/src", "chores/out/keep", "tools/x"] {
+        std::fs::create_dir_all(f.ws.join(d)).unwrap();
+    }
+    std::fs::write(f.ws.join("chores/Cargo.toml"), "").unwrap();
+    let mut cfg = SandboxConfig { enabled: true, ..Default::default() };
+    cfg.extra_write.agentic = vec![s(&f.ws.join("chores/out"))];
+    let sb = sandbox(&f, cfg);
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
+    let w = |t: PathBuf| may_write(&eff, &f.ws, &[f.ws.join(".nucleus")], &f.home, &t);
+    assert!(w(f.ws.join("chores/out/keep/a.txt")));
+    assert!(!w(f.ws.join("chores/reminders/src/lib.rs")), "the rest of chores/ became writable");
+    assert!(!w(f.ws.join("chores/Cargo.toml")));
+    assert!(!w(f.ws.join("tools/x/y")));
+    // An entry inside a name that stays denied is refused.
+    for bad in ["target/agent-tmp", ".cargo/x", ""] {
+        let mut cfg = SandboxConfig::default();
+        cfg.extra_write.agentic = vec![s(&f.ws.join(bad))];
         assert!(Sandbox::new(cfg, paths(&f)).is_err(), "{bad:?} accepted");
     }
 }

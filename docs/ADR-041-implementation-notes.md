@@ -679,7 +679,7 @@ session constructor picks one:
 | Write profile | Sessions | `allowWrite` | Extra `denyWrite` |
 |---|---|---|---|
 | `interactive` | the operator's sessions (`claude` function) | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, the build folders, the `npm_prefix` folders, `extra_write.interactive` | — |
-| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, `extra_write.agentic` | every entry of the workspace root except `memory/`, `.nucleus/` and `agentic_workspace_write` |
+| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/agents` and `.nucleus/.git`, the vault, Tier-2 memory, `extra_write.agentic` | every entry of the workspace root except `memory/`, `.nucleus/` and `agentic_workspace_write`; the names tools load (`AGENTIC_DENIED_ROOT_NAMES`) whether or not they exist; the other entries of a folder on the way to an `allowWrite` path; every entry of `.nucleus/` except `agents` and `.git`, and `.nucleus/.claude` |
 | `utility` | `one_shot_utility` | `extra_write.utility` only | the Nucleus state trees |
 | `code` | `WorkerProfile::Code` (the issue pipeline's implementation worker, working folder = its clone) | the build folders, `extra_write.code` | the Nucleus state trees |
 | `no-bash` | `one_shot_no_tools`, `WorkerProfile::ReadOnly` | nothing (these sessions have no Bash) | the Nucleus state trees |
@@ -952,43 +952,139 @@ created file and its uninstall, refused fallback outputs) plus the built
 binary case, which now checks the created user file and `user_fallback =
 false`.
 
-### Agentic working-folder writes (open question 7, decided)
+### Agentic working-folder writes (open question 7, decided; fix round M4, M5, M7)
 
 Decision: the safer option that keeps the working folder. An `agentic`
-session's working folder stays the workspace; its profile's `denyWrite` gets
-every entry of the workspace root except `memory/`, `.nucleus/`, the names
-in `[sandbox] agentic_workspace_write` (default empty) and an entry that
-holds an `allowWrite` path (`Sandbox::agentic_workspace_denies`). The
-workspace itself cannot be denied: the deny would also cover `memory/`.
+session's working folder stays the workspace. Claude Code makes the working
+folder and every `--add-dir` folder writable whatever the lists say, and a
+`denyWrite` entry takes precedence over every allow; a deny of the
+workspace would therefore also deny `memory/`, which these sessions write.
+The writable part is an explicit list, and everything else that exists is
+denied (`Sandbox::agentic_workspace_denies`):
+
+- `allowWrite`: `memory/`, `.nucleus/agents` and `.nucleus/.git` (its
+  `hooks` and `config` are in every profile's deny list), the vault,
+  Tier-2 memory and `extra_write.agentic`.
+- Denied: every entry of the workspace root except `memory/`, `.nucleus/`
+  and the names in `[sandbox] agentic_workspace_write` (default empty).
+- Denied whether or not they exist (review M4), so a session cannot create
+  them: the names in the workspace root that tools load or run when present
+  (`AGENTIC_DENIED_ROOT_NAMES`): `CLAUDE.md`, `CLAUDE.local.md`, `.claude`,
+  `.mcp.json`, `.cargo`, `rust-toolchain`, `rust-toolchain.toml`,
+  `Cargo.toml`, `Cargo.lock`, `build.rs`, `target`, `.envrc`, `.direnv`,
+  `.env.local`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pnpmfile.cjs`,
+  `package.json`, `.tool-versions`, `mise.toml`, `.mise.toml`,
+  `.python-version`, `.nvmrc`, `.node-version`, `.git`, `.gitmodules`,
+  `.gitattributes`, `.gitignore`, `.pre-commit-config.yaml`, `Makefile`,
+  `justfile`, `flake.nix`, `shell.nix`, `.vscode`, `.idea`. The
+  configuration refuses these names, `memory` and `.nucleus` in
+  `agentic_workspace_write`, and an `extra_write.agentic` entry inside one
+  of them or equal to the workspace.
+- An `allowWrite` path inside the workspace exempts only itself (review
+  M5): for `ws/a/b`, every other entry of `ws/a` is denied, and so on down
+  the path. Before, the whole top-level entry stayed writable (all of
+  `chores/` for `chores/out`; all of `target/`, the installed binary
+  included, for `target/agent-tmp`, which is now refused).
+- `.nucleus/` (review M7): every entry except `agents` and `.git` is
+  denied, and `.nucleus/.claude` (the private skills and settings, whose
+  scripts sessions and reminder fallbacks run) whether or not it exists.
+  Skill changes come from the operator's own sessions (`interactive`
+  profile) and from Nucleus code outside the sandbox (the skill-suggestion
+  accept, the learner's automatic edits, the `last_used` hook).
+- The folders are read at each render, which is each spawn
+  (`build_claude_args`, `nucleus sandbox settings` for WhatsApp).
+
+What remains writable that the list does not name: Claude Code's lists
+cannot deny a name that is not known at the spawn without denying the
+folder that holds it. A new entry with another name can be created in the
+workspace root, in `.nucleus/`, and in a folder on the way to an
+`allowWrite` path; an entry created after the spawn under a known folder is
+covered by that folder's deny. No tool loads such a name. Claude Code
+2.1.322 turns a `denyWrite` glob into a Seatbelt regex that matches the
+path and everything below it (read from the binary), so `ws/*` would deny
+`memory/` too; on Linux only a trailing `/**` works. On Linux, whether
+bubblewrap enforces a deny for a path that does not exist was not checked
+(this Mac has no bubblewrap); if it does not, the names above can be
+created there.
+
+Other limits, unchanged:
+
+- A root that cannot be read denies the whole workspace (and so `memory/`):
+  the session's writes fail where they would otherwise reach the source. A
+  workspace that does not exist adds nothing.
+- A command that writes a denied place (`git` with a write to `.git`, a
+  build into `target/`) fails in an agentic session; `agentic_workspace_write`
+  names other entries to keep writable.
+- The sandbox limits Bash commands only. The Edit and Write tools follow
+  permission rules, so this does not stop an agentic session's own Edit of
+  a source file.
 
 Moving those sessions to another working folder (the option the open
 question named) was not taken: Claude Code loads `CLAUDE.md`, the project
 skills and the project settings from the working folder, stores the
 transcripts under a project folder named after it (the session index, the
-skill-gap learner and the credential scan read the workspace's), and the
-skills and CLAUDE.md run `./target/release/nucleus` relative to it.
-
-- The workspace root is read at each render, which is each spawn
-  (`build_claude_args`, `nucleus sandbox settings` for WhatsApp). An entry
-  created after the spawn is not denied, and a new file can be created in
-  the root itself.
-- A root that cannot be read denies the whole workspace (and so `memory/`):
-  the session's writes fail where they would otherwise reach the source. A
-  workspace that does not exist adds nothing.
-- Denied now: the source folders, `target/` (the installed binary),
-  `generations/`, `.git`, `messaging/whatsapp/auth`, the root files. A
-  command that writes there (`git` with a write to `.git`, a build) fails in
-  an agentic session; `agentic_workspace_write` names entries to keep
-  writable.
-- The sandbox limits Bash commands only. The Edit and Write tools follow
-  permission rules, so this does not stop an agentic session's own Edit of
-  a source file.
+skill-gap learner, the usage accounting and the credential scan read the
+workspace's), and the skills and CLAUDE.md run `./target/release/nucleus`
+relative to it.
 
 Tests: `q7_agentic_sessions_cannot_write_the_workspace_source` (deny list,
-merge-model answers for source, `target/`, `.git`, `memory/`, `.nucleus/`,
-a configured name, an `allowWrite` path inside the workspace, the vault,
-the root residual; other profiles unchanged; invalid names refused),
-`q7_an_unreadable_workspace_is_denied_whole`.
+merge-model answers for source, `target/`, `.git`, `memory/`,
+`.nucleus/agents`, a configured name, an `allowWrite` path inside the
+workspace, the vault, the root residual; other profiles unchanged; invalid
+names refused), `q7_an_unreadable_workspace_is_denied_whole`,
+`m4_names_tools_load_are_denied_whether_or_not_they_exist` (none of the
+loaded names exists and none can be written; the private skills, other
+`.nucleus/` entries and the reminder-command store are denied, `agents/`
+and `memory/reminders.db` are not; denied names cannot be configured
+writable), `m5_an_allowed_path_exempts_only_itself` (fails with the
+previous rule: all of `chores/` was writable).
+
+### Reminder commands (fix round M7)
+
+A reminder's condition watcher and fallback command run with `sh -c` from
+the minute tick, outside every sandbox, as the workspace user.
+`memory/reminders.db` stays writable for agentic sessions: they add, pause
+and cancel reminders through the CLI, and the sandbox cannot tell the CLI
+from `sqlite3` in the same process tree. A command stored there therefore
+proves nothing about who wrote it. The tick runs a command only when
+`memory/reminder-commands.db` (`reminders::commands`) records its SHA-256
+for that reminder and that kind (condition or fallback); the store holds
+hashes only.
+
+- The store and its `-wal`, `-shm` and `-journal` files are in every
+  profile's deny list and the user fallback
+  (`sandbox::REMINDER_COMMANDS_DB_PATH`).
+- `reminders add --condition / --fallback-cmd` and the new `reminders
+  authorize <id>` record commands only for a caller at a terminal with no
+  Claude session in its process tree (`Caller::is_human_terminal`); a
+  session, the operator's own Claude sessions included, is refused before
+  anything is written. A reminder whose commands cannot be recorded is
+  cancelled.
+- A command that is not recorded never runs: a condition counts as a broken
+  watcher (the failure ladder alerts, a one-shot pauses) with an error that
+  names `nucleus reminders authorize <id>`; a fallback falls through to the
+  plain failure alert.
+
+What this breaks, on purpose: bot sessions (WhatsApp, Discord, skill fires)
+can no longer create condition watchers ("ping me when …") or fallback
+commands; they can still create every other reminder. The session tells the
+operator the exact command to run in a terminal. Reminders that already
+have commands stop running them until the operator runs `reminders
+authorize <id>` for each one (no automatic trust of the existing rows: a
+session could have written them). An operator skill that describes adding
+watchers from a session needs a patch suggestion, which this branch does
+not write (`.nucleus/` is the operator's).
+
+Not done here: an ADR-040 approval for a session's reminder command
+(approve on WhatsApp instead of typing it in a terminal), and running
+fallback commands inside a sandbox.
+
+Tests: `reminders::commands::tests::*` (only the recorded command of that
+reminder and kind may run; the store holds no command text; only the
+terminal may record), `recorded_command_tests::an_unrecorded_command_never_runs`
+(a condition and a fallback written only into `reminders.db` do not run;
+once recorded the condition runs; a recorded condition is not a fallback or
+another reminder's), the schema registry tests of the `nucleus` crate.
 
 ### Collect helper
 

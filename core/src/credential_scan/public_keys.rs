@@ -311,13 +311,6 @@ fn floor_char(s: &str, mut i: usize) -> usize {
     i
 }
 
-fn ceil_char(s: &str, mut i: usize) -> usize {
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
