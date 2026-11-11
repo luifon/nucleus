@@ -8,6 +8,7 @@ use super::storage_state::StorageState;
 use super::store::{SecretStore, StoreError, UnlockedStore};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 
@@ -79,6 +80,44 @@ struct Step {
     outcome: watch::Receiver<Option<StepOutcome>>,
     /// Ends the step early (a lock).
     cancel: Arc<tokio::sync::Notify>,
+    /// Set the moment the step ends (a lock, the deadline, the page moving
+    /// on or leaving the origins), before the browser is stopped: from then
+    /// on no frame and no input reaches the page (review M4).
+    ended: Arc<AtomicBool>,
+}
+
+/// The unlock back-off of one unlock path. The terminal and the dashboard
+/// have their own, so failed unlocks from the dashboard cannot block the
+/// operator's terminal (review H2).
+#[derive(Default)]
+struct Backoff {
+    /// Failed unlocks since the last block (or success).
+    failed_in_row: u32,
+    /// Blocks since the last successful unlock; sets the back-off.
+    blocks: u32,
+    blocked_until: Option<Instant>,
+}
+
+impl Backoff {
+    fn blocked_secs(&self) -> Option<u64> {
+        self.blocked_until.filter(|t| Instant::now() < *t).map(|t| t.saturating_duration_since(Instant::now()).as_secs() + 1)
+    }
+    fn failed(&mut self) {
+        self.failed_in_row += 1;
+        if self.failed_in_row >= MAX_FAILED_UNLOCKS {
+            let backoff = unlock_backoff(self.blocks);
+            self.blocks = self.blocks.saturating_add(1);
+            self.blocked_until = Some(Instant::now() + backoff);
+            self.failed_in_row = 0;
+        }
+    }
+}
+
+/// Which path an unlock came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockPath {
+    Terminal,
+    Dashboard,
 }
 
 #[derive(Default)]
@@ -90,13 +129,11 @@ struct Inner {
     /// secret requests refused in it.
     episode: String,
     waiting: u64,
-    /// Failed unlocks since the last block (or success).
-    failed_in_row: u32,
+    /// The back-off of the operator's terminal and of the dashboard.
+    terminal: Backoff,
+    dashboard: Backoff,
     /// Failed unlocks since start.
     failed_unlocks: u64,
-    /// Blocks since the last successful unlock; sets the back-off.
-    blocks: u32,
-    unlock_blocked_until: Option<Instant>,
     /// Failed unlocks in the current locked period.
     failed_in_episode: u64,
 }
@@ -198,13 +235,16 @@ impl Broker {
 
     async fn dispatch(&self, caller: &Caller, req: Request) -> Response {
         let uid = caller.uid;
-        let known = self.is_client(uid) || uid == self.allowlist.operator_uid || self.is_consumer(uid);
+        let dashboard_uid = self.allowlist.dashboard.as_ref().is_some_and(|d| d.uid == uid);
+        let known = self.is_client(uid) || uid == self.allowlist.operator_uid || self.is_consumer(uid) || dashboard_uid;
         if !known {
             return Refusal::NotAllowed(format!("uid {uid} may not use the broker")).response();
         }
         let out = match req {
-            Request::Status if self.is_client(uid) || uid == self.allowlist.operator_uid => return self.status().await,
-            Request::Status => Err(Refusal::NotAllowed("status is for the clients and the operator".into())),
+            Request::Status if self.is_client(uid) || uid == self.allowlist.operator_uid || dashboard_uid => {
+                return self.status(caller).await;
+            }
+            Request::Status => Err(Refusal::NotAllowed("status is for the clients, the operator and the dashboard".into())),
             Request::Unlock { master } => self.unlock(caller, &master).await,
             Request::Lock => self.lock(caller).await,
             Request::Login { reference } if self.is_client(uid) => self.login(&reference).await,
@@ -225,10 +265,14 @@ impl Broker {
         out.unwrap_or_else(Refusal::response)
     }
 
-    async fn status(&self) -> Response {
+    async fn status(&self, caller: &Caller) -> Response {
         let reachable = self.store.ping().await.is_ok();
+        let dashboard = self.dashboard_only(caller).is_ok();
+        let dashboard_unlock = dashboard && self.allowlist.dashboard.as_ref().is_some_and(|d| d.unlock);
         let inner = self.inner.lock().await;
-        let blocked = inner.unlock_blocked_until.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
+        // The back-off of the caller's own unlock path.
+        let backoff = if dashboard { &inner.dashboard } else { &inner.terminal };
+        let blocked = backoff.blocked_secs().unwrap_or(0);
         Response {
             state: Some(BrokerState {
                 unlocked: inner.unlocked.is_some(),
@@ -240,7 +284,8 @@ impl Broker {
                 waiting: if inner.unlocked.is_none() { inner.waiting } else { 0 },
                 failed_in_episode: if inner.unlocked.is_none() { inner.failed_in_episode } else { 0 },
                 operator_steps: self.open_steps().len() as u64,
-                dashboard: self.allowlist.dashboard.is_some(),
+                dashboard,
+                dashboard_unlock,
             }),
             ..Response::ok()
         }
@@ -259,11 +304,11 @@ impl Broker {
         Ok(())
     }
 
-    /// The dashboard of `[dashboard]`: its OS user, running its registered
+    /// The dashboard of `[dashboard]`: its own OS user (never a client, the
+    /// operator or a consumer: the allowlist refuses those, so no process of
+    /// the workspace user passes, review H2), running its registered
     /// executable (protected: root or the broker's user own it and every
-    /// directory above it), with no agent session in its ancestry. The
-    /// dashboard runs as the workspace user, so this is weaker than the
-    /// operator's own OS user: see the implementation notes, "Residuals".
+    /// directory above it), with no agent session in its ancestry.
     fn dashboard_only(&self, caller: &Caller) -> Result<(), Refusal> {
         let Some(d) = &self.allowlist.dashboard else {
             return Err(Refusal::NotAllowed("this broker does not accept the dashboard (no [dashboard] in its allowlist)".into()));
@@ -282,21 +327,41 @@ impl Broker {
         Ok(())
     }
 
-    /// Unlock and lock: the operator's own OS user, or the dashboard.
-    fn operator_or_dashboard(&self, caller: &Caller) -> Result<(), Refusal> {
+    /// The lock: the operator's own OS user, or the dashboard of
+    /// `[dashboard]` (its own OS user).
+    fn operator_or_dashboard(&self, caller: &Caller) -> Result<UnlockPath, Refusal> {
         match self.operator_only(caller) {
-            Ok(()) => Ok(()),
-            Err(_) if self.allowlist.dashboard.as_ref().is_some_and(|d| d.uid == caller.uid) => self.dashboard_only(caller),
+            Ok(()) => Ok(UnlockPath::Terminal),
+            Err(_) if self.allowlist.dashboard.as_ref().is_some_and(|d| d.uid == caller.uid) => {
+                self.dashboard_only(caller).map(|()| UnlockPath::Dashboard)
+            }
             Err(op) => Err(op),
         }
     }
 
+    /// The unlock: the operator's own OS user, or the dashboard when its
+    /// unlock is on (`[dashboard] unlock = true`; off by default).
+    fn unlock_path(&self, caller: &Caller) -> Result<UnlockPath, Refusal> {
+        let path = self.operator_or_dashboard(caller)?;
+        if path == UnlockPath::Dashboard && !self.allowlist.dashboard.as_ref().is_some_and(|d| d.unlock) {
+            return Err(Refusal::NotAllowed(
+                "the dashboard unlock is off ([dashboard] unlock = false); unlock in a terminal of the operator's OS user".into(),
+            ));
+        }
+        Ok(path)
+    }
+
     async fn unlock(&self, caller: &Caller, master: &super::secret::Secret) -> Result<Response, Refusal> {
-        self.operator_or_dashboard(caller)?;
+        let path = self.unlock_path(caller)?;
         {
             let inner = self.inner.lock().await;
-            if let Some(t) = inner.unlock_blocked_until.filter(|t| Instant::now() < *t) {
-                let secs = t.saturating_duration_since(Instant::now()).as_secs() + 1;
+            // Review M6: no guesses while unlocked, where a failure would
+            // never reach the failed-unlock item.
+            if inner.unlocked.is_some() {
+                return Ok(Response::refuse("already_unlocked", "the broker is already unlocked"));
+            }
+            let backoff = if path == UnlockPath::Dashboard { &inner.dashboard } else { &inner.terminal };
+            if let Some(secs) = backoff.blocked_secs() {
                 return Err(Refusal::NotAllowed(format!("too many failed unlocks; wait {secs} seconds")));
             }
         }
@@ -306,23 +371,19 @@ impl Broker {
         match result {
             Ok(u) => {
                 inner.unlocked = Some(Arc::from(u));
-                inner.failed_in_row = 0;
-                inner.blocks = 0;
-                inner.unlock_blocked_until = None;
+                inner.terminal = Backoff::default();
+                inner.dashboard = Backoff::default();
                 Ok(Response::ok())
             }
             Err(e) => {
                 if e == StoreError::BadUnlock {
-                    inner.failed_in_row += 1;
                     inner.failed_unlocks += 1;
                     inner.failed_in_episode += 1;
-                    tracing::warn!(target: "nucleus::broker::audit", failed_unlocks = inner.failed_unlocks, "failed unlock");
-                    if inner.failed_in_row >= MAX_FAILED_UNLOCKS {
-                        let backoff = unlock_backoff(inner.blocks);
-                        inner.blocks = inner.blocks.saturating_add(1);
-                        inner.unlock_blocked_until = Some(Instant::now() + backoff);
-                        inner.failed_in_row = 0;
+                    match path {
+                        UnlockPath::Terminal => inner.terminal.failed(),
+                        UnlockPath::Dashboard => inner.dashboard.failed(),
                     }
+                    tracing::warn!(target: "nucleus::broker::audit", failed_unlocks = inner.failed_unlocks, path = ?path, "failed unlock");
                 }
                 Err(Refusal::Store(e))
             }
@@ -339,8 +400,10 @@ impl Broker {
                 inner.failed_in_episode = 0;
             }
         }
-        // A lock forgets everything: every open operator step ends.
+        // A lock forgets everything: every open operator step ends, at once
+        // for frames and input (review M4), then in its watch task.
         for s in self.steps.lock().unwrap().values() {
+            s.ended.store(true, Ordering::SeqCst);
             s.cancel.notify_one();
         }
         Ok(Response::ok())
@@ -368,6 +431,7 @@ impl Broker {
         let r = self.allowlist.login(reference).ok_or(Refusal::UnknownReference)?;
         let store = self.unlocked().await?;
         let item = store.login(&r.item).await.map_err(Refusal::Store)?;
+        // A first look; hold_step checks again under the steps lock.
         let hold = self.open_steps().len() < MAX_STEPS;
         let result = super::login::login_or_hold(self.browser.as_ref(), r, &item, hold).await;
         drop(item);
@@ -397,7 +461,7 @@ impl Broker {
         let steps = self.steps.lock().unwrap();
         let mut out: Vec<StepInfo> = steps
             .iter()
-            .filter(|(_, s)| s.outcome.borrow().is_none())
+            .filter(|(_, s)| s.outcome.borrow().is_none() && !s.ended.load(Ordering::SeqCst))
             .map(|(id, s)| StepInfo {
                 id: id.clone(),
                 reference: s.reference.clone(),
@@ -413,6 +477,16 @@ impl Broker {
     /// view and a task that watches for the end of the step. Returns the
     /// step id, or `None` when the page cannot be shown (it is closed).
     async fn hold_step(&self, r: &LoginRef, mut ctx: Box<dyn BrowserContext>) -> Option<String> {
+        // The page the step is held on: the step ends only when the page
+        // moves away from it (review L2).
+        let held = match ctx.current_url().await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(target: "nucleus::broker", reference = %r.reference, error = %redact_for_log(&e.0), "held page unreadable");
+                ctx.close().await;
+                return None;
+            }
+        };
         let live = match ctx.live_view().await {
             Ok(l) => l,
             Err(e) => {
@@ -424,16 +498,42 @@ impl Broker {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = watch::channel(None);
         let cancel = Arc::new(tokio::sync::Notify::new());
+        let ended = Arc::new(AtomicBool::new(false));
         let t = self.step_timing;
         let now = Instant::now();
-        self.steps.lock().unwrap().insert(
-            id.clone(),
-            Step { reference: r.reference.clone(), started: now, deadline: now + t.lifetime, live: live.clone(), outcome: rx, cancel: cancel.clone() },
-        );
+        let inserted = {
+            // Review L1: the count and the insert under one lock, so
+            // concurrent logins never hold more than MAX_STEPS pages.
+            let mut steps = self.steps.lock().unwrap();
+            let open = steps.values().filter(|s| s.outcome.borrow().is_none() && !s.ended.load(Ordering::SeqCst)).count();
+            if open < MAX_STEPS {
+                steps.insert(
+                    id.clone(),
+                    Step {
+                        reference: r.reference.clone(),
+                        started: now,
+                        deadline: now + t.lifetime,
+                        live: live.clone(),
+                        outcome: rx,
+                        cancel: cancel.clone(),
+                        ended: ended.clone(),
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if !inserted {
+            live.stop().await;
+            ctx.close().await;
+            return None;
+        }
         tracing::info!(target: "nucleus::broker::audit", reference = %r.reference, step = %id, "login waits at the operator's step");
         let (store, inner, steps, r, step_id) = (self.store.clone(), self.inner.clone(), self.steps.clone(), r.clone(), id.clone());
         tokio::spawn(async move {
-            let outcome = watch_step(ctx.as_mut(), &r, &store, &inner, &cancel, now + t.lifetime, t.poll).await;
+            let outcome = watch_step(ctx.as_mut(), &r, &held, &store, &inner, &cancel, &ended, now + t.lifetime, t.poll).await;
+            ended.store(true, Ordering::SeqCst);
             live.stop().await;
             ctx.close().await;
             tracing::info!(
@@ -476,10 +576,14 @@ impl Broker {
         Response { steps: Some(self.open_steps()), ..Response::ok() }
     }
 
+    /// The live view of an open step: not ended (a lock, the page moving
+    /// on, an outcome) and before its deadline (review M4).
     fn live_of(&self, id: &str) -> Result<Arc<dyn LiveView>, Refusal> {
         let steps = self.steps.lock().unwrap();
         match steps.get(id) {
-            Some(s) if s.outcome.borrow().is_none() => Ok(s.live.clone()),
+            Some(s) if s.outcome.borrow().is_none() && !s.ended.load(Ordering::SeqCst) && Instant::now() < s.deadline => {
+                Ok(s.live.clone())
+            }
             _ => Err(Refusal::NotAllowed("no such open operator step".into())),
         }
     }
@@ -504,6 +608,12 @@ impl Broker {
             Ok(l) => l,
             Err(_) => return Ok(Response::refuse("step_ended", "the operator step ended")),
         };
+        // Review M4: input reaches only the page the step was held on; once
+        // the top frame navigated elsewhere, the step is no longer a login
+        // step the operator acts in.
+        if !live.on_held_page() {
+            return Ok(Response::refuse("step_ended", "the page moved on from the login step; input is closed"));
+        }
         match live.input(events).await {
             Ok(()) => Ok(Response::ok()),
             Err(e) => {
@@ -547,12 +657,15 @@ impl Broker {
 /// (its state is handed over, checked as a login's: the password, fetched
 /// again for the check, must not be in it), the page left the reference's
 /// origins, the deadline passed, or the broker was locked.
+#[allow(clippy::too_many_arguments)]
 async fn watch_step(
     ctx: &mut dyn BrowserContext,
     r: &LoginRef,
+    held: &url::Url,
     store: &Arc<dyn SecretStore>,
     inner: &Mutex<Inner>,
     cancel: &tokio::sync::Notify,
+    ended: &AtomicBool,
     deadline: Instant,
     poll: Duration,
 ) -> StepOutcome {
@@ -573,7 +686,13 @@ async fn watch_step(
         if Instant::now() >= deadline {
             return Err(("operator_step_expired".into(), "the operator step did not end in time".into()));
         }
-        let state = match step_check(ctx, r).await {
+        let checked = step_check(ctx, r, held).await;
+        if !matches!(checked, Ok(StepCheck::Waiting)) {
+            // The step is over: no more frames or input while the state is
+            // checked and the browser closes (review M4).
+            ended.store(true, Ordering::SeqCst);
+        }
+        let state = match checked {
             Ok(StepCheck::Waiting) => continue,
             Ok(StepCheck::Done(state)) => state,
             Err(f) => return fail(f),

@@ -14,6 +14,8 @@ use std::time::Duration;
 
 const CLIENT: u32 = 501;
 const OPERATOR: u32 = 502;
+/// The dashboard's own OS user (review H2: never the workspace user).
+const DASH: u32 = 281;
 const BROKER_UID: u32 = 650;
 const MASTER: &str = "op-master-Z7q";
 const USER: &str = "agent@example.com";
@@ -29,7 +31,7 @@ fn root_owned_exe() -> PathBuf {
     std::fs::canonicalize("/bin/sh").unwrap()
 }
 
-fn allowlist(dashboard: Option<&std::path::Path>) -> Allowlist {
+fn allowlist(dashboard: Option<&std::path::Path>, unlock: bool) -> Allowlist {
     let mut text = format!(
         r#"
 client_uids = [{CLIENT}]
@@ -42,7 +44,7 @@ login_url = "{LOGIN}"
 "#
     );
     if let Some(exe) = dashboard {
-        text.push_str(&format!("[dashboard]\nuid = {CLIENT}\nexecutable = \"{}\"\n", exe.display()));
+        text.push_str(&format!("[dashboard]\nuid = {DASH}\nexecutable = \"{}\"\nunlock = {unlock}\n", exe.display()));
     }
     Allowlist::parse(&text).unwrap()
 }
@@ -80,8 +82,13 @@ fn timing() -> StepTiming {
 }
 
 fn broker(chrome: &FakeChrome, dashboard: Option<&std::path::Path>, t: StepTiming) -> Arc<Broker> {
+    broker_with(chrome, dashboard, false, t)
+}
+
+/// `unlock`: `[dashboard] unlock = true`.
+fn broker_with(chrome: &FakeChrome, dashboard: Option<&std::path::Path>, unlock: bool, t: StepTiming) -> Arc<Broker> {
     let store = Arc::new(FakeStore::new(MASTER, "mac").item("item-site", &["mac"], &[("username", USER), ("password", PASS)]));
-    Arc::new(Broker::new(Arc::new(store), Arc::new(chrome.clone()), allowlist(dashboard), vec![0, BROKER_UID]).with_step_timing(t))
+    Arc::new(Broker::new(Arc::new(store), Arc::new(chrome.clone()), allowlist(dashboard, unlock), vec![0, BROKER_UID]).with_step_timing(t))
 }
 
 fn proc(pid: i32, exe: &str) -> Proc {
@@ -96,9 +103,17 @@ fn operator() -> Caller {
     caller(OPERATOR, std::path::Path::new("/usr/local/libexec/nucleus/nucleus"), vec![proc(200, "/bin/zsh"), proc(100, "/usr/bin/login")])
 }
 
-/// The dashboard: the workspace user, its registered executable, started
-/// by launchd.
+/// The dashboard: its own OS user, its registered executable, started by
+/// launchd.
 fn dashboard() -> Caller {
+    caller(DASH, &root_owned_exe(), vec![])
+}
+
+/// Review H2: a process of the workspace user that left the session's
+/// ancestry (a `tmux` window, a reminder condition) and runs the
+/// dashboard's registered executable. Before the fix it passed as the
+/// dashboard.
+fn detached_workspace_process() -> Caller {
     caller(CLIENT, &root_owned_exe(), vec![])
 }
 
@@ -153,8 +168,9 @@ async fn the_operator_finishes_a_second_step_in_the_live_view() {
     let chrome = site();
     let b = broker(&chrome, Some(&root_owned_exe()), timing());
     let step = stopped_at_the_code(&b).await;
-    let st = b.handle(&operator(), Request::Status).await.state.unwrap();
+    let st = b.handle(&dashboard(), Request::Status).await.state.unwrap();
     assert_eq!((st.operator_steps, st.dashboard), (1, true));
+    assert!(!b.handle(&operator(), Request::Status).await.state.unwrap().dashboard, "the flag is the caller's");
 
     // The login client waits for the end of the step.
     let waiter = {
@@ -233,13 +249,14 @@ async fn only_the_registered_dashboard_reaches_the_live_view() {
     let step = stopped_at_the_code(&b).await;
     let typed = serde_json::json!([{"kind": "text", "text": CODE}]);
     let with_claude =
-        caller(CLIENT, &root_owned_exe(), vec![proc(330, "/opt/u/.local/share/claude/versions/2.1.300"), proc(200, "/bin/zsh")]);
-    let other_exe = caller(CLIENT, std::path::Path::new("/usr/local/bin/nucleus"), vec![]);
+        caller(DASH, &root_owned_exe(), vec![proc(330, "/opt/u/.local/share/claude/versions/2.1.300"), proc(200, "/bin/zsh")]);
+    let other_exe = caller(DASH, std::path::Path::new("/usr/local/bin/nucleus"), vec![]);
     for (who, c) in [
         ("session", session(std::path::Path::new("/usr/local/bin/nucleus"))),
         ("session running the dashboard's executable", session(&root_owned_exe())),
-        ("dashboard executable under a claude ancestor", with_claude),
-        ("another executable of the workspace user", other_exe),
+        ("detached workspace-user process running the dashboard's executable", detached_workspace_process()),
+        ("the dashboard user under a claude ancestor", with_claude),
+        ("another executable of the dashboard user", other_exe),
         ("the operator's own user", operator()),
     ] {
         for r in [Request::Steps, frame_req(&step, 0), input_req(&step, typed.clone())] {
@@ -256,17 +273,17 @@ async fn only_the_registered_dashboard_reaches_the_live_view() {
     let step = stopped_at_the_code(&b).await;
     let resp = b.handle(&dashboard(), frame_req(&step, 0)).await;
     assert_eq!(resp.error.as_deref(), Some("not_allowed"));
-    assert!(resp.message.unwrap().contains("[dashboard]"));
-    assert!(!b.handle(&dashboard(), Request::Status).await.state.unwrap().dashboard);
+    assert!(resp.message.unwrap().contains("may not use the broker"), "its uid is unknown to this broker");
+    assert_eq!(b.handle(&dashboard(), Request::Status).await.error.as_deref(), Some("not_allowed"));
 
-    // A registered executable the workspace user owns is not accepted.
+    // A registered executable an untrusted user owns is not accepted.
     let dir = tempfile::tempdir().unwrap();
     let own = dir.path().canonicalize().unwrap().join("nucleus");
     std::fs::write(&own, "#!/bin/sh\n").unwrap();
     let chrome = site();
     let b = broker(&chrome, Some(&own), timing());
     let step = stopped_at_the_code(&b).await;
-    let resp = b.handle(&caller(CLIENT, &own, vec![]), frame_req(&step, 0)).await;
+    let resp = b.handle(&caller(DASH, &own, vec![]), frame_req(&step, 0)).await;
     assert_eq!(resp.error.as_deref(), Some("not_allowed"));
     assert!(resp.message.unwrap().contains("not protected"));
 }
@@ -354,13 +371,16 @@ async fn a_step_that_leaves_the_origins_hands_nothing_over() {
     assert!(chrome.log().requests.iter().any(|(u, _, blocked)| u.starts_with("https://evil.example.net/") && *blocked));
 }
 
-/// The dashboard unlocks and locks like the operator's terminal; its failed
-/// unlocks count in the locked period's status (the failed-unlock item).
-/// From a session, with the dashboard's own executable, it is refused.
+/// With `unlock = true` the dashboard unlocks and locks like the operator's
+/// terminal; its failed unlocks count in the locked period's status (the
+/// failed-unlock item). From a session, with the dashboard's own
+/// executable, it is refused.
 #[tokio::test]
-async fn the_dashboard_unlocks_and_locks() {
+async fn the_dashboard_unlocks_and_locks_when_its_unlock_is_on() {
     let chrome = site();
-    let b = broker(&chrome, Some(&root_owned_exe()), timing());
+    let b = broker_with(&chrome, Some(&root_owned_exe()), true, timing());
+    let st = b.handle(&dashboard(), Request::Status).await.state.unwrap();
+    assert!(st.dashboard && st.dashboard_unlock);
     assert_eq!(b.handle(&session(&root_owned_exe()), unlock_req(MASTER)).await.error.as_deref(), Some("not_allowed"));
     assert_eq!(b.handle(&dashboard(), unlock_req("wrong")).await.error.as_deref(), Some("bad_unlock"));
     let st = b.handle(&dashboard(), Request::Status).await.state.unwrap();
@@ -372,7 +392,183 @@ async fn the_dashboard_unlocks_and_locks() {
     assert!(b.handle(&dashboard(), Request::Lock).await.ok);
     let st = b.handle(&dashboard(), Request::Status).await.state.unwrap();
     assert!(!st.unlocked && st.failed_in_episode == 0, "a new locked period starts at zero");
-    // Without [dashboard], the workspace user never unlocks (review M2).
+    // Without [dashboard], no dashboard unlocks (review M2).
     let b = broker(&site(), None, timing());
     assert_eq!(b.handle(&dashboard(), unlock_req(MASTER)).await.error.as_deref(), Some("not_allowed"));
+}
+
+/// The default (review H1): `[dashboard]` without `unlock` lets the
+/// dashboard lock and use the live view, never unlock; the terminal of the
+/// operator's OS user unlocks. The workspace user's dashboard is not the
+/// dashboard at all.
+#[tokio::test]
+async fn the_dashboard_unlock_is_off_by_default() {
+    let b = broker(&site(), Some(&root_owned_exe()), timing());
+    let st = b.handle(&dashboard(), Request::Status).await.state.unwrap();
+    assert!(st.dashboard && !st.dashboard_unlock, "{st:?}");
+    let r = b.handle(&dashboard(), unlock_req(MASTER)).await;
+    assert_eq!(r.error.as_deref(), Some("not_allowed"), "{r:?}");
+    assert!(r.message.unwrap().contains("unlock = false"));
+    assert_eq!(b.handle(&dashboard(), Request::Status).await.state.unwrap().failed_unlocks, 0, "nothing was tried");
+    assert!(b.handle(&operator(), unlock_req(MASTER)).await.ok, "the operator's terminal unlocks");
+    // The workspace user's own dashboard (a client) sees no dashboard
+    // rights in its status.
+    let st = b.handle(&detached_workspace_process(), Request::Status).await.state.unwrap();
+    assert!(!st.dashboard && !st.dashboard_unlock);
+}
+
+/// Review H2: a detached process of the workspace user running the
+/// registered dashboard executable gets none of the dashboard verbs: no
+/// lock, no unlock, no steps, frames or input, and no unlock attempt that
+/// could count toward a back-off.
+#[tokio::test]
+async fn a_detached_workspace_process_gets_no_dashboard_verb() {
+    let chrome = site();
+    let b = broker_with(&chrome, Some(&root_owned_exe()), true, timing());
+    let step = stopped_at_the_code(&b).await;
+    let attacker = detached_workspace_process();
+    for r in [
+        Request::Lock,
+        unlock_req("guess"),
+        Request::Steps,
+        frame_req(&step, 0),
+        input_req(&step, serde_json::json!([{"kind": "text", "text": "1"}])),
+    ] {
+        let verb = r.verb();
+        let resp = b.handle(&attacker, r).await;
+        assert_eq!(resp.error.as_deref(), Some("not_allowed"), "{verb}: {resp:?}");
+        assert!(resp.frame.is_none() && resp.steps.is_none());
+    }
+    let st = b.handle(&operator(), Request::Status).await.state.unwrap();
+    assert!(st.unlocked, "the lock was refused");
+    assert_eq!(st.failed_unlocks, 0, "no guess reached the store");
+    assert!(chrome.log().inputs.is_empty());
+}
+
+/// Review H2/M6: the dashboard's failed unlocks have their own back-off,
+/// so they cannot block the operator's terminal; and no unlock is tried
+/// while the broker is unlocked (a guess there would never be alerted).
+#[tokio::test]
+async fn dashboard_failures_never_block_the_terminal_and_no_unlock_while_unlocked() {
+    let b = broker_with(&site(), Some(&root_owned_exe()), true, timing());
+    for _ in 0..super::service::MAX_FAILED_UNLOCKS {
+        assert_eq!(b.handle(&dashboard(), unlock_req("wrong")).await.error.as_deref(), Some("bad_unlock"));
+    }
+    let r = b.handle(&dashboard(), unlock_req(MASTER)).await;
+    assert!(r.message.as_deref().unwrap_or_default().contains("too many failed unlocks"), "{r:?}");
+    assert!(b.handle(&dashboard(), Request::Status).await.state.unwrap().unlock_blocked_secs > 0);
+    assert_eq!(b.handle(&operator(), Request::Status).await.state.unwrap().unlock_blocked_secs, 0, "the terminal is not blocked");
+    assert!(b.handle(&operator(), unlock_req(MASTER)).await.ok, "the terminal still unlocks");
+    let before = b.handle(&operator(), Request::Status).await.state.unwrap().failed_unlocks;
+    for who in [operator(), dashboard()] {
+        let r = b.handle(&who, unlock_req("guess-while-unlocked")).await;
+        assert_eq!(r.error.as_deref(), Some("already_unlocked"), "{r:?}");
+    }
+    assert_eq!(b.handle(&operator(), Request::Status).await.state.unwrap().failed_unlocks, before);
+}
+
+/// Review M4: the moment a lock is answered, frames and input of every
+/// step are refused, before the step's watch task has run.
+#[tokio::test]
+async fn a_lock_closes_frames_and_input_at_once() {
+    let chrome = site();
+    let b = broker(&chrome, Some(&root_owned_exe()), StepTiming { poll: Duration::from_secs(30), ..timing() });
+    let step = stopped_at_the_code(&b).await;
+    assert!(b.handle(&dashboard(), frame_req(&step, 0)).await.frame.is_some());
+    assert!(b.handle(&operator(), Request::Lock).await.ok);
+    assert_eq!(b.handle(&dashboard(), frame_req(&step, 0)).await.error.as_deref(), Some("step_ended"));
+    let r = b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "text", "text": CODE}]))).await;
+    assert_eq!(r.error.as_deref(), Some("step_ended"));
+    assert!(b.handle(&dashboard(), Request::Steps).await.steps.unwrap().is_empty());
+    assert!(chrome.log().inputs.is_empty());
+}
+
+/// Review M4: once the page navigated away from the held login page, no
+/// input reaches it: not the logged-in page before the step's check runs,
+/// and not another page of the permitted origins that asks for a code.
+#[tokio::test]
+async fn input_stops_when_the_page_leaves_the_held_login_page() {
+    let enter = serde_json::json!([{"kind": "key", "action": "down", "key": "Enter", "code": "Enter"}]);
+    // The logged-in page, before the (slow) check notices the end.
+    let chrome = site();
+    let b = broker(&chrome, Some(&root_owned_exe()), StepTiming { poll: Duration::from_secs(30), ..timing() });
+    let step = stopped_at_the_code(&b).await;
+    assert!(b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "text", "text": CODE}]))).await.ok);
+    assert!(b.handle(&dashboard(), input_req(&step, enter.clone())).await.ok);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "mouse", "action": "down", "x": 5.0, "y": 5.0}]))).await;
+    assert_eq!(r.error.as_deref(), Some("step_ended"), "{r:?}");
+    assert_eq!(chrome.log().inputs.len(), 2, "nothing after the navigation reached the page");
+
+    // Another code page of the permitted origins ("add a phone"): the step
+    // keeps waiting, but input is closed.
+    const OTHER: &str = "https://www.example.com/settings/add-phone";
+    let chrome = site()
+        .page(CODE_PAGE, FPage { fields: vec![("otp", CODE_PAGE.into())], on_code: Some(OTHER.into()), ..Default::default() })
+        .page(OTHER, FPage { fields: vec![("otp", OTHER.into())], ..Default::default() });
+    let b = broker(&chrome, Some(&root_owned_exe()), timing());
+    let step = stopped_at_the_code(&b).await;
+    assert!(b.handle(&dashboard(), input_req(&step, enter.clone())).await.ok);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.handle(&dashboard(), Request::Steps).await.steps.unwrap().len(), 1, "the step still waits");
+    let r = b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "text", "text": "5"}]))).await;
+    assert_eq!(r.error.as_deref(), Some("step_ended"), "{r:?}");
+    assert_eq!(chrome.log().inputs.len(), 1);
+}
+
+/// Review M3: a single-page login whose code field appears under the
+/// password field the broker filled. The password field is emptied before
+/// the live view starts, so no frame shows the store's password, even with
+/// "show password" pressed; a page that puts the password back is not
+/// shown at all (no step, the browser closes).
+#[tokio::test]
+async fn the_live_view_never_shows_the_filled_password() {
+    const SPA: &str = "https://login.example.com/spa";
+    const SPA_POST: &str = "https://login.example.com/spa/step";
+    let spa = |refills: bool| {
+        FakeChrome::default()
+            .page(SPA, FPage { fields: vec![("username", SPA.into()), ("password", SPA.into())], action: Some(SPA_POST.into()), ..Default::default() })
+            .page(
+                SPA_POST,
+                FPage {
+                    fields: vec![("password", SPA_POST.into()), ("otp", SPA_POST.into())],
+                    keeps_filled: true,
+                    shows_password: true,
+                    refills_password: refills,
+                    ..Default::default()
+                },
+            )
+    };
+    let allow = |exe: &std::path::Path| {
+        Allowlist::parse(&format!(
+            "client_uids = [{CLIENT}]\noperator_uid = {OPERATOR}\n[[login]]\nreference = \"two-factor\"\nitem = \"item-site\"\norigins = [\"https://login.example.com\"]\nlogin_url = \"{SPA}\"\n[dashboard]\nuid = {DASH}\nexecutable = \"{}\"\n",
+            exe.display()
+        ))
+        .unwrap()
+    };
+    let make = |chrome: &FakeChrome| {
+        let store = Arc::new(FakeStore::new(MASTER, "mac").item("item-site", &["mac"], &[("username", USER), ("password", PASS)]));
+        Arc::new(Broker::new(Arc::new(store), Arc::new(chrome.clone()), allow(&root_owned_exe()), vec![0, BROKER_UID]).with_step_timing(timing()))
+    };
+
+    let chrome = spa(false);
+    let b = make(&chrome);
+    let step = stopped_at_the_code(&b).await;
+    let mut after = 0;
+    for _ in 0..3 {
+        let f = b.handle(&dashboard(), frame_req(&step, after)).await.frame.expect("a frame");
+        after = f.seq;
+        let pixels = decode(&f);
+        assert!(pixels.contains(SPA_POST) && !pixels.contains(PASS), "{pixels}");
+        assert!(b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "mouse", "action": "down", "x": 9.0, "y": 9.0}]))).await.ok);
+    }
+    assert_eq!(chrome.log().cleared, 1);
+
+    let chrome = spa(true);
+    let b = make(&chrome);
+    assert!(b.handle(&operator(), unlock_req(MASTER)).await.ok);
+    let r = b.handle(&session(std::path::Path::new("/usr/local/bin/nucleus")), req(serde_json::json!({"verb": "login", "reference": "two-factor"}))).await;
+    assert_eq!(r.error.as_deref(), Some("needs_operator"));
+    assert!(r.step.is_none(), "a page that keeps the password filled is not shown");
+    assert!(chrome.log().closed && chrome.log().screencast_started == 0);
 }

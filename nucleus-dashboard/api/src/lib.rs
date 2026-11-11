@@ -53,6 +53,16 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let settings = Settings::load().context("loading settings")?;
     let workspace_root = settings.workspace_root()?;
 
+    // ADR-045 §6 (review H1, M1, M5): the proxy socket makes this the
+    // dashboard of its own OS user that the broker may accept for the lock,
+    // the live view and (when enabled) the unlock. Such a dashboard is
+    // hardened (no core dump, no debugger) and serves only a page the
+    // workspace user cannot rewrite.
+    let proxy_socket = std::env::var_os("NUCLEUS_DASHBOARD_PROXY_SOCKET").map(PathBuf::from);
+    if proxy_socket.is_some() {
+        nucleus_core::broker::harden::harden().context("hardening the dashboard process")?;
+    }
+
     // Vite build output. In dev, the Vite dev server runs separately and
     // proxies /api/* to this server; the ServeDir below is only used in
     // production-style serving from one origin.
@@ -64,6 +74,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 .map(|p| p.join("web/dist"))
                 .unwrap_or_else(|| PathBuf::from("web/dist"))
         });
+
+    if proxy_socket.is_some() {
+        protected_web_dist(&web_dist)?;
+    }
 
     // Both DBs are tolerated-missing — if the news / reminders subsystem
     // hasn't been initialized yet on this machine its routes are skipped
@@ -142,16 +156,17 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let usage_state = Arc::new(handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents));
     app = app.nest("/usage/api", handlers::usage::router(usage_state));
 
-    // ADR-045 broker unlock and live login view: refused from an agent
-    // session (the loopback peer's ancestry), then behind the ADR-040 §6
-    // operator gate. The socket is owner-checked at every request.
+    // ADR-045 broker lock, unlock and live login view: served only on the
+    // proxy socket, to a client on another device (review M1), then behind
+    // the ADR-040 §6 operator gate. The broker's socket is owner-checked at
+    // every request.
     let broker_socket = std::env::var_os("NUCLEUS_BROKER_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(nucleus_core::broker::client::DEFAULT_SOCKET));
     let broker_routes = Arc::new(handlers::broker::BrokerRoutes {
         gate: operator_gate.clone(),
         broker: Arc::new(handlers::broker::SocketBroker { socket: broker_socket.clone() }),
-        peer: Arc::new(handlers::broker::SystemPeerCheck { local_port: settings.ports.nucleus_dashboard }),
+        peer: Arc::new(handlers::broker::SystemProxyCheck { proxy_uids: proxy_uids()? }),
         alert: Some((workspace_root.clone(), broker_socket)),
     });
     app = app.nest("/broker/api", handlers::broker::router(broker_routes));
@@ -395,8 +410,71 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    // The peer address reaches the broker routes' session check.
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    let tcp = axum::serve(listener, app.clone().into_make_service_with_connect_info::<SocketAddr>());
+    let Some(path) = proxy_socket else {
+        tcp.await?;
+        return Ok(());
+    };
+    let unix = bind_proxy_socket(&path)?;
+    tracing::info!("nucleus-dashboard: broker routes on the proxy socket {}", path.display());
+    // The socket's peer credentials reach the broker routes' check.
+    let proxy = axum::serve(unix, app.into_make_service_with_connect_info::<handlers::broker::ProxyPeer>());
+    tokio::try_join!(async { tcp.await }, async { proxy.await })?;
+    Ok(())
+}
+
+/// The tailnet proxy's uids (`NUCLEUS_DASHBOARD_PROXY_UIDS`, comma-separated;
+/// default root, Caddy's LaunchDaemon or systemd unit).
+fn proxy_uids() -> Result<Vec<u32>> {
+    match std::env::var("NUCLEUS_DASHBOARD_PROXY_UIDS") {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(|u| u.trim().parse::<u32>().with_context(|| format!("NUCLEUS_DASHBOARD_PROXY_UIDS: {u:?} is not a uid")))
+            .collect(),
+        _ => Ok(vec![0]),
+    }
+}
+
+/// The proxy socket: a fresh Unix socket (a stale one of this user is
+/// replaced) that only this user can connect to, besides root (the proxy).
+fn bind_proxy_socket(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() || meta.uid() != me {
+            anyhow::bail!("{} exists and is not this user's socket", path.display());
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Review H1: the page that takes the operator's input (and, with the
+/// dashboard unlock, the master password) must come from a directory the
+/// workspace user cannot write: `web_dist`, its files and every directory
+/// above it belong to root or to this dashboard's own user and are not
+/// writable by group or others.
+fn protected_web_dist(web_dist: &std::path::Path) -> Result<()> {
+    // SAFETY: geteuid has no failure mode.
+    let owners = [0, unsafe { libc::geteuid() }];
+    let dir = std::fs::canonicalize(web_dist).with_context(|| format!("reading {}", web_dist.display()))?;
+    nucleus_core::broker::allowlist::check_protected_dirs(&dir, &owners)
+        .with_context(|| format!("the dashboard's page directory {} is not protected", dir.display()))?;
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let p = e?.path();
+            let is_dir = std::fs::symlink_metadata(&p)?.is_dir();
+            nucleus_core::broker::allowlist::check_protected(&p, &owners, is_dir)
+                .with_context(|| format!("the dashboard's page file {} is not protected", p.display()))?;
+            if is_dir {
+                stack.push(p);
+            }
+        }
+    }
     Ok(())
 }
 

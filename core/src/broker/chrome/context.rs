@@ -623,6 +623,23 @@ impl BrowserContext for CdpContext {
 
     async fn live_view(&mut self) -> Result<Arc<dyn crate::broker::browser::LiveView>, BrowserError> {
         let main = self.main_session()?;
+        // Review M3: no frame may show the store's password. Every password
+        // field of every frame is emptied first; a frame that cannot be
+        // checked, or a field the page fills again, refuses the live view.
+        let mut still_filled = 0i64;
+        for (id, (_, _, session)) in self.frames().await? {
+            let ctx = self.world(&session, &id).await?;
+            let r = self
+                .cdp
+                .send("Runtime.evaluate", json!({ "expression": scripts::CLEAR_PASSWORDS, "contextId": ctx, "returnByValue": true }), Some(&session))
+                .await
+                .map_err(err)?;
+            still_filled += r["result"]["value"].as_i64().ok_or_else(|| err("the password fields could not be checked"))?;
+        }
+        if still_filled > 0 {
+            return Err(err("a password field stays filled on the held page; the live view would show it"));
+        }
+        let held = self.current_url().await?;
         self.cdp
             .send(
                 "Emulation.setDeviceMetricsOverride",
@@ -640,7 +657,7 @@ impl BrowserContext for CdpContext {
             .await
             .map_err(err)?;
         let frames = self.guard.lock().unwrap().frames.clone();
-        Ok(Arc::new(CdpLiveView { cdp: self.cdp.clone(), guard: self.guard.clone(), frames }))
+        Ok(Arc::new(CdpLiveView { cdp: self.cdp.clone(), guard: self.guard.clone(), frames, held }))
     }
 
     async fn close(self: Box<Self>) {
@@ -673,6 +690,22 @@ pub struct CdpLiveView {
     cdp: Arc<Cdp>,
     guard: Arc<Mutex<Guard>>,
     frames: Arc<tokio::sync::Notify>,
+    /// The page the step was held on.
+    held: Url,
+}
+
+/// The same document path: origin and path, without query or fragment (a
+/// wrong code that reloads the code page keeps the step's input open).
+fn same_path(a: &Url, b: &Url) -> bool {
+    a.origin() == b.origin() && a.path() == b.path()
+}
+
+impl CdpLiveView {
+    /// The top frame's last URL (committed or requested) is still the held
+    /// page's path.
+    fn on_held(&self) -> bool {
+        self.guard.lock().unwrap().nav.last().is_some_and(|u| same_path(u, &self.held))
+    }
 }
 
 /// The Windows virtual key code CDP needs for a key's default action
@@ -777,14 +810,24 @@ impl crate::broker::browser::LiveView for CdpLiveView {
 
     async fn input(&self, events: &[crate::broker::protocol::InputEvent]) -> Result<(), BrowserError> {
         use crate::broker::protocol::InputEvent;
-        let (main, size) = {
+        // One check per batch: a batch that starts on the held page is
+        // sent whole (its Enter may navigate); the next one is refused.
+        if !self.on_held() {
+            return Err(err("the page moved on from the login step"));
+        }
+        let (main, (w, h)) = {
             let g = self.guard.lock().unwrap();
-            (g.main_session().ok_or_else(|| err("the login page is gone"))?, g.frame.as_ref().map(|f| (f.width as f64, f.height as f64)))
+            (
+                g.main_session().ok_or_else(|| err("the login page is gone"))?,
+                // Review L5: before the first frame, the viewport set by
+                // live_view bounds the clicks.
+                g.frame.as_ref().map(|f| (f.width as f64, f.height as f64)).unwrap_or((LIVE_WIDTH as f64, LIVE_HEIGHT as f64)),
+            )
         };
         for ev in events {
             ev.check().map_err(err)?;
             // A click lands inside the page's viewport or nowhere.
-            if let (InputEvent::Mouse { x, y, .. }, Some((w, h))) = (ev, size) {
+            if let InputEvent::Mouse { x, y, .. } = ev {
                 if *x > w || *y > h {
                     return Err(err("a mouse event outside the page"));
                 }
@@ -793,6 +836,10 @@ impl crate::broker::browser::LiveView for CdpLiveView {
             self.cdp.send(method, params, Some(&main)).await.map_err(err)?;
         }
         Ok(())
+    }
+
+    fn on_held_page(&self) -> bool {
+        self.on_held()
     }
 
     async fn stop(&self) {

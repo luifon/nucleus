@@ -10,11 +10,12 @@
 //! **Who may call.** Every route but `state` passes two checks, in order,
 //! before anything reaches the broker:
 //!
-//! 1. The connection's peer is not an agent session: the dashboard listens
-//!    on the loopback interface, and a peer process of the dashboard's own
-//!    OS user with a `claude`, `codex` or `node` ancestor is refused
-//!    ([`nucleus_core::local_peer`]). The tailnet proxy runs as another OS
-//!    user and passes.
+//! 1. The request came through the tailnet proxy's Unix socket (the
+//!    dashboard's proxy socket, `NUCLEUS_DASHBOARD_PROXY_SOCKET`), whose peer
+//!    is a proxy uid, from a client on another device
+//!    ([`nucleus_core::local_peer::proxy_refusal`]). The loopback TCP
+//!    listener never serves these routes, and a process of this machine
+//!    going through the proxy is refused (review M1).
 //! 2. ADR-040 §6's operator confirmation: the dashboard's one
 //!    [`OperatorGate`], the same check as Allow/Deny on the approvals page.
 //!    Without a browser unlocked by a TOTP code the routes answer 401
@@ -23,19 +24,22 @@
 //! **The broker.** Requests go to the machine's broker over its socket after
 //! the owner check of `broker::client` (the socket belongs to the broker's
 //! own OS user and its directory chain cannot be replaced), at every
-//! request. The broker accepts the dashboard only when its allowlist names
-//! it (`[dashboard]`): the dashboard's OS user and its root-owned
-//! executable, with no session in its ancestry. The steps, frames and input
-//! verbs are the dashboard's alone; sessions get none of them.
+//! request. The broker accepts a dashboard only when its allowlist names it
+//! (`[dashboard]`): a dashboard running as **its own OS user** (never the
+//! workspace user) from its root-owned executable. The workspace user's
+//! dashboard is refused for every verb but `status`, so on it the page shows
+//! "unlock in a terminal" and no live view. The unlock is off unless
+//! `[dashboard] unlock = true`.
 //!
-//! **The master password** is read from the request body into a buffer
-//! zeroed after use, sent once on one connection, and never logged, echoed
-//! in an error, stored, or kept: a body that does not parse is refused with
-//! a fixed message. The page holds it only in the input field until the
-//! request is sent.
+//! **The master password** is accepted only when the broker says this
+//! dashboard may unlock (asked before the body is read). It is read from the
+//! request body into a zeroed buffer of fixed size, sent once on one
+//! connection in a zeroed line that never reallocates, and never logged,
+//! echoed in an error, stored, or kept: a body that does not parse is
+//! refused with a fixed message.
 
 use super::operator_gate::{GateError, OperatorGate};
-use axum::extract::connect_info::ConnectInfo;
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -44,7 +48,7 @@ use axum::{Json, Router};
 use nucleus_core::broker::protocol::{self as proto, InputEvent, OutRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::net::SocketAddr;
+use nucleus_core::local_peer::ProxyConn;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -74,28 +78,44 @@ impl BrokerConn for SocketBroker {
     }
 }
 
-/// Decides whether a connection's peer is an agent session.
-pub trait PeerCheck: Send + Sync {
-    /// Why the peer counts as a session, or `None`.
-    fn session_reason(&self, peer: Option<SocketAddr>) -> Option<String>;
+/// The connection info of a request served on the proxy socket: the
+/// peer's uid from the socket's credentials.
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyPeer(pub ProxyConn);
+
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for ProxyPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        ProxyPeer(ProxyConn { uid: stream.io().peer_cred().ok().map(|c| c.uid()) })
+    }
 }
 
-/// The loopback peer's process ancestry ([`nucleus_core::local_peer`]).
-pub struct SystemPeerCheck {
-    /// The dashboard's own listening port.
-    pub local_port: u16,
+/// Decides whether a request may reach the covered routes.
+pub trait ProxyCheck: Send + Sync {
+    /// Why the request is refused, or `None`. `conn` is `None` for a request
+    /// that did not come over the proxy socket; `forwarded` holds the
+    /// request's `X-Forwarded-For` values.
+    fn refusal(&self, conn: Option<ProxyConn>, forwarded: &[&str]) -> Option<String>;
 }
 
-impl PeerCheck for SystemPeerCheck {
-    fn session_reason(&self, peer: Option<SocketAddr>) -> Option<String> {
-        nucleus_core::local_peer::session_reason(peer, self.local_port)
+/// The production check ([`nucleus_core::local_peer::proxy_refusal`]) with
+/// this machine's addresses read at each request.
+pub struct SystemProxyCheck {
+    /// The uids the tailnet proxy runs as (`NUCLEUS_DASHBOARD_PROXY_UIDS`,
+    /// default root).
+    pub proxy_uids: Vec<u32>,
+}
+
+impl ProxyCheck for SystemProxyCheck {
+    fn refusal(&self, conn: Option<ProxyConn>, forwarded: &[&str]) -> Option<String> {
+        let local = nucleus_core::local_peer::local_addresses();
+        nucleus_core::local_peer::proxy_refusal(conn, forwarded, &self.proxy_uids, &local)
     }
 }
 
 pub struct BrokerRoutes {
     pub gate: Arc<OperatorGate>,
     pub broker: Arc<dyn BrokerConn>,
-    pub peer: Arc<dyn PeerCheck>,
+    pub peer: Arc<dyn ProxyCheck>,
     /// The workspace and the broker socket, for the failed-unlock item
     /// (`broker::alert::check`) after a failed unlock. `None` in tests.
     pub alert: Option<(PathBuf, PathBuf)>,
@@ -123,9 +143,13 @@ pub struct BrokerView {
     pub reason: Option<String>,
     pub unlocked: bool,
     pub store_reachable: bool,
-    /// Whether the broker accepts this dashboard (`[dashboard]` in its
-    /// allowlist): without it, unlock in a terminal.
+    /// Whether the broker accepts this dashboard (`[dashboard]`: a
+    /// dashboard of its own OS user): the lock and the live view. Never the
+    /// workspace user's dashboard.
     pub dashboard: bool,
+    /// Whether this dashboard may also unlock (`[dashboard] unlock = true`;
+    /// off by default): otherwise unlock in a terminal.
+    pub dashboard_unlock: bool,
     #[ts(type = "number")]
     pub failed_unlocks: u64,
     /// Failed unlocks in this locked period.
@@ -283,16 +307,13 @@ fn ok_json<T: Serialize>(v: T) -> Response {
 
 // ---------------------------------------------------------------- checks
 
-/// The two checks of every route but `state`: not from a session, then the
-/// operator confirmation.
-async fn allowed(s: &BrokerRoutes, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), Response> {
-    let check = s.peer.clone();
-    let session = tokio::task::spawn_blocking(move || check.session_reason(peer))
-        .await
-        .unwrap_or_else(|_| Some("the peer check failed".into()));
-    if let Some(why) = session {
-        tracing::warn!(why = %why, "broker: refused a request from a session");
-        return Err(error(StatusCode::FORBIDDEN, "session_caller", format!("refused: the request comes from an agent session ({why})")));
+/// The two checks of every route but `state`: through the proxy from
+/// another device, then the operator confirmation.
+async fn allowed(s: &BrokerRoutes, headers: &HeaderMap, conn: Option<ProxyConn>) -> Result<(), Response> {
+    let forwarded: Vec<&str> = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    if let Some(why) = s.peer.refusal(conn, &forwarded) {
+        tracing::warn!(why = %why, "broker: refused a request that did not come from another device through the proxy");
+        return Err(error(StatusCode::FORBIDDEN, "not_through_proxy", format!("refused: {why}")));
     }
     s.gate.check(headers).map_err(|e| {
         let status = match e {
@@ -303,12 +324,14 @@ async fn allowed(s: &BrokerRoutes, headers: &HeaderMap, peer: Option<SocketAddr>
     })
 }
 
-fn peer_of(req: &Request) -> Option<SocketAddr> {
-    req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0)
+fn peer_of(req: &Request) -> Option<ProxyConn> {
+    req.extensions().get::<ConnectInfo<ProxyPeer>>().map(|c| c.0.0)
 }
 
-/// A JSON body, into a buffer zeroed when dropped. Only a JSON body counts.
+/// A JSON body, into one zeroed buffer of fixed size (it never grows, so no
+/// freed copy is left behind, review M5). Only a JSON body counts.
 async fn body(req: Request) -> Result<zeroize::Zeroizing<Vec<u8>>, Response> {
+    use futures::StreamExt;
     let json = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -317,10 +340,16 @@ async fn body(req: Request) -> Result<zeroize::Zeroizing<Vec<u8>>, Response> {
     if !json {
         return Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "bad_request", "send application/json"));
     }
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY)
-        .await
-        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request", "the request body is too large"))?;
-    Ok(zeroize::Zeroizing::new(bytes.to_vec()))
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(MAX_BODY));
+    let mut stream = req.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| error(StatusCode::BAD_REQUEST, "bad_request", "the request body could not be read"))?;
+        if out.len() + chunk.len() > MAX_BODY {
+            return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request", "the request body is too large"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- routes
@@ -333,6 +362,7 @@ async fn get_state(State(s): State<Arc<BrokerRoutes>>) -> Response {
             unlocked: st.unlocked,
             store_reachable: st.store_reachable,
             dashboard: st.dashboard,
+            dashboard_unlock: st.dashboard_unlock,
             failed_unlocks: st.failed_unlocks,
             failed_in_episode: st.failed_in_episode,
             unlock_blocked_secs: st.unlock_blocked_secs,
@@ -352,6 +382,7 @@ fn unavailable_view(reason: String) -> BrokerView {
         unlocked: false,
         store_reachable: false,
         dashboard: false,
+        dashboard_unlock: false,
         failed_unlocks: 0,
         failed_in_episode: 0,
         unlock_blocked_secs: 0,
@@ -364,6 +395,21 @@ async fn unlock(State(s): State<Arc<BrokerRoutes>>, req: Request) -> Response {
     let peer = peer_of(&req);
     if let Err(r) = allowed(&s, req.headers(), peer).await {
         return r;
+    }
+    // Review H1: the password is read only by a dashboard the broker lets
+    // unlock (its own OS user, `[dashboard] unlock = true`); any other
+    // dashboard refuses before it reads the body.
+    match s.broker.send(&OutRequest::Status).await {
+        Ok(proto::Response { state: Some(st), .. }) if st.dashboard_unlock => {}
+        Ok(proto::Response { state: Some(_), .. }) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "not_allowed",
+                "the dashboard unlock is off; unlock in a terminal of the operator's OS user",
+            );
+        }
+        Ok(r) => return refusal(&r),
+        Err(e) => return unreachable(e),
     }
     let raw = match body(req).await {
         Ok(b) => b,

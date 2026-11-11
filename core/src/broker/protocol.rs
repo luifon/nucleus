@@ -19,9 +19,11 @@ pub enum Request {
     Status,
     /// Unlock with the operational account's master password. Only the
     /// operator's OS user (never a client), from a process with no agent
-    /// session in its ancestry.
+    /// session in its ancestry, or the dashboard of `[dashboard]` with
+    /// `unlock = true`. Refused while unlocked (`already_unlocked`).
     Unlock { master: Secret },
-    /// Forget the unlocked store. Operator only.
+    /// Forget the unlocked store and end every operator step. The operator
+    /// or the dashboard of `[dashboard]`.
     Lock,
     /// Log in for `reference` in the broker's own browser and return the
     /// storage state.
@@ -259,10 +261,17 @@ pub struct BrokerState {
     /// Open operator steps (logins waiting in the live view).
     #[serde(default)]
     pub operator_steps: u64,
-    /// Whether this broker accepts the dashboard (`[dashboard]` in the
-    /// allowlist): unlock, lock and the live view from the dashboard.
+    /// Whether the broker accepts **the caller** as its dashboard
+    /// (`[dashboard]`: the dashboard's own OS user and executable): the
+    /// lock and the live view. Always false for the workspace user's
+    /// dashboard (review H2).
     #[serde(default)]
     pub dashboard: bool,
+    /// Whether the caller may also unlock as the dashboard (`[dashboard]
+    /// unlock = true`). Off by default: unlock in a terminal of the
+    /// operator's OS user.
+    #[serde(default)]
+    pub dashboard_unlock: bool,
 }
 
 impl Response {

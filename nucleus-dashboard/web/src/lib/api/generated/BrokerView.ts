@@ -9,10 +9,16 @@ export type BrokerView = {
  */
 available: boolean, reason: string | null, unlocked: boolean, store_reachable: boolean,
 /**
- * Whether the broker accepts this dashboard (`[dashboard]` in its
- * allowlist): without it, unlock in a terminal.
+ * Whether the broker accepts this dashboard (`[dashboard]`: a
+ * dashboard of its own OS user): the lock and the live view. Never the
+ * workspace user's dashboard.
  */
-dashboard: boolean, failed_unlocks: number,
+dashboard: boolean,
+/**
+ * Whether this dashboard may also unlock (`[dashboard] unlock = true`;
+ * off by default): otherwise unlock in a terminal.
+ */
+dashboard_unlock: boolean, failed_unlocks: number,
 /**
  * Failed unlocks in this locked period.
  */

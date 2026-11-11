@@ -139,7 +139,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Lock => {
-            let r = broker::client::request(&cli.socket, &OutRequest::Lock).await?;
+            // The broker refuses everyone but the operator's OS user and the
+            // dashboard's own user; the socket's owner is checked first.
+            let uid = broker::client::broker_uid(&cli.socket)?;
+            let r = broker::client::request_to_broker(&cli.socket, uid, &OutRequest::Lock).await?;
             if !r.ok {
                 bail!("{}", refusal(&r));
             }

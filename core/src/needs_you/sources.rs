@@ -654,7 +654,7 @@ mod connected_tests {
         assert_eq!(
             texts,
             [
-                format!("login #{opened} · the login broker is locked and refused 3 requests since it was locked → unlock it on the logins page, or with `nucleus broker unlock` in a terminal of your account on this machine").as_str(),
+                format!("login #{opened} · the login broker is locked and refused 3 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine").as_str(),
                 "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
             ]
         );

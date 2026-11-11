@@ -1,6 +1,7 @@
-//! The broker routes against a fake broker and a fake peer check; the
-//! operator gate is the real one, with a TOTP secret in a temporary
-//! directory. No test reaches a real broker, secret store or browser.
+//! The broker routes against a fake broker and a fake proxy check (and the
+//! production check where the proxy is the subject); the operator gate is
+//! the real one, with a TOTP secret in a temporary directory. No test
+//! reaches a real broker, secret store or browser.
 
 use super::*;
 use axum::http::Request as HttpRequest;
@@ -22,6 +23,8 @@ struct FakeBroker {
     ended: Mutex<bool>,
     /// The broker does not accept this dashboard.
     refuses_dashboard: bool,
+    /// `[dashboard] unlock` is off (the default).
+    unlock_off: bool,
     down: bool,
 }
 
@@ -56,6 +59,7 @@ impl BrokerConn for FakeBroker {
                     unlocked,
                     store_reachable: true,
                     dashboard: !self.refuses_dashboard,
+                    dashboard_unlock: !self.refuses_dashboard && !self.unlock_off,
                     failed_unlocks: failed,
                     failed_in_episode: failed,
                     operator_steps: u64::from(!ended),
@@ -97,18 +101,21 @@ impl BrokerConn for FakeBroker {
     }
 }
 
-/// The peer check: `session` makes every connection a session's.
+/// The proxy check: `refuse` refuses every request.
 struct FakePeer {
-    session: bool,
-    asked: Mutex<Vec<Option<SocketAddr>>>,
+    refuse: bool,
+    asked: Mutex<Vec<(Option<ProxyConn>, Vec<String>)>>,
 }
 
-impl PeerCheck for FakePeer {
-    fn session_reason(&self, peer: Option<SocketAddr>) -> Option<String> {
-        self.asked.lock().unwrap().push(peer);
-        self.session.then(|| "process 330 is an agent session".to_string())
+impl ProxyCheck for FakePeer {
+    fn refusal(&self, conn: Option<ProxyConn>, forwarded: &[&str]) -> Option<String> {
+        self.asked.lock().unwrap().push((conn, forwarded.iter().map(|s| s.to_string()).collect()));
+        self.refuse.then(|| "the request comes from this machine".to_string())
     }
 }
+
+/// The phone on the tailnet, through the proxy (root on the socket).
+const PHONE: &str = "100.64.0.9";
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -147,12 +154,12 @@ impl Fixture {
     }
 }
 
-fn app(gate: Arc<OperatorGate>, broker: Arc<FakeBroker>, peer: Arc<FakePeer>) -> Router {
+fn app(gate: Arc<OperatorGate>, broker: Arc<FakeBroker>, peer: Arc<dyn ProxyCheck>) -> Router {
     router(Arc::new(BrokerRoutes { gate, broker, peer, alert: None }))
 }
 
-fn peer(session: bool) -> Arc<FakePeer> {
-    Arc::new(FakePeer { session, asked: Mutex::new(vec![]) })
+fn peer(refuse: bool) -> Arc<FakePeer> {
+    Arc::new(FakePeer { refuse, asked: Mutex::new(vec![]) })
 }
 
 struct Resp {
@@ -162,7 +169,27 @@ struct Resp {
 }
 
 async fn call(app: &Router, method: &str, path: &str, body: Option<&str>, cookie: Option<&str>, site: &str) -> Resp {
+    call_from(app, method, path, body, cookie, site, Some(ProxyConn { uid: Some(0) }), Some(PHONE)).await
+}
+
+/// A request as the dashboard receives it: `conn` is the proxy socket's
+/// peer (`None`: the loopback TCP listener), `forwarded` the proxy's
+/// `X-Forwarded-For`.
+#[allow(clippy::too_many_arguments)]
+async fn call_from(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    cookie: Option<&str>,
+    site: &str,
+    conn: Option<ProxyConn>,
+    forwarded: Option<&str>,
+) -> Resp {
     let mut req = HttpRequest::builder().method(method).uri(path).header("sec-fetch-site", site);
+    if let Some(f) = forwarded {
+        req = req.header("x-forwarded-for", f);
+    }
     if let Some(c) = cookie {
         req = req.header(header::COOKIE, c);
     }
@@ -170,7 +197,14 @@ async fn call(app: &Router, method: &str, path: &str, body: Option<&str>, cookie
         req = req.header(header::CONTENT_TYPE, "application/json");
     }
     let mut req = req.body(axum::body::Body::from(body.unwrap_or("").to_string())).unwrap();
-    req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50123))));
+    match conn {
+        Some(c) => {
+            req.extensions_mut().insert(ConnectInfo(ProxyPeer(c)));
+        }
+        None => {
+            req.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50123))));
+        }
+    }
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -235,27 +269,76 @@ async fn covered_routes_refuse_without_the_confirmation() {
     assert!(!r.text.contains(MASTER));
 }
 
-/// A request whose loopback peer is an agent session is refused before the
-/// confirmation is even read, whatever cookie it carries, and reaches
-/// nothing.
+/// Review M1: with the production check, a request that did not come over
+/// the proxy socket (the loopback TCP listener: a `curl` to the port from
+/// any process), one whose socket peer is not the proxy's uid, and one the
+/// proxy forwarded from this machine (a session going through
+/// `$NUCLEUS_PUBLIC_URL`) are refused before the confirmation is read,
+/// whatever cookie they carry, and reach nothing.
 #[tokio::test]
-async fn covered_routes_refuse_a_session_caller() {
+async fn covered_routes_refuse_what_did_not_come_from_another_device_through_the_proxy() {
     let f = Fixture::new();
     let gate = f.gate(true);
     let cookie = f.confirmed_cookie(&gate);
     let broker = Arc::new(FakeBroker::default());
-    let p = peer(true);
-    let a = app(gate, broker.clone(), p.clone());
-    for (method, path, body) in covered() {
-        let r = call(&a, method, &path, body.as_deref(), Some(&cookie), "same-origin").await;
-        assert_eq!((r.status, r.json["code"].clone()), (StatusCode::FORBIDDEN, json!("session_caller")), "{path}: {}", r.text);
+    let a = app(gate, broker.clone(), Arc::new(SystemProxyCheck { proxy_uids: vec![0] }));
+    for (conn, fwd, why) in [
+        (None, Some(PHONE), "loopback TCP, not the proxy socket"),
+        (Some(ProxyConn { uid: Some(501) }), Some(PHONE), "the workspace user on the socket"),
+        (Some(ProxyConn { uid: Some(0) }), Some("127.0.0.1"), "through the proxy from this machine"),
+        (Some(ProxyConn { uid: Some(0) }), None, "no forwarded client"),
+    ] {
+        for (method, path, body) in covered() {
+            let r = call_from(&a, method, &path, body.as_deref(), Some(&cookie), "same-origin", conn, fwd).await;
+            assert_eq!((r.status, r.json["code"].clone()), (StatusCode::FORBIDDEN, json!("not_through_proxy")), "{why} {path}: {}", r.text);
+        }
+    }
+    // Every local address of this machine counts as "this machine".
+    for local in nucleus_core::local_peer::local_addresses() {
+        let r = call_from(&a, "POST", "/lock", Some("{}"), Some(&cookie), "same-origin", Some(ProxyConn { uid: Some(0) }), Some(&local.to_string())).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{local}");
     }
     assert!(broker.seen().is_empty(), "the broker received {:?}", broker.verbs());
-    // The check saw the connection's peer address.
-    assert!(p.asked.lock().unwrap().iter().all(|a| *a == Some(SocketAddr::from(([127, 0, 0, 1], 50123)))));
-    // A request without a recorded peer reaches the check as `None`; the
-    // system check refuses it (fail closed).
-    assert!(nucleus_core::local_peer::session_reason(None, 1).is_some());
+    // From another device through the proxy, the confirmation decides.
+    let r = call_from(&a, "POST", "/lock", Some("{}"), Some(&cookie), "same-origin", Some(ProxyConn { uid: Some(0) }), Some(PHONE)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
+/// The production wiring: the routes served on a real Unix socket with
+/// [`ProxyPeer`] as the connection info see the socket's peer uid (here
+/// this test's own uid): refused while it is not a proxy uid, passed to the
+/// confirmation (401 without a cookie) when it is.
+#[tokio::test]
+async fn the_proxy_socket_reports_its_peer_uid() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    let f = Fixture::new();
+    let gate = f.gate(true);
+    for (uids, want) in [(vec![0u32], "403"), (vec![me], "401")] {
+        if me == 0 && want == "403" {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(FakeBroker::default());
+        let a = Router::new()
+            .nest("/broker/api", app(gate.clone(), broker.clone(), Arc::new(SystemProxyCheck { proxy_uids: uids })));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, a.into_make_service_with_connect_info::<ProxyPeer>()).await.unwrap();
+        });
+        let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let req = format!(
+            "POST /broker/api/lock HTTP/1.1\r\nhost: x\r\nx-forwarded-for: {PHONE}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {want}")), "{want}: {out}");
+        assert!(broker.seen().is_empty());
+        server.abort();
+    }
 }
 
 /// The unlock against the fake broker: the master password is sent once
@@ -271,6 +354,7 @@ async fn the_unlock_flow_sends_the_password_once_and_never_echoes_it() {
     let a = app(gate.clone(), broker.clone(), peer(false));
     let st = call(&a, "GET", "/state", None, None, "same-origin").await;
     assert_eq!((st.json["unlocked"].clone(), st.json["dashboard"].clone()), (json!(false), json!(true)));
+    assert_eq!(st.json["dashboard_unlock"], json!(true));
 
     let wrong = "wrong-master-Q1";
     let r = call(&a, "POST", "/unlock", Some(&unlock_body(wrong)), Some(&cookie), "same-origin").await;
@@ -303,13 +387,19 @@ async fn the_unlock_flow_sends_the_password_once_and_never_echoes_it() {
     let r = call(&a, "POST", "/lock", Some("{}"), Some(&cookie), "same-origin").await;
     assert_eq!((r.status, r.json["unlocked"].clone()), (StatusCode::OK, json!(false)));
 
-    // A broker that does not accept the dashboard, and no broker at all
-    // (the same confirmed browser).
-    let refusing = Arc::new(FakeBroker { refuses_dashboard: true, ..Default::default() });
-    let a = app(gate.clone(), refusing, peer(false));
-    let r = call(&a, "POST", "/unlock", Some(&unlock_body(MASTER)), Some(&cookie), "same-origin").await;
-    assert_eq!((r.status, r.json["code"].clone()), (StatusCode::FORBIDDEN, json!("not_allowed")));
-    assert!(r.json["error"].as_str().unwrap().contains("[dashboard]"));
+    // The default (review H1): the dashboard unlock is off, or the broker
+    // does not accept this dashboard at all (the workspace user's). The
+    // route refuses before it reads the body: the password never reaches
+    // the broker (only the status question does) and is never echoed.
+    for fake in [FakeBroker { unlock_off: true, ..Default::default() }, FakeBroker { refuses_dashboard: true, ..Default::default() }] {
+        let fake = Arc::new(fake);
+        let a = app(gate.clone(), fake.clone(), peer(false));
+        let r = call(&a, "POST", "/unlock", Some(&unlock_body(MASTER)), Some(&cookie), "same-origin").await;
+        assert_eq!((r.status, r.json["code"].clone()), (StatusCode::FORBIDDEN, json!("not_allowed")), "{}", r.text);
+        assert!(r.json["error"].as_str().unwrap().contains("unlock in a terminal"));
+        assert!(!r.text.contains(MASTER));
+        assert_eq!(fake.verbs(), vec!["status"], "only the status question was sent");
+    }
     let a = app(gate, Arc::new(FakeBroker { down: true, ..Default::default() }), peer(false));
     let r = call(&a, "POST", "/unlock", Some(&unlock_body(MASTER)), Some(&cookie), "same-origin").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);

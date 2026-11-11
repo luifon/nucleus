@@ -145,15 +145,31 @@ pub enum StepCheck {
 }
 
 /// Check a held page once. A top frame outside the reference's origins ends
-/// the step as [`LoginFailure::Destination`].
-pub async fn step_check(ctx: &mut dyn BrowserContext, r: &LoginRef) -> Result<StepCheck, LoginFailure> {
-    if !permitted(&ctx.current_url().await?, &r.origins) {
+/// the step as [`LoginFailure::Destination`]. The page has moved past the
+/// login only when its top frame left `held`, the page the step was held on
+/// (its URL without the fragment), and shows no code or password field:
+/// a page that merely lost its fields (a script, a closed dialog) keeps
+/// waiting (review L2).
+pub async fn step_check(ctx: &mut dyn BrowserContext, r: &LoginRef, held: &Url) -> Result<StepCheck, LoginFailure> {
+    let now = ctx.current_url().await?;
+    if !permitted(&now, &r.origins) {
         return Err(LoginFailure::Destination);
+    }
+    if same_page(&now, held) {
+        return Ok(StepCheck::Waiting);
     }
     if ctx.find(Field::OneTimeCode).await?.is_some() || ctx.find(Field::Password).await?.is_some() {
         return Ok(StepCheck::Waiting);
     }
     Ok(StepCheck::Done(ctx.storage_state().await?))
+}
+
+/// `a` and `b` are the same document address (the fragment ignored).
+pub fn same_page(a: &Url, b: &Url) -> bool {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    a.set_fragment(None);
+    b.set_fragment(None);
+    a == b
 }
 
 /// The state to hand over: refused when it holds the password anywhere

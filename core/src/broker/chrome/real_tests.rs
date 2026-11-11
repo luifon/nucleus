@@ -338,6 +338,7 @@ async fn real_browser_live_view_finishes_a_second_step() {
         Ok(Outcome::Done(_)) => panic!("the login did not stop at the code page"),
         Err(e) => panic!("{e:?}"),
     };
+    let held = ctx.current_url().await.expect("held page");
     let live = ctx.live_view().await.expect("live view");
     let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a screencast frame");
     // A JPEG (FF D8 FF) of the page's viewport.
@@ -359,7 +360,7 @@ async fn real_browser_live_view_finishes_a_second_step() {
         .expect("input");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let state = loop {
-        match step_check(ctx.as_mut(), &reference).await.expect("step check") {
+        match step_check(ctx.as_mut(), &reference, &held).await.expect("step check") {
             StepCheck::Done(state) => break state,
             StepCheck::Waiting if std::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             StepCheck::Waiting => panic!("the page did not move past the code"),

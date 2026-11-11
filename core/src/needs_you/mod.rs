@@ -237,7 +237,7 @@ impl Pending {
                     "the login broker is locked and refused {} since it was locked",
                     plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
                 ),
-                "unlock it on the logins page, or with `nucleus broker unlock` in a terminal of your account on this machine".into(),
+                "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
                 format!("/logins?wait={wait}"),
             ),
             Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed } } => w(
@@ -591,7 +591,7 @@ mod tests {
             ),
             (
                 Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2, failed: 0 } },
-                "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it on the logins page, or with `nucleus broker unlock` in a terminal of your account on this machine",
+                "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
             ),
             (
                 Pending::Login { need: LoginNeed::BrokerLocked { wait: 4, waiting: 0, failed: 1 } },

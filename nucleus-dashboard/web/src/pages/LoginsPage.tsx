@@ -20,11 +20,14 @@ import {
 } from "@/lib/api";
 import { keyEvent, MAX_EVENTS, modifiers, mouseButton, remaining, textEvents, toPage } from "@/lib/liveView";
 
-// The login broker (ADR-045 §4, §6): its state, the unlock with the
-// operational account's master password, the lock, and the live view of a
-// login that waits at a step only the operator can do. Everything but the
-// state needs this browser's operator confirmation (ADR-040 §6) and is
-// refused from an agent session.
+// The login broker (ADR-045 §4, §6): its state, the lock, the live view of a
+// login that waits at a step only the operator can do, and (only when the
+// broker allows it, off by default) the unlock with the operational
+// account's master password. The lock and the live view are offered only by
+// a dashboard that runs as its own OS user, reached from another device
+// through the tailnet proxy; the workspace user's dashboard shows the state
+// and says to unlock in a terminal. Everything but the state needs this
+// browser's operator confirmation (ADR-040 §6).
 
 const STATE_POLL_MS = 10_000;
 const STEPS_POLL_MS = 5_000;
@@ -43,11 +46,14 @@ export default function LoginsPage() {
   const state = usePolling((signal?: AbortSignal) => getBrokerState(signal), STATE_POLL_MS);
   const confirm = useFetch((signal) => getUnlockStatus(signal));
   const confirmed = confirm.data?.unlocked ?? false;
+  // The broker accepts this dashboard (its own OS user) for the live view.
+  const accepted = state.data?.dashboard ?? false;
+  const live = confirmed && accepted;
   const steps = useFetch(
-    (signal) => (confirmed ? listLoginSteps(signal) : Promise.resolve([] as LoginStep[])),
-    [confirmed],
+    (signal) => (live ? listLoginSteps(signal) : Promise.resolve([] as LoginStep[])),
+    [live],
   );
-  usePollWhile(steps.refetch, confirmed, STEPS_POLL_MS);
+  usePollWhile(steps.refetch, live, STEPS_POLL_MS);
   const [open, setOpen] = useState<string | null>(params.get("step"));
   const refresh = () => {
     state.refetch();
@@ -72,16 +78,23 @@ export default function LoginsPage() {
       <OperatorConfirm
         status={confirm.data}
         onChange={refresh}
-        action="unlock the broker or use the live login view"
+        action="lock the broker or use the live login view"
         elsewhere="Unlock in a terminal of your account with nucleus broker unlock."
       />
       <BrokerPanel view={state.data} error={state.error} confirmed={confirmed} onChange={refresh} />
       <h2 className="mt-6 mb-2 flex items-center gap-2 text-sm">
         <MonitorPlay size={14} strokeWidth={1.75} /> logins waiting for you
       </h2>
-      {!confirmed && <div className={`text-xs ${muted}`}>Confirm this browser above to see the logins that wait for you.</div>}
-      {confirmed && steps.error && <div className={`text-xs ${down}`}>{steps.error}</div>}
-      {confirmed && steps.data && steps.data.length === 0 && <div className={`text-xs ${muted}`}>no login waits at a second step</div>}
+      {!accepted && (
+        <div className={`text-xs ${muted}`}>
+          The live view is offered only by the logins dashboard that runs as its own OS user, opened from another device.
+        </div>
+      )}
+      {accepted && !confirmed && (
+        <div className={`text-xs ${muted}`}>Confirm this browser above to see the logins that wait for you.</div>
+      )}
+      {live && steps.error && <div className={`text-xs ${down}`}>{steps.error}</div>}
+      {live && steps.data && steps.data.length === 0 && <div className={`text-xs ${muted}`}>no login waits at a second step</div>}
       <ul className="flex flex-col gap-2">
         {(steps.data ?? []).map((s) => (
           <li key={s.id} className={box}>
@@ -94,7 +107,7 @@ export default function LoginsPage() {
               <span className={muted}>waiting {remaining(s.age_secs)}</span>
               <span className={`ml-auto ${muted}`}>ends in {remaining(s.expires_in_secs)}</span>
             </button>
-            {open === s.id && confirmed && (
+            {open === s.id && live && (
               <LiveView
                 step={s.id}
                 onEnded={() => {
@@ -160,13 +173,16 @@ function BrokerPanel({
         {view.failed_in_episode > 0 && <span className={down}>{view.failed_in_episode} failed unlocks since it was locked</span>}
         {view.unlock_blocked_secs > 0 && <span className={down}>unlock blocked for {view.unlock_blocked_secs} s</span>}
       </div>
-      {!view.dashboard && (
+      {!view.dashboard_unlock && !view.unlocked && (
         <div className={muted}>
-          This broker does not accept the dashboard. Unlock and lock it in a terminal of your account on this machine:
-          nucleus broker unlock.
+          Unlock it in a terminal of your own account on this machine (or over ssh): nucleus broker unlock.
+          {view.dashboard ? " The dashboard unlock is off." : ""}
         </div>
       )}
-      {view.dashboard && !view.unlocked && (
+      {!view.dashboard && view.unlocked && (
+        <div className={muted}>Lock it in a terminal of your own account: nucleus broker lock.</div>
+      )}
+      {view.dashboard_unlock && !view.unlocked && (
         <div
           className="flex flex-wrap items-center gap-2"
           onKeyDown={(e) => {
@@ -176,11 +192,17 @@ function BrokerPanel({
             }
           }}
         >
+          {/* A text field drawn as dots: the browser offers no password save
+              (review L3), which it would for a password field. */}
           <input
             ref={master}
-            type="password"
+            type="text"
             name="nucleus-broker-master"
             autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            style={{ WebkitTextSecurity: "disc" } as React.CSSProperties}
             data-1p-ignore
             data-lpignore="true"
             disabled={!confirmed || busy}
@@ -273,6 +295,11 @@ function LiveView({ step, onEnded }: { step: string; onEnded: () => void }) {
       }
     } catch (e) {
       queue.current = [];
+      // 410: the step ended, or the page moved on and input is closed.
+      if (e instanceof ApiError && e.status === 410) {
+        endedRef.current();
+        return;
+      }
       setError(errorText(e));
     } finally {
       sending.current = false;

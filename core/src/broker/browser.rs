@@ -102,8 +102,12 @@ pub trait BrowserContext: Send {
     async fn storage_state(&mut self) -> Result<StorageState, BrowserError>;
     /// Start the screencast of the login page for the live login view
     /// (ADR-045 §6) and return the handle that reads its frames and sends
-    /// the operator's input to that page only. A context that cannot show
-    /// its page answers an error (the step is then not offered).
+    /// the operator's input to that page only. Before the first frame every
+    /// password field of every frame is emptied, and a page where one stays
+    /// filled is refused (review M3: the store's password must never show
+    /// in a frame, for example through a "show password" toggle). A
+    /// context that cannot show its page answers an error (the step is
+    /// then not offered).
     async fn live_view(&mut self) -> Result<std::sync::Arc<dyn LiveView>, BrowserError> {
         Err(BrowserError("this browser has no live view".into()))
     }
@@ -123,6 +127,12 @@ pub trait LiveView: Send + Sync {
     async fn input(&self, events: &[super::protocol::InputEvent]) -> Result<(), BrowserError>;
     /// Stop the screencast (the step ended).
     async fn stop(&self);
+    /// The top frame is still on the page the live view started on (its
+    /// URL without query or fragment): input is accepted only then
+    /// (review M4).
+    fn on_held_page(&self) -> bool {
+        true
+    }
 }
 
 /// No `[browser]` section in the allowlist: every login fails.
