@@ -1086,6 +1086,34 @@ terminal may record), `recorded_command_tests::an_unrecorded_command_never_runs`
 once recorded the condition runs; a recorded condition is not a fallback or
 another reminder's), the schema registry tests of the `nucleus` crate.
 
+### User fallback and installer (fix round L2, L3, L4)
+
+- The fallback renders `allowUnsandboxedCommands: false` whatever the
+  interactive value is (L4). The sessions it reaches are the least known
+  ones (Orca workers, deep links, other launchers), often in
+  bypass-permissions mode, where `dangerouslyDisableSandbox` would rerun a
+  refused command unsandboxed without a prompt. The installer refuses a
+  fallback with `true`.
+- The doctor accepts the fallback only when the user file's `sandbox`
+  object holds nothing but the fallback's keys; any other key
+  (`network.allowAllUnixSockets`, `network.allowUnixSockets`,
+  `enableWeakerNestedSandbox`, …) is named in a warning, and the "user
+  fallback" check warns. A missing fallback is reported whether or not the
+  interactive file is installed (L2).
+- The installer names every changed scalar with its old value
+  (`changed in <file>: sandbox.enabled false -> true`), and keeps the first
+  backup: a later run that changes the file backs up to
+  `<file>.sandbox-installer.<UTC time>.bak` (L3).
+
+Tests: `q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none`
+(false whatever the interactive value),
+`q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file`
+(an extra network or nested-sandbox key; no interactive file and no
+fallback), `tools/tests/test-install-sandbox-settings.sh` (17 cases with a
+debug binary built from this branch: the changed scalars are named, the
+first backup survives a second changing run, a fallback with `true` is
+refused).
+
 ### Collect helper
 
 `nucleus sandbox collect [--days N] [--profile P] [--projects-dir D]

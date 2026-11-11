@@ -31,7 +31,7 @@ mkdir -p "$WS/memory"
 FAKE="$SCRATCH/fake-nucleus"
 GOOD='{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":true,"filesystem":{"allowWrite":["/v","~/.cargo"],"denyWrite":["/h/.claude/settings.json"]}}}'
 export GOOD
-FB='{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":true,"filesystem":{"denyWrite":["/h/.claude/settings.json","/h/.config/nucleus"]}}}'
+FB='{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"filesystem":{"denyWrite":["/h/.claude/settings.json","/h/.config/nucleus"]}}}'
 export FB
 # A stand-in `nucleus`: `sandbox settings --user-fallback` prints
 # $FAKE_FALLBACK (default {}: the fallback off, as in the cases written
@@ -202,8 +202,12 @@ EOF
 chmod 600 "$SETTINGS"
 FAKE_FALLBACK="$FB" run
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
-want='{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":true,"network":{"allowedDomains":["example.com"]},"filesystem":{"denyWrite":["/h/.claude/settings.json","/h/.config/nucleus"]}}'
+want='{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"network":{"allowedDomains":["example.com"]},"filesystem":{"denyWrite":["/h/.claude/settings.json","/h/.config/nucleus"]}}'
 [ "$(jq -cS '.sandbox' "$SETTINGS")" = "$(printf '%s' "$want" | jq -cS .)" ] || fail "sandbox: $(jq -c '.sandbox' "$SETTINGS")"
+# Review L3: the operator's own `enabled: false` is named with its old value.
+echo "$OUT" | grep -qF "changed in $SETTINGS: sandbox.enabled false -> true" || fail "changed scalar not named: $OUT"
+echo "$OUT" | grep -qF "changed in $SETTINGS: sandbox.allowUnsandboxedCommands absent -> false" || fail "added scalar not named: $OUT"
+cp "$SETTINGS.sandbox-installer.bak" "$SCRATCH/first-backup.json"
 [ "$(jq -c '.hooks' "$SETTINGS")" = '{"Stop":[]}' ] || fail "hooks changed"
 echo "$OUT" | grep -q "allowWrite entry /hand/added" || fail "removed allowWrite entry not named: $OUT"
 echo "$OUT" | grep -q "denyWrite entry /old-deny" || fail "removed denyWrite entry not named: $OUT"
@@ -215,6 +219,12 @@ FAKE_FALLBACK="$FB" run
 [ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
 echo "$OUT" | grep -q "already holds the user-level fallback" || fail "second run: $OUT"
 [ "$(sum "$SETTINGS")" = "$before" ] || fail "second run changed the file"
+# Review L3: a later run that changes the file keeps the first backup.
+jq '.sandbox.enabled = false' "$SETTINGS" > "$SCRATCH/edited.json" && cat "$SCRATCH/edited.json" > "$SETTINGS"
+FAKE_FALLBACK="$FB" run
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+cmp -s "$SETTINGS.sandbox-installer.bak" "$SCRATCH/first-backup.json" || fail "the first backup was overwritten"
+ls "$SETTINGS".sandbox-installer.*T*Z.bak >/dev/null 2>&1 || fail "no backup with the time: $(ls "$(dirname "$SETTINGS")" -a)"
 
 case_ "the fallback creates a missing user file; uninstall removes it again"
 fresh
@@ -235,7 +245,8 @@ for out in 'not json' '{"sandbox":{"enabled":false}}' \
   "$(printf '%s' "$FB" | jq -c '.sandbox.failIfUnavailable = false')" \
   "$(printf '%s' "$FB" | jq -c '.sandbox.filesystem.denyWrite = []')" \
   "$(printf '%s' "$FB" | jq -c '.sandbox.excludedCommands = ["sh"]')" \
-  "$(printf '%s' "$FB" | jq -c '.permissions = {}')"; do
+  "$(printf '%s' "$FB" | jq -c '.permissions = {}')" \
+  "$(printf '%s' "$FB" | jq -c '.sandbox.allowUnsandboxedCommands = true')"; do
   FAKE_FALLBACK="$out" run
   [ "$RC" -ne 0 ] || fail "accepted: $out"
   [ ! -e "$INTERACTIVE" ] || fail "interactive file written for $out"

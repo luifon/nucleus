@@ -724,7 +724,7 @@ impl Sandbox {
     /// list every profile has already, so merged into a session it narrows
     /// nothing that session could write. Its scalars are below every
     /// `--settings`: Nucleus sessions and the `claude` function keep their
-    /// own values.
+    /// own values. `allowUnsandboxedCommands` is always false (review L4).
     pub fn user_fallback_value(&self) -> Option<serde_json::Value> {
         let paths = self.paths.as_ref()?;
         if !self.config.user_fallback {
@@ -734,7 +734,12 @@ impl Sandbox {
             "sandbox": {
                 "enabled": true,
                 "failIfUnavailable": true,
-                "allowUnsandboxedCommands": self.config.interactive_allow_unsandboxed_commands,
+                // Review L4: never the interactive value. The sessions the
+                // fallback reaches are the least known ones (Orca workers,
+                // deep links, other launchers), often in bypass-permissions
+                // mode, where `dangerouslyDisableSandbox` would rerun a
+                // refused command unsandboxed without a prompt.
+                "allowUnsandboxedCommands": false,
                 "filesystem": { "denyWrite": dedup(self.deny_entries(paths)) },
             }
         }))

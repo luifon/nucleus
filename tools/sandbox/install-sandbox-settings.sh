@@ -15,7 +15,7 @@
 #    Then, unless nucleus.toml sets `[sandbox] user_fallback = false`, it
 #    merges the user-level fallback into the file (ADR-041 open question 6;
 #    `nucleus sandbox settings --user-fallback`): sandbox.enabled = true,
-#    failIfUnavailable = true, the interactive allowUnsandboxedCommands value
+#    failIfUnavailable = true, allowUnsandboxedCommands = false (review L4)
 #    and the denyWrite list every profile already has. No allowWrite. A
 #    session started without --settings (a deep link, the desktop app, an IDE
 #    extension, bash, an absolute path) then runs sandboxed to its working
@@ -113,14 +113,14 @@ valid='
   and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string"))'
 
 # The fallback: {} (off) or exactly these keys, the sandbox on,
-# failIfUnavailable on, a Boolean allowUnsandboxedCommands and a non-empty
-# denyWrite list, no allowWrite.
+# failIfUnavailable on, allowUnsandboxedCommands off (review L4) and a
+# non-empty denyWrite list, no allowWrite.
 valid_fallback='
   . == {} or (
     (keys == ["sandbox"])
     and (.sandbox | keys == ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
     and .sandbox.enabled == true and .sandbox.failIfUnavailable == true
-    and (.sandbox.allowUnsandboxedCommands | type == "boolean")
+    and .sandbox.allowUnsandboxedCommands == false
     and (.sandbox.filesystem | keys == ["denyWrite"])
     and (.sandbox.filesystem.denyWrite | type == "array" and length > 0 and all(type == "string")))'
 
@@ -157,13 +157,18 @@ settings_lock "$settings" || exit 1
 
 sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1; else sha256sum | cut -d' ' -f1; fi; }
 
+# Review L3: the first backup (the file before any install) is kept; a later
+# run backs up to a name with the time.
+backup="$settings.sandbox-installer.bak"
+[ ! -e "$backup" ] || backup="$settings.sandbox-installer.$(date -u +%Y%m%dT%H%M%SZ).bak"
+
 # 1. The user settings file: remove the owned keys, then merge the fallback.
 if [ ! -e "$settings" ] && [ "$fallback" != "{}" ]; then
   tmp="$(mktemp "$(dirname "$settings")/.settings.sandbox-installer.XXXXXX")"
   printf '%s' "$fallback" | jq . > "$tmp"
   chmod 600 "$tmp"
   rc=0
-  "$binary" sandbox replace-file --expect-absent "$tmp" "$settings" "$settings.sandbox-installer.bak" || rc=$?
+  "$binary" sandbox replace-file --expect-absent "$tmp" "$settings" "$backup" || rc=$?
   if [ "$rc" -ne 0 ]; then
     rm -f "$tmp"
     [ "$rc" -eq 3 ] && die "$settings appeared while the installer ran; not changed. Run it again."
@@ -196,20 +201,28 @@ elif [ -e "$settings" ]; then
         '(.sandbox.filesystem[$l]? // []) - ($fb.sandbox.filesystem[$l]? // []) | .[] | tostring' 2>/dev/null \
         | while IFS= read -r e; do echo "removed from $settings: sandbox.filesystem.$list entry $e"; done
     done
+    # Review L3: name every changed scalar with its old value (an operator's
+    # own `sandbox.enabled: false` turned on, for example).
+    for k in enabled failIfUnavailable allowUnsandboxedCommands; do
+      scalar='if (.sandbox | type) == "object" and (.sandbox | has($k)) then .sandbox[$k] | tojson else "absent" end'
+      old_v="$(printf '%s' "$current" | jq -r --arg k "$k" "$scalar")"
+      new_v="$(printf '%s' "$updated" | jq -r --arg k "$k" "$scalar")"
+      [ "$old_v" = "$new_v" ] || echo "changed in $settings: sandbox.$k $old_v -> $new_v"
+    done
     tmp="$(mktemp "$(dirname "$settings")/.settings.sandbox-installer.XXXXXX")"
     printf '%s\n' "$updated" > "$tmp"
     chmod "$(stat -c '%a' "$settings" 2>/dev/null || stat -f '%Lp' "$settings")" "$tmp"
     rc=0
-    "$binary" sandbox replace-file --expect-sha256 "$before_sum" "$tmp" "$settings" "$settings.sandbox-installer.bak" || rc=$?
+    "$binary" sandbox replace-file --expect-sha256 "$before_sum" "$tmp" "$settings" "$backup" || rc=$?
     if [ "$rc" -ne 0 ]; then
       rm -f "$tmp"
       [ "$rc" -eq 3 ] && die "$settings changed while the installer ran; not changed. Run it again."
       die "replacing $settings failed (exit $rc); not changed"
     fi
     if [ "$fallback" = "{}" ]; then
-      echo "settings: removed the sandbox keys from $settings (previous file: $settings.sandbox-installer.bak)"
+      echo "settings: removed the sandbox keys from $settings (previous file: $backup)"
     else
-      echo "settings: wrote the user-level fallback into $settings (previous file: $settings.sandbox-installer.bak)"
+      echo "settings: wrote the user-level fallback into $settings (previous file: $backup)"
     fi
   elif [ "$fallback" = "{}" ]; then
     echo "settings: $settings holds no sandbox key of the installer"

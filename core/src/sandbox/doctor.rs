@@ -185,10 +185,12 @@ fn launchers(sys: &dyn System, s: &Sandbox, out: &mut Vec<Check>) {
             "the user settings file turns the sandbox on for sessions started without --settings (working folder and temp folder writable, the common denyWrite)",
             None,
         )),
-        (Some(_), false) if installed => out.push(check(
+        // Review L2: reported whether or not the interactive file is
+        // installed.
+        (Some(_), false) => out.push(check(
             "user fallback",
             Status::Warn,
-            "[sandbox] user_fallback is on but the user settings file does not hold it: sessions started without --settings run unsandboxed",
+            "[sandbox] user_fallback is on but the user settings file does not hold it exactly (missing, different, or with other sandbox keys): sessions started without --settings run unsandboxed or weaker",
             Some("tools/sandbox/install-sandbox-settings.sh"),
         )),
         _ => {}
@@ -237,7 +239,48 @@ fn user_settings(file: &Path, v: &serde_json::Value, fallback: Option<&serde_jso
         serde_json::json!({ "sandbox": o })
     };
     let has_deny = fs.and_then(|f| f.get("denyWrite")).is_some();
-    let holds_fallback = fallback.is_some_and(|f| owned(v) == *f);
+    // Review L2: every other key under `sandbox` (a Unix-socket or network
+    // grant, a weaker nested sandbox, …) changes what the fallback gives;
+    // the fallback holds only when there is none.
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(sb) = v.get("sandbox").and_then(|x| x.as_object()) {
+        for (k, x) in sb {
+            match k.as_str() {
+                "enabled" | "failIfUnavailable" | "allowUnsandboxedCommands" => {}
+                "filesystem" => {
+                    for fk in x.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                        if fk != "denyWrite" {
+                            extra.push(format!("filesystem.{fk}"));
+                        }
+                    }
+                }
+                "network" => {
+                    for nk in x.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                        extra.push(format!("network.{nk}"));
+                    }
+                    if !x.is_object() {
+                        extra.push("network".into());
+                    }
+                }
+                other => extra.push(other.to_string()),
+            }
+        }
+    }
+    let holds_fallback = extra.is_empty() && fallback.is_some_and(|f| owned(v) == *f);
+    // Keys warned about below with their own reason are not repeated.
+    let own_reason = ["filesystem.allowWrite", "filesystem.disabled", "excludedCommands"];
+    let other: Vec<&String> = extra.iter().filter(|k| !own_reason.contains(&k.as_str())).collect();
+    if !other.is_empty() {
+        out.push(check(
+            "user settings",
+            Status::Warn,
+            format!(
+                "{shown} sets sandbox key(s) the fallback does not have: {}; they reach every session started without --settings (a Unix-socket or network grant, a weaker nested sandbox)",
+                other.iter().map(|k| format!("sandbox.{k}")).collect::<Vec<_>>().join(", ")
+            ),
+            Some("remove them, or move them into a launcher's --settings"),
+        ));
+    }
     if let (Some(_), true, false) = (fallback, has_deny, holds_fallback) {
         out.push(check(
             "user settings",

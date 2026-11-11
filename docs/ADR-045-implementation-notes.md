@@ -1274,6 +1274,40 @@ caddy allowlist`, and `uninstall` when named):
 | caddy (printed) | the site: `reverse_proxy unix/<state>/run/proxy.sock`, no `trusted_proxies`; `tools/caddy/install.sh` writes it when `NUCLEUS_LOGINS_PUBLIC_URL` is set | the socket path from `NUCLEUS_LOGINS_DASHBOARD_SOCKET` |
 | allowlist (printed) | `[dashboard] uid`, `executable`, `# unlock = true` | same |
 
+**Ownership and deletes** (fix round M6, L1; the ADR-041 delete rule).
+Every folder the script creates (the configuration folder, the state
+folder, the page copy) gets a marker file,
+`.deployed-by-nucleus-logins-dashboard`, and every path it installs (the
+configuration folder, the page copy, the daemon file) is recorded in a
+root-owned manifest at a fixed path (`--manifest`, default
+`/var/db/nucleus-logins-dashboard.deployed` on macOS,
+`/var/lib/nucleus-logins-dashboard.deployed` on Linux). The script:
+
+- never deletes, replaces, re-owns or changes the mode of an existing
+  folder without the marker: `--state-dir /var/db` or `--config-dir
+  /etc/nucleus-broker` is refused by the check step, before any change;
+  an existing marked folder must still have its owner and mode;
+- never overwrites a daemon file that is not this dashboard's;
+- lists every delete and overwrite first, in the dry run and before it
+  runs: the path, its entry count and its first 20 entries (`find -maxdepth
+  2`);
+- `uninstall` removes only the paths the manifest names, each still
+  holding its marker (the daemon file must name the dashboard), then the
+  manifest; the `--config-dir` and `--web-dist` options do not decide what
+  it removes; without a manifest it removes nothing;
+- refuses an existing `--user` that it did not create: the user it creates
+  has the full name "Nucleus logins dashboard" (macOS `RealName`, Linux
+  GECOS), and any other existing user (`nobody`, `_www`) is refused, since
+  every process of a shared user could read the TOTP secret and open the
+  socket.
+
+**The proxy's user** (fix round L8). The socket is mode 0600 in the state
+folder (the dashboard user, 0700), so only root can connect to it as the
+proxy; `--proxy-uids` names the uids the dashboard accepts and does not
+open the folder. Caddy runs as root from its LaunchDaemon on macOS. On
+Linux the distribution's package runs Caddy as `caddy`, which cannot
+connect: run that proxy as root there.
+
 The socket is in the state folder, not under `/var/run`, which macOS clears
 at boot and a non-root job cannot recreate. The daemon's environment sets
 `HOME` to the state folder, `NUCLEUS_WORKSPACE_ROOT` to the configuration
@@ -1297,12 +1331,19 @@ on the socket, the broker accepting the uid), and the `totp` step through
 `sudo` (`approvals totp-setup` requires a terminal origin; this was not run
 from a session).
 
-Tests: `nucleus-dashboard` `logins_tests::the_logins_dashboard_serves_only_its_routes`,
+Tests: `nucleus-dashboard` `logins_tests::the_logins_dashboard_serves_only_its_routes`
+(fix round: also `POST /broker/api/lock` without `ProxyPeer` connection
+information answers 403 `not_through_proxy`),
 `config::approvals_strict_tests::*` (the strict read; the template reads as
-`totp`), `tools/tests/test-deploy-logins-dashboard.sh` (6 cases: render on
+`totp`), `tools/tests/test-deploy-logins-dashboard.sh` (10 cases: render on
 both platforms with no placeholder left and the plist linted, the dry run
 prints the plan and creates nothing, one step, `--apply` needs root, unsafe
-values refused).
+values refused (a path with a space now passed as one argument); fix round:
+existing folders without the marker are refused and not re-owned, a marked
+page copy is listed with its entries before it is replaced, uninstall
+removes only what the manifest names and refuses an unmarked path in it,
+an existing shared user is refused). The four new cases fail with the
+first-round script.
 
 ## Residuals
 
@@ -1334,7 +1375,11 @@ values refused).
   root, the consumer user and the broker user, which are outside the threat
   model of a session.
 - The broker identifies the caller by the pid of the socket's peer
-  credentials; the chain is read twice to detect a reused pid. A process
+  credentials; the chain is read twice to detect a reused pid, and the
+  process table must give that pid the socket's peer uid in both reads
+  (fix round L7, `peer::read_chain_as`). A pid reused by a process of the
+  same user before the first read is still detected only as a changed
+  chain; the audit token (`LOCAL_PEERTOKEN`, pid version) is not read. A process
   that passes its connected socket to another process of the same uid and
   exits is within that uid's rights, so this matters only inside the
   consumer user and the operator's account.

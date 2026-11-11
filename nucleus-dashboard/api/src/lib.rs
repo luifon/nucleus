@@ -662,5 +662,21 @@ mod logins_tests {
         }
         let (status, body) = get("/broker/api/state").await;
         assert!(!body.contains("no such API route"), "the broker routes are mounted: {status} {body}");
+        // A request that did not arrive through the proxy socket has no
+        // `ProxyPeer`: the lock is refused before anything else is checked.
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/broker/api/lock")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).into_owned();
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("not_through_proxy"), "{body}");
     }
 }

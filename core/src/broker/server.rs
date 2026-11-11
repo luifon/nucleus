@@ -6,7 +6,7 @@
 //! ([`super::peer::read_chain`]). A connection without a peer pid is
 //! refused.
 
-use super::peer::{ProcessInfo, read_chain};
+use super::peer::{ProcessInfo, read_chain_as};
 use super::protocol::{MAX_REQUEST_BYTES, Request, Response};
 use super::service::{Broker, Caller};
 use anyhow::{Context, Result, bail};
@@ -56,7 +56,10 @@ async fn connection(mut stream: UnixStream, broker: Arc<Broker>, procs: Arc<dyn 
             Err(_) => Response::refuse("bad_request", "no request within the time limit"),
             Ok(Err(e)) => Response::refuse("bad_request", e.to_string()),
             Ok(Ok(req)) => {
-                let chain = tokio::task::spawn_blocking(move || read_chain(procs.as_ref(), pid)).await?;
+                // Review L7: the process table must give the pid the
+                // socket's peer uid too.
+                let uid = cred.uid();
+                let chain = tokio::task::spawn_blocking(move || read_chain_as(procs.as_ref(), pid, uid)).await?;
                 broker.handle(&Caller { uid: cred.uid(), chain }, req).await
             }
         },

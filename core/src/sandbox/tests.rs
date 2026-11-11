@@ -956,13 +956,16 @@ fn q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none() {
     cfg.extra_write.interactive = vec!["~/Documents/private".into()];
     let sb = sandbox(&f, cfg);
     let fb = sb.user_fallback_value().expect("on by default");
+    // Review L4: false whatever the interactive value is.
+    assert_eq!(fb["sandbox"]["allowUnsandboxedCommands"], serde_json::json!(false));
+    let open = sandbox(&f, SandboxConfig { interactive_allow_unsandboxed_commands: true, ..Default::default() });
+    assert_eq!(open.user_fallback_value().unwrap()["sandbox"]["allowUnsandboxedCommands"], serde_json::json!(false));
     let o = fb["sandbox"].as_object().unwrap();
     let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
     keys.sort();
     assert_eq!(keys, ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"]);
     assert_eq!(o["filesystem"].as_object().unwrap().keys().collect::<Vec<_>>(), ["denyWrite"], "no allowWrite in the user file");
     assert_eq!((o["enabled"].as_bool(), o["failIfUnavailable"].as_bool()), (Some(true), Some(true)));
-    assert_eq!(o["allowUnsandboxedCommands"].as_bool(), Some(SandboxConfig::default().interactive_allow_unsandboxed_commands));
     // Its deny list is the one every profile has.
     let deny: Vec<String> = o["filesystem"]["denyWrite"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     for p in WriteProfile::ALL {
@@ -1054,6 +1057,22 @@ fn q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file() {
     wide["sandbox"]["filesystem"]["allowWrite"] = serde_json::json!(["~/x"]);
     sys.files.insert(user.clone(), wide.to_string());
     assert!(!doctor::passed(&doctor::run(&sys, Some(&sb))));
+    // Review L2: another sandbox key next to the fallback is named, and the
+    // fallback no longer counts as installed.
+    for (key, val) in [("network", serde_json::json!({ "allowAllUnixSockets": true })), ("enableWeakerNestedSandbox", serde_json::json!(true))] {
+        let mut weak = fb.clone();
+        weak["sandbox"][key] = val;
+        sys.files.insert(user.clone(), weak.to_string());
+        let checks = doctor::run(&sys, Some(&sb));
+        assert_eq!(status_of(&checks, "user fallback"), Some(Status::Warn), "{key}: {checks:?}");
+        assert!(checks.iter().any(|c| c.name == "user settings" && c.status == Status::Warn && c.detail.contains(&format!("sandbox.{key}"))), "{key}: {checks:?}");
+    }
+    // Review L2: without the interactive file, a missing fallback is still
+    // reported.
+    let mut sys2 = FakeSystem { os: "macos", run_ok: true, ..Default::default() };
+    sys2.files.insert(PathBuf::from("/usr/bin/sandbox-exec"), String::new());
+    sys2.files.insert(user.clone(), "{}".into());
+    assert_eq!(status_of(&doctor::run(&sys2, Some(&sb)), "user fallback"), Some(Status::Warn));
     // With the fallback off, a deny list in the user file is still refused.
     let off = sandbox(&f, SandboxConfig { user_fallback: false, ..Default::default() });
     sys.files.insert(user, fb.to_string());

@@ -90,13 +90,70 @@ fi
 
 case_ "unsafe values are refused"
 for args in "--user bad/name" "--uid 12x" "--proxy-uids 0;1" "--config-dir relative" "--state-dir /a/../b" \
-            "--web-dist /a b" "--binary /x;rm" "--prefix bad_prefix!" "nosuchstep" "--platform windows"; do
+            "--binary /x;rm" "--prefix bad_prefix!" "nosuchstep" "--platform windows" "--manifest rel"; do
   # shellcheck disable=SC2086
   OUT="$("$DEPLOY" "${paths[@]}" $args 2>&1)"; RC=$?
   [ "$RC" -eq 2 ] || fail "accepted ($RC): $args"
 done
+# A space in a path, passed as one argument (review: the word-split case
+# above tested an unknown step, not the path check).
+OUT="$("$DEPLOY" "${paths[@]}" --web-dist "/a b" 2>&1)"; RC=$?
+[ "$RC" -eq 2 ] || fail "a path with a space was accepted ($RC)"
+echo "$OUT" | grep -q "web-dist: /a b must be an absolute path" || fail "not refused by the path check: $OUT"
 OUT="$("$DEPLOY" "${paths[@]}" --web-dist "$SCRATCH/web-src/copy" 2>&1)"; RC=$?
 [ "$RC" -eq 2 ] || fail "a copy inside the source was accepted"
+
+# Review M6: folders the script did not create are never deleted, replaced
+# or re-owned; every delete is listed with its entries first.
+MARK=".deployed-by-nucleus-logins-dashboard"
+case_ "existing folders without the marker are refused"
+mkdir -p "$SCRATCH/etc/logins" "$SCRATCH/opt/web"
+echo keep > "$SCRATCH/etc/logins/allowlist.toml"
+echo keep > "$SCRATCH/opt/web/index.html"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/manifest" dirs web config 2>&1)"; RC=$?
+[ "$RC" -eq 1 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -qF "problem: $SCRATCH/etc/logins exists and was not created by this script" || fail "config dir not refused: $OUT"
+echo "$OUT" | grep -qF "problem: $SCRATCH/opt/web exists and was not created by this script" || fail "page copy not refused: $OUT"
+if echo "$OUT" | grep -qE "would run: (rm -rf|mv) $SCRATCH/opt/web( |$)"; then fail "a removal of the unmarked page copy was planned: $OUT"; fi
+if echo "$OUT" | grep -F "would run: install -d" | grep -qF "$SCRATCH/etc/logins"; then fail "the unmarked config folder would be re-owned: $OUT"; fi
+[ -f "$SCRATCH/etc/logins/allowlist.toml" ] && [ -f "$SCRATCH/opt/web/index.html" ] || fail "a file was removed"
+
+case_ "a marked page copy is replaced, and the dry run lists what it removes"
+rm -rf "$SCRATCH/etc" "$SCRATCH/opt"
+mkdir -p "$SCRATCH/opt/web/assets"
+touch "$SCRATCH/opt/web/$MARK" "$SCRATCH/opt/web/index.html" "$SCRATCH/opt/web/assets/a.js"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/manifest" web 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -qF "removes: $SCRATCH/opt/web (4 entries)" || fail "no listing with the count: $OUT"
+echo "$OUT" | grep -qF "    $SCRATCH/opt/web/assets/a.js" || fail "entries not listed: $OUT"
+echo "$OUT" | grep -qF "would record in $SCRATCH/manifest: $SCRATCH/opt/web" || fail "not recorded: $OUT"
+[ -f "$SCRATCH/opt/web/assets/a.js" ] || fail "the dry run removed a file"
+
+case_ "uninstall removes only what the manifest names, each with its marker"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/no-manifest" uninstall 2>&1)"; RC=$?
+[ "$RC" -eq 1 ] || fail "exit $RC without a manifest: $OUT"
+echo "$OUT" | grep -qF "no manifest at $SCRATCH/no-manifest" || fail "output: $OUT"
+if echo "$OUT" | grep -q "would run: rm"; then fail "a removal without a manifest: $OUT"; fi
+mkdir -p "$SCRATCH/etc/nucleus-broker"
+echo keep > "$SCRATCH/etc/nucleus-broker/allowlist.toml"
+printf '%s\n' "$SCRATCH/opt/web" "$SCRATCH/etc/nucleus-broker" > "$SCRATCH/manifest"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --config-dir "$SCRATCH/etc/nucleus-broker" --manifest "$SCRATCH/manifest" uninstall 2>&1)"; RC=$?
+[ "$RC" -eq 1 ] || fail "exit $RC with an unmarked path in the manifest: $OUT"
+echo "$OUT" | grep -qF "problem: $SCRATCH/etc/nucleus-broker is in the manifest but has no $MARK" || fail "output: $OUT"
+if echo "$OUT" | grep -q "would run: rm"; then fail "a removal was planned despite the problem: $OUT"; fi
+printf '%s\n' "$SCRATCH/opt/web" > "$SCRATCH/manifest"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --config-dir "$SCRATCH/etc/nucleus-broker" --manifest "$SCRATCH/manifest" uninstall 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -qF "removes: $SCRATCH/opt/web (4 entries)" || fail "no listing: $OUT"
+echo "$OUT" | grep -qF "would run: rm -rf $SCRATCH/opt/web" || fail "no removal of the marked copy: $OUT"
+if echo "$OUT" | grep -qF "rm -rf $SCRATCH/etc/nucleus-broker"; then fail "the --config-dir option decided a removal: $OUT"; fi
+[ -f "$SCRATCH/etc/nucleus-broker/allowlist.toml" ] && [ -f "$SCRATCH/opt/web/index.html" ] || fail "the dry run removed a file"
+
+# Review L1: an existing user that this script did not create is refused.
+case_ "an existing shared user is refused"
+OUT="$("$DEPLOY" --user nobody "${paths[@]}" --manifest "$SCRATCH/manifest" check user 2>&1)"; RC=$?
+[ "$RC" -eq 1 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -qF "nobody exists but was not created by this script" || fail "output: $OUT"
 
 echo
 echo "$RUN cases, $FAILED failure(s)"

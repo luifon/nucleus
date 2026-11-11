@@ -27,9 +27,21 @@
 #              it when NUCLEUS_LOGINS_PUBLIC_URL is set)
 #   allowlist  prints the broker allowlist's [dashboard] section; the broker
 #              reads it at start, so restart the broker after adding it
-#   uninstall  (only when named) stop and remove the daemon, the page copy
-#              and the configuration folder; the user and the state folder
-#              (the TOTP secret) stay
+#   uninstall  (only when named) stop and remove what the manifest names:
+#              the daemon file, the page copy and the configuration folder;
+#              the user and the state folder (the TOTP secret) stay
+#
+# Ownership (ADR-041 delete rule, review M6): every folder this script
+# creates gets a marker file (.deployed-by-nucleus-logins-dashboard), and
+# every path it installs is recorded in a root-owned manifest at a fixed
+# path (--manifest). The script never deletes, replaces, re-owns or changes
+# the mode of an existing folder without that marker, never overwrites a
+# daemon file that is not this dashboard's, and `uninstall` removes only the
+# paths the manifest names, each still holding its marker; the options'
+# paths do not decide what it removes. Every delete and overwrite is listed
+# first, with the folder's entries and their count, in the dry run and
+# before it runs. An existing --user must be the one this script created
+# (its full name is "Nucleus logins dashboard", review L1).
 #
 # Usage:
 #   tools/broker/deploy-logins-dashboard.sh [options] [step ...]           # dry run
@@ -51,6 +63,15 @@
 #   --proxy-uids LIST      uids of the tailnet proxy, comma-separated [0]
 #   --prefix P             launchd label prefix [$NUCLEUS_LAUNCHD_PREFIX, else dev.nucleus]
 #   --platform macos|linux [this machine's]
+#   --manifest PATH        the record of what was installed [M /var/db/nucleus-logins-dashboard.deployed,
+#                          L /var/lib/nucleus-logins-dashboard.deployed]
+#
+# The tailnet proxy must be able to open the socket: it is in the state
+# folder (owner the dashboard user, 0700) with mode 0600, so only root can
+# connect to it as the proxy (--proxy-uids names the uids the dashboard
+# accepts; it does not open the folder). Caddy runs as root from its
+# LaunchDaemon on macOS. On Linux the distribution's package runs Caddy as
+# `caddy`, which cannot connect (review L8): run that proxy as root.
 #
 # Nothing here edits the broker's allowlist or the tailnet proxy's
 # configuration: both are printed for the operator.
@@ -79,6 +100,7 @@ state_dir=""
 broker_socket="/var/run/nucleus-broker/broker.sock"
 proxy_uids="0"
 prefix="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
+manifest=""
 steps=()
 
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
@@ -99,7 +121,8 @@ while [ $# -gt 0 ]; do
     --proxy-uids) need "$@"; proxy_uids="$2"; shift 2 ;;
     --prefix) need "$@"; prefix="$2"; shift 2 ;;
     --platform) need "$@"; platform="$2"; shift 2 ;;
-    -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --manifest) need "$@"; manifest="$2"; shift 2 ;;
+    -h|--help) sed -n '2,76p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) die "unknown option: $1" ;;
     *) steps+=("$1"); shift ;;
   esac
@@ -108,9 +131,11 @@ done
 case "$platform" in
   macos)
     : "${user:=_nucleus-dashboard}" "${clients:=_nucleus-broker-clients}" "${state_dir:=/var/db/nucleus-logins-dashboard}"
+    : "${manifest:=/var/db/nucleus-logins-dashboard.deployed}"
     root_group=wheel ;;
   linux)
     : "${user:=nucleus-dashboard}" "${clients:=nucleus-broker-clients}" "${state_dir:=/var/lib/nucleus-logins-dashboard}"
+    : "${manifest:=/var/lib/nucleus-logins-dashboard.deployed}"
     root_group=root ;;
   *) die "unsupported platform: $platform (macos or linux)" ;;
 esac
@@ -121,7 +146,7 @@ group="$user"
 valid_name() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_.-]{0,31}$'; }
 valid_path() { case "$1" in /*) ;; *) return 1 ;; esac; ! printf '%s' "$1" | grep -Eq '[[:space:]"'"'"'`$\\|&;<>]|(^|/)\.\.(/|$)'; }
 for n in user clients; do valid_name "${!n}" || die "--${n/clients/clients-group}: ${!n} is not a valid user or group name"; done
-for p in binary web_src web_dist config_dir state_dir broker_socket; do
+for p in binary web_src web_dist config_dir state_dir broker_socket manifest; do
   valid_path "${!p}" || die "${p//_/-}: ${!p} must be an absolute path without spaces, quotes or .."
 done
 for n in uid gid; do
@@ -138,6 +163,10 @@ else
   daemon_file="/etc/systemd/system/nucleus-logins-dashboard.service"
 fi
 totp_file="$state_dir/totp/operator-totp"
+# The marker in every folder this script created, and the full name of the
+# user it creates (review M6, L1).
+MARK=".deployed-by-nucleus-logins-dashboard"
+REAL_NAME="Nucleus logins dashboard"
 
 # Render a template into stdout.
 render_file() {
@@ -227,6 +256,52 @@ protected() {
   done
 }
 user_exists() { id -u "$user" >/dev/null 2>&1; }
+# The existing user is the one this script created (review L1): a shared
+# system user (nobody, _www) would give every process of that user the TOTP
+# secret and the socket.
+user_is_ours() {
+  if [ "$platform" = macos ]; then
+    dscl . -read "/Users/$user" RealName 2>/dev/null | sed '1s/^RealName:[[:space:]]*//' | grep -qxF "$REAL_NAME"
+  else
+    [ "$(getent passwd "$user" | cut -d: -f5)" = "$REAL_NAME" ]
+  fi
+}
+# A folder this script created: it holds the marker file.
+owned_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/$MARK" ]; }
+# List what a delete or an overwrite removes: the path, its entry count and
+# its first entries (ADR-041: the exact list before a delete).
+show_removal() {
+  local p="$1" n
+  if [ -d "$p" ] && [ ! -L "$p" ]; then
+    n="$(find "$p" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+    echo "  removes: $p ($n entries)"
+    find "$p" -mindepth 1 -maxdepth 2 2>/dev/null | sort | head -20 | sed 's/^/    /'
+    [ "$n" -le 20 ] || echo "    … and $((n - 20)) more"
+  elif [ -e "$p" ] || [ -L "$p" ]; then
+    echo "  removes: $p (a file)"
+  fi
+}
+# Remove a folder this script created; refuse any other.
+remove_owned() {
+  local p="$1"
+  [ -e "$p" ] || [ -L "$p" ] || return 0
+  owned_dir "$p" || { problem "$p exists and was not created by this script (no $MARK); not removed"; return 1; }
+  show_removal "$p"
+  run rm -rf "$p"
+}
+# Mark a folder this script just created.
+mark_dir() { printf '%s\n' "$label" | install_text "$1/$MARK" 0644; }
+# Record an installed path in the manifest (root, 0600).
+record() {
+  if [ "$apply" -eq 1 ]; then
+    if [ ! -f "$manifest" ] || ! grep -qxF "$1" "$manifest"; then
+      ( umask 077; printf '%s\n' "$1" >> "$manifest" )
+      echo "  recorded in $manifest: $1"
+    fi
+  else
+    echo "  would record in $manifest: $1"
+  fi
+}
 dash_uid() { if user_exists; then id -u "$user"; else printf '%s' "${uid:-<uid>}"; fi; }
 
 step_check() {
@@ -240,9 +315,19 @@ step_check() {
     local u; u="$(id -u "$user")"
     [ "$u" != 0 ] || problem "$user is root"
     [ "$u" != "${SUDO_UID:-$(id -u)}" ] || problem "$user is the user running this script; the dashboard needs its own OS user"
+    user_is_ours || problem "$user exists but was not created by this script (full name is not \"$REAL_NAME\"); use a new user name"
     echo "  ok: user $user exists (uid $u)"
   else
     echo "  user $user does not exist yet (step user creates it)"
+  fi
+  local d
+  for d in "$config_dir" "$state_dir" "$web_dist" "$web_dist.new" "$web_dist.old"; do
+    if [ -e "$d" ] || [ -L "$d" ]; then
+      owned_dir "$d" || problem "$d exists and was not created by this script (no $MARK); choose another path"
+    fi
+  done
+  if [ -e "$daemon_file" ] && ! grep -qF "nucleus-logins-dashboard" "$daemon_file"; then
+    problem "$daemon_file exists and is not this dashboard's"
   fi
   if [ "$platform" = macos ]; then
     dscl . -read "/Groups/$clients" PrimaryGroupID >/dev/null 2>&1 || problem "the broker clients group $clients does not exist; set up the broker first"
@@ -253,7 +338,11 @@ step_check() {
 
 step_user() {
   echo "user"
-  if user_exists; then echo "  $user exists (uid $(id -u "$user")); not changed"; return; fi
+  if user_exists; then
+    user_is_ours || { problem "$user exists but was not created by this script (full name is not \"$REAL_NAME\")"; return; }
+    echo "  $user exists (uid $(id -u "$user")); not changed"
+    return
+  fi
   if [ "$platform" = macos ]; then
     [ -n "$uid" ] && [ -n "$gid" ] || { problem "a new user on macOS needs --uid and --gid (free ids below 500)"; return; }
     if dscl . -search /Users UniqueID "$uid" 2>/dev/null | grep -q .; then problem "uid $uid is taken"; return; fi
@@ -263,7 +352,7 @@ step_user() {
     run dscl . -create "/Users/$user" PrimaryGroupID "$gid"
     run dscl . -create "/Users/$user" UserShell /usr/bin/false
     run dscl . -create "/Users/$user" NFSHomeDirectory "$state_dir"
-    run dscl . -create "/Users/$user" RealName "Nucleus logins dashboard"
+    run dscl . -create "/Users/$user" RealName "$REAL_NAME"
     run dscl . -create "/Users/$user" IsHidden 1
     run dseditgroup -o edit -a "$user" -t user "$clients"
   else
@@ -272,31 +361,69 @@ step_user() {
     run groupadd --system ${ids[@]+"${ids[@]}"} "$group"
     ids=()
     [ -z "$uid" ] || ids=(--uid "$uid")
-    run useradd --system ${ids[@]+"${ids[@]}"} --gid "$group" --groups "$clients" --home-dir "$state_dir" --no-create-home --shell /usr/sbin/nologin "$user"
+    run useradd --system ${ids[@]+"${ids[@]}"} --gid "$group" --groups "$clients" --comment "$REAL_NAME" --home-dir "$state_dir" --no-create-home --shell /usr/sbin/nologin "$user"
   fi
 }
 
 step_dirs() {
   echo "dirs"
-  run install -d -o root -g "$root_group" -m 0755 "$config_dir"
-  local d
-  for d in "$state_dir" "$state_dir/run" "$state_dir/totp" "$state_dir/tier2"; do
+  local before="$problems" d
+  # An existing folder is changed only when this script created it, and
+  # only when it still has the owner and mode it was given (review M6).
+  if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
+    owned_dir "$config_dir" || problem "$config_dir exists and was not created by this script (no $MARK)"
+    [ "$(owner_of "$config_dir")" = 0 ] || problem "$config_dir is not owned by root"
+  fi
+  if [ -e "$state_dir" ] || [ -L "$state_dir" ]; then
+    owned_dir "$state_dir" || problem "$state_dir exists and was not created by this script (no $MARK)"
+    if user_exists; then [ "$(owner_of "$state_dir")" = "$(id -u "$user")" ] || problem "$state_dir is not owned by $user"; fi
+    [ "$(mode_of "$state_dir")" = 700 ] || problem "$state_dir does not have mode 0700"
+  fi
+  [ "$problems" -eq "$before" ] || return 0
+  if [ ! -e "$config_dir" ]; then
+    run install -d -o root -g "$root_group" -m 0755 "$config_dir"
+    mark_dir "$config_dir"
+  fi
+  record "$config_dir"
+  if [ ! -e "$state_dir" ]; then
+    run install -d -o "$user" -g "$group" -m 0700 "$state_dir"
+    mark_dir "$state_dir"
+  fi
+  for d in "$state_dir/run" "$state_dir/totp" "$state_dir/tier2"; do
     run install -d -o "$user" -g "$group" -m 0700 "$d"
   done
+  echo "  kept by uninstall: $state_dir (the TOTP secret)"
 }
 
 step_web() {
   echo "web"
   [ -f "$web_src/index.html" ] || { problem "$web_src/index.html is missing"; return; }
-  run install -d -o root -g "$root_group" -m 0755 "$(dirname "$web_dist")"
-  run rm -rf "$web_dist.new"
+  local before="$problems" d
+  for d in "$web_dist" "$web_dist.new" "$web_dist.old"; do
+    if [ -e "$d" ] || [ -L "$d" ]; then
+      owned_dir "$d" || problem "$d exists and was not created by this script (no $MARK); not replaced"
+    fi
+  done
+  [ "$problems" -eq "$before" ] || return 0
+  [ -d "$(dirname "$web_dist")" ] || run install -d -o root -g "$root_group" -m 0755 "$(dirname "$web_dist")"
+  remove_owned "$web_dist.new" || return 0
   run cp -R "$web_src" "$web_dist.new"
+  if [ "$apply" -eq 1 ]; then printf '%s\n' "$label" > "$web_dist.new/$MARK"; else echo "  would write: $web_dist.new/$MARK"; fi
   run chown -R "root:$root_group" "$web_dist.new"
   run chmod -R u+rwX,go+rX,go-w "$web_dist.new"
-  run rm -rf "$web_dist.old"
-  if [ -e "$web_dist" ]; then run mv "$web_dist" "$web_dist.old"; fi
+  remove_owned "$web_dist.old" || return 0
+  if [ -e "$web_dist" ]; then
+    echo "  replaces the previous copy:"
+    show_removal "$web_dist"
+    run mv "$web_dist" "$web_dist.old"
+  fi
   run mv "$web_dist.new" "$web_dist"
-  run rm -rf "$web_dist.old"
+  if [ "$apply" -eq 1 ]; then
+    remove_owned "$web_dist.old" || return 0
+  elif [ -e "$web_dist" ]; then
+    echo "  would run: rm -rf $web_dist.old (the previous copy listed above)"
+  fi
+  record "$web_dist"
 }
 
 # Write stdin to a root-owned file through a temporary file.
@@ -314,6 +441,11 @@ install_text() {
 
 step_config() {
   echo "config"
+  if [ -e "$config_dir" ] && ! owned_dir "$config_dir"; then
+    problem "$config_dir exists and was not created by this script (no $MARK); not written"
+    return
+  fi
+  [ ! -e "$config_dir/nucleus.toml" ] || echo "  overwrites: $config_dir/nucleus.toml"
   render_file logins-dashboard.toml.example | install_text "$config_dir/nucleus.toml" 0644
 }
 
@@ -328,6 +460,11 @@ step_totp() {
 
 step_daemon() {
   echo "daemon"
+  if [ -e "$daemon_file" ]; then
+    grep -qF "nucleus-logins-dashboard" "$daemon_file" || { problem "$daemon_file exists and is not this dashboard's; not replaced"; return; }
+    echo "  overwrites: $daemon_file"
+  fi
+  record "$daemon_file"
   if [ "$platform" = macos ]; then
     render_file logins-dashboard.plist.example | install_text "$daemon_file" 0644
     run plutil -lint "$daemon_file"
@@ -366,14 +503,33 @@ EOF
 }
 
 step_uninstall() {
-  echo "uninstall"
+  echo "uninstall (what $manifest names)"
+  if [ ! -f "$manifest" ]; then
+    problem "no manifest at $manifest: nothing here was installed by this script; nothing removed"
+    return
+  fi
+  local p before="$problems" files=() dirs=()
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    valid_path "$p" || { problem "the manifest names an invalid path: $p"; continue; }
+    if [ -d "$p" ] && [ ! -L "$p" ]; then
+      owned_dir "$p" || { problem "$p is in the manifest but has no $MARK; not removed"; continue; }
+      dirs+=("$p")
+    elif [ -e "$p" ] || [ -L "$p" ]; then
+      grep -qF "nucleus-logins-dashboard" "$p" 2>/dev/null || { problem "$p is in the manifest but is not this dashboard's file; not removed"; continue; }
+      files+=("$p")
+    fi
+  done < "$manifest"
+  [ "$problems" -eq "$before" ] || return 0
   if [ "$platform" = macos ]; then
     if [ "$apply" -eq 1 ]; then launchctl bootout "system/$label" 2>/dev/null || true; else echo "  would run: launchctl bootout system/$label (when loaded)"; fi
   else
     run systemctl disable --now nucleus-logins-dashboard.service
   fi
-  run rm -f "$daemon_file"
-  run rm -rf "$web_dist" "$config_dir"
+  for p in ${files[@]+"${files[@]}"}; do show_removal "$p"; run rm -f "$p"; done
+  for p in ${dirs[@]+"${dirs[@]}"}; do show_removal "$p"; run rm -rf "$p"; done
+  show_removal "$manifest"
+  run rm -f "$manifest"
   echo "  kept: the user $user and $state_dir (the TOTP secret); remove [dashboard] from the broker's allowlist and restart the broker"
 }
 
