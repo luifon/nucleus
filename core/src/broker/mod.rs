@@ -52,5 +52,6 @@ pub mod server;
 pub mod service;
 pub mod storage_state;
 pub mod store;
+pub mod vaultwarden;
 #[cfg(test)]
 pub mod testing;

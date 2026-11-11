@@ -74,3 +74,10 @@ inherits = "release"
 # unoptimized sha2 makes that slow in debug builds and tests.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The secret-store adapter tests generate an RSA key (ADR-045); unoptimized
+# big-integer code makes that take tens of seconds.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
