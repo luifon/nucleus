@@ -1,7 +1,11 @@
 # ADR-044 — Checked session output
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12, not installed (the bots run the
+new code after the next install and restart). Open: durable records for
+Discord sends and pushes outside the work pipeline (footnote 5). The
+decisions on the footnotes are in
+[ADR-044-implementation-notes.md](ADR-044-implementation-notes.md).
 
 **Relates to:**
 - [[ADR-033]] — the turn engine and the task ledger. Before a chat turn's
@@ -116,9 +120,14 @@ the reply about Nucleus's own actions ("sent", "scheduled", "pushed",
 - a statement about a kind without a durable record gets the note "not
   checkable: <action>".
 
-This check is required. How code finds the statements and matches them to
-store rows is decided when this is built (footnote 3). The notes are
-code-owned texts, as in §1, and go through the same delivery path.
+This check is required. Code finds the statements with patterns per kind
+in English and Portuguese and binds each one to a store row by kind,
+details and time before a row confirms it (footnote 3); a statement it
+cannot bind is "not checkable", never confirmed by an unrelated row. The
+notes are code-owned texts (`[checked_output.texts]`, and the WhatsApp
+bot's `texts.ts`), as in §1, and go through the same delivery path.
+`nucleus actions list|check` gives the WhatsApp bot the list and the check
+from the Rust code.
 
 ## Consequences
 
@@ -144,28 +153,29 @@ code-owned texts, as in §1, and go through the same delivery path.
   and the stores already record it; a model's answer is the kind of text
   this ADR does not trust.
 
-## Open questions / footnotes
+## Decisions taken at build time (former open questions)
 
-1. The rule that decides whether a reply "mentions" a failure is chosen
-   when this is built. Candidates: the tool's name appears in the reply;
-   any statement of failure appears in the reply.
-2. Whether a failed tool call followed by a successful call of the same
-   tool in the same turn (a recovery, which ADR-038 counts as
-   `min_error_recoveries`) still adds a note is chosen when this is built.
-   A refused tool call (permission classifier or operator) is also an
-   `is_error` result; whether it counts is decided at the same time.
-3. How code finds action statements in a reply (word lists, patterns per
-   language, a parser) and how it matches each one to a store row (by
-   action kind, target and time) is chosen when this is built. The check
-   itself is required (§3).
-4. How far back the list of §2 goes (since the last compaction, or a
-   number of hours) and its size limit are not decided; it counts against
-   the 64 KiB typed-prompt limit (ADR-033 §2).
-5. Durable records for the kinds that have none today (Discord sends,
-   pushes outside the work pipeline) are not designed; until they exist,
-   statements about them are "not checkable".
-6. Whether the start text of §2.2 is typed as the first message or passed
-   as an appended system prompt is decided when it is built.
+1. A reply mentions a failure when it holds a statement of failure from a
+   fixed English and Portuguese word list that no negation denies, or the
+   tool's name as a whole word (for an MCP tool, the last part of its
+   name).
+2. A failed call followed later in the same turn by a successful call of
+   the same tool is answered: no note. A refused call (the permission
+   classifier or the operator) counts as a failure.
+3. Statements are found per clause with patterns per kind (an active verb
+   only with the assistant as subject; passive forms; Portuguese
+   first-person verbs), skipping negations, conditions and future forms. A
+   statement is matched within `[checked_output] lookback_mins` (10) of the
+   turn's start, or `earlier_lookback_hours` (168) when it names an
+   earlier time; at most 12 statements per reply are checked.
+4. The list of §2 covers the last `[checked_output] list_hours` (24) hours,
+   at most `list_max_entries` (150) entries and 12 KiB, newest first. A
+   WhatsApp chat other than the operator's DM sees only its own chat's
+   actions.
+5. Open: durable records for Discord sends and pushes outside the work
+   pipeline are not designed; statements about them stay "not checkable".
+6. The list of §2.2 is appended to the WhatsApp session's system prompt at
+   every spawn and resume; it is not typed as a first message.
 
 ## Verification
 

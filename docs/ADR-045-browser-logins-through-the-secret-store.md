@@ -1,7 +1,11 @@
 # ADR-045 — Browser logins through the self-hosted secret store
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12, not installed (the OS users, the
+broker and the logins dashboard are set up by the operator). Not built: the
+visible-window fallback for device-bound passkeys (§6). What was built and
+the decisions of the review rounds are in
+[ADR-045-implementation-notes.md](ADR-045-implementation-notes.md).
 
 **Relates to:**
 - [[ADR-028]] — amended. What stays: the threat model; the personal account
@@ -137,12 +141,11 @@ It has two verbs:
   never typed into a page the session can script, and the value is never
   returned to the caller. This is the only verb a Claude session can use.
 - **Return a value.** Serves only registered code paths (for example the
-  backup job's executable, ADR-039 amendment), identified as in ADR-028 §2
-  by peer credentials and the per-consumer allowlist. It refuses every
-  caller whose process ancestry includes a Claude session. A process that
-  runs as the same OS user and impersonates a registered executable is not
-  stopped by that check; this is the residual recorded in ADR-028 §2 (see
-  Consequences).
+  off-site backup job, ADR-039 amendment): a root-owned executable that
+  runs as the reference's consumer OS user, which the allowlist refuses to
+  be the workspace user or the operator. The broker checks the peer
+  credentials, the executable and an ancestry without a Claude session. No
+  process of the workspace user can receive a value (see Consequences).
 
 **Where a login may go.** Each credential reference is bound, in the
 broker's allowlist, to its permitted HTTPS origin or origins and its login
@@ -159,8 +162,12 @@ After a machine restart every consumer that needs a secret fails until the
 operator unlocks the broker, the backup job included. A locked broker with
 a waiting consumer raises an item in the "what needs you" view (ADR-046)
 and sends a WhatsApp alert, so the wait is visible. The operator chose the
-locked start; this is an accepted trade-off. An unlock from the dashboard
-requires the passkey or TOTP confirmation of ADR-040 §6.
+locked start; this is an accepted trade-off. The operator unlocks it in a
+terminal of the operator's own OS user (`nucleus broker unlock`, run from
+the root-owned copy of the binary). A dashboard that runs as its own OS
+user (the logins dashboard) may also unlock when the allowlist opts in
+(`[dashboard] unlock = true`, off by default); that needs the confirmation
+of ADR-040 §6. The workspace user's dashboard only shows the state.
 
 ### 5. Cleanup first (ADR-028 Gate −1)
 
@@ -204,7 +211,8 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   as for approvals.
 - Every request also appears in the "what needs you" view (ADR-046).
 - Device-bound passkeys cannot work in a remote browser. The fallback is a
-  visible browser window on the machine that runs the task.
+  visible browser window on the machine that runs the task (not built: the
+  broker's browser is always headless).
 
 ## Consequences
 
@@ -220,16 +228,16 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   change to its collection.
 - An outage of the Vaultwarden host stops every automated login and every
   value consumer. There is no cache to fall back to.
-- The broker unlock and the live login view on the dashboard need a
-  passkey or TOTP confirmation at most every 15 minutes per browser
+- The live login view (and the unlock, when the logins dashboard may
+  unlock) need a confirmation at most every 15 minutes per browser
   (ADR-040 §6).
 - After every machine restart, consumers wait until the operator unlocks
   the broker. The "what needs you" item and the WhatsApp alert report the
   wait (§4).
-- The residual of ADR-028 §2 stays for the value verb: the ancestry check
-  refuses callers started by a session, and injected code at the same OS
-  user that runs or impersonates a registered executable resolves that
-  consumer's references.
+- The same-user residual of ADR-028 §2 is gone for the value verb: a
+  consumer runs as its own OS user, so no process of the workspace user
+  can receive a value. Root, the consumer users and the broker's user
+  remain trusted.
 - Once logged in, a session can act on the site as the operator for the
   life of the session. This ADR protects the password, not the actions
   taken after login; approvals for those actions are ADR-040.
@@ -261,9 +269,10 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
 1. The machine that runs the job-application browser tasks: the Mac now;
    the logins are shared to the homelab's collection if those tasks move
    there.
-2. How the operator unlocks a broker (dashboard, terminal on the machine)
-   is not decided. On the dashboard, the unlock needs the confirmation of
-   ADR-040 §6.
+2. Decided at build time: the operator unlocks a broker in a terminal of
+   the operator's own OS user (locally or over ssh); the logins dashboard
+   may unlock only with `[dashboard] unlock = true` in the allowlist and the
+   confirmation of ADR-040 §6 (§4).
 3. Origin: this design follows the operator's earlier decision that an
    agent must not hold reusable passwords, and the persistent authenticated
    sessions of ADR-022.
@@ -285,8 +294,8 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   each refused with a failed login and no value entered.
 - **Value verb refusal:** a Claude session, and a process whose ancestry
   includes a session, calling the value verb are refused; the registered
-  backup executable gets its value. The same-OS-user impersonation residual
-  is recorded, not tested as refused.
+  backup executable gets its value; a consumer entry whose OS user is the
+  workspace user or the operator is refused by the allowlist.
 - **Collections:** a machine's account cannot fetch a login that is not
   shared to its collection.
 - **Nothing on disk:** after a fetch, no file written by the broker holds
@@ -294,7 +303,7 @@ Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".
   (`RLIMIT_CORE=0`).
 - **Outage:** with Vaultwarden unreachable, every request is refused and the
   task reports a failed login.
-- **Dashboard confirmation:** a broker unlock or a live-view input from a
+- **Dashboard confirmation:** a logins-dashboard unlock or a live-view input from a
   worker machine, a session, or a browser without the ADR-040 §6 cookie is
   refused; after a passkey or TOTP confirmation it passes; after 15
   minutes it is refused again.

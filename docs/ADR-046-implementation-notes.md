@@ -1,15 +1,14 @@
 # ADR-046 — implementation notes
 
 Notes on how the "what needs you" view was built (2026-11-11), the
-decisions ADR-046 left to build time, and what the other designs' branches
-plug in.
+decisions ADR-046 left to build time, and how a source is added.
 
 ## Where the code is
 
 | Part | Place |
 |---|---|
 | Item kinds, lines, recommendations, the builder | `core/src/needs_you/mod.rs` |
-| Sources whose stores core owns (work items, skill suggestions) | `core/src/needs_you/sources.rs` |
+| Sources whose stores core reads (work items, approvals, logins, skill and knowledge suggestions, agent reviews, automatic edits, vault conflicts, the off-site backup) | `core/src/needs_you/sources.rs` |
 | Daily message: schedule, split, queue | `core/src/needs_you/daily.rs` |
 | Failed-fire source, the full source set, the tick step, the CLI | `chores/reminders/src/needs_you.rs` |
 | Dashboard route `GET /needs-you/api/list` | `nucleus-dashboard/api/src/handlers/needs_you.rs` |
@@ -37,7 +36,7 @@ never includes it.
 
 ## Sources
 
-| Kind | Source on main | Listed when |
+| Kind | Source | Listed when |
 |---|---|---|
 | work item | `WorkItems` (work.db, read-only) | refinement with a plan to approve while the item waits for the operator (below); held; failed; blocked |
 | session question | `WorkItems` | refinement, no plan, and the item waits for the operator (below): the refinement agent asked and waits for his reply |
@@ -49,7 +48,8 @@ never includes it.
 | agent review | `AgentReviews` (skill_learner.db, read-only; ADR-042) | monthly review item `pending`; code's reasons are the source text |
 | automatic edit | `AutoEdits` (skill_learner.db, read-only; ADR-042 §6) | applied in the last 24 hours (`AUTO_EDIT_HOURS`) and not reverted; the line names only the edit id, whether a skill or an agent's knowledge changed, and `nucleus skills revert <id>` |
 | vault conflict | `VaultConflicts` (vault_sync.db, read-only; ADR-047 §5) | `conflicts` rows with `state = 'open'`; the line names the row id only |
-| job application | not built (no store on main) | — |
+| backup | `OffsiteBackup` (backup_offsite.db, read-only; ADR-039 amendment) | an open `failed`, `size` or `overdue` item; route `/needs-you?backup=<id>` |
+| job application | not built (`NotBuilt`: no store yet) | — |
 
 A refinement item waits for the operator only when no turn runs, the
 agent has answered at least once, and no operator message or Nucleus note
@@ -68,8 +68,8 @@ read. A store that cannot be read is named in `unreadable`; the dashboard
 shows a warning and the daily message gets a code-owned line
 (`[needs_you.texts] unreadable`).
 
-Footnote 2 (unanswered questions from sessions): the only store on main
-that records a session's open question to the operator is the work item
+Footnote 2 (unanswered questions from sessions): the only store that
+records a session's open question to the operator is the work item
 thread (ADR-036), so the refinement agent's wait for a reply is the
 session-question source. Other sessions' questions need a store before
 they can be listed.
@@ -93,30 +93,28 @@ be cancelled once it has fired, so a failed fire drops off the list 7 days
 after its latest failure (`FAILED_FIRE_DAYS`); a delivered occurrence
 clears it at once.
 
-## Plugging in a source from another branch
+## Adding a source
 
-1. Read your store in a type that implements `needs_you::Source`
+1. Read the store in a type that implements `needs_you::Source`
    (`name()`, `pending() -> Vec<Entry>`); return an empty list when the
    store does not exist.
-2. Report the existing `Pending` variant for your kind:
-   - ADR-040: `Pending::Approval { request, delete }` (`delete` for an
-     ADR-041 escalation);
-   - ADR-045: `Pending::Login { need: LoginNeed::BrokerLocked { wait,
-     waiting } | LoginNeed::OperatorStep }` (built: `BrokerLogins`);
-   - ADR-042: `Pending::KnowledgeSuggestion { id }` and
-     `Pending::AgentReview { id, verdict }`, with the reviewer's text through
-     `Entry::with_source_text`;
-   - job applications: `Pending::JobApplication { id }`.
+2. Report the `Pending` variant of its kind (for job applications,
+   `Pending::JobApplication { id }`, whose route `/jobs?application=N`
+   names a page that does not exist yet), with a source's own text through
+   `Entry::with_source_text` where the kind shows one.
 3. Replace the matching `NotBuilt { name: … }` entry in
    `needs_you::core_sources` (or, for a store owned by another crate, add
    the source in that crate the way `reminders::needs_you::sources` adds
    `FailedFires`).
-4. Each variant's route is a placeholder for the page that branch builds
-   (`/approvals?request=N`, `/logins?request=N`, `/agents?knowledge=N`,
-   `/agents?review=N`, `/jobs?application=N`); change it in
-   `Pending::written` together with that page. A new kind needs a new
-   `Kind` and `Pending` variant, its line in `written`, its label in
-   `web/src/lib/needsYou.ts`, and regenerated wire types (Rule 12).
+4. A new kind needs a new `Kind` and `Pending` variant, its line and route
+   in `Pending::written`, its label in `web/src/lib/needsYou.ts`, and
+   regenerated wire types (Rule 12).
+
+The routes of the built kinds: `/approvals?request=N`, `/logins?wait=N`
+(a locked broker) or `/logins` (an operator step), `/skills?suggestion=N`,
+`/agents?knowledge=N`,
+`/agents?review=N`, `/agents?auto_edit=N`, `/reminders?reminder=N`,
+`/vault?conflict=N`, `/needs-you?backup=N`, `/work?item=N`.
 
 ## Dashboard
 
@@ -127,9 +125,8 @@ The page groups lines by kind; each line links to the item's page
 (`safeRoute` follows only same-origin paths).
 
 The view takes no action, so no route of this change approves, accepts or
-unlocks. ADR-040 §6's confirmation belongs to the item pages that do; when
-the ADR-040 branch lands, it applies there and to any action added to this
-view later.
+unlocks. ADR-040 §6's confirmation belongs to the item pages that do, and
+to any action added to this view later.
 
 ## Daily message
 
@@ -224,13 +221,12 @@ decision for each case, the agents parameters),
 linked edit is marked; a missing one is reported), and
 `handlers::agents::profiles_tests::the_page_lists_the_newest_automatic_edits`.
 
-## Not done here
+## Not done
 
 - No end-to-end test runs the nightly `learn` run (it needs a review
   session); `the_learner_queues_no_whatsapp_message` checks structurally
   that no source file of the crate touches the outbound queue.
-- The job-application source is a `NotBuilt` placeholder (the approval,
-  login, knowledge and review sources are built since the integration);
+- The job-application source is a `NotBuilt` placeholder;
   `each_not_built_kind_is_a_named_source_that_reports_nothing` checks that
   every source reports nothing for an empty workspace, and each kind's line
   is tested from a `Pending` fixture.
@@ -245,5 +241,3 @@ mixed parts on a retry, a legacy-DB rename and a silent cap in a read
 path, and tests that did not test their claim. Each is fixed above, with
 a regression test from the review's scenario; the dashboard page has a
 static-render test (`NeedsYouPage.test.tsx`, through `NeedsYouView`).
-- `TaskEvent.ts` was regenerated with this change: main's copy had drifted
-  from its Rust doc comment.

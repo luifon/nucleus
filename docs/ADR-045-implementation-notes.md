@@ -463,7 +463,7 @@ Part 4 implements this list (`ChromeBrowser`); it was the brief for it:
 - fill by frame id and node id, and read the frame's security origin in the
   same step as the fill.
 
-### Not built yet
+### Not built
 
 - The visible-window fallback for device-bound passkeys (§6): the broker's
   browser is always headless.
@@ -1527,9 +1527,7 @@ root's.
   `unlock = true`, the master password is typed into that dashboard's page
   (served from a root-owned directory, hardened process), so that page is
   a second place where it can be captured, outside the workspace user's
-  reach. The earlier residual text ("it still needs the master password …
-  and the operator confirmation cookie") overstated the old design and no
-  longer applies.
+  reach.
 - The site's own page may keep the filled password in its script state and
   show it again after the broker emptied the field; the live view then
   stops and the step ends (fix round H2). A value written in the page's own
@@ -1540,7 +1538,7 @@ root's.
 
 - The value verb no longer has the same-user residual of ADR-028 §2 and
   ADR-045 Consequences: no process of the workspace user can receive a
-  value. ADR-045's text should say so when it is accepted. What remains is
+  value. What remains is
   root, the consumer user and the broker user, which are outside the threat
   model of a session.
 - The broker identifies the caller by the pid of the socket's peer
