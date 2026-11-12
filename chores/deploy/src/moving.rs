@@ -140,6 +140,8 @@ pub const MACHINE_ID_PATH: &str = "memory/machine-id";
 const MANIFEST_EXT: &str = "manifest";
 /// `memory/moved-in/<id>.receipt`: the receipt of an import in standby.
 const RECEIPT_EXT: &str = "receipt";
+/// `memory/moved-in/<id>.prev-fence`: see [`prev_fence_path`].
+const PREV_FENCE_EXT: &str = "prev-fence";
 /// The source's one decision about an export: handed over or reopened.
 pub const DECISION_FILE: &str = "decision.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -1580,6 +1582,13 @@ fn receipt_path(root: &Path, move_id: &str) -> PathBuf {
     root.join(MOVED_IN).join(format!("{move_id}.{RECEIPT_EXT}"))
 }
 
+/// The `out` fence a returning import of `move_id` replaced with its `in`
+/// fence (review r5 M1): `discard` puts it back, so the machine is fenced by
+/// its own export again (and `retire` of that export still works).
+fn prev_fence_path(root: &Path, move_id: &str) -> PathBuf {
+    root.join(MOVED_IN).join(format!("{move_id}.{PREV_FENCE_EXT}"))
+}
+
 /// The receipt of the import of `move_id` that is in standby here, as it
 /// holds now: this machine's id, the imported manifest and the state on
 /// disk. Errors when the import is not in standby here.
@@ -1722,6 +1731,24 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         }
         if !again.is_empty() || state != (returning, resuming) {
             bail!("the move state of this machine changed while the import waited: {}", again.join("; "));
+        }
+        // Review r5 M1: keep the `out` fence this import replaces, so a
+        // `discard` puts it back. Written before the `in` fence; a run
+        // resumed under its own `in` fence keeps the copy it made first.
+        let pf = prev_fence_path(&root, &id);
+        match restore_gate::fence(&root) {
+            Some(f) if f.direction == "in" && f.move_id == id => {}
+            Some(f) if f.direction == "out" => {
+                std::fs::create_dir_all(root.join(MOVED_IN))?;
+                write_json(&pf, &f)?;
+                sync_dir(&root.join(MOVED_IN))?;
+            }
+            Some(f) => bail!("this machine is fenced by {} ({})", f.txn(), f.reason),
+            None => match std::fs::remove_file(&pf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", pf.display())),
+            },
         }
         restore_gate::set_fence(
             &root,
@@ -2275,6 +2302,13 @@ pub fn go_live(root: &Path, move_id: &str, code: &str, writer_timeout: Duration)
                 set_aside: None,
             },
         )?;
+        // The copy of a returning import's replaced fence (review r5 M1) is
+        // no longer needed: the machine is live, `discard` is refused.
+        match std::fs::remove_file(prev_fence_path(&root, move_id)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => notes.push(format!("could not delete {}: {e}", prev_fence_path(&root, move_id).display())),
+        }
         if let Some(x) = &stale {
             let dir = root.join(MOVED_OUT).join(x);
             match std::fs::remove_dir_all(dir.join("whatsapp-auth")) {
@@ -2292,14 +2326,44 @@ pub fn go_live(root: &Path, move_id: &str, code: &str, writer_timeout: Duration)
     r.context("going live failed half-way; run the same `deploy move live` again")
 }
 
-/// What `discard` changes, for its dry run.
-pub fn discard_changes(move_id: &str) -> Vec<String> {
-    vec![
+/// The `out` fence the import of `move_id` replaced, if it was a returning
+/// import (review r5 M1). A copy that cannot be read, or that is not an
+/// `out` fence, refuses the discard: lifting the fence instead would leave
+/// a machine that was fenced unfenced.
+fn prev_fence(root: &Path, move_id: &str) -> Result<Option<Fence>> {
+    let p = prev_fence_path(root, move_id);
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
+    };
+    let f: Fence = serde_json::from_str(&text).with_context(|| format!("parsing {}; the discard puts this fence back", p.display()))?;
+    if f.direction != "out" || f.move_id == move_id || !valid_move_id(&f.move_id) {
+        bail!("{} holds {}, not the fence of an earlier export; the discard puts that fence back", p.display(), f.txn());
+    }
+    Ok(Some(f))
+}
+
+/// What `discard` changes, for its dry run. `prev` is the export fence a
+/// returning import replaced.
+pub fn discard_changes(move_id: &str, prev: Option<&Fence>) -> Vec<String> {
+    let mut c = vec![
         format!("move every file the import of move {move_id} installed (and the login state) to {MOVED_ASIDE}/<time>-discarded-{move_id}/"),
         format!("move {MOVED_IN}/{move_id}.{MANIFEST_EXT} and .{RECEIPT_EXT} there too (this import never goes live)"),
-        format!("remove {} (the fence); this machine reads standby as before the import", restore_gate::FENCE_PATH),
-        format!("this machine's own state set aside by the import stays in {MOVED_ASIDE}/<earlier time>/"),
-    ]
+    ];
+    match prev {
+        Some(f) => c.push(format!(
+            "put back the fence of this machine's own export of move {} (it was fenced by it before the import); `retire --move-id {}` or a later reverse move goes on from there",
+            f.move_id, f.move_id
+        )),
+        None => c.push(format!("remove {} (the fence); this machine reads standby as before the import", restore_gate::FENCE_PATH)),
+    }
+    c.push(format!("this machine's own state set aside by the import stays in {MOVED_ASIDE}/<earlier time>/"));
+    c.push(format!(
+        "if the source already confirmed this machine's receipt (`hand-over confirm`), do not discard: run `live --move-id {move_id}` with its code. \
+         After a discard, the same bundle imported again gives the same receipt, so that code still fits"
+    ));
+    c
 }
 
 /// Clear an import of `move_id` that never went live here (the source
@@ -2321,8 +2385,9 @@ pub fn discard(root: &Path, move_id: &str, dry_run: bool, writer_timeout: Durati
     if let Some(g) = restore_gate::gate_file(&root).filter(|g| g.txn != txn) {
         bail!("the restore gate is closed by {} ({}); wait for it to end", g.txn, g.reason);
     }
+    let prev = prev_fence(&root, move_id)?;
     if dry_run {
-        return Ok(discard_changes(move_id));
+        return Ok(discard_changes(move_id, prev.as_ref()));
     }
     let busy = busy(&root)?;
     if !busy.is_empty() {
@@ -2375,9 +2440,26 @@ pub fn discard(root: &Path, move_id: &str, dry_run: bool, writer_timeout: Durati
             }
         }
         sync_dir(&root.join(MOVED_IN)).ok();
-        restore_gate::clear_fence(&root, move_id)?;
+        let mut out = vec![format!("moved {} file(s) to {}", moved.len(), dir.display())];
+        // Review r5 M1: a returning import replaced this machine's own `out`
+        // fence; it comes back (one rename replaces the `in` fence, so the
+        // machine is never unfenced in between).
+        match prev {
+            Some(f) => {
+                restore_gate::set_fence(&root, &f)?;
+                let pf = prev_fence_path(&root, move_id);
+                std::fs::rename(&pf, dir.join(pf.file_name().unwrap_or_default()))?;
+                sync_dir(&root.join(MOVED_IN)).ok();
+                out.push(format!("fenced by the export of move {} again (`retire` or the reverse move from here)", f.move_id));
+            }
+            None => restore_gate::clear_fence(&root, move_id)?,
+        }
         restore_gate::open_if_own(&root, &txn)?;
-        Ok(vec![format!("moved {} file(s) to {}", moved.len(), dir.display())])
+        out.push(format!(
+            "if the source had already confirmed this machine's receipt (`hand-over confirm`), import the same bundle again: \
+             it prints the same receipt, and the go-live code still fits (`live --move-id {move_id} --code …`)"
+        ));
+        Ok(out)
     })();
     restore_gate::release_exclusive(&root);
     r
@@ -2671,8 +2753,13 @@ pub fn status(root: &Path) -> Result<String> {
     if let Some(e) = restore_gate::elsewhere(&root) {
         s.push_str(&format!("retired: the control plane runs on {} (move {}); the control-plane commands are refused here\n", e.peer, e.move_id));
     }
-    if let Ok(t) = std::fs::read_to_string(root.join(MACHINE_ID_PATH)) {
-        s.push_str(&format!("machine id: {}\n", t.trim()));
+    // Review r5 L2: the id a receipt carries (seed, host id and path), not
+    // the seed. Only when the seed exists: `status` never creates it.
+    if root.join(MACHINE_ID_PATH).exists() {
+        s.push_str(&match machine_id(&root) {
+            Ok(id) => format!("machine id: {id} (the id a receipt of this machine names)\n"),
+            Err(e) => format!("machine id: unreadable ({e:#})\n"),
+        });
     }
     s.push_str(&match live_state(&root) {
         LiveState::Live(w) => format!("live: this machine holds the control plane ({w})\n"),

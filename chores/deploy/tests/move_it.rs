@@ -1570,3 +1570,182 @@ fn r4_m3_every_node_job_runs_on_a_retired_node() {
         }
     }
 }
+
+// ── review round 5 ─────────────────────────────────────────────────────────
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let t = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), &t).unwrap();
+        }
+    }
+}
+
+/// Review r5 M1 (scenario s1): the Mac, fenced by its export A but not
+/// retired, imports the reverse move B in standby; B is rolled back before
+/// its confirm (`reopen` on the homelab, `discard` on the Mac). The Mac is
+/// fenced by A again, so its control-plane commands stay refused and
+/// `retire A` still works.
+#[test]
+fn r5_m1_discarding_a_returning_import_puts_the_export_fence_back() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    import(&homelab, &a, false);
+    let before = nucleus_core::restore_gate::fence(&mac).unwrap();
+    assert_eq!((before.direction.as_str(), before.move_id.as_str()), ("out", ma.move_id.as_str()));
+
+    let b = t.path().join("b");
+    let mb = export(&homelab, &b);
+    standby(&mac, &b, false);
+    assert_eq!(nucleus_core::restore_gate::fence(&mac).unwrap().direction, "in");
+    moving::reopen(&homelab, &mb.move_id, "homelab", false).unwrap();
+    match moving::discard(&mac, &mb.move_id, true, Duration::from_secs(1)) {
+        Ok(c) => assert!(c.iter().any(|c| c.contains("put back the fence") && c.contains(&ma.move_id)), "{c:?}"),
+        Err(e) => panic!("{e:#}"),
+    }
+    moving::discard(&mac, &mb.move_id, false, Duration::from_secs(1)).unwrap();
+
+    assert_eq!(nucleus_core::restore_gate::fence(&mac), Some(before), "the Mac is fenced by its export A again");
+    assert!(!moving::live(&mac).unwrap());
+    assert!(moving::live(&homelab).unwrap());
+    assert!(nucleus_core::restore_gate::check("reminders", &[mac.clone()]).is_err(), "control-plane commands stay refused");
+    assert!(nucleus_core::restore_gate::admit_db(&mac.join("memory/reminders.db")).is_err());
+    // A was handed over: reopen stays refused, retire works and deletes the
+    // stale login copy.
+    assert!(moving::reopen(&mac, &ma.move_id, "homelab", false).is_err());
+    let stale = mac.join(moving::MOVED_OUT).join(&ma.move_id).join("whatsapp-auth");
+    assert!(stale.exists());
+    moving::retire(&mac, &ma.move_id, &node()).unwrap();
+    assert!(!stale.exists());
+    assert!(nucleus_core::restore_gate::elsewhere(&mac).is_some_and(|e| e.move_id == ma.move_id));
+    assert!(nucleus_core::restore_gate::check("reminders", &[mac.clone()]).is_err());
+
+    // A later reverse move still goes live on the retired Mac.
+    let c = t.path().join("c");
+    let mc = export(&homelab, &c);
+    import(&mac, &c, true);
+    assert!(moving::live(&mac).unwrap() && !moving::live(&homelab).unwrap());
+    assert!(!mac.join(moving::MOVED_IN).join(format!("{}.prev-fence", mc.move_id)).exists());
+}
+
+/// Review r5 M1, the fail-closed side: a copy of the replaced fence that
+/// cannot be read refuses the discard instead of lifting the fence.
+#[test]
+fn r5_m1_a_damaged_fence_copy_refuses_the_discard() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    export(&mac, &a);
+    import(&homelab, &a, false);
+    let b = t.path().join("b");
+    let mb = export(&homelab, &b);
+    standby(&mac, &b, false);
+    let pf = mac.join(moving::MOVED_IN).join(format!("{}.prev-fence", mb.move_id));
+    std::fs::write(&pf, "{").unwrap();
+    assert!(moving::discard(&mac, &mb.move_id, false, Duration::from_secs(1)).is_err());
+    assert_eq!(nucleus_core::restore_gate::fence(&mac).unwrap().direction, "in", "still fenced");
+}
+
+/// Review r5 M2 (scenarios s6, s7): the homelab is lost for good after the
+/// confirm. The runbook's "Recovery with no command", step by step: without
+/// `retire`, remove only the decision and run `reopen`; after `retire`, put
+/// the state and the bundle's login copy back, record the reopen in
+/// `move.json`, and remove the retired marker last.
+#[test]
+fn r5_m2_a_target_lost_after_the_confirm_comes_back_as_the_runbook_says() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    // Not retired.
+    let mac = source(&t.path().join("one"));
+    let homelab = target(&t.path().join("one"));
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    let (m, r, _) = standby(&homelab, &a, false);
+    confirm(&m, &r);
+    assert!(moving::reopen(&mac, &ma.move_id, "homelab", false).is_err(), "reopen is refused after the confirm");
+    std::fs::remove_file(mac.join(moving::MOVED_OUT).join(&ma.move_id).join(moving::DECISION_FILE)).unwrap();
+    moving::reopen(&mac, &ma.move_id, "homelab", false).unwrap();
+    assert!(moving::live(&mac).unwrap(), "{:?}", moving::live_state(&mac));
+    assert!(mac.join(moving::AUTH_DIR).join("creds.json").exists(), "the login is back");
+    assert_eq!(outbound(&mac).len(), 200);
+
+    // Retired before the homelab was lost.
+    let mac = source(&t.path().join("two"));
+    let homelab = target(&t.path().join("two"));
+    let a = t.path().join("a2");
+    let ma = export(&mac, &a);
+    let (m, r, _) = standby(&homelab, &a, false);
+    confirm(&m, &r);
+    moving::retire(&mac, &ma.move_id, &node()).unwrap();
+    let dir = mac.join(moving::MOVED_OUT).join(&ma.move_id);
+    assert!(!dir.join("whatsapp-auth").exists(), "retire deleted the login copy; only the bundle has one");
+    // 1. The state back into the workspace.
+    copy_tree(&dir.join("state"), &mac);
+    std::fs::remove_dir_all(dir.join("state")).unwrap();
+    // 2. The login from the bundle.
+    copy_tree(&a.join(moving::DATA_DIR).join(moving::AUTH_DIR), &mac.join(moving::AUTH_DIR));
+    // 3. The reopen recorded in move.json.
+    let rec = dir.join("move.json");
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&rec).unwrap()).unwrap();
+    v["reopened_at"] = serde_json::Value::String("2026-11-11T12:00:00Z".into());
+    std::fs::write(&rec, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    assert!(!moving::live(&mac).unwrap(), "still retired until the marker goes");
+    // 4. The retired marker last.
+    std::fs::remove_file(mac.join(nucleus_core::restore_gate::ELSEWHERE_PATH)).unwrap();
+    assert!(moving::live(&mac).unwrap(), "{:?}", moving::live_state(&mac));
+    assert!(nucleus_core::restore_gate::check("reminders", &[mac.clone()]).is_ok());
+    assert!(mac.join(moving::AUTH_DIR).join("creds.json").exists());
+    assert_eq!(outbound(&mac).len(), 200);
+    // The recovered Mac exports again (the next move follows A).
+    let next = t.path().join("next");
+    export(&mac, &next);
+}
+
+/// Review r5 L1 (scenario s2): a standby target discarded after the source
+/// confirmed its receipt imports the same bundle again; the receipt is the
+/// same and the stored code still makes it live. The discard says so.
+#[test]
+fn r5_l1_a_discard_after_the_confirm_is_undone_by_importing_again() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    let (m, r, _) = standby(&homelab, &a, false);
+    let code = confirm(&m, &r);
+    let out = moving::discard(&homelab, &ma.move_id, false, Duration::from_secs(1)).unwrap();
+    assert!(out.iter().any(|l| l.contains("import the same bundle again")), "{out:?}");
+    assert!(!moving::live(&mac).unwrap() && !moving::live(&homelab).unwrap());
+    let (_, r2, _) = standby(&homelab, &a, true);
+    assert_eq!(r2, r);
+    go_live(&homelab, &ma.move_id, &code).unwrap();
+    assert!(moving::live(&homelab).unwrap());
+}
+
+/// Review r5 L2: `status` prints the machine id a receipt names, not the
+/// seed.
+#[test]
+fn r5_l2_status_prints_the_receipts_machine_id() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    export(&mac, &a);
+    let (_, r, _) = standby(&homelab, &a, false);
+    let s = moving::status(&homelab).unwrap();
+    assert!(s.contains(&format!("machine id: {}", r.target_id)), "{s}");
+    let seed = std::fs::read_to_string(homelab.join(moving::MACHINE_ID_PATH)).unwrap();
+    assert!(!s.contains(seed.trim()), "{s}");
+}
