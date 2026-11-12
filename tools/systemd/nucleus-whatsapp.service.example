@@ -14,15 +14,15 @@ Description=Nucleus WhatsApp bot
 
 [Service]
 Type=simple
-WorkingDirectory=__USER_HOME__/Development/nucleus/messaging/whatsapp
-ExecStart=/bin/bash -lc "cd __USER_HOME__/Development/nucleus/messaging/whatsapp && exec npm start"
+WorkingDirectory=__WORKSPACE_ROOT__/messaging/whatsapp
+ExecStart=/bin/bash -lc "cd __WORKSPACE_ROOT__/messaging/whatsapp && exec npm start"
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
-Environment=NUCLEUS_WORKSPACE_ROOT=__USER_HOME__/Development/nucleus
+Environment=NUCLEUS_WORKSPACE_ROOT=__WORKSPACE_ROOT__
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-StandardOutput=append:__USER_HOME__/Development/nucleus/memory/whatsapp.log
-StandardError=append:__USER_HOME__/Development/nucleus/memory/whatsapp.log
+StandardOutput=append:__WORKSPACE_ROOT__/memory/whatsapp.log
+StandardError=append:__WORKSPACE_ROOT__/memory/whatsapp.log
 Restart=always
 RestartSec=15
 

@@ -17,11 +17,11 @@ Description=Nucleus daily encrypted backup (ADR-039)
 
 [Service]
 Type=oneshot
-WorkingDirectory=__USER_HOME__/Development/nucleus
-ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus backup run --scheduled
+WorkingDirectory=__WORKSPACE_ROOT__
+ExecStart=__WORKSPACE_ROOT__/target/release/nucleus backup run --scheduled
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-StandardOutput=append:__USER_HOME__/Development/nucleus/memory/backup.log
-StandardError=append:__USER_HOME__/Development/nucleus/memory/backup.log
+StandardOutput=append:__WORKSPACE_ROOT__/memory/backup.log
+StandardError=append:__WORKSPACE_ROOT__/memory/backup.log
 TimeoutStartSec=infinity

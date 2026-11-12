@@ -23,13 +23,13 @@ Description=Nucleus update window supervisor (ADR-043)
 
 [Service]
 Type=oneshot
-WorkingDirectory=__USER_HOME__/Development/nucleus
-ExecStart=/bin/sh -c "root=\"__USER_HOME__/Development/nucleus\"; loc=\"$$root/memory/generations-location\"; [ -f \"$$loc\" ] || exit 0; dir=\"$$(cat \"$$loc\")\"; sup=\"$$dir/supervisor/nucleus\"; [ -x \"$$sup\" ] || exit 0; exec \"$$sup\" generations supervise --root \"$$root\" --dir \"$$dir\""
+WorkingDirectory=__WORKSPACE_ROOT__
+ExecStart=/bin/sh -c "root=\"__WORKSPACE_ROOT__\"; loc=\"$$root/memory/generations-location\"; [ -f \"$$loc\" ] || exit 0; dir=\"$$(cat \"$$loc\")\"; sup=\"$$dir/supervisor/nucleus\"; [ -x \"$$sup\" ] || exit 0; exec \"$$sup\" generations supervise --root \"$$root\" --dir \"$$dir\""
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-StandardOutput=append:__USER_HOME__/Development/nucleus/memory/generations-supervisor.log
-StandardError=append:__USER_HOME__/Development/nucleus/memory/generations-supervisor.log
+StandardOutput=append:__WORKSPACE_ROOT__/memory/generations-supervisor.log
+StandardError=append:__WORKSPACE_ROOT__/memory/generations-supervisor.log
 TimeoutStartSec=infinity
 KillMode=process

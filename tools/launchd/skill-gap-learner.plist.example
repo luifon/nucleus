@@ -15,12 +15,12 @@
     <string>__LAUNCHD_PREFIX__.skill-gap-learner</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
         <string>skill-gap-learner</string>
         <string>learn</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -39,8 +39,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/skill-gap-learner.log</string>
+    <string>__WORKSPACE_ROOT__/memory/skill-gap-learner.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/skill-gap-learner.log</string>
+    <string>__WORKSPACE_ROOT__/memory/skill-gap-learner.log</string>
 </dict>
 </plist>

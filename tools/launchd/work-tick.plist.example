@@ -17,12 +17,12 @@
     <string>__LAUNCHD_PREFIX__.work-tick</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
         <string>work</string>
         <string>tick</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -39,8 +39,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/work.log</string>
+    <string>__WORKSPACE_ROOT__/memory/work.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/work.log</string>
+    <string>__WORKSPACE_ROOT__/memory/work.log</string>
 </dict>
 </plist>

@@ -14,12 +14,12 @@ Description=Nucleus skill-gap learner (ADR-017)
 
 [Service]
 Type=oneshot
-WorkingDirectory=__USER_HOME__/Development/nucleus
-ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus skill-gap-learner learn
+WorkingDirectory=__WORKSPACE_ROOT__
+ExecStart=__WORKSPACE_ROOT__/target/release/nucleus skill-gap-learner learn
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-StandardOutput=append:__USER_HOME__/Development/nucleus/memory/skill-gap-learner.log
-StandardError=append:__USER_HOME__/Development/nucleus/memory/skill-gap-learner.log
+StandardOutput=append:__WORKSPACE_ROOT__/memory/skill-gap-learner.log
+StandardError=append:__WORKSPACE_ROOT__/memory/skill-gap-learner.log
 TimeoutStartSec=infinity

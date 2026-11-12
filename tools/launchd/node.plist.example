@@ -52,8 +52,8 @@
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/node.log</string>
+    <string>__WORKSPACE_ROOT__/memory/node.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/node.log</string>
+    <string>__WORKSPACE_ROOT__/memory/node.log</string>
 </dict>
 </plist>

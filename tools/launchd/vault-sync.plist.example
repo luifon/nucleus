@@ -17,12 +17,12 @@
     <string>__LAUNCHD_PREFIX__.vault-sync</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
         <string>vault-sync</string>
         <string>run</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -39,8 +39,8 @@
     <key>ThrottleInterval</key>
     <integer>30</integer>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/vault-sync.log</string>
+    <string>__WORKSPACE_ROOT__/memory/vault-sync.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/vault-sync.log</string>
+    <string>__WORKSPACE_ROOT__/memory/vault-sync.log</string>
 </dict>
 </plist>

@@ -18,8 +18,11 @@ pub const GENERATED: &str = "GENERATED from tools/jobs.toml by `nucleus deploy u
 /// The header line that names a job's roles (read by the install scripts).
 pub const ROLES_TAG: &str = "nucleus-roles:";
 
-/// The workspace root inside the templates.
-const ROOT: &str = "__USER_HOME__/Development/nucleus";
+/// The workspace root inside the templates: the checkout the install script
+/// runs from, substituted by tools/launchd/install.sh and
+/// tools/systemd/install.sh (never a fixed folder under the home: the
+/// homelab's checkout is not where the Mac's is).
+pub const ROOT: &str = "__WORKSPACE_ROOT__";
 const CLAUDE_BIN: &str = "__USER_HOME__/.local/bin/claude";
 const MAC_PATH: &str = "__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 const LINUX_PATH: &str = "__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin";
@@ -554,6 +557,19 @@ mod tests {
         );
     }
 
+    /// No template names a fixed checkout folder: the workspace is the
+    /// installer's checkout (`__WORKSPACE_ROOT__`), wherever it is.
+    #[test]
+    fn templates_name_the_workspace_only_through_its_placeholder() {
+        let m = Manifest::load(&repo()).unwrap();
+        for (rel, text) in m.render_all().unwrap() {
+            assert!(!text.contains("Development"), "{} names a fixed checkout folder", rel.display());
+            if rel.starts_with("tools/") && !rel.to_string_lossy().ends_with(".timer.example") {
+                assert!(text.contains(ROOT), "{} does not use {ROOT}", rel.display());
+            }
+        }
+    }
+
     /// Every job that launchd runs has a systemd unit, and the reverse.
     #[test]
     fn every_job_exists_on_both_platforms() {
@@ -607,11 +623,11 @@ log = "daily.log"
         let m = Manifest::parse(ONE).unwrap();
         let all = m.render_all().unwrap();
         let p = &all[Path::new("tools/launchd/tick.plist.example")];
-        assert!(p.contains("<string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>"));
+        assert!(p.contains("<string>__WORKSPACE_ROOT__/target/release/nucleus</string>"));
         assert!(p.contains("<key>StartInterval</key>\n    <integer>60</integer>"));
         assert_eq!(roles_of(p).unwrap(), vec!["control"]);
         let u = &all[Path::new("tools/systemd/nucleus-tick.service.example")];
-        assert!(u.contains("ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus reminders due"));
+        assert!(u.contains("ExecStart=__WORKSPACE_ROOT__/target/release/nucleus reminders due"));
         assert!(u.contains("Type=oneshot"));
         let t = &all[Path::new("tools/systemd/nucleus-tick.timer.example")];
         assert!(t.contains("OnUnitActiveSec=60s"));
@@ -621,7 +637,7 @@ log = "daily.log"
         assert!(bot.contains("&amp;&amp; exec npm start"), "XML-escaped");
         assert!(bot.contains("<key>KeepAlive</key>"));
         let bu = &all[Path::new("tools/systemd/nucleus-bot.service.example")];
-        assert!(bu.contains("ExecStart=/bin/bash -lc \"cd __USER_HOME__/Development/nucleus/x && exec npm start\""));
+        assert!(bu.contains("ExecStart=/bin/bash -lc \"cd __WORKSPACE_ROOT__/x && exec npm start\""));
         assert!(bu.contains("Restart=always\nRestartSec=15"));
         assert!(bu.contains("WantedBy=default.target"));
         assert!(!all.contains_key(Path::new("tools/systemd/nucleus-bot.timer.example")));

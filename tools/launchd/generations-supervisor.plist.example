@@ -26,10 +26,10 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>root="__USER_HOME__/Development/nucleus"; loc="$root/memory/generations-location"; [ -f "$loc" ] || exit 0; dir="$(cat "$loc")"; sup="$dir/supervisor/nucleus"; [ -x "$sup" ] || exit 0; exec "$sup" generations supervise --root "$root" --dir "$dir"</string>
+        <string>root="__WORKSPACE_ROOT__"; loc="$root/memory/generations-location"; [ -f "$loc" ] || exit 0; dir="$(cat "$loc")"; sup="$dir/supervisor/nucleus"; [ -x "$sup" ] || exit 0; exec "$sup" generations supervise --root "$root" --dir "$dir"</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -46,8 +46,8 @@
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/generations-supervisor.log</string>
+    <string>__WORKSPACE_ROOT__/memory/generations-supervisor.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/generations-supervisor.log</string>
+    <string>__WORKSPACE_ROOT__/memory/generations-supervisor.log</string>
 </dict>
 </plist>
