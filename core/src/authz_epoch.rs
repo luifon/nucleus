@@ -46,7 +46,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const EPOCH_PATH: &str = "memory/authorization-epoch.json";
-const LOCK_PATH: &str = "memory/authorization-epoch.lock";
+pub const LOCK_PATH: &str = "memory/authorization-epoch.lock";
 const DOMAIN: &str = "nucleus authorization epoch v2";
 
 /// The file as stored.

@@ -43,6 +43,7 @@
 
 pub mod command_files;
 pub mod epoch;
+pub mod expand;
 pub mod hook;
 pub mod identity;
 pub mod resolve;

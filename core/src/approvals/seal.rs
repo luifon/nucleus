@@ -416,11 +416,19 @@ impl Protected {
     }
 
     /// What stays protected while approvals are off (`enabled = false`):
-    /// the reminder-command store and the approvals key, whose MAC makes a
-    /// record of that store valid. The reminders tick gates every command
-    /// on that store whether or not approvals are on (review round 2 N1).
+    /// the reminder-command store, the approvals key, whose MAC makes a
+    /// record of that store valid, and the authorization epoch marker and
+    /// its lock, whose token every record MAC covers (review round 3 F4: a
+    /// marker written back after `epoch bump` would make the ended records
+    /// verify again; a broken marker stops every command). The reminders
+    /// tick gates every command on that store whether or not approvals are
+    /// on (review round 2 N1).
     pub fn while_disabled(ws: &Path) -> Protected {
-        let mut no_write = vec![ws.join(crate::sandbox::REMINDER_COMMANDS_DB_PATH)];
+        let mut no_write = vec![
+            ws.join(crate::sandbox::REMINDER_COMMANDS_DB_PATH),
+            ws.join(super::epoch::EPOCH_PATH),
+            ws.join(crate::authz_epoch::LOCK_PATH),
+        ];
         let mut no_read = Vec::new();
         if let Ok(h) = home() {
             no_read.push(h.join(KEY_FILE));
@@ -437,7 +445,11 @@ impl Protected {
             }
             out
         };
-        Protected { no_write: both(no_write), no_read: both(no_read), names: vec!["approvals-key", REMINDER_COMMANDS_NAME] }
+        Protected {
+            no_write: both(no_write),
+            no_read: both(no_read),
+            names: vec!["approvals-key", "authorization-epoch", REMINDER_COMMANDS_NAME],
+        }
     }
 
     /// Why writing `p` is refused, if it is.

@@ -100,9 +100,37 @@ Which layer covers each file until the ADR-041 write sandbox is rolled out:
 | `…/.claude/settings*.json` | refuses writes | its own guarded files | `denyWrite` |
 | `~/.config/git/hooks` (the global `core.hooksPath`) | refuses writes and `git config … core.hooksPath` | `protected` | `denyWrite` |
 
-The hook's refusal reads the words of a command: a path built at run time
-(a variable, a script, inline code) is the sandbox's case. Hooks run outside
-the sandbox and keep their access to the key, the store and the secret.
+The hook's refusal reads a Bash or Monitor command the way the shell will
+(review round 3 F1, `approvals::expand`): every argument and every
+redirection target (any descriptor, `&>`, `>&file`, a command with only
+redirections, the redirections of a group or loop) after quote and escape
+removal, ANSI-C quotes, brace expansion, `~` and `~user`, the variables the
+command text itself sets before the word (assignments, `export`, `for`
+loops, with the values of every branch and loop pass), `$HOME`, `$PWD`,
+`$USER`, `$TMPDIR`, `$NUCLEUS_WORKSPACE_ROOT` and `$CLAUDE_PROJECT_DIR` from
+the hook's environment, and command substitutions whose output is fixed
+(`cat` of a here-document, `echo`, `printf`, `pwd`, `basename`, `dirname`;
+`mktemp` and `date` as a name pattern). Relative words are resolved against
+every folder the command may have changed to (`cd`, `pushd`, `CDPATH`). A
+glob is matched against every protected path whether the file exists or
+not, and expanded against the file system with symbolic links followed. A
+word with a value only known when the command runs (another variable, a
+substitution, the input of `xargs`, the folder of `find -L`), a command
+that does not parse as bash (zsh-only syntax such as `(a|b)` globs), and
+code the hook cannot read (`eval` or `sh -c` of a variable, an unreadable
+script) are refused as "cannot tell which files this command uses", with a
+request to write the file names out. Programs that never open their
+operands (`echo`, `printf`, `test`, `ls`, `stat`, `cd`, …) have only their
+redirections checked; a `find -exec` with `{}` is refused when a protected
+path is inside a folder find searches. The same check runs with approvals
+off for the files that stay protected then (`Protected::while_disabled`:
+the reminder-command store, the epoch marker and its lock, the key). Not
+read: a value a shell profile gives one of the environment variables above,
+zsh options that change globbing set by a profile, and paths a program
+builds itself (inline interpreter code, a script file, a program that reads
+file names from its input or from an option such as `tar -C`); those are
+the sandbox's case. Hooks run outside the sandbox and keep their access to
+the key, the store and the secret.
 These are sandbox settings to add during the ADR-041 §3 rollout; this build
 does not change any settings file.
 

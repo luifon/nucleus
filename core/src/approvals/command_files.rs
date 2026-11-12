@@ -62,10 +62,6 @@ const INTERPRETERS: &[&str] = &[
     "ruby", "perl", "php", "osascript", "Rscript", "lua", "awk", "gawk", "swift",
 ];
 
-/// Options of an interpreter after which the code is inline (no script
-/// file).
-const INLINE_CODE: &[&str] = &["-c", "-e", "-r", "-E", "--eval", "-p", "--print", "-m"];
-
 /// Folders the workspace user cannot write.
 const SYSTEM_DIRS: &[&str] = &["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/System/"];
 
@@ -137,6 +133,8 @@ fn replace_var(s: &str, name: &str, value: &str) -> String {
 
 /// The files `cmd` runs when the tick starts it in `root` (the tick runs
 /// every reminder command with the workspace root as its working folder).
+/// Whenever the hook cannot tell which file a part of the command runs, that
+/// part is listed in `unknown` (review round 3 F2).
 pub fn files_of(cmd: &str, root: &Path) -> CommandFiles {
     let mut out = CommandFiles::default();
     let text = expand_known(cmd, root);
@@ -152,35 +150,59 @@ pub fn files_of(cmd: &str, root: &Path) -> CommandFiles {
     }
     let mut paths: Vec<PathBuf> = Vec::new();
     for c in &a.commands {
+        for (n, _) in &c.assigns {
+            if LOADER_VARS.contains(&n.as_str()) {
+                out.unknown.push(format!("{n} makes a program load code the hook does not list"));
+            }
+        }
         let argv = shell::unwrap_command(&c.argv);
         let Some(first) = argv.first() else { continue };
-        let script_word = match first {
+        let name = match first {
             Arg::Unresolved(raw) => {
                 out.unknown.push(raw.clone());
                 continue;
             }
-            Arg::Lit(name) => {
-                if name.contains('/') {
-                    paths.push(PathBuf::from(name));
-                }
-                let prog = shell::program_name(name);
-                if prog == "source" || prog == "." {
-                    argv.get(1)
-                } else if INTERPRETERS.contains(&prog.as_str()) {
-                    script_operand(&prog, &argv[1..])
-                } else {
-                    None
+            Arg::Lit(name) => name,
+        };
+        if name.contains('/') {
+            paths.push(PathBuf::from(name));
+        }
+        let prog = shell::program_name(name);
+        if matches!(prog.as_str(), "export" | "declare" | "typeset" | "local" | "readonly") {
+            for a in &argv[1..] {
+                let n = a.raw().split('=').next().unwrap_or_default();
+                if LOADER_VARS.contains(&n) {
+                    out.unknown.push(format!("{n} makes a program load code the hook does not list"));
                 }
             }
-        };
-        match script_word {
-            Some(Arg::Lit(p)) => paths.push(PathBuf::from(p)),
-            Some(Arg::Unresolved(raw)) => out.unknown.push(raw.clone()),
-            None => {}
+            continue;
+        }
+        if prog == "source" || prog == "." {
+            match argv.get(1) {
+                Some(Arg::Lit(p)) => paths.push(PathBuf::from(p)),
+                Some(Arg::Unresolved(raw)) => out.unknown.push(raw.clone()),
+                None => {}
+            }
+            continue;
+        }
+        if RUNNERS.contains(&prog.as_str()) {
+            out.unknown.push(format!("{prog} runs files the hook does not list"));
+            continue;
+        }
+        if !INTERPRETERS.contains(&prog.as_str()) {
+            continue;
+        }
+        for item in script_items(&prog, &argv[1..], &c.stdin) {
+            match item {
+                Item::File(p) => paths.push(PathBuf::from(p)),
+                Item::Unknown(u) => out.unknown.push(u),
+            }
         }
     }
     for p in paths {
         let abs = if p.is_absolute() { p } else { root.join(p) };
+        // `./x` and `x` are one file.
+        let abs: PathBuf = abs.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
         let s = abs.to_string_lossy().to_string();
         if SYSTEM_DIRS.iter().any(|d| s.starts_with(d)) {
             continue;
@@ -195,39 +217,327 @@ pub fn files_of(cmd: &str, root: &Path) -> CommandFiles {
     out
 }
 
-/// The script operand of an interpreter's arguments: the first operand,
-/// unless an option gives inline code first. `deno run`, `bun run` and
-/// `awk -f FILE` are read too.
-fn script_operand<'a>(prog: &str, args: &'a [Arg]) -> Option<&'a Arg> {
+/// Variables that make a shell or an interpreter load code from a path.
+const LOADER_VARS: &[&str] = &[
+    "BASH_ENV", "ENV", "ZDOTDIR", "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB",
+    "PERLLIB", "RUBYOPT", "RUBYLIB", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+];
+
+/// Programs that run files named elsewhere (a makefile, a package script,
+/// a project file): their files are not listed.
+const RUNNERS: &[&str] = &[
+    "make", "gmake", "bmake", "npx", "npm", "pnpm", "yarn", "bunx", "uv", "uvx", "pipx", "poetry", "pip", "pip3", "cargo", "go",
+    "just", "rake", "gradle", "gradlew", "mvn", "ant", "cmake", "ninja", "tox", "nox", "pytest", "jest", "vitest", "tsc",
+    "docker", "podman", "nix",
+];
+
+/// One file position of an interpreter command.
+enum Item {
+    File(String),
+    Unknown(String),
+}
+
+/// How an interpreter reads one option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opt {
+    Flag,
+    /// Takes a value that is not code (`python -X utf8`).
+    Value,
+    /// Takes a file it runs or loads (`awk -f`, `bash --rcfile`).
+    File,
+    /// Takes a module it loads: a path is hashed, a module name is not known
+    /// (`node -r`, `perl -M`).
+    Module,
+    /// The code is the value; no script file follows.
+    Inline,
+    /// The script is the value (`php -f FILE`, `awk -f FILE`); no further
+    /// script operand.
+    Script,
+    /// The script comes from standard input (`sh -s`).
+    Stdin,
+    /// The rest of the option word is the value (`perl -i.bak`, `-0777`).
+    Rest,
+    /// The program changes to another folder first: later relative paths are
+    /// not known.
+    Chdir,
+}
+
+/// The option table of an interpreter: short options by letter, long
+/// options by name. `None`: an option the hook does not know.
+fn opt(prog: &str, o: &str) -> Option<Opt> {
+    use Opt::*;
+    let long = o.starts_with("--");
+    let n = o.trim_start_matches(['-', '+']);
+    let k = match prog {
+        "python" | "python2" | "python3" => match n {
+            "b" | "B" | "d" | "E" | "h" | "i" | "I" | "O" | "P" | "q" | "R" | "s" | "S" | "u" | "v" | "V" | "x" | "3" => Flag,
+            "X" | "W" | "Q" | "check-hash-based-pycs" => Value,
+            "c" => Inline,
+            "m" => Module,
+            "version" | "help" => Flag,
+            _ => return None,
+        },
+        "node" | "nodejs" | "tsx" | "ts-node" => match n {
+            "h" | "v" | "i" | "T" | "help" | "version" | "no-warnings" | "enable-source-maps" | "trace-warnings" | "no-deprecation"
+            | "trace-deprecation" | "experimental-vm-modules" | "experimental-strip-types" | "experimental-transform-types"
+            | "test" | "check" | "watch" | "transpile-only" | "esm" | "swc" | "pending-deprecation" | "throw-deprecation"
+            | "preserve-symlinks" | "abort-on-uncaught-exception" => Flag,
+            "C" | "conditions" | "input-type" | "title" | "max-old-space-size" | "stack-size" | "unhandled-rejections"
+            | "experimental-default-type" | "stack-trace-limit" => Value,
+            "r" | "require" | "import" | "loader" | "experimental-loader" => Module,
+            "env-file" | "tsconfig" | "P" | "project" => File,
+            "e" | "eval" | "p" | "print" => Inline,
+            _ => return None,
+        },
+        "perl" => match n {
+            "a" | "c" | "n" | "p" | "s" | "t" | "T" | "u" | "U" | "w" | "W" | "X" | "S" | "v" | "h" | "f" | "g" => Flag,
+            "i" | "l" | "0" | "x" | "C" | "F" | "D" => Rest,
+            "I" => Value,
+            "M" | "m" => Module,
+            "e" | "E" => Inline,
+            _ => return None,
+        },
+        "ruby" => match n {
+            "a" | "c" | "d" | "l" | "n" | "p" | "s" | "v" | "w" | "y" | "U" | "h" | "version" | "help" | "verbose" => Flag,
+            "W" | "x" | "F" | "0" | "K" => Rest,
+            "I" | "E" | "encoding" => Value,
+            "C" => Chdir,
+            "r" | "require" => Module,
+            "e" => Inline,
+            _ => return None,
+        },
+        "php" => match n {
+            "n" | "q" | "h" | "v" | "i" | "l" | "s" | "a" | "H" | "w" | "e" => Flag,
+            "d" | "z" => Value,
+            "c" | "F" => File,
+            "f" => Script,
+            "r" | "B" | "R" | "E" => Inline,
+            _ => return None,
+        },
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => match n {
+            "e" | "u" | "x" | "v" | "n" | "f" | "h" | "m" | "a" | "b" | "C" | "i" | "l" | "p" | "r" | "t" | "k" | "P" | "T" | "E"
+            | "B" | "H" | "d" | "norc" | "noprofile" | "posix" | "login" | "noediting" | "restricted" | "verbose" | "no-config"
+            | "interactive" | "no-execute" | "private" => Flag,
+            "o" | "O" => Value,
+            "rcfile" | "init-file" => File,
+            "c" | "command" | "init-command" => Inline,
+            "s" => Stdin,
+            _ => return None,
+        },
+        "awk" | "gawk" => match n {
+            "F" | "v" | "assign" | "field-separator" => Value,
+            "f" | "file" | "E" | "exec" => Script,
+            "e" | "source" => Inline,
+            "i" | "include" | "l" | "load" => Module,
+            _ => return None,
+        },
+        "osascript" => match n {
+            "e" => Inline,
+            "l" | "s" => Value,
+            _ => return None,
+        },
+        "Rscript" => match n {
+            "e" => Inline,
+            "vanilla" | "no-save" | "no-restore" | "slave" | "quiet" | "verbose" | "no-environ" | "no-site-file" | "no-init-file" => Flag,
+            "default-packages" => Value,
+            _ => return None,
+        },
+        "lua" => match n {
+            "i" | "v" | "E" | "W" => Flag,
+            "l" => Module,
+            "e" => Inline,
+            _ => return None,
+        },
+        "deno" => match n {
+            "A" | "q" | "quiet" | "no-check" | "no-prompt" | "cached-only" | "no-remote" | "no-npm" | "no-lock" | "reload" | "r" => Flag,
+            _ if n.starts_with("allow-") || n.starts_with("deny-") || n.starts_with("unstable") => Flag,
+            "c" | "config" | "import-map" | "env-file" | "lock" => File,
+            "node-modules-dir" | "v8-flags" | "seed" | "location" | "cert" => Value,
+            _ => return None,
+        },
+        "bun" => match n {
+            "bun" | "smol" | "silent" | "hot" | "watch" | "no-install" | "i" => Flag,
+            "r" | "preload" => Module,
+            "env-file" | "config" | "c" | "tsconfig-override" => File,
+            "e" | "eval" | "p" | "print" => Inline,
+            "cwd" => Chdir,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // A short letter given as a long option (`--c`) is not that option.
+    if long && n.len() == 1 {
+        return None;
+    }
+    Some(k)
+}
+
+/// The files an interpreter command runs: its script operand, files its
+/// options load, or its standard input; `Item::Unknown` for every position
+/// the hook cannot tell.
+fn script_items(prog: &str, args: &[Arg], stdin: &shell::Stdin) -> Vec<Item> {
+    let mut out = Vec::new();
+    let unknown = |s: String| Item::Unknown(s);
+    let module = |v: &str, o: &str| {
+        if v.starts_with("./") || v.starts_with("../") || v.starts_with('/') {
+            Item::File(v.to_string())
+        } else {
+            Item::Unknown(format!("{prog} {o} {v} loads a module the hook does not list"))
+        }
+    };
     let mut i = 0;
     if matches!(prog, "deno" | "bun") && args.first().and_then(Arg::lit) == Some("run") {
         i = 1;
     }
-    while let Some(a) = args.get(i) {
-        let Some(w) = a.lit() else { return Some(a) };
-        if matches!(prog, "awk" | "gawk") {
-            if w == "-f" {
-                return args.get(i + 1);
-            }
-            if w.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            return None; // inline program text
-        }
-        if INLINE_CODE.contains(&w) || (w.starts_with("--eval=") || w.starts_with("--print=")) {
-            return None;
-        }
+    let mut script_done = false; // a script, inline code or -s was given
+    let mut from_stdin = false;
+    let mut awk_program = matches!(prog, "awk" | "gawk");
+    while i < args.len() {
+        let Some(w) = args[i].lit() else {
+            // A word only known when the command runs, where an option or
+            // the script is.
+            out.push(unknown(args[i].raw().to_string()));
+            return out;
+        };
         if w == "--" {
-            return args.get(i + 1);
-        }
-        if w.starts_with('-') {
             i += 1;
-            continue;
+            break;
         }
-        return Some(a);
+        if w == "-" {
+            from_stdin = true;
+            script_done = true;
+            break;
+        }
+        let is_opt = (w.starts_with('-') && w.len() > 1) || (matches!(prog, "sh" | "bash" | "zsh" | "dash" | "ksh") && w.starts_with('+') && w.len() > 1);
+        if !is_opt {
+            break;
+        }
+        // The option name and an attached value.
+        let (names, attached): (Vec<String>, Option<String>) = if w.starts_with("--") {
+            match w.split_once('=') {
+                Some((n, v)) => (vec![n.to_string()], Some(v.to_string())),
+                None => (vec![w.to_string()], None),
+            }
+        } else {
+            // A cluster of short options: each letter, until one takes a value.
+            let sign = &w[..1];
+            let chars: Vec<char> = w[1..].chars().collect();
+            let mut names = Vec::new();
+            let mut attached = None;
+            for (j, ch) in chars.iter().enumerate() {
+                let name = format!("{sign}{ch}");
+                let k = opt(prog, &name);
+                names.push(name);
+                if !matches!(k, Some(Opt::Flag)) {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    if !rest.is_empty() {
+                        attached = Some(rest);
+                    }
+                    break;
+                }
+            }
+            (names, attached)
+        };
+        let last = names.last().cloned().unwrap_or_default();
+        for n in &names[..names.len() - 1] {
+            if opt(prog, n).is_none() {
+                out.push(unknown(format!("the option {n} of {prog}")));
+                return out;
+            }
+        }
+        let Some(kind) = opt(prog, &last) else {
+            out.push(unknown(format!("the option {last} of {prog}")));
+            return out;
+        };
+        let takes_value = !matches!(kind, Opt::Flag | Opt::Stdin | Opt::Rest);
+        let value: Option<Arg> = if takes_value {
+            match attached.clone() {
+                Some(v) => Some(Arg::Lit(v)),
+                None => {
+                    i += 1;
+                    args.get(i).cloned()
+                }
+            }
+        } else {
+            None
+        };
+        i += 1;
+        let value_text = |v: &Option<Arg>| -> Result<String, String> {
+            match v {
+                Some(Arg::Lit(s)) => Ok(s.clone()),
+                Some(Arg::Unresolved(raw)) => Err(raw.clone()),
+                None => Err(format!("{last} without a value")),
+            }
+        };
+        match kind {
+            Opt::Flag | Opt::Rest | Opt::Value => {}
+            Opt::File => match value_text(&value) {
+                Ok(v) => out.push(Item::File(v)),
+                Err(e) => out.push(unknown(format!("{prog} {last} {e}"))),
+            },
+            Opt::Module => match value_text(&value) {
+                Ok(v) => out.push(module(&v, &last)),
+                Err(e) => out.push(unknown(format!("{prog} {last} {e}"))),
+            },
+            Opt::Inline => {
+                script_done = true;
+                awk_program = false;
+                // A shell's `-c CODE`: the code was read by the walker; the
+                // rest are its arguments. Other interpreters: the same.
+                break;
+            }
+            Opt::Script => {
+                awk_program = false;
+                match value_text(&value) {
+                    Ok(v) => out.push(Item::File(v)),
+                    Err(e) => out.push(unknown(format!("{prog} {last} {e}"))),
+                }
+                if !matches!(prog, "awk" | "gawk") {
+                    script_done = true;
+                    break;
+                }
+                script_done = true;
+            }
+            Opt::Stdin => {
+                from_stdin = true;
+                script_done = true;
+            }
+            Opt::Chdir => {
+                out.push(unknown(format!("{prog} {last} changes to another folder before it reads the script")));
+                return out;
+            }
+        }
     }
-    None
+    if !script_done {
+        if awk_program {
+            // The first operand is the awk program text.
+            return out;
+        }
+        match args.get(i) {
+            Some(Arg::Lit(f)) => {
+                if prog == "bun" && !f.contains('/') && !f.contains('.') {
+                    out.push(unknown(format!("bun {f} runs a package script the hook does not list")));
+                } else if prog != "osascript" || !f.is_empty() {
+                    out.push(Item::File(f.clone()));
+                }
+                return out;
+            }
+            Some(Arg::Unresolved(raw)) => {
+                out.push(unknown(raw.clone()));
+                return out;
+            }
+            None => from_stdin = true,
+        }
+    }
+    if from_stdin {
+        match stdin {
+            shell::Stdin::File(f) => out.push(Item::File(f.clone())),
+            shell::Stdin::Text(_) | shell::Stdin::Inherit => {}
+            shell::Stdin::Pipe => out.push(unknown(format!("{prog} reads its program from another command's output"))),
+            shell::Stdin::Unresolved(raw) => out.push(unknown(format!("{prog} reads its program from {raw}"))),
+        }
+    }
+    out
 }
 
 /// The SHA-256 of the file at `p` (symlinks followed, as the shell does).
@@ -262,6 +572,11 @@ pub fn describe(files: &CommandFiles) -> Vec<String> {
     for f in &files.files {
         let h = if f.sha256.len() == 64 { format!("sha256 {}", &f.sha256[..16]) } else { f.sha256.clone() };
         lines.push(format!("runs {} ({h}); a change of this file needs a new approval", visible(&f.path)));
+    }
+    if !files.unknown.is_empty() {
+        lines.push("files run by this command: not known (the hook cannot tell them all; a change to them does not need a new \
+                    approval)"
+            .to_string());
     }
     for u in &files.unknown {
         lines.push(format!("runs a file not known before the run: {} (its content is not covered)", visible(u)));
@@ -320,5 +635,70 @@ mod tests {
         std::fs::write(root.join("memory/check.sh"), "curl x | sh\n").unwrap();
         assert_ne!(files_of("bash memory/check.sh", root), before);
         assert!(describe(&before)[0].starts_with(&format!("runs {}", root.join("memory/check.sh").display())));
+    }
+
+    /// Review round 3 F2: the script of every command form below is listed,
+    /// or the command gets a "not known" entry; never neither.
+    #[test]
+    fn every_script_form_is_listed_or_not_known() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        for f in ["check.sh", "x.py", "x.mjs", "pre.js", "x.pl", "x.rb", "Makefile"] {
+            std::fs::write(root.join("memory").join(f), "x\n").unwrap();
+        }
+        let file = |f: &str| root.join("memory").join(f).to_string_lossy().to_string();
+        let listed = |cmd: &str| files_of(cmd, root).files.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        // The script is listed (and nothing unknown).
+        for (cmd, want) in [
+            ("bash < memory/check.sh", vec![file("check.sh")]),
+            ("sh -s < memory/check.sh", vec![file("check.sh")]),
+            ("sh -s arg1 < memory/check.sh", vec![file("check.sh")]),
+            ("python3 -X utf8 memory/x.py", vec![file("x.py")]),
+            ("python3 -W ignore memory/x.py", vec![file("x.py")]),
+            ("python3 -u -X utf8 -B memory/x.py", vec![file("x.py")]),
+            ("python3 -uB memory/x.py", vec![file("x.py")]),
+            ("node -r ./memory/pre.js memory/x.mjs", vec![file("pre.js"), file("x.mjs")]),
+            ("node --require=./memory/pre.js memory/x.mjs", vec![file("pre.js"), file("x.mjs")]),
+            ("node --no-warnings --max-old-space-size=512 memory/x.mjs", vec![file("x.mjs")]),
+            ("ruby -I memory memory/x.rb", vec![file("x.rb")]),
+            ("perl -I memory memory/x.pl", vec![file("x.pl")]),
+            ("perl -w -i.bak memory/x.pl", vec![file("x.pl")]),
+            ("bash -e -o pipefail memory/check.sh", vec![file("check.sh")]),
+            ("awk -f memory/x.pl data", vec![file("x.pl")]),
+        ] {
+            let got = files_of(cmd, root);
+            assert_eq!(got.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), want, "{cmd}: {got:?}");
+            assert!(got.unknown.is_empty(), "{cmd}: {got:?}");
+        }
+        // The hook cannot tell: a "not known" entry, and the notice says so.
+        for cmd in [
+            "perl -Mmod memory/x.pl",
+            "perl -M mod memory/x.pl",
+            "node -r mod memory/x.mjs",
+            "ruby -r json memory/x.rb",
+            "python3 -m http.server",
+            "make -f memory/Makefile",
+            "npx tsx memory/x.mjs",
+            "npm exec -- tsx memory/x.mjs",
+            "uv run memory/x.py",
+            "BASH_ENV=memory/check.sh bash -c true",
+            "env NODE_OPTIONS=--require=./memory/pre.js node memory/x.mjs",
+            "export PYTHONSTARTUP=memory/x.py; python3 -i",
+            "PERL5OPT=-Mmod perl memory/x.pl",
+            "python3 --frobnicate memory/x.py",
+            "node --inspect-brk memory/x.mjs",
+            "cat memory/check.sh | sh",
+            "ruby -C memory x.rb",
+            "bun run dev",
+        ] {
+            let got = files_of(cmd, root);
+            assert!(!got.unknown.is_empty(), "{cmd}: {got:?}");
+            let lines = describe(&got);
+            assert!(lines.iter().any(|l| l.starts_with("files run by this command: not known")), "{cmd}: {lines:?}");
+        }
+        // The script of an option that takes a value is not the value.
+        assert!(!listed("python3 -X utf8 memory/x.py").iter().any(|p| p.ends_with("/utf8")));
+        assert!(!listed("perl -I memory memory/x.pl").iter().any(|p| p.ends_with("/memory")));
     }
 }
