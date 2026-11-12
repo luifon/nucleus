@@ -308,7 +308,7 @@ assert_eq "$(logf systemctl)" "" "no unit was touched"
 
 test_case "caddy --dry-run on a Linux node lists the deletion of the rendered site file and changes nothing (review L6)"
 printf 'NUCLEUS_MACHINE_ROLE=node\nNUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
-run tools/caddy/install.sh --dry-run
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/caddy/install.sh --dry-run
 assert_eq "$RC" 3
 assert_contains "$OUT" "would delete $R/tools/caddy/nucleus.caddy"
 [ -f "$R/tools/caddy/nucleus.caddy" ] || fail_test "the dry run deleted the site file"

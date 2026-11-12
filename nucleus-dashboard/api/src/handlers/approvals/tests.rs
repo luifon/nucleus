@@ -465,7 +465,11 @@ async fn a_new_passkey_and_a_counter_that_went_back_are_reported_on_whatsapp() {
             break;
         }
     }
-    assert_eq!(bodies, vec![super::super::operator_gate::PASSKEY_REGISTERED_TEXT.to_string(), super::super::operator_gate::PASSKEY_COUNTER_TEXT.to_string()]);
+    // Each notice is queued by its own spawned task, so their order is not fixed.
+    bodies.sort();
+    let mut want = vec![super::super::operator_gate::PASSKEY_REGISTERED_TEXT.to_string(), super::super::operator_gate::PASSKEY_COUNTER_TEXT.to_string()];
+    want.sort();
+    assert_eq!(bodies, want);
 }
 
 /// Review H1: without a TOTP secret, passkeys are refused (no trust on first
