@@ -6,9 +6,9 @@ Relates to: [ADR-040](ADR-040-operator-approvals.md), [ADR-041](ADR-041-delete-g
 [ADR-036](ADR-036-work-items-and-issue-pipeline.md), [ADR-033](ADR-033-turn-engine-and-task-ledger.md),
 [ADR-015](ADR-015-nucleus-dashboard-unified-operator-app.md)
 
-This file records what the first build of ADR-040 decided where the ADR left
-a choice open, how the parts fit, and what is not done yet. The ADR remains
-the authority on behaviour.
+This file records what the build of ADR-040 decided where the ADR left a
+choice open, how the parts fit, and what is open. The ADR remains the
+authority on behaviour.
 
 ## Parts
 
@@ -645,7 +645,7 @@ Nothing was installed on any machine. To enable:
    approvals page.
 6. `nucleus approvals seal` in a terminal, after every change of the
    approval settings.
-7. During the ADR-041 sandbox rollout, add the `denyRead`/`denyWrite`
+7. When the ADR-041 sandbox is turned on (ADR-041 §3), add the `denyRead`/`denyWrite`
    entries of "Protected paths and the sandbox", and the paths to the
    delete guard's `protected` list.
 

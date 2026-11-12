@@ -713,7 +713,7 @@ must be a folder below the home folder (`npm config set prefix
 writing its `bin` would let a sandboxed command replace programs that run
 unsandboxed later. With `npm_prefix` empty a global install is not part of
 the sandboxed workflow (it fails sandboxed and, in the trial, is retried
-after the permission prompt). The old key `npm_global` is gone.
+after the permission prompt).
 
 `denyWrite` for every profile holds each file whose change would undo a
 protection or make the operator's own unsandboxed programs run code later:

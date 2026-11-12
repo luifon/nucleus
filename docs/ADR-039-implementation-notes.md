@@ -39,7 +39,7 @@ queue. The split follows `broker::alert`:
    `offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"`
    reads the file over SSH on the host of `NUCLEUS_BACKUP_REPOSITORY` (the
    connection the HDD guard already uses); an absolute path reads it
-   locally (after ADR-047 stage 3, when the workspace is on the homelab).
+   locally (on the homelab, which runs the control plane under ADR-047).
 
 ## The job, step by step
 
@@ -234,9 +234,12 @@ list (`web/src/lib/needsYou.ts`) has the new `backup` kind; the generated
 3. Fill `tools/systemd/backup-offsite.toml.example` and install it as
    `/etc/nucleus-backup/offsite.toml` (root, 0600); render and enable the
    service and timer (header of the service template).
-4. On the machine with the WhatsApp bot (the Mac before ADR-047 stage 3),
-   set `[backup] offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"`.
-   After stage 3, the plain path.
+4. On the homelab (the control plane), set `[backup] offsite_status =
+   "/var/lib/nucleus-backup-offsite/status.json"`
+   (`tools/deploy/nucleus.homelab.toml.example`). A machine whose backup
+   goes to the homelab over SFTP reads it with the `ssh:` form;
+   `tools/deploy/nucleus.mac.toml.example` sets it for the Mac, whose
+   alerts go through ntfy.
 5. Run once by hand: `systemctl start nucleus-backup-offsite.service`, then
    `nucleus backup offsite status` and `nucleus backup offsite report` on the
    workspace side.
@@ -378,16 +381,16 @@ No test contacts a provider or reads a real repository or password.
   directory belongs to the consumer user). A user that could write it could
   only add or hide code-owned items and alerts; the overdue check still
   fires when no new run arrives.
-- On the homelab before ADR-047 stage 3, the locked-broker item of ADR-045
-  §4 is raised only where a workspace checks the homelab's broker; the
-  off-site failure item (`no storage key: the login broker is locked`) and
-  its alert cover the backup's wait.
+- The locked-broker item of ADR-045 §4 is raised only where a workspace
+  checks the homelab's broker; the off-site failure item (`no storage key:
+  the login broker is locked`) and its alert cover the backup's wait in
+  any case.
 - The overdue check needs one observed run; a job that never ran once is not
   reported (the first manual run of the setup covers it).
 
 ## ADR-047: the backup on the homelab (2026-11-11)
 
-With the control plane on the homelab (ADR-047 final state), the homelab
+With the control plane on the homelab (ADR-047), the homelab
 backs itself up with the same `nucleus backup` job:
 
 - `NUCLEUS_BACKUP_REPOSITORY` may be an absolute local path (a repository on

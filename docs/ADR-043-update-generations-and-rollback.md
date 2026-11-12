@@ -1,7 +1,10 @@
 # ADR-043 — Update generations, database snapshots and rollback
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12, not installed (the first install
+with a window follows one install without a window, chosen by the
+operator). What was built and the decisions of the three review rounds are
+in [ADR-043-implementation-notes.md](ADR-043-implementation-notes.md).
 
 **Relates to:**
 - [[ADR-030]] — amended. `tools/build.sh` still signs a copy and installs it
@@ -51,9 +54,8 @@ Generations cover the Rust `nucleus` binary of ADR-030 and the processes
 that run it. The WhatsApp bot is outside them: an install or a rollback of
 a generation does not change the bot's code, and a restore of §2 does not
 restore the database the bot owns (`memory/whatsapp.db`). Rollback of the
-bot is the operator reverting its source and restarting its launchd job,
-as today. How a schema change of the bot's database is detected stays an
-open question (footnote 3).
+bot is the operator reverting its source and restarting its job, as
+before. `memory/whatsapp.db` is never snapshotted or restored (footnote 3).
 
 - `tools/build.sh` keeps the last 3 signed builds as numbered generations.
   A generation is the signed, verified binary plus a record of its version
@@ -66,8 +68,8 @@ open question (footnote 3).
   that file over `target/release/nucleus`. The installed file is never
   changed in place (ADR-030).
 - Rollback is the same move with the previous generation.
-- After an install or a rollback, the launchd jobs that run the binary are
-  restarted. Running processes of the old file keep the file they have open
+- After an install or a rollback, the jobs that run the binary are
+  restarted (launchd on the Mac, the systemd user units on Linux, ADR-047). Running processes of the old file keep the file they have open
   until then.
 - When a fourth generation is added, the oldest one is removed, together
   with its database snapshots.
@@ -144,22 +146,27 @@ authorization epoch:
   are not undone by the restore. Before queued work resumes, Nucleus
   reconciles it against those actions: a queued item whose action already
   happened is marked done, not run again.
-- When the ADR-040 request store is one of the snapshotted databases, its
-  restore is covered by this rule explicitly; the store's location is still
-  open (ADR-040 footnote 4).
+- The ADR-040 request store (`memory/approvals.db`) is a registered
+  database; a restored copy grants nothing, because every row from an
+  earlier epoch is refused. The epoch marker
+  (`memory/authorization-epoch.json`) is shared by ADR-040 and this ADR.
 
 ### 5. Rollback after the window
 
 `nucleus rollback` installs the previous generation.
 
 - When the current build changed no schema, it restores the binary only.
-- When the current build changed a schema, it needs the operator's approval
-  and first shows what would be lost: the writes made to the affected
-  databases since the snapshot.
+- When the current build changed a schema, it first shows what would be
+  lost (the writes made to the affected databases since the snapshot) and
+  needs the operator's approval: an ADR-040 delete request whose manifest
+  names every database it may restore or move aside. The next `nucleus
+  rollback` after the approval runs once.
 
 ### 6. Configuration
 
-- `nucleus.toml`: the check window length (default 30 minutes).
+- `nucleus.toml` `[generations]`: the check window length (default 30
+  minutes), the generations directory, the chain limit, the check
+  commands, the alert channels.
 - The number of generations kept is 3.
 
 ## Consequences
@@ -195,25 +202,30 @@ authorization epoch:
   tied to the fixed path (ADR-030), so every generation is installed at
   that path.
 
-## Open questions / footnotes
+## Decisions taken at build time (former open questions)
 
-1. The directory that holds the generations: it must survive ADR-030's
-   cleanup of `target/release/` and `cargo clean`.
-2. What the self-test runs. It must not write to the operator's databases
-   or send messages.
-3. The databases that `core/src/migrate.rs` does not migrate:
-   `memory/whatsapp.db` is owned by the TypeScript WhatsApp bot (ADR-020),
-   which is deployed outside the generations (§1). The method that detects
-   a schema change for it, and whether its database gets snapshots before
-   a bot change, are not decided.
-4. The form of the list of lost writes (per database, per table, row
-   counts).
-5. Where the operator's "keep it" and "roll back now" answers are read
-   (WhatsApp DM, dashboard, terminal command) and which mechanism records
-   the approval in §5.
-6. A fix installed inside the window that also fails: which generation the
-   automatic rollback at the end of the fix's window restores, and which
-   snapshots apply when both builds changed schemas.
+1. The generations directory is `[generations] dir`, default
+   `<root>/generations/`, compared as a physical path with `<root>/target`
+   so ADR-030's cleanup and `cargo clean` do not reach it.
+2. The self-test (`nucleus self-test`) loads the settings, checks the
+   schema registry, checks that no database's ledger is ahead of the
+   build, and rehearses pending migrations on a copy. It writes no
+   operator database and sends nothing.
+3. `memory/whatsapp.db` is outside the generations: it is never
+   snapshotted or restored, and a bot change is rolled back by reverting
+   its source.
+4. The list of lost writes is per database and per table: rows added,
+   changed and removed since the snapshot, and values in columns the
+   snapshot does not have.
+5. "Keep it" and "roll back now" are `nucleus generations keep` and
+   `nucleus generations rollback-now` in a terminal; on WhatsApp the DM
+   chat session can run them (there is no interpreter path of their own).
+   The approval of §5 is an ADR-040 request.
+6. A fix inside the window supersedes the window; a rollback at the end of
+   the fix's window restores the generation installed before the first
+   install of the chain, with, per database, the snapshot taken before the
+   first install that changed it. An install that would chain more than
+   `chain_max_generations` (default 4) is refused.
 7. Origin: the October 2026 feature radar; the operator's reason for the
    window is quoted in §3.
 
