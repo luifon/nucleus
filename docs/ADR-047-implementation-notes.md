@@ -798,10 +798,11 @@ scheduled job through its timer and a resident one through its service,
 restarts resident ones so a changed unit takes effect, and warns (does not
 run) `loginctl enable-linger` when linger is off. With role `control` on a
 machine that does not hold the control plane by its move records
-(`nucleus deploy move live` fails: no finished import, or fenced), both
-install scripts write the control-only jobs but leave them disabled
-(standby, review H4); `--first-control-plane` is for a control plane that
-never moved. `tools/systemd/check.sh`
+(`nucleus deploy move live` says `standby`: no finished import, fenced or
+retired), both install scripts write the control-only jobs but leave them
+disabled (standby, review H4); they refuse when such a job runs there or
+the state is unknown (review r2); `--first-control-plane` is for a control
+plane that never moved. `tools/systemd/check.sh`
 checks the installed units (a resident job active; a timer active and its
 last run not failed), the system units the control plane needs
 (`tailscaled.service`, `nucleus-caddy.service`, plus
@@ -880,7 +881,8 @@ A bundle carries the control plane from one machine to another.
   the same import again finishes it. `--start` enables and starts the
   control role's jobs.
 - **Rollback.** `reopen --move-id <id> --target-checked <host>` on the
-  source brings the login state back and lifts the fence, only when the
+  source brings the login state back, destroys the hand-over token and
+  lifts the fence, only before the hand-over (review r2) and when the
   target the export recorded is named (after `deploy move status` there
   shows no import of the move); `--start` enables the jobs again. Once the
   target imported, the rollback is the reverse move: `export` on the
@@ -933,18 +935,18 @@ A bundle carries the control plane from one machine to another.
   refused; an unfinished import of the same move resumes. The operator
   confirms the bundle with `--move-id` (the dry run prints the id, source,
   creation time and sequence). What this cannot see: a bundle copied to a
-  third machine that took part in no move, and a bundle whose export was
-  reopened on its source. Both are prevented by deleting the bundle (the
-  runbook) and by `reopen` requiring the target's name (M2).
+  third machine that took part in no move (the runbook deletes the bundle).
+  A bundle whose export was reopened is unusable since review r2 (the
+  hand-over, below).
 - **Retire (H3).** `retire` reads the role from the environment or `.env`
   and the installed control jobs from the service manager (the plist or
   unit file, or `launchctl print` / `systemctl --user is-active`); the
   runbook installs the node role first. `--stop` disables the jobs, so a
   login or a reboot between the export and the node install loads none.
 - **Standby before the import (H4).** The install scripts ask `nucleus
-  deploy move live` (exit 0 only when not fenced and the latest move record
-  is an import) and, when it fails or the binary is missing, write the
-  control-only units without enabling them. `import --start` enables them.
+  deploy move live` and, in standby, write the control-only units without
+  enabling them (review r2 replaced "any failure is standby" by three
+  states; see below). `import --start` enables them.
   generations' `restart()` skips a unit that is not enabled (systemd) or
   not loaded (launchd), and `check.sh` reports such a unit as WARN.
 - **Writers outside the writers lock (M1).** The WhatsApp package checks
@@ -974,6 +976,93 @@ A bundle carries the control plane from one machine to another.
   the jobs it stopped), so the noise stays; on the Mac the export disables
   the jobs and on the homelab they are not enabled before the import, so
   it only happens to a job started by hand.
+
+### Review r2: design choices (fail closed)
+
+- **The hand-over (N-H1, H2 and M2 residual).** A reopened export's bundle
+  was still importable: the target cannot know offline that its source
+  reopened. The chosen design needs no step to remember and fails closed
+  when the source cannot be reached. The export draws a random 32-byte
+  token, keeps it only on the source (`memory/moved-out/<id>/hand-over.token`,
+  0600, a machine-local folder that no bundle carries) and puts its SHA-256
+  in the manifest (format 3; earlier bundles are refused). The import needs
+  the token on stdin (`--hand-over-stdin`); the printed command reads it
+  live from the source over ssh (`deploy move hand-over`, which refuses to
+  print to a terminal, so it is not on screen or in scrollback, and which
+  the operator's terminal or a detached process may run, never a Claude or
+  Nucleus session). The source decides once per move, atomically
+  (`decision.json`, created with `O_EXCL`): `hand-over` records `handed` and
+  returns the token (again for a retried import); `reopen` records
+  `reopened` and deletes the token. Consequences: a reopened export's
+  bundle never installs anywhere (no token, and `hand-over` refuses); once
+  the token was handed out, a plain `reopen` is refused (the target may
+  have imported; the rollback is the reverse move), which turns M2's
+  "operator's word" into a recorded fact; `retire` requires `handed`. The
+  escape `reopen --after-hand-over` exists for a target whose import never
+  started; it destroys the token, so a later import fails, and an import
+  that is half way (fenced `in`) needs the token again to resume, so it
+  stays fenced. What it cannot see: an import running at the very moment of
+  an `--after-hand-over` reopen, and a token the operator copied out by
+  hand. Rejected: a key file copied with the bundle (it would survive the
+  reopen on the target), a bundle age limit (does not distinguish a
+  reopened export), and asking `--bundle` on reopen (relies on the operator
+  naming the right copy). A returning import deletes the stale login copy
+  and token of the export that fenced the machine (N-L7).
+- **One live state for every script (N-M1–N-M3, H4 residual).**
+  `nucleus deploy move live` prints a word and exits 0 `live`, 3 `standby`,
+  4 (or any other status, a missing binary included) unknown.
+  Live: the latest move record is an import, or an export that was
+  reopened (a reopen restores the state before it), and nothing fences the
+  machine. Standby: fenced, retired, or no move recorded (a target before
+  its import; a control plane that never moved is installed with
+  `--first-control-plane`). Unknown: a restore or move holds the gate, the
+  fence or a marker cannot be read, the records cannot be parsed.
+  `tools/deploy/control-state.sh` is the one reader, sourced by both
+  install scripts, `tools/systemd/check.sh` and `tools/restart-bots.sh`.
+  Rules: no script stops a control job (the install scripts refuse, before
+  any change, when a control-only job is enabled, running or loaded on a
+  standby machine, and change nothing on an unknown state; with role node
+  they refuse to remove control jobs from a live machine); no script starts
+  a standby job (`restart-bots.sh` restarts a control-only job on a
+  non-live machine only if it is running now, and on the live machine skips
+  a disabled unit as generations' `restart()` does); `check.sh` WARNs a
+  disabled control unit only in standby, FAILs it on the live machine,
+  FAILs an unknown state, and FAILs a control unit enabled on a standby
+  machine (two control planes). The retired Mac has no control units (the
+  node install removed them), so its state does not matter to it.
+- **A retired machine refuses the control plane (N-M4).** `retire` writes
+  `memory/control-plane-elsewhere.json` (move id, peer) before it lifts the
+  fence. `restore_gate::check` refuses the control-plane commands there
+  (`CONTROL_COMMANDS`: the bots, the dashboard, `reminders`, `needs-you`,
+  `tasks`, `work`, `events`, `session-send`, the chores) and
+  `restore_gate::admit_db` refuses `reminders.db`, `tasks.db`,
+  `whatsapp.db` and `work.db` before anything opens them, so the rows fail
+  loudly instead of landing in a database nothing runs; the WhatsApp
+  package treats the marker as a closed gate. Node jobs (`node`,
+  `vault-sync`, `backup`, `generations`), `vault-search`, `approvals`
+  (the ADR-040 hook runs on every tool call of the Mac's sessions) and
+  `deploy move` still run. An unreadable marker still refuses. The import of
+  a move back removes it; it is machine-local (never in a bundle).
+- **An interrupted move (N-L1).** `deploy move abort --txn <txn>` opens the
+  gate of a move whose process is gone: it refuses a gate younger than 2
+  minutes (a move may still wait for the writers lock), takes the writers
+  lock itself (refused while the move holds it), refuses a `move-in` whose
+  fence is still there (run that import again), and for a `move-out`
+  without a fence removes the export's records and token (the bundle can
+  never be imported). `status` names such a gate.
+- **Smaller ones.** The import checks the move sequence again under the
+  writers lock (N-L2). `retire` and `reopen` refuse while an update window
+  or transaction is open (N-L3); `retire --dry-run` shows every refusal
+  (N-L8). `nucleus deploy --root X move …` is exempt like `deploy move …`
+  (N-L5). The macOS Caddy plist is rendered with shell builtins, the token
+  never on a command line, the file created 0600 (N-L9).
+- **Left.** N-L4 (a reverse move into a retired machine after two hops on
+  other machines needs `parent` = the retire's move): fails closed and
+  needs a third machine; documented here. N-L6 / M7 residual (the signer's
+  ACL on `tasks.db-wal`/`-shm`, which SQLite deletes and recreates): fails
+  closed (signing refused) and predates the move; the fix is a different
+  read path for the signer (persistent WAL on `tasks.db`, or a small export
+  the workspace user maintains), not part of the move.
 
 ### The dashboard on the homelab
 
@@ -1119,7 +1208,20 @@ not serve a node daemon in this layout, so nothing opens 7787 towards it.
   L3); the stop list, the installed-job detection, the role reader;
   `Persistent=false` (L11); the open-file scan failing closed (L4). Core:
   the gate's owner checks and the fence (`restore_gate` tests). generations:
-  `restart()` leaving a disabled unit down.
+  `restart()` leaving a disabled unit down. Review r2 (`r2_*` in
+  `move_it.rs`): a reopened export's bundle never imported, the hand-over
+  refused after a reopen and a reopen refused after the hand-over, the
+  `--after-hand-over` override destroying the token (N-H1); the three live
+  states after a reopen, a retire, a closed gate and an unreadable fence
+  (N-M2); a retired machine refusing the control commands and databases
+  until the reverse import (N-M4); `abort` of an interrupted export and
+  import, refused while fresh or while the import's fence remains (N-L1); a
+  concurrent import caught by the sequence check under the lock (N-L2);
+  retire and reopen waiting for an update window, shown by the retire dry
+  run (N-L3, N-L8); the returning import deleting the stale login copy
+  (N-L7). Core: the retired marker (`restore_gate` test), `open()` with a
+  gate held and a fence present. The `nucleus` binary: `deploy --root X
+  move` found as a move (N-L5).
 - `tools/tests/test-deploy-scripts.sh` (fakes for systemctl, loginctl,
   launchctl, curl, sudo, tailscale and nucleus, a copy of the repository and
   a fake home): the systemd installer per role, the switch to role node,
@@ -1133,11 +1235,19 @@ not serve a node daemon in this layout, so nothing opens 7787 towards it.
   record, patching only with `--apply`, the token never in curl's argv;
   `remove-route.sh`; the signer set-up's dry run and minimal `.env`;
   Syncthing's dry run, the feed folder outside `~/Sync`, the key never in
-  curl's argv, and the order "stignore, then share".
+  curl's argv, and the order "stignore, then share". Review r2: the
+  install scripts refusing (and changing nothing) in standby with a
+  running control job and on an unknown state, and refusing role node on a
+  live machine (N-M2); `check.sh` failing a disabled control unit on the
+  live machine, an unknown state, and an enabled control unit in standby
+  (N-M3); `restart-bots.sh` starting no standby bot and skipping a
+  disabled one on the live machine (N-M1); the macOS Caddy plist rendered
+  without the token on a command line (N-L9).
 - Core: the two machine examples load over the base example. Backup: local
   repositories, the password file checks and arguments, the local probe on
-  the root filesystem. Reminders: the two system seeds. WhatsApp: the gate
-  and fence reader and `openGatedDb` (the package's `npm test`).
+  the root filesystem. Reminders: the two system seeds. WhatsApp: the gate,
+  fence and retired-marker reader and `openGatedDb` (the package's
+  `npm test`).
 
 ### Open
 

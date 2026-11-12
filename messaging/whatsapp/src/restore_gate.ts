@@ -10,6 +10,12 @@
 // old machine neither writes the moved databases nor connects (it would have
 // no login state there either: the move takes it along).
 //
+// A machine the control plane left for good (`nucleus deploy move retire`)
+// carries `memory/control-plane-elsewhere.json` (ADR-047 review N-M4). The
+// WhatsApp package is all control plane, so that marker counts as a closed
+// gate here too: a script run on the retired node fails loudly instead of
+// queueing a message nothing would ever send.
+//
 // Every database the package opens under `<root>/memory/` goes through
 // `openGatedDb`, which checks the gate AFTER the file is open (review M1): a
 // process that saw the gate open had the file open before the gate closed,
@@ -23,6 +29,7 @@ import { DatabaseSync } from "node:sqlite";
 
 export const GATE_PATH = "memory/restore-in-progress.json";
 export const FENCE_PATH = "memory/move-fence.json";
+export const ELSEWHERE_PATH = "memory/control-plane-elsewhere.json";
 /** EX_TEMPFAIL, as the Rust writers exit when the gate closes. */
 export const STOPPED_BY_GATE = 75;
 
@@ -47,8 +54,12 @@ export function gateClosed(workspaceRoot: string): string | null {
     `${g.txn ?? "unknown"} since ${g.since ?? "?"}: ${g.reason ?? ""}`.trim(),
   );
   if (gate !== null) return gate;
-  return readMarker(path.join(workspaceRoot, FENCE_PATH), (f) =>
+  const fence = readMarker(path.join(workspaceRoot, FENCE_PATH), (f) =>
     `move-${f.direction ?? "unknown"}-${f.move_id ?? "unknown"} since ${f.since ?? "?"}: ${f.reason ?? ""}`.trim(),
+  );
+  if (fence !== null) return fence;
+  return readMarker(path.join(workspaceRoot, ELSEWHERE_PATH), (e) =>
+    `the control plane runs on ${e.peer ?? "unknown"} since move ${e.move_id ?? "unknown"}; run this there`,
   );
 }
 

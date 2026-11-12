@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gateClosed, GATE_PATH, FENCE_PATH, openGatedDb, rootOfDb } from "./restore_gate.js";
+import { gateClosed, GATE_PATH, FENCE_PATH, ELSEWHERE_PATH, openGatedDb, rootOfDb } from "./restore_gate.js";
 
 test("the gate is open without the file, closed with it, closed when unreadable", () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "wa-gate-"));
@@ -52,5 +52,23 @@ test("a database under memory/ is opened only while the gate is open (review M1)
   assert.match(refused, /move-out-m1/);
   // A database outside a memory/ folder (tests, scratch) is not gated.
   openGatedDb(path.join(ws, "scratch.db")).close();
+  fs.rmSync(ws, { recursive: true, force: true });
+});
+
+test("a retired control plane counts as a closed gate (ADR-047 review N-M4)", () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "wa-gate-"));
+  fs.mkdirSync(path.join(ws, "memory"));
+  fs.writeFileSync(path.join(ws, ELSEWHERE_PATH), JSON.stringify({ move_id: "m1", peer: "homelab", since: "x" }));
+  assert.match(gateClosed(ws) ?? "", /runs on homelab/);
+  let refused = "";
+  assert.throws(() =>
+    openGatedDb(path.join(ws, "memory", "whatsapp.db"), (why) => {
+      refused = why;
+      throw new Error("stopped");
+    }),
+  );
+  assert.match(refused, /runs on homelab/);
+  fs.writeFileSync(path.join(ws, ELSEWHERE_PATH), "{");
+  assert.match(gateClosed(ws) ?? "", /cannot be parsed/);
   fs.rmSync(ws, { recursive: true, force: true });
 });
