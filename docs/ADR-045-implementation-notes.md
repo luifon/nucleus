@@ -308,8 +308,8 @@ its rows must be redacted in place.
 ## Part 2 — the broker
 
 Code: `core/src/broker/`, `core/src/cmd/broker.rs`,
-`core/src/operator_confirmation.rs`,
-`nucleus-dashboard/api/src/handlers/broker.rs`.
+`nucleus-dashboard/api/src/handlers/broker.rs` (the ADR-040 §6 gate is
+`nucleus-dashboard/api/src/handlers/operator_gate.rs`).
 
 ### Process
 
@@ -915,10 +915,9 @@ anything is sent:
    (`curl $NUCLEUS_PUBLIC_URL/broker/api/lock` arrives from the machine's
    own tailnet address), a missing or unreadable forwarded client. So the
    live view is used from the phone or another computer on the tailnet,
-   never from the machine that runs the sessions. The earlier loopback
-   ancestry check (`session_reason`, review M1, M2) is removed: a detached
-   process or any request through the proxy passed it, and on macOS an
-   empty `lsof` answer passed as "another user".
+   never from the machine that runs the sessions. No ancestry check of a
+   loopback caller is made (review M1, M2): a detached process or any
+   request through the proxy would pass one.
 2. **ADR-040 §6** (`OperatorGate`, 401/403 as for approvals).
 
 The unlock route also asks the broker's `status` first and refuses (403

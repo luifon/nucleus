@@ -328,8 +328,9 @@ Other subcommands:
 - `reminders history [--days N] [--channel c] [--reminder id]` — audit
   log of fire attempts (per channel, success/error)
 
-Delivery is once-per-minute via launchd (`reminders-tick.plist`,
-`StartInterval=60`). A reminder due at 16:45:00 fires somewhere in
+Delivery is once-per-minute by the `reminders-tick` job (`tools/jobs.toml`:
+a launchd plist on the Mac, a systemd timer on Linux), on the machine that
+runs the control plane (ADR-047); a node refuses `reminders`. A reminder due at 16:45:00 fires somewhere in
 [16:45:00, 16:45:59]. **Fire-late policy:** if `next_fire_at` is in
 the past (laptop closed, missed minute, whatever) the next tick fires
 it anyway — one delivery, then advance to the next future match.
@@ -567,7 +568,10 @@ JSON-parsed numbers.
   <venue>` outside a chat session; inside the WhatsApp DM session the origin
   comes from the session's task scope). Inspect or stop tasks with
   `tasks list|status|output|cancel`. The result is delivered to the origin
-  automatically; do not message the operator about it yourself.
+  automatically; do not message the operator about it yourself. With
+  `[nodes] enabled` (ADR-047) a task the operator starts may be placed with
+  `--host <node>` or `--requires <key>` (`app:Mail`, `needs:mac`, …); a
+  chat session cannot pass them, and its tasks stay on the control plane.
 - The tasks CLI, `session-send` and the WhatsApp send scripts decide what a
   caller may do from the process tree: the start environment of the
   outermost ancestor that carries `NUCLEUS_SESSION` (`core/src/caller.rs`,
@@ -779,6 +783,15 @@ JSON-parsed numbers.
 - Every `git push` is also checked by git's pre-push hook
   (`tools/hooks/approvals-pre-push.sh`): never push with `--no-verify`, a
   changed `core.hooksPath` or `GIT_*` variables.
+- The ADR-041 delete guard (`delete-guard`, a second global `PreToolUse`
+  hook) refuses a Bash command that deletes or overwrites and returns the
+  exact list of what it would remove with a token. Check the list, then
+  send the same command again with `# delete-guard: <token>` at its end;
+  a changed list or command needs a new token. A command it cannot read
+  (a variable in a delete operand, `eval` of built text, inline code that
+  deletes) is refused: rewrite it in a plain form, or move the files to
+  the Trash. Large, outside or top-level deletes become an approval
+  request as above.
 - `memory/approvals.db` is written only through `nucleus_core::approvals`;
   its rows carry a MAC under a key outside the workspace. ADR-040 and
   ADR-043 share one authorization epoch (`memory/authorization-epoch.json`,

@@ -562,10 +562,13 @@ max_runtime_hours = 12
 # chain_max_generations = 4
 # writer_stop_timeout = "60s"
 
-# ADR-047 multi-machine nodes (stage 2). Off by default: every task runs on
-# this machine and `nucleus node serve` refuses to start. Machine names,
-# tailnet addresses and keys identify your setup and stay in nucleus.toml
-# (untracked); the values below are placeholders.
+# ADR-047 multi-machine nodes. Off by default: every task runs on this
+# machine and `nucleus node serve` refuses to start. The two-machine layout
+# (control plane on the homelab, the Mac as a node) sets this table and the
+# others that differ per machine from tools/deploy/nucleus.homelab.toml.example
+# and tools/deploy/nucleus.mac.toml.example. Machine names, tailnet addresses
+# and keys identify your setup and stay in nucleus.toml (untracked); the
+# values below are placeholders.
 [nodes]
 enabled = false
 # This machine's node name (tasks record it as `host`; pins name it).
@@ -681,7 +684,8 @@ fail_if_unavailable = true
 # Nucleus sessions; must stay false: true (a blocked command may run outside
 # the sandbox) is refused.
 allow_unsandboxed_commands = false
-# The operator's interactive sessions (trial week: the retry stays).
+# The operator's interactive sessions (during the first week of ADR-041 §3
+# the retry outside the sandbox stays allowed).
 interactive_allow_unsandboxed_commands = true
 # The interactive and code profiles (defaults shown; Linux uses
 # ~/.cache/sccache for sccache). CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR,

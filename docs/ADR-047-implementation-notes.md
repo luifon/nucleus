@@ -1098,14 +1098,15 @@ A bundle carries the control plane from one machine to another.
   stale databases. The "failed half-way and could not be undone" error
   names `abort --txn move-out-<id>`, then `reopen`.
 - **A retired machine refuses everything not decided for it (M-D).** The
-  lists are inverted: `restore_gate::NODE_COMMANDS` (`node`, `vault-sync`,
-  `backup`, `vault-search`, `session-search`, `secrets`, `deploy`,
-  `approvals`, `delete-guard`, plus the always-exempt commands) and
-  `restore_gate::NODE_DBS` (the commands are `NODE_JOB_COMMANDS`, generated
-  from jobs.toml (r4 M3, below), plus `NODE_TOOL_COMMANDS`; the per-machine `vault_sync.db`,
-  `vault_index.db`, `backup_offsite.db`, and `approvals.db` for the hook,
-  `chore_state.db` for vault sync's watermark, `session_index.db` for the
-  index of this machine's transcripts). Every other command and every other
+  lists are inverted. The commands a retired machine runs are
+  `restore_gate::NODE_JOB_COMMANDS` (generated from jobs.toml, r4 M3 below:
+  `backup`, `generations`, `node`, `vault-sync`), `NODE_TOOL_COMMANDS`
+  (`vault-search`, `session-search`, `secrets`, `deploy`, `approvals`,
+  `delete-guard`) and the always-exempt commands. The databases it opens
+  are `restore_gate::NODE_DBS`: the per-machine `vault_sync.db`,
+  `vault_index.db`, `backup_offsite.db`, `machine_state.db` and
+  `session_index.db`, `approvals.db` for the hook and `chore_state.db` for
+  the chores' state. Every other command and every other
   database under `memory/` is refused there, so `skills suggest`, `usage`,
   `agents`, `engineers`, `broker`, `actions` and their databases fail
   loudly too, and a new command or database is refused until it is added.
