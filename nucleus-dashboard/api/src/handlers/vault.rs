@@ -15,6 +15,10 @@
 //! as a search hit. `/file` and `/recent` take and return vault-relative
 //! paths only.
 //!
+//! `/conflicts` lists the ADR-047 sync conflicts the resolver left open
+//! (read-only from `memory/vault_sync.db`, which only the resolver writes);
+//! it is the page the "what needs you" line `/vault?conflict=N` opens.
+//!
 //! ADR-047 vault sync: the routes that read the vault (`/recent`, `/file`,
 //! `/buckets`, `/search`) pass the sync gate's read guard first. While this
 //! machine syncs they answer 503 (no vault work until synced); when it works
@@ -295,6 +299,7 @@ pub fn router(state: Arc<VaultState>) -> Router {
         .merge(reads)
         .route("/check/latest", get(check_latest))
         .route("/check/runs", get(check_runs))
+        .route("/conflicts", get(list_conflicts))
         .with_state(state)
 }
 
@@ -437,6 +442,64 @@ async fn check_runs(State(s): State<Arc<VaultState>>, Query(q): Query<RunsQ>) ->
         .map_err(|e| VaultError::Io(format!("{e:#}")))?;
     pool.close().await;
     Ok(no_store(Json(runs).into_response()))
+}
+
+// ─── sync conflicts (ADR-047 §5) ─────────────────────────────────────────────
+
+/// An open sync conflict. A conflict whose note the exclusion rules hide
+/// now keeps its number, with no paths and a fixed reason, so the page can
+/// still say the item exists.
+#[derive(Serialize, ts_rs::TS, Debug, PartialEq)]
+#[ts(export)]
+struct VaultConflict {
+    #[ts(type = "number")]
+    id: i64,
+    /// The note (vault-relative); `null` when it is excluded.
+    note_path: Option<String>,
+    /// The conflict copy next to it; `null` when the note is excluded.
+    conflict_path: Option<String>,
+    /// The device that wrote the copy, from its file name.
+    device: String,
+    /// Why the resolver could not merge it (code-written).
+    reason: String,
+    detected_at: String,
+}
+
+/// The reason shown for a conflict on an excluded note.
+const HIDDEN_CONFLICT_REASON: &str = "the note is excluded from the dashboard; `nucleus vault-sync conflicts` shows it";
+
+/// The open conflicts, oldest first; empty before the first sync pass.
+async fn list_conflicts(State(s): State<Arc<VaultState>>) -> Result<Response, VaultError> {
+    use nucleus_core::vault::sync::conflict;
+    let ex = s.rules()?;
+    let db = s.workspace_root.join(conflict::DB_PATH);
+    if !db.exists() {
+        return Ok(no_store(Json(Vec::<VaultConflict>::new()).into_response()));
+    }
+    let pool = nucleus_core::db::open_read_only(&db)
+        .await
+        .map_err(|e| VaultError::Io(format!("opening vault_sync.db: {e:#}")))?;
+    let rows = conflict::list_open(&pool).await;
+    pool.close().await;
+    let rows = rows.map_err(|e| VaultError::Io(format!("{e:#}")))?;
+    let root = s.root.clone();
+    let out = blocking(move || {
+        rows.into_iter()
+            .map(|c| {
+                let shown = access::may_show(&root, &ex, &c.note_path) && !ex.path_excluded(&c.conflict_path);
+                VaultConflict {
+                    id: c.id,
+                    note_path: shown.then_some(c.note_path),
+                    conflict_path: shown.then_some(c.conflict_path),
+                    device: c.device,
+                    reason: if shown { c.reason } else { HIDDEN_CONFLICT_REASON.to_string() },
+                    detected_at: c.detected_at,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    Ok(no_store(Json(out).into_response()))
 }
 
 // ─── buckets ────────────────────────────────────────────────────────────────
@@ -1033,5 +1096,45 @@ mod tests {
         // An unreadable config fails closed.
         write(&ws, "nucleus.toml", "[vault_search\n");
         assert_eq!(get_raw(&app, "/file?path=3-Projects/Alpha/index.md").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The open sync conflicts, with an excluded note's paths left out.
+    #[tokio::test]
+    async fn conflicts_lists_the_open_rows_and_hides_excluded_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _root, ws) = app(tmp.path());
+        let (status, body) = get_json(&app, "/conflicts").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!([]));
+
+        let pool = nucleus_core::vault::sync::conflict::open(&ws).await.unwrap();
+        for (copy, note) in [
+            ("3-Projects/Alpha/index.sync-conflict-20261101-101010-ABCDEFG.md", "3-Projects/Alpha/index.md"),
+            ("6-Slipbox/keys.sync-conflict-20261101-101010-ABCDEFG.md", "6-Slipbox/keys.md"),
+        ] {
+            sqlx::query(
+                "INSERT INTO conflicts (conflict_path, note_path, device, stamp, reason, state, detected_at)
+                 VALUES (?1, ?2, 'ABCDEFG', '20261101-101010', 'both copies were edited', 'open', '2026-11-01T10:10:10Z')",
+            )
+            .bind(copy)
+            .bind(note)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let (status, body) = get_json(&app, "/conflicts").await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = body.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{body}");
+        assert_eq!(rows[0]["id"], 1);
+        assert_eq!(rows[0]["note_path"], "3-Projects/Alpha/index.md");
+        assert_eq!(rows[0]["reason"], "both copies were edited");
+        // keys.md holds a credential: number kept, paths and reason hidden.
+        assert_eq!(rows[1]["id"], 2);
+        assert!(rows[1]["note_path"].is_null() && rows[1]["conflict_path"].is_null(), "{body}");
+        assert_eq!(rows[1]["reason"], HIDDEN_CONFLICT_REASON);
+        assert!(!body.to_string().contains("keys"), "{body}");
     }
 }

@@ -99,8 +99,9 @@ clears it at once.
    (`name()`, `pending() -> Vec<Entry>`); return an empty list when the
    store does not exist.
 2. Report the `Pending` variant of its kind (for job applications,
-   `Pending::JobApplication { id }`, whose route `/jobs?application=N`
-   names a page that does not exist yet), with a source's own text through
+   `Pending::JobApplication { id }`, whose route is
+   `/needs-you?application=N`: the dashboard has no page for job
+   applications, so the line links to its own mark on this view), with a source's own text through
    `Entry::with_source_text` where the kind shows one.
 3. Replace the matching `NotBuilt { name: … }` entry in
    `needs_you::core_sources` (or, for a store owned by another crate, add
@@ -114,7 +115,16 @@ The routes of the built kinds: `/approvals?request=N`, `/logins?wait=N`
 (a locked broker) or `/logins` (an operator step), `/skills?suggestion=N`,
 `/agents?knowledge=N`,
 `/agents?review=N`, `/agents?auto_edit=N`, `/reminders?reminder=N`,
-`/vault?conflict=N`, `/needs-you?backup=N`, `/work?item=N`.
+`/vault?conflict=N`, `/needs-you?backup=N`, `/work?item=N`, and for job
+applications `/needs-you?application=N`.
+
+Each page reads its parameter (`web/src/lib/focus.ts`): it scrolls to the
+named item and marks it, or says that the item is not in its list (for
+example, it was resolved after the "what needs you" list was read).
+`/vault?conflict=N` opens the vault page's conflicts tab, which lists the
+open rows of `vault_sync.db` (`GET /vault/api/conflicts`; a conflict on an
+excluded note keeps its number and shows no paths). `/needs-you?backup=N`
+and `/needs-you?application=N` mark the line on this view.
 
 ## Dashboard
 

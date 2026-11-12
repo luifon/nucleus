@@ -1,9 +1,10 @@
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { RefreshCw, ArrowRight, AlertTriangle } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import { usePolling } from "@/lib/hooks";
 import { getNeedsYou, type NeedsYouLine, type NeedsYouList } from "@/lib/api";
 import { groupByKind, safeRoute, waitingCount } from "@/lib/needsYou";
+import { FOCUS_RING, focusId, needsYouFocus, rowFocus, useScrollIntoView } from "@/lib/focus";
 
 // ADR-046 — everything that waits on the operator, built by code from each
 // source's store. Every line and recommendation is code-written; a
@@ -31,6 +32,15 @@ export function NeedsYouView({
   const list = { data, error, loading, refetch: onRefresh };
   const groups = groupByKind(list.data?.lines ?? []);
   const count = waitingCount(list.data);
+  // `?backup=N` / `?application=N`: the kinds whose item has no page of
+  // its own link to their line here (ADR-046).
+  const [params] = useSearchParams();
+  const linked = needsYouFocus(params);
+  const focus = linked
+    ? rowFocus(linked.param, list.data ? list.data.lines.filter((l) => l.kind === linked.kind).map((l) => l.number) : null)
+    : null;
+  const marked = linked && focus?.found ? focusId(linked.kind, focus.id) : null;
+  useScrollIntoView(marked);
 
   return (
     <PageShell
@@ -62,6 +72,12 @@ export function NeedsYouView({
         </div>
       ))}
 
+      {linked && focus?.loaded && !focus.found && (
+        <div className="mb-3 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-2 text-xs text-[var(--color-nucleus-faint)]">
+          {linked.kind === "backup" ? "off-site backup" : "job application"} #{focus.id} is not in the list (it no longer waits on you)
+        </div>
+      )}
+
       {list.loading && !list.data ? (
         <div className="text-sm text-[var(--color-nucleus-faint)]">loading…</div>
       ) : count === 0 && !list.error ? (
@@ -75,7 +91,7 @@ export function NeedsYouView({
               </h2>
               <ul className="space-y-1.5">
                 {g.lines.map((l) => (
-                  <NeedsYouRow key={`${l.kind}:${l.number}`} line={l} />
+                  <NeedsYouRow key={`${l.kind}:${l.number}`} line={l} marked={marked === focusId(l.kind, l.number)} />
                 ))}
               </ul>
             </section>
@@ -86,9 +102,12 @@ export function NeedsYouView({
   );
 }
 
-function NeedsYouRow({ line }: { line: NeedsYouLine }) {
+function NeedsYouRow({ line, marked }: { line: NeedsYouLine; marked: boolean }) {
   return (
-    <li className="rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-2">
+    <li
+      id={focusId(line.kind, line.number)}
+      className={`rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-2${marked ? ` ${FOCUS_RING}` : ""}`}
+    >
       <Link
         to={safeRoute(line.route)}
         className="group flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm hover:text-[var(--color-nucleus-accent)]"

@@ -363,11 +363,13 @@ impl Pending {
                 };
                 w(reminder, state, recommendation, format!("/reminders?reminder={reminder}"))
             }
+            // The dashboard has no page for job applications: the line
+            // links to its own mark on the "what needs you" page.
             Pending::JobApplication { id } => w(
                 id,
                 "needs action".into(),
                 format!("act on application #{id}"),
-                format!("/jobs?application={id}"),
+                format!("/needs-you?application={id}"),
             ),
         }
     }

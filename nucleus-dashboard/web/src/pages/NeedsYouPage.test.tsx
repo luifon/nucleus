@@ -32,15 +32,16 @@ const FIXTURE: NeedsYouList = {
     line("knowledge_suggestion", 6, "/agents?knowledge=6"),
     line("agent_review", 7, "/agents?review=7"),
     line("failed_fire", 21, "/reminders?reminder=21"),
-    line("job_application", 8, "/jobs?application=8"),
+    line("job_application", 8, "/needs-you?application=8"),
+    line("backup", 4, "/needs-you?backup=4"),
     line("work_item", 10, "https://evil.example/x"),
   ],
   unreadable: [],
 };
 
-function render(data: NeedsYouList | null, opts: { error?: string; loading?: boolean } = {}): string {
+function render(data: NeedsYouList | null, opts: { error?: string; loading?: boolean; url?: string } = {}): string {
   return renderToStaticMarkup(
-    <MemoryRouter initialEntries={["/needs-you"]}>
+    <MemoryRouter initialEntries={[opts.url ?? "/needs-you"]}>
       <NeedsYouView data={data} error={opts.error ?? null} loading={opts.loading ?? false} onRefresh={() => {}} />
     </MemoryRouter>,
   );
@@ -68,8 +69,9 @@ describe("NeedsYouView", () => {
       "/skills?suggestion=5",
       "/agents?knowledge=6",
       "/agents?review=7",
+      "/needs-you?backup=4",
       "/reminders?reminder=21",
-      "/jobs?application=8",
+      "/needs-you?application=8",
     ]);
     for (const h of ["approval requests", "login steps", "work items <span class=\"opacity-70\">(2)</span>", "questions from sessions", "failed reminder fires"]) {
       expect(html).toContain(h);
@@ -91,5 +93,27 @@ describe("NeedsYouView", () => {
     expect(html).toContain("could not read work items");
     expect(html).toContain("Nothing waits on you.");
     expect(render(null, { loading: true })).toContain("loading…");
+  });
+
+  test("?application=N and ?backup=N mark their line, or say it is not in the list", () => {
+    const ring = (html: string, id: string) =>
+      new RegExp(`<li id="${id}" class="[^"]*ring-1 ring-\\[var\\(--color-nucleus-accent\\)\\]`).test(html);
+    const app = render(FIXTURE, { url: "/needs-you?application=8" });
+    expect(ring(app, "focus-job_application-8")).toBe(true);
+    expect(ring(app, "focus-backup-4")).toBe(false);
+    expect(app).not.toContain("is not in the list");
+
+    const backup = render(FIXTURE, { url: "/needs-you?backup=%234" });
+    expect(ring(backup, "focus-backup-4")).toBe(true);
+    expect(ring(backup, "focus-job_application-8")).toBe(false);
+
+    // Same number, other kind: the job application #4 does not exist.
+    const missing = render(FIXTURE, { url: "/needs-you?application=4" });
+    expect(missing).toContain("job application #4 is not in the list");
+    expect(missing.match(/ring-1/g)).toBeNull();
+    expect(render(FIXTURE, { url: "/needs-you?backup=99" })).toContain("off-site backup #99 is not in the list");
+
+    // While the list loads nothing is claimed missing.
+    expect(render(null, { loading: true, url: "/needs-you?application=8" })).not.toContain("is not in the list");
   });
 });
