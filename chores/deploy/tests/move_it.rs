@@ -332,7 +332,9 @@ fn a_target_with_its_own_state_is_refused_or_set_aside() {
 
     let (_, aside) = import(&dst, &bundle, true);
     let aside = aside.unwrap();
-    assert!(aside.starts_with(dst.join(moving::MOVED_ASIDE)));
+    // The import works on the canonical root (on macOS the temporary
+    // directory is under /var, a link to /private/var).
+    assert!(aside.starts_with(dst.canonicalize().unwrap().join(moving::MOVED_ASIDE)), "{}", aside.display());
     let kept = Connection::open(aside.join("memory/reminders.db")).unwrap();
     let body: String = kept.query_row("SELECT body FROM reminders", [], |r| r.get(0)).unwrap();
     assert_eq!(body, "homelab test");

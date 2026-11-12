@@ -324,17 +324,32 @@ mod tests {
         std::fs::write(t.path().join("units/nucleus-discord.service"), "").unwrap();
         assert_eq!(sd.installed(&jobs).unwrap(), vec!["discord".to_string()]);
 
+        // A launchctl that knows only a loaded `dev.nucleus.discord` and
+        // records each call (`/bin/false` does not exist on macOS).
+        let fake_lc = t.path().join("launchctl");
+        let calls = t.path().join("launchctl.calls");
+        std::fs::write(
+            &fake_lc,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1 $2\" = \"print gui/501/dev.nucleus.discord\" ] && exit 0\nexit 113\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_lc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let ld = Launchd {
-            launchctl: "/bin/false".into(),
+            launchctl: fake_lc,
             domain: "gui/501".into(),
             prefix: "dev.nucleus".into(),
             agents_dir: t.path().join("agents"),
             tmux: "tmux".into(),
         };
         std::fs::create_dir_all(t.path().join("agents")).unwrap();
-        assert!(ld.installed(&jobs).unwrap().is_empty());
+        assert_eq!(ld.installed(&jobs).unwrap(), vec!["discord".to_string()], "loaded without a plist");
+        let printed = std::fs::read_to_string(&calls).unwrap();
+        assert!(printed.lines().any(|l| l == "print gui/501/dev.nucleus.reminders-tick"), "{printed}");
         std::fs::write(t.path().join("agents/dev.nucleus.reminders-tick.plist"), "").unwrap();
-        assert_eq!(ld.installed(&jobs).unwrap(), vec!["reminders-tick".to_string()]);
+        assert_eq!(ld.installed(&jobs).unwrap(), vec!["discord".to_string(), "reminders-tick".to_string()]);
     }
 
     #[test]

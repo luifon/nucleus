@@ -390,9 +390,17 @@ fn a_failing_build_alerts_at_once_and_is_rolled_back_at_the_end_binary_only() {
     r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
     r.install(&rec, &r.build("bad", &[("memory/a.db", &[1])], FAIL));
     r.db("a.db").execute("INSERT INTO items (v) VALUES ('written during the window')", []).unwrap();
-    let started = Instant::now();
+    // The window runs from the install of "bad"; under load the install can
+    // take most of its 3 s, so the time is checked against the window's own
+    // end, not against the start of `supervise`.
+    let ends_at = r.window().ends_at;
     r.supervise(&rec);
-    assert!(started.elapsed() >= Duration::from_secs(2), "no rollback before the end of the window");
+    assert!(chrono::Utc::now().timestamp() >= ends_at, "no rollback before the end of the window");
+    let deciding = r.window().last_round.expect("the round that decided the rollback");
+    assert!(deciding.started_at >= ends_at, "the rollback is decided by a round at the end of the window");
+    let rolled_back_at = store::load_record(&r.layout(), 2).unwrap().rolled_back_at.expect("generation 2 rolled back");
+    let rolled_back_at = chrono::DateTime::parse_from_rfc3339(&rolled_back_at).unwrap().timestamp();
+    assert!(rolled_back_at >= ends_at, "rolled back at {rolled_back_at}, the window ends at {ends_at}");
     assert_eq!(rec.alert_keys(), vec!["failed", "rolled-back"], "one alert at once, one at the rollback");
     assert!(rec.alert_text("failed").contains("self-test: config broken"));
     assert!(rec.alert_text("rolled-back").contains("no data was lost"));
