@@ -621,7 +621,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             let m = units::Manifest::load(root)?;
             let control: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
             let checks = moving::RetireChecks {
-                role: services::machine_role(root),
+                role: nucleus_core::config::machine_role(root),
                 installed_control_jobs: services::for_this_machine(&m).installed(&control)?,
             };
             if dry_run {

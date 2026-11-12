@@ -1218,3 +1218,24 @@ async fn the_report_turns_a_failed_status_into_an_item_and_one_alert() {
     assert_eq!(report(&ws, &loc, &cfg, &alerts, now + chrono::Duration::days(1)).await.unwrap(), 1);
     assert!(nucleus_core::backup_offsite::open_items(&ws).await.unwrap().is_empty());
 }
+
+#[test]
+fn a_node_refuses_the_off_site_job_and_skips_its_status_report() {
+    // ADR-047: a nucleus.toml copied from the control plane to a node keeps
+    // `offsite_status`; the node must neither run the job nor report it.
+    let cfg = nucleus_core::config::BackupConfig {
+        offsite_status: Some("ssh:/var/lib/nucleus-backup-offsite/status.json".into()),
+        ..Default::default()
+    };
+    let e = refuse_on_node(Some("node"), "the off-site job").unwrap_err();
+    assert!(format!("{e:#}").contains("only on the control plane"), "{e:#}");
+    assert!(refuse_on_node(Some(" node "), "the off-site status report").is_err());
+    assert_eq!(scheduled_report_setting(&cfg, Some("node")), None);
+
+    refuse_on_node(Some("control"), "the off-site job").unwrap();
+    refuse_on_node(None, "the off-site job").unwrap();
+    assert_eq!(scheduled_report_setting(&cfg, Some("control")), cfg.offsite_status.as_deref());
+    assert_eq!(scheduled_report_setting(&cfg, None), cfg.offsite_status.as_deref());
+    let unset = nucleus_core::config::BackupConfig::default();
+    assert_eq!(scheduled_report_setting(&unset, None), None);
+}

@@ -246,22 +246,6 @@ pub fn for_this_machine(m: &Manifest) -> Box<dyn ServiceControl> {
     }
 }
 
-/// `NUCLEUS_MACHINE_ROLE` from the environment, else from `<root>/.env`.
-pub fn machine_role(root: &Path) -> Option<String> {
-    if let Ok(r) = std::env::var("NUCLEUS_MACHINE_ROLE") {
-        if !r.trim().is_empty() {
-            return Some(r.trim().to_string());
-        }
-    }
-    let text = std::fs::read_to_string(root.join(".env")).ok()?;
-    text.lines().rev().find_map(|l| {
-        let l = l.trim().strip_prefix("export ").unwrap_or(l.trim());
-        let v = l.strip_prefix("NUCLEUS_MACHINE_ROLE=")?;
-        let v = v.trim().trim_matches('"').trim_matches('\'');
-        (!v.is_empty()).then(|| v.to_string())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,14 +334,5 @@ mod tests {
         assert!(printed.lines().any(|l| l == "print gui/501/dev.nucleus.reminders-tick"), "{printed}");
         std::fs::write(t.path().join("agents/dev.nucleus.reminders-tick.plist"), "").unwrap();
         assert_eq!(ld.installed(&jobs).unwrap(), vec!["discord".to_string(), "reminders-tick".to_string()]);
-    }
-
-    #[test]
-    fn the_machine_role_comes_from_the_environment_or_dot_env() {
-        let t = tempfile::tempdir().unwrap();
-        std::fs::write(t.path().join(".env"), "A=1\nNUCLEUS_MACHINE_ROLE=\"node\"\n").unwrap();
-        if std::env::var("NUCLEUS_MACHINE_ROLE").is_err() {
-            assert_eq!(machine_role(t.path()).as_deref(), Some("node"));
-        }
     }
 }

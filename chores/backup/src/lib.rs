@@ -140,11 +140,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     // The homelab job reads only its own protected configuration, never the
     // workspace's settings.
     if let Cmd::Offsite { cmd: OffsiteCmd::Run { config } } = &cli.cmd {
+        // It runs as the consumer user outside the workspace, so only the
+        // process environment can say that this machine is a node.
+        offsite::refuse_on_node(std::env::var("NUCLEUS_MACHINE_ROLE").ok().as_deref(), "the off-site job")?;
         return offsite::run_job(config).await;
     }
     let settings = Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let cfg = settings.backup.clone();
+    let role = nucleus_core::config::machine_role(&ws);
 
     if let Cmd::Status = cli.cmd {
         return print_status(&ws).await;
@@ -154,6 +158,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         let loc = offsite::status_location(setting, cfg.repository.as_deref())?;
         return match cmd {
             OffsiteCmd::Report => {
+                offsite::refuse_on_node(role.as_deref(), "the off-site status report")?;
                 let alerts = Alerts::from_config(&cfg);
                 let n = offsite::report(&ws, &loc, &cfg, &alerts, Utc::now()).await?;
                 for i in nucleus_core::backup_offsite::open_items(&ws).await? {
@@ -179,8 +184,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 
     if let Cmd::Run { scheduled: true, .. } = cli.cmd {
         // The off-site report runs on every wake, whatever this machine's
-        // own backup does; its failure never stops the backup.
-        if let Some(setting) = cfg.offsite_status.as_deref() {
+        // own backup does; its failure never stops the backup. Only the
+        // control plane reports it (ADR-047).
+        if let Some(setting) = offsite::scheduled_report_setting(&cfg, role.as_deref()) {
             let alerts = Alerts::from_config(&cfg);
             let res = async {
                 let loc = offsite::status_location(setting, cfg.repository.as_deref())?;

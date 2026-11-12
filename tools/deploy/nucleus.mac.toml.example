@@ -85,8 +85,8 @@ paths = [
   "~/.config/commit-guard", "~/.config/git/hooks",
   "~/Library/LaunchAgents/{launchd_prefix}.*.plist",
 ]
-# The off-site status file is on the homelab.
-offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
+# No offsite_status here: only the control plane (the homelab) runs the
+# off-site copy and reports its status. A node refuses both (ADR-047).
 # A node cannot reach the WhatsApp queue (it moved to the homelab): the
 # backup's alerts go to the phone through ntfy (NUCLEUS_NTFY_* in .env).
 alert_channels = ["ntfy"]

@@ -40,6 +40,11 @@ queue. The split follows `broker::alert`:
    reads the file over SSH on the host of `NUCLEUS_BACKUP_REPOSITORY` (the
    connection the HDD guard already uses); an absolute path reads it
    locally (on the homelab, which runs the control plane under ADR-047).
+   Only the control plane reports: on a machine whose
+   `NUCLEUS_MACHINE_ROLE` is `node`, `backup offsite report` and
+   `backup offsite run` are refused and the scheduled job ignores
+   `offsite_status` with a warning, so a configuration copied from the
+   control plane does not send each alert twice.
 
 ## The job, step by step
 
@@ -236,10 +241,10 @@ list (`web/src/lib/needsYou.ts`) has the new `backup` kind; the generated
    service and timer (header of the service template).
 4. On the homelab (the control plane), set `[backup] offsite_status =
    "/var/lib/nucleus-backup-offsite/status.json"`
-   (`tools/deploy/nucleus.homelab.toml.example`). A machine whose backup
-   goes to the homelab over SFTP reads it with the `ssh:` form;
-   `tools/deploy/nucleus.mac.toml.example` sets it for the Mac, whose
-   alerts go through ntfy.
+   (`tools/deploy/nucleus.homelab.toml.example`). The Mac, a node in
+   the final layout, does not set it
+   (`tools/deploy/nucleus.mac.toml.example`). The `ssh:` form is for a
+   single-machine install whose control plane is not the homelab.
 5. Run once by hand: `systemctl start nucleus-backup-offsite.service`, then
    `nucleus backup offsite status` and `nucleus backup offsite report` on the
    workspace side.

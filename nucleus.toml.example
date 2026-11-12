@@ -249,7 +249,8 @@ alert_channels = ["whatsapp-dm"]     # and/or "ntfy"; a retired node (ADR-047) s
 # Off-site copy (ADR-039 amendment). The upload itself is configured on the
 # homelab in a root-owned file (tools/systemd/backup-offsite.toml.example);
 # here only where its status file is read from. "ssh:/path" reads it on the
-# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report.
+# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report. Set it only
+# on the control plane: a node (NUCLEUS_MACHINE_ROLE=node) ignores it.
 # offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
 offsite_overdue_hours = 30
 
