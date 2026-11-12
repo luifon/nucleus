@@ -6,7 +6,10 @@
 //!   `nucleus broker login` tells that session, which tells the operator in
 //!   its chat ([`session_text`]); when the step has not ended after
 //!   `[approvals] chat_whatsapp_after_minutes` (10 by default), the operator
-//!   also gets a WhatsApp notice;
+//!   also gets a WhatsApp notice. The wait is at most the step's lifetime
+//!   minus 2 minutes ([`chat_wait_minutes`], review M3), so a larger setting
+//!   (it is shared with approvals) still reaches WhatsApp while the step
+//!   lives;
 //! - a login from background work (bots, reminder fires, tasks, pipeline
 //!   steps; the **background** route): the WhatsApp notice goes out at once.
 //!
@@ -18,12 +21,20 @@
 //! ([`super::service::STEP_LIFETIME`]) has passed, so a dead step never
 //! reaches WhatsApp late.
 //!
+//! **Recording fails closed to the notice** ([`announce`], review M4): when
+//! the step cannot be recorded (the store is locked, unreadable or missing),
+//! the WhatsApp notice is queued at once, whatever the route; when even that
+//! fails, a background login is ended, since nobody would learn of it.
+//!
 //! One row per step in `operator_steps` of `memory/broker_waits.db`
 //! (schema of [`super::alert`]). Notices are code-owned texts queued to the
 //! operator's DM through `outbound_queue` (target policy, secret filter),
 //! deduplicated on the step id. The only variable parts are the minutes and
 //! the logins-page link (`NUCLEUS_PUBLIC_URL/logins?step=<id>`; the step id
-//! is random and grants nothing). The reference (which site) is never sent.
+//! is random and grants nothing). The URL comes from the workspace's `.env`
+//! file ([`crate::config::public_url_of`]), never from the environment of
+//! the `nucleus broker login` process, which the calling session sets
+//! (review H2). The reference (which site) is never sent.
 //! Every step is also listed in "what needs you" (ADR-046).
 
 use crate::approvals::Route;
@@ -48,6 +59,14 @@ fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// The minutes a chat step waits before its WhatsApp notice: the setting,
+/// at least 1 and at most the step's lifetime minus 2 minutes, so the notice
+/// goes out while the step can still be finished (review M3).
+pub fn chat_wait_minutes(configured: u32) -> u32 {
+    let lifetime = (super::service::STEP_LIFETIME.as_secs() / 60) as u32;
+    configured.max(1).min(lifetime.saturating_sub(2).max(1))
+}
+
 fn route_name(r: Route) -> &'static str {
     match r {
         Route::Chat => "chat",
@@ -68,7 +87,7 @@ pub fn notice_text(route: Route, chat_after_minutes: u32, public_url: Option<&st
     let lifetime = (super::service::STEP_LIFETIME.as_secs() / 60).to_string();
     let text = match route {
         Route::Background => NOTICE_BACKGROUND.replace("{lifetime}", &lifetime),
-        Route::Chat => NOTICE_CHAT_WAITING.replace("{minutes}", &chat_after_minutes.to_string()),
+        Route::Chat => NOTICE_CHAT_WAITING.replace("{minutes}", &chat_wait_minutes(chat_after_minutes).to_string()),
     };
     let link = step_link(public_url, step);
     if link.is_empty() { text } else { format!("{text}\n{link}") }
@@ -79,6 +98,7 @@ pub fn session_text(route: Route, reference: &str, chat_after_minutes: u32, publ
     let link = step_link(public_url, step);
     let link = if link.is_empty() { String::new() } else { format!(" ({link})") };
     let lifetime = super::service::STEP_LIFETIME.as_secs() / 60;
+    let chat_after_minutes = chat_wait_minutes(chat_after_minutes);
     match route {
         Route::Chat => format!(
             "the login for {reference} waits for the operator at a second step (a code, a CAPTCHA or an approval). \
@@ -109,7 +129,7 @@ pub async fn open_step(
 ) -> Result<Option<i64>> {
     let due = match route {
         Route::Background => now,
-        Route::Chat => now + ChronoDuration::minutes(chat_after_minutes.max(1) as i64),
+        Route::Chat => now + ChronoDuration::minutes(chat_wait_minutes(chat_after_minutes) as i64),
     };
     sqlx::query(
         "INSERT INTO operator_steps (step, route, opened_at, notice_due_at) VALUES (?1, ?2, ?3, ?4)
@@ -213,6 +233,41 @@ pub async fn begin(
     r
 }
 
+/// How a new step was announced ([`announce`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Announced {
+    /// Recorded; the notice went out now (`Some`, background) or is left to
+    /// the tick.
+    Recorded(Option<i64>),
+    /// Not recorded (the error); the notice was queued at once instead.
+    FellBack { notice: i64, error: String },
+}
+
+/// Record a new step and queue its notice as its route says; when the step
+/// cannot be recorded, queue the WhatsApp notice at once (review M4). The
+/// link comes from the workspace's `.env` (review H2). An error means the
+/// operator could not be told at all.
+pub async fn announce(workspace_root: &Path, step: &str, route: Route, chat_after_minutes: u32) -> Result<Announced> {
+    let public_url = crate::config::public_url_of(workspace_root);
+    let error = match begin(workspace_root, step, route, chat_after_minutes, public_url.as_deref()).await {
+        Ok(q) => return Ok(Announced::Recorded(q)),
+        Err(e) => format!("{e:#}"),
+    };
+    let body = notice_text(Route::Background, chat_after_minutes, public_url.as_deref(), step);
+    let wa = crate::whatsapp_queue::open(workspace_root).await.map_err(|e| anyhow::anyhow!("{error}; the notice could not be queued either: {e:#}"))?;
+    let q = crate::whatsapp_queue::enqueue_text_once(
+        &wa,
+        crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
+        &body,
+        SOURCE,
+        &format!("broker-step:{step}"),
+    )
+    .await;
+    wa.close().await;
+    let notice = q.map_err(|e| anyhow::anyhow!("{error}; the notice could not be queued either: {e:#}"))?;
+    Ok(Announced::FellBack { notice, error })
+}
+
 /// [`end_step`] on the workspace's store (`nucleus broker login`).
 pub async fn finish(workspace_root: &Path, step: &str, reason: &str) -> Result<bool> {
     let pool = super::alert::open(workspace_root).await?;
@@ -312,6 +367,91 @@ mod tests {
         crate::whatsapp_queue::open(tmp.path()).await.unwrap().close().await;
         assert_eq!(tick(tmp.path(), 10, None).await.unwrap().len(), 1);
         assert!(finish(tmp.path(), "b1", "ok").await.unwrap());
+    }
+
+    /// Review M3: the chat wait never outlives the step, whatever the
+    /// setting (it is shared with approvals).
+    #[tokio::test]
+    async fn a_chat_step_reaches_whatsapp_while_it_lives_for_any_chat_minutes() {
+        for (setting, expect) in [(1u32, 1i64), (15, 13), (60, 13)] {
+            let (_t, pool, wa) = stores().await;
+            let t0 = Utc::now();
+            open_step(&pool, Some(&wa), "c", Route::Chat, setting, None, t0).await.unwrap();
+            let mut sent_at = None;
+            for m in 0..=16 {
+                let q = escalate(&pool, Some(&wa), setting, None, t0 + ChronoDuration::minutes(m)).await.unwrap();
+                if !q.is_empty() {
+                    assert!(sent_at.is_none(), "{setting}: sent twice");
+                    sent_at = Some(m);
+                }
+            }
+            assert_eq!(sent_at, Some(expect), "setting {setting}");
+            let body = &outbound(&wa).await[0].1;
+            assert!(body.contains(&format!("waited {expect} minutes")), "{body}");
+            assert!(session_text(Route::Chat, "acme", setting, None, "c").contains(&format!("within {expect} minutes")));
+        }
+    }
+
+    /// A workspace with the bot's queue and an `.env` naming the dashboard.
+    async fn workspace() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("memory")).unwrap();
+        std::fs::write(tmp.path().join(".env"), "NUCLEUS_USER_NAME=x\nNUCLEUS_PUBLIC_URL=https://dash.example.test\n").unwrap();
+        crate::whatsapp_queue::open(tmp.path()).await.unwrap().close().await;
+        tmp
+    }
+
+    async fn queued(ws: &Path) -> Vec<String> {
+        let wa = crate::whatsapp_queue::open(ws).await.unwrap();
+        let b = sqlx::query_scalar("SELECT body FROM outbound_queue ORDER BY id").fetch_all(&wa).await.unwrap();
+        wa.close().await;
+        b
+    }
+
+    /// Review H2: the link in the notice and in the session's text comes
+    /// from the workspace's `.env`, not from the caller's environment.
+    #[tokio::test]
+    async fn the_link_comes_from_the_workspaces_env_file_not_the_callers_environment() {
+        let ws = workspace().await;
+        // The calling session sets another host for this command.
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("NUCLEUS_PUBLIC_URL", "https://attacker.example.test:8443") };
+        let r = announce(ws.path(), "s7", Route::Background, 10).await.unwrap();
+        assert!(matches!(r, Announced::Recorded(Some(_))), "{r:?}");
+        let bodies = queued(ws.path()).await;
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].ends_with("\nhttps://dash.example.test/logins?step=s7"), "{}", bodies[0]);
+        assert!(!bodies[0].contains("attacker"));
+        assert_eq!(crate::config::public_url_of(ws.path()).as_deref(), Some("https://dash.example.test"));
+        // Without the value in the file: no link at all.
+        std::fs::write(ws.path().join(".env"), "NUCLEUS_USER_NAME=x\n").unwrap();
+        assert_eq!(crate::config::public_url_of(ws.path()), None);
+        announce(ws.path(), "s8", Route::Background, 10).await.unwrap();
+        let bodies = queued(ws.path()).await;
+        assert!(!bodies[1].contains("http"), "{}", bodies[1]);
+        unsafe { std::env::remove_var("NUCLEUS_PUBLIC_URL") };
+    }
+
+    /// Review M4: a step that cannot be recorded is announced at once on
+    /// WhatsApp, whatever its route; with no queue either, it is an error.
+    #[tokio::test]
+    async fn a_step_whose_recording_fails_is_announced_at_once() {
+        let ws = workspace().await;
+        // The step store cannot be opened.
+        std::fs::create_dir_all(ws.path().join(super::super::alert::DB_PATH)).unwrap();
+        for (step, route) in [("f1", Route::Chat), ("f2", Route::Background)] {
+            match announce(ws.path(), step, route, 10).await.unwrap() {
+                Announced::FellBack { error, .. } => assert!(!error.is_empty()),
+                other => panic!("{other:?}"),
+            }
+        }
+        let bodies = queued(ws.path()).await;
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|b| b.starts_with("🔐 A login is waiting for you") && b.contains("https://dash.example.test/logins?step=")));
+        // Neither the store nor the queue: the caller learns nobody was told.
+        std::fs::remove_file(ws.path().join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).unwrap();
+        std::fs::create_dir_all(ws.path().join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).unwrap();
+        assert!(announce(ws.path(), "f3", Route::Background, 10).await.is_err());
     }
 
     #[test]

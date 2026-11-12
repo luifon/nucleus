@@ -159,8 +159,17 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 // the chat minutes), or WhatsApp at once for background work.
                 record_operator_step(true).await;
                 let settings = crate::config::Settings::load().ok();
-                let ws = settings.as_ref().and_then(|s| s.workspace_root().ok());
-                let public_url = std::env::var("NUCLEUS_PUBLIC_URL").ok();
+                // The workspace even when the settings do not load, so the
+                // operator can still be told (review M4).
+                let ws = match &settings {
+                    Some(s) => s.workspace_root().ok(),
+                    None => std::env::var_os("NUCLEUS_WORKSPACE_ROOT")
+                        .and_then(|r| crate::config::resolve_workspace_root(std::path::Path::new(&r), None).ok()),
+                };
+                // The link comes from the workspace's `.env`, never from this
+                // process's environment, which the calling session sets
+                // (review H2).
+                let public_url = ws.as_deref().and_then(crate::config::public_url_of);
                 let minutes = settings.as_ref().map(|s| s.approvals.chat_whatsapp_after_minutes).unwrap_or(10);
                 let route = match &ws {
                     Some(ws) => match crate::approvals::hook::CallerContext::detect(ws).await {
@@ -169,10 +178,24 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     },
                     None => crate::approvals::Route::Background,
                 };
-                if let Some(ws) = &ws {
-                    if let Err(e) = broker::steps::begin(ws, &step, route, minutes, public_url.as_deref()).await {
-                        eprintln!("recording the login step for the operator's notice failed: {e:#}");
+                let announced = match &ws {
+                    Some(ws) => broker::steps::announce(ws, &step, route, minutes).await,
+                    None => Err(anyhow::anyhow!("no workspace (the settings did not load and NUCLEUS_WORKSPACE_ROOT is not usable)")),
+                };
+                match announced {
+                    Ok(broker::steps::Announced::Recorded(_)) => {}
+                    Ok(broker::steps::Announced::FellBack { error, .. }) => {
+                        eprintln!("recording the login step failed ({error}); the operator was told on WhatsApp at once");
                     }
+                    Err(e) if route == crate::approvals::Route::Background => {
+                        // Nobody would learn of this step: end the login
+                        // instead of waiting unseen (fail closed).
+                        anyhow::bail!(
+                            "the login for {reference} needs the operator at a second step, and the operator could not be \
+                             told ({e:#}); the login is ended"
+                        );
+                    }
+                    Err(e) => eprintln!("recording the login step for the operator's WhatsApp notice failed: {e:#}"),
                 }
                 eprintln!("{}", broker::steps::session_text(route, &reference, minutes, public_url.as_deref(), &step));
                 let outcome = broker::client::request(&cli.socket, &OutRequest::LoginContinue { step: &step }).await;

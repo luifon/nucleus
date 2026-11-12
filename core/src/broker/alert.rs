@@ -223,7 +223,8 @@ pub async fn check(workspace_root: &Path, socket: &Path) -> Result<Option<Checke
     let pool = open(workspace_root).await?;
     let wa_path = workspace_root.join(crate::whatsapp_queue::WHATSAPP_DB_PATH);
     let wa = if wa_path.exists() { Some(crate::whatsapp_queue::open(workspace_root).await?) } else { None };
-    let public_url = std::env::var("NUCLEUS_PUBLIC_URL").ok();
+    // The workspace's own `.env`, never this process's environment (review H2).
+    let public_url = crate::config::public_url_of(workspace_root);
     let out = observe(&pool, wa.as_ref(), &state, public_url.as_deref()).await;
     pool.close().await;
     if let Some(w) = wa {

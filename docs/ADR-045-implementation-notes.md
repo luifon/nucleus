@@ -914,6 +914,31 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
   Without the bot's database the row waits for a tick that has one. The
   operator answering in the chat in words does not end the step: only the
   step's end does.
+  - The chat wait is the setting clamped to at least 1 and at most the
+    step lifetime minus 2 minutes (`steps::chat_wait_minutes`, 13 with the
+    15-minute lifetime; review M3). The setting is shared with approvals,
+    where 20 or 30 is plausible; unclamped, a value of 15 or more meant the
+    notice was due when the tick was already closing the row. The texts
+    name the clamped minutes.
+  - Links (review H2): the logins-page link comes from `NUCLEUS_PUBLIC_URL`
+    in the workspace's own `.env` file (`config::public_url_of`), never from
+    the environment of `nucleus broker login`, which the calling session
+    sets per command and could point at a copy of the confirmation page.
+    `Settings::load` takes `public_urls.nucleus` the same way, so every
+    link Nucleus sends (approvals, tasks, work items, the locked-broker
+    alert) is the operator's. A session that points `NUCLEUS_WORKSPACE_ROOT`
+    at a folder of its own reads its own `.env`, but its notices then go to
+    that folder's outbound queue, which no bot drains. No file or value: no
+    link.
+  - Recording fails closed to the notice (`steps::announce`, review M4):
+    when the step cannot be recorded (settings that do not load, a locked
+    or unreadable `broker_waits.db`), the background notice is queued at
+    once on the workspace's outbound queue, whatever the route (dedup key
+    `broker-step:<id>` as usual). When the settings do not load, the
+    workspace comes from `NUCLEUS_WORKSPACE_ROOT` directly. When even the
+    notice cannot be queued, a background login is ended with an error
+    instead of waiting unseen; a chat login goes on, since its session
+    tells the operator.
 - A task per step checks the held page every 2 s (`login::step_check`):
   the top frame outside the reference's origins ends it as
   `destination_refused`; a code or password field still present keeps
@@ -992,7 +1017,7 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
 | Input bounds | `out_of_bounds_input_reaches_nothing` (each bound, a point outside the viewport, unknown fields) |
 | Step ends | `a_step_ends_on_lock_and_on_expiry`, `a_step_that_leaves_the_origins_hands_nothing_over` |
 | Failed-unlock item | `alert::tests::failed_unlocks_open_the_item_and_alert_once` |
-| Operator-step routing | `steps::tests::*`: a background step reaches WhatsApp at once and once; a chat step only after the chat minutes (and the setting decides them); a step that ended in time, or whose client died, never does; without the bot's queue the notice waits for a tick that has it; the session text and the notices (no reference in a notice) |
+| Operator-step routing | `steps::tests::*`: a background step reaches WhatsApp at once and once; a chat step only after the chat minutes (and the setting decides them); a chat step reaches WhatsApp while it lives for settings 1, 15 and 60; a step that ended in time, or whose client died, never does; without the bot's queue the notice waits for a tick that has it; the link comes from the workspace's `.env`, not the caller's `NUCLEUS_PUBLIC_URL`; a step whose recording fails is announced at once; the session text and the notices (no reference in a notice) |
 | M1 policy | `local_peer::tests::only_another_device_through_the_proxy_passes` (direct connection, another uid on the socket, no or unreadable forwarded client, this machine's tailnet, loopback, v4-mapped and v6 addresses, a forged earlier entry: refused) |
 | M5 | `client::tests::the_request_line_never_reallocates` |
 | Routes | dashboard `handlers::broker::tests::covered_routes_refuse_without_the_confirmation`; `covered_routes_refuse_what_did_not_come_from_another_device_through_the_proxy` (the production check: loopback TCP, uid 501 on the socket, forwarded from this machine, every local address, no forwarded client: 403 and nothing sent); `the_proxy_socket_reports_its_peer_uid` (a real Unix socket served with `ProxyPeer`: the peer uid decides); `the_unlock_flow_sends_the_password_once_and_never_echoes_it` (also: unlock off, or a dashboard the broker does not accept, refused before the body is read, only `status` sent); `the_live_view_flow`; `the_socket_broker_sends_nothing_to_a_socket_that_is_not_the_brokers` |

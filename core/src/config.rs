@@ -2657,7 +2657,9 @@ impl Settings {
         };
 
         let public_urls = PublicUrls {
-            nucleus: env_optional("NUCLEUS_PUBLIC_URL"),
+            // From the workspace's `.env` file itself, never this process's
+            // environment, which a calling session sets (review H2).
+            nucleus: public_url_of(&identity.workspace_root),
             containers: env_optional("NUCLEUS_CONTAINERS_PUBLIC_URL"),
         };
 
@@ -2781,6 +2783,35 @@ pub fn resolve_workspace_root(configured: &Path, cwd: Option<&Path>) -> Result<P
         }
     }
     Ok(root)
+}
+
+/// `NUCLEUS_PUBLIC_URL` as the workspace's own `.env` file sets it
+/// (`<workspace_root>/.env`), never this process's environment (review H2).
+///
+/// Every link Nucleus sends to the operator (WhatsApp notices of login
+/// steps, approvals, tasks, work items) starts with this URL. A session sets
+/// the environment of every command it runs, so a value from the
+/// environment would let it choose where the operator's own bot sends him
+/// (a copy of the confirmation page that relays his TOTP code). The file is
+/// what the operator wrote; the approvals hook refuses writes to it until
+/// the settings are sealed. A session that points `NUCLEUS_WORKSPACE_ROOT`
+/// at a folder of its own reads its own `.env`, but then its notices go to
+/// that folder's outbound queue, which no bot drains. A missing file or
+/// value means no link (fail closed).
+pub fn public_url_of(workspace_root: &Path) -> Option<String> {
+    env_file_value(&workspace_root.join(".env"), "NUCLEUS_PUBLIC_URL")
+}
+
+/// The last value of `key` in the dotenv file at `path`; empty is none.
+fn env_file_value(path: &Path, key: &str) -> Option<String> {
+    let iter = dotenvy::from_path_iter(path).ok()?;
+    let mut out = None;
+    for (k, v) in iter.flatten() {
+        if k == key {
+            out = Some(v);
+        }
+    }
+    out.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 fn env_optional(key: &str) -> Option<String> {
