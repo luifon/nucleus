@@ -140,6 +140,9 @@ logf() { cat "$L/$1.log" 2>/dev/null; }
 UNITS=".config/systemd/user"
 
 # ── systemd install ────────────────────────────────────────────────────────
+# A binary that exists on Linux (/bin/true) and macOS (/usr/bin/true).
+TRUE_BIN="$(type -P true)"
+
 test_case "systemd install, role control: control jobs installed with \$HOME and TZ, node jobs not"
 new_box
 printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
@@ -462,7 +465,7 @@ assert_contains "$OUT" "nothing to remove"
 # ── signer user ────────────────────────────────────────────────────────────
 test_case "signer setup is a dry run by default and names its own user, never the workspace user"
 new_box
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary /bin/true
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 0
 assert_contains "$OUT" "dry run: nothing changed"
 assert_contains "$OUT" "useradd --system"
@@ -473,12 +476,12 @@ assert_eq "$(logf sudo)" "" "nothing ran"
 assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)"
 assert_not_contains "$OUT" "$R/.env /etc/nucleus-signer/.env"
 for os in Linux Darwin; do
-  EXTRA_ENV="NUCLEUS_FAKE_OS=$os" run tools/deploy/setup-signer-user.sh --binary /bin/true --user "$(id -un)"
+  EXTRA_ENV="NUCLEUS_FAKE_OS=$os" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --user "$(id -un)"
   assert_eq "$RC" 2 "$os: the workspace user is refused as the signer user"
 done
 # macOS: a hidden system user from dscl (or the existing one), ACLs with
 # chmod +a, a LaunchDaemon.
-EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --binary /bin/true
+EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 0
 assert_contains "$OUT" "dry run: nothing changed"
 case "$OUT" in
@@ -496,20 +499,20 @@ assert_eq "$(logf sudo)" "" "nothing ran"
 test_case "signer setup as root for a workspace user without sudo: no sudo in the plan, keygen through runuser"
 new_box
 me="$(id -un)"
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
 assert_eq "$RC" 2 "root without --workspace-user is refused"
 assert_contains "$OUT" "--workspace-user <name>"
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user root
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --workspace-user root
 assert_eq "$RC" 2
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user no-such-user-x9
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --workspace-user no-such-user-x9
 assert_eq "$RC" 2
 mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user "$me" --workspace-root "$R"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --workspace-user "$me" --workspace-root "$R"
 assert_eq "$RC" 0
 assert_contains "$OUT" "dry run: nothing changed"
 assert_contains "$OUT" "run as:           root"
 assert_contains "$OUT" "workspace user:   $me (uid $(id -u))"
-assert_contains "$OUT" "+ install -o root -g root -m 0755 /bin/true /usr/local/lib/nucleus-signer/nucleus"
+assert_contains "$OUT" "+ install -o root -g root -m 0755 $TRUE_BIN /usr/local/lib/nucleus-signer/nucleus"
 assert_contains "$OUT" "+ setfacl -m u:nucleus-signer:r $R/memory/tasks.db"
 assert_contains "$OUT" "+ install -o root -g nucleus-signer -m 0640 /dev/stdin /etc/nucleus-signer/.env"
 assert_contains "$OUT" "runuser -u nucleus-signer -- sh -c"
@@ -518,33 +521,34 @@ assert_contains "$OUT" "signer_tasks_db = \"$R/memory/tasks.db\""
 assert_contains "$OUT" "signer_client_uid = $(id -u)"
 assert_not_contains "$OUT" "sudo"
 # As the workspace user, --workspace-user may name only that user.
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user root
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --workspace-user root
 assert_eq "$RC" 2
-EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user "$me"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --workspace-user "$me"
 assert_eq "$RC" 0
-assert_contains "$OUT" "+ sudo install -o root -g root -m 0755 /bin/true"
+assert_contains "$OUT" "+ sudo install -o root -g root -m 0755 $TRUE_BIN"
 assert_contains "$OUT" "sudo -u nucleus-signer sh -c"
 
 test_case "node binary install: sudo as the workspace user, direct as root with --workspace-user"
 new_box
 me="$(id -un)"; grp="$(id -gn)"
 printf 'NUCLEUS_WORKSPACE_ROOT=%s\n' "$R" > "$R/.env"; : > "$R/nucleus.toml"
-run tools/deploy/install-node-binary.sh --binary /bin/true
+run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
 assert_eq "$RC" 0
 assert_contains "$OUT" "+ sudo install -o root -g $grp -m 0640 $R/.env /etc/nucleus-node/.env"
-EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary /bin/true
+EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
 assert_eq "$RC" 2 "root without --workspace-user is refused"
 assert_contains "$OUT" "--workspace-user <name>"
-EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary /bin/true --workspace-user "$me" --workspace-root "$R"
+EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN --workspace-user "$me" --workspace-root "$R"
 assert_eq "$RC" 0
 assert_contains "$OUT" "dry run"
 assert_contains "$OUT" "+ install -o root -g $grp -m 0640 $R/.env /etc/nucleus-node/.env"
 assert_not_contains "$OUT" "sudo"
 # --apply as root runs each step directly (a fake install here).
 printf '#!/usr/bin/env bash\necho "install $*" >> "$FAKE_LOG/install.log"\n' > "$B/install"; chmod +x "$B/install"
-EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary /bin/true --workspace-user "$me" --workspace-root "$R" --apply
+EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN --workspace-user "$me" --workspace-root "$R" --apply
 assert_eq "$RC" 0
-assert_contains "$(logf install)" "install -o root -g root -m 0755 /bin/true /usr/local/lib/nucleus-node/nucleus"
+rootgrp=root; [ "$(uname -s)" = Darwin ] && rootgrp=wheel
+assert_contains "$(logf install)" "install -o root -g $rootgrp -m 0755 $TRUE_BIN /usr/local/lib/nucleus-node/nucleus"
 assert_contains "$(logf install)" "install -o root -g $grp -m 0640 $R/nucleus.toml /etc/nucleus-node/nucleus.toml"
 assert_eq "$(logf sudo)" ""
 
