@@ -4,9 +4,12 @@ Run Nucleus binaries as background services on macOS.
 
 ## Install
 
-Templates use two placeholders, both substituted by `install.sh` at install time:
+Templates use these placeholders, substituted by `install.sh` at install time:
 
 - `__USER_HOME__` → `$HOME`
+- `__WORKSPACE_ROOT__` → the checkout `install.sh` runs from (refused when
+  `.env`'s `NUCLEUS_WORKSPACE_ROOT` names another folder)
+- `__TZ__` → `NUCLEUS_TZ`, else the system zone
 - `__LAUNCHD_PREFIX__` → `$NUCLEUS_LAUNCHD_PREFIX` (default: `dev.nucleus`)
 
 The substituted plist is written to `~/Library/LaunchAgents/<prefix>.<service>.plist`

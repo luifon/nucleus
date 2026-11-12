@@ -20,10 +20,10 @@
     <array>
         <string>/bin/zsh</string>
         <string>-lc</string>
-        <string>exec __USER_HOME__/Development/nucleus/tools/restart-bots.sh</string>
+        <string>exec __WORKSPACE_ROOT__/tools/restart-bots.sh</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -31,7 +31,7 @@
         <key>NUCLEUS_LOG</key>
         <string>info</string>
         <key>NUCLEUS_WORKSPACE_ROOT</key>
-        <string>__USER_HOME__/Development/nucleus</string>
+        <string>__WORKSPACE_ROOT__</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
@@ -42,8 +42,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/bot-restart.log</string>
+    <string>__WORKSPACE_ROOT__/memory/bot-restart.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/bot-restart.log</string>
+    <string>__WORKSPACE_ROOT__/memory/bot-restart.log</string>
 </dict>
 </plist>

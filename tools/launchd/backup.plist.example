@@ -18,13 +18,13 @@
     <string>__LAUNCHD_PREFIX__.backup</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
         <string>backup</string>
         <string>run</string>
         <string>--scheduled</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -44,8 +44,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/backup.log</string>
+    <string>__WORKSPACE_ROOT__/memory/backup.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/backup.log</string>
+    <string>__WORKSPACE_ROOT__/memory/backup.log</string>
 </dict>
 </plist>

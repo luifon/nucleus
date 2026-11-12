@@ -105,10 +105,11 @@ nothing. It refuses when the Caddyfile does not import `conf.d/*.caddy`,
 and (render and apply alike) when another site file in `conf.d` names the
 dashboard's host. The token never passes through the script on Linux.
 
-Why not `systemctl reload caddy`: the packaged unit's `ExecReload` runs the
-distribution's `caddy` binary, which has no cloudflare module and fails to
-read a configuration with `dns cloudflare`. The admin API through the
-custom binary works whatever the unit says.
+The reload goes through the admin API with the same custom binary that ran
+the validation, so it does not depend on the unit's `ExecReload`.
+`systemctl reload caddy` also works on a machine whose unit (or a drop-in
+override of it) points `ExecReload` at the custom binary; no change to the
+unit is needed for this installer.
 
 **The dashboard stays tailnet-only (ADR-011).** No cloudflared route is
 added for it. The homelab's tunnel delivers its public hostnames to the same

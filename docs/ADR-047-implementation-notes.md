@@ -1290,10 +1290,10 @@ configuration and reloads through the admin API; a failed validation or
 reload puts the previous file back and changes nothing else. There is no
 Nucleus Caddy unit on Linux: a second Caddy would have contended for the
 same `:443` (the earlier `nucleus-caddy.service` was dropped for that
-reason). The reload uses the custom binary's `caddy reload`, not
-`systemctl reload caddy`, because a packaged unit's `ExecReload` may run a
-`caddy` without the cloudflare module, which cannot read the
-configuration. Second, `tools/caddy/dns-point.sh --to <homelab address>`
+reason). The reload uses the custom binary's `caddy reload` through the
+admin API, the same binary that ran the validation, so it does not depend
+on the unit's `ExecReload` (which on the homelab already runs the custom
+binary through a drop-in override; no unit change is needed). Second, `tools/caddy/dns-point.sh --to <homelab address>`
 points the DNS record there (dry run by default; refuses an address outside
 100.64.0.0/10; prints the rollback). Third, on the Mac with
 `NUCLEUS_MACHINE_ROLE=node`, `tools/caddy/install.sh` leaves the dashboard

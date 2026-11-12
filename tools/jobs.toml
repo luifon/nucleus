@@ -12,9 +12,10 @@
 # file, never the generated templates.
 #
 # Placeholders (substituted at install time by tools/launchd/install.sh and
-# tools/systemd/install.sh): __USER_HOME__, __LAUNCHD_PREFIX__ (launchd
-# only), __TZ__. `{bin}` below is the workspace's nucleus binary,
-# `{root}` the workspace root (__USER_HOME__/Development/nucleus).
+# tools/systemd/install.sh): __USER_HOME__, __WORKSPACE_ROOT__ (the
+# checkout the install script runs from), __LAUNCHD_PREFIX__ (launchd only),
+# __TZ__. `{bin}` below is the workspace's nucleus binary, `{root}` the
+# workspace root (__WORKSPACE_ROOT__).
 #
 # roles (ADR-047 final state): which machine runs the job.
 #   control  the control plane (the homelab): the databases, the bots, the

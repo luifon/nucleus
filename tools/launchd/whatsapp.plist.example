@@ -17,10 +17,10 @@
     <array>
         <string>/bin/zsh</string>
         <string>-lc</string>
-        <string>cd __USER_HOME__/Development/nucleus/messaging/whatsapp &amp;&amp; exec npm start</string>
+        <string>cd __WORKSPACE_ROOT__/messaging/whatsapp &amp;&amp; exec npm start</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus/messaging/whatsapp</string>
+    <string>__WORKSPACE_ROOT__/messaging/whatsapp</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -30,7 +30,7 @@
         <key>NUCLEUS_CLAUDE_BIN</key>
         <string>__USER_HOME__/.local/bin/claude</string>
         <key>NUCLEUS_WORKSPACE_ROOT</key>
-        <string>__USER_HOME__/Development/nucleus</string>
+        <string>__WORKSPACE_ROOT__</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
@@ -41,8 +41,8 @@
     <key>ThrottleInterval</key>
     <integer>15</integer>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/whatsapp.log</string>
+    <string>__WORKSPACE_ROOT__/memory/whatsapp.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/whatsapp.log</string>
+    <string>__WORKSPACE_ROOT__/memory/whatsapp.log</string>
 </dict>
 </plist>

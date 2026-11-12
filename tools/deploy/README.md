@@ -17,17 +17,27 @@ deployment").
 
 ## 1. The homelab, tested
 
-As the worker user (ADR-047 §6), in the checkout:
+As the worker user (ADR-047 §6), in the checkout. The worker user has no
+sudo: the lines marked `# as root` run in a root shell (the ssh session you
+entered the worker user from). Entering the worker user with `su - <worker
+user>` leaves out the user bus (`XDG_RUNTIME_DIR`,
+`DBUS_SESSION_BUS_ADDRESS`); `tools/systemd/install.sh` and `check.sh` find
+it in `/run/user/<uid>` themselves once linger is on, and stop with "no user
+bus" when they cannot. For your own `systemctl --user` / `journalctl --user`
+in that shell: `export XDG_RUNTIME_DIR=/run/user/$(id -u)`.
 
 ```bash
 cargo build --release
 # nucleus.toml = nucleus.toml.example with the tables of nucleus.homelab.toml.example;
-# .env: NUCLEUS_MACHINE_ROLE=control, NUCLEUS_BACKUP_REPOSITORY=<local path>,
-#       NUCLEUS_BACKUP_HDD_UUID, NUCLEUS_SYNCTHING_API_KEY, NUCLEUS_TZ
-sudo loginctl enable-linger "$USER"
+# .env: NUCLEUS_MACHINE_ROLE=control, NUCLEUS_WORKSPACE_ROOT=<this checkout>,
+#       NUCLEUS_BACKUP_REPOSITORY=<local path>, NUCLEUS_BACKUP_HDD_UUID,
+#       NUCLEUS_SYNCTHING_API_KEY, NUCLEUS_TZ (the rest of .env: step 2)
+loginctl enable-linger <worker user>           # as root
 
-./tools/deploy/setup-signer-user.sh            # read the plan
-./tools/deploy/setup-signer-user.sh --apply    # then keygen + start, as printed
+# as root (the worker user has no sudo): read the plan, then apply
+<checkout>/tools/deploy/setup-signer-user.sh --workspace-user <worker user> --workspace-root <checkout>
+<checkout>/tools/deploy/setup-signer-user.sh --workspace-user <worker user> --workspace-root <checkout> --apply
+# then keygen + start, as printed (runuser … node keygen; systemctl enable --now nucleus-signer.service)
 
 ./tools/syncthing/setup.sh --tailnet-ip <homelab> --peer-name mac --peer-id <mac id> --peer-ip <mac> [--apply]
 
@@ -42,6 +52,10 @@ curl -sI --resolve <host>:443:<homelab> https://<host>/
 ./tools/systemd/install.sh --dry-run
 ./tools/systemd/install.sh                     # control jobs in standby (see below)
 ```
+
+The units point at the checkout the install script runs from
+(`__WORKSPACE_ROOT__`), wherever it is; the script refuses when `.env`'s
+`NUCLEUS_WORKSPACE_ROOT` names another folder.
 
 With `NUCLEUS_MACHINE_ROLE=control` (or no role set, which installs every
 job) and no import recorded here yet, the install script writes the
@@ -162,8 +176,10 @@ Mac signs which one machine goes live.
    its own machine id and the state it holds now, and only then goes live: a
    new authorization epoch, the import record, the fence lifted. A code for
    another machine, another move, or a state changed in standby is refused.
-4. `./tools/deploy/setup-signer-user.sh --apply` (the signer's read access to
-   the new tasks.db), then `./tools/systemd/check.sh`.
+4. As root, `<checkout>/tools/deploy/setup-signer-user.sh --workspace-user
+   <worker user> --workspace-root <checkout> --apply` (the signer's read
+   access to the new tasks.db), then, as the worker user,
+   `./tools/systemd/check.sh`.
 
 What this guarantees: no bundle, receipt, copy of a workspace's
 `machine-id` or copied go-live code makes a second machine live. The code
@@ -258,6 +274,39 @@ be wiped, never started:
   the install script to start the control jobs.
 
 ### Not in the bundle: copy or recreate before `live --start`
+
+- **`.env`** (bot tokens, WhatsApp ids, Cloudflare token, ntfy, the
+  e-mail accounts and the rest): the homelab's `.env` from step 1 holds only
+  its own keys, and the control jobs read the whole file when `live --start`
+  starts them. Copy the Mac's `.env` over the tailnet and keep the
+  homelab's own values for the machine-specific keys, mode 600, owned by the
+  worker user:
+
+  ```bash
+  # on the Mac
+  scp <mac workspace>/.env root@<homelab>:/root/mac.env
+  # on the homelab, as root
+  cd <checkout>
+  keys='NUCLEUS_MACHINE_ROLE|NUCLEUS_WORKSPACE_ROOT|NUCLEUS_TIER2_DIR|NUCLEUS_BACKUP_[A-Z_]+|NUCLEUS_SYNCTHING_API_KEY|NUCLEUS_LAUNCHD_PREFIX|NUCLEUS_CLAUDE_BIN|NUCLEUS_LOGINS_DASHBOARD_SOCKET|NUCLEUS_EXTRA_TAILNET_SERVICES|WHISPER_[A-Z_]+|WHATSAPP_DOCUMENTS_DIR'
+  ( umask 077
+    { grep -Ev "^(export )?($keys)=" /root/mac.env; grep -E "^(export )?($keys)=" .env; } > .env.new )
+  install -o <worker user> -g <worker user> -m 600 .env.new .env && rm -f .env.new /root/mac.env
+  grep -E "^(export )?($keys)=" .env               # check each against this machine
+  ```
+
+  Machine-specific (never the Mac's value): `NUCLEUS_MACHINE_ROLE`
+  (`control`), `NUCLEUS_WORKSPACE_ROOT` (this checkout; the install scripts
+  refuse another), `NUCLEUS_TIER2_DIR`, `NUCLEUS_BACKUP_REPOSITORY` and
+  `NUCLEUS_BACKUP_HDD_UUID`, `NUCLEUS_SYNCTHING_API_KEY` (this machine's
+  Syncthing), and the paths and per-host services when set:
+  `NUCLEUS_CLAUDE_BIN`, `WHISPER_*`, `WHATSAPP_DOCUMENTS_DIR`,
+  `NUCLEUS_LOGINS_DASHBOARD_SOCKET`, `NUCLEUS_EXTRA_TAILNET_SERVICES`
+  (`NUCLEUS_LAUNCHD_PREFIX` is the Mac's only). Every other key, the
+  `NUCLEUS_NTFY_*` three included, is the same on both machines. The bundle
+  does not carry `.env` because every token in it would sit in plain text in
+  a bundle folder that is copied across machines and left on both disks,
+  and an import would overwrite the homelab's machine-specific keys: the
+  fence covers state, not configuration.
 
 - **Tier 2 memory** (`NUCLEUS_TIER2_DIR`, `~/.claude/projects/<cwd>/memory/`):
   every bot session loads it and the distiller writes it. Copy the folder

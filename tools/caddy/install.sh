@@ -23,8 +23,9 @@
 # root) writes it into <conf.d> (root:root 0644), validates the whole
 # configuration (`caddy validate`, with the service's token file loaded),
 # and reloads the running Caddy through its admin API (`caddy reload` with
-# the custom binary: the packaged binary in the unit's ExecReload may lack
-# the cloudflare module and then cannot read the configuration). When the
+# the same custom binary that validated it, whatever the unit's ExecReload
+# says; `systemctl reload caddy` works too where the unit's ExecReload runs
+# that binary). When the
 # validation or the reload fails, the previous nucleus.caddy is put back (or
 # the new one removed) and nothing else changes; a failed reload leaves the
 # running configuration as it was. The token is never handled here: the
@@ -465,6 +466,7 @@ fi
   : > "$NEW_PLIST"
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line//__LAUNCHD_PREFIX__/$PREFIX}"
+    line="${line//__WORKSPACE_ROOT__/$WORKSPACE_ROOT}"
     line="${line//__USER_HOME__/$HOME}"
     line="${line//__CF_API_TOKEN__/$CF_API_TOKEN}"
     printf '%s\n' "$line"

@@ -17,12 +17,12 @@
     <string>__LAUNCHD_PREFIX__.vault-check</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
         <string>vault-check</string>
         <string>--scheduled</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -37,8 +37,8 @@
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/vault-check.log</string>
+    <string>__WORKSPACE_ROOT__/memory/vault-check.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/vault-check.log</string>
+    <string>__WORKSPACE_ROOT__/memory/vault-check.log</string>
 </dict>
 </plist>

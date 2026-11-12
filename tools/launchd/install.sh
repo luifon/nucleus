@@ -2,8 +2,9 @@
 # Install Nucleus launchd plists.
 #
 # Each plist template at tools/launchd/<service>.plist.example is rendered
-# by substituting __USER_HOME__ → $HOME and __LAUNCHD_PREFIX__ → the value
-# of NUCLEUS_LAUNCHD_PREFIX (default: dev.nucleus). The output is written
+# by substituting __USER_HOME__ → $HOME, __WORKSPACE_ROOT__ → the checkout
+# this script runs from, and __LAUNCHD_PREFIX__ → the value of
+# NUCLEUS_LAUNCHD_PREFIX (default: dev.nucleus). The output is written
 # to ~/Library/LaunchAgents/<prefix>.<service>.plist and loaded via
 # `launchctl bootout` + `bootstrap` (the modern API; `load`/`unload` are
 # deprecated).
@@ -70,6 +71,10 @@ if [ -f "$WORKSPACE_ROOT/.env" ]; then
   source "$WORKSPACE_ROOT/.env"
   set +a
 fi
+
+# shellcheck source=tools/deploy/workspace-root.sh
+. "$WORKSPACE_ROOT/tools/deploy/workspace-root.sh"
+check_workspace_root "$WORKSPACE_ROOT" || exit 2
 
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 ROLE="${NUCLEUS_MACHINE_ROLE:-}"
@@ -317,6 +322,7 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     continue
   fi
   sed \
+    -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" \
     -e "s|__USER_HOME__|$HOME|g" \
     -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
     -e "s|__TZ__|$NUCLEUS_TZ|g" \

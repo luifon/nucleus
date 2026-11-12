@@ -28,7 +28,8 @@ bind = "100.64.0.20:7787"
 max_sessions = 6
 workdir_roots = ["~/Development"]
 toolchains = ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
-repos = [{ name = "nucleus", path = "~/Development/nucleus" }]
+# The checkout's path on this machine (NUCLEUS_WORKSPACE_ROOT), not the Mac's.
+repos = [{ name = "nucleus", path = "<workspace root>" }]
 logins = ["gh"]
 mac_apps = []
 identity = "localapi"
@@ -38,7 +39,7 @@ signer_socket = "/run/nucleus-signer/signer.sock"
 # Broker side (read by `nucleus node signer`): the workspace user's uid and
 # this workspace's tasks.db, read-only.
 signer_client_uid = 1001
-signer_tasks_db = "/home/<worker user>/Development/nucleus/memory/tasks.db"
+signer_tasks_db = "<workspace root>/memory/tasks.db"
 key_file = "/var/lib/nucleus-signer/node-key.pk8"
 
 # The Mac, the node for Mac-only work. A tagged device: name it by its full

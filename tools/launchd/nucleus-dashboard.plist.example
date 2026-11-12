@@ -11,11 +11,11 @@
     <string>__LAUNCHD_PREFIX__.nucleus-dashboard</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
+        <string>__WORKSPACE_ROOT__/target/release/nucleus</string>
         <string>dashboard</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>__USER_HOME__/Development/nucleus</string>
+    <string>__WORKSPACE_ROOT__</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>TZ</key>
@@ -25,7 +25,7 @@
         <key>NUCLEUS_CLAUDE_BIN</key>
         <string>__USER_HOME__/.local/bin/claude</string>
         <key>NUCLEUS_WORKSPACE_ROOT</key>
-        <string>__USER_HOME__/Development/nucleus</string>
+        <string>__WORKSPACE_ROOT__</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
@@ -36,8 +36,8 @@
     <key>ThrottleInterval</key>
     <integer>15</integer>
     <key>StandardOutPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/nucleus-dashboard.log</string>
+    <string>__WORKSPACE_ROOT__/memory/nucleus-dashboard.log</string>
     <key>StandardErrorPath</key>
-    <string>__USER_HOME__/Development/nucleus/memory/nucleus-dashboard.log</string>
+    <string>__WORKSPACE_ROOT__/memory/nucleus-dashboard.log</string>
 </dict>
 </plist>
