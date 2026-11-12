@@ -17,12 +17,16 @@ fn eo(dry_run: bool) -> ExportOptions {
 }
 
 fn io(dry_run: bool, set_aside_existing: bool) -> ImportOptions {
-    ImportOptions { dry_run, set_aside_existing, writer_timeout: Duration::from_secs(2), move_id: None }
+    ImportOptions { dry_run, set_aside_existing, writer_timeout: Duration::from_secs(2), move_id: None, hand_over: None, hook: None }
 }
 
-/// The import options with the bundle's move id confirmed.
+/// The import options with the bundle's move id confirmed and the source's
+/// live hand-over, as `ssh <source> … hand-over | … import --hand-over-stdin`
+/// gets it (None when the source refuses it).
 fn io_for(bundle: &Path, set_aside_existing: bool) -> ImportOptions {
-    ImportOptions { move_id: Some(moving::read_manifest(bundle).unwrap().move_id), ..io(false, set_aside_existing) }
+    let m = moving::read_manifest(bundle).unwrap();
+    let hand_over = moving::hand_over(Path::new(&m.source_root), &m.move_id).ok();
+    ImportOptions { move_id: Some(m.move_id), hand_over, ..io(false, set_aside_existing) }
 }
 
 fn node() -> moving::RetireChecks {
@@ -170,7 +174,7 @@ fn moves_every_message_once_and_fences_the_source() {
     let e = format!("{:#}", moving::import(&dst, &bundle, &io_for(&bundle, true)).unwrap_err());
     assert!(e.contains("already imported"), "{e}");
     assert!(moving::status(&src).unwrap().contains("fenced"));
-    assert!(moving::status(&dst).unwrap().contains("not fenced"));
+    assert!(moving::status(&dst).unwrap().contains("live: this machine holds the control plane"));
 }
 
 #[test]
@@ -323,19 +327,19 @@ fn reopen_undoes_an_export_when_the_target_never_ran() {
     let t = tempfile::tempdir().unwrap();
     let src = source(t.path());
     let m = export(&src, &t.path().join("bundle"));
-    assert!(moving::reopen(&src, "some-other-id", "homelab", false).is_err());
+    assert!(moving::reopen(&src, "some-other-id", "homelab", false, false).is_err());
     // Review M2: the operator names the target the export recorded.
-    assert!(format!("{:#}", moving::reopen(&src, &m.move_id, "", false).unwrap_err()).contains("homelab"));
-    assert!(moving::reopen(&src, &m.move_id, "another-host", false).is_err());
+    assert!(format!("{:#}", moving::reopen(&src, &m.move_id, "", false, false).unwrap_err()).contains("homelab"));
+    assert!(moving::reopen(&src, &m.move_id, "another-host", false, false).is_err());
     assert!(nucleus_core::restore_gate::closed(&src).is_some());
     // The dry run lists and changes nothing.
-    assert!(!moving::reopen(&src, &m.move_id, "homelab", true).unwrap().is_empty());
+    assert!(!moving::reopen(&src, &m.move_id, "homelab", false, true).unwrap().is_empty());
     assert!(nucleus_core::restore_gate::closed(&src).is_some());
-    moving::reopen(&src, &m.move_id, "homelab", false).unwrap();
+    moving::reopen(&src, &m.move_id, "homelab", false, false).unwrap();
     assert!(nucleus_core::restore_gate::closed(&src).is_none());
     assert_eq!(std::fs::read_to_string(src.join(moving::AUTH_DIR).join("creds.json")).unwrap(), r#"{"me":"fake"}"#);
     assert!(moving::status(&src).unwrap().contains("reopened at"));
-    assert!(moving::reopen(&src, &m.move_id, "homelab", false).is_err(), "not fenced any more");
+    assert!(moving::reopen(&src, &m.move_id, "homelab", false, false).is_err(), "not fenced any more");
 }
 
 #[test]
@@ -464,7 +468,7 @@ fn retire_sets_the_stale_state_aside_and_lets_the_source_run_as_a_node() {
     // Review L5: the stale copy of the login is deleted.
     assert!(!src.join(moving::MOVED_OUT).join(&m.move_id).join("whatsapp-auth").exists());
     assert!(moving::status(&src).unwrap().contains("retired"));
-    assert!(moving::reopen(&src, &m.move_id, "homelab", false).is_err(), "no reopen after a retire");
+    assert!(moving::reopen(&src, &m.move_id, "homelab", false, false).is_err(), "no reopen after a retire");
     assert!(!moving::live(&src).unwrap());
 
     // A node job wrote a database of its own; the rollback is the reverse
@@ -510,7 +514,7 @@ fn the_fence_survives_a_rollback_and_a_move_waits_for_an_update_window() {
     // Still fenced, and the move's own commands still find their fence.
     assert!(moving::status(&src).unwrap().starts_with("fenced"));
     assert!(nucleus_core::restore_gate::check("discord", &[root.clone()]).is_err());
-    assert!(moving::reopen(&src, &m.move_id, "homelab", true).is_ok());
+    assert!(moving::reopen(&src, &m.move_id, "homelab", false, true).is_ok());
     // The export's own transient gate is gone; the fence is what remains.
     assert!(nucleus_core::restore_gate::gate_file(&root).is_none());
     assert!(nucleus_core::restore_gate::fence(&root).is_some());
@@ -554,8 +558,8 @@ fn an_older_bundle_is_refused() {
     let e = format!("{:#}", moving::import(&other, &a, &io_for(&a, true)).unwrap_err());
     assert!(e.contains("older than a move"), "{e}");
     // The Mac, fenced by C now, takes neither A nor B back.
-    assert!(moving::import(&mac, &a, &io_for(&a, true)).is_err());
-    assert!(moving::import(&mac, &b, &io_for(&b, true)).is_err());
+    assert!(format!("{:#}", moving::import(&mac, &a, &io_for(&a, true)).unwrap_err()).contains("fenced by move"));
+    assert!(format!("{:#}", moving::import(&mac, &b, &io_for(&b, true)).unwrap_err()).contains("fenced by move"));
 }
 
 /// Review H4: the install scripts enable control jobs only where the move
@@ -737,4 +741,255 @@ fn the_import_reports_unverified_rules_and_keeps_the_signer_acl() {
     } else {
         eprintln!("setfacl is not available here; the ACL part is not checked");
     }
+}
+
+// ── review round 2 ─────────────────────────────────────────────────────────
+
+fn set_window_open(root: &Path, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(root.join("memory/generations-location"), dir.display().to_string()).unwrap();
+    std::fs::write(dir.join("window.json"), r#"{"status":"open"}"#).unwrap();
+}
+
+/// Review N-H1 (scenario S1): after a reopen, the bundle of that export can
+/// never be imported: the token is gone and the source refuses the hand-over.
+/// Once the source handed the token out, an ordinary reopen is refused.
+#[test]
+fn r2_a_reopened_exports_bundle_is_never_imported() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    assert!(!a.join("data").join(format!("memory/moved-out/{}", ma.move_id)).exists());
+    assert!(!std::fs::read_to_string(a.join("manifest.json")).unwrap().contains(
+        std::fs::read_to_string(mac.join(moving::MOVED_OUT).join(&ma.move_id).join(moving::HAND_OVER_TOKEN)).unwrap().trim()
+    ), "the token is not in the bundle");
+    moving::reopen(&mac, &ma.move_id, "homelab", false, false).unwrap();
+    assert!(!mac.join(moving::MOVED_OUT).join(&ma.move_id).join(moving::HAND_OVER_TOKEN).exists(), "the token is destroyed");
+    // Later, on the homelab, from shell history: the import is refused.
+    let e = format!("{:#}", moving::hand_over(&mac, &ma.move_id).unwrap_err());
+    assert!(e.contains("not fenced") || e.contains("reopened"), "{e}");
+    let opts = io_for(&a, false);
+    assert!(opts.hand_over.is_none());
+    let e = format!("{:#}", moving::import(&homelab, &a, &opts).unwrap_err());
+    assert!(e.contains("hand-over"), "{e}");
+    let bogus = ImportOptions { hand_over: Some("00".repeat(32)), ..io_for(&a, false) };
+    assert!(format!("{:#}", moving::import(&homelab, &a, &bogus).unwrap_err()).contains("does not belong"));
+    assert!(!homelab.join(moving::AUTH_DIR).exists(), "the homelab holds no login");
+    assert!(!homelab.join("memory/whatsapp.db").exists());
+    assert!(!moving::live(&homelab).unwrap());
+    assert!(moving::live(&mac).unwrap(), "the reopened Mac is the one control plane");
+
+    // The other order: handed over first, then a reopen is refused.
+    let b = t.path().join("b");
+    let mb = export(&mac, &b);
+    let token = moving::hand_over(&mac, &mb.move_id).unwrap();
+    assert_eq!(moving::hand_over(&mac, &mb.move_id).unwrap(), token, "a failed import can ask again");
+    let e = format!("{:#}", moving::reopen(&mac, &mb.move_id, "homelab", false, false).unwrap_err());
+    assert!(e.contains("handed over") && e.contains("reverse move"), "{e}");
+    assert!(nucleus_core::restore_gate::fence(&mac).is_some(), "still fenced");
+    // The override for a target whose import never started destroys the token.
+    moving::reopen(&mac, &mb.move_id, "homelab", true, false).unwrap();
+    assert!(moving::hand_over(&mac, &mb.move_id).is_err());
+    let e = format!("{:#}", moving::import(&homelab, &b, &io_for(&b, false)).unwrap_err());
+    assert!(e.contains("hand-over"), "{e}");
+    assert!(moving::status(&mac).unwrap().contains("reopened-after-hand-over"));
+}
+
+/// Review N-M2: `live` after a reopen, on a retired machine, and while the
+/// state cannot be decided.
+#[test]
+fn r2_live_state_after_a_reopen_a_retire_and_a_closed_gate() {
+    use moving::LiveState;
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    assert!(matches!(moving::live_state(&homelab), LiveState::Standby(_)));
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    assert!(matches!(moving::live_state(&mac), LiveState::Standby(_)), "fenced");
+    moving::reopen(&mac, &ma.move_id, "homelab", false, false).unwrap();
+    assert!(matches!(moving::live_state(&mac), LiveState::Live(_)), "{:?}", moving::live_state(&mac));
+    assert!(moving::live(&mac).unwrap());
+    // A restore holds the gate: cannot be decided, scripts change nothing.
+    let root = std::fs::canonicalize(&mac).unwrap();
+    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { txn: "r-1".into(), since: "x".into(), reason: "t".into() })
+        .unwrap();
+    assert!(matches!(moving::live_state(&mac), LiveState::Unknown(_)));
+    nucleus_core::restore_gate::open(&root, "r-1").unwrap();
+    // An unreadable fence is unknown, not standby.
+    std::fs::write(nucleus_core::restore_gate::fence_path(&root), "{broken").unwrap();
+    assert!(matches!(moving::live_state(&mac), LiveState::Unknown(_)));
+    std::fs::remove_file(nucleus_core::restore_gate::fence_path(&root)).unwrap();
+    // The real move, then retire: standby for good.
+    let b = t.path().join("b");
+    let mb = export(&mac, &b);
+    import(&homelab, &b, false);
+    assert!(matches!(moving::live_state(&homelab), LiveState::Live(_)));
+    moving::retire(&mac, &mb.move_id, &node()).unwrap();
+    match moving::live_state(&mac) {
+        LiveState::Standby(w) => assert!(w.contains("retired"), "{w}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review N-M4 (scenario S5): after retire, the control-plane commands and
+/// databases are refused on the node; the reverse import lifts that.
+#[test]
+fn r2_a_retired_machine_refuses_control_writes() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    import(&homelab, &a, false);
+    moving::retire(&mac, &ma.move_id, &node()).unwrap();
+    let root = std::fs::canonicalize(&mac).unwrap();
+    for c in ["reminders", "tasks", "work", "discord", "dashboard"] {
+        let e = format!("{:#}", nucleus_core::restore_gate::check(c, &[root.clone()]).unwrap_err());
+        assert!(e.contains("runs on homelab"), "{c}: {e}");
+    }
+    for db in ["reminders.db", "tasks.db", "whatsapp.db", "work.db"] {
+        assert!(nucleus_core::restore_gate::admit_db(&root.join("memory").join(db)).is_err(), "{db}");
+    }
+    assert!(nucleus_core::restore_gate::check("node", &[root.clone()]).is_ok());
+    assert!(nucleus_core::restore_gate::check("vault-sync", &[root.clone()]).is_ok());
+    assert!(!root.join("memory/reminders.db").exists(), "nothing was created");
+    // The reverse move brings the control plane back and lifts the marker.
+    let back = t.path().join("back");
+    export(&homelab, &back);
+    import(&mac, &back, true);
+    assert!(nucleus_core::restore_gate::check("reminders", &[root.clone()]).is_ok());
+    assert!(nucleus_core::restore_gate::elsewhere(&root).is_none());
+}
+
+/// Review N-L1 (scenarios S3, S4): the gate of a move killed half-way is
+/// cleared by `abort`, which refuses while the move may still run.
+#[test]
+fn r2_an_interrupted_move_is_cleared_by_abort() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let root = std::fs::canonicalize(&mac).unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    let gate = |txn: &str, since: &str| nucleus_core::restore_gate::Gate { txn: txn.into(), since: since.into(), reason: "killed".into() };
+    // An export killed during the copy: gate, no fence, no records.
+    nucleus_core::restore_gate::close(&root, &gate("move-out-X1", &chrono::Utc::now().to_rfc3339())).unwrap();
+    assert!(moving::status(&mac).unwrap().contains("abort --txn move-out-X1"));
+    let e = format!("{:#}", moving::abort(&mac, "move-out-X1", false, Duration::from_secs(1)).unwrap_err());
+    assert!(e.contains("Try again"), "a fresh gate may belong to a running move: {e}");
+    nucleus_core::restore_gate::close(&root, &gate("move-out-X1", &old)).unwrap();
+    assert!(moving::abort(&mac, "move-out-X2", false, Duration::from_secs(1)).is_err(), "another txn");
+    assert!(!moving::abort(&mac, "move-out-X1", true, Duration::from_secs(1)).unwrap().is_empty());
+    assert!(nucleus_core::restore_gate::gate_file(&root).is_some(), "the dry run changes nothing");
+    moving::abort(&mac, "move-out-X1", false, Duration::from_secs(1)).unwrap();
+    assert!(nucleus_core::restore_gate::closed(&root).is_none());
+    // The export runs again.
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    // An import killed after its fence was lifted and before its gate opened.
+    let homelab = target(t.path());
+    import(&homelab, &a, false);
+    let hroot = std::fs::canonicalize(&homelab).unwrap();
+    let txn = format!("move-in-{}", ma.move_id);
+    nucleus_core::restore_gate::close(&hroot, &gate(&txn, &old)).unwrap();
+    assert!(!moving::live(&homelab).unwrap());
+    moving::abort(&homelab, &txn, false, Duration::from_secs(1)).unwrap();
+    assert!(moving::live(&homelab).unwrap());
+    // An import whose fence is still there is finished by running it again.
+    nucleus_core::restore_gate::close(&hroot, &gate("move-in-Y", &old)).unwrap();
+    nucleus_core::restore_gate::set_fence(
+        &hroot,
+        &nucleus_core::restore_gate::Fence { move_id: "Y".into(), direction: "in".into(), seq: 9, peer: "m".into(), since: old.clone(), reason: "t".into() },
+    )
+    .unwrap();
+    assert!(format!("{:#}", moving::abort(&homelab, "move-in-Y", false, Duration::from_secs(1)).unwrap_err()).contains("same import again"));
+}
+
+static RACE: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
+
+/// Review N-L2: two imports started together. The second one checks the
+/// move sequence again under the lock and does not install over the first.
+#[test]
+fn r2_the_import_checks_the_sequence_again_under_the_lock() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let other = t.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mac2 = source(&other);
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let a2 = t.path().join("a2");
+    export(&mac, &a);
+    export(&mac2, &a2);
+    *RACE.lock().unwrap() = Some((homelab.clone(), a.clone()));
+    fn first_import_wins(point: &str, _root: &Path) -> anyhow::Result<()> {
+        if point == "before_lock" {
+            let (h, a) = RACE.lock().unwrap().take().unwrap();
+            import(&h, &a, false);
+        }
+        Ok(())
+    }
+    let opts = ImportOptions { hook: Some(first_import_wins), ..io_for(&a2, false) };
+    let e = format!("{:#}", moving::import(&homelab, &a2, &opts).unwrap_err());
+    assert!(e.contains("changed while the import waited"), "{e}");
+    let ma = moving::read_manifest(&a).unwrap();
+    let recs = moving::records(&homelab).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].move_id, ma.move_id, "the first import stays installed");
+    assert!(nucleus_core::restore_gate::closed(&homelab).is_none());
+}
+
+/// Review N-L3: no retire and no reopen while an update window is open.
+#[test]
+fn r2_retire_and_reopen_wait_for_an_update_window() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    import(&homelab, &a, false);
+    let root = std::fs::canonicalize(&mac).unwrap();
+    set_window_open(&root, &t.path().join("gens"));
+    let e = format!("{:#}", moving::retire(&mac, &ma.move_id, &node()).unwrap_err());
+    assert!(e.contains("check window is open"), "{e}");
+    assert!(nucleus_core::restore_gate::fence(&root).is_some());
+    let r = moving::retire_refusals(&mac, &ma.move_id, &node()).unwrap();
+    assert!(r.iter().any(|x| x.contains("check window")), "the dry run shows it (N-L8): {r:?}");
+    let b = t.path().join("b");
+    let mac3 = source(&t.path().join("third"));
+    let mb = export(&mac3, &b);
+    set_window_open(&std::fs::canonicalize(&mac3).unwrap(), &t.path().join("gens3"));
+    let e = format!("{:#}", moving::reopen(&mac3, &mb.move_id, "homelab", false, false).unwrap_err());
+    assert!(e.contains("check window is open"), "{e}");
+}
+
+/// Review N-L7: a returning import deletes the stale login copy of the
+/// export that fenced the machine.
+#[test]
+fn r2_a_returning_import_deletes_the_stale_login_copy() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    import(&homelab, &a, false);
+    let stale = mac.join(moving::MOVED_OUT).join(&ma.move_id).join("whatsapp-auth");
+    assert!(stale.join("creds.json").exists());
+    let back = t.path().join("back");
+    export(&homelab, &back);
+    match moving::import(&mac, &back, &io(true, false)).unwrap() {
+        ImportOutcome::DryRun { changes, .. } => assert!(changes.iter().any(|c| c.starts_with("DELETE") && c.contains("whatsapp-auth")), "{changes:?}"),
+        other => panic!("{other:?}"),
+    }
+    import(&mac, &back, false);
+    assert!(!stale.exists(), "the stale login copy is gone");
+    assert!(mac.join(moving::AUTH_DIR).join("creds.json").exists());
 }

@@ -52,18 +52,39 @@
 //! (ADR-043 §4), records the import, lifts its fence and optionally enables
 //! and starts the control plane's jobs.
 //!
-//! **Rollback.** Before the target imported the bundle: `reopen` on the
+//! **The hand-over (review N-H1).** A bundle alone cannot be imported. The
+//! export draws a random hand-over token, keeps it only on the source
+//! (`memory/moved-out/<id>/hand-over.token`, never in the bundle) and puts
+//! its SHA-256 in the manifest. The import needs the token on stdin, read
+//! live from the source at import time (`ssh <source> nucleus deploy move
+//! hand-over --move-id <id> | nucleus deploy move import … --hand-over-stdin`).
+//! The source decides once, atomically (`decision.json`, created with
+//! `O_EXCL`): `hand-over` records `handed` and prints the token; `reopen`
+//! records `reopened` and deletes the token. So a reopened export's bundle
+//! can never be imported (the token is gone, and `hand-over` refuses), and
+//! once the token was handed out, `reopen` refuses: the target may have
+//! imported, and the rollback is the reverse move. Nothing to remember: an
+//! import without a live hand-over fails closed, and so does an unreachable
+//! source.
+//!
+//! **Rollback.** Before the target received the hand-over: `reopen` on the
 //! source (naming the target the export recorded) brings the login state
-//! back and lifts the fence. After it: the same move in reverse, `export`
-//! on the target and `import` on the source.
+//! back, destroys the hand-over token and lifts the fence. After it: the same
+//! move in reverse, `export` on the target and `import` on the source
+//! (`reopen --after-hand-over` exists for a target whose import never
+//! started, after `deploy move status` there).
 //!
 //! **retire** (source, once the target runs): the source stays a machine of
 //! its own (the Mac becomes a node), so its node jobs must be able to start.
-//! Refused unless this machine's role is `node` and no control job is
-//! installed or loaded here. `retire` moves every file the bundle carried
-//! (the stale databases and files) to `memory/moved-out/<id>/state/`,
-//! deletes the stale copy of the login state and lifts the fence. A
-//! rollback after it is the reverse move with `--set-aside-existing`.
+//! Refused unless the hand-over happened, this machine's role is `node`, no
+//! control job is installed or loaded here and no update window is open.
+//! `retire` moves every file the bundle carried (the stale databases and
+//! files) to `memory/moved-out/<id>/state/`, deletes the stale copy of the
+//! login state and the token, writes the retired marker
+//! (`memory/control-plane-elsewhere.json`: the control-plane commands and
+//! databases are refused here from now on, review N-M4) and lifts the fence.
+//! A rollback after it is the reverse move with `--set-aside-existing`; its
+//! import removes the marker.
 
 use crate::holders;
 use anyhow::{Context, Result, bail};
@@ -78,8 +99,13 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// 2: the manifest carries the move's sequence number, its parent move and
-/// the target the operator named (review H2, M2).
-pub const FORMAT: u32 = 2;
+/// the target the operator named (review H2, M2). 3: and the SHA-256 of the
+/// hand-over token, which stays on the source (review N-H1).
+pub const FORMAT: u32 = 3;
+/// The hand-over token of an export, in `memory/moved-out/<id>/`.
+pub const HAND_OVER_TOKEN: &str = "hand-over.token";
+/// The source's one decision about an export: handed over or reopened.
+pub const DECISION_FILE: &str = "decision.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATA_DIR: &str = "data";
 /// The WhatsApp login state (Baileys' multi-file auth state).
@@ -115,6 +141,7 @@ pub const LOCAL_FILES: &[&str] = &[
     "vault_sync.db",
     "vault_index.db",
     "backup_offsite.db",
+    "control-plane-elsewhere.json",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +183,13 @@ pub struct BundleManifest {
     /// The target the operator named at the export (`--target`).
     #[serde(default)]
     pub target: String,
+    /// The source's workspace root, for the printed hand-over command.
+    #[serde(default)]
+    pub source_root: String,
+    /// SHA-256 (hex) of the hand-over token; the token itself never leaves
+    /// the source except through `hand-over` (review N-H1).
+    #[serde(default)]
+    pub hand_over_sha256: String,
     pub entries: Vec<Entry>,
 }
 
@@ -208,6 +242,16 @@ fn hostname() -> String {
     }
     let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+fn random_hex(n: usize) -> Result<String> {
+    let mut r = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut r)?;
+    Ok(r.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn new_id() -> Result<String> {
@@ -566,15 +610,62 @@ fn next_seq(root: &Path) -> Result<(u64, Option<String>)> {
     Ok((max + 1, parent))
 }
 
-/// Whether this machine holds the live control plane by its move records:
-/// not fenced, and its latest move record is an import. Read by the install
-/// scripts before they enable control jobs (review H4).
-pub fn live(root: &Path) -> Result<bool> {
-    let root = canonical_root(root)?;
-    if restore_gate::fence(&root).is_some() || restore_gate::gate_file(&root).is_some() {
-        return Ok(false);
+/// Whether this machine holds the control plane, as every script reads it
+/// (`nucleus deploy move live`, review N-M1–N-M3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveState {
+    /// Its latest move record is an import, or an export that was reopened
+    /// (a reopen restores the state before the export), and nothing fences it.
+    Live(String),
+    /// Fenced by a move, retired, or no move recorded here (a target before
+    /// its import; a control plane that never moved says so with the install
+    /// scripts' `--first-control-plane`).
+    Standby(String),
+    /// Cannot be decided now (a restore or move holds the gate, a marker
+    /// cannot be read): the scripts change nothing.
+    Unknown(String),
+}
+
+pub fn live_state(root: &Path) -> LiveState {
+    let root = match canonical_root(root) {
+        Ok(r) => r,
+        Err(e) => return LiveState::Unknown(format!("{e:#}")),
+    };
+    if let Some(g) = restore_gate::gate_file(&root) {
+        return LiveState::Unknown(format!("the restore gate is closed by {} ({}); ask again when it ends", g.txn, g.reason));
     }
-    Ok(records(&root)?.last().is_some_and(|r| r.direction == "in"))
+    if let Some(f) = restore_gate::fence(&root) {
+        return match f.direction.as_str() {
+            "out" => LiveState::Standby(format!("fenced: the control plane moved out to {} (move {})", f.peer, f.move_id)),
+            "in" => LiveState::Standby(format!("fenced: the import of move {} did not finish", f.move_id)),
+            _ => LiveState::Unknown(f.reason),
+        };
+    }
+    if let Some(e) = restore_gate::elsewhere(&root) {
+        if e.move_id == "unknown" {
+            return LiveState::Unknown(e.peer);
+        }
+        return LiveState::Standby(format!("retired: the control plane runs on {} (move {})", e.peer, e.move_id));
+    }
+    let recs = match records(&root) {
+        Ok(r) => r,
+        Err(e) => return LiveState::Unknown(format!("the move records cannot be read: {e:#}")),
+    };
+    match recs.last() {
+        None => LiveState::Standby(
+            "no move recorded here (a target before its import; a control plane that never moved is installed with --first-control-plane)".into(),
+        ),
+        Some(r) if r.direction == "in" => LiveState::Live(format!("imported move {}", r.move_id)),
+        Some(r) if r.direction == "out" && r.reopened_at.is_some() => {
+            LiveState::Live(format!("the export of move {} was reopened here", r.move_id))
+        }
+        Some(r) => LiveState::Standby(format!("the control plane moved out (move {})", r.move_id)),
+    }
+}
+
+/// [`live_state`] is [`LiveState::Live`].
+pub fn live(root: &Path) -> Result<bool> {
+    Ok(matches!(live_state(root), LiveState::Live(_)))
 }
 
 // ── what a move must wait for ──────────────────────────────────────────────
@@ -749,12 +840,16 @@ pub fn export(root: &Path, bundle: &Path, opts: &ExportOptions) -> Result<Export
     if !late.is_empty() {
         return Err(undo_copy(&root, anyhow::anyhow!("{}", late.join("; "))));
     }
-    let meta = Meta { id: id.clone(), seq, parent: parent_move, target: opts.target.trim().to_string() };
+    let token = match random_hex(32) {
+        Ok(t) => t,
+        Err(e) => return Err(undo_copy(&root, e)),
+    };
+    let meta = Meta { id: id.clone(), seq, parent: parent_move, target: opts.target.trim().to_string(), token };
     let manifest = match copy_out(&root, bundle, &meta, opts.hook) {
         Ok(m) => m,
         Err(e) => return Err(undo_copy(&root, e)),
     };
-    match fence_out(&root, bundle, &manifest, opts.hook) {
+    match fence_out(&root, bundle, &manifest, &meta.token, opts.hook) {
         Ok(()) => {}
         Err(FenceError::Undone(e)) => return Err(undo_copy(&root, e)),
         Err(FenceError::Stuck(e)) => {
@@ -779,6 +874,8 @@ struct Meta {
     seq: u64,
     parent: Option<String>,
     target: String,
+    /// The hand-over token: only its hash goes into the bundle.
+    token: String,
 }
 
 /// `PRAGMA data_version` of a connection held across the copy: it changes
@@ -871,6 +968,8 @@ fn copy_out(root: &Path, bundle: &Path, meta: &Meta, hook: Hook) -> Result<Bundl
         created_at: now(),
         source_host: hostname(),
         target: meta.target.clone(),
+        source_root: root.display().to_string(),
+        hand_over_sha256: sha256_hex(&meta.token),
         entries,
     };
     verify_bundle(bundle, &manifest)?;
@@ -888,7 +987,7 @@ enum FenceError {
 /// Fence the source (review M3): the records first, then the fence, then
 /// the login state leaves the workspace. Any failure is undone in reverse
 /// order before the gate opens.
-fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, hook: Hook) -> std::result::Result<(), FenceError> {
+fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, token: &str, hook: Hook) -> std::result::Result<(), FenceError> {
     let aside = root.join(MOVED_OUT).join(&m.move_id);
     let auth = root.join(AUTH_DIR);
     let auth_aside = aside.join("whatsapp-auth");
@@ -896,6 +995,11 @@ fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, hook: Hook) -> std:
         std::fs::create_dir_all(root.join(MOVED_OUT))?;
         std::fs::create_dir(&aside).with_context(|| format!("creating {}", aside.display()))?;
         std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o700))?;
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode_0600().open(aside.join(HAND_OVER_TOKEN))?;
+            f.write_all(token.as_bytes())?;
+            f.sync_all()?;
+        }
         write_json(&aside.join(MANIFEST_FILE), m)?;
         write_json(
             &aside.join("move.json"),
@@ -964,7 +1068,10 @@ fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, hook: Hook) -> std:
 /// Check every file of a bundle against its manifest.
 pub fn verify_bundle(bundle: &Path, m: &BundleManifest) -> Result<()> {
     if m.format != FORMAT {
-        bail!("bundle format {} is not {FORMAT}", m.format);
+        bail!("bundle format {} is not {FORMAT}; export it again with this version", m.format);
+    }
+    if m.hand_over_sha256.len() != 64 {
+        bail!("the bundle carries no hand-over hash; export it again with this version");
     }
     let mut seen = std::collections::BTreeSet::new();
     for e in &m.entries {
@@ -1011,6 +1118,12 @@ pub struct ImportOptions {
     /// The move id the operator confirms (printed by the dry run); the
     /// import itself refuses without it (review H2).
     pub move_id: Option<String>,
+    /// The hand-over token, read live from the source (review N-H1); the
+    /// import refuses without it.
+    pub hand_over: Option<String>,
+    /// Tests only: called at `before_lock` (after the checks, before the
+    /// writers lock) with the workspace root.
+    pub hook: Option<fn(&str, &Path) -> Result<()>>,
 }
 
 #[derive(Debug)]
@@ -1104,8 +1217,25 @@ fn sequence_refusals(root: &Path, m: &BundleManifest, refusals: &mut Vec<String>
     Ok((returning, false))
 }
 
+/// The command that runs an import with the source's live hand-over.
+pub fn hand_over_command(m: &BundleManifest, bundle: &Path) -> String {
+    let root = if m.source_root.is_empty() { "<workspace>".to_string() } else { m.source_root.clone() };
+    format!(
+        "ssh {host} '{root}/target/release/nucleus deploy move hand-over --root {root} --move-id {id}' | nucleus deploy move import --from {b} --move-id {id} --hand-over-stdin",
+        host = m.source_host,
+        id = m.move_id,
+        b = bundle.display()
+    )
+}
+
+/// The export this machine is fenced out by, whose stale login copy a
+/// returning import deletes (review N-L7).
+fn stale_export(root: &Path, m: &BundleManifest) -> Option<String> {
+    restore_gate::fence(root).filter(|f| f.direction == "out" && f.move_id != m.move_id && f.move_id != "unknown").map(|f| f.move_id)
+}
+
 /// What an import changes, for the dry run (ADR-041).
-fn import_changes(m: &BundleManifest, existing: &[String]) -> Vec<String> {
+fn import_changes(m: &BundleManifest, existing: &[String], stale: Option<&str>) -> Vec<String> {
     let mut c = Vec::new();
     if !existing.is_empty() {
         c.push(format!("move this machine's own {} to {MOVED_ASIDE}/<time>/ (nothing is deleted)", existing.join(", ")));
@@ -1116,6 +1246,12 @@ fn import_changes(m: &BundleManifest, existing: &[String]) -> Vec<String> {
     ));
     c.push("delete the -wal, -shm and -journal files of each database the bundle replaces (after the set-aside above)".into());
     c.push("start a new authorization epoch; write memory/moved-in/<id>.json; lift the fence".into());
+    if let Some(x) = stale {
+        c.push(format!(
+            "DELETE {MOVED_OUT}/{x}/whatsapp-auth and {MOVED_OUT}/{x}/{HAND_OVER_TOKEN} (the stale login copy and token of the export that fenced this machine)"
+        ));
+    }
+    c.push(format!("remove {} if present (this machine holds the control plane again)", restore_gate::ELSEWHERE_PATH));
     c
 }
 
@@ -1135,9 +1271,20 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         ));
     }
     refusals.extend(busy(&root)?.into_iter().map(|b| format!("{b}; stop the jobs here first")));
+    let stale = stale_export(&root, &manifest);
     if opts.dry_run {
-        let changes = import_changes(&manifest, &existing);
+        let changes = import_changes(&manifest, &existing, stale.as_deref());
         return Ok(ImportOutcome::DryRun { manifest, existing, refusals, changes });
+    }
+    match opts.hand_over.as_deref().map(str::trim) {
+        None | Some("") => refusals.push(format!(
+            "the import needs the source's live hand-over (the bundle alone is not enough): {}",
+            hand_over_command(&manifest, bundle)
+        )),
+        Some(t) if sha256_hex(t) != manifest.hand_over_sha256 => {
+            refusals.push(format!("the hand-over token does not belong to move {id} (from another move, or garbled)"))
+        }
+        Some(_) => {}
     }
     if opts.move_id.as_deref() != Some(id.as_str()) {
         refusals.push(format!(
@@ -1149,6 +1296,9 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         bail!("the import cannot run now:\n{}", refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
     }
 
+    if let Some(h) = opts.hook {
+        h("before_lock", &root)?;
+    }
     let txn = format!("{GATE_IN}{id}");
     let gate = Gate {
         txn: txn.clone(),
@@ -1168,6 +1318,13 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         let late = generations_busy(&root);
         if !late.is_empty() {
             bail!("{}", late.join("; "));
+        }
+        // Review N-L2: the sequence checks again, under the lock (another
+        // import may have finished meanwhile).
+        let mut again = Vec::new();
+        let state = sequence_refusals(&root, &manifest, &mut again)?;
+        if !again.is_empty() || state != (returning, resuming) {
+            bail!("the move state of this machine changed while the import waited: {}", again.join("; "));
         }
         restore_gate::set_fence(
             &root,
@@ -1194,9 +1351,23 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
             return Err(e.context("the import did not finish; this machine stays fenced, run the same import again"));
         }
     };
-    let cleared = restore_gate::clear_fence(&root, &id).and_then(|()| restore_gate::open(&root, &txn));
+    let mut notes = notes;
+    if let Some(x) = &stale {
+        let dir = root.join(MOVED_OUT).join(x);
+        for (p, is_dir) in [(dir.join("whatsapp-auth"), true), (dir.join(HAND_OVER_TOKEN), false)] {
+            let r = if is_dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            match r {
+                Ok(()) => notes.push(format!("deleted {} (stale)", p.strip_prefix(&root).unwrap_or(&p).display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => notes.push(format!("could not delete {}: {e}", p.display())),
+            }
+        }
+    }
+    let cleared = restore_gate::clear_elsewhere(&root)
+        .and_then(|()| restore_gate::clear_fence(&root, &id))
+        .and_then(|()| restore_gate::open(&root, &txn));
     restore_gate::release_exclusive(&root);
-    cleared.context("the import installed everything, but lifting its fence failed; run the same import again")?;
+    cleared.context("the import installed everything, but lifting its fence failed; `nucleus deploy move abort --txn` names the next step")?;
     Ok(ImportOutcome::Done { manifest, set_aside, epoch, notes })
 }
 
@@ -1392,22 +1563,83 @@ fn fenced_out_by(root: &Path, move_id: &str) -> Result<Fence> {
     }
 }
 
+/// The source's one decision about an export (review N-H1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Decision {
+    /// `handed` (the token went to the target), `reopened`, or
+    /// `reopened-after-hand-over`.
+    pub decision: String,
+    pub at: String,
+}
+
+pub fn decision(root: &Path, move_id: &str) -> Result<Option<Decision>> {
+    let p = root.join(MOVED_OUT).join(move_id).join(DECISION_FILE);
+    match std::fs::read_to_string(&p) {
+        Ok(t) => Ok(Some(serde_json::from_str(&t).with_context(|| format!("parsing {}", p.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+    }
+}
+
+/// Record `d` as the decision of `move_id` if there is none yet (`O_EXCL`:
+/// of a concurrent hand-over and reopen, exactly one wins). Returns the
+/// decision that holds afterwards.
+fn decide_once(root: &Path, move_id: &str, d: &str) -> Result<Decision> {
+    let dir = root.join(MOVED_OUT).join(move_id);
+    let p = dir.join(DECISION_FILE);
+    let want = Decision { decision: d.into(), at: now() };
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode_0600().open(&p) {
+        Ok(mut f) => {
+            f.write_all(serde_json::to_string_pretty(&want)?.as_bytes())?;
+            f.sync_all()?;
+            sync_dir(&dir)?;
+            Ok(want)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            decision(root, move_id)?.with_context(|| format!("{} is empty", p.display()))
+        }
+        Err(e) => Err(e).with_context(|| format!("creating {}", p.display())),
+    }
+}
+
+/// The source side of the import (review N-H1): records that move
+/// `move_id` was handed over and returns its token. Refused unless this
+/// machine is still fenced out by that export and it was not reopened; a
+/// second call for the same move returns the same token (an import that
+/// failed runs again).
+pub fn hand_over(root: &Path, move_id: &str) -> Result<String> {
+    let root = canonical_root(root)?;
+    fenced_out_by(&root, move_id)?;
+    let token_path = root.join(MOVED_OUT).join(move_id).join(HAND_OVER_TOKEN);
+    if !token_path.exists() {
+        bail!("move {move_id} has no hand-over token here (reopened, retired, or exported by an older version); it cannot be imported");
+    }
+    let d = decide_once(&root, move_id, "handed")?;
+    if d.decision != "handed" {
+        bail!("move {move_id} was {} here at {}; its bundle is never imported. Delete it", d.decision, d.at);
+    }
+    let token = std::fs::read_to_string(&token_path).with_context(|| format!("reading {}", token_path.display()))?;
+    Ok(token.trim().to_string())
+}
+
 /// What `reopen` changes, for its dry run.
 pub fn reopen_changes(move_id: &str) -> Vec<String> {
     vec![
+        format!("record the decision `reopened` in {MOVED_OUT}/{move_id}/{DECISION_FILE} (a later hand-over of this move is refused)"),
+        format!("DELETE {MOVED_OUT}/{move_id}/{HAND_OVER_TOKEN} (the bundle of this move can never be imported)"),
         format!("move {MOVED_OUT}/{move_id}/whatsapp-auth back to {AUTH_DIR}"),
         format!("record the reopen in {MOVED_OUT}/{move_id}/move.json"),
         format!("remove {} (the fence)", restore_gate::FENCE_PATH),
-        "nothing is deleted".into(),
     ]
 }
 
 /// Undo an export on the source: the login state comes back and the fence
-/// is lifted. Only when the target never ran with the bundle: otherwise the
-/// target has newer state, and the rollback is the reverse move. The
-/// operator names the target (review M2), which must be the one the export
-/// recorded.
-pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -> Result<Vec<String>> {
+/// is lifted. Only before the hand-over (review N-H1): after it the target
+/// may have imported, and the rollback is the reverse move. `after_hand_over`
+/// overrides that for a target whose import never started (the operator
+/// checked `deploy move status` there); the token is destroyed either way.
+/// The operator names the target, which must be the one the export recorded.
+pub fn reopen(root: &Path, move_id: &str, target_checked: &str, after_hand_over: bool, dry_run: bool) -> Result<Vec<String>> {
     let root = canonical_root(root)?;
     let f = fenced_out_by(&root, move_id)?;
     if target_checked.trim().is_empty() || target_checked.trim() != f.peer {
@@ -1417,14 +1649,43 @@ pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -
             f.peer
         );
     }
+    let gens = generations_busy(&root);
+    if !gens.is_empty() {
+        bail!("{}", gens.join("; "));
+    }
     let busy = busy(&root)?;
     if !busy.is_empty() {
         bail!("{}", busy.join("; "));
+    }
+    let handed = || -> anyhow::Error {
+        anyhow::anyhow!(
+            "move {move_id} was handed over to {}: it may have been imported there, so this machine is not reopened. \
+             The rollback is the reverse move (export there, import here). Only if `nucleus deploy move status` on {} shows \
+             no import of move {move_id} and no import is running: --after-hand-over",
+            f.peer,
+            f.peer
+        )
+    };
+    let current = decision(&root, move_id)?;
+    if current.as_ref().is_some_and(|d| d.decision == "handed") && !after_hand_over {
+        return Err(handed());
     }
     if dry_run {
         return Ok(reopen_changes(move_id));
     }
     let dir = root.join(MOVED_OUT).join(move_id);
+    match decide_once(&root, move_id, "reopened")? {
+        d if d.decision == "handed" && after_hand_over => {
+            write_json(&dir.join(DECISION_FILE), &Decision { decision: "reopened-after-hand-over".into(), at: now() })?;
+        }
+        d if d.decision == "handed" => return Err(handed()),
+        _ => {}
+    }
+    match std::fs::remove_file(dir.join(HAND_OVER_TOKEN)) {
+        Ok(()) => sync_dir(&dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("deleting the hand-over token"),
+    }
     let aside = dir.join("whatsapp-auth");
     let auth = root.join(AUTH_DIR);
     if aside.exists() {
@@ -1444,6 +1705,91 @@ pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -
     write_json(&rec_path, &rec)?;
     restore_gate::clear_fence(&root, move_id)?;
     Ok(Vec::new())
+}
+
+// ── an interrupted move (review N-L1) ──────────────────────────────────────
+
+/// How old a move's gate must be before `abort` takes it: past the export's
+/// and import's wait for the writers lock (which they hold from then on).
+pub const ABORT_MIN_AGE: Duration = Duration::from_secs(120);
+
+/// Open the gate of a move whose process is gone (killed half-way). The
+/// export or import that closed it holds the writers lock exclusively until
+/// it ends, so `abort` takes that lock first: refused while the move runs.
+/// - `move-out-<id>` with this move's fence: the export fenced the machine;
+///   only its transient gate is left. Without the fence: the export never
+///   fenced, so its records (and token) are removed and nothing else changed.
+/// - `move-in-<id>` with this move's `in` fence: refused (run the same
+///   import again); without it: nothing or everything was installed, and
+///   only the gate is left.
+pub fn abort(root: &Path, txn: &str, dry_run: bool, lock_timeout: Duration) -> Result<Vec<String>> {
+    let root = canonical_root(root)?;
+    let g = restore_gate::gate_file(&root).context("the restore gate is open; nothing to abort")?;
+    if g.txn != txn {
+        bail!("the restore gate is held by {}, not by {txn}", g.txn);
+    }
+    let (out, id) = if let Some(id) = txn.strip_prefix(GATE_OUT) {
+        (true, id.to_string())
+    } else if let Some(id) = txn.strip_prefix(GATE_IN) {
+        (false, id.to_string())
+    } else {
+        bail!("{txn} is not a move's gate; a restore's gate is handled by `nucleus generations`");
+    };
+    let age = chrono::DateTime::parse_from_rfc3339(&g.since)
+        .map(|t| chrono::Utc::now().signed_duration_since(t).to_std().unwrap_or_default())
+        .map_err(|e| anyhow::anyhow!("the gate's time `{}` cannot be read ({e})", g.since))?;
+    if age < ABORT_MIN_AGE {
+        bail!("the gate of {txn} closed {}s ago; a move may still be waiting for the writers lock. Try again in {}s", age.as_secs(), ABORT_MIN_AGE.as_secs());
+    }
+    let fence = restore_gate::fence(&root);
+    let dir = root.join(MOVED_OUT).join(&id);
+    let mut changes = Vec::new();
+    if out {
+        if fence.as_ref().is_some_and(|f| f.direction == "out" && f.move_id == id) {
+            changes.push(format!("the export of move {id} fenced this machine; only its gate is left"));
+        } else {
+            if fence.is_some() {
+                bail!("this machine is fenced by another move; {txn} is not aborted here");
+            }
+            if dir.join("whatsapp-auth").exists() {
+                bail!("{} exists without the fence; move it back to {AUTH_DIR} by hand, then run this again", dir.join("whatsapp-auth").display());
+            }
+            if dir.exists() {
+                let bundle = std::fs::read_to_string(dir.join("move.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<MoveRecord>(&t).ok())
+                    .map(|r| r.other);
+                changes.push(format!("DELETE {MOVED_OUT}/{id} (the records and token of an export that never fenced)"));
+                if let Some(b) = bundle {
+                    changes.push(format!("then delete the bundle at {b} yourself (it can never be imported: its token is gone)"));
+                }
+            } else {
+                changes.push(format!("the export of move {id} stopped before it fenced; nothing of it is left here but its gate"));
+            }
+        }
+    } else if fence.as_ref().is_some_and(|f| f.direction == "in" && f.move_id == id) {
+        bail!("the import of move {id} did not finish: run the same import again");
+    } else {
+        changes.push(format!("the import of move {id} left only its gate ({})", if root.join(MOVED_IN).join(format!("{id}.json")).exists() { "it is recorded as imported" } else { "nothing was installed" }));
+    }
+    changes.push(format!("remove {} ({txn})", restore_gate::GATE_PATH));
+    if dry_run {
+        return Ok(changes);
+    }
+    let gate = Gate { txn: txn.to_string(), since: g.since.clone(), reason: g.reason.clone() };
+    if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, lock_timeout) {
+        restore_gate::release_exclusive(&root);
+        return Err(e.context("the writers lock is held: a move or a writer still runs; nothing changed"));
+    }
+    let r = (|| -> Result<()> {
+        if out && !fence.as_ref().is_some_and(|f| f.move_id == id) && dir.exists() {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+        }
+        restore_gate::open(&root, txn)
+    })();
+    restore_gate::release_exclusive(&root);
+    r?;
+    Ok(changes)
 }
 
 // ── retire (the source becomes a node) ─────────────────────────────────────
@@ -1474,8 +1820,47 @@ pub fn retire_changes(root: &Path, move_id: &str) -> Result<Vec<String>> {
             "DELETE {MOVED_OUT}/{move_id}/whatsapp-auth (the stale copy of the WhatsApp login; the target holds the live one)"
         ));
     }
+    c.push(format!("DELETE {MOVED_OUT}/{move_id}/{HAND_OVER_TOKEN} if present"));
+    c.push(format!(
+        "write {} (the control-plane commands and databases are refused here from now on)",
+        restore_gate::ELSEWHERE_PATH
+    ));
     c.push(format!("remove {} (the fence)", restore_gate::FENCE_PATH));
     Ok(c)
+}
+
+/// Why `retire` cannot run now (also shown by its dry run, review N-L8).
+pub fn retire_refusals(root: &Path, move_id: &str, checks: &RetireChecks) -> Result<Vec<String>> {
+    let root = canonical_root(root)?;
+    let mut r = Vec::new();
+    if let Err(e) = fenced_out_by(&root, move_id) {
+        r.push(format!("{e:#}"));
+        return Ok(r);
+    }
+    match decision(&root, move_id)? {
+        Some(d) if d.decision == "handed" => {}
+        Some(d) => r.push(format!("move {move_id} was {} here; there is nothing to retire", d.decision)),
+        None => r.push(format!(
+            "move {move_id} was never handed over (no import on the target asked for it); the target does not run it"
+        )),
+    }
+    if checks.role.as_deref() != Some("node") {
+        r.push(format!(
+            "NUCLEUS_MACHINE_ROLE is `{}` here; set it to `node` in .env and install the node jobs (tools/launchd/install.sh or tools/systemd/install.sh) before retiring",
+            checks.role.as_deref().unwrap_or("")
+        ));
+    }
+    if !checks.installed_control_jobs.is_empty() {
+        r.push(format!(
+            "control job(s) still installed or loaded here: {}; they would start against an empty state once the fence is lifted. \
+             Run the install script with NUCLEUS_MACHINE_ROLE=node first (it removes them)",
+            checks.installed_control_jobs.join(", ")
+        ));
+    }
+    // Review N-L3: a window's rollback would restore the stale databases.
+    r.extend(generations_busy(&root));
+    r.extend(busy(&root)?);
+    Ok(r)
 }
 
 /// After the target runs: move the stale state the bundle carried out of
@@ -1485,24 +1870,11 @@ pub fn retire_changes(root: &Path, move_id: &str) -> Result<Vec<String>> {
 /// loaded here (review H3). Returns the folder the state went to.
 pub fn retire(root: &Path, move_id: &str, checks: &RetireChecks) -> Result<PathBuf> {
     let root = canonical_root(root)?;
-    fenced_out_by(&root, move_id)?;
-    if checks.role.as_deref() != Some("node") {
-        bail!(
-            "NUCLEUS_MACHINE_ROLE is `{}` here; set it to `node` in .env and install the node jobs (tools/launchd/install.sh or tools/systemd/install.sh) before retiring",
-            checks.role.as_deref().unwrap_or("")
-        );
+    let refusals = retire_refusals(&root, move_id, checks)?;
+    if !refusals.is_empty() {
+        bail!("retire cannot run now:\n{}", refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
     }
-    if !checks.installed_control_jobs.is_empty() {
-        bail!(
-            "control job(s) still installed or loaded here: {}; they would start against an empty state once the fence is lifted. \
-             Run the install script with NUCLEUS_MACHINE_ROLE=node first (it removes them)",
-            checks.installed_control_jobs.join(", ")
-        );
-    }
-    let busy = busy(&root)?;
-    if !busy.is_empty() {
-        bail!("{}", busy.join("; "));
-    }
+    let peer = restore_gate::fence(&root).map(|f| f.peer).unwrap_or_default();
     let dir = root.join(MOVED_OUT).join(move_id);
     let manifest: BundleManifest = serde_json::from_str(
         &std::fs::read_to_string(dir.join(MANIFEST_FILE)).with_context(|| format!("reading {}", dir.join(MANIFEST_FILE).display()))?,
@@ -1535,11 +1907,19 @@ pub fn retire(root: &Path, move_id: &str, checks: &RetireChecks) -> Result<PathB
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("deleting {}", auth_copy.display())),
     }
+    match std::fs::remove_file(dir.join(HAND_OVER_TOKEN)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("deleting the hand-over token"),
+    }
     let rec_path = dir.join("move.json");
     let text = std::fs::read_to_string(&rec_path).with_context(|| format!("reading {}", rec_path.display()))?;
     let mut rec = serde_json::from_str::<MoveRecord>(&text).with_context(|| format!("parsing {}", rec_path.display()))?;
     rec.set_aside = Some(to.display().to_string());
     write_json(&rec_path, &rec)?;
+    // The marker before the fence goes: the machine is never open for the
+    // control-plane commands in between.
+    restore_gate::set_elsewhere(&root, &restore_gate::Elsewhere { move_id: move_id.to_string(), peer, since: now() })?;
     restore_gate::clear_fence(&root, move_id)?;
     Ok(to)
 }
@@ -1558,8 +1938,22 @@ pub fn status(root: &Path) -> Result<String> {
         }
         (Some(f), _) => s.push_str(&format!("fenced: {} ({})\n", f.txn(), f.reason)),
         (None, Some(g)) => s.push_str(&format!("the restore gate is closed by {} ({})\n", g.txn, g.reason)),
-        (None, None) => s.push_str("not fenced: this machine's state is live\n"),
+        (None, None) => {}
     }
+    if let Some(g) = restore_gate::gate_file(&root).filter(|g| g.txn.starts_with(GATE_OUT) || g.txn.starts_with(GATE_IN)) {
+        s.push_str(&format!(
+            "the gate of {} is closed since {}: if no `nucleus deploy move` runs now, it was interrupted; `nucleus deploy move abort --txn {} --dry-run` shows what clearing it does\n",
+            g.txn, g.since, g.txn
+        ));
+    }
+    if let Some(e) = restore_gate::elsewhere(&root) {
+        s.push_str(&format!("retired: the control plane runs on {} (move {}); the control-plane commands are refused here\n", e.peer, e.move_id));
+    }
+    s.push_str(&match live_state(&root) {
+        LiveState::Live(w) => format!("live: this machine holds the control plane ({w})\n"),
+        LiveState::Standby(w) => format!("standby: {w}\n"),
+        LiveState::Unknown(w) => format!("unknown: {w}\n"),
+    });
     for rec in records(&root)? {
         s.push_str(&format!(
             "move {} {} at {} (sequence {}, {} entries, {}){}{}\n",
@@ -1569,7 +1963,11 @@ pub fn status(root: &Path) -> Result<String> {
             rec.seq,
             rec.entries,
             if rec.peer.is_empty() { rec.other.clone() } else { rec.peer.clone() },
-            rec.reopened_at.map(|r| format!(", reopened at {r}")).unwrap_or_default(),
+            match (rec.direction.as_str(), decision(&root, &rec.move_id).ok().flatten()) {
+                ("out", Some(d)) => format!(", {} at {}", d.decision, d.at),
+                ("out", None) => ", not handed over".to_string(),
+                _ => String::new(),
+            } + &rec.reopened_at.map(|r| format!(", reopened at {r}")).unwrap_or_default(),
             rec.set_aside.filter(|_| rec.direction == "out").map(|p| format!(", retired: stale state in {p}")).unwrap_or_default()
         ));
     }

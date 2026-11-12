@@ -93,6 +93,25 @@ enum MoveCmd {
         /// The bundle's move id, as the dry run prints it (confirms the bundle).
         #[arg(long)]
         move_id: Option<String>,
+        /// Read the hand-over token from stdin, piped from the source's
+        /// `deploy move hand-over` (the import refuses without it).
+        #[arg(long)]
+        hand_over_stdin: bool,
+    },
+    /// On the source, at import time: record that the move was handed over
+    /// and print its token for the target's import (pipe it, never show it).
+    /// Refused after a reopen; after it, `reopen` is refused.
+    HandOver {
+        #[arg(long)]
+        move_id: String,
+    },
+    /// Clear the gate of a move whose export or import was killed half-way.
+    Abort {
+        /// The gate's transaction, as `deploy move status` names it.
+        #[arg(long)]
+        txn: String,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Undo an export on this machine (only when the target never imported it).
     Reopen {
@@ -102,6 +121,10 @@ enum MoveCmd {
         /// shows no import of this move.
         #[arg(long, default_value = "")]
         target_checked: String,
+        /// Reopen although the move was handed over: only when the target's
+        /// import never started (its `deploy move status` shows no import).
+        #[arg(long)]
+        after_hand_over: bool,
         #[arg(long)]
         dry_run: bool,
         /// Enable and start the control plane's jobs again.
@@ -121,9 +144,9 @@ enum MoveCmd {
     },
     /// Whether this machine is fenced, and the moves it took part in.
     Status,
-    /// Exit 0 when this machine holds the live control plane by its move
-    /// records (not fenced, last move an import); read by the install
-    /// scripts before they enable control jobs.
+    /// Whether this machine holds the control plane, as every script reads
+    /// it: exit 0 and `live`, exit 3 and `standby` (fenced, retired, or no
+    /// import yet), anything else is unknown (the scripts change nothing).
     Live,
 }
 
@@ -158,8 +181,19 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
                     | MoveCmd::Import { dry_run: true, .. }
                     | MoveCmd::Reopen { dry_run: true, .. }
                     | MoveCmd::Retire { dry_run: true, .. }
+                    | MoveCmd::Abort { dry_run: true, .. }
             }
     );
+    // The hand-over runs on the source over ssh from the target's terminal
+    // (no controlling terminal there): the operator's terminal or a detached
+    // process, never a Claude or Nucleus session (review N-H1).
+    if matches!(cmd, Cmd::Move { cmd: MoveCmd::HandOver { .. } }) {
+        return match origin {
+            Origin::Terminal | Origin::Detached => Ok(()),
+            Origin::Unknown(r) => bail!("nucleus deploy cannot identify its caller: {r}"),
+            _ => bail!("the hand-over is run by the target's import (ssh from its terminal), not by a Claude or Nucleus session"),
+        };
+    }
     match origin {
         Origin::Unknown(r) => bail!("nucleus deploy cannot identify its caller: {r}"),
         _ if read_only => Ok(()),
@@ -172,6 +206,10 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
 }
 
 const WRITER_TIMEOUT: Duration = Duration::from_secs(30);
+/// `deploy move live`: exit status for standby, and for a state that cannot
+/// be decided (any other status, a missing binary included, is unknown too).
+pub const LIVE_STANDBY_EXIT: i32 = 3;
+pub const LIVE_UNKNOWN_EXIT: i32 = 4;
 
 pub async fn run(args: Vec<OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
@@ -237,14 +275,40 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             print!("{}", moving::status(root)?);
             Ok(())
         }
-        MoveCmd::Live => {
-            if moving::live(root)? {
-                println!("live: this machine holds the control plane");
+        MoveCmd::Live => match moving::live_state(root) {
+            moving::LiveState::Live(w) => {
+                println!("live: {w}");
                 Ok(())
-            } else {
-                println!("not live: this machine is fenced, or its last move was not an import");
-                std::process::exit(1);
             }
+            moving::LiveState::Standby(w) => {
+                println!("standby: {w}");
+                std::process::exit(LIVE_STANDBY_EXIT);
+            }
+            moving::LiveState::Unknown(w) => {
+                println!("unknown: {w}");
+                std::process::exit(LIVE_UNKNOWN_EXIT);
+            }
+        },
+        MoveCmd::HandOver { move_id } => {
+            // SAFETY: isatty on a standard descriptor.
+            if unsafe { libc::isatty(1) } == 1 {
+                bail!("the hand-over token is not shown on a terminal: pipe it into the target's import (`ssh <this machine> 'nucleus deploy move hand-over …' | nucleus deploy move import … --hand-over-stdin`)");
+            }
+            let token = moving::hand_over(root, &move_id)?;
+            println!("{token}");
+            eprintln!("move {move_id} handed over: `reopen` is refused here from now on; the rollback is the reverse move");
+            Ok(())
+        }
+        MoveCmd::Abort { txn, dry_run } => {
+            let changes = moving::abort(root, &txn, dry_run, Duration::from_secs(5))?;
+            println!("{} {txn}:", if dry_run { "abort would clear" } else { "aborted" });
+            for c in changes {
+                println!("  - {c}");
+            }
+            if dry_run {
+                println!("dry run: nothing changed");
+            }
+            Ok(())
         }
         MoveCmd::Export { to, dry_run, stop, target } => {
             if stop {
@@ -277,8 +341,10 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                         "exported move {id} (sequence {seq}, {n} entries) for {target} to {b}\n\
                          this machine is fenced ({fence}): Nucleus commands refuse to run here, and the WhatsApp login state is in {out}/{id}/whatsapp-auth\n\
                          next: copy the bundle to {target} (e.g. rsync -a over the tailnet), then there:\n  \
-                         nucleus deploy move import --from <bundle> --dry-run\n  nucleus deploy move import --from <bundle> --move-id {id} --start\n\
-                         rollback before {target} imported it: nucleus deploy move reopen --move-id {id} --target-checked {target} --start",
+                         nucleus deploy move import --from <bundle> --dry-run\n  {cmd} --start\n\
+                         the bundle alone cannot be imported: the import asks this machine for the hand-over (ssh), which is refused after a reopen\n\
+                         rollback before the hand-over: nucleus deploy move reopen --move-id {id} --target-checked {target} --start",
+                        cmd = moving::hand_over_command(&manifest, Path::new("<bundle>")),
                         id = manifest.move_id,
                         seq = manifest.seq,
                         n = manifest.entries.len(),
@@ -291,8 +357,19 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             }
             Ok(())
         }
-        MoveCmd::Import { from, dry_run, set_aside_existing, start, move_id } => {
-            let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT, move_id };
+        MoveCmd::Import { from, dry_run, set_aside_existing, start, move_id, hand_over_stdin } => {
+            let hand_over = if hand_over_stdin && !dry_run {
+                use std::io::Read;
+                let mut t = String::new();
+                std::io::stdin().take(4096).read_to_string(&mut t)?;
+                if t.trim().is_empty() {
+                    bail!("no hand-over token on stdin: the source refused the hand-over or could not be reached (see its message above)");
+                }
+                Some(t)
+            } else {
+                None
+            };
+            let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT, move_id, hand_over, hook: None };
             match moving::import(root, &from, &opts)? {
                 moving::ImportOutcome::DryRun { manifest, existing, refusals, changes } => {
                     println!(
@@ -313,7 +390,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                         println!("  - {c}");
                     }
                     if refusals.is_empty() {
-                        println!("the import can run: nucleus deploy move import --from {} --move-id {} [--start]", from.display(), manifest.move_id);
+                        println!("the import can run, with the source's live hand-over:\n  {} [--start]", moving::hand_over_command(&manifest, &from));
                     } else {
                         println!("refused:");
                         for r in refusals {
@@ -343,10 +420,23 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             Ok(())
         }
         MoveCmd::Retire { move_id, target_runs, dry_run } => {
+            let m = units::Manifest::load(root)?;
+            let control: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
+            let checks = moving::RetireChecks {
+                role: services::machine_role(root),
+                installed_control_jobs: services::for_this_machine(&m).installed(&control)?,
+            };
             if dry_run {
                 println!("retire of move {move_id} would:");
                 for c in moving::retire_changes(&std::fs::canonicalize(root)?, &move_id)? {
                     println!("  - {c}");
+                }
+                let refusals = moving::retire_refusals(root, &move_id, &checks)?;
+                if !refusals.is_empty() {
+                    println!("refused now:");
+                    for r in refusals {
+                        println!("  - {r}");
+                    }
                 }
                 println!("dry run: nothing changed");
                 return Ok(());
@@ -354,12 +444,6 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             if !target_runs {
                 bail!("retire sets this machine's copy of the control plane aside for good; pass --target-runs once the target runs it (tools/systemd/check.sh there)");
             }
-            let m = units::Manifest::load(root)?;
-            let control: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
-            let checks = moving::RetireChecks {
-                role: services::machine_role(root),
-                installed_control_jobs: services::for_this_machine(&m).installed(&control)?,
-            };
             let to = moving::retire(root, &move_id, &checks)?;
             println!(
                 "move {move_id} retired here: the stale state is in {}, the stale login copy is deleted, the fence is lifted; this machine runs as a node now. \
@@ -368,8 +452,8 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             );
             Ok(())
         }
-        MoveCmd::Reopen { move_id, target_checked, dry_run, start } => {
-            let changes = moving::reopen(root, &move_id, &target_checked, dry_run)?;
+        MoveCmd::Reopen { move_id, target_checked, after_hand_over, dry_run, start } => {
+            let changes = moving::reopen(root, &move_id, &target_checked, after_hand_over, dry_run)?;
             if dry_run {
                 println!("reopen of move {move_id} would:");
                 for c in changes {
@@ -378,7 +462,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                 println!("dry run: nothing changed");
                 return Ok(());
             }
-            println!("move {move_id} undone here: the WhatsApp login state is back and the fence is lifted; delete the bundle and never import it");
+            println!("move {move_id} undone here: the WhatsApp login state is back, the hand-over token is destroyed (the bundle can never be imported) and the fence is lifted; delete the bundle");
             if start {
                 let m = units::Manifest::load(root)?;
                 let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
@@ -432,5 +516,13 @@ mod tests {
         assert!(authorize(&Origin::Terminal, &cmd(&["move", "import", "--from", "/x"])).is_ok());
         assert!(authorize(&Origin::Detached, &cmd(&["move", "export", "--to", "/x"])).is_err());
         assert!(authorize(&Origin::Unknown("x".into()), &cmd(&["units", "check"])).is_err());
+        // Review N-H1: the hand-over runs over ssh (detached) or in a terminal.
+        assert!(authorize(&Origin::Detached, &cmd(&["move", "hand-over", "--move-id", "a"])).is_ok());
+        assert!(authorize(&Origin::Terminal, &cmd(&["move", "hand-over", "--move-id", "a"])).is_ok());
+        assert!(authorize(&op, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&nucleus, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&Origin::Unknown("x".into()), &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, &cmd(&["move", "abort", "--txn", "move-out-a"])).is_err());
+        assert!(authorize(&op, &cmd(&["move", "abort", "--txn", "move-out-a", "--dry-run"])).is_ok());
     }
 }

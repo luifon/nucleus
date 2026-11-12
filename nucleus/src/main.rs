@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
     // that can write to them runs (the rollback and the checks still do).
     // `deploy move` sets and lifts the ADR-047 move fence and is the only
     // `deploy` subcommand exempt from the gate (review M4).
-    let gate_name = if name == "deploy" && argv.get(1).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
+    let gate_name = if name == "deploy" && deploy_subcommand(&argv[1..]).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
     nucleus_core::restore_gate::check(&gate_name, &nucleus_core::restore_gate::roots_of_this_process())?;
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
@@ -200,5 +200,41 @@ async fn main() -> Result<()> {
             eprint!("{USAGE}");
             bail!("unknown command: {other}");
         }
+    }
+}
+
+/// The subcommand of `nucleus deploy …`, past its global options (`--root
+/// <dir>` or `--root=<dir>`, review N-L5): `deploy --root X move …` is a
+/// move as much as `deploy move --root X …`.
+fn deploy_subcommand(args: &[OsString]) -> Option<String> {
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(|a| a.to_string_lossy().to_string()) {
+        if a == "--root" {
+            i += 2;
+        } else if a.starts_with("--root=") {
+            i += 1;
+        } else {
+            return Some(a);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod deploy_gate_tests {
+    use super::deploy_subcommand;
+    use std::ffi::OsString;
+
+    fn v(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_move_subcommand_is_found_past_the_global_root() {
+        assert_eq!(deploy_subcommand(&v(&["move", "status"])).as_deref(), Some("move"));
+        assert_eq!(deploy_subcommand(&v(&["--root", "/w", "move", "reopen"])).as_deref(), Some("move"));
+        assert_eq!(deploy_subcommand(&v(&["--root=/w", "move"])).as_deref(), Some("move"));
+        assert_eq!(deploy_subcommand(&v(&["--root", "/w", "units", "write"])).as_deref(), Some("units"));
+        assert_eq!(deploy_subcommand(&v(&["--root"])), None);
     }
 }

@@ -60,6 +60,17 @@
 //! move id, removes it. For every writer it counts as a closed gate:
 //! [`closed`], [`check`] and [`admit`] report it, and the WhatsApp scripts
 //! read it too.
+//!
+//! **A retired control plane** (`memory/control-plane-elsewhere.json`,
+//! ADR-047 review N-M4). `nucleus deploy move retire` writes it on the
+//! machine the control plane left, once that machine runs as a node. It is
+//! not a closed gate: the node's own jobs run. But the control-plane
+//! commands ([`CONTROL_COMMANDS`], refused by [`check`]) and every open of a
+//! control-plane database ([`CONTROL_DBS`], refused by [`admit_db`]) are
+//! refused there, so a reminder, task or WhatsApp message written by a
+//! session on the node fails loudly instead of landing in a database that
+//! nothing runs. The WhatsApp scripts treat it as a closed gate. The import
+//! of a later move back to this machine removes it.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -98,6 +109,82 @@ pub const EXEMPT: &[&str] = &[
     "--help",
     "help",
 ];
+
+/// The marker of a machine the control plane moved away from for good
+/// (see the module documentation).
+pub const ELSEWHERE_PATH: &str = "memory/control-plane-elsewhere.json";
+
+/// Commands that belong to the control plane: refused on a retired machine.
+pub const CONTROL_COMMANDS: &[&str] = &[
+    "discord",
+    "dashboard",
+    "reminders",
+    "needs-you",
+    "tasks",
+    "work",
+    "events",
+    "session-send",
+    "distiller",
+    "skill-gap-learner",
+    "gmail-metabolism",
+    "news-fetcher",
+    "vault-check",
+];
+
+/// The control plane's queues and ledgers (file names under `memory/`): a
+/// row written into one of them on a retired machine would never be acted
+/// on, so [`admit_db`] refuses to open them there.
+pub const CONTROL_DBS: &[&str] = &["reminders.db", "tasks.db", "whatsapp.db", "work.db"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// The move that took the control plane away (`retire` of that move).
+    pub move_id: String,
+    /// Where it runs now, as the operator named the target.
+    pub peer: String,
+    pub since: String,
+}
+
+pub fn elsewhere_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(ELSEWHERE_PATH)
+}
+
+/// The retired-control-plane marker, if any. Unreadable counts as present
+/// (peer `unknown`), so the control commands stay refused.
+pub fn elsewhere(workspace_root: &Path) -> Option<Elsewhere> {
+    read_json(&elsewhere_path(workspace_root), |reason| Elsewhere {
+        move_id: "unknown".into(),
+        peer: format!("unknown ({reason})"),
+        since: String::new(),
+    })
+}
+
+/// Write the marker (only `nucleus deploy move retire`).
+pub fn set_elsewhere(workspace_root: &Path, e: &Elsewhere) -> Result<()> {
+    let path = elsewhere_path(workspace_root);
+    let tmp = write_synced(&path, e)?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    sync_parent(&path)
+}
+
+/// Remove the marker (only the import of a move back to this machine).
+pub fn clear_elsewhere(workspace_root: &Path) -> Result<()> {
+    let path = elsewhere_path(workspace_root);
+    match std::fs::remove_file(&path) {
+        Ok(()) => sync_parent(&path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+fn elsewhere_refusal(root: &Path, e: &Elsewhere, what: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the control plane runs on {} since the move {} (this machine, {}, is a node now); {what} is not done here: run it there",
+        e.peer,
+        e.move_id,
+        root.display()
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Gate {
@@ -301,6 +388,11 @@ pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
         return Ok(());
     }
     for root in roots {
+        if CONTROL_COMMANDS.contains(&command) {
+            if let Some(e) = elsewhere(root) {
+                return Err(elsewhere_refusal(root, &e, &format!("`nucleus {command}`")));
+            }
+        }
         if let Some(g) = closed(root) {
             bail!(
                 "a database restore is in progress in {}, or a control-plane move fenced it ({}, since {}: {}); `nucleus {command}` does not run until it ends",
@@ -539,9 +631,20 @@ pub struct Acquired {
 
 /// [`admit`] for the root of the database at `db`; a database outside a
 /// `memory/` directory needs no admission.
+///
+/// On a retired machine ([`elsewhere`]) a control-plane database
+/// ([`CONTROL_DBS`]) is refused before anything opens it.
 pub fn admit_db(db: &Path) -> Result<()> {
     match root_of_db(db) {
-        Some(root) => admit(&root),
+        Some(root) => {
+            let name = db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if CONTROL_DBS.contains(&name.as_str()) {
+                if let Some(e) = elsewhere(&root) {
+                    return Err(elsewhere_refusal(&root, &e, &format!("writing memory/{name}")));
+                }
+            }
+            admit(&root)
+        }
         None => Ok(()),
     }
 }
@@ -737,7 +840,13 @@ mod tests {
         let e = acquire_exclusive(&root, &g("r-3"), Duration::from_millis(200)).unwrap_err();
         assert!(format!("{e:#}").contains("fenced"), "{e:#}");
         assert!(gate_file(&root).is_none(), "the refused rollback closed nothing");
+        // A gate held by a transaction AND the fence: opening the gate
+        // removes the gate file only (review r2: the earlier assertion ran
+        // with no gate file, where open() returns before any remove).
+        close(&root, &g("r-3")).unwrap();
+        assert!(gate_file(&root).is_some());
         open(&root, "r-3").unwrap();
+        assert!(gate_file(&root).is_none(), "its own gate is removed");
         assert_eq!(fence(&root), Some(f.clone()), "open() never removes the fence");
         assert!(clear_fence(&root, "m2").is_err());
         assert!(fence(&root).is_some());
@@ -751,6 +860,39 @@ mod tests {
         std::fs::write(fence_path(&root), "{broken").unwrap();
         assert!(closed(&root).is_some(), "an unreadable fence counts as fenced");
         assert!(clear_fence(&root, "unknown").is_err());
+    }
+
+    /// Review N-M4: on a retired machine the control-plane commands and
+    /// databases are refused; the node's own databases and commands are not.
+    #[test]
+    fn a_retired_machine_refuses_the_control_plane_and_runs_its_node_jobs() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("ws");
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let roots = vec![root.clone()];
+        assert!(check("reminders", &roots).is_ok());
+        assert!(admit_db(&root.join("memory/reminders.db")).is_ok());
+        release_shared(&root);
+        set_elsewhere(&root, &Elsewhere { move_id: "m1".into(), peer: "homelab".into(), since: "now".into() }).unwrap();
+        for c in ["reminders", "tasks", "work", "discord", "dashboard", "session-send"] {
+            let e = check(c, &roots).unwrap_err();
+            assert!(format!("{e:#}").contains("runs on homelab"), "{c}: {e:#}");
+        }
+        for c in ["node", "vault-sync", "backup", "generations", "vault-search", "approvals", "deploy move"] {
+            assert!(check(c, &roots).is_ok(), "{c} runs on a node");
+        }
+        for db in CONTROL_DBS {
+            assert!(admit_db(&root.join("memory").join(db)).is_err(), "{db}");
+        }
+        assert!(admit_db(&root.join("memory/vault_sync.db")).is_ok());
+        assert!(admit_db(&root.join("memory/approvals.db")).is_ok());
+        release_shared(&root);
+        std::fs::write(elsewhere_path(&root), "{broken").unwrap();
+        assert!(check("tasks", &roots).is_err(), "an unreadable marker still refuses");
+        clear_elsewhere(&root).unwrap();
+        assert!(check("tasks", &roots).is_ok());
+        assert!(admit_db(&root.join("memory/tasks.db")).is_ok());
+        release_shared(&root);
     }
 
     #[test]
