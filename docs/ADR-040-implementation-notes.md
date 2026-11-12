@@ -423,7 +423,10 @@ database, so ADR-043's snapshots never contain it.
     passkey's id, public key, counter, label, relying-party id and times,
     and the open enrollment (only the SHA-256 of its code). The hook refuses
     reads and writes of the file and both sidecars, by path and by the name
-    `operator-passkeys` (`seal::Protected`). At most 10 passkeys.
+    `operator-passkeys` (`seal::Protected`); the name is refused also in a
+    read-only command such as `cat`, at any path (`READ_BY_NAME` in
+    `hook.rs`, with the approvals key, the TOTP secret and the settings
+    seal). At most 10 passkeys.
   - No trust on first use (review H1, fail closed). Passkeys need a TOTP
     secret: without one, `passkey-enroll` and `passkey-remove` refuse and
     say to run `nucleus approvals totp-setup` first, and the dashboard

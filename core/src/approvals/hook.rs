@@ -464,13 +464,17 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
     let only_reads = a.commands.iter().all(|c| {
         shell::unwrap_command(&c.argv).first().and_then(Arg::lit).map(shell::program_name).is_some_and(|n| READ_ONLY.contains(&n.as_str()))
     });
-    if !only_reads || lower.contains("approvals-key") || lower.contains("operator-totp") || lower.contains("approvals-settings") {
+    if !only_reads || READ_BY_NAME.iter().any(|n| lower.contains(n)) {
         if let Some(n) = p.names.iter().find(|n| lower.contains(*n)) {
             return refuse(format!("the command names {n}, a file the approvals depend on"));
         }
     }
     None
 }
+
+/// The secrets (no-read files) a read-only command may not name anywhere,
+/// also outside their configured place: a copy is as secret as the file.
+const READ_BY_NAME: &[&str] = &["approvals-key", "operator-totp", "operator-passkeys", "approvals-settings"];
 
 /// Programs that never open the files their operands name: their operands
 /// are not checked (their redirections are).

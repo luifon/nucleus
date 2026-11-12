@@ -315,6 +315,12 @@ async fn calls_on_the_files_approvals_depend_on_are_refused() {
         ("Bash", json!({"command": "sqlite3 memory/approvals.db \"UPDATE requests SET state='granted'\""})),
         ("Bash", json!({"command": "echo 'enabled = false' >> nucleus.toml"})),
         ("Bash", json!({"command": "cat ~/.config/nucleus/operator-totp"})),
+        // A secret read by its name from any place, also a copy outside the
+        // configured file.
+        ("Bash", json!({"command": "cat /tmp/elsewhere/operator-totp"})),
+        ("Bash", json!({"command": "cat /tmp/elsewhere/operator-passkeys"})),
+        ("Bash", json!({"command": "head -c 100 /tmp/elsewhere/operator-passkeys.json"})),
+        ("Bash", json!({"command": "grep id /tmp/elsewhere/approvals-key"})),
         // ADR-047 review r4 M1: a move's one-time private key.
         ("Read", json!({"file_path": d.path().join("memory/moved-out/20261111T000000Z-abcd0123/hand-over.key").to_string_lossy()})),
         ("Bash", json!({"command": "cat memory/moved-out/20261111T000000Z-abcd0123/hand-over.key"})),
