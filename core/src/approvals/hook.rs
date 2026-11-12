@@ -355,19 +355,26 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
         return refuse("the command runs the approval hook itself".into());
     }
     // Review round 3 F1: the files a command uses are the words the shell
-    // passes, after brace, tilde, variable and glob expansion; a command the
-    // hook cannot read that far is refused.
+    // passes, after brace, tilde, variable and glob expansion. A part the
+    // hook cannot know counts only when the known rest can fall inside a
+    // protected path; code the hook cannot read (`eval "$X"`, a command that
+    // does not parse as bash) counts only when its text names one. A script
+    // file the session runs reads what it wants (the ADR-041 residual), so
+    // refusing such code would add little.
     let a = match shell::analyze_in(command, cwd) {
         Ok(a) => a,
         Err(e) => {
-            return refuse(format!(
-                "the hook cannot read this command as shell ({e}), so it cannot tell which files it uses. Write it in plain \
-                 bash syntax"
-            ))
+            return mentions_protected(&lower, p).and_then(|m| {
+                refuse(format!(
+                    "the hook cannot read this command as shell ({e}) and it names {m}. Write it in plain bash syntax"
+                ))
+            })
         }
     };
     if let Some(o) = a.opaque.first() {
-        return refuse(cannot_analyse(o));
+        if let Some(m) = mentions_protected(&lower, p) {
+            return refuse(cannot_analyse(&format!("{o}, in a command that names {m}")));
+        }
     }
     for c in &a.commands {
         let argv = shell::unwrap_command(&c.argv);
@@ -393,7 +400,7 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
             || (prog == "git" && words.get(1).is_some_and(|s| matches!(*s, "diff" | "log" | "show" | "status" | "blame")));
         let no_open = !argv.is_empty() && argv[0].lit().is_some() && NO_OPEN.contains(&prog.as_str());
         let check = |w: &expand::Word, write: bool| -> Option<String> {
-            match expand::reach(w, &c.cwds, p, write) {
+            match expand::reach(w, &c.cwds, cwd, p, write) {
                 expand::Reach::No => None,
                 expand::Reach::Hit(why) => refuse(why),
                 expand::Reach::Unknown(why) => refuse(cannot_analyse(&why)),
@@ -410,7 +417,7 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
                     if write && read_only {
                         continue;
                     }
-                    match expand::reach_under(roots, &c.cwds, p, write) {
+                    match expand::reach_under(roots, &c.cwds, cwd, p, write) {
                         expand::Reach::No => {}
                         expand::Reach::Hit(why) => return refuse(why),
                         expand::Reach::Unknown(why) => return refuse(cannot_analyse(&why)),
@@ -470,6 +477,38 @@ fn cannot_analyse(why: &str) -> String {
          Write each file name out in the command (no variable, command substitution or command output in a path, no \
          code the hook cannot read)"
     )
+}
+
+/// A protected path or file name in the command text (lowercase), for
+/// code the hook cannot read: the protected file names, and each protected
+/// path as written from the home folder (`.config/nucleus/…`, also its
+/// folder) or, in the workspace, by its own name.
+fn mentions_protected(lower: &str, p: &Protected) -> Option<String> {
+    if let Some(n) = p.names.iter().find(|n| lower.contains(*n)) {
+        return Some((*n).to_string());
+    }
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(PathBuf::from);
+    let bounded = |needle: &str| {
+        lower.match_indices(needle).any(|(i, _)| {
+            let after = lower[i + needle.len()..].chars().next();
+            !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+    };
+    for e in p.no_read.iter().chain(p.no_write.iter()) {
+        let mut needles: Vec<String> = Vec::new();
+        if let Some(rel) = home.as_ref().and_then(|h| e.strip_prefix(h).ok()) {
+            needles.push(rel.to_string_lossy().to_ascii_lowercase());
+            if let Some(dir) = rel.parent().filter(|d| d.components().count() >= 2) {
+                needles.push(dir.to_string_lossy().to_ascii_lowercase());
+            }
+        } else if let Some(name) = e.file_name() {
+            needles.push(name.to_string_lossy().to_ascii_lowercase());
+        }
+        if let Some(n) = needles.iter().find(|n| !n.is_empty() && bounded(n)) {
+            return Some(n.clone());
+        }
+    }
+    None
 }
 
 /// The parts of one argument that can be a path: the word; after `=` the

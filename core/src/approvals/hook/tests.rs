@@ -438,7 +438,8 @@ async fn the_reminder_command_store_is_protected_like_the_approvals_store() {
 /// Review round 3 F1: the protected-file check works on the paths the shell
 /// passes (globs, braces, `~`, variables, substitutions, quotes and
 /// escapes), through the production entry, with approvals on and off; a
-/// word the hook cannot expand is refused.
+/// word with a part the hook cannot know is refused when its known part can
+/// fall inside a protected path, and passes when nothing of it is known.
 #[tokio::test]
 async fn expanded_words_that_can_reach_protected_files_are_refused() {
     let d = ws();
@@ -464,14 +465,24 @@ async fn expanded_words_that_can_reach_protected_files_are_refused() {
         "cat ~/.config/nucleus/$'approvals\\x2dkey'".into(),
         "cat $(echo ~/.config/nucleus/approvals-ke?)".into(),
         "X=~/.config/nucleus; cat $X/approvals-ke?".into(),
-        "cat $X".into(),
         "cd ~/.config/nucleus && cat approvals-ke?".into(),
+        "cd ~/.config/nucleus && cat *".into(),
         "cat < ~/.config/nucleus/approvals-ke?".into(),
-        "echo ~/.config/nucleus/approvals-ke? | xargs cat".into(),
         "find ~/.config/nucleus -name 'approvals-*' -exec cat {} ';'".into(),
-        "eval \"$C\"".into(),
-        "bash -c \"$C\"".into(),
+        "find -L ~/.config/nucleus -exec cat {} +".into(),
         "cat ~/.config/nucleus/approvals-(key|x)".into(),
+        // Unknown parts whose known rest can fall inside a protected path.
+        "cat ~/.config/nucleus/$X".into(),
+        "cat \"$HOME/.config/nucleus/$(cat list)\"".into(),
+        "cat $D/approvals-key".into(),
+        "cat \"$D\"/approvals-ke?".into(),
+        "cd ~/.config/nucleus && cat \"$f\"".into(),
+        "cd ~/.config/nucleus; ls | xargs cat".into(),
+        "find \"$D/.config/nucleus\" -exec cat {} +".into(),
+        "eval \"cat ~/.config/nucleus/$X\"".into(),
+        "sqlite3 memory/reminder-command$Y x".into(),
+        "sqlite3 \"$W/memory/reminder-commands.db\" x".into(),
+        "cd \"$D\" && sqlite3 reminder-commands.db x".into(),
         "sqlite3 memory/reminder-command?.db \"INSERT INTO authorized VALUES (5,'condition','00','x')\"".into(),
         "sqlite3 memory/reminder-commands.d? 'DELETE FROM authorized'".into(),
         "sqlite3 memory/reminder-{commands,x}.db 'DELETE FROM authorized'".into(),
@@ -519,6 +530,24 @@ async fn expanded_words_that_can_reach_protected_files_are_refused() {
         "find src -name '*.rs' -exec wc -l {} +",
         "find src -name '*.rs' -exec grep -n main {} +",
         "for f in src/*.rs; do grep -c fn \"$f\"; done",
+        // A word with no known part passes, as a script file the session
+        // runs would (the ADR-041 residual); so does code the hook cannot
+        // read when its text names no protected path.
+        "read f; cat \"$f\"",
+        "cat $X",
+        "ls | xargs cat",
+        "git ls-files | xargs grep -n main",
+        "eval \"$X\"",
+        "bash -c \"$C\"",
+        "grep -n main $(git ls-files)",
+        "sed -i '' s/a/b/ \"$f\"",
+        "cp src/main.rs \"$OUT\"",
+        "cat \"$f.txt\" ./$g",
+        "cd \"$D\" && cat main.rs",
+        "find \"$D\" -name '*.rs' -exec wc -l {} +",
+        "cat src/$f",
+        "cp a \"out/$f\"",
+        "wc -l src/(main|lib).rs",
     ] {
         assert_eq!(run_entry(w, hs_in(w), "Bash", json!({ "command": ok })).await, Reply::Pass, "on: {ok}");
         assert_eq!(run_entry(w, off.clone(), "Bash", json!({ "command": ok })).await, Reply::Pass, "off: {ok}");

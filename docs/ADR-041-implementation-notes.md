@@ -1207,8 +1207,10 @@ name the store or the key.
 Residual of the key (review round 3): the hook and the row MAC protect the
 store and the approvals key only against commands the hook can read. Since
 round 3 that includes globs, braces, `~`, quotes, escapes and the variables
-and substitutions the hook can resolve, and a command with any other value
-in a path is refused. A session may still write a script file and run it
+and substitutions the hook can resolve. A path word with a part the hook
+cannot resolve is refused only when its known part can place it in a
+protected path; `cat "$f"`, `xargs cat` and `eval "$X"` pass, because a
+script file gives the same access. A session may still write a script file and run it
 (§1.6 lets script files pass). That script runs as the same OS user as the
 session, opens files by names the hook never sees, and can read the key,
 then compute a valid MAC for a forged row. With the sandbox on, every

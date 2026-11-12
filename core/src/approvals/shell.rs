@@ -911,7 +911,7 @@ struct Derived {
     /// Indices into the parent's argv.
     args: Vec<usize>,
     /// `find -exec`: the indices of the folders find searches (`None`
-    /// inside: they cannot be known, as with `-L` or `fd`); words holding
+    /// inside: they cannot be known, as with `fd`); words holding
     /// `{}` name paths inside them.
     roots: Option<Option<Vec<usize>>>,
     /// `xargs`: a last argument the input supplies.
@@ -929,11 +929,9 @@ fn derived_commands(argv_all: &[Arg]) -> Vec<Derived> {
         "find" | "fd" | "fdfind" => {
             let roots = if prog == "find" {
                 let mut i = 1;
-                let mut follow = false;
                 while let Some(a) = argv.get(i).and_then(Arg::lit) {
                     match a {
-                        "-L" => follow = true,
-                        "-H" | "-P" | "-E" | "-X" | "-s" | "-x" | "-d" => {}
+                        "-L" | "-H" | "-P" | "-E" | "-X" | "-s" | "-x" | "-d" => {}
                         "-f" => i += 1,
                         _ => break,
                     }
@@ -943,10 +941,10 @@ fn derived_commands(argv_all: &[Arg]) -> Vec<Derived> {
                 while argv.get(i).is_some_and(|a| !a.raw().starts_with('-') && !matches!(a.raw(), "(" | "!" | "\\(" | "\\!")) {
                     i += 1;
                 }
-                let follow = follow || argv.iter().any(|a| matches!(a.raw(), "-follow" | "-L"));
-                if follow {
-                    None
-                } else if start == i {
+                // With `-L`/`-follow`, links inside the folders lead
+                // elsewhere; as with a script file, the hook checks only the
+                // folders named.
+                if start == i {
                     Some(Vec::new()) // filled with "." below
                 } else {
                     Some((start..i).map(|j| j + off).collect())
@@ -1058,11 +1056,19 @@ pub(crate) fn static_output(text: &str, scope: &Scope, depth: usize) -> Option<e
         Arg::Unresolved(_) => return None,
     };
     let mut args: Vec<String> = Vec::new();
+    let mut arg_words: Vec<expand::Word> = Vec::new();
     for w in &words {
         match expand::expand_word_at(w, scope, depth).as_slice() {
-            [one] => args.push(expand::literal(one).filter(|_| !expand::has_glob(one))?),
+            [one] => {
+                args.push(expand::literal(one)?);
+                arg_words.push(one.clone());
+            }
             _ => return None,
         }
+    }
+    let globbed = arg_words.iter().any(expand::has_glob);
+    if globbed && prog != "echo" {
+        return None;
     }
     let lit = |s: &str| -> expand::Word { s.chars().map(|c| Tok::Ch(c, false)).collect() };
     match prog.as_str() {
@@ -1079,6 +1085,19 @@ pub(crate) fn static_output(text: &str, scope: &Scope, depth: usize) -> Option<e
             }
             if a.iter().any(|x| x.contains('\\') || x.starts_with('-')) {
                 return None;
+            }
+            if globbed {
+                // A glob prints the files it matches (or itself): the output
+                // is each argument as a glob, one word each.
+                let skip = arg_words.len() - a.len();
+                let mut w = expand::Word::new();
+                for (i, x) in arg_words[skip..].iter().enumerate() {
+                    if i > 0 {
+                        w.push(Tok::Split);
+                    }
+                    w.extend(x.iter().cloned());
+                }
+                return Some(SubOut::Word(w));
             }
             Some(SubOut::Text(format!("{}{}", a.join(" "), nl)))
         }
@@ -1319,6 +1338,11 @@ mod tests {
         assert!(matches!(a.commands[0].stdin, Stdin::Unresolved(_)));
         let a = analyze("sendmail -t <<< 'hello'").unwrap();
         assert_eq!(a.commands[0].stdin, Stdin::Text("hello\n".into()));
+    }
+
+    #[test]
+    fn zsh_alternation_does_not_parse_as_bash() {
+        assert!(analyze("wc -l src/(main|lib).rs").is_err());
     }
 
     #[test]

@@ -114,12 +114,17 @@ the hook's environment, and command substitutions whose output is fixed
 every folder the command may have changed to (`cd`, `pushd`, `CDPATH`). A
 glob is matched against every protected path whether the file exists or
 not, and expanded against the file system with symbolic links followed. A
-word with a value only known when the command runs (another variable, a
-substitution, the input of `xargs`, the folder of `find -L`), a command
-that does not parse as bash (zsh-only syntax such as `(a|b)` globs), and
-code the hook cannot read (`eval` or `sh -c` of a variable, an unreadable
-script) are refused as "cannot tell which files this command uses", with a
-request to write the file names out. Programs that never open their
+word with a part only known when the command runs (another variable, a
+substitution, the input of `xargs`) is refused only when its known part can
+place it in a protected path: a literal or glob part that matches across a
+`/` of a protected path (`~/.config/nucleus/$X`, `$D/approvals-key`,
+`memory/reminder-command$Y`), or a folder the command changed to that holds
+a protected file (`cd ~/.config/nucleus && cat "$f"`); a word with no known
+part (`"$f"`, `$(git ls-files)`, xargs input) passes, as a script file does
+(ADR-041 notes, "Residual of the key"). A command that does not parse as
+bash and code the hook cannot read (`eval "$X"`, `sh -c "$C"`, an
+unreadable script) are refused only when the command text names a protected
+file or folder. Programs that never open their
 operands (`echo`, `printf`, `test`, `ls`, `stat`, `cd`, …) have only their
 redirections checked; a `find -exec` with `{}` is refused when a protected
 path is inside a folder find searches. The same check runs with approvals

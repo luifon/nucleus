@@ -11,8 +11,9 @@
 //! [`Tok::Any`] where the value is only known when the command runs.
 //!
 //! [`reach`] then decides whether a word can name a protected file: a word
-//! with [`Tok::Any`] can name any file, so it counts as "cannot analyse"; a
-//! word with a glob is matched against every protected path (whether that
+//! with [`Tok::Any`] counts only when its known part can fall inside a
+//! protected path (a literal prefix or suffix, a glob, a folder the command
+//! changed to); a word with no known part passes; a word with a glob is matched against every protected path (whether that
 //! file exists or not) and expanded against the file system, and every match
 //! is checked with symbolic links followed; a literal word is checked as a
 //! path. Relative words are resolved against every folder the command may
@@ -33,6 +34,9 @@ pub enum Tok {
     /// Characters the hook does not know, without `/` (digits of `$$`, the
     /// random part of a `mktemp` name): matched like a glob `*`.
     Wild,
+    /// A word break from splitting an unquoted value; only inside
+    /// [`expand_word_at`], which returns each part as its own word.
+    Split,
 }
 
 /// One expanded word.
@@ -184,16 +188,23 @@ fn lit_segs(s: &str, out: &mut Vec<Seg>) {
     out.extend(s.chars().map(|c| Seg::Ch(c, false)));
 }
 
-/// Characters that make an unquoted value change under word splitting or
-/// globbing (bash splits and globs an unquoted expansion, zsh does neither):
-/// such a value counts as unknown.
-fn splits_or_globs(s: &str) -> bool {
-    s.chars().any(|c| c.is_whitespace() || matches!(c, '*' | '?' | '['))
-}
-
+/// A value as the shell passes it. Unquoted, bash splits it at white space
+/// and globs each part (zsh does neither): the parts are separated by
+/// [`Tok::Split`] and their `*`, `?` and `[` are glob-active, the wider of
+/// the two readings.
 fn val_word(v: &Val, quoted: bool) -> Word {
     match v {
-        Val::Text(s) if quoted || !splits_or_globs(s) => s.chars().map(|c| Tok::Ch(c, false)).collect(),
+        Val::Text(s) if quoted => s.chars().map(|c| Tok::Ch(c, false)).collect(),
+        Val::Text(s) => {
+            let mut w = Word::new();
+            for (i, part) in s.split_whitespace().enumerate() {
+                if i > 0 {
+                    w.push(Tok::Split);
+                }
+                w.extend(part.chars().map(|c| Tok::Ch(c, matches!(c, '*' | '?' | '['))));
+            }
+            w
+        }
         Val::Digits => vec![Tok::Wild],
         Val::Word(w) if quoted || !w.iter().any(|t| matches!(t, Tok::Ch(c, _) if c.is_whitespace() || matches!(c, '*' | '?' | '['))) => {
             w.clone()
@@ -229,12 +240,25 @@ pub(crate) fn expand_word_at(raw: &str, scope: &Scope, depth: usize) -> Vec<Word
     };
     let mut segs = Vec::new();
     pieces_to_segs(&pieces, false, scope, depth, &mut segs);
-    let mut out = Vec::new();
+    let mut words = Vec::new();
     for alt in brace_expand(segs) {
-        product(&alt, &mut out);
-        if out.len() > MAX_ALTS {
+        product(&alt, &mut words);
+        if words.len() > MAX_ALTS {
             return vec![vec![Tok::Any]];
         }
+    }
+    // Each part of a split value is a word the program gets; for the file
+    // check each counts as a possible value of this word.
+    let mut out = Vec::new();
+    for w in words {
+        if w.contains(&Tok::Split) {
+            out.extend(w.split(|t| *t == Tok::Split).filter(|p| !p.is_empty()).map(<[Tok]>::to_vec));
+        } else {
+            out.push(w);
+        }
+    }
+    if out.len() > MAX_ALTS {
+        return vec![vec![Tok::Any]];
     }
     out
 }
@@ -608,21 +632,26 @@ const MAX_GLOB_ENTRIES: usize = 20_000;
 
 /// Can `w`, resolved against `cwds`, name a file `p` protects? `write`:
 /// checked as a write (every protected file) instead of a read (the
-/// secrets).
-pub fn reach(w: &Word, cwds: &[Option<PathBuf>], p: &Protected, write: bool) -> Reach {
+/// secrets). `start`: the folder the command starts in.
+///
+/// A word with a part that is only known when the command runs
+/// ([`Tok::Any`]), or relative to a folder that is only known then, is
+/// refused only when its known part can fall inside a protected path
+/// ([`partial_hit`]); a word with no known part passes, as a script file
+/// the session runs does (the ADR-041 residual).
+pub fn reach(w: &Word, cwds: &[Option<PathBuf>], start: &Path, p: &Protected, write: bool) -> Reach {
     let shown = show(w);
-    if w.contains(&Tok::Any) {
-        return Reach::Unknown(format!("`{shown}` holds a value that is only known when the command runs"));
-    }
     let absolute = matches!(w.first(), Some(Tok::Ch('/', _)));
-    let bases: Vec<PathBuf> = if absolute {
-        vec![PathBuf::from("/")]
-    } else {
-        match cwds.iter().cloned().collect::<Option<Vec<_>>>() {
-            Some(v) => v,
-            None => return Reach::Unknown(format!("`{shown}` is relative to a folder that is only known when the command runs")),
+    let unknown_base = !absolute && cwds.iter().any(Option::is_none);
+    if w.contains(&Tok::Any) || unknown_base {
+        if let Some(why) = partial_hit(w, cwds, start, p, write) {
+            return Reach::Hit(format!("`{shown}` {why}"));
         }
-    };
+        if w.contains(&Tok::Any) {
+            return Reach::No;
+        }
+    }
+    let bases: Vec<PathBuf> = if absolute { vec![PathBuf::from("/")] } else { cwds.iter().flatten().cloned().collect() };
     let hit = |path: &Path| if write { p.write_hit(path) } else { p.read_hit(path) };
     for base in &bases {
         // The word as written (bash keeps a glob that matches nothing).
@@ -662,21 +691,30 @@ pub fn reach(w: &Word, cwds: &[Option<PathBuf>], p: &Protected, write: bool) -> 
 }
 
 /// Is any protected path inside one of `roots` (a `find -exec` with `{}`)?
-pub fn reach_under(roots: &[Word], cwds: &[Option<PathBuf>], p: &Protected, write: bool) -> Reach {
+pub fn reach_under(roots: &[Word], cwds: &[Option<PathBuf>], start: &Path, p: &Protected, write: bool) -> Reach {
+    let entries = entries_for(p, write);
     for r in roots {
         let shown = show(r);
-        let Some(text) = literal(r).filter(|_| !has_glob(r)) else {
-            return Reach::Unknown(format!("the folder `{shown}` that find searches is only known when the command runs"));
-        };
-        let bases: Vec<PathBuf> = if text.starts_with('/') {
-            vec![PathBuf::from(&text)]
-        } else {
-            match cwds.iter().cloned().collect::<Option<Vec<_>>>() {
-                Some(v) => v.into_iter().map(|c| c.join(&text)).collect(),
-                None => return Reach::Unknown(format!("`{shown}` is relative to a folder that is only known when the command runs")),
+        let absolute = matches!(r.first(), Some(Tok::Ch('/', _)));
+        let partial = r.contains(&Tok::Any) || has_glob(r) || (!absolute && cwds.iter().any(Option::is_none));
+        if partial {
+            if no_known_part(r) {
+                if let Some(c) = (!absolute).then(|| cd_into_protected(cwds, start, &entries, write)).flatten() {
+                    return Reach::Hit(format!("find searches `{shown}` relative to {}, which holds files the approvals depend on", c.display()));
+                }
+                continue;
             }
-        };
-        let entries: Vec<&PathBuf> = if write { p.no_read.iter().chain(p.no_write.iter()).collect() } else { p.no_read.iter().collect() };
+            for pat in patterns(r, cwds) {
+                let m = items(&pat);
+                if let Some(e) = entries.iter().find(|e| names_path(&m, &e.to_string_lossy(), true)) {
+                    return Reach::Hit(format!("find can search `{shown}`, which can hold {}", e.display()));
+                }
+            }
+            continue;
+        }
+        let text = literal(r).unwrap_or_default();
+        let bases: Vec<PathBuf> =
+            if absolute { vec![PathBuf::from(&text)] } else { cwds.iter().flatten().map(|c| c.join(&text)).collect() };
         for b in bases {
             for root in [b.clone(), super::seal::canonical_prefix(&b)] {
                 if let Some(e) = entries.iter().find(|e| e.starts_with(&root)) {
@@ -688,9 +726,273 @@ pub fn reach_under(roots: &[Word], cwds: &[Option<PathBuf>], p: &Protected, writ
     Reach::No
 }
 
+// ── words with parts that are only known when the command runs ───────────
+
+fn entries_for(p: &Protected, write: bool) -> Vec<&PathBuf> {
+    if write {
+        p.no_read.iter().chain(p.no_write.iter()).collect()
+    } else {
+        p.no_read.iter().collect()
+    }
+}
+
+/// A word whose known characters are only `/` and `.` (`"$f"`, `./$f`,
+/// `$d/$f`, xargs input): nothing of it is known.
+fn no_known_part(w: &Word) -> bool {
+    w.iter().all(|t| matches!(t, Tok::Ch('/' | '.', _) | Tok::Any | Tok::Wild))
+}
+
+/// A folder the command changed to (not `start`) that holds a protected
+/// path or is inside one.
+fn cd_into_protected(cwds: &[Option<PathBuf>], start: &Path, entries: &[&PathBuf], write: bool) -> Option<PathBuf> {
+    cwds.iter().flatten().filter(|c| c.as_path() != start).find_map(|c| {
+        for cand in [c.clone(), super::seal::canonical_prefix(c)] {
+            let holds = entries.iter().any(|e| cand.starts_with(e) || e.parent() == Some(cand.as_path()));
+            if holds || (write && cand.file_name().is_some_and(|n| n == ".claude")) {
+                return Some(c.clone());
+            }
+        }
+        None
+    })
+}
+
+/// Why `w` (holding [`Tok::Any`], or relative to an unknown folder) can
+/// name a protected file, if its known part allows it.
+fn partial_hit(w: &Word, cwds: &[Option<PathBuf>], start: &Path, p: &Protected, write: bool) -> Option<String> {
+    let entries = entries_for(p, write);
+    let absolute = matches!(w.first(), Some(Tok::Ch('/', _)));
+    if no_known_part(w) {
+        if absolute {
+            return None;
+        }
+        return cd_into_protected(cwds, start, &entries, write)
+            .map(|c| format!("is relative to {}, which holds files the approvals depend on", c.display()));
+    }
+    for pat in patterns(w, cwds) {
+        let m = items(&pat);
+        if let Some(e) = entries.iter().find(|e| names_path(&m, &e.to_string_lossy(), false)) {
+            return Some(format!("can name {}, a file the approvals depend on", e.display()));
+        }
+        if !write {
+            continue;
+        }
+        let comps: Vec<&[Tok]> = pat.split(|t| matches!(t, Tok::Ch('/', _))).filter(|c| !c.is_empty()).collect();
+        let Some(last) = comps.last() else { continue };
+        if let Some(n) = p.names.iter().find(|n| comp_could_start_partial(last, n)) {
+            return Some(format!("can name a file named like an approvals file ({n})"));
+        }
+        let parent_claude = comps.len() >= 2 && {
+            let parent = comps[comps.len() - 2];
+            parent.contains(&Tok::Any) || parse_comp(parent).is_ok_and(|c| comp_could_be(&c, ".claude"))
+        };
+        if parent_claude && comp_could_start_partial(last, "settings") {
+            return Some("can name a Claude Code settings file, which holds the approval hook".into());
+        }
+    }
+    None
+}
+
+/// The absolute patterns `w` stands for: the word itself when it is
+/// absolute or starts with an unknown part (which can hold any folder);
+/// else the word after each folder the command may be in, an unknown folder
+/// as an unknown part. Each pattern also with its literal leading folders
+/// resolved through symbolic links.
+fn patterns(w: &Word, cwds: &[Option<PathBuf>]) -> Vec<Word> {
+    let mut out: Vec<Word> = Vec::new();
+    let absolute = matches!(w.first(), Some(Tok::Ch('/', _)));
+    if absolute || w.first() == Some(&Tok::Any) {
+        out.push(normalize(w));
+    } else {
+        for c in cwds {
+            let mut t: Word = match c {
+                Some(c) => c.to_string_lossy().chars().map(|ch| Tok::Ch(ch, false)).collect(),
+                None => vec![Tok::Any],
+            };
+            t.push(Tok::Ch('/', false));
+            t.extend(w.iter().cloned());
+            out.push(normalize(&t));
+        }
+    }
+    let mut extra = Vec::new();
+    for pat in &out {
+        // The leading folders made only of literal characters.
+        let known = pat.iter().position(|t| !matches!(t, Tok::Ch(c, a) if !(*a && matches!(c, '*' | '?' | '[')))).unwrap_or(pat.len());
+        let Some(slash) = pat[..known].iter().rposition(|t| matches!(t, Tok::Ch('/', _))) else { continue };
+        if slash == 0 || !matches!(pat.first(), Some(Tok::Ch('/', _))) {
+            continue;
+        }
+        let dir = PathBuf::from(literal(&pat[..slash].to_vec()).unwrap_or_default());
+        let canon = super::seal::canonical_prefix(&dir);
+        if canon != dir {
+            let mut t: Word = canon.to_string_lossy().chars().map(|ch| Tok::Ch(ch, false)).collect();
+            t.extend(pat[slash..].iter().cloned());
+            extra.push(t);
+        }
+    }
+    out.extend(extra);
+    out
+}
+
+/// `.` and empty components removed, `..` folded into a preceding
+/// component without an unknown part.
+fn normalize(w: &Word) -> Word {
+    let absolute = matches!(w.first(), Some(Tok::Ch('/', _)));
+    let mut comps: Vec<&[Tok]> = Vec::new();
+    for c in w.split(|t| matches!(t, Tok::Ch('/', _))) {
+        let text = literal(&c.to_vec());
+        match text.as_deref() {
+            Some("") | Some(".") => {}
+            Some("..") if comps.last().is_some_and(|l| !l.contains(&Tok::Any)) => {
+                comps.pop();
+            }
+            _ => comps.push(c),
+        }
+    }
+    let mut out = Word::new();
+    for (i, c) in comps.iter().enumerate() {
+        if i > 0 || absolute {
+            out.push(Tok::Ch('/', false));
+        }
+        out.extend(c.iter().cloned());
+    }
+    out
+}
+
+/// One element of a pattern over a whole path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum M {
+    Lit(char),
+    /// `?` or `[…]`: one character, never `/`.
+    One(G),
+    /// `*` or [`Tok::Wild`]: characters without `/`.
+    Star,
+    /// [`Tok::Any`]: any characters, `/` included.
+    Any,
+}
+
+fn items(w: &Word) -> Vec<M> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < w.len() {
+        match &w[i] {
+            // `Split` never leaves expand_word_at; counted as unknown text.
+            Tok::Any | Tok::Split => out.push(M::Any),
+            Tok::Wild | Tok::Ch('*', true) => out.push(M::Star),
+            Tok::Ch('?', true) => out.push(M::One(G::Quest)),
+            Tok::Ch('[', true) => {
+                let rest: Vec<(char, bool)> = w[i..]
+                    .iter()
+                    .map_while(|t| match t {
+                        Tok::Ch(c, a) if *c != '/' => Some((*c, *a)),
+                        _ => None,
+                    })
+                    .collect();
+                match bracket(&rest) {
+                    Some((g, used)) => {
+                        out.push(M::One(g));
+                        i += used;
+                        continue;
+                    }
+                    None => out.push(M::Lit('[')),
+                }
+            }
+            Tok::Ch(c, _) => out.push(M::Lit(*c)),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A position in the pattern, and whether a literal `/` of the pattern has
+/// matched a `/` of the target on the way there.
+type St = (usize, bool);
+
+fn m_close(m: &[M], states: &mut Vec<St>) {
+    let mut i = 0;
+    while i < states.len() {
+        let (s, a) = states[i];
+        if matches!(m.get(s), Some(M::Star | M::Any)) && !states.contains(&(s + 1, a)) {
+            states.push((s + 1, a));
+        }
+        i += 1;
+    }
+}
+
+/// One character of the target; `inner`: a character of the target itself
+/// (not the `/` after it), whose `/` can anchor the match.
+fn m_step(m: &[M], states: &[St], c: char, inner: bool) -> Vec<St> {
+    let mut next = Vec::new();
+    for &(s, a) in states {
+        let to = match m.get(s) {
+            Some(M::Any) => (s, a),
+            Some(M::Star) if c != '/' => (s, a),
+            Some(M::One(g)) if c != '/' && g_matches(g, c) => (s + 1, a),
+            Some(M::Lit(x)) if *x == c => (s + 1, a || (inner && c == '/')),
+            _ => continue,
+        };
+        if !next.contains(&to) {
+            next.push(to);
+        }
+    }
+    m_close(m, &mut next);
+    next
+}
+
+/// Can the pattern name `target` or a path inside it, with a literal `/`
+/// of the pattern on a `/` of `target` (a known part of the word placed in
+/// the protected path)? `ancestors`: also a folder that holds `target` (the
+/// folders find searches).
+fn names_path(m: &[M], target: &str, ancestors: bool) -> bool {
+    let mut states: Vec<St> = vec![(0, false)];
+    m_close(m, &mut states);
+    let accepts = |st: &[St]| st.contains(&(m.len(), true));
+    for (i, c) in target.chars().enumerate() {
+        if ancestors && c == '/' && i > 0 && accepts(&states) {
+            return true;
+        }
+        states = m_step(m, &states, c, true);
+        if states.is_empty() {
+            return false;
+        }
+    }
+    if accepts(&states) {
+        return true;
+    }
+    states.retain(|(_, a)| *a);
+    !m_step(m, &states, '/', false).is_empty()
+}
+
+/// Can a last path component that may hold unknown parts start with
+/// `prefix`? An unknown part can hold `/`, so a component that starts with
+/// one is decided by its known text after it: it must contain `prefix`.
+fn comp_could_start_partial(comp: &[Tok], prefix: &str) -> bool {
+    match comp.iter().position(|t| *t == Tok::Any) {
+        None => {
+            let toks: Vec<Tok> = comp.iter().map(|t| if *t == Tok::Wild { Tok::Ch('*', true) } else { t.clone() }).collect();
+            parse_comp(&toks).is_ok_and(|c| comp_could_start(&c, prefix))
+        }
+        Some(0) => comp
+            .split(|t| *t == Tok::Any)
+            .any(|chunk| literal(&chunk.iter().map(|t| if *t == Tok::Wild { Tok::Ch('*', false) } else { t.clone() }).collect()).is_some_and(|s| s.contains(prefix))),
+        Some(k) => {
+            let mut m = items(&comp[..k].to_vec());
+            m.push(M::Any);
+            let mut states: Vec<St> = vec![(0, false)];
+            m_close(&m, &mut states);
+            for c in prefix.chars() {
+                states = m_step(&m, &states, c, false);
+                if states.is_empty() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 /// A word for messages.
 pub fn show(w: &Word) -> String {
-    w.iter().map(|t| match t { Tok::Ch(c, _) => c.to_string(), Tok::Any => "…".into(), Tok::Wild => "*".into() }).collect()
+    w.iter().map(|t| match t { Tok::Ch(c, _) => c.to_string(), Tok::Any => "…".into(), Tok::Wild => "*".into(), Tok::Split => " ".into() }).collect()
 }
 
 // ── glob paths ────────────────────────────────────────────────────────────
@@ -1074,5 +1376,33 @@ mod tests {
         assert!(comp_matches(&p(".e*"), ".env", true));
         assert!(comp_matches(&p("reminder-command?.d?"), "reminder-commands", false));
         assert!(!comp_matches(&p("x*"), "reminder-commands", false));
+    }
+
+    #[test]
+    fn unknown_parts_hit_only_where_the_known_part_places_them() {
+        let s = Scope::new(Path::new("/w"));
+        let m = |raw: &str| items(&expand_word(raw, &s)[0]);
+        let key = "/h/.config/nucleus/approvals-key";
+        assert!(names_path(&m("/h/.config/nucleus/$X"), key, false));
+        assert!(names_path(&m("$D/approvals-key"), key, false));
+        assert!(names_path(&m("$D/approvals-ke?"), key, false));
+        assert!(names_path(&m("$D/.config/nucleus"), key, true));
+        assert!(!names_path(&m("$D/.config/nucleus"), key, false));
+        // A known part that only shares a suffix with the file name, or
+        // that only follows it, does not place the word in the path.
+        assert!(!names_path(&m("$f.txt"), key, false));
+        assert!(!names_path(&m("$f-key"), key, false));
+        assert!(!names_path(&m("$f/x"), key, false));
+        assert!(!names_path(&m("/tmp/$X"), key, false));
+    }
+
+    #[test]
+    fn unquoted_fixed_values_split_into_words_and_keep_their_globs() {
+        let mut s = Scope::new(Path::new("/w"));
+        s.assign("X", vec![Val::Text("a b*".into())]);
+        assert_eq!(one("$X", &s), ["a", "b*"]);
+        assert!(has_glob(&expand_word("$X", &s)[1]));
+        assert_eq!(one("\"$X\"", &s), ["a b*"]);
+        assert!(!has_glob(&expand_word("\"$X\"", &s)[0]));
     }
 }
