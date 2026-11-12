@@ -50,6 +50,7 @@ pub mod route;
 pub mod seal;
 pub mod shell;
 pub mod store;
+pub mod passkey;
 pub mod totp;
 
 pub use identity::{ActionIdentity, ActionKind, PayloadPart};

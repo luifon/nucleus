@@ -515,10 +515,19 @@ max_runtime_hours = 12
 # suggestion) need a fresh confirmation. "totp" after
 # `nucleus approvals totp-setup` in a terminal; "none" refuses those routes.
 [approvals.dashboard]
+# How the operator confirms on the dashboard (ADR-040 §6): "totp",
+# "passkey", "totp,passkey" or "none" (every covered route refused).
 # confirmation = "none"
 # unlock_minutes = 15
 # totp_secret_file = "~/.config/nucleus/operator-totp"
 # secure_cookie = false
+# Passkeys (WebAuthn): registered with a code from
+# `nucleus approvals passkey-enroll`, which needs a TOTP code, so run
+# `nucleus approvals totp-setup` first (also for "passkey" alone). The origin and relying-party id default
+# to NUCLEUS_PUBLIC_URL (from .env); set them here only to override it.
+# passkey_file = "~/.config/nucleus/operator-passkeys"
+# passkey_origin = ""
+# passkey_rp_id = ""
 
 # Code-owned WhatsApp texts. {n} = request number, {agent} = the agent's
 # registry name, {what} = a code-written phrase (kind and counts only),

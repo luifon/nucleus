@@ -79,6 +79,24 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
              ALTER TABLE broker_waits ADD COLUMN failed_alert_outbound_id INTEGER",
         ),
     },
+    // Login steps that need the operator and where they were announced
+    // (`super::steps`, ADR-045 §6).
+    crate::migrate::Migration {
+        version: 3,
+        name: "adr045-operator-steps",
+        step: crate::migrate::Step::Sql(
+            "CREATE TABLE IF NOT EXISTS operator_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            step TEXT NOT NULL UNIQUE,
+            route TEXT NOT NULL,
+            opened_at TEXT NOT NULL,
+            notice_due_at TEXT NOT NULL,
+            notice_outbound_id INTEGER,
+            ended_at TEXT,
+            end_reason TEXT
+        )",
+        ),
+    },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -205,7 +223,8 @@ pub async fn check(workspace_root: &Path, socket: &Path) -> Result<Option<Checke
     let pool = open(workspace_root).await?;
     let wa_path = workspace_root.join(crate::whatsapp_queue::WHATSAPP_DB_PATH);
     let wa = if wa_path.exists() { Some(crate::whatsapp_queue::open(workspace_root).await?) } else { None };
-    let public_url = std::env::var("NUCLEUS_PUBLIC_URL").ok();
+    // The workspace's own `.env`, never this process's environment (review H2).
+    let public_url = crate::config::public_url_of(workspace_root);
     let out = observe(&pool, wa.as_ref(), &state, public_url.as_deref()).await;
     pool.close().await;
     if let Some(w) = wa {

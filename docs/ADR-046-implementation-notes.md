@@ -194,13 +194,38 @@ queues no WhatsApp message (`the_learner_queues_no_whatsapp_message`).
 Each edit is listed for a day after it was applied, so the 09:00 message
 reports each edit once. The routes `/agents?knowledge=N`,
 `/agents?review=N` and `/agents?auto_edit=N` open the agents page, which
-lists all three; it does not read the parameter yet. ADR-045's slot is
-still `NotBuilt`.
+reads them (below). ADR-045's slot is built (`BrokerLogins`, table above).
+
+## Deep links on the dashboard (2026-11-11)
+
+Each line's route opens the row it names (`web/src/lib/focus.ts`): the
+number is read from the parameter (`N` or `#N`, positive integers only),
+the row gets an anchor `focus-<kind>-<n>`, is marked with the accent ring
+and scrolled into view once it is loaded. A link to a row that is not on
+the page says so instead of failing silently.
+
+- `/reminders?reminder=N`: the manage tab opens; when the reminder's status
+  is filtered out it is turned on; while the reminder is not in the loaded
+  list, every hidden status is turned on, so the list is fetched again with
+  fired and cancelled reminders; a reminder that is still missing then is
+  reported as not in the list.
+- `/agents?knowledge=N`: the pending knowledge suggestion opens with its
+  review; one that is no longer pending is reported.
+- `/agents?review=N`: the profile whose current review item is N is marked;
+  an older review item is reported as not current.
+- `/agents?auto_edit=N`: the agents page lists the newest 50 automatic
+  edits (`GET /agents/api/auto-edits`, read-only, the edit's kind, target,
+  suggestion, reviewer and times; never its text) and marks edit N. A revert
+  stays the terminal's `nucleus skills revert N`.
+
+Tests: `web/src/lib/focus.test.ts` (parameter parsing, the reminders
+decision for each case, the agents parameters),
+`web/src/components/agents/AutoEditsSection.test.tsx` (static render: the
+linked edit is marked; a missing one is reported), and
+`handlers::agents::profiles_tests::the_page_lists_the_newest_automatic_edits`.
 
 ## Not done here
 
-- The reminders page does not yet scroll to `?reminder=N`; the link opens
-  the reminders page.
 - No end-to-end test runs the nightly `learn` run (it needs a review
   session); `the_learner_queues_no_whatsapp_message` checks structurally
   that no source file of the crate touches the outbound queue.

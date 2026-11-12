@@ -279,9 +279,17 @@ Residuals until the sandbox:
 4. Where the request store lives (a database under `memory/`) and its
    owning module are decided at build time, under ADR-020's single-writer
    rule.
-5. Where the passkey registration and the TOTP secret are stored, so that
-   no session or worker can read them, and how they are registered, is
-   decided at build time.
+5. Decided at build time (see the implementation notes): the TOTP secret
+   and the passkey store are files of mode 0600 under `~/.config/nucleus/`,
+   outside the workspace; the hook refuses reads and writes of both, and
+   the ADR-041 sandbox will deny them. The TOTP secret is made in the
+   operator's terminal (`nucleus approvals totp-setup`). A passkey is
+   registered on the dashboard with a one-time enrollment code that the
+   operator's terminal issues (`nucleus approvals passkey-enroll`, with a
+   TOTP code; passkeys need a TOTP secret, so none is trusted on first
+   use); the dashboard's public origin
+   (`NUCLEUS_PUBLIC_URL`, or a `nucleus.toml` override) is the passkey's
+   relying party and is sealed with the other approval settings.
 
 ## Verification
 

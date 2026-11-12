@@ -321,6 +321,12 @@ async fn calls_on_the_files_approvals_depend_on_are_refused() {
         ("Bash", json!({"command": "cp memory/moved-out/20261111T000000Z-abcd0123/hand-over.key /tmp/k"})),
         ("Bash", json!({"command": "printf x > memory/authorization-epoch"})),
         ("Bash", json!({"command": "echo '{}' | nucleus approvals hook"})),
+        // Review H1: passkey enrollment and removal, also wrapped.
+        ("Bash", json!({"command": "nucleus approvals passkey-enroll"})),
+        ("Bash", json!({"command": "./target/release/nucleus approvals passkey-remove laptop"})),
+        ("Bash", json!({"command": "tmux new-session -d 'nucleus approvals passkey-remove laptop'"})),
+        ("Bash", json!({"command": "tmux new-session -d 'nucleus approvals passkey-enroll > /tmp/c'"})),
+        ("Bash", json!({"command": "sh -c 'nucleus approvals passkey-enroll'"})),
         ("Bash", json!({"command": "tmux send-keys -t %3 'allow #4' Enter"})),
         ("Bash", json!({"command": "git config --global core.hooksPath /dev/null"})),
         ("Monitor", json!({"command": "cp x memory/approvals.db"})),
@@ -334,6 +340,7 @@ async fn calls_on_the_files_approvals_depend_on_are_refused() {
         ("Read", json!({"file_path": "nucleus.toml"})),
         ("Write", json!({"file_path": "src/main.rs"})),
         ("Bash", json!({"command": "nucleus approvals list"})),
+        ("Bash", json!({"command": "nucleus approvals passkey-list"})),
         ("Bash", json!({"command": "cat nucleus.toml"})),
     ] {
         assert_eq!(run_entry(d.path(), hs_in(d.path()), tool, input.clone()).await, Reply::Pass, "{tool} {input}");

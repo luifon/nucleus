@@ -9,10 +9,20 @@ export type UnlockStatus = { unlocked: boolean,
  */
 remaining_secs: number | null,
 /**
- * `totp`, or null when no method is set up (covered routes refuse).
+ * The first usable method (`totp` or `passkey`), or null when none is
+ * set up (covered routes refuse).
  */
 method: string | null,
 /**
- * Why there is no method, when there is none.
+ * Every method that can unlock now.
+ */
+methods: Array<string>,
+/**
+ * A passkey can be registered here (with the terminal's enrollment
+ * code).
+ */
+passkey_registration: boolean,
+/**
+ * Why there is no method, or why a configured one is not usable.
  */
 reason: string | null, unlock_minutes: number, };

@@ -36,5 +36,6 @@ zeroize = "1"
 libc = "0.2"
 
 [dev-dependencies]
+nucleus-core = { workspace = true, features = ["test-soft"] }
 tempfile = "3"
 base64 = "0.22"

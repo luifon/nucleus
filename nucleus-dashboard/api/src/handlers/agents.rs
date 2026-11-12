@@ -58,6 +58,7 @@ pub fn router(state: Arc<AgentsState>) -> Router {
         .route("/log", get(get_log))
         .route("/profiles", get(profiles::list_profiles))
         .route("/knowledge", get(profiles::list_knowledge))
+        .route("/auto-edits", get(profiles::list_auto_edits))
         .route("/knowledge/detail", get(profiles::knowledge_detail))
         .route("/knowledge/reject", post(profiles::knowledge_reject))
         .route("/knowledge/accept", post(profiles::knowledge_accept))

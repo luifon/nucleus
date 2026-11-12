@@ -10,13 +10,30 @@
 //! `SameSite=Strict` (and `Secure` with `secure_cookie`); a request without a
 //! valid one is refused and the page asks for a new confirmation.
 //!
-//! **Confirmation methods.** A TOTP code (`confirmation = "totp"`), checked
-//! against the secret `nucleus approvals totp-setup` wrote; one code unlocks
-//! once (a code is not accepted twice). A passkey (WebAuthn) is not available
-//! in this build: it needs the dashboard's public origin as its relying-party
-//! id, which is not decided (`docs/ADR-040-implementation-notes.md`). With
-//! no usable method every covered route is refused: the confirmation fails
-//! closed.
+//! **Confirmation methods** (`confirmation = "totp"`, `"passkey"` or
+//! `"totp,passkey"`). A TOTP code, checked against the secret `nucleus
+//! approvals totp-setup` wrote; one code unlocks once (a code is not
+//! accepted twice). A passkey (WebAuthn, `nucleus_core::approvals::passkey`):
+//! the page runs `navigator.credentials.get` with a challenge from
+//! [`OperatorGate::passkey_request_options`] and [`OperatorGate::unlock_passkey`]
+//! checks the assertion (origin, relying-party id, user verification,
+//! signature, counter). A passkey is registered with an enrollment code the
+//! operator's terminal issued (`nucleus approvals passkey-enroll`, with a
+//! TOTP code); every registration, every enrollment cancelled by wrong codes
+//! and every counter that went backwards sends the operator a WhatsApp
+//! notice. Passkeys are not usable while no TOTP secret exists (review H1:
+//! no trust on first use). Both methods issue the same cookie.
+//!
+//! **Ceremony binding** (review M1, L1). The passkey options routes set a
+//! second cookie, [`CEREMONY_COOKIE`] (random, `HttpOnly`,
+//! `SameSite=Strict`, path `/approvals/api/passkey`, 10 minutes), and every
+//! challenge is bound to it under an HMAC (`passkey::Challenges`). The
+//! unlock and register routes accept a challenge only with the cookie it was
+//! issued to. Challenges are not kept in a shared pool, so no visitor can
+//! evict the operator's, and an assertion relayed from another browser is
+//! refused. A method that is not
+//! set up does not count; with no usable method every covered route is
+//! refused: the confirmation fails closed.
 //!
 //! **Wrong codes (review M6).** The code check shares its state with the
 //! terminal's (`nucleus_core::approvals::totp::check_code`, a file next to
@@ -31,6 +48,7 @@
 //! A dashboard restart drops every unlock (they live in memory only).
 
 use axum::http::{header, HeaderMap, HeaderValue};
+use nucleus_core::approvals::passkey::{self, AssertionResponse, Ceremony, Challenges, RegistrationResponse, RelyingParty};
 use nucleus_core::config::ApprovalsDashboardConfig;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,6 +56,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const COOKIE: &str = "nucleus_operator_unlock";
+/// The browser's passkey ceremony binding (review M1).
+pub const CEREMONY_COOKIE: &str = "nucleus_passkey_ceremony";
+const CEREMONY_PATH: &str = "/approvals/api/passkey";
+const CEREMONY_MAX_AGE: u64 = 600;
 
 /// Why a covered route was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +80,31 @@ impl std::fmt::Display for GateError {
     }
 }
 
+/// The code-owned WhatsApp notice of a new passkey.
+pub const PASSKEY_REGISTERED_TEXT: &str = "🔑 A new passkey was registered for confirmations on the Nucleus dashboard. \
+If it was not you, remove it in your terminal with nucleus approvals passkey-remove.";
+
+/// The code-owned WhatsApp notice of a passkey whose counter went back.
+pub const PASSKEY_COUNTER_TEXT: &str = "⚠️ A passkey confirmation on the Nucleus dashboard was refused: the passkey's \
+signature counter went back, so it may have been copied. Check with nucleus approvals passkey-list in your terminal.";
+
+/// The confirmation methods and their state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Methods {
+    /// Methods that can unlock now (`totp`, `passkey`).
+    pub usable: Vec<&'static str>,
+    /// Why each configured method that cannot is not usable.
+    pub reasons: Vec<String>,
+    /// A passkey can be registered (passkeys are configured and the
+    /// relying party is valid).
+    pub passkey_registration: bool,
+}
+
 pub struct OperatorGate {
     cfg: ApprovalsDashboardConfig,
+    rp: Result<RelyingParty, String>,
+    passkeys: passkey::Store,
+    challenges: Challenges,
     tokens: Mutex<HashMap<String, Instant>>,
     /// Where lockout notices are queued (the workspace), when known.
     workspace_root: Option<PathBuf>,
@@ -70,6 +115,9 @@ pub struct OperatorGate {
 impl OperatorGate {
     pub fn new(cfg: ApprovalsDashboardConfig) -> OperatorGate {
         OperatorGate {
+            rp: RelyingParty::from_config(&cfg).map_err(|e| format!("{e:#}")),
+            passkeys: passkey::Store::from_config(&cfg),
+            challenges: Challenges::new(),
             cfg,
             tokens: Mutex::new(HashMap::new()),
             workspace_root: None,
@@ -95,30 +143,112 @@ impl OperatorGate {
         Duration::from_secs(self.cfg.unlock_minutes.max(1) as u64 * 60)
     }
 
-    /// The confirmation method in use, or why there is none.
-    pub fn method(&self) -> Result<&'static str, String> {
-        match self.cfg.confirmation.as_str() {
-            "totp" => {
-                let path = nucleus_core::approvals::totp::expand(&self.cfg.totp_secret_file);
-                nucleus_core::approvals::totp::read_secret(&path)
-                    .map(|_| "totp")
-                    .map_err(|e| format!("the TOTP secret is not usable ({e:#}); run `nucleus approvals totp-setup` in a terminal"))
-            }
-            "passkey" | "webauthn" => Err("passkeys (WebAuthn) are not available in this build; use confirmation = \"totp\"".into()),
-            "none" | "" => Err(
-                "no operator confirmation is set up: set [approvals.dashboard] confirmation = \"totp\" and run \
-                 `nucleus approvals totp-setup` in a terminal"
+    fn configured(&self) -> Vec<String> {
+        self.cfg
+            .confirmation
+            .split([',', '+', ' '])
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m != "none")
+            .collect()
+    }
+
+    /// The confirmation methods: which can unlock now and why the others
+    /// cannot.
+    pub fn methods(&self) -> Methods {
+        let mut out = Methods::default();
+        let configured = self.configured();
+        if configured.is_empty() {
+            out.reasons.push(
+                "no operator confirmation is set up: set [approvals.dashboard] confirmation = \"totp\" (and run \
+                 `nucleus approvals totp-setup` in a terminal) or \"passkey\" (and run `nucleus approvals passkey-enroll`)"
                     .into(),
-            ),
-            other => Err(format!("unknown confirmation method {other:?}")),
+            );
         }
+        for m in configured {
+            match m.as_str() {
+                "totp" => {
+                    let path = nucleus_core::approvals::totp::expand(&self.cfg.totp_secret_file);
+                    match nucleus_core::approvals::totp::read_secret(&path) {
+                        Ok(_) => out.usable.push("totp"),
+                        Err(e) => out.reasons.push(format!(
+                            "the TOTP secret is not usable ({e:#}); run `nucleus approvals totp-setup` in a terminal"
+                        )),
+                    }
+                }
+                "passkey" | "webauthn" => match (&self.rp, self.passkeys.read()) {
+                    _ if passkey::totp_secret_ready(&self.cfg).is_err() => out.reasons.push(passkey::NEEDS_TOTP.to_string()),
+                    (Err(why), _) => out.reasons.push(format!("passkeys are not usable: {why}")),
+                    (Ok(_), Err(e)) => out.reasons.push(format!("the passkey store is not usable: {e:#}")),
+                    (Ok(_), Ok(f)) => {
+                        out.passkey_registration = true;
+                        if f.credentials.is_empty() {
+                            out.reasons.push(
+                                "no passkey is registered: run `nucleus approvals passkey-enroll` in a terminal, then \
+                                 register one here"
+                                    .into(),
+                            );
+                        } else if !out.usable.contains(&"passkey") {
+                            out.usable.push("passkey");
+                        }
+                    }
+                },
+                other => out.reasons.push(format!("unknown confirmation method {other:?}")),
+            }
+        }
+        out
+    }
+
+    /// The first usable confirmation method, or why there is none.
+    pub fn method(&self) -> Result<&'static str, String> {
+        let m = self.methods();
+        m.usable.first().copied().ok_or_else(|| m.reasons.join("; "))
+    }
+
+    fn require(&self, headers: &HeaderMap, method: &str) -> Result<(), GateError> {
+        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+            return Err(GateError::CrossSite(why));
+        }
+        let m = self.methods();
+        if !m.usable.contains(&method) {
+            let why = if m.reasons.is_empty() { format!("{method} is not a confirmation method here") } else { m.reasons.join("; ") };
+            return Err(GateError::Unavailable(why));
+        }
+        Ok(())
+    }
+
+    fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
+        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == name && !v.is_empty()).then(|| v.to_string())
+        })
     }
 
     fn cookie_token(headers: &HeaderMap) -> Option<String> {
-        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
-            let (k, v) = kv.trim().split_once('=')?;
-            (k == COOKIE && !v.is_empty()).then(|| v.to_string())
-        })
+        Self::cookie_named(headers, COOKIE)
+    }
+
+    /// This browser's ceremony binding, when it sent a well-formed one.
+    fn ceremony_binding(headers: &HeaderMap) -> Option<String> {
+        Self::cookie_named(headers, CEREMONY_COOKIE).filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    /// The binding for a new challenge: the browser's own, or a new one and
+    /// the `Set-Cookie` value that gives it to the browser.
+    fn ceremony_for(&self, headers: &HeaderMap) -> Result<(String, Option<HeaderValue>), GateError> {
+        if let Some(b) = Self::ceremony_binding(headers) {
+            return Ok((b, None));
+        }
+        let b = nucleus_core::approvals::random_hex(16).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
+        let v = format!("{CEREMONY_COOKIE}={b}; Path={CEREMONY_PATH}; Max-Age={CEREMONY_MAX_AGE}; HttpOnly; SameSite=Strict{secure}");
+        let v = HeaderValue::from_str(&v).map_err(|e| GateError::Unavailable(e.to_string()))?;
+        Ok((b, Some(v)))
+    }
+
+    /// The binding a finishing ceremony must carry.
+    fn ceremony_required(headers: &HeaderMap) -> Result<String, GateError> {
+        Self::ceremony_binding(headers)
+            .ok_or_else(|| GateError::Locked("this browser did not start the passkey ceremony (no ceremony cookie); start again".into()))
     }
 
     /// Seconds left on this browser's unlock, if any.
@@ -145,7 +275,7 @@ impl OperatorGate {
         match self.remaining(headers) {
             Some(_) => Ok(()),
             None => Err(GateError::Locked(
-                "this action needs a fresh operator confirmation (ADR-040 §6): enter a code to unlock this browser".into(),
+                "this action needs a fresh operator confirmation (ADR-040 §6): confirm with a code or a passkey to unlock this browser".into(),
             )),
         }
     }
@@ -155,10 +285,7 @@ impl OperatorGate {
         if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
             return Err(GateError::CrossSite(why));
         }
-        let method = self.method().map_err(GateError::Unavailable)?;
-        if method != "totp" {
-            return Err(GateError::Unavailable(format!("unknown method {method}")));
-        }
+        self.require(headers, "totp")?;
         use nucleus_core::approvals::totp::{self, CodeCheck};
         let path = totp::expand(&self.cfg.totp_secret_file);
         match totp::check_code(&path, code, unix_now).map_err(|e| GateError::Unavailable(format!("{e:#}")))? {
@@ -183,12 +310,119 @@ impl OperatorGate {
                 return Err(GateError::Locked("the code is not valid; too many wrong codes, code checks are locked".into()));
             }
         }
+        self.issue_cookie()
+    }
+
+    /// A new unlock token and its `Set-Cookie` value: the same cookie for
+    /// every method.
+    fn issue_cookie(&self) -> Result<HeaderValue, GateError> {
         let token = nucleus_core::approvals::random_hex(32).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
         let until = Instant::now() + self.lifetime();
         self.tokens.lock().unwrap().insert(token.clone(), until);
         let secure = if self.cfg.secure_cookie { "; Secure" } else { "" };
         let cookie = format!("{COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}", self.lifetime().as_secs());
         HeaderValue::from_str(&cookie).map_err(|e| GateError::Unavailable(e.to_string()))
+    }
+
+    fn notify(&self, body: &'static str, key: String) {
+        if let Some(ws) = self.workspace_root.clone() {
+            tokio::spawn(async move {
+                if let Err(e) = nucleus_core::approvals::route::notify_operator(&ws, body, &key).await {
+                    tracing::warn!(err = %format!("{e:#}"), "approvals: queuing a passkey notice failed");
+                }
+            });
+        }
+    }
+
+    fn rp(&self) -> Result<&RelyingParty, GateError> {
+        self.rp.as_ref().map_err(|why| GateError::Unavailable(format!("passkeys are not usable: {why}")))
+    }
+
+    /// The options for `navigator.credentials.get` (a new challenge bound
+    /// to this browser) and the ceremony cookie to set, if it had none.
+    pub fn passkey_request_options(&self, headers: &HeaderMap) -> Result<(passkey::RequestOptions, Option<HeaderValue>), GateError> {
+        self.require(headers, "passkey")?;
+        let rp = self.rp()?;
+        let file = self.passkeys.read().map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        let (binding, set) = self.ceremony_for(headers)?;
+        let challenge = self.challenges.issue(Ceremony::Assert, &binding).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        Ok((passkey::request_options(rp, &file, &challenge), set))
+    }
+
+    /// Check a passkey assertion; on success issue a token and the
+    /// `Set-Cookie` value.
+    pub fn unlock_passkey(&self, headers: &HeaderMap, resp: &AssertionResponse) -> Result<HeaderValue, GateError> {
+        self.require(headers, "passkey")?;
+        let rp = self.rp()?;
+        let binding = Self::ceremony_required(headers)?;
+        match passkey::finish_assertion(rp, &self.passkeys, &self.challenges, &binding, resp) {
+            Ok(_) => self.issue_cookie(),
+            Err(e) => {
+                if let Some(c) = e.downcast_ref::<passkey::CounterRegressed>() {
+                    self.notify(PASSKEY_COUNTER_TEXT, format!("approvals:passkey-counter:{}:{}", c.stored, c.received));
+                }
+                Err(GateError::Locked(format!("the passkey confirmation was refused: {e:#}")))
+            }
+        }
+    }
+
+    fn require_registration(&self, headers: &HeaderMap) -> Result<&RelyingParty, GateError> {
+        if let Some(why) = crate::handlers::tasks::cross_site_reason(headers) {
+            return Err(GateError::CrossSite(why));
+        }
+        let m = self.methods();
+        if !m.passkey_registration {
+            if passkey::totp_secret_ready(&self.cfg).is_err() {
+                return Err(GateError::Unavailable(passkey::NEEDS_TOTP.into()));
+            }
+            return Err(GateError::Unavailable(format!("passkeys cannot be registered here: {}", m.reasons.join("; "))));
+        }
+        self.rp()
+    }
+
+    /// An enrollment-code refusal; the operator is told when wrong codes
+    /// cancelled the enrollment (review M2).
+    fn enrollment_refused(&self, e: anyhow::Error, prefix: &str) -> GateError {
+        if e.downcast_ref::<passkey::EnrollmentCancelled>().is_some() {
+            let id = nucleus_core::approvals::random_hex(6).unwrap_or_default();
+            self.notify(passkey::ENROLL_CANCELLED_TEXT, format!("approvals:passkey-enroll-cancelled:{id}"));
+        }
+        GateError::Locked(format!("{prefix}{e:#}"))
+    }
+
+    /// The options for `navigator.credentials.create`, after the enrollment
+    /// code is checked (a wrong one counts), and the ceremony cookie to set.
+    pub fn passkey_creation_options(
+        &self,
+        headers: &HeaderMap,
+        code: &str,
+        unix_now: u64,
+    ) -> Result<(passkey::CreationOptions, Option<HeaderValue>), GateError> {
+        let rp = self.require_registration(headers)?;
+        passkey::verify_enrollment(&self.passkeys, code, unix_now).map_err(|e| self.enrollment_refused(e, ""))?;
+        let file = self.passkeys.read().map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        let (binding, set) = self.ceremony_for(headers)?;
+        let challenge = self.challenges.issue(Ceremony::Register, &binding).map_err(|e| GateError::Unavailable(format!("{e:#}")))?;
+        Ok((passkey::creation_options(rp, &file, &challenge), set))
+    }
+
+    /// Check a registration and store the passkey (the enrollment code is
+    /// used up); the operator gets a WhatsApp notice. Registering does not
+    /// unlock the browser.
+    pub fn register_passkey(
+        &self,
+        headers: &HeaderMap,
+        code: &str,
+        resp: &RegistrationResponse,
+        label: &str,
+        unix_now: u64,
+    ) -> Result<passkey::Credential, GateError> {
+        let rp = self.require_registration(headers)?;
+        let binding = Self::ceremony_required(headers)?;
+        let c = passkey::finish_registration(rp, &self.passkeys, &self.challenges, &binding, code, resp, label, unix_now)
+            .map_err(|e| self.enrollment_refused(e, "the passkey was not registered: "))?;
+        self.notify(PASSKEY_REGISTERED_TEXT, format!("approvals:passkey-registered:{}", c.id));
+        Ok(c)
     }
 
     /// End this browser's unlock.

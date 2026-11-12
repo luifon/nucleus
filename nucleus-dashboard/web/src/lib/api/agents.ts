@@ -67,3 +67,10 @@ export const rejectKnowledge = (id: number, reason: string | null) =>
 /** Needs ADR-040's operator confirmation (a browser unlocked on the approvals page). */
 export const acceptKnowledge = (id: number, draft_hash: string) =>
   jsonPost<KnowledgeAccepted, KnowledgeAcceptReq>("/agents/api/knowledge/accept", { id, draft_hash });
+
+// ADR-042 §6 automatic edits, newest first (the ADR-046 link
+// `/agents?auto_edit=N` points into this list).
+import type { AutoEdit } from "./generated/AutoEdit";
+export type { AutoEdit } from "./generated/AutoEdit";
+
+export const listAutoEdits = () => jsonGet<AutoEdit[]>("/agents/api/auto-edits");

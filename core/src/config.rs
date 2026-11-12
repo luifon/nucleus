@@ -2017,9 +2017,11 @@ impl Default for ApprovalsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ApprovalsDashboardConfig {
-    /// `totp` or `none`. With `none` (or a TOTP secret that is not set up)
-    /// every covered route is refused: the confirmation fails closed. A
-    /// passkey (WebAuthn) is not available in this build.
+    /// The methods the operator may confirm with: `totp`, `passkey`, both
+    /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
+    /// secret, no registered passkey, no valid relying party) does not
+    /// count; with none left every covered route is refused: the
+    /// confirmation fails closed.
     pub confirmation: String,
     /// One confirmation unlocks that browser for this many minutes.
     pub unlock_minutes: u32,
@@ -2029,6 +2031,15 @@ pub struct ApprovalsDashboardConfig {
     /// Mark the unlock cookie `Secure` (set it when the dashboard is served
     /// over HTTPS).
     pub secure_cookie: bool,
+    /// The registered passkeys (WebAuthn public keys and counters) and the
+    /// open enrollment, mode 0600, outside the workspace; `~/` is expanded.
+    pub passkey_file: String,
+    /// The page origin the browser reports for the dashboard
+    /// (`https://host[:port]`). Empty: taken from `NUCLEUS_PUBLIC_URL`.
+    pub passkey_origin: String,
+    /// The WebAuthn relying-party id (the origin's host or a parent domain
+    /// of it). Empty: the origin's host.
+    pub passkey_rp_id: String,
 }
 
 impl Default for ApprovalsDashboardConfig {
@@ -2038,6 +2049,9 @@ impl Default for ApprovalsDashboardConfig {
             unlock_minutes: 15,
             totp_secret_file: "~/.config/nucleus/operator-totp".into(),
             secure_cookie: false,
+            passkey_file: crate::approvals::passkey::DEFAULT_FILE.into(),
+            passkey_origin: String::new(),
+            passkey_rp_id: String::new(),
         }
     }
 }
@@ -2692,7 +2706,9 @@ impl Settings {
         };
 
         let public_urls = PublicUrls {
-            nucleus: env_optional("NUCLEUS_PUBLIC_URL"),
+            // From the workspace's `.env` file itself, never this process's
+            // environment, which a calling session sets (review H2).
+            nucleus: public_url_of(&identity.workspace_root),
             containers: env_optional("NUCLEUS_CONTAINERS_PUBLIC_URL"),
         };
 
@@ -2716,6 +2732,9 @@ impl Settings {
             emails.sort();
             emails.dedup();
             a.operator_emails = emails;
+            // The passkey relying party defaults to the dashboard's public
+            // URL; resolved before the seal so a seal records it.
+            crate::approvals::passkey::fill_from_public_url(&mut a.dashboard, public_urls.nucleus.as_deref());
             // Sealed values replace the workspace's (review H3).
             crate::approvals::seal::overlay(&mut a);
             a
@@ -2813,6 +2832,35 @@ pub fn resolve_workspace_root(configured: &Path, cwd: Option<&Path>) -> Result<P
         }
     }
     Ok(root)
+}
+
+/// `NUCLEUS_PUBLIC_URL` as the workspace's own `.env` file sets it
+/// (`<workspace_root>/.env`), never this process's environment (review H2).
+///
+/// Every link Nucleus sends to the operator (WhatsApp notices of login
+/// steps, approvals, tasks, work items) starts with this URL. A session sets
+/// the environment of every command it runs, so a value from the
+/// environment would let it choose where the operator's own bot sends him
+/// (a copy of the confirmation page that relays his TOTP code). The file is
+/// what the operator wrote; the approvals hook refuses writes to it until
+/// the settings are sealed. A session that points `NUCLEUS_WORKSPACE_ROOT`
+/// at a folder of its own reads its own `.env`, but then its notices go to
+/// that folder's outbound queue, which no bot drains. A missing file or
+/// value means no link (fail closed).
+pub fn public_url_of(workspace_root: &Path) -> Option<String> {
+    env_file_value(&workspace_root.join(".env"), "NUCLEUS_PUBLIC_URL")
+}
+
+/// The last value of `key` in the dotenv file at `path`; empty is none.
+fn env_file_value(path: &Path, key: &str) -> Option<String> {
+    let iter = dotenvy::from_path_iter(path).ok()?;
+    let mut out = None;
+    for (k, v) in iter.flatten() {
+        if k == key {
+            out = Some(v);
+        }
+    }
+    out.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 fn env_optional(key: &str) -> Option<String> {

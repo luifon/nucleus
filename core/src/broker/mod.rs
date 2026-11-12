@@ -59,6 +59,7 @@ pub mod protocol;
 pub mod secret;
 pub mod server;
 pub mod service;
+pub mod steps;
 pub mod storage_state;
 pub mod store;
 pub mod chrome;

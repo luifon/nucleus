@@ -123,3 +123,33 @@ async fn knowledge_accept_needs_the_adr_040_confirmation_and_reject_works() {
     let (code, _) = call(&app, "POST", "/knowledge/reject", Some(serde_json::json!({"id": id, "reason": "late"}))).await;
     assert_eq!(code, StatusCode::CONFLICT, "already decided");
 }
+
+#[tokio::test]
+async fn the_page_lists_the_newest_automatic_edits() {
+    // ADR-046: `/agents?auto_edit=N` points into this list.
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("memory")).unwrap();
+    let app = router(state(d.path(), false).await);
+    let (code, list) = call(&app, "GET", "/auto-edits", None).await;
+    assert_eq!((code, list), (StatusCode::OK, serde_json::json!([])), "no store: an empty list, none created");
+    assert!(!d.path().join("memory/skill_learner.db").exists());
+    let pool = nucleus_core::skill_learner::open(d.path()).await.unwrap();
+    for (kind, name) in [("knowledge", "widget"), ("skill", "daily-digest")] {
+        sqlx::query(
+            "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, new_text, reviewer, review_json, local_day, applied_at)
+             VALUES (?1, ?2, 3, 'p', 'NEW-TEXT', 'codex', '{}', '2026-11-11', '2026-11-11T09:00:00.000Z')",
+        )
+        .bind(kind)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+    let (code, list) = call(&app, "GET", "/auto-edits", None).await;
+    assert_eq!(code, StatusCode::OK, "{list}");
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0]["id"].clone(), rows[0]["kind"].clone(), rows[0]["name"].clone()), (serde_json::json!(2), serde_json::json!("skill"), serde_json::json!("daily-digest")));
+    assert!(rows[0].get("new_text").is_none(), "the edit's text is not listed");
+}

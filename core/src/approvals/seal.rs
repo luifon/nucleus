@@ -194,6 +194,16 @@ pub struct SealedSettings {
     pub confirmation: String,
     pub unlock_minutes: u32,
     pub totp_secret_file: String,
+    /// The passkey store and relying party (ADR-040 §6). Left out of the
+    /// sealed text when empty, so a seal written before passkeys existed
+    /// still verifies; it then leaves passkeys without a relying party
+    /// (refused) until the operator seals again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passkey_file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passkey_origin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passkey_rp_id: String,
 }
 
 impl SealedSettings {
@@ -216,6 +226,9 @@ impl SealedSettings {
             confirmation: cfg.dashboard.confirmation.clone(),
             unlock_minutes: cfg.dashboard.unlock_minutes,
             totp_secret_file: cfg.dashboard.totp_secret_file.clone(),
+            passkey_file: cfg.dashboard.passkey_file.clone(),
+            passkey_origin: cfg.dashboard.passkey_origin.clone(),
+            passkey_rp_id: cfg.dashboard.passkey_rp_id.clone(),
         }
     }
 
@@ -230,6 +243,13 @@ impl SealedSettings {
         cfg.dashboard.confirmation = self.confirmation.clone();
         cfg.dashboard.unlock_minutes = self.unlock_minutes;
         cfg.dashboard.totp_secret_file = self.totp_secret_file.clone();
+        cfg.dashboard.passkey_file = if self.passkey_file.is_empty() {
+            crate::approvals::passkey::DEFAULT_FILE.into()
+        } else {
+            self.passkey_file.clone()
+        };
+        cfg.dashboard.passkey_origin = self.passkey_origin.clone();
+        cfg.dashboard.passkey_rp_id = self.passkey_rp_id.clone();
     }
 
     fn canonical(&self) -> String {
@@ -385,6 +405,9 @@ impl Protected {
         no_read.push(totp.clone());
         no_read.extend(super::totp::SIDECARS.iter().map(|ext| super::totp::sidecar(&totp, ext)));
         no_read.push(super::totp::temp_path(&totp));
+        let passkeys = super::passkey::Store::from_config(&cfg.dashboard).path;
+        no_read.extend(super::passkey::SIDECARS.iter().map(|ext| super::passkey::sidecar(&passkeys, ext)));
+        no_read.push(passkeys);
         let both = |v: Vec<PathBuf>| -> Vec<PathBuf> {
             let mut out = Vec::new();
             for p in v {
@@ -399,7 +422,7 @@ impl Protected {
         Protected {
             no_write: both(no_write),
             no_read: both(no_read),
-            names: vec!["approvals.db", "authorization-epoch", "approvals-key", "approvals-settings.seal", "operator-totp"],
+            names: vec!["approvals.db", "authorization-epoch", "approvals-key", "approvals-settings.seal", "operator-totp", "operator-passkeys"],
         }
     }
 
@@ -551,5 +574,47 @@ mod tests {
         let totp = super::super::totp::expand(&cfg.dashboard.totp_secret_file);
         assert!(p.read_hit(&totp).is_some());
         assert!(p.read_hit(&ws.join("nucleus.toml")).is_none());
+        // The passkey store and its sidecars (ADR-040 §6).
+        let passkeys = super::super::passkey::Store::from_config(&cfg.dashboard).path;
+        assert!(p.read_hit(&passkeys).is_some());
+        assert!(p.write_hit(&super::super::passkey::sidecar(&passkeys, "tmp")).is_some());
+        assert!(p.write_hit(&super::super::passkey::sidecar(&passkeys, "lock")).is_some());
+        assert!(p.write_hit(&PathBuf::from("/elsewhere/operator-passkeys")).is_some(), "by name too");
+    }
+
+    #[test]
+    fn the_passkey_relying_party_is_sealed_and_an_older_seal_still_verifies() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seal");
+        let mut cfg = crate::config::ApprovalsConfig::default();
+        cfg.dashboard.confirmation = "totp,passkey".into();
+        cfg.dashboard.passkey_origin = "https://dash.example.test".into();
+        cfg.dashboard.passkey_rp_id = "dash.example.test".into();
+        write_seal(&p, &cfg).unwrap();
+        // A session points the relying party at its own site.
+        let mut changed = cfg.clone();
+        changed.dashboard.passkey_origin = "https://evil.example.test".into();
+        changed.dashboard.passkey_rp_id = "evil.example.test".into();
+        changed.dashboard.passkey_file = "/tmp/its-own-passkeys".into();
+        overlay_from(&p, &mut changed);
+        assert_eq!(changed.seal, SealState::Sealed);
+        assert_eq!(changed.dashboard.passkey_origin, "https://dash.example.test");
+        assert_eq!(changed.dashboard.passkey_rp_id, "dash.example.test");
+        assert_eq!(changed.dashboard.passkey_file, crate::approvals::passkey::DEFAULT_FILE);
+
+        // A seal written before the passkey fields existed: its text has
+        // none of them and its MAC still verifies.
+        let mut old = crate::config::ApprovalsConfig::default();
+        old.dashboard.confirmation = "totp".into();
+        old.dashboard.passkey_file.clear();
+        write_seal(&p, &old).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("passkey"), "{text}");
+        let mut now = crate::config::ApprovalsConfig::default();
+        now.dashboard.passkey_origin = "https://dash.example.test".into();
+        overlay_from(&p, &mut now);
+        assert_eq!(now.seal, SealState::Sealed);
+        assert_eq!(now.dashboard.passkey_file, crate::approvals::passkey::DEFAULT_FILE);
+        assert_eq!(now.dashboard.passkey_origin, "", "no sealed relying party: passkeys are refused until a new seal");
     }
 }

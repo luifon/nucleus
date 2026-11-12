@@ -1,7 +1,10 @@
+import { useSearchParams } from "react-router-dom";
 import { RefreshCw, Boxes } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import AgentTile from "@/components/agents/AgentTile";
 import ProfilesSection from "@/components/agents/ProfilesSection";
+import AutoEditsSection from "@/components/agents/AutoEditsSection";
+import { agentsFocus } from "@/lib/focus";
 import { usePolling } from "@/lib/hooks";
 import { listAgents, type AgentClass, type AgentView } from "@/lib/api";
 
@@ -22,6 +25,9 @@ const GROUPS: { class: AgentClass; label: string; blurb: string }[] = [
 
 export default function AgentsPage() {
   const agents = usePolling(listAgents, POLL_MS);
+  // ADR-046 links: ?knowledge=N, ?review=N, ?auto_edit=N.
+  const [params] = useSearchParams();
+  const focus = agentsFocus(params);
 
   return (
     <PageShell
@@ -54,7 +60,8 @@ export default function AgentsPage() {
         </div>
       ) : (
         <div className="space-y-7">
-          <ProfilesSection />
+          <ProfilesSection focus={focus} />
+          <AutoEditsSection focus={focus.autoEdit} />
           {GROUPS.map((g) => {
             const inGroup = agents.data!.filter((a) => a.class === g.class);
             if (inGroup.length === 0) return null;

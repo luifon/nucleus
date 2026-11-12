@@ -2341,10 +2341,6 @@ pub fn task_link(public_url: Option<&str>, id: &str) -> String {
     }
 }
 
-fn public_url() -> Option<String> {
-    std::env::var("NUCLEUS_PUBLIC_URL").ok().filter(|v| !v.trim().is_empty())
-}
-
 /// The body of the digest request for the originating chat session: the
 /// facts only. The bot types it inside the agent-message envelope (sender
 /// `task:<id>`, marked as not written by the operator, every line prefixed)
@@ -2656,7 +2652,7 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let sender = format!("task:{}", t.short_id());
                     let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), &t, &cfg.texts);
                     let body = crate::checked_output::notes::with_notes(
-                        &result_notice(&t, &cfg.texts, public_url().as_deref()),
+                        &result_notice(&t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref()),
                         &notes,
                     );
                     // A digest that arrives between the read above and this
@@ -2977,7 +2973,7 @@ async fn deliver_inner(
                 // key. The session is not asked again; it already has the
                 // result.
                 let key = format!("{key}:message:r{redrives}");
-                let body = crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, public_url().as_deref()), &notes);
+                let body = crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref()), &notes);
                 crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key)
                     .await
                     .map(|q| Delivered::Queued { outbound_id: q, note: format!("whatsapp outbound #{q} (notice)") })
@@ -2986,7 +2982,7 @@ async fn deliver_inner(
                     &wa,
                     &chat,
                     &sender,
-                    &digest_request_body(t, public_url().as_deref(), &notes),
+                    &digest_request_body(t, crate::config::public_url_of(workspace_root).as_deref(), &notes),
                     &sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
