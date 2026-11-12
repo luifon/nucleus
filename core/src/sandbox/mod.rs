@@ -85,6 +85,18 @@ pub const AGENTIC_DENIED_ROOT_NAMES: &[&str] = &[
     "shell.nix",
     ".vscode",
     ".idea",
+    // Other agents' instructions and configuration (review round 2 N5):
+    // Cursor (`.cursor/mcp.json` starts MCP servers as commands, rules),
+    // Codex (`AGENTS.md`, `AGENTS.override.md`, `.codex`), Windsurf, Gemini.
+    ".cursor",
+    ".cursorrules",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    ".codex",
+    ".windsurf",
+    ".windsurfrules",
+    "GEMINI.md",
+    ".gemini",
 ];
 
 /// The entries of `.nucleus/` an `agentic` session may write (review M7):

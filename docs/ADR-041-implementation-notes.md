@@ -976,7 +976,12 @@ denied (`Sandbox::agentic_workspace_denies`):
   `package.json`, `.tool-versions`, `mise.toml`, `.mise.toml`,
   `.python-version`, `.nvmrc`, `.node-version`, `.git`, `.gitmodules`,
   `.gitattributes`, `.gitignore`, `.pre-commit-config.yaml`, `Makefile`,
-  `justfile`, `flake.nix`, `shell.nix`, `.vscode`, `.idea`. The
+  `justfile`, `flake.nix`, `shell.nix`, `.vscode`, `.idea`, and the
+  instructions and configuration of other agents the operator uses
+  (review round 2 N5): `.cursor` (Cursor starts the MCP servers of
+  `.cursor/mcp.json` as commands), `.cursorrules`, `AGENTS.md`,
+  `AGENTS.override.md` and `.codex` (Codex), `.windsurf`,
+  `.windsurfrules`, `GEMINI.md`, `.gemini`. The
   configuration refuses these names, `memory` and `.nucleus` in
   `agentic_workspace_write`, and an `extra_write.agentic` entry inside one
   of them or equal to the workspace.

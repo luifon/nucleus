@@ -876,6 +876,11 @@ fn m4_names_tools_load_are_denied_whether_or_not_they_exist() {
         assert!(!f.ws.join(n).exists());
         assert!(!w(f.ws.join(n)), "{n} is writable");
     }
+    // Review round 2 N5: other agents' instruction and configuration names.
+    for n in [".cursor/mcp.json", ".cursorrules", "AGENTS.md", "AGENTS.override.md", ".codex/config.toml", ".windsurf/rules.md", ".windsurfrules", "GEMINI.md", ".gemini/settings.json"] {
+        assert!(!f.ws.join(n).exists());
+        assert!(!w(f.ws.join(n)), "{n} is writable");
+    }
     // A name no tool loads can still be created in the root (the residual).
     assert!(w(f.ws.join("notes.txt")));
     // Review M7: the private skills (existing or new) and the other entries

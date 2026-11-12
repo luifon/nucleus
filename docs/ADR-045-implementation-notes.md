@@ -195,8 +195,10 @@ key is. Nothing of a value or a claim reaches the report, the marks file,
     `admin` never counts (Google documents separate, IP-restricted server
     keys for the Maps web services; those are secrets).
   - `firebase-web`: the key is the `apiKey` property of an object (inside
-    the same braces, up to 2000 bytes each side) that also has an
-    `authDomain` on `firebaseapp.com` or `web.app`; or it is a
+    the same braces, up to 2000 bytes each side; braces inside quoted
+    strings and `//` or `/* */` comments do not count, review round 2 N8)
+    that also has an `authDomain` on `firebaseapp.com` or `web.app`; or
+    it is a
     `*FIREBASE_API_KEY=` line in a block of adjacent `*FIREBASE_*=` lines
     (up to 12 each side) that holds a `*FIREBASE_AUTH_DOMAIN=` on those
     domains. A `GEMINI_API_KEY=` line under a Firebase block, an `apiKey`

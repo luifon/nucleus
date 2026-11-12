@@ -83,7 +83,9 @@ pub fn supabase_key(v: &str) -> Option<PublicKind> {
             .ok()?,
     );
     // Only `iss` and `role` are read; the other claims are only checked
-    // for presence, never copied.
+    // for presence, never copied. A claim present with the value `null`
+    // reads as absent (`Option`); a token whose session claims are all null
+    // is not a user's session token (review round 2 N8).
     #[derive(serde::Deserialize)]
     struct Claims {
         iss: Option<String>,
@@ -228,9 +230,14 @@ fn firebase_object(text: &str, r: &Range<usize>) -> bool {
     let bytes = text.as_bytes();
     let lo = r.start.saturating_sub(BLOCK);
     let hi = (r.end + BLOCK).min(bytes.len());
+    // Braces inside strings and comments do not count (review round 2 N8).
+    let code = code_mask(text, hi);
     let mut depth = 0i32;
     let mut open = None;
     for i in (lo..r.start).rev() {
+        if !code[i] {
+            continue;
+        }
         match bytes[i] {
             b'}' => depth += 1,
             b'{' if depth == 0 => {
@@ -245,6 +252,9 @@ fn firebase_object(text: &str, r: &Range<usize>) -> bool {
     let mut depth = 0i32;
     let mut close = None;
     for (i, b) in bytes.iter().enumerate().take(hi).skip(r.end) {
+        if !code[i] {
+            continue;
+        }
         match b {
             b'{' => depth += 1,
             b'}' if depth == 0 => {
@@ -262,6 +272,76 @@ fn firebase_object(text: &str, r: &Range<usize>) -> bool {
         regex::Regex::new(r#"["']?authdomain["']?\s*[:=]\s*["'`][a-z0-9.-]+\.(?:firebaseapp\.com|web\.app)["'`]"#).unwrap()
     });
     auth.is_match(&block)
+}
+
+/// For each byte of `text[..end]`, whether it is code: not inside a
+/// quoted string (`"`, `'`, `` ` ``, with backslash escapes) or a `//` or
+/// `/* */` comment. Read from the start of the text, so the state at any
+/// byte is the state a JavaScript or JSON reader has there.
+fn code_mask(text: &str, end: usize) -> Vec<bool> {
+    let b = text.as_bytes();
+    let mut out = vec![true; end];
+    #[derive(Clone, Copy, PartialEq)]
+    enum S {
+        Code,
+        Str(u8),
+        Line,
+        Block,
+    }
+    let mut st = S::Code;
+    let mut i = 0;
+    while i < end {
+        let c = b[i];
+        match st {
+            S::Code => match c {
+                b'"' | b'\'' | b'`' => {
+                    st = S::Str(c);
+                    out[i] = false;
+                }
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    st = S::Line;
+                    out[i] = false;
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    st = S::Block;
+                    out[i] = false;
+                }
+                _ => {}
+            },
+            S::Str(q) => {
+                out[i] = false;
+                if c == b'\\' {
+                    if i + 1 < end {
+                        out[i + 1] = false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    st = S::Code;
+                }
+            }
+            S::Line => {
+                out[i] = false;
+                if c == b'\n' {
+                    st = S::Code;
+                }
+            }
+            S::Block => {
+                out[i] = false;
+                if c == b'*' && b.get(i + 1) == Some(&b'/') {
+                    if i + 1 < end {
+                        out[i + 1] = false;
+                    }
+                    i += 2;
+                    st = S::Code;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// The key's line is a `*FIREBASE_API_KEY=` line in a block of adjacent
@@ -444,6 +524,30 @@ pub(crate) mod tests {
         assert!(browser_key_env_name("EXPO_PUBLIC_GOOGLE_MAPS_API_KEY"));
         assert!(!browser_key_env_name("GEMINI_API_KEY"));
         assert!(!browser_key_env_name("GOOGLE_MAPS_SERVER_KEY"));
+    }
+
+    /// Review round 2 N8: a brace inside a string or a comment does not
+    /// close the object, so a server key in a nested object stays outside
+    /// the Firebase config.
+    #[test]
+    fn braces_in_strings_and_comments_do_not_count() {
+        let k = google_key('s');
+        let at = |text: &str| {
+            let s = text.find(&k).unwrap();
+            google_browser_context(text, &(s..s + k.len()))
+        };
+        for text in [
+            format!("const cfg = {{ authDomain: \"a.firebaseapp.com\", gemini: {{ note: \"}}\", apiKey: \"{k}\" }} }};"),
+            format!("const cfg = {{ authDomain: 'a.firebaseapp.com', gemini: {{ note: '}}', apiKey: '{k}' }} }};"),
+            format!("const cfg = {{ authDomain: \"a.firebaseapp.com\", gemini: {{ // }}\n apiKey: \"{k}\" }} }};"),
+            format!("const cfg = {{ authDomain: \"a.firebaseapp.com\", gemini: {{ /* }} */ apiKey: \"{k}\" }} }};"),
+            format!("const cfg = {{ authDomain: \"a.firebaseapp.com\", gemini: {{ note: \"a\\\"}}\", apiKey: \"{k}\" }} }};"),
+        ] {
+            assert_eq!(at(&text), None, "{text}");
+        }
+        // The Firebase object itself, with braces in its strings and a URL.
+        let ok = format!("const cfg = {{ note: \"{{x}}\", url: \"https://a.example\", authDomain: \"a.firebaseapp.com\", apiKey: \"{k}\" }};");
+        assert_eq!(at(&ok), Some("firebase-web"), "{ok}");
     }
 
     #[test]
