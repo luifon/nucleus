@@ -1,8 +1,9 @@
 //! The small CBOR subset WebAuthn uses (RFC 8949): definite-length unsigned
 //! and negative integers, byte and text strings, arrays, maps and the simple
-//! values. Indefinite lengths, tags and floats are refused: an authenticator
-//! encodes its attestation object and COSE key in canonical CBOR, which has
-//! none of them (WebAuthn §6.5, CTAP2 canonical encoding).
+//! values. Indefinite lengths, tags, floats and arguments not in their
+//! shortest form are refused: an authenticator encodes its attestation object
+//! and COSE key in canonical CBOR, which has none of them (WebAuthn §6.5,
+//! CTAP2 canonical encoding). Map key order is not checked.
 
 use anyhow::{bail, Result};
 
@@ -87,15 +88,21 @@ fn take<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     Ok(s)
 }
 
+/// An argument in its shortest form only (canonical CBOR, review L6): a
+/// value that fits a shorter head is refused.
 fn argument(buf: &[u8], pos: &mut usize, info: u8) -> Result<u64> {
-    Ok(match info {
-        0..=23 => info as u64,
-        24 => take(buf, pos, 1)?[0] as u64,
-        25 => u16::from_be_bytes(take(buf, pos, 2)?.try_into()?) as u64,
-        26 => u32::from_be_bytes(take(buf, pos, 4)?.try_into()?) as u64,
-        27 => u64::from_be_bytes(take(buf, pos, 8)?.try_into()?),
+    let (v, min) = match info {
+        0..=23 => return Ok(info as u64),
+        24 => (take(buf, pos, 1)?[0] as u64, 24),
+        25 => (u16::from_be_bytes(take(buf, pos, 2)?.try_into()?) as u64, 0x100),
+        26 => (u32::from_be_bytes(take(buf, pos, 4)?.try_into()?) as u64, 0x1_0000),
+        27 => (u64::from_be_bytes(take(buf, pos, 8)?.try_into()?), 0x1_0000_0000),
         _ => bail!("indefinite or reserved CBOR length"),
-    })
+    };
+    if v < min {
+        bail!("CBOR argument {v} is not in its shortest form");
+    }
+    Ok(v)
 }
 
 fn item(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Value> {
@@ -222,6 +229,26 @@ mod tests {
         assert!(decode_all(&bytes).is_err(), "a trailing byte is refused by decode_all");
         assert_eq!(back.get_int(-2).and_then(Value::as_bytes).map(<[u8]>::len), Some(32));
         assert_eq!(back.get_text("fmt").and_then(Value::as_text), Some("none"));
+    }
+
+    #[test]
+    fn refuses_an_argument_not_in_its_shortest_form() {
+        // 1 as a two-byte argument, 23 with a one-byte head, 255 in two
+        // bytes, a short text length in four bytes, a map count in eight.
+        for bad in [
+            &[0x19, 0x00, 0x01][..],
+            &[0x18, 0x17],
+            &[0x19, 0x00, 0xff],
+            &[0x7a, 0, 0, 0, 1, b'a'],
+            &[0xbb, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let e = decode(bad).unwrap_err().to_string();
+            assert!(e.contains("shortest form"), "{bad:x?}: {e}");
+        }
+        // The shortest forms decode.
+        assert_eq!(decode_all(&[0x18, 0x18]).unwrap(), Value::Int(24));
+        assert_eq!(decode_all(&[0x19, 0x01, 0x00]).unwrap(), Value::Int(256));
+        assert_eq!(decode_all(&[0x38, 0x18]).unwrap(), Value::Int(-25));
     }
 
     #[test]

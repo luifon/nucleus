@@ -321,11 +321,17 @@ fn unlocked_response(s: &ApprovalsState, headers: &HeaderMap, cookie: header::He
     ([(header::SET_COOKIE, cookie)], Json(st)).into_response()
 }
 
-async fn passkey_options(
-    State(s): State<Arc<ApprovalsState>>,
-    headers: HeaderMap,
-) -> Result<Json<approvals::passkey::RequestOptions>, ApprovalsError> {
-    Ok(Json(s.gate.passkey_request_options(&headers).map_err(ApprovalsError::Gate)?))
+/// A JSON body with the ceremony cookie, when the browser had none.
+fn with_ceremony<T: Serialize>(body: T, set: Option<header::HeaderValue>) -> Response {
+    match set {
+        Some(c) => ([(header::SET_COOKIE, c)], Json(body)).into_response(),
+        None => Json(body).into_response(),
+    }
+}
+
+async fn passkey_options(State(s): State<Arc<ApprovalsState>>, headers: HeaderMap) -> Result<Response, ApprovalsError> {
+    let (opts, set) = s.gate.passkey_request_options(&headers).map_err(ApprovalsError::Gate)?;
+    Ok(with_ceremony(opts, set))
 }
 
 async fn passkey_unlock(
@@ -346,12 +352,13 @@ async fn passkey_register_options(
     State(s): State<Arc<ApprovalsState>>,
     headers: HeaderMap,
     payload: Result<Json<PasskeyRegisterOptionsReq>, JsonRejection>,
-) -> Result<Json<approvals::passkey::CreationOptions>, ApprovalsError> {
+) -> Result<Response, ApprovalsError> {
     if let Some(why) = super::tasks::cross_site_reason(&headers) {
         return Err(ApprovalsError::Gate(GateError::CrossSite(why)));
     }
     let Json(req) = payload?;
-    Ok(Json(s.gate.passkey_creation_options(&headers, &req.code, unix_now()).map_err(ApprovalsError::Gate)?))
+    let (opts, set) = s.gate.passkey_creation_options(&headers, &req.code, unix_now()).map_err(ApprovalsError::Gate)?;
+    Ok(with_ceremony(opts, set))
 }
 
 async fn passkey_register(

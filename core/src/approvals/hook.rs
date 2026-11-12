@@ -358,6 +358,16 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
         if prog == "nucleus" && words.contains(&"approvals") && words.iter().any(|w| *w == "hook" || *w == "pre-push") {
             return refuse("the command runs the approval hook itself".into());
         }
+        // Review H1: enrolling or removing a passkey is the operator's, in
+        // his terminal; also when a session wraps it (`tmux new-session
+        // '…'`, `sh -c '…'`). The TOTP code these commands ask for is the
+        // real check; this refusal only keeps sessions from trying.
+        let passkey_cmd = |w: &str| w.contains("passkey-enroll") || w.contains("passkey-remove");
+        if (prog == "nucleus" && words.contains(&"approvals") && words.iter().any(|w| passkey_cmd(w)))
+            || words.iter().any(|w| w.contains("approvals") && passkey_cmd(w))
+        {
+            return refuse("the command enrolls or removes a passkey, which only the operator does in his terminal".into());
+        }
         if prog == "git" && words.iter().any(|w| w.to_ascii_lowercase().contains("hookspath")) {
             return refuse("the command changes git's hooks folder, where the pre-push approval check runs".into());
         }

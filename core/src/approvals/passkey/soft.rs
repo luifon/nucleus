@@ -1,7 +1,7 @@
 //! A software authenticator for tests of the passkey confirmation (ADR-040
 //! §6). It makes real ES256 or Ed25519 keys and signs real WebAuthn
-//! ceremonies, so the verifier is tested end to end without a browser. No
-//! production path uses it.
+//! ceremonies, so the verifier is tested end to end without a browser. It is
+//! built only for tests (`cfg(test)` or the `test-soft` feature).
 
 use super::{b64e, cbor, sha256, AssertionResponse, RegistrationResponse, FLAG_AT, FLAG_UP, FLAG_UV};
 use ring::rand::SystemRandom;
@@ -27,6 +27,8 @@ pub struct SoftAuthenticator {
     pub flags: u8,
     /// The user handle it returns in assertions.
     pub user_handle: Option<String>,
+    /// Report a P-256 key that is not on the curve (a test of the check).
+    pub off_curve: bool,
 }
 
 impl SoftAuthenticator {
@@ -45,6 +47,7 @@ impl SoftAuthenticator {
             counting: true,
             flags: FLAG_UP | FLAG_UV,
             user_handle: None,
+            off_curve: false,
         }
     }
 
@@ -59,6 +62,7 @@ impl SoftAuthenticator {
             counting: self.counting,
             flags: self.flags,
             user_handle: self.user_handle.clone(),
+            off_curve: self.off_curve,
         }
     }
 
@@ -69,12 +73,16 @@ impl SoftAuthenticator {
                 let rng = SystemRandom::new();
                 let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.pkcs8, &rng).expect("key");
                 let p = k.public_key().as_ref();
+                let mut y = p[33..65].to_vec();
+                if self.off_curve {
+                    y[31] ^= 1;
+                }
                 Map(vec![
                     (Int(1), Int(2)),
                     (Int(3), Int(super::ALG_ES256 as i128)),
                     (Int(-1), Int(1)),
                     (Int(-2), Bytes(p[1..33].to_vec())),
-                    (Int(-3), Bytes(p[33..65].to_vec())),
+                    (Int(-3), Bytes(y)),
                 ])
             }
             Alg::Ed25519 => {

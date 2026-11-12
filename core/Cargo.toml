@@ -67,6 +67,11 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc", "zero
 rsa = { version = "0.9", features = ["sha1"] }
 # (sha1 and base64 are listed above.)
 
+[features]
+# The software passkey authenticator (`approvals::passkey::soft`) for other
+# crates' tests; never in a release build (review L7).
+test-soft = []
+
 [dev-dependencies]
 # ADR-045: the real-browser login test serves HTTPS from a throwaway certificate.
 rcgen = "0.13"

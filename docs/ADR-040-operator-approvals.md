@@ -286,7 +286,8 @@ Residuals until the sandbox:
    operator's terminal (`nucleus approvals totp-setup`). A passkey is
    registered on the dashboard with a one-time enrollment code that the
    operator's terminal issues (`nucleus approvals passkey-enroll`, with a
-   TOTP code once a TOTP secret exists); the dashboard's public origin
+   TOTP code; passkeys need a TOTP secret, so none is trusted on first
+   use); the dashboard's public origin
    (`NUCLEUS_PUBLIC_URL`, or a `nucleus.toml` override) is the passkey's
    relying party and is sealed with the other approval settings.
 

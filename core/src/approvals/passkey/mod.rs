@@ -6,8 +6,13 @@
 //! are sealed with the other approval settings (`seal::SealedSettings`).
 //!
 //! **Registration** needs an enrollment code the operator's terminal issued
-//! (`nucleus approvals passkey-enroll`: the terminal checks of ADR-040 §7,
-//! with a TOTP code once a TOTP secret exists). The code is single use, lives
+//! (`nucleus approvals passkey-enroll`: the terminal checks of ADR-040 §7
+//! and a TOTP code typed on `/dev/tty`). There is no trust on first use
+//! (review H1): without a TOTP secret, passkeys are refused everywhere
+//! ([`totp_secret_ready`]). Opening an enrollment, removing a passkey and an
+//! enrollment cancelled by wrong codes each send the operator a code-owned
+//! WhatsApp notice ([`ENROLL_OPENED_TEXT`], [`PASSKEY_REMOVED_TEXT`],
+//! [`ENROLL_CANCELLED_TEXT`]). The code is single use, lives
 //! [`ENROLL_MINUTES`] minutes, is kept only as its SHA-256, and five wrong
 //! codes cancel it. The browser then runs `navigator.credentials.create`
 //! with a challenge from the dashboard; [`finish_registration`] checks the
@@ -24,8 +29,17 @@
 //! counter: once either the stored or the received counter is not zero, the
 //! received one must be greater ([`CounterRegressed`] otherwise, which the
 //! dashboard reports to the operator; the credential's counter is left as it
-//! was). A challenge is random, single use, bound to its ceremony and lives
-//! [`CHALLENGE_LIFETIME`]; at most [`MAX_CHALLENGES`] wait at once.
+//! was).
+//!
+//! **Challenges** ([`Challenges`], review M1 and L1) are not kept in a shared
+//! pool a visitor could fill: each one carries its random nonce, its time and
+//! its ceremony under an HMAC (a key of the dashboard process) that also
+//! covers the browser's ceremony binding (an `HttpOnly`, `SameSite=Strict`
+//! cookie the dashboard sets on the options route). A challenge is accepted
+//! only from the browser it was issued to, for its ceremony, within
+//! [`CHALLENGE_LIFETIME`], and once: it is marked used only after the
+//! ceremony verified (signature, or enrollment code), so the used set grows
+//! only with the operator's own ceremonies. No visitor can evict another's.
 //!
 //! Algorithms: ES256 (P-256) and EdDSA (Ed25519), verified with `ring`.
 //!
@@ -33,10 +47,15 @@
 //! (`passkey_file`, default `~/.config/nucleus/operator-passkeys`), mode 0600,
 //! read only when it is a regular file its owner alone can read, updated
 //! under an exclusive lock on `<file>.lock` and replaced atomically through
-//! `<file>.tmp`. The approvals hook refuses reads and writes of all three
+//! `<file>.tmp`. Reads open the file without following a symlink and check
+//! the open descriptor; the temporary file is removed first and created new
+//! without following a symlink (review L3). The approvals hook refuses reads and writes of all three
 //! (`seal::Protected`), as for the TOTP secret.
 
 pub mod cbor;
+/// The software authenticator of the tests (review L7: not in release
+/// builds; the dashboard's tests enable the `test-soft` feature).
+#[cfg(any(test, feature = "test-soft"))]
 pub mod soft;
 #[cfg(test)]
 mod tests;
@@ -49,14 +68,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const ALG_ES256: i64 = -7;
 pub const ALG_EDDSA: i64 = -8;
 /// How long a challenge stays valid.
 pub const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
-/// At most this many challenges wait at once; a new one drops the oldest.
-pub const MAX_CHALLENGES: usize = 16;
+/// Used challenges remembered at once (only verified ceremonies add one).
+pub const MAX_USED_CHALLENGES: usize = 4096;
 /// At most this many registered passkeys.
 pub const MAX_CREDENTIALS: usize = 10;
 /// How long an enrollment code is valid.
@@ -67,6 +86,33 @@ pub const ENROLL_MAX_FAILURES: u32 = 5;
 pub const TIMEOUT_MS: u64 = 120_000;
 /// The default store, outside the workspace.
 pub const DEFAULT_FILE: &str = "~/.config/nucleus/operator-passkeys";
+
+/// The code-owned WhatsApp notice sent when the terminal opens an enrollment
+/// (before the code is printed).
+pub const ENROLL_OPENED_TEXT: &str = "🔑 A passkey enrollment for the Nucleus dashboard was opened in a terminal \
+(nucleus approvals passkey-enroll). If it was not you, check your terminal sessions and run nucleus approvals \
+passkey-list.";
+
+/// The code-owned WhatsApp notice of an enrollment cancelled by wrong codes.
+pub const ENROLL_CANCELLED_TEXT: &str = "⚠️ A passkey enrollment for the Nucleus dashboard was cancelled after too \
+many wrong enrollment codes. If it was not you, something is guessing the code.";
+
+/// The code-owned WhatsApp notice sent when the terminal removes a passkey
+/// (before it is removed).
+pub const PASSKEY_REMOVED_TEXT: &str = "🔑 A passkey is being removed from the Nucleus dashboard confirmations \
+(nucleus approvals passkey-remove). If it was not you, check your terminal sessions and run nucleus approvals \
+passkey-list.";
+
+/// Why passkeys cannot be used without a TOTP secret (review H1).
+pub const NEEDS_TOTP: &str = "passkeys need a TOTP secret, which proves the operator when a passkey is enrolled or \
+removed: run `nucleus approvals totp-setup` in your terminal first";
+
+/// Passkeys are usable only once a TOTP secret exists: enrolling and
+/// removing one needs a TOTP code, so no passkey is trusted on first use.
+pub fn totp_secret_ready(cfg: &ApprovalsDashboardConfig) -> Result<()> {
+    let path = super::totp::expand(&cfg.totp_secret_file);
+    super::totp::read_secret(&path).map(|_| ()).map_err(|e| anyhow!("{NEEDS_TOTP} ({e:#})"))
+}
 
 const FLAG_UP: u8 = 0x01;
 const FLAG_UV: u8 = 0x04;
@@ -123,11 +169,24 @@ fn parse_origin(origin: &str) -> Result<(String, String, Option<u16>)> {
     if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         bail!("{o:?} has a host WebAuthn cannot use (a DNS name)");
     }
+    // Review L4: browsers refuse these, so a passkey made for them would
+    // never work. Refused here with the reason instead.
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or_default();
+    if !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()) {
+        bail!("{o:?}: a passkey needs a DNS name, not an IP address (use the machine's tailnet name)");
+    }
     let local = host == "localhost";
     match scheme.as_str() {
         "https" => {}
         "http" if local => {}
         _ => bail!("{o:?}: a passkey needs an https origin (or http://localhost)"),
+    }
+    match (scheme.as_str(), port) {
+        (_, Some(0)) => bail!("{o:?} has port 0"),
+        ("https", Some(443)) | ("http", Some(80)) => {
+            bail!("{o:?}: leave out the default port (browsers report the origin without it)")
+        }
+        _ => {}
     }
     Ok((scheme, host, port))
 }
@@ -184,6 +243,21 @@ pub fn fill_from_public_url(cfg: &mut ApprovalsDashboardConfig, public_url: Opti
     }
 }
 
+/// What `nucleus approvals passkey-enroll` checks before it asks for the
+/// TOTP code (review H1 and L8): a TOTP secret exists, and the relying
+/// party is valid, with a reseal instruction when a seal left it empty.
+pub fn enroll_preconditions(cfg: &crate::config::ApprovalsConfig) -> Result<RelyingParty> {
+    totp_secret_ready(&cfg.dashboard)?;
+    if cfg.seal == super::seal::SealState::Sealed && cfg.dashboard.passkey_origin.trim().is_empty() {
+        bail!(
+            "the approval settings were sealed before passkeys had an origin, so the dashboard would refuse the \
+             passkey: set NUCLEUS_PUBLIC_URL (or [approvals.dashboard] passkey_origin), run `nucleus approvals seal`, \
+             then enroll"
+        );
+    }
+    RelyingParty::from_config(&cfg.dashboard).context("a passkey needs the dashboard's origin")
+}
+
 // ── the store ───────────────────────────────────────────────────────────
 
 /// A registered passkey's public key.
@@ -223,6 +297,20 @@ impl PublicKey {
         Ok(())
     }
 
+    /// A P-256 key must be a point on the curve (review L5): ring's ECDH
+    /// validates the peer point, so an agreement with a throwaway key tells.
+    fn check_point(&self) -> Result<()> {
+        use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
+        let PublicKey::Es256 { x, y } = self else { return Ok(()) };
+        let mut point = vec![0x04];
+        point.extend(b64d("x", x)?);
+        point.extend(b64d("y", y)?);
+        let rng = ring::rand::SystemRandom::new();
+        let mine = EphemeralPrivateKey::generate(&ECDH_P256, &rng).map_err(|_| anyhow!("no ECDH key"))?;
+        agree_ephemeral(mine, &UnparsedPublicKey::new(&ECDH_P256, &point), |_| ())
+            .map_err(|_| anyhow!("the passkey's P-256 key is not a point on the curve"))
+    }
+
     /// From a COSE key (RFC 9053): EC2 P-256 with ES256, OKP Ed25519 with
     /// EdDSA. Anything else is refused.
     fn from_cose(v: &cbor::Value) -> Result<PublicKey> {
@@ -235,7 +323,11 @@ impl PublicKey {
             Ok(b64e(b))
         };
         match (int(1), int(3), int(-1)) {
-            (Some(2), Some(a), Some(1)) if a == ALG_ES256 as i128 => Ok(PublicKey::Es256 { x: bytes32(-2, "x")?, y: bytes32(-3, "y")? }),
+            (Some(2), Some(a), Some(1)) if a == ALG_ES256 as i128 => {
+                let k = PublicKey::Es256 { x: bytes32(-2, "x")?, y: bytes32(-3, "y")? };
+                k.check_point()?;
+                Ok(k)
+            }
             (Some(1), Some(a), Some(6)) if a == ALG_EDDSA as i128 => Ok(PublicKey::Ed25519 { x: bytes32(-2, "x")? }),
             (kty, alg, crv) => bail!("unsupported passkey key (kty {kty:?}, alg {alg:?}, crv {crv:?}): only ES256 and EdDSA"),
         }
@@ -307,11 +399,24 @@ impl Store {
     }
 
     fn read_unlocked(&self) -> Result<PasskeyFile> {
-        let meta = match std::fs::symlink_metadata(&self.path) {
-            Ok(m) => m,
+        use std::io::Read;
+        // Opened without following a symlink; the checks are on the open
+        // descriptor, so nothing can swap the file between them (review L3).
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match opts.open(&self.path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PasskeyFile::default()),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("{} is a symlink, not a regular file", self.path.display()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
         };
+        let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             bail!("{} is not a regular file", self.path.display());
         }
@@ -322,7 +427,8 @@ impl Store {
                 bail!("{} must be readable by its owner only (chmod 600)", self.path.display());
             }
         }
-        let text = std::fs::read_to_string(&self.path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
         serde_json::from_str(&text).with_context(|| format!("{} is not a passkey store", self.path.display()))
     }
 
@@ -364,12 +470,20 @@ impl Store {
         let tmp = sidecar(&self.path, "tmp");
         {
             use std::io::Write;
+            // A stale (or planted) temporary file or symlink is removed, and
+            // the new one is created new, without following a symlink, so it
+            // always has mode 0600 and lands where it is named (review L3).
+            match std::fs::remove_file(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", tmp.display())),
+            }
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut w = opts.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
             w.write_all(serde_json::to_string_pretty(&file)?.as_bytes())?;
@@ -406,8 +520,23 @@ pub fn start_enrollment(store: &Store, now: u64) -> Result<String> {
     Ok(code)
 }
 
+/// The enrollment was cancelled by too many wrong codes (the dashboard
+/// reports it to the operator).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentCancelled;
+
+impl std::fmt::Display for EnrollmentCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the enrollment code is not valid; too many wrong codes, the enrollment is cancelled")
+    }
+}
+
+impl std::error::Error for EnrollmentCancelled {}
+
 /// Check `code` against the open enrollment; `consume` closes it on
-/// success. A wrong code counts; [`ENROLL_MAX_FAILURES`] cancel it.
+/// success. A wrong code counts; [`ENROLL_MAX_FAILURES`] cancel it
+/// ([`EnrollmentCancelled`]). Callers write the store even when this fails,
+/// so the count and the cancellation are kept (review L2).
 fn check_enrollment(f: &mut PasskeyFile, code: &str, now: u64, consume: bool) -> Result<()> {
     let Some(e) = f.enrollment.as_mut() else {
         bail!("no passkey enrollment is open: run `nucleus approvals passkey-enroll` in your terminal");
@@ -420,7 +549,7 @@ fn check_enrollment(f: &mut PasskeyFile, code: &str, now: u64, consume: bool) ->
         e.failures += 1;
         if e.failures >= ENROLL_MAX_FAILURES {
             f.enrollment = None;
-            bail!("the enrollment code is not valid; too many wrong codes, the enrollment is cancelled");
+            return Err(anyhow::Error::new(EnrollmentCancelled));
         }
         bail!("the enrollment code is not valid");
     }
@@ -439,17 +568,29 @@ pub fn verify_enrollment(store: &Store, code: &str, now: u64) -> Result<()> {
     r
 }
 
+/// The index of the one passkey whose id (or its start, 6+ characters) or
+/// label is `which`.
+pub fn find(f: &PasskeyFile, which: &str) -> Result<usize> {
+    let hits: Vec<usize> = f
+        .credentials
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.id == which || c.id.starts_with(which) && which.len() >= 6 || c.label == which)
+        .map(|(i, _)| i)
+        .collect();
+    match hits.as_slice() {
+        [i] => Ok(*i),
+        [] => bail!("no passkey {which:?}"),
+        _ => bail!("{which:?} names more than one passkey; use its id"),
+    }
+}
+
 /// Remove the passkey whose id or label is `which` (the operator's
 /// terminal). Returns the removed credential.
 pub fn remove(store: &Store, which: &str) -> Result<Credential> {
     store.update(|f| {
-        let hits: Vec<usize> =
-            f.credentials.iter().enumerate().filter(|(_, c)| c.id == which || c.id.starts_with(which) && which.len() >= 6 || c.label == which).map(|(i, _)| i).collect();
-        match hits.as_slice() {
-            [i] => Ok(f.credentials.remove(*i)),
-            [] => bail!("no passkey {which:?}"),
-            _ => bail!("{which:?} names more than one passkey; use its id"),
-        }
+        let i = find(f, which)?;
+        Ok(f.credentials.remove(i))
     })
 }
 
@@ -461,50 +602,125 @@ pub enum Ceremony {
     Assert,
 }
 
-/// Challenges the dashboard handed out, in memory.
-#[derive(Default)]
+/// The challenges of one dashboard process: stateless (nothing a visitor
+/// can fill or evict), bound to the requesting browser, single use.
+///
+/// A challenge is `nonce(16) ‖ issued(8, unix seconds) ‖ ceremony(1) ‖
+/// HMAC-SHA256(key, nonce ‖ issued ‖ ceremony ‖ binding)(32)`, with a random
+/// key made when the process starts (a restart ends every ceremony). The
+/// binding is the browser's ceremony cookie. A challenge is marked used only
+/// by [`Challenges::consume`] after its ceremony verified.
 pub struct Challenges {
-    inner: Mutex<Vec<(Vec<u8>, Ceremony, Instant)>>,
+    key: [u8; 32],
+    /// SHA-256 of used challenges and when they expire (unix seconds).
+    used: Mutex<Vec<([u8; 32], u64)>>,
+    #[cfg(test)]
+    skew: Mutex<u64>,
 }
+
+impl Default for Challenges {
+    fn default() -> Self {
+        Challenges::new()
+    }
+}
+
+const NONCE_LEN: usize = 16;
+const CHALLENGE_LEN: usize = NONCE_LEN + 8 + 1 + 32;
+const CHALLENGE_REFUSED: &str = "the challenge is unknown, used or expired; start again";
 
 impl Challenges {
     pub fn new() -> Challenges {
-        Challenges::default()
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&random(32).expect("the system's random source"));
+        Challenges {
+            key,
+            used: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            skew: Mutex::new(0),
+        }
     }
 
-    /// A new random challenge for `kind`.
-    pub fn issue(&self, kind: Ceremony) -> Result<Vec<u8>> {
-        let c = random(32)?;
-        let mut v = self.inner.lock().unwrap();
-        let now = Instant::now();
-        v.retain(|(_, _, at)| now.duration_since(*at) < CHALLENGE_LIFETIME);
-        while v.len() >= MAX_CHALLENGES {
-            v.remove(0);
+    fn now(&self) -> u64 {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        #[cfg(test)]
+        let n = n + *self.skew.lock().unwrap();
+        n
+    }
+
+    fn mac(&self, head: &[u8], binding: &str) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC takes any key length");
+        m.update(b"nucleus-passkey-challenge\0");
+        m.update(head);
+        m.update(binding.as_bytes());
+        m.finalize().into_bytes().into()
+    }
+
+    fn kind_byte(kind: Ceremony) -> u8 {
+        match kind {
+            Ceremony::Register => 1,
+            Ceremony::Assert => 2,
         }
-        v.push((c.clone(), kind, now));
+    }
+
+    /// A new challenge for `kind`, bound to the browser's `binding` (its
+    /// ceremony cookie; never empty).
+    pub fn issue(&self, kind: Ceremony, binding: &str) -> Result<Vec<u8>> {
+        if binding.is_empty() {
+            bail!("a challenge needs the browser's ceremony binding");
+        }
+        let mut c = random(NONCE_LEN)?;
+        c.extend(self.now().to_be_bytes());
+        c.push(Self::kind_byte(kind));
+        let mac = self.mac(&c, binding);
+        c.extend(mac);
         Ok(c)
     }
 
-    /// Use `challenge` once: true when it was issued for `kind` and is still
-    /// valid.
-    pub fn take(&self, challenge: &[u8], kind: Ceremony) -> bool {
-        let mut v = self.inner.lock().unwrap();
-        let now = Instant::now();
-        v.retain(|(_, _, at)| now.duration_since(*at) < CHALLENGE_LIFETIME);
-        match v.iter().position(|(c, k, _)| *k == kind && ct_eq(c, challenge)) {
-            Some(i) => {
-                v.remove(i);
-                true
-            }
-            None => false,
+    /// Check `challenge` without using it: issued by this process to
+    /// `binding` for `kind`, not expired, not used.
+    pub fn check(&self, challenge: &[u8], kind: Ceremony, binding: &str) -> Result<()> {
+        let ok = challenge.len() == CHALLENGE_LEN && !binding.is_empty() && {
+            let (head, mac) = challenge.split_at(NONCE_LEN + 9);
+            let issued = u64::from_be_bytes(head[NONCE_LEN..NONCE_LEN + 8].try_into().unwrap_or_default());
+            let now = self.now();
+            ct_eq(mac, &self.mac(head, binding))
+                && head[NONCE_LEN + 8] == Self::kind_byte(kind)
+                && issued <= now + 5
+                && now.saturating_sub(issued) < CHALLENGE_LIFETIME.as_secs()
+        };
+        if !ok || self.is_used(challenge) {
+            bail!("{CHALLENGE_REFUSED}");
         }
+        Ok(())
     }
 
+    fn is_used(&self, challenge: &[u8]) -> bool {
+        let h = sha256(challenge);
+        self.used.lock().unwrap().iter().any(|(u, _)| ct_eq(u, &h))
+    }
+
+    /// Mark a checked challenge used, after its ceremony verified. Fails when
+    /// it was used meanwhile.
+    pub fn consume(&self, challenge: &[u8]) -> Result<()> {
+        let h = sha256(challenge);
+        let now = self.now();
+        let mut used = self.used.lock().unwrap();
+        used.retain(|(_, until)| *until > now);
+        if used.iter().any(|(u, _)| ct_eq(u, &h)) {
+            bail!("{CHALLENGE_REFUSED}");
+        }
+        if used.len() >= MAX_USED_CHALLENGES {
+            bail!("too many passkey ceremonies in the last minutes; try again later");
+        }
+        used.push((h, now + CHALLENGE_LIFETIME.as_secs() + 10));
+        Ok(())
+    }
+
+    /// Move this process's clock forward (tests of expiry).
     #[cfg(test)]
     pub fn age_all(&self, by: Duration) {
-        for (_, _, at) in self.inner.lock().unwrap().iter_mut() {
-            *at = at.checked_sub(by).unwrap_or(*at);
-        }
+        *self.skew.lock().unwrap() += by.as_secs();
     }
 }
 
@@ -744,6 +960,7 @@ pub fn finish_registration(
     rp: &RelyingParty,
     store: &Store,
     challenges: &Challenges,
+    binding: &str,
     code: &str,
     resp: &RegistrationResponse,
     label: &str,
@@ -751,9 +968,7 @@ pub fn finish_registration(
 ) -> Result<Credential> {
     let cdj = b64d("clientDataJSON", &resp.client_data_json)?;
     let challenge = check_client_data(rp, &cdj, "webauthn.create")?;
-    if !challenges.take(&challenge, Ceremony::Register) {
-        bail!("the challenge is unknown, used or expired; start again");
-    }
+    challenges.check(&challenge, Ceremony::Register, binding)?;
     let att = cbor::decode_all(&b64d("attestationObject", &resp.attestation_object)?)?;
     if att.get_text("fmt").and_then(cbor::Value::as_text).is_none() || !matches!(att.get_text("attStmt"), Some(cbor::Value::Map(_))) {
         bail!("the attestation object has no format or statement");
@@ -766,8 +981,13 @@ pub fn finish_registration(
         bail!("the credential id does not match the authenticator data");
     }
     let id = b64e(&id);
-    store.update(|f| {
-        check_enrollment(f, code, now, true)?;
+    // A wrong code is written (counted, or the enrollment cancelled) even
+    // though the registration fails (review L2); the other refusals leave
+    // the store as it was, so the code stays usable.
+    let r = store.update(|f| {
+        if let Err(e) = check_enrollment(f, code, now, true) {
+            return Ok(Err(e));
+        }
         if f.credentials.iter().any(|c| c.id == id) {
             bail!("this passkey is registered already");
         }
@@ -783,20 +1003,26 @@ pub fn finish_registration(
             created_at: crate::timestamp::now(),
             last_used_at: None,
         };
+        challenges.consume(&challenge)?;
         f.credentials.push(c.clone());
-        Ok(c)
-    })
+        Ok(Ok(c))
+    })?;
+    r
 }
 
 /// Check an assertion against the registered passkeys; update the
 /// passkey's counter. A counter that did not grow is a [`CounterRegressed`]
 /// error (downcast it to report it).
-pub fn finish_assertion(rp: &RelyingParty, store: &Store, challenges: &Challenges, resp: &AssertionResponse) -> Result<Credential> {
+pub fn finish_assertion(
+    rp: &RelyingParty,
+    store: &Store,
+    challenges: &Challenges,
+    binding: &str,
+    resp: &AssertionResponse,
+) -> Result<Credential> {
     let cdj = b64d("clientDataJSON", &resp.client_data_json)?;
     let challenge = check_client_data(rp, &cdj, "webauthn.get")?;
-    if !challenges.take(&challenge, Ceremony::Assert) {
-        bail!("the challenge is unknown, used or expired; start again");
-    }
+    challenges.check(&challenge, Ceremony::Assert, binding)?;
     let raw_ad = b64d("authenticatorData", &resp.authenticator_data)?;
     let ad = parse_auth_data(&raw_ad)?;
     check_flags(rp, &ad)?;
@@ -818,6 +1044,9 @@ pub fn finish_assertion(rp: &RelyingParty, store: &Store, challenges: &Challenge
             bail!("this passkey was registered for {}, not {}", c.rp_id, rp.id);
         }
         c.key.verify(&msg, &sig)?;
+        // A verified assertion uses its challenge up, also when its counter
+        // is then refused.
+        challenges.consume(&challenge)?;
         if (ad.sign_count != 0 || c.sign_count != 0) && ad.sign_count <= c.sign_count {
             return Err(anyhow::Error::new(CounterRegressed { label: c.label.clone(), stored: c.sign_count, received: ad.sign_count }));
         }

@@ -391,14 +391,32 @@ database, so ADR-043's snapshots never contain it.
     and the open enrollment (only the SHA-256 of its code). The hook refuses
     reads and writes of the file and both sidecars, by path and by the name
     `operator-passkeys` (`seal::Protected`). At most 10 passkeys.
+  - No trust on first use (review H1, fail closed). Passkeys need a TOTP
+    secret: without one, `passkey-enroll` and `passkey-remove` refuse and
+    say to run `nucleus approvals totp-setup` first, and the dashboard
+    neither offers registration nor accepts a passkey (`passkey::
+    totp_secret_ready`, `NEEDS_TOTP`). The TOTP secret is what proves the
+    operator to a terminal process: ADR-040 §7 records that a session can
+    start a process outside its tree (a new tmux server), which the process
+    tree then reports as a terminal. A passkey-only setup is bootstrapped
+    through `totp-setup` (the secret then only guards enrollment and
+    removal; `confirmation` may still be `"passkey"`).
   - Registration needs an enrollment code. `nucleus approvals
-    passkey-enroll` runs only in a terminal (no Claude session above it)
-    and, once a TOTP secret exists, with a TOTP code typed on it. Without a
-    TOTP secret the first enrollment is trust on first use, like the first
-    `totp-setup`; once a passkey exists and there is still no TOTP secret,
-    enrolling another is refused (set up TOTP, or remove the passkeys). The
+    passkey-enroll` runs only in a terminal (no Claude session above it),
+    with a TOTP code typed on `/dev/tty`. Before the code is printed it
+    queues a code-owned WhatsApp notice (`passkey::ENROLL_OPENED_TEXT`); a
+    notice that cannot be queued stops the enrollment (fail closed). When
+    the settings are sealed and the seal has no passkey origin, it refuses
+    with the reseal instruction instead of printing a code the dashboard
+    would refuse (review L8). The approvals hook also refuses
+    `nucleus approvals passkey-enroll|passkey-remove` from sessions, wrapped
+    (`tmux new-session '…'`, `sh -c '…'`) or not; the TOTP code is the real
+    check. The
     code (80 random bits, printed as `XXXX-XXXX-XXXX-XXXX`) is single use,
-    lives 10 minutes, and five wrong codes cancel it. On the approvals page
+    lives 10 minutes, and five wrong codes cancel it, at the options route
+    and at the register route alike (a wrong code is written even though
+    the registration fails, review L2); a cancellation queues a code-owned
+    WhatsApp notice (`passkey::ENROLL_CANCELLED_TEXT`, review M2). On the approvals page
     the operator enters it under "register a passkey": `POST
     /approvals/api/passkey/register/options` checks the code (a wrong one
     counts) and returns the creation options (ES256 and EdDSA, user
@@ -408,7 +426,8 @@ database, so ADR-043's snapshots never contain it.
     checks the client data (`webauthn.create`, the issued challenge, the
     configured origin, not cross-origin), the authenticator data (the
     relying-party id hash, user present, user verified, an attested
-    credential whose id matches) and the code again, uses the code up and
+    credential whose id matches, a P-256 key that is a point on the curve,
+    checked with ring's ECDH, review L5) and the code again, uses the code up and
     stores the key. Attestation is not checked: what is trusted is the
     terminal's code, not the authenticator's maker. Registering does not
     unlock the browser. Every registration queues a code-owned WhatsApp
@@ -428,13 +447,43 @@ database, so ADR-043's snapshots never contain it.
     confirmation, leaves the stored counter as it was and queues a
     code-owned WhatsApp notice (`PASSKEY_COUNTER_TEXT`). Synced passkeys
     that always report 0 keep working.
-  - Challenges: 32 random bytes, in the dashboard's memory, single use,
-    bound to their ceremony (registration or confirmation), valid 5
-    minutes; at most 16 wait (a new one drops the oldest). A dashboard
-    restart drops them.
+  - Challenges (review M1, L1): stateless, so no visitor can fill a pool
+    and evict the operator's. A challenge is `nonce(16) ‖ issued(8) ‖
+    ceremony(1) ‖ HMAC-SHA256(key, nonce ‖ issued ‖ ceremony ‖ binding)`;
+    the key is random per dashboard process (a restart ends every
+    ceremony). The binding is the browser's ceremony cookie
+    `nucleus_passkey_ceremony` (32 hex characters, `HttpOnly`,
+    `SameSite=Strict`, `Path=/approvals/api/passkey`, 10 minutes, `Secure`
+    with `secure_cookie`), set by the options routes when the browser has
+    none. The unlock and register routes refuse a request without that
+    cookie, and a challenge is accepted only with the cookie it was issued
+    to, for its ceremony, within 5 minutes. A challenge is marked used only
+    after its ceremony verified (the signature for a confirmation, the
+    enrollment code for a registration), so the used set (at most 4096,
+    each entry kept 5 minutes) grows only with real ceremonies; past that
+    cap ceremonies are refused, not evicted (fail closed). An assertion
+    relayed from another browser is refused, so the cookie goes to the
+    browser that asked.
+  - Origins that browsers refuse are refused at configuration with the
+    reason (review L4): an IP address (the last label numeric), port 0, and
+    the default port written out (`:443` for https, `:80` for http).
+  - Store files (review L3): reads open the file with `O_NOFOLLOW` and
+    check the open descriptor (regular file, owner-only mode), so a symlink
+    is refused and nothing can swap the file between check and read; a
+    write removes `<file>.tmp` first and creates it new (`O_EXCL`,
+    `O_NOFOLLOW`, mode 0600), so a planted symlink or a stale
+    world-readable temporary file never receives the store.
+  - CBOR: arguments must be in their shortest form (canonical CBOR, review
+    L6); map key order is not checked.
+  - The software authenticator (`passkey::soft`) is built only for tests:
+    `cfg(test)` in core, the `test-soft` feature for the dashboard's
+    dev-dependency (review L7).
   - `nucleus approvals passkey-list` lists the passkeys;
-    `passkey-remove <id prefix or label>` (terminal only: it only stops
-    things) removes one.
+    `passkey-remove <id prefix or label>` removes one: terminal and a TOTP
+    code like `passkey-enroll`, because removing the last passkey must not
+    reopen anything, and a code-owned WhatsApp notice
+    (`passkey::PASSKEY_REMOVED_TEXT`) is queued before the removal (fail
+    closed when it cannot be).
   - The page (`OperatorConfirm`, `web/src/lib/passkey.ts`) converts the
     base64url options to buffers and back; it shows "use passkey" only where
     the browser supports WebAuthn.
@@ -451,14 +500,21 @@ database, so ADR-043's snapshots never contain it.
 - Tests: `approvals::passkey::tests` (a software authenticator,
   `passkey::soft`, with real ES256 and Ed25519 keys: registration and
   assertion, each check of both ceremonies refusing, the counter rules,
-  challenge reuse, ceremony mix-up, expiry and the cap, enrollment expiry
-  and cancellation, the relying party from the config or the public URL,
+  challenge reuse, ceremony mix-up, expiry, another process's key, a
+  flood that evicts nothing, the browser binding, a wrong code at the
+  register route counted, an off-curve key, symlinked store files, IP and
+  default-port origins, enrollment preconditions (TOTP secret, sealed
+  origin), enrollment expiry and cancellation, the relying party from the config or the public URL,
   the store's mode check and removal), `approvals::passkey::cbor::tests`,
   `approvals::seal::tests::the_passkey_relying_party_is_sealed_and_an_older_seal_still_verifies`
   and `protected_paths_cover_the_store_secrets_and_settings`, and the
   dashboard routes in `handlers::approvals::tests` (a passkey unlocks like
   a code and TOTP stays; a passkey alone; registration needs the code, the
-  configured origin and the same site; the WhatsApp notices), and
+  configured origin and the same site; the WhatsApp notices; passkeys
+  refused without a TOTP secret; an options flood that does not stop the
+  operator's passkey and the ceremony cookie; an enrollment cancelled by
+  wrong codes reported), `approvals::hook::tests` (passkey enrollment and
+  removal refused to sessions, also wrapped), and
   `web/src/lib/passkey.test.ts` for the page's conversions.
 
 ## The delete guard integration point (ADR-041 §1.5)

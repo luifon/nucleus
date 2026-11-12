@@ -6,17 +6,18 @@
 //! - `request --kind delete` is the delete guard's entry point (ADR-041
 //!   §1.5): JSON in on stdin, JSON out.
 //! - `list`, `show` read the requests (the operator only).
-//! - `allow`, `rules add`, `seal`, `totp-setup --force` and
-//!   `passkey-enroll` (once a TOTP secret exists) act on the
-//!   operator's behalf. They run only from a terminal (no Claude session among
+//! - `allow`, `rules add`, `seal`, `totp-setup --force`, `passkey-enroll`
+//!   and `passkey-remove` act on the operator's behalf. They run only from a terminal (no Claude session among
 //!   the process's ancestors) **and** with a TOTP code typed on that
 //!   terminal (`/dev/tty`, never an argument, which other processes can
 //!   read). The process tree alone does not prove the operator: a session can
 //!   start a process outside its tree (a new tmux server or window, review
 //!   H2). Without a TOTP secret set up these commands refuse (fail closed);
 //!   the operator answers in the session's chat, on WhatsApp or on the
-//!   dashboard instead. `deny`, `rules revoke`, `totp-unlock` and
-//!   `passkey-remove` only stop things and need the terminal only.
+//!   dashboard instead. `deny`, `rules revoke` and `totp-unlock` only
+//!   stop things and need the terminal only. `passkey-enroll` and
+//!   `passkey-remove` refuse without a TOTP secret (no trust on first use,
+//!   review H1) and queue a WhatsApp notice before they change anything.
 //! - `seal` stores the approval settings outside the workspace
 //!   (`crate::approvals::seal`); `pre-push` is git's pre-push check
 //!   (`crate::approvals::prepush`).
@@ -83,13 +84,13 @@ enum Cmd {
     /// End a code lockout (terminal only).
     TotpUnlock,
     /// Open a passkey enrollment and print its one-time code, which the
-    /// dashboard asks for when a passkey is registered (terminal; with a
-    /// TOTP code once a TOTP secret exists).
+    /// dashboard asks for when a passkey is registered (terminal, with a
+    /// TOTP code; sends a WhatsApp notice).
     PasskeyEnroll,
     /// The registered passkeys.
     PasskeyList,
     /// Remove a registered passkey by its id (or the start of it) or its
-    /// label (terminal only).
+    /// label (terminal, with a TOTP code; sends a WhatsApp notice).
     PasskeyRemove { which: String },
     /// Seal the approval settings of nucleus.toml and .env (terminal, with a
     /// TOTP code once one is set up): from then on they come from the seal.
@@ -164,6 +165,15 @@ async fn require_operator(ws: &Path, cfg: &crate::config::ApprovalsConfig, what:
     }
 }
 
+/// Queue a passkey notice to the operator's DM before the change; a notice
+/// that cannot be queued stops the change (fail closed).
+async fn passkey_notice(ws: &Path, body: &str, what: &str) -> Result<()> {
+    let key = format!("approvals:passkey-{what}:{}", approvals::random_hex(8)?);
+    route::notify_operator(ws, body, &key)
+        .await
+        .context("the WhatsApp notice of this passkey change could not be queued, so nothing was changed")
+}
+
 /// A code typed on the controlling terminal (never from arguments or a pipe).
 fn read_code_from_tty(what: &str) -> Result<String> {
     use std::io::{BufRead, Write};
@@ -212,26 +222,20 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::PasskeyEnroll => {
+            // Review H1: no trust on first use. A TOTP secret must exist and
+            // a current code be typed here; the operator is told on WhatsApp
+            // before the code is printed.
             require_terminal("approvals passkey-enroll").await?;
+            let rp = approvals::passkey::enroll_preconditions(cfg)?;
+            require_operator(&ws, cfg, "approvals passkey-enroll").await?;
             let store = approvals::passkey::Store::from_config(&cfg.dashboard);
-            let rp = approvals::passkey::RelyingParty::from_config(&cfg.dashboard)
-                .context("a passkey needs the dashboard's origin")?;
-            if approvals::totp::expand(&cfg.dashboard.totp_secret_file).exists() {
-                require_operator(&ws, cfg, "approvals passkey-enroll").await?;
-            } else if !store.read()?.credentials.is_empty() {
-                bail!(
-                    "passkeys are registered and no TOTP secret is set up, so this terminal cannot prove it is the operator: \
-                     run `nucleus approvals totp-setup` first, or remove the passkeys with `nucleus approvals passkey-remove`"
-                );
-            } else {
-                println!("No TOTP secret and no passkey yet: this first enrollment is trust on first use.");
-            }
             if !cfg.dashboard.confirmation.split([',', '+', ' ']).any(|m| m.trim() == "passkey") {
                 println!(
                     "Note: [approvals.dashboard] confirmation is {:?}; add \"passkey\" (and seal again) before a passkey can confirm.",
                     cfg.dashboard.confirmation
                 );
             }
+            passkey_notice(&ws, approvals::passkey::ENROLL_OPENED_TEXT, "enroll").await?;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             let code = approvals::passkey::start_enrollment(&store, now)?;
             println!("Enrollment code (single use, valid {} minutes): {code}", approvals::passkey::ENROLL_MINUTES);
@@ -261,8 +265,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::PasskeyRemove { which } => {
+            // Review H1: removing the last passkey must not reopen anything,
+            // so removal needs the TOTP code too, and the operator is told.
             require_terminal("approvals passkey-remove").await?;
-            let c = approvals::passkey::remove(&approvals::passkey::Store::from_config(&cfg.dashboard), &which)?;
+            approvals::passkey::totp_secret_ready(&cfg.dashboard)?;
+            require_operator(&ws, cfg, "approvals passkey-remove").await?;
+            let store = approvals::passkey::Store::from_config(&cfg.dashboard);
+            approvals::passkey::find(&store.read()?, &which)?;
+            passkey_notice(&ws, approvals::passkey::PASSKEY_REMOVED_TEXT, "remove").await?;
+            let c = approvals::passkey::remove(&store, &which)?;
             println!("removed passkey {:?} ({})", c.label, c.id);
             Ok(())
         }

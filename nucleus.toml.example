@@ -516,7 +516,8 @@ max_runtime_hours = 12
 # totp_secret_file = "~/.config/nucleus/operator-totp"
 # secure_cookie = false
 # Passkeys (WebAuthn): registered with a code from
-# `nucleus approvals passkey-enroll`. The origin and relying-party id default
+# `nucleus approvals passkey-enroll`, which needs a TOTP code, so run
+# `nucleus approvals totp-setup` first (also for "passkey" alone). The origin and relying-party id default
 # to NUCLEUS_PUBLIC_URL (from .env); set them here only to override it.
 # passkey_file = "~/.config/nucleus/operator-passkeys"
 # passkey_origin = ""
