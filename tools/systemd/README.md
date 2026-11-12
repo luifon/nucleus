@@ -26,8 +26,22 @@ sudo loginctl enable-linger "$USER"    # once: the jobs run without a login
 homelab, `node` on a Linux node) and installs only that role's jobs; an
 installed unit of another role, or one whose template is gone, is stopped,
 disabled and removed. A scheduled job is enabled through its timer, a
-resident one through its service. `__USER_HOME__` and `__TZ__` (from
-`NUCLEUS_TZ`, else the system zone) are substituted. Every unit sets `PATH`
+resident one through its service. `__USER_HOME__`, `__WORKSPACE_ROOT__`
+(the checkout the script runs from: the units' `WorkingDirectory`, binary
+and logs; refused when `.env`'s `NUCLEUS_WORKSPACE_ROOT` names another
+folder) and `__TZ__` (from `NUCLEUS_TZ`, else the system zone) are
+substituted.
+
+**From `su - <user>`.** `su -` (and `sudo -iu`) gives a shell without the
+user bus: no `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS`, so plain
+`systemctl --user` fails with "Failed to connect to bus". `install.sh` and
+`check.sh` set both to `/run/user/<uid>` when they are unset and that folder
+exists (it does while the user manager runs: linger on, or another session
+of the user). When `systemctl --user` still cannot connect, `install.sh`
+stops with an error before changing anything and `check.sh` reports one
+FAIL, "cannot read the user units (no user bus)". For your own commands in
+that shell: `export XDG_RUNTIME_DIR=/run/user/$(id -u)`, or log in as the
+user over ssh, or `machinectl shell <user>@`. Every unit sets `PATH`
 and `NUCLEUS_CLAUDE_BIN` (CLAUDE.md Rule 5 applies to systemd as it does to
 launchd).
 

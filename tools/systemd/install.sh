@@ -3,7 +3,8 @@
 # counterpart of tools/launchd/install.sh.
 #
 # Every tools/systemd/nucleus-*.service.example (and .timer.example) that is
-# generated from tools/jobs.toml is rendered (__USER_HOME__ → $HOME, __TZ__ →
+# generated from tools/jobs.toml is rendered (__USER_HOME__ → $HOME,
+# __WORKSPACE_ROOT__ → the checkout this script runs from, __TZ__ →
 # NUCLEUS_TZ or the system zone) into ~/.config/systemd/user/. A scheduled
 # job is enabled through its timer, a resident one through its service.
 # Hand-written templates in this folder (the off-site backup's system units)
@@ -33,6 +34,11 @@
 # the gate). With role node it refuses to remove control units from a
 # machine that is live.
 #
+# User bus: from `su - <user>` (no XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS)
+# the script points both at /run/user/<uid> when that folder exists
+# (tools/systemd/user-bus.sh). When `systemctl --user` still cannot reach
+# the user manager, it stops with an error before changing anything.
+#
 # The jobs run without a login session only with linger on: the script
 # checks `loginctl show-user` and prints the command when it is off (it does
 # not run it: enabling linger for another user needs root).
@@ -46,7 +52,8 @@
 #
 # Environment: SYSTEMCTL (default systemctl), LOGINCTL (default loginctl),
 # XDG_CONFIG_HOME (default ~/.config), NUCLEUS_BIN (default
-# <root>/target/release/nucleus) — the tests point these at fakes.
+# <root>/target/release/nucleus), NUCLEUS_USER_RUNTIME_BASE (default
+# /run/user) — the tests point these at fakes.
 
 set -euo pipefail
 
@@ -64,6 +71,10 @@ if [ -f "$WORKSPACE_ROOT/.env" ]; then
   source "$WORKSPACE_ROOT/.env"
   set +a
 fi
+
+# shellcheck source=tools/deploy/workspace-root.sh
+. "$WORKSPACE_ROOT/tools/deploy/workspace-root.sh"
+check_workspace_root "$WORKSPACE_ROOT" || exit 2
 
 ROLE="${NUCLEUS_MACHINE_ROLE:-}"
 case "$ROLE" in
@@ -88,6 +99,14 @@ for a in "$@"; do
     *) FILTER="$a" ;;
   esac
 done
+
+# shellcheck source=tools/systemd/user-bus.sh
+. "$SCRIPT_DIR/user-bus.sh"
+ensure_user_bus
+if ! user_bus_ok; then
+  echo "error: cannot reach the user's systemd manager ($(user_bus_hint)); nothing changed" >&2
+  exit 1
+fi
 
 run() {
   if [ "$DRY_RUN" = 1 ]; then
@@ -127,7 +146,7 @@ wanted() {
 }
 
 render() {  # <template> <dest>
-  sed -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" > "$2"
+  sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" > "$2"
 }
 
 remove_unit() {  # <unit name without suffix>
@@ -218,7 +237,7 @@ elif [ "$ROLE" = node ] && [ "$UNINSTALL" = 0 ]; then
 fi
 
 run mkdir -p "$DEST"
-echo "role: ${ROLE:-(all jobs)}; timezone: $NUCLEUS_TZ; units: $DEST"
+echo "role: ${ROLE:-(all jobs)}; timezone: $NUCLEUS_TZ; workspace: $WORKSPACE_ROOT; units: $DEST"
 if [ "$STANDBY" = 1 ]; then
   echo "standby: this machine does not hold the control plane yet (no import live here: none yet, one in standby, or fenced); the control jobs are installed but not enabled — \`nucleus deploy move live --move-id <id> --start\` enables them"
 fi

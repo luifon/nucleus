@@ -18,6 +18,11 @@
 #     set up (NUCLEUS_SYNCTHING_API_KEY in .env): each must be active;
 #   - linger for this user.
 #
+# From `su - <user>` the user bus is found in /run/user/<uid>
+# (tools/systemd/user-bus.sh); when `systemctl --user` still cannot reach the
+# user manager, the user units are one FAIL ("cannot read the user units")
+# instead of a guess per unit.
+#
 # Output: one PASS / WARN / FAIL line per check, then a summary line; exit 1
 # when a check fails.
 #
@@ -28,7 +33,8 @@
 # --since EPOCH is accepted (and ignored) so the same argument list works as
 # the launchd check's in [generations] service_check.
 #
-# Environment: SYSTEMCTL, LOGINCTL, XDG_CONFIG_HOME (fakes in the tests).
+# Environment: SYSTEMCTL, LOGINCTL, XDG_CONFIG_HOME, NUCLEUS_USER_RUNTIME_BASE
+# (fakes in the tests).
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,6 +82,12 @@ if ! command -v "$SYSTEMCTL" >/dev/null 2>&1; then
   echo "no systemctl here — nothing to check"; exit 0
 fi
 
+# shellcheck source=tools/systemd/user-bus.sh
+. "$SCRIPT_DIR/user-bus.sh"
+ensure_user_bus
+USER_BUS=1
+user_bus_ok || USER_BUS=0
+
 # --- Nucleus user units ---------------------------------------------------
 found=0
 STATE_READ=0
@@ -89,7 +101,13 @@ state_of_machine() {  # once: CONTROL_STATE / CONTROL_REASON, and its own line
     *) FAIL "control plane: cannot tell whether this machine holds it ($CONTROL_REASON)" ;;
   esac
 }
+if [ "$USER_BUS" = 0 ]; then
+  # Every state read would come back empty: report that once, guess nothing.
+  FAIL "cannot read the user units ($(user_bus_hint))"
+  found=1
+fi
 for f in "$UNITS_DIR"/nucleus-*.service; do
+  [ "$USER_BUS" = 1 ] || break
   [ -f "$f" ] || continue
   grep -q "GENERATED from tools/jobs.toml" "$f" || continue
   found=1
@@ -146,7 +164,7 @@ for u in tailscaled.service caddy.service ${NUCLEUS_SYSTEM_UNITS:-}; do
   state="$(prop system "$u" ActiveState)"
   if [ "$state" = active ]; then PASS "$u — running"; else FAIL "$u — $state"; fi
 done
-if [ -n "${NUCLEUS_SYNCTHING_API_KEY:-}" ]; then
+if [ -n "${NUCLEUS_SYNCTHING_API_KEY:-}" ] && [ "$USER_BUS" = 1 ]; then
   state="$(prop user syncthing.service ActiveState)"
   if [ "$state" = active ]; then PASS "syncthing (user) — running"; else FAIL "syncthing (user) — ${state:-unknown} (vault sync stops)"; fi
 fi
