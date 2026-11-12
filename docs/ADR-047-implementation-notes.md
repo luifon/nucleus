@@ -1228,7 +1228,8 @@ goes live.
    `reopened` and deletes the private key, so no target of that export ever
    goes live. A target left in standby is cleared with **`discard --move-id
    <id>`** (its installed files go to `memory/moved-aside/<time>-discarded-<id>/`,
-   the fence is lifted; refused once the move went live there).
+   the fence is lifted, or on a returning machine its own export's fence
+   comes back (review r5 M1); refused once the move went live there).
 
 What it guarantees: a second target, a copied bundle, a copied receipt or
 machine-id seed, or a copied code never goes live. The code names one
@@ -1279,6 +1280,53 @@ M3 (node jobs on a retired machine):
   never replaces the run's own reason. The update window supervisor routes
   its channels the same way. `nucleus.mac.toml.example` sets both to
   `["ntfy"]`.
+
+### Review r5: recovery paths (fail closed)
+
+The hand-over design is unchanged. Review r5 found no path to two live
+machines; these are the recovery fixes.
+
+- **M1 (a discarded returning import unfenced the Mac).** A returning
+  import replaces the machine's own `out` fence with its `in` fence. Chosen:
+  the import keeps the replaced fence, byte for byte as JSON, in
+  `memory/moved-in/<id>.prev-fence` (written and synced before the `in`
+  fence; a resumed import under its own `in` fence keeps the first copy; an
+  import onto an unfenced machine removes a stale copy of the same id).
+  `discard` puts it back with one rename over the `in` fence, so the machine
+  is never unfenced in between, then moves the copy into the discarded
+  folder; `live` deletes it. The alternative, deriving the fence again from
+  the last `out` record that was not reopened, was rejected: it would also
+  fence a machine whose `out` record was retired (no fence before the
+  import), and it rebuilds a fence the code never saw. A copy that cannot
+  be parsed, is not an `out` fence, or names the discarded move refuses the
+  discard (fail closed: the machine stays fenced `in`, and the refusal
+  names the file). `discard --dry-run` says which fence comes back.
+- **M2 (the manual recovery of a lost target).** Runbook only, as the
+  review verified: without `retire`, remove only `decision.json` and run
+  `reopen` (it brings the login back, records the reopen and lifts the
+  fence); after `retire`, the state back from `moved-out/<id>/state/`, the
+  login from the bundle or a new pairing, `reopened_at` in `move.json`, and
+  the retired marker removed last. No command was added: a command that
+  reopens a handed-over export would be the one primitive that makes two
+  live machines, and the manual steps keep that decision with the
+  operator's own terminal (the ADR-040 hook refuses sessions under
+  `memory/moved-out/`). The runbook now keeps the bundle until the target
+  runs `live`, since after `retire` it holds the only login copy.
+- **L1.** `discard` (its output and its dry run) and the runbook say that a
+  target discarded after the source confirmed its receipt imports the same
+  bundle again: the same receipt, and the code still fits.
+- **L2.** `status` prints `machine_id()` (seed, host id, path), the id a
+  receipt names, not the seed; it never creates the seed.
+- **L3.** The runbook's abort paragraph: for an export stopped before its
+  fence, `abort` also deletes `memory/moved-out/<id>/`.
+
+Tests (`r5_*` in `move_it.rs`): the review's s1 as a test (a returning
+import rolled back by `reopen` and `discard`: the Mac is fenced by A again,
+its control-plane commands and databases refused, `retire A` works, and a
+later reverse move still goes live); a damaged fence copy refusing the
+discard; s6/s7 as the runbook's recovery steps for a Mac not retired and a
+retired one; s2 (discard after the confirm, the same receipt and code); the
+status machine id.
 
 ### The dashboard on the homelab
 
@@ -1449,7 +1497,7 @@ not serve a node daemon in this layout, so nothing opens 7787 towards it.
   (L-2); the stuck-export message naming `abort` (L-3); every `memory/*.db`
   the code names refused on a retired node unless on the node list, the
   node and other commands, and a scan for direct SQLite opens (M-D). The
-  CLI's strict-terminal rule (L-1, `lib.rs`).
+  CLI's strict-terminal rule (L-1, `lib.rs`). Review r5 (`r5_*`): see "Review r5" above.
 - `tools/tests/test-deploy-scripts.sh` (fakes for systemctl, loginctl,
   launchctl, curl, sudo, tailscale and nucleus, a copy of the repository and
   a fake home): the systemd installer per role, the switch to role node,

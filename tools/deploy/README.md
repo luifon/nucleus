@@ -175,7 +175,8 @@ showed; it checks the sequence again under the writers lock. It prints how
 many saved approval rules no longer verify (their MAC is under the Mac's
 approvals key): add them again on the homelab.
 
-Delete the bundle on both machines afterwards (it holds the WhatsApp login).
+Delete the bundle on both machines once the homelab is live (step 3): it holds
+the WhatsApp login, and until then it is the only copy a recovery may need.
 
 **Rollback before the confirm** (step 2; a refused import never got there):
 on the homelab, `nucleus deploy move discard --move-id <id> [--dry-run]` if
@@ -189,17 +190,26 @@ delete the bundle). `nucleus deploy move status` on the homelab must not
 show the move live. **After the confirm** the Mac refuses `reopen` for
 good, and the rollback is the reverse move: finish step 3 on the homelab,
 then export there and import, confirm and go live on the Mac (with
-`--set-aside-existing` once the Mac was retired, step 4).
+`--set-aside-existing` once the Mac was retired, step 4). A reverse move
+rolled back the same way before its own confirm (`reopen` on the homelab,
+`discard` on the Mac) leaves the Mac fenced by its first export again:
+`discard` puts back the fence the returning import replaced, so `retire`
+of that export still works (the dry run says so). A target discarded by
+mistake after the source confirmed its receipt is not lost: import the same
+bundle there again; it prints the same receipt, and the go-live code still
+fits (`discard` says this too). Keep the bundle until the target is live.
 
 An export or import killed half-way (Ctrl-C during the copy) leaves the
 gate of its move closed: `nucleus deploy move status` names it, and
 `nucleus deploy move abort --txn <txn> --dry-run` shows what clearing it
 does. It is refused for 2 minutes after the gate closed (the move may still
 run) and for an import whose fence is still there (run that import or
-`live` again, or `discard` it). For an export it removes only the gate; if
-the export stopped before the login left the workspace, it moves the login
-aside first (`hand-over confirm` refuses while a login is in the workspace
-of a fenced machine). An export that reports "failed half-way and could not
+`live` again, or `discard` it). For an export that fenced the machine it
+removes only the gate; if the export stopped before the login left the
+workspace, it moves the login aside first (`hand-over confirm` refuses
+while a login is in the workspace of a fenced machine). For an export that
+stopped before its fence it also deletes `memory/moved-out/<id>/` (its
+records and private key; nothing left the machine). An export that reports "failed half-way and could not
 be undone" needs `abort --txn move-out-<id>` first, then `reopen` (it names
 both). A `hand-over confirm` or `reopen` killed while it records its
 decision leaves no partial `decision.json` (it is published whole): run it
@@ -212,13 +222,30 @@ after the confirm (a dead disk before step 3, or after it). The Mac refuses
 live and has a backup, restore it there: it is the control plane again. If
 it was still in standby, a restore helps only on the same host and
 workspace path (the machine id must match the receipt; `nucleus deploy
-move status` shows the receipt and the id, and the code is printed again
-from the receipt). Otherwise bring the Mac back by hand: move
-`memory/moved-out/<id>/whatsapp-auth` back to `messaging/whatsapp/auth`, and
-remove `memory/move-fence.json`, `memory/moved-out/<id>/decision.json` and,
-if `retire` ran, `memory/moved-out/<id>/state/` back into `memory/` and
-`memory/control-plane-elsewhere.json`. Do this only when the homelab will
-never run again.
+move status` on the homelab prints both, and the Mac prints the code again
+from the receipt). Otherwise bring the Mac back by hand, in its own
+terminal (the ADR-040 hook refuses sessions there), and only when the
+homelab will never run again; a homelab that does come back afterwards must
+be wiped, never started:
+
+- **The Mac was not retired** (`status` shows the fence of the move):
+  remove only `memory/moved-out/<id>/decision.json`, keep the fence, and
+  run `nucleus deploy move reopen --move-id <id> --target-checked <homelab
+  host> --start`. It brings the login back from
+  `memory/moved-out/<id>/whatsapp-auth`, records the reopen and lifts the
+  fence; `nucleus deploy move live` then reads live.
+- **The Mac was retired** (`status` shows "retired"): `retire` deleted the
+  Mac's login copy, so the login comes from the bundle
+  (`<bundle>/data/messaging/whatsapp/auth`) or from a new WhatsApp pairing.
+  Keep the bundle until the homelab runs `live` (step 3) for this reason.
+  With the jobs stopped: move everything under
+  `memory/moved-out/<id>/state/` back to the same paths in the workspace
+  (`state/memory/x.db` to `memory/x.db`, with its `-wal`/`-shm`); copy the
+  bundle's login to `messaging/whatsapp/auth`; add
+  `"reopened_at": "<now, RFC 3339>"` to `memory/moved-out/<id>/move.json`;
+  and remove `memory/control-plane-elsewhere.json` last. `nucleus deploy
+  move live` then reads live. Set `NUCLEUS_MACHINE_ROLE=control` and run
+  the install script to start the control jobs.
 
 ### Not in the bundle: copy or recreate before `live --start`
 
