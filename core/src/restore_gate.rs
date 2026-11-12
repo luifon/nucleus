@@ -64,13 +64,15 @@
 //! **A retired control plane** (`memory/control-plane-elsewhere.json`,
 //! ADR-047 review N-M4). `nucleus deploy move retire` writes it on the
 //! machine the control plane left, once that machine runs as a node. It is
-//! not a closed gate: the node's own jobs run. But the control-plane
-//! commands ([`CONTROL_COMMANDS`], refused by [`check`]) and every open of a
-//! control-plane database ([`CONTROL_DBS`], refused by [`admit_db`]) are
-//! refused there, so a reminder, task or WhatsApp message written by a
-//! session on the node fails loudly instead of landing in a database that
-//! nothing runs. The WhatsApp scripts treat it as a closed gate. The import
-//! of a later move back to this machine removes it.
+//! not a closed gate: the node's own jobs run. Everything else is refused
+//! there (review M-D: allow lists, so a new command or database is refused
+//! until someone decides it belongs on a node): every command but
+//! [`NODE_COMMANDS`] (refused by [`check`]) and every open of a database
+//! under `memory/` but [`NODE_DBS`] (refused by [`admit_db`], which every
+//! Rust open goes through). A reminder, task, skill suggestion or WhatsApp
+//! message written by a session on the node fails loudly instead of landing
+//! in a database that nothing reads. The WhatsApp scripts treat it as a
+//! closed gate. The import of a later move back to this machine removes it.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -114,27 +116,51 @@ pub const EXEMPT: &[&str] = &[
 /// (see the module documentation).
 pub const ELSEWHERE_PATH: &str = "memory/control-plane-elsewhere.json";
 
-/// Commands that belong to the control plane: refused on a retired machine.
-pub const CONTROL_COMMANDS: &[&str] = &[
-    "discord",
-    "dashboard",
-    "reminders",
-    "needs-you",
-    "tasks",
-    "work",
-    "events",
-    "session-send",
-    "distiller",
-    "skill-gap-learner",
-    "gmail-metabolism",
-    "news-fetcher",
-    "vault-check",
+/// The commands a retired machine (a node) still runs, besides [`EXEMPT`]:
+/// its jobs (`node`, `vault-sync`, `backup`), the operator's tools that read
+/// or keep only this machine's own state (`vault-search`, `session-search`
+/// over this machine's transcripts, `secrets` scans and redactions,
+/// `deploy units`), and the ADR-040 and ADR-041 hooks of its interactive
+/// sessions (`approvals`, `delete-guard`). Every other command is refused
+/// there (review M-D).
+pub const NODE_COMMANDS: &[&str] = &[
+    "node",
+    "vault-sync",
+    "backup",
+    "vault-search",
+    "session-search",
+    "secrets",
+    "deploy",
+    "approvals",
+    "delete-guard",
 ];
 
-/// The control plane's queues and ledgers (file names under `memory/`): a
-/// row written into one of them on a retired machine would never be acted
-/// on, so [`admit_db`] refuses to open them there.
-pub const CONTROL_DBS: &[&str] = &["reminders.db", "tasks.db", "whatsapp.db", "work.db"];
+/// The databases under `memory/` a retired machine still opens: the ones
+/// that never move ([`NODE_DBS`] includes every per-machine database of
+/// `nucleus deploy move`'s local list) and the ones its node commands keep
+/// for this machine alone: the ADR-040 store of its sessions' hook
+/// (`approvals.db`), the vault sync watermark (`chore_state.db`) and the
+/// index of its own transcripts (`session_index.db`). Every other database
+/// moved with the control plane and is refused there (review M-D).
+pub const NODE_DBS: &[&str] = &[
+    "vault_sync.db",
+    "vault_index.db",
+    "backup_offsite.db",
+    "approvals.db",
+    "chore_state.db",
+    "session_index.db",
+];
+
+/// Whether `command` runs on a retired machine.
+pub fn runs_on_a_node(command: &str) -> bool {
+    EXEMPT.contains(&command) || NODE_COMMANDS.contains(&command)
+}
+
+/// Whether the database file `name` (under `memory/`) opens on a retired
+/// machine.
+pub fn opens_on_a_node(name: &str) -> bool {
+    NODE_DBS.contains(&name)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Elsewhere {
@@ -388,7 +414,7 @@ pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
         return Ok(());
     }
     for root in roots {
-        if CONTROL_COMMANDS.contains(&command) {
+        if !runs_on_a_node(command) {
             if let Some(e) = elsewhere(root) {
                 return Err(elsewhere_refusal(root, &e, &format!("`nucleus {command}`")));
             }
@@ -632,13 +658,13 @@ pub struct Acquired {
 /// [`admit`] for the root of the database at `db`; a database outside a
 /// `memory/` directory needs no admission.
 ///
-/// On a retired machine ([`elsewhere`]) a control-plane database
-/// ([`CONTROL_DBS`]) is refused before anything opens it.
+/// On a retired machine ([`elsewhere`]) every database but [`NODE_DBS`] is
+/// refused before anything opens it (review M-D).
 pub fn admit_db(db: &Path) -> Result<()> {
     match root_of_db(db) {
         Some(root) => {
             let name = db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if CONTROL_DBS.contains(&name.as_str()) {
+            if !opens_on_a_node(&name) {
                 if let Some(e) = elsewhere(&root) {
                     return Err(elsewhere_refusal(&root, &e, &format!("writing memory/{name}")));
                 }
@@ -874,15 +900,20 @@ mod tests {
         assert!(admit_db(&root.join("memory/reminders.db")).is_ok());
         release_shared(&root);
         set_elsewhere(&root, &Elsewhere { move_id: "m1".into(), peer: "homelab".into(), since: "now".into() }).unwrap();
-        for c in ["reminders", "tasks", "work", "discord", "dashboard", "session-send"] {
+        // Review M-D: every command not on the node list, the ones the
+        // review found admitted included.
+        for c in ["reminders", "tasks", "work", "discord", "dashboard", "session-send", "skills", "usage", "agents", "engineers", "broker", "actions", "events", "a-command-added-later"] {
             let e = check(c, &roots).unwrap_err();
             assert!(format!("{e:#}").contains("runs on homelab"), "{c}: {e:#}");
         }
-        for c in ["node", "vault-sync", "backup", "generations", "vault-search", "approvals", "deploy move"] {
+        for c in ["node", "vault-sync", "backup", "generations", "vault-search", "approvals", "deploy move", "delete-guard", "session-search"] {
             assert!(check(c, &roots).is_ok(), "{c} runs on a node");
         }
-        for db in CONTROL_DBS {
+        for db in ["reminders.db", "tasks.db", "whatsapp.db", "work.db", "skill_learner.db", "agent_messages.db", "usage.db", "a_later.db"] {
             assert!(admit_db(&root.join("memory").join(db)).is_err(), "{db}");
+        }
+        for db in NODE_DBS {
+            assert!(admit_db(&root.join("memory").join(db)).is_ok(), "{db}");
         }
         assert!(admit_db(&root.join("memory/vault_sync.db")).is_ok());
         assert!(admit_db(&root.join("memory/approvals.db")).is_ok());

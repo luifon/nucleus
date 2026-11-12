@@ -40,6 +40,10 @@ use std::sync::OnceLock;
 pub const KEY_FILE: &str = ".config/nucleus/approvals-key";
 /// Relative to `$HOME`.
 pub const SEAL_FILE: &str = ".config/nucleus/approvals-settings.seal";
+/// Relative to `$HOME`: the hand-over tokens of `nucleus deploy move`
+/// exports (ADR-047 review L-1). A session that read one could finish a
+/// move's hand-over; the hook refuses reads like the other secrets here.
+pub const MOVE_TOKENS_DIR: &str = ".config/nucleus/moves";
 /// Relative to `$HOME`: private copies of the files an approved action reads
 /// (review M3).
 pub const COPIES_DIR: &str = ".config/nucleus/approved-files";
@@ -374,6 +378,7 @@ impl Protected {
             no_read.push(h.join(KEY_FILE));
             no_read.push(h.join(SEAL_FILE));
             no_read.push(h.join(COPIES_DIR));
+            no_read.push(h.join(MOVE_TOKENS_DIR));
         }
         let totp = super::totp::expand(&cfg.dashboard.totp_secret_file);
         no_read.push(totp.clone());
