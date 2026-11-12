@@ -1065,8 +1065,12 @@ async fn run_job_writes_a_config_failure_and_a_held_lock_writes_nothing() {
     assert_eq!(st.failures, vec![Failure::Config]);
 
     // Another run holds the lock: this one fails and writes no status.
-    std::fs::remove_file(state.join(STATUS_FILE)).unwrap();
-    let held = lock(&state).unwrap().expect("the lock is free");
+    // A state directory of its own: re-locking the file the run above just
+    // unlocked can find it busy, because a child that another test of this
+    // binary spawns meanwhile keeps a copy of every descriptor until its
+    // exec, and a flock belongs to the open file, not to the descriptor.
+    let state = tmp.path().join("state-held");
+    let held = lock(&state).unwrap().expect("a lock file nothing has opened yet is free");
     let err = run_job_with(&tmp.path().join("missing.toml"), Some(&state), &keys).await.unwrap_err();
     assert!(format!("{err:#}").contains("another off-site run holds"), "{err:#}");
     assert!(!state.join(STATUS_FILE).exists());
