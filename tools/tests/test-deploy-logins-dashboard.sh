@@ -58,7 +58,7 @@ OUT="$("$DEPLOY" --user "$NEWUSER" --uid 4242 --gid 4242 --prefix test.prefix "$
 echo "$OUT" | grep -q '^DRY RUN' || fail "no dry-run banner: $OUT"
 [ "$RC" -eq 1 ] || fail "exit $RC (the missing binary is a problem): $OUT"
 echo "$OUT" | grep -q "problem: $SCRATCH/bin/nucleus is missing" || fail "missing binary not reported"
-for want in "would run: install -d -o root" "would run: install -d -o $NEWUSER -g $NEWUSER -m 0700 $SCRATCH/var/logins/run" \
+for want in "would run: install -d -o root" "would run: sudo -u $NEWUSER mkdir -m 0700 $SCRATCH/var/logins/run" \
             "would run: cp -R $SCRATCH/web-src $SCRATCH/opt/web.new" "totp-setup" "uid = " "executable = \"$SCRATCH/bin/nucleus\""; do
   echo "$OUT" | grep -qF -- "$want" || fail "plan lacks: $want"
 done
@@ -148,6 +148,55 @@ echo "$OUT" | grep -qF "removes: $SCRATCH/opt/web (4 entries)" || fail "no listi
 echo "$OUT" | grep -qF "would run: rm -rf $SCRATCH/opt/web" || fail "no removal of the marked copy: $OUT"
 if echo "$OUT" | grep -qF "rm -rf $SCRATCH/etc/nucleus-broker"; then fail "the --config-dir option decided a removal: $OUT"; fi
 [ -f "$SCRATCH/etc/nucleus-broker/allowlist.toml" ] && [ -f "$SCRATCH/opt/web/index.html" ] || fail "the dry run removed a file"
+
+# Review round 2 N2: a folder in the state folder (which the dashboard user
+# owns) that is a symbolic link, not a folder, or has another mode is never
+# followed or re-owned; a missing one is created by the user itself.
+case_ "a symbolic link in the state folder is refused, not followed"
+rm -rf "$SCRATCH/var" "$SCRATCH/target"
+mkdir -p "$SCRATCH/var/logins" "$SCRATCH/target"
+chmod 0700 "$SCRATCH/var/logins"
+touch "$SCRATCH/var/logins/$MARK"
+chmod 0755 "$SCRATCH/target"
+ln -s "$SCRATCH/target" "$SCRATCH/var/logins/run"
+mkdir -m 0755 "$SCRATCH/var/logins/totp"
+printf x > "$SCRATCH/var/logins/tier2"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/manifest" --log-dir "$SCRATCH/log" dirs 2>&1)"; RC=$?
+[ "$RC" -eq 1 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -qF "problem: $SCRATCH/var/logins/run is a symbolic link; not followed" || fail "link not refused: $OUT"
+echo "$OUT" | grep -qF "problem: $SCRATCH/var/logins/totp does not have mode 0700; not changed" || fail "mode not refused: $OUT"
+echo "$OUT" | grep -qF "problem: $SCRATCH/var/logins/tier2 exists and is not a folder" || fail "file not refused: $OUT"
+if echo "$OUT" | grep -E "would run: (install|chown|chmod|mkdir|sudo)" | grep -qF "$SCRATCH/var/logins"; then fail "a change in the state folder was planned: $OUT"; fi
+[ "$(stat -f '%Lp' "$SCRATCH/target" 2>/dev/null || stat -c '%a' "$SCRATCH/target")" = 755 ] || fail "the link target changed"
+
+case_ "existing user folders are kept; missing ones are made by the user"
+rm -f "$SCRATCH/var/logins/run" "$SCRATCH/var/logins/tier2"
+chmod 0700 "$SCRATCH/var/logins/totp"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/manifest" --log-dir "$SCRATCH/log" dirs 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+echo "$OUT" | grep -qF "ok: $SCRATCH/var/logins/totp (the user's, 0700); not changed" || fail "existing folder not kept: $OUT"
+for d in run tier2; do
+  echo "$OUT" | grep -qF "would run: sudo -u $NEWUSER mkdir -m 0700 $SCRATCH/var/logins/$d" || fail "$d not made by the user: $OUT"
+done
+if echo "$OUT" | grep -qE "would run: install -d .*$SCRATCH/var/logins/"; then fail "a folder in the state folder is made as root: $OUT"; fi
+if [ "$native" = macos ]; then
+  echo "$OUT" | grep -qF "would run: install -o $NEWUSER -g $NEWUSER -m 0600 /dev/null $SCRATCH/log/dashboard.log" || fail "log file not planned: $OUT"
+fi
+
+case_ "a new state folder is root's until its marker is written"
+rm -rf "$SCRATCH/var"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/manifest" --log-dir "$SCRATCH/log" dirs 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] || fail "exit $RC: $OUT"
+first="$(echo "$OUT" | grep -n "install -d -o root .* -m 0700 $SCRATCH/var/logins\$" | cut -d: -f1)"
+mark="$(echo "$OUT" | grep -n "$SCRATCH/var/logins/$MARK" | head -1 | cut -d: -f1)"
+own="$(echo "$OUT" | grep -n "would run: chown -h $NEWUSER:$NEWUSER $SCRATCH/var/logins\$" | cut -d: -f1)"
+[ -n "$first" ] && [ -n "$mark" ] && [ -n "$own" ] && [ "$first" -lt "$mark" ] && [ "$mark" -lt "$own" ] || fail "order root folder, marker, chown not kept: $OUT"
+
+case_ "check: the folders above the state and log folders must be root's"
+OUT="$("$DEPLOY" --user "$NEWUSER" "${paths[@]}" --manifest "$SCRATCH/manifest" --log-dir "$SCRATCH/log" check 2>&1)"; RC=$?
+if [ "$(id -u)" -ne 0 ]; then
+  echo "$OUT" | grep -qF "problem: $SCRATCH is not owned by root" || fail "a user-owned parent was accepted: $OUT"
+fi
 
 # Review L1: an existing user that this script did not create is refused.
 case_ "an existing shared user is refused"

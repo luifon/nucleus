@@ -14,8 +14,12 @@
 #              page, the platform tools (read-only)
 #   user       create the dashboard's OS user and group and add the user to
 #              the broker clients group (skipped when the user exists)
-#   dirs       the configuration folder (root, 0755) and the state folder
-#              (the user, 0700: socket, TOTP secret, log)
+#   dirs       the configuration folder (root, 0755), the state folder
+#              (the user, 0700: socket, TOTP secret) and on macOS the log
+#              folder (root, 0755; dashboard.log the user's). A folder in the
+#              state folder that is a symbolic link, or has another owner or
+#              mode, is a problem: never followed, never re-owned; a missing
+#              one is created by the user (sudo -u USER mkdir)
 #   web        a root-owned copy of the built page
 #   config     the dashboard's nucleus.toml (root, 0644)
 #   totp       `nucleus approvals totp-setup` as the dashboard user; prints
@@ -59,6 +63,7 @@
 #   --web-dist DIR         its root-owned copy [/usr/local/share/nucleus/logins-dashboard-web]
 #   --config-dir DIR       [/etc/nucleus-logins-dashboard]
 #   --state-dir DIR        [M /var/db/nucleus-logins-dashboard, L /var/lib/nucleus-logins-dashboard]
+#   --log-dir DIR          macOS: the root-owned folder of dashboard.log [/var/log/nucleus-logins-dashboard]
 #   --broker-socket PATH   [/var/run/nucleus-broker/broker.sock]
 #   --proxy-uids LIST      uids of the tailnet proxy, comma-separated [0]
 #   --prefix P             launchd label prefix [$NUCLEUS_LAUNCHD_PREFIX, else dev.nucleus]
@@ -97,6 +102,7 @@ web_src="$repo/nucleus-dashboard/web/dist"
 web_dist="/usr/local/share/nucleus/logins-dashboard-web"
 config_dir="/etc/nucleus-logins-dashboard"
 state_dir=""
+log_dir="/var/log/nucleus-logins-dashboard"
 broker_socket="/var/run/nucleus-broker/broker.sock"
 proxy_uids="0"
 prefix="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
@@ -117,6 +123,7 @@ while [ $# -gt 0 ]; do
     --web-dist) need "$@"; web_dist="$2"; shift 2 ;;
     --config-dir) need "$@"; config_dir="$2"; shift 2 ;;
     --state-dir) need "$@"; state_dir="$2"; shift 2 ;;
+    --log-dir) need "$@"; log_dir="$2"; shift 2 ;;
     --broker-socket) need "$@"; broker_socket="$2"; shift 2 ;;
     --proxy-uids) need "$@"; proxy_uids="$2"; shift 2 ;;
     --prefix) need "$@"; prefix="$2"; shift 2 ;;
@@ -146,7 +153,7 @@ group="$user"
 valid_name() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_.-]{0,31}$'; }
 valid_path() { case "$1" in /*) ;; *) return 1 ;; esac; ! printf '%s' "$1" | grep -Eq '[[:space:]"'"'"'`$\\|&;<>]|(^|/)\.\.(/|$)'; }
 for n in user clients; do valid_name "${!n}" || die "--${n/clients/clients-group}: ${!n} is not a valid user or group name"; done
-for p in binary web_src web_dist config_dir state_dir broker_socket manifest; do
+for p in binary web_src web_dist config_dir state_dir log_dir broker_socket manifest; do
   valid_path "${!p}" || die "${p//_/-}: ${!p} must be an absolute path without spaces, quotes or .."
 done
 for n in uid gid; do
@@ -177,6 +184,7 @@ render_file() {
       -e "s|__BINARY__|$binary|g" \
       -e "s|__CONFIG_DIR__|$config_dir|g" \
       -e "s|__STATE_DIR__|$state_dir|g" \
+      -e "s|__LOG_DIR__|$log_dir|g" \
       -e "s|__WEB_DIST__|$web_dist|g" \
       -e "s|__BROKER_SOCKET__|$broker_socket|g" \
       -e "s|__PROXY_UIDS__|$proxy_uids|g" \
@@ -289,6 +297,40 @@ remove_owned() {
   show_removal "$p"
   run rm -rf "$p"
 }
+# A folder below the state folder, which the dashboard user owns (review
+# round 2 N2). lstat only (stat without -L): a symbolic link is refused, not
+# followed. Missing is fine (created by the user).
+check_user_dir() {
+  local d="$1"
+  if [ -L "$d" ]; then problem "$d is a symbolic link; not followed and not changed (remove it, then run the step again)"; return 1; fi
+  [ -e "$d" ] || return 0
+  [ -d "$d" ] || { problem "$d exists and is not a folder; not changed"; return 1; }
+  if user_exists; then
+    [ "$(owner_of "$d")" = "$(id -u "$user")" ] || { problem "$d is not owned by $user; not re-owned"; return 1; }
+  fi
+  [ "$(mode_of "$d")" = 700 ] || { problem "$d does not have mode 0700; not changed"; return 1; }
+}
+# The launchd log (macOS): in a root-owned folder, so the user cannot put a
+# link where launchd opens it. The folder is the script's (marker); the log
+# file is the user's, created empty by root inside that folder.
+check_log_dir() {
+  if [ -e "$log_dir" ] || [ -L "$log_dir" ]; then
+    owned_dir "$log_dir" || { problem "$log_dir exists and was not created by this script (no $MARK)"; return 1; }
+    [ "$(owner_of "$log_dir")" = 0 ] || { problem "$log_dir is not owned by root"; return 1; }
+    [ $(( 8#$(mode_of "$log_dir") & 8#022 )) -eq 0 ] || { problem "$log_dir is writable by group or others"; return 1; }
+  fi
+  if [ -L "$log_dir/dashboard.log" ] || { [ -e "$log_dir/dashboard.log" ] && [ ! -f "$log_dir/dashboard.log" ]; }; then
+    problem "$log_dir/dashboard.log is not a plain file; not changed"; return 1
+  fi
+}
+make_log_dir() {
+  if [ ! -e "$log_dir" ]; then
+    run install -d -o root -g "$root_group" -m 0755 "$log_dir"
+    mark_dir "$log_dir"
+  fi
+  record "$log_dir"
+  [ -e "$log_dir/dashboard.log" ] || run install -o "$user" -g "$group" -m 0600 /dev/null "$log_dir/dashboard.log"
+}
 # Mark a folder this script just created.
 mark_dir() { printf '%s\n' "$label" | install_text "$1/$MARK" 0644; }
 # Record an installed path in the manifest (root, 0600).
@@ -311,6 +353,13 @@ step_check() {
   local parent; parent="$(dirname "$web_dist")"
   while [ ! -e "$parent" ] && [ "$parent" != / ]; do parent="$(dirname "$parent")"; done
   protected "$parent" && echo "  ok: $parent (above the page copy) is protected"
+  # Every folder above the state folder and the log folder is root's and
+  # not writable by others: the user cannot move them (review round 2 N2).
+  for d in "$state_dir" "$log_dir"; do
+    parent="$(dirname "$d")"
+    while [ ! -e "$parent" ] && [ ! -L "$parent" ] && [ "$parent" != / ]; do parent="$(dirname "$parent")"; done
+    protected "$parent" && echo "  ok: $parent (above $d) is protected"
+  done
   if user_exists; then
     local u; u="$(id -u "$user")"
     [ "$u" != 0 ] || problem "$user is root"
@@ -379,6 +428,16 @@ step_dirs() {
     if user_exists; then [ "$(owner_of "$state_dir")" = "$(id -u "$user")" ] || problem "$state_dir is not owned by $user"; fi
     [ "$(mode_of "$state_dir")" = 700 ] || problem "$state_dir does not have mode 0700"
   fi
+  # The folders inside the state folder belong to the dashboard user, who
+  # can replace any of them with a symbolic link. They are never followed
+  # and never re-owned (review round 2 N2): a symbolic link, a non-folder, a
+  # folder of another owner or with another mode is a problem; a missing
+  # one is created by the user itself, so the kernel allows only what that
+  # user may do.
+  for d in "$state_dir/run" "$state_dir/totp" "$state_dir/tier2"; do
+    check_user_dir "$d" || true
+  done
+  if [ "$platform" = macos ]; then check_log_dir || true; fi
   [ "$problems" -eq "$before" ] || return 0
   if [ ! -e "$config_dir" ]; then
     run install -d -o root -g "$root_group" -m 0755 "$config_dir"
@@ -386,12 +445,20 @@ step_dirs() {
   fi
   record "$config_dir"
   if [ ! -e "$state_dir" ]; then
-    run install -d -o "$user" -g "$group" -m 0700 "$state_dir"
+    # Root's until the marker is written: the user cannot put a link where
+    # root writes it. Then given to the user (-h: never through a link).
+    run install -d -o root -g "$root_group" -m 0700 "$state_dir"
     mark_dir "$state_dir"
+    run chown -h "$user:$group" "$state_dir"
   fi
   for d in "$state_dir/run" "$state_dir/totp" "$state_dir/tier2"; do
-    run install -d -o "$user" -g "$group" -m 0700 "$d"
+    if [ -e "$d" ]; then
+      echo "  ok: $d (the user's, 0700); not changed"
+    else
+      run sudo -u "$user" mkdir -m 0700 "$d"
+    fi
   done
+  if [ "$platform" = macos ]; then make_log_dir; fi
   echo "  kept by uninstall: $state_dir (the TOTP secret)"
 }
 
@@ -475,7 +542,11 @@ step_daemon() {
     run systemctl daemon-reload
     run systemctl enable --now nucleus-logins-dashboard.service
   fi
-  echo "  check: the log at $state_dir/dashboard.log names the proxy socket $state_dir/run/proxy.sock"
+  if [ "$platform" = macos ]; then
+    echo "  check: the log at $log_dir/dashboard.log names the proxy socket $state_dir/run/proxy.sock"
+  else
+    echo "  check: journalctl -u nucleus-logins-dashboard names the proxy socket $state_dir/run/proxy.sock"
+  fi
 }
 
 step_caddy() {

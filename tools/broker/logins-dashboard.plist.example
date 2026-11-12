@@ -57,8 +57,8 @@
     <key>ThrottleInterval</key>
     <integer>15</integer>
     <key>StandardOutPath</key>
-    <string>__STATE_DIR__/dashboard.log</string>
+    <string>__LOG_DIR__/dashboard.log</string>
     <key>StandardErrorPath</key>
-    <string>__STATE_DIR__/dashboard.log</string>
+    <string>__LOG_DIR__/dashboard.log</string>
 </dict>
 </plist>

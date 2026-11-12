@@ -1299,7 +1299,27 @@ root-owned manifest at a fixed path (`--manifest`, default
   has the full name "Nucleus logins dashboard" (macOS `RealName`, Linux
   GECOS), and any other existing user (`nobody`, `_www`) is refused, since
   every process of a shared user could read the TOTP secret and open the
-  socket.
+  socket;
+- never follows a symbolic link or changes the owner of a path the
+  dashboard user controls (review round 2 N2). The state folder belongs to
+  that user, who can replace `run`, `totp` or `tier2` with a link, and
+  `install -d -o USER` on a link changes the owner and mode of its target,
+  so a compromised dashboard could have had root give it
+  `/Library/LaunchDaemons`. Now each of the three is checked without
+  following links (`stat` without `-L`): a link, a non-folder, another
+  owner or a mode other than 0700 is a problem and nothing is changed; an
+  existing correct one is kept; a missing one is created by the user
+  itself (`sudo -u USER mkdir -m 0700`), so the kernel allows only what
+  that user may do and `mkdir` does not follow a link that appears after
+  the check. A new state folder is created root-owned, gets its marker,
+  and only then is given to the user (`chown -h`). The check step requires
+  every existing folder above the state folder and the log folder to be
+  root's and not writable by others. On macOS launchd opens the daemon's
+  log, so the log is no longer in the state folder: it is
+  `--log-dir/dashboard.log` (default `/var/log/nucleus-logins-dashboard`),
+  a root-owned marked folder recorded in the manifest, with the log file
+  created empty for the user; the user cannot replace the file with a link
+  in a folder it cannot write.
 
 **A node keeps the logins site** (ADR-047). After the move the Mac is a
 node, and a node's Caddy is removed unless a site still needs it. Browser
@@ -1365,7 +1385,12 @@ existing folders without the marker are refused and not re-owned, a marked
 page copy is listed with its entries before it is replaced, uninstall
 removes only what the manifest names and refuses an unmarked path in it,
 an existing shared user is refused). The four new cases fail with the
-first-round script.
+first-round script. Review round 2 N2 adds four cases (14 in all): a link,
+a wrong mode and a file in the state folder are refused with no change
+planned there and the link target unchanged; existing user folders are
+kept and missing ones are made by the user; a new state folder is root's
+until its marker is written; the check step refuses a parent that is not
+root's.
 
 ## Residuals
 

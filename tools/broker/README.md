@@ -47,7 +47,7 @@ its state folder (the TOTP secret) stay.
 |---|---|---|
 | user | `_nucleus-dashboard` | `nucleus-dashboard` |
 | configuration (root, 0755; `nucleus.toml` 0644) | `/etc/nucleus-logins-dashboard` | same |
-| state (the user, 0700): `run/proxy.sock`, `totp/`, `dashboard.log` | `/var/db/nucleus-logins-dashboard` | `/var/lib/nucleus-logins-dashboard` |
+| state (the user, 0700): `run/proxy.sock`, `totp/`; on macOS `dashboard.log` is in `--log-dir` (root, 0755) | `/var/db/nucleus-logins-dashboard` | `/var/lib/nucleus-logins-dashboard` |
 | page copy (root) | `/usr/local/share/nucleus/logins-dashboard-web` | same |
 | daemon | `/Library/LaunchDaemons/<prefix>.nucleus-logins-dashboard.plist` | `/etc/systemd/system/nucleus-logins-dashboard.service` |
 
