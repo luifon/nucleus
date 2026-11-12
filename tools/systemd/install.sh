@@ -14,15 +14,22 @@
 # of that role are installed; an installed Nucleus unit of another role, or
 # whose template is gone, is stopped, disabled and removed. Unset: every job.
 #
-# Standby (ADR-047 review H4): with role control, the control-only jobs (the
-# bots, ticks, dashboard and chores) are installed but NOT enabled or
-# started until this machine holds the control plane by its move records
-# (`nucleus deploy move live`: an import finished here and no fence). A
-# reboot, a user-manager restart or an update window's restart then starts
-# none of them; `nucleus deploy move import --start` enables them. The jobs
-# of both roles (backup, vault sync, the update supervisor) are enabled as
-# usual. --first-control-plane skips the check, for a machine that is the
-# control plane without a move (the first install ever).
+# Standby (ADR-047 review H4, N-M2): with role control, the control-only
+# jobs (the bots, ticks, dashboard and chores) are installed but NOT enabled
+# or started until this machine holds the control plane by its move records
+# (`nucleus deploy move live`, read through tools/deploy/control-state.sh:
+# an import finished here, or an export reopened, and no fence). A reboot, a
+# user-manager restart or an update window's restart then starts none of
+# them; `nucleus deploy move import --start` enables them. The jobs of both
+# roles (backup, vault sync, the update supervisor) are enabled as usual.
+# --first-control-plane skips the check, for a machine that is the control
+# plane without a move (the first install ever).
+#
+# The script never stops a control plane: in standby, a control-only unit
+# that is enabled or running makes it refuse (exit 1) before any change, and
+# so does a state it cannot read (binary missing, a restore or move holding
+# the gate). With role node it refuses to remove control units from a
+# machine that is live.
 #
 # The jobs run without a login session only with linger on: the script
 # checks `loginctl show-user` and prints the command when it is off (it does
@@ -106,15 +113,6 @@ control_only() {
   return 1
 }
 
-# Standby: role control, and this machine does not hold the control plane
-# by its move records. Fails closed: no binary, or any error, is standby.
-STANDBY=0
-if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
-  if ! "$NUCLEUS_BIN" deploy move live --root "$WORKSPACE_ROOT" >/dev/null 2>&1; then
-    STANDBY=1
-  fi
-fi
-
 # The units this machine should have: "<unit> <timer:0|1>" per job.
 wanted() {
   local t name
@@ -156,6 +154,66 @@ if [ "$UNINSTALL" = 1 ]; then
   done
   run "$SYSTEMCTL" --user daemon-reload
   exit 0
+fi
+
+# shellcheck source=tools/deploy/control-state.sh
+. "$WORKSPACE_ROOT/tools/deploy/control-state.sh"
+
+unit_state() {  # <unit file name>: "<UnitFileState> <ActiveState>"
+  printf '%s %s' "$("$SYSTEMCTL" --user show "$1" -p UnitFileState --value 2>/dev/null)" \
+    "$("$SYSTEMCTL" --user show "$1" -p ActiveState --value 2>/dev/null)"
+}
+
+# Installed control-only units that are enabled or running.
+running_control_units() {
+  local u f st out=""
+  for u in $(installed); do
+    f="$DEST/$u.service"
+    control_only_file "$f" || continue
+    for unitf in "$u.service" "$u.timer"; do
+      [ -f "$DEST/$unitf" ] || continue
+      st="$(unit_state "$unitf")"
+      case " $st " in
+        *" enabled "*|*" enabled-runtime "*|*" linked "*|*" active "*|*" activating "*|*" reloading "*) out="$out $unitf"; break ;;
+      esac
+    done
+  done
+  printf '%s' "${out# }"
+}
+
+refuse() {
+  if [ "$DRY_RUN" = 1 ]; then echo "would refuse: $*"; echo "dry run: nothing changed"; else echo "refused: $*; nothing changed" >&2; fi
+  exit 1
+}
+
+# Standby: role control, and this machine does not hold the control plane
+# by its move records. A state that cannot be read changes nothing.
+STANDBY=0
+if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
+  control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
+  case "$CONTROL_STATE" in
+    live) ;;
+    standby)
+      STANDBY=1
+      busy_units="$(running_control_units)"
+      if [ -n "$busy_units" ]; then
+        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_units is enabled or running. If this is the control plane and it never moved, run again with --first-control-plane; if it is a standby machine, stop it by hand (systemctl --user disable --now <unit>)"
+      fi
+      ;;
+    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end; --first-control-plane only for a control plane that never moved" ;;
+  esac
+elif [ "$ROLE" = node ] && [ "$UNINSTALL" = 0 ]; then
+  # Removing control units from the live control plane would stop it.
+  has_control=""
+  for u in $(installed); do control_only_file "$DEST/$u.service" && has_control="$has_control $u"; done
+  if [ -n "$has_control" ]; then
+    control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
+    case "$CONTROL_STATE" in
+      standby) ;;
+      live) refuse "role node would remove${has_control}, but this machine holds the control plane ($CONTROL_REASON); move it first (nucleus deploy move export/import, then retire here)" ;;
+      *) refuse "role node would remove${has_control}, and it cannot be told whether this machine holds the control plane ($CONTROL_REASON)" ;;
+    esac
+  fi
 fi
 
 run mkdir -p "$DEST"
@@ -203,8 +261,8 @@ while read -r unit timer; do
   [ -n "$unit" ] || continue
   if [ "$timer" = 1 ]; then target="$unit.timer"; else target="$unit.service"; fi
   if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$unit.service.example"; then
-    # Installed, never enabled or started before the import (review H4).
-    run "$SYSTEMCTL" --user disable --now "$target" 2>/dev/null || true
+    # Installed, never enabled or started before the import (review H4); it
+    # was checked above to be neither enabled nor running (N-M2).
     echo "standby $unit (not enabled until the import)"
     continue
   fi

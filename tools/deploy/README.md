@@ -46,10 +46,20 @@ install script writes the control-only units (bots, ticks, dashboard,
 chores) but does **not** enable or start them: `nucleus deploy move live`
 says this machine does not hold the control plane. A reboot, a restart of
 the user manager or an update window's restart starts none of them, and
-`tools/systemd/check.sh` reports them as WARN "standby". The jobs of both
+`tools/systemd/check.sh` reports them as WARN "standby" (on the live
+control plane a disabled control unit is a FAIL, and so is a state the
+script cannot read). The jobs of both
 roles (backup, vault sync, the update supervisor) run as usual. The import's
 `--start` enables the control units (step 2). Never pass
 `--first-control-plane` here: it is for a control plane that never moved.
+
+Every ADR-047 script reads the same state (`nucleus deploy move live`, via
+`tools/deploy/control-state.sh`): `live`, `standby`, or unknown. The
+install scripts never stop a control job: in standby they refuse when a
+control job is enabled, running or loaded, and with an unknown state
+(binary not built, a restore or move holding the gate) they change nothing.
+`tools/restart-bots.sh` starts no control job on a standby machine and
+skips a disabled one on the live machine.
 
 Gate before the move: `./tools/systemd/check.sh` passes for what runs
 (Caddy, Tailscale, Syncthing, the signer, vault-sync), the heartbeat's
@@ -87,23 +97,44 @@ control job, and those again):
 
 ```bash
 ./target/release/nucleus deploy move import --from <dir> --dry-run   # prints the move id, source, time
-./target/release/nucleus deploy move import --from <dir> --move-id <id> --start [--set-aside-existing]
+# the hand-over: the Mac gives the token over ssh, the import reads it on stdin
+ssh <mac> '<mac workspace>/target/release/nucleus deploy move hand-over --root <mac workspace> --move-id <id>' \
+  | ./target/release/nucleus deploy move import --from <dir> --move-id <id> --hand-over-stdin --start [--set-aside-existing]
 ./tools/deploy/setup-signer-user.sh --apply     # the signer's read access to the new tasks.db
 ./tools/systemd/check.sh
 ```
 
+(The export and the import's dry run print this command with the paths
+filled in.) The bundle alone cannot be imported: its manifest carries only
+the hash of a token that stays on the Mac. `hand-over` records on the Mac,
+once, that the move was handed over and prints the token into the pipe (it
+refuses to print to a terminal). It is refused after a `reopen`, and after
+it the Mac refuses a plain `reopen`. So a bundle whose export was reopened
+can never be imported, also not from shell history; an unreachable Mac
+makes the import refuse.
+
 The import refuses a bundle that is not the newest move for this machine
 (an older bundle, one already imported, one that does not follow the move
 that fenced it), and without `--move-id` naming the bundle the dry run
-showed. It prints how many saved approval rules no longer verify (their MAC
-is under the Mac's approvals key): add them again on the homelab.
+showed; it checks the sequence again under the writers lock. It prints how
+many saved approval rules no longer verify (their MAC is under the Mac's
+approvals key): add them again on the homelab.
 
 Delete the bundle on both machines afterwards (it holds the WhatsApp login).
-Rollback before the homelab imported the bundle: on the homelab
-`nucleus deploy move status` must show no import of the move, then on the
-Mac `nucleus deploy move reopen --move-id <id> --target-checked <homelab
-host> --start`. After the import: export on the homelab, import on the Mac
-(with `--set-aside-existing` once the Mac was retired, step 4).
+Rollback before the hand-over: on the homelab `nucleus deploy move status`
+must show no import of the move, then on the Mac `nucleus deploy move
+reopen --move-id <id> --target-checked <homelab host> --start` (this
+destroys the token; delete the bundle). After the hand-over the rollback is
+the reverse move: export on the homelab, import on the Mac (with
+`--set-aside-existing` once the Mac was retired, step 4). Only if the
+homelab's import never started (its `deploy move status` shows no import
+and no import runs): `reopen … --after-hand-over`.
+
+An export or import killed half-way (Ctrl-C during the copy) leaves the
+gate of its move closed: `nucleus deploy move status` names it, and
+`nucleus deploy move abort --txn <txn> --dry-run` shows what clearing it
+does (refused while the move may still run, and for an import whose fence
+is still there: run that import again).
 
 ### Not in the bundle: copy or recreate before `import --start`
 
@@ -151,8 +182,17 @@ installed or loaded.
 ./tools/launchd/check.sh
 ```
 
-`retire` sets the Mac's stale state aside in `memory/moved-out/<id>/state/`
-and deletes the stale copy of the WhatsApp login.
+`retire` (only after the hand-over, with no update window open) sets the
+Mac's stale state aside in `memory/moved-out/<id>/state/`, deletes the
+stale copy of the WhatsApp login and the hand-over token, and writes
+`memory/control-plane-elsewhere.json`: from then on the control-plane
+commands (`reminders`, `tasks`, `work`, `events`, `session-send`, the bots,
+the dashboard, the chores) and the control databases (`reminders.db`,
+`tasks.db`, `whatsapp.db`, `work.db`) are refused on the Mac with "the
+control plane runs on <homelab>; run it there", and the WhatsApp scripts
+exit as at a closed gate. A session on the Mac that sets a reminder or
+starts a task therefore fails loudly instead of writing a row nothing
+acts on. The import of a later move back to the Mac removes the marker.
 
 The tailnet policy needs the daemon and Syncthing rules
 (`docs/ADR-047-implementation-notes.md`, "Tailnet policy"). Gate: a task

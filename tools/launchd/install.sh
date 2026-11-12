@@ -37,7 +37,12 @@
 # machine holds the control plane by its move records (`nucleus deploy move
 # live`); `nucleus deploy move import --start` enables them. A login or a
 # reboot then loads none of them. --first-control-plane skips the check
-# (a machine that is the control plane without a move).
+# (a machine that is the control plane without a move). The state is read
+# through tools/deploy/control-state.sh, as by every ADR-047 script (review
+# N-M2): in standby, a control job that is loaded makes the script refuse
+# before any change (it never boots out a running control plane), and so
+# does a state it cannot read. With role node it refuses to remove control
+# jobs from a machine that is live.
 #
 # Usage:
 #   ./tools/launchd/install.sh                   # install all (+ prune orphans, newsyslog, caddy)
@@ -237,11 +242,56 @@ control_only() {
   return 1
 }
 
+# shellcheck source=tools/deploy/control-state.sh
+. "$WORKSPACE_ROOT/tools/deploy/control-state.sh"
+
+refuse() {
+  if [ "$DRY_RUN" = 1 ]; then echo "would refuse: $*"; echo "dry run: nothing changed"; else echo "refused: $*; nothing changed" >&2; fi
+  exit 1
+}
+
+# Installed control-only jobs whose plist is present and which are loaded.
+loaded_control_jobs() {
+  local plist service out=""
+  for plist in "$DEST/${PREFIX}".*.plist; do
+    [ -f "$plist" ] || continue
+    service="$(basename "$plist" .plist)"; service="${service#"${PREFIX}".}"
+    [ -f "$SCRIPT_DIR/$service.plist.example" ] || continue
+    control_only "$SCRIPT_DIR/$service.plist.example" || continue
+    if launchctl print "$DOMAIN/${PREFIX}.${service}" >/dev/null 2>&1; then out="$out ${PREFIX}.${service}"; fi
+  done
+  printf '%s' "${out# }"
+}
+
 STANDBY=0
 if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
-  if ! "$NUCLEUS_BIN" deploy move live --root "$WORKSPACE_ROOT" >/dev/null 2>&1; then
-    STANDBY=1
-    echo "standby: this machine does not hold the control plane yet; the control jobs are written but disabled until \`nucleus deploy move import --start\`"
+  control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
+  case "$CONTROL_STATE" in
+    live) ;;
+    standby)
+      STANDBY=1
+      busy_jobs="$(loaded_control_jobs)"
+      if [ -n "$busy_jobs" ]; then
+        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_jobs is loaded. If this is the control plane and it never moved, run again with --first-control-plane; on a standby machine boot it out by hand"
+      fi
+      echo "standby: this machine does not hold the control plane ($CONTROL_REASON); the control jobs are written but disabled until \`nucleus deploy move import --start\`"
+      ;;
+    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end; --first-control-plane only for a control plane that never moved" ;;
+  esac
+elif [ "$ROLE" = node ] && [ -z "$FILTER" ]; then
+  has_control=""
+  for plist in "$DEST/${PREFIX}".*.plist; do
+    [ -f "$plist" ] || continue
+    service="$(basename "$plist" .plist)"; service="${service#"${PREFIX}".}"
+    [ -f "$SCRIPT_DIR/$service.plist.example" ] && control_only "$SCRIPT_DIR/$service.plist.example" && has_control="$has_control ${PREFIX}.${service}"
+  done
+  if [ -n "$has_control" ]; then
+    control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
+    case "$CONTROL_STATE" in
+      standby) ;;
+      live) refuse "role node would remove${has_control}, but this machine holds the control plane ($CONTROL_REASON); move it first (nucleus deploy move export/import, then retire here)" ;;
+      *) refuse "role node would remove${has_control}, and it cannot be told whether this machine holds the control plane ($CONTROL_REASON)" ;;
+    esac
   fi
 fi
 
@@ -269,9 +319,9 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     -e "s|__TZ__|$NUCLEUS_TZ|g" \
     "$template" > "$dest"
   if [ "$hold" = 1 ]; then
-    # Written, disabled, not loaded (review H4).
+    # Written, disabled, not loaded (review H4); checked above not to be
+    # loaded (N-M2), so nothing running is booted out here.
     launchctl disable "$DOMAIN/${PREFIX}.${service}" 2>/dev/null || true
-    launchctl bootout "$DOMAIN" "$dest" 2>/dev/null || true
     echo "standby ${PREFIX}.${service} (disabled until the import)"
     continue
   fi

@@ -62,7 +62,7 @@ NUCLEUS_HOSTNAME="$(host_from_url "${NUCLEUS_PUBLIC_URL:-}")"
 # tailnet addresses).
 TAILNET_IP="${NUCLEUS_TAILNET_IP:-$(tailscale ip -4 2>/dev/null | head -1 || true)}"
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
-OS="$(uname -s)"
+OS="${NUCLEUS_FAKE_OS:-$(uname -s)}"
 SERVE_DASHBOARD=1
 [ "${NUCLEUS_MACHINE_ROLE:-}" = node ] && SERVE_DASHBOARD=0
 
@@ -184,12 +184,20 @@ fi
 
 # LaunchDaemon plist (carries the token in its EnvironmentVariables; lands in
 # a gitignored file + /Library/LaunchDaemons, never the repo).
+# Rendered with shell builtins only (review N-L9): the token never appears
+# in a command line (`ps`), and the file is created 0600 (umask), never
+# readable by others even for a moment.
 plist_dest="$SCRIPT_DIR/$PREFIX.caddy.plist"
-sed \
-  -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
-  -e "s|__USER_HOME__|$HOME|g" \
-  -e "s|__CF_API_TOKEN__|$CF_API_TOKEN|g" \
-  "$SCRIPT_DIR/caddy.plist.example" > "$plist_dest"
+(
+  umask 077
+  : > "$plist_dest"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line//__LAUNCHD_PREFIX__/$PREFIX}"
+    line="${line//__USER_HOME__/$HOME}"
+    line="${line//__CF_API_TOKEN__/$CF_API_TOKEN}"
+    printf '%s\n' "$line"
+  done < "$SCRIPT_DIR/caddy.plist.example" > "$plist_dest"
+)
 chmod 600 "$plist_dest"
 echo "wrote $plist_dest (chmod 600 — contains the CF token)"
 

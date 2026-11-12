@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the ADR-047 deployment scripts: tools/systemd/install.sh and
-# check.sh, the role filter of tools/launchd/install.sh, tools/caddy/install.sh
+# check.sh, the role filter of tools/launchd/install.sh, tools/restart-bots.sh,
+# tools/caddy/install.sh
 # and dns-point.sh, tools/cloudflared/remove-route.sh,
 # tools/deploy/setup-signer-user.sh and tools/syncthing/setup.sh.
 #
@@ -24,6 +25,8 @@ new_box() {
     cp -R "$REAL_REPO/tools/$d" "$R/tools/$d"
   done
   cp "$REAL_REPO/tools/jobs.toml" "$R/tools/jobs.toml"
+  cp "$REAL_REPO/tools/restart-bots.sh" "$R/tools/restart-bots.sh"
+  cp "$REAL_REPO/agents.toml" "$R/agents.toml"
   rm -f "$R/.env"
 
   cat > "$B/systemctl" <<'EOF'
@@ -48,7 +51,13 @@ echo "${FAKE_LINGER:-yes}"
 EOF
   cat > "$B/launchctl" <<'EOF'
 #!/usr/bin/env bash
+# Fake launchctl: logs calls; `print <domain>/<label>` succeeds (loaded) only
+# for a label listed in $FAKE_LOADED; `list` shows those with a pid.
 echo "launchctl $*" >> "$FAKE_LOG/launchctl.log"
+case "$1" in
+  print) l="${2##*/}"; case " ${FAKE_LOADED:-} " in *" $l "*) exit 0 ;; *) exit 113 ;; esac ;;
+  list) for l in ${FAKE_LOADED:-}; do printf '123\t0\t%s\n' "$l"; done ;;
+esac
 exit 0
 EOF
   cat > "$B/sudo" <<'EOF'
@@ -74,9 +83,16 @@ EOF
   cat > "$B/nucleus" <<'EOF'
 #!/usr/bin/env bash
 # Fake nucleus: `vault-sync stignore` writes the block into $FAKE_VAULT;
-# `deploy move live` exits $FAKE_LIVE (default 0: live).
+# `deploy move live` answers as the real one: $FAKE_LIVE 0 = live, 3 =
+# standby, anything else = an error with that exit status (unknown).
 echo "nucleus $*" >> "$FAKE_LOG/nucleus.log"
-if [ "$1 $2 $3" = "deploy move live" ]; then exit "${FAKE_LIVE:-0}"; fi
+if [ "$1 $2 $3" = "deploy move live" ]; then
+  case "${FAKE_LIVE:-0}" in
+    0) echo "live: imported move m1"; exit 0 ;;
+    3) echo "standby: no move recorded here"; exit 3 ;;
+    *) echo "Error: the move records cannot be read" >&2; exit "$FAKE_LIVE" ;;
+  esac
+fi
 if [ "$1 $2" = "vault-sync stignore" ]; then
   printf '// BEGIN nucleus vault-sync\n(?i)passwords\n// END nucleus vault-sync\n' >> "$FAKE_VAULT/.stignore"
 fi
@@ -98,7 +114,7 @@ run() {
   case "$script" in "$REAL_REPO"/*) echo "ABORT: $script is in the real checkout" >&2; exit 99 ;; esac
   OUT="$(env -i HOME="$H" PATH="$B:/usr/bin:/bin" TMPDIR="$BOX" \
     FAKE_LOG="$L" FAKE_STATE="$S" FAKE_VAULT="$H/vault" FAKE_LINGER="${FAKE_LINGER:-yes}" \
-    FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" NUCLEUS_BIN="$B/nucleus" \
+    FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" NUCLEUS_BIN="$B/nucleus" \
     XDG_CONFIG_HOME="$H/.config" NUCLEUS_TZ=Etc/UTC ${EXTRA_ENV:-} \
     bash "$script" "$@" 2>&1)"
   RC=$?
@@ -127,6 +143,12 @@ assert_not_contains "$(logf systemctl)" "enable nucleus-reminders-tick.service"
 test_case "systemd install: switching to role node removes the control jobs; dry run changes nothing"
 printf 'NUCLEUS_MACHINE_ROLE=node\n' > "$R/.env"
 before="$(ls "$H/$UNITS")"
+# Review N-M2: not while this machine holds the control plane.
+run tools/systemd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "holds the control plane"
+assert_eq "$(ls "$H/$UNITS")" "$before"
+export FAKE_LIVE=3   # retired: standby
 run tools/systemd/install.sh --dry-run
 assert_eq "$RC" 0
 assert_eq "$(ls "$H/$UNITS")" "$before"
@@ -137,6 +159,7 @@ run tools/systemd/install.sh
 [ -f "$H/$UNITS/nucleus-node.service" ] || fail_test "node daemon missing"
 [ -f "$H/$UNITS/nucleus-backup.timer" ] || fail_test "backup runs on both roles"
 assert_contains "$(logf systemctl)" "--user disable --now nucleus-discord.service"
+unset FAKE_LIVE
 
 test_case "systemd install warns when linger is off"
 new_box
@@ -154,27 +177,28 @@ assert_eq "$RC" 0
 test_case "systemd install, role control before the import: control jobs standby, both-role jobs enabled (review H4)"
 new_box
 printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
-FAKE_LIVE=1 run tools/systemd/install.sh --dry-run
+FAKE_LIVE=3 run tools/systemd/install.sh --dry-run
 assert_contains "$OUT" "would install nucleus-discord (standby: not enabled)"
-FAKE_LIVE=1 run tools/systemd/install.sh
+FAKE_LIVE=3 run tools/systemd/install.sh
 assert_eq "$RC" 0
 assert_contains "$OUT" "standby nucleus-discord"
 [ -f "$H/$UNITS/nucleus-discord.service" ] || fail_test "the unit file is installed"
 assert_not_contains "$(logf systemctl)" "enable nucleus-discord"
 assert_not_contains "$(logf systemctl)" "restart nucleus-discord"
 assert_not_contains "$(logf systemctl)" "enable nucleus-reminders-tick"
-assert_contains "$(logf systemctl)" "--user disable --now nucleus-discord.service"
+assert_not_contains "$(logf systemctl)" "disable --now nucleus-discord" "nothing that might run is stopped (N-M2)"
 assert_contains "$(logf systemctl)" "--user enable nucleus-backup.timer"
 assert_contains "$(logf systemctl)" "--user enable nucleus-generations-supervisor.timer"
-# check.sh: a unit in standby is a warning, not a failure.
-echo disabled > "$S/nucleus-discord.service.UnitFileState"
-echo inactive > "$S/nucleus-discord.service.ActiveState"
-run tools/systemd/check.sh
+# check.sh: a unit in standby is a warning, not a failure (only in standby).
+for u in $(cd "$H/$UNITS" && ls nucleus-*.service nucleus-*.timer); do
+  echo disabled > "$S/$u.UnitFileState"; echo inactive > "$S/$u.ActiveState"
+done
+FAKE_LIVE=3 run tools/systemd/check.sh
 assert_contains "$OUT" "WARN  nucleus-discord — installed, not enabled"
 assert_not_contains "$OUT" "FAIL  nucleus-discord"
 # --first-control-plane enables them (a control plane without a move).
 : > "$L/systemctl.log"
-FAKE_LIVE=1 run tools/systemd/install.sh --first-control-plane
+FAKE_LIVE=3 run tools/systemd/install.sh --first-control-plane
 assert_contains "$(logf systemctl)" "--user enable nucleus-discord.service"
 # After the import (live) they are enabled.
 : > "$L/systemctl.log"
@@ -214,6 +238,10 @@ mkdir -p "$H/Library/LaunchAgents"
 echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.discord.plist"
 printf 'NUCLEUS_MACHINE_ROLE=node\n' > "$R/.env"
 run tools/launchd/install.sh --dry-run
+assert_eq "$RC" 1 "review N-M2: no removal of control jobs from the live control plane"
+assert_contains "$OUT" "would refuse: role node would remove dev.nucleus.discord"
+export FAKE_LIVE=3
+run tools/launchd/install.sh --dry-run
 assert_eq "$RC" 0
 assert_contains "$OUT" "removing dev.nucleus.discord (not a job of role node"
 assert_contains "$OUT" "would install dev.nucleus.node"
@@ -224,15 +252,17 @@ assert_eq "$RC" 0
 [ -f "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist" ] || fail_test "vault-sync not installed"
 [ -f "$H/Library/LaunchAgents/dev.nucleus.vault-check.plist" ] && fail_test "vault-check is a control job"
 assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "__USER_HOME__"
+unset FAKE_LIVE
 
 test_case "launchd install, role control before the import: control jobs written but disabled (review H4)"
 new_box
 printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
-FAKE_LIVE=1 run tools/launchd/install.sh discord
+FAKE_LIVE=3 run tools/launchd/install.sh discord
 assert_eq "$RC" 0
 [ -f "$H/Library/LaunchAgents/dev.nucleus.discord.plist" ] || fail_test "plist not written"
 assert_contains "$(logf launchctl)" "disable gui/$(id -u)/dev.nucleus.discord"
 assert_not_contains "$(logf launchctl)" "bootstrap"
+assert_not_contains "$(logf launchctl)" "bootout"
 assert_contains "$OUT" "standby dev.nucleus.discord"
 
 test_case "launchd --dry-run lists the Caddy removal on a node and changes nothing (review L6)"
@@ -367,5 +397,111 @@ assert_contains "$(logf curl)" "BBBBBBB-BBBBBBB"
 assert_contains "$OUT" "This machine's device ID (give it to the peer's run):  BBBBBBB"
 assert_not_contains "$(logf curl)" "s3cr3tk3y"
 assert_contains "$(logf curl-stdin)" "X-API-Key: s3cr3tk3y"
+
+# ── review round 2: one live state for every script ────────────────────────
+test_case "systemd install in standby never stops a running control unit, and an unknown state changes nothing (review N-M2)"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+run tools/systemd/install.sh            # live: enabled and running (fake default)
+assert_eq "$RC" 0
+: > "$L/systemctl.log"
+before="$(cat "$H/$UNITS/nucleus-discord.service")"
+FAKE_LIVE=3 run tools/systemd/install.sh --dry-run
+assert_eq "$RC" 1
+assert_contains "$OUT" "would refuse: this machine does not hold the control plane"
+FAKE_LIVE=3 run tools/systemd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "is enabled or running"
+assert_contains "$OUT" "--first-control-plane"
+assert_not_contains "$(logf systemctl)" "disable"
+assert_not_contains "$(logf systemctl)" "enable"
+changes() { grep -v -- '--user show ' "$L/systemctl.log" 2>/dev/null; }
+assert_eq "$(changes)" ""
+FAKE_LIVE=1 run tools/systemd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "cannot tell whether this machine holds the control plane"
+assert_eq "$(changes)" ""
+EXTRA_ENV="NUCLEUS_BIN=$BOX/no-such-binary" run tools/systemd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "is not built"
+assert_eq "$(changes)" ""
+assert_eq "$(cat "$H/$UNITS/nucleus-discord.service")" "$before"
+
+test_case "launchd install in standby never boots out a loaded control job; unknown changes nothing (review N-M2)"
+new_box
+mkdir -p "$H/Library/LaunchAgents"
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.discord.plist"
+FAKE_LOADED="dev.nucleus.discord" FAKE_LIVE=3 run tools/launchd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "dev.nucleus.discord is loaded"
+assert_not_contains "$(logf launchctl)" "bootout"
+assert_not_contains "$(logf launchctl)" "disable"
+FAKE_LIVE=1 run tools/launchd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "cannot tell"
+assert_not_contains "$(logf launchctl)" "disable"
+assert_eq "$(cat "$H/Library/LaunchAgents/dev.nucleus.discord.plist")" "<plist/>"
+
+test_case "systemd check: a disabled control unit fails on the live machine, warns only in standby; unknown fails (review N-M3)"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+run tools/systemd/install.sh
+echo disabled > "$S/nucleus-discord.service.UnitFileState"
+echo inactive > "$S/nucleus-discord.service.ActiveState"
+FAKE_LIVE=0 run tools/systemd/check.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "FAIL  nucleus-discord — disabled on the live control plane"
+FAKE_LIVE=0 run tools/systemd/check.sh --alert
+assert_eq "$RC" 0
+assert_contains "$OUT" "nucleus-discord"
+FAKE_LIVE=3 run tools/systemd/check.sh
+assert_contains "$OUT" "WARN  nucleus-discord — installed, not enabled"
+# In standby, an enabled control unit is two control planes.
+assert_contains "$OUT" "FAIL  nucleus-whatsapp — enabled on a machine that does not hold the control plane"
+FAKE_LIVE=1 run tools/systemd/check.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "FAIL  control plane: cannot tell"
+assert_contains "$OUT" "FAIL  nucleus-discord — installed but disabled"
+
+test_case "restart-bots starts no standby bot; on the live machine it skips a disabled one (review N-M1)"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+FAKE_LIVE=3 run tools/systemd/install.sh
+for u in nucleus-discord nucleus-whatsapp nucleus-dashboard; do
+  echo disabled > "$S/$u.service.UnitFileState"; echo inactive > "$S/$u.service.ActiveState"
+done
+: > "$L/systemctl.log"
+FAKE_LIVE=3 run tools/restart-bots.sh
+assert_eq "$RC" 0
+assert_not_contains "$(logf systemctl)" "restart"
+assert_contains "$OUT" "SKIP  dev.nucleus.discord — not running, and this machine does not hold the control plane"
+FAKE_LIVE=1 run tools/restart-bots.sh
+assert_not_contains "$(logf systemctl)" "restart"
+# A bot running on a standby machine (it was started by hand) may be recycled.
+echo active > "$S/nucleus-discord.service.ActiveState"
+FAKE_LIVE=3 run tools/restart-bots.sh
+assert_contains "$(logf systemctl)" "--user restart nucleus-discord.service"
+assert_not_contains "$(logf systemctl)" "restart nucleus-whatsapp"
+# Live: an enabled bot is restarted, a disabled one is not.
+: > "$L/systemctl.log"
+echo enabled > "$S/nucleus-whatsapp.service.UnitFileState"
+FAKE_LIVE=0 run tools/restart-bots.sh
+assert_contains "$(logf systemctl)" "--user restart nucleus-whatsapp.service"
+assert_not_contains "$(logf systemctl)" "restart nucleus-discord"
+assert_contains "$OUT" "SKIP  nucleus-discord — not enabled"
+
+test_case "caddy on macOS: the token reaches the plist without a command line (review N-L9)"
+new_box
+printf '#!/usr/bin/env bash\necho "sed $*" >> "$FAKE_LOG/argv.log"\nexec /usr/bin/sed "$@"\n' > "$B/sed"
+chmod +x "$B/sed"
+printf 'NUCLEUS_MACHINE_ROLE=control\nNUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
+EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20 NUCLEUS_FAKE_OS=Darwin" run tools/caddy/install.sh
+assert_eq "$RC" 0
+plist="$R/tools/caddy/dev.nucleus.caddy.plist"
+assert_contains "$(cat "$plist")" "<string>t0ken</string>"
+assert_not_contains "$(cat "$plist")" "__CF_API_TOKEN__"
+assert_eq "$(stat -c %a "$plist" 2>/dev/null || stat -f %Lp "$plist")" 600
+assert_not_contains "$(logf argv)" "t0ken"
 
 finish

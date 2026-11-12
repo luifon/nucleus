@@ -6,9 +6,12 @@
 # Checked:
 #   - every installed Nucleus user unit generated from tools/jobs.toml: a
 #     resident job is active; a scheduled job's timer is active and its last
-#     run did not fail; a unit in the `failed` state fails; a unit that is
-#     installed but disabled (a control job in standby before the move's
-#     import) is a WARN, not a FAIL;
+#     run did not fail; a unit in the `failed` state fails. A control-only
+#     unit that is installed but disabled is a WARN only while this machine
+#     is in standby by `nucleus deploy move live` (before the move's import,
+#     fenced, retired); on the live control plane it is a FAIL, and so is any
+#     state the script cannot read (review N-M3). A control-only unit that is
+#     enabled or running on a standby machine is a FAIL (two control planes);
 #   - the system units the control plane depends on (default:
 #     tailscaled.service nucleus-caddy.service; plus NUCLEUS_SYSTEM_UNITS
 #     from .env), and syncthing.service as a user unit when vault sync is
@@ -32,6 +35,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 LOGINCTL="${LOGINCTL:-loginctl}"
+NUCLEUS_BIN="${NUCLEUS_BIN:-$WORKSPACE_ROOT/target/release/nucleus}"
+# shellcheck source=tools/deploy/control-state.sh
+. "$WORKSPACE_ROOT/tools/deploy/control-state.sh"
 UNITS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 if [ -f "$WORKSPACE_ROOT/.env" ]; then
@@ -71,16 +77,39 @@ fi
 
 # --- Nucleus user units ---------------------------------------------------
 found=0
+STATE_READ=0
+state_of_machine() {  # once: CONTROL_STATE / CONTROL_REASON, and its own line
+  [ "$STATE_READ" = 1 ] && return 0
+  STATE_READ=1
+  control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
+  case "$CONTROL_STATE" in
+    live) PASS "control plane: live here ($CONTROL_REASON)" ;;
+    standby) WARN "control plane: standby here ($CONTROL_REASON)" ;;
+    *) FAIL "control plane: cannot tell whether this machine holds it ($CONTROL_REASON)" ;;
+  esac
+}
 for f in "$UNITS_DIR"/nucleus-*.service; do
   [ -f "$f" ] || continue
   grep -q "GENERATED from tools/jobs.toml" "$f" || continue
   found=1
   u="$(basename "$f" .service)"
   # Installed but not enabled on purpose: a control job on a machine the
-  # control plane has not moved to yet (ADR-047 review H4). Not a failure.
+  # control plane has not moved to yet (ADR-047 review H4). Only there.
   if [ -f "$UNITS_DIR/$u.timer" ]; then ufs="$(prop user "$u.timer" UnitFileState)"; else ufs="$(prop user "$u.service" UnitFileState)"; fi
+  control=0
+  if control_only_file "$f"; then control=1; state_of_machine; fi
   if [ "$ufs" = disabled ]; then
-    WARN "$u — installed, not enabled (standby until \`nucleus deploy move import --start\`)"
+    if [ "$control" = 1 ] && [ "$CONTROL_STATE" = standby ]; then
+      WARN "$u — installed, not enabled (standby until \`nucleus deploy move import --start\`)"
+    elif [ "$control" = 1 ] && [ "$CONTROL_STATE" = live ]; then
+      FAIL "$u — disabled on the live control plane (fix: systemctl --user enable --now $u.$( [ -f "$UNITS_DIR/$u.timer" ] && echo timer || echo service))"
+    else
+      FAIL "$u — installed but disabled"
+    fi
+    continue
+  fi
+  if [ "$control" = 1 ] && [ "$CONTROL_STATE" = standby ]; then
+    FAIL "$u — enabled on a machine that does not hold the control plane (two control planes; fix: systemctl --user disable --now $u)"
     continue
   fi
   state="$(prop user "$u.service" ActiveState)"
