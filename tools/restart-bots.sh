@@ -50,7 +50,7 @@ if [ -f .env ]; then set -a; . ./.env; set +a; fi
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 DOMAIN="gui/$(id -u)"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
-OS="$(uname -s)"
+OS="${NUCLEUS_FAKE_OS:-$(uname -s)}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 UNITS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 NUCLEUS_BIN="${NUCLEUS_BIN:-$REPO/target/release/nucleus}"
@@ -163,6 +163,14 @@ running_now() {  # <label> <unit>
   fi
 }
 
+# Whether a launchd job is disabled (`launchctl disable`, the standby
+# install's and the move's state): bootstrap refuses it. Old launchd prints
+# `=> true` for a disabled job, current launchd `=> disabled`.
+launchd_disabled() {  # <label>
+  launchctl print-disabled "$DOMAIN" 2>/dev/null \
+    | awk -F'"' -v l="$1" '$2==l && $3 ~ /=>[[:space:]]*(disabled|true)[[:space:]]*$/ {found=1} END {exit !found}'
+}
+
 rc=0 done_n=0 skipped_n=0
 for label in $TARGETS; do
   [ -n "$label" ] || continue
@@ -184,6 +192,10 @@ for label in $TARGETS; do
     if [ "$CONTROL_STATE" = live ]; then
       if [ "$OS" = Linux ] && [ "$("$SYSTEMCTL" --user show "$unit.service" -p UnitFileState --value 2>/dev/null)" != enabled ]; then
         log "SKIP  $unit — not enabled (a restart would start it)"
+        skipped_n=$((skipped_n+1)); continue
+      fi
+      if [ "$OS" != Linux ] && launchd_disabled "$label"; then
+        log "SKIP  $label — disabled (launchctl enable it to run it here)"
         skipped_n=$((skipped_n+1)); continue
       fi
     elif ! running_now "$label" "$unit"; then

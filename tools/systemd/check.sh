@@ -66,7 +66,8 @@ FAIL() { [ "$ALERT" = 1 ] || printf '  FAIL  %s\n' "$1"; fail=$((fail + 1)); FAI
 prop() {  # <user|system> <unit> <property>
   local scope=()
   [ "$1" = user ] && scope=(--user)
-  "$SYSTEMCTL" "${scope[@]}" show "$2" -p "$3" --value 2>/dev/null
+  # ${a[@]+...}: bash 3.2 (macOS) treats an empty array as unset under -u.
+  "$SYSTEMCTL" ${scope[@]+"${scope[@]}"} show "$2" -p "$3" --value 2>/dev/null
 }
 
 if ! command -v "$SYSTEMCTL" >/dev/null 2>&1; then

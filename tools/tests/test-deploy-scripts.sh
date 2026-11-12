@@ -52,11 +52,16 @@ EOF
   cat > "$B/launchctl" <<'EOF'
 #!/usr/bin/env bash
 # Fake launchctl: logs calls; `print <domain>/<label>` succeeds (loaded) only
-# for a label listed in $FAKE_LOADED; `list` shows those with a pid.
+# for a label listed in $FAKE_LOADED; `list` shows those with a pid;
+# `print-disabled` lists the labels in $FAKE_DISABLED as disabled.
 echo "launchctl $*" >> "$FAKE_LOG/launchctl.log"
 case "$1" in
   print) l="${2##*/}"; case " ${FAKE_LOADED:-} " in *" $l "*) exit 0 ;; *) exit 113 ;; esac ;;
   list) for l in ${FAKE_LOADED:-}; do printf '123\t0\t%s\n' "$l"; done ;;
+  print-disabled)
+    printf '\tdisabled services = {\n\t\t"com.example.other" => enabled\n'
+    for l in ${FAKE_DISABLED:-}; do printf '\t\t"%s" => disabled\n' "$l"; done
+    printf '\t}\n' ;;
 esac
 exit 0
 EOF
@@ -114,7 +119,8 @@ run() {
   case "$script" in "$REAL_REPO"/*) echo "ABORT: $script is in the real checkout" >&2; exit 99 ;; esac
   OUT="$(env -i HOME="$H" PATH="$B:/usr/bin:/bin" TMPDIR="$BOX" \
     FAKE_LOG="$L" FAKE_STATE="$S" FAKE_VAULT="$H/vault" FAKE_LINGER="${FAKE_LINGER:-yes}" \
-    FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" NUCLEUS_BIN="$B/nucleus" \
+    FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" FAKE_DISABLED="${FAKE_DISABLED:-}" \
+    NUCLEUS_BIN="$B/nucleus" \
     XDG_CONFIG_HOME="$H/.config" NUCLEUS_TZ=Etc/UTC ${EXTRA_ENV:-} \
     bash "$script" "$@" 2>&1)"
   RC=$?
@@ -288,7 +294,7 @@ assert_eq "$RC" 3
 
 test_case "caddy on the Linux control plane: Caddyfile on the tailnet address, unit, no token in the workspace"
 printf 'NUCLEUS_MACHINE_ROLE=control\nNUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
-EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20" run tools/caddy/install.sh
+EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20 NUCLEUS_FAKE_OS=Linux" run tools/caddy/install.sh
 assert_eq "$RC" 0
 assert_contains "$(cat "$R/tools/caddy/Caddyfile")" "bind 100.64.0.20"
 assert_contains "$(cat "$R/tools/caddy/Caddyfile")" "nucleus.example.com {"
@@ -357,7 +363,7 @@ assert_contains "$OUT" "nothing to remove"
 # ── signer user ────────────────────────────────────────────────────────────
 test_case "signer setup is a dry run by default and names its own user, never the workspace user"
 new_box
-run tools/deploy/setup-signer-user.sh --binary /bin/true
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary /bin/true
 assert_eq "$RC" 0
 assert_contains "$OUT" "dry run: nothing changed"
 assert_contains "$OUT" "useradd --system"
@@ -367,8 +373,26 @@ assert_eq "$(logf sudo)" "" "nothing ran"
 # Review M7: a minimal .env for the signer, never a copy of the workspace's.
 assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)"
 assert_not_contains "$OUT" "$R/.env /etc/nucleus-signer/.env"
-run tools/deploy/setup-signer-user.sh --binary /bin/true --user "$(id -un)"
-assert_eq "$RC" 2
+for os in Linux Darwin; do
+  EXTRA_ENV="NUCLEUS_FAKE_OS=$os" run tools/deploy/setup-signer-user.sh --binary /bin/true --user "$(id -un)"
+  assert_eq "$RC" 2 "$os: the workspace user is refused as the signer user"
+done
+# macOS: a hidden system user from dscl (or the existing one), ACLs with
+# chmod +a, a LaunchDaemon.
+EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --binary /bin/true
+assert_eq "$RC" 0
+assert_contains "$OUT" "dry run: nothing changed"
+case "$OUT" in
+  *"user _nucleussigner exists"*) ;;
+  *) assert_contains "$OUT" "+ sudo dscl . -create /Users/_nucleussigner UniqueID" ;;
+esac
+assert_contains "$OUT" "+ sudo chmod +a user:_nucleussigner allow read $R/memory/tasks.db"
+assert_contains "$OUT" "/Library/LaunchDaemons/dev.nucleus.signer.plist"
+assert_contains "$OUT" 'signer_socket = "/var/db/nucleus-signer-run/signer.sock"'
+assert_contains "$OUT" "signer_client_uid = $(id -u)"
+assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ)"
+assert_not_contains "$OUT" "useradd"
+assert_eq "$(logf sudo)" "" "nothing ran"
 
 # ── syncthing ──────────────────────────────────────────────────────────────
 ST_ARGS=(--tailnet-ip 100.64.0.20 --peer-name mac --peer-ip 100.64.0.10 --peer-id AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA)
@@ -472,6 +496,7 @@ for u in nucleus-discord nucleus-whatsapp nucleus-dashboard; do
   echo disabled > "$S/$u.service.UnitFileState"; echo inactive > "$S/$u.service.ActiveState"
 done
 : > "$L/systemctl.log"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux"
 FAKE_LIVE=3 run tools/restart-bots.sh
 assert_eq "$RC" 0
 assert_not_contains "$(logf systemctl)" "restart"
@@ -490,6 +515,36 @@ FAKE_LIVE=0 run tools/restart-bots.sh
 assert_contains "$(logf systemctl)" "--user restart nucleus-whatsapp.service"
 assert_not_contains "$(logf systemctl)" "restart nucleus-discord"
 assert_contains "$OUT" "SKIP  nucleus-discord — not enabled"
+EXTRA_ENV=""
+
+test_case "restart-bots on macOS: no standby bot is bootstrapped; on the live machine a disabled job is skipped (review N-M1)"
+new_box
+mkdir -p "$H/Library/LaunchAgents"
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+FAKE_LIVE=0 run tools/launchd/install.sh
+assert_eq "$RC" 0
+for l in discord whatsapp nucleus-dashboard; do
+  [ -f "$H/Library/LaunchAgents/dev.nucleus.$l.plist" ] || fail_test "no plist for dev.nucleus.$l"
+done
+EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin"
+: > "$L/launchctl.log"
+FAKE_LIVE=3 run tools/restart-bots.sh
+assert_eq "$RC" 0
+assert_not_contains "$(logf launchctl)" "bootstrap"
+assert_contains "$OUT" "SKIP  dev.nucleus.discord — not running, and this machine does not hold the control plane"
+FAKE_LIVE=1 run tools/restart-bots.sh
+assert_not_contains "$(logf launchctl)" "bootstrap"
+# A bot running on a standby machine (it was started by hand) may be recycled.
+FAKE_LOADED="dev.nucleus.discord" FAKE_LIVE=3 run tools/restart-bots.sh
+assert_contains "$(logf launchctl)" "bootstrap gui/$(id -u) $H/Library/LaunchAgents/dev.nucleus.discord.plist"
+assert_not_contains "$(logf launchctl)" "dev.nucleus.whatsapp.plist"
+# Live: an enabled job is restarted, a disabled one is not.
+: > "$L/launchctl.log"
+FAKE_DISABLED="dev.nucleus.discord" FAKE_LOADED="dev.nucleus.whatsapp" FAKE_LIVE=0 run tools/restart-bots.sh
+assert_contains "$(logf launchctl)" "bootstrap gui/$(id -u) $H/Library/LaunchAgents/dev.nucleus.whatsapp.plist"
+assert_not_contains "$(logf launchctl)" "dev.nucleus.discord.plist"
+assert_contains "$OUT" "SKIP  dev.nucleus.discord — disabled"
+EXTRA_ENV=""
 
 test_case "caddy on macOS: the token reaches the plist without a command line (review N-L9)"
 new_box

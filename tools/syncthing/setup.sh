@@ -72,9 +72,9 @@ while [ $# -gt 0 ]; do
 done
 
 tailnet() { [[ "$1" =~ ^100\.([0-9]+)\.[0-9]+\.[0-9]+$ ]] && [ "${BASH_REMATCH[1]}" -ge 64 ] && [ "${BASH_REMATCH[1]}" -le 127 ]; }
-for v in TAILNET_IP PEER_IP; do
-  tailnet "${!v}" || { echo "--${v,,} must be a tailnet address (100.64.0.0/10), got '${!v}'" >&2; exit 2; }
-done
+# The option names are written out: ${v,,} needs bash 4 (macOS has 3.2).
+tailnet "$TAILNET_IP" || { echo "--tailnet-ip must be a tailnet address (100.64.0.0/10), got '$TAILNET_IP'" >&2; exit 2; }
+tailnet "$PEER_IP" || { echo "--peer-ip must be a tailnet address (100.64.0.0/10), got '$PEER_IP'" >&2; exit 2; }
 [[ "$PEER_ID" =~ ^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$ ]] || { echo "--peer-id must be a Syncthing device ID (8 groups of 7)" >&2; exit 2; }
 [[ "$PEER_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "--peer-name: letters, digits, . _ - only" >&2; exit 2; }
 case "$URL" in http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) ;; *) echo "SYNCTHING_URL must be on loopback" >&2; exit 2 ;; esac
