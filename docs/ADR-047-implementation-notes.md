@@ -796,13 +796,14 @@ daemon; both — backup, vault-sync, generations-supervisor.
 `tools/systemd/install.sh` renders into `~/.config/systemd/user`, enables a
 scheduled job through its timer and a resident one through its service,
 restarts resident ones so a changed unit takes effect, and warns (does not
-run) `loginctl enable-linger` when linger is off. With role `control` on a
-machine that does not hold the control plane by its move records
-(`nucleus deploy move live` says `standby`: no finished import, fenced or
-retired), both install scripts write the control-only jobs but leave them
-disabled (standby, review H4); they refuse when such a job runs there or
-the state is unknown (review r2); `--first-control-plane` is for a control
-plane that never moved. `tools/systemd/check.sh`
+run) `loginctl enable-linger` when linger is off. With role `control` (or no
+role set, review r3 M-B) on a machine that does not hold the control plane
+by its move records (`nucleus deploy move live` says `standby`: no finished
+import and no genesis record, fenced or retired), both install scripts
+write the control-only jobs but leave them disabled (standby, review H4);
+they refuse when such a job runs there or the state is unknown (review r2).
+A control plane that never moved records itself once with `nucleus deploy
+move init --first-control-plane` (review r3 M-A). `tools/systemd/check.sh`
 checks the installed units (a resident job active; a timer active and its
 last run not failed), the system units the control plane needs
 (`tailscaled.service`, `nucleus-caddy.service`, plus
@@ -1064,6 +1065,88 @@ A bundle carries the control plane from one machine to another.
   read path for the signer (persistent WAL on `tasks.db`, or a small export
   the workspace user maintains), not part of the move.
 
+### Review r3: design choices (fail closed)
+
+These supersede the r2 hand-over and retired-node rules above where they
+differ.
+
+- **Only the live control plane exports; a live one never imports
+  (M-A).** `export` refuses unless `deploy move live` says live, and
+  refuses a bundle with no database and no login state. `import` refuses on
+  a live target, with `--set-aside-existing` too (a reverse move's target is
+  fenced or retired, so it reads standby). For this the machine that runs
+  the control plane before any move needs to read live: `deploy move init
+  --first-control-plane` (terminal only, once) writes the genesis record
+  `memory/moved-in/genesis.json` (an import record with sequence 0 that no
+  bundle names as its parent). It is refused on a machine with any move
+  record, a fence, a gate or the retired marker, and on one with neither
+  `memory/whatsapp.db` nor a login state. The install scripts lost
+  `--first-control-plane`; they read the live state only.
+- **Every installer reads the live state (M-B).** The standby check runs
+  whenever control-only units are installed: role `control`, and no role
+  set (every job). Only role `node` skips it (and then refuses to remove
+  control units from a live machine, as before).
+- **A two-step hand-over (M-C, L-1, L-4, L-5).** `hand-over` (source) only
+  shows the token; it records nothing. The import (target) runs every
+  refusal first and asks for nothing while one is left. Then it asks for
+  the token on its terminal, checks its hash, and shows a proof
+  (`sha256(token, "import-checked", id)`, 20 hex digits). `confirm --proof`
+  (source) checks the proof, records `handed` with `O_EXCL` (or finds it
+  already recorded), and prints the confirmation (`sha256(token, "handed",
+  id)`), which the import requires before it closes its gate and sets its
+  fence. So a refused import never records `handed` and the plain reopen
+  stays; once `handed` is recorded the source never reopens
+  (`--after-hand-over` is gone: after the confirm the target fences and
+  installs at once, and its interruption is finished by running the same
+  import again); a token copied before a reopen is worthless, because the
+  reopened source refuses the confirm. Before its fence the import writes
+  `memory/moved-in/<id>.pending` (the manifest's SHA-256): an import that
+  stopped after the fence resumes with the same bundle without asking the
+  source, so a retire on the source cannot strand it (L-4). Each step is
+  typed by the operator on a terminal of its machine; nothing runs over ssh
+  any more (L-5).
+- **The token is not readable by sessions (L-1).** It is kept at
+  `~/.config/nucleus/moves/<id>.token` (0600 in a 0700 folder), outside
+  the workspace; the ADR-040 hook refuses reads of that folder like the
+  approvals key (`seal::MOVE_TOKENS_DIR`), and the sandbox profiles deny
+  writes under `~/.config/nucleus`. `hand-over` and `confirm` run only for a
+  strict terminal: `proc_tree` classifies the caller as Terminal (no
+  `claude` ancestor, no Nucleus marker), it has a controlling terminal, and
+  no `claude` process shares that terminal. That last condition is what
+  catches a session's command that detached by a double fork or `nohup`
+  (re-parented, the same terminal); `setsid -f` and ssh without `-t` have
+  no terminal and are refused. `hand-over` then shows a random code on
+  `/dev/tty` and needs it typed back before it writes the token there (never
+  on stdout). Deciding from a recorded ancestry is not reliable for a
+  process that left both its parent and its terminal, so the typed code is
+  the check; it shares ADR-033's limit (a session that starts a terminal of
+  its own, e.g. a detached tmux server, could type it), and the copied-token
+  rule above is what prevents two live machines in that case too.
+- **Interrupted exports (L-2, L-3).** The hand-over refuses while the
+  fenced source has a login state in its workspace. `abort` of a fenced
+  export moves such a login aside (refused when both copies exist).
+  `retire` moves any login left in the workspace into `state/` with the
+  stale databases. The "failed half-way and could not be undone" error
+  names `abort --txn move-out-<id>`, then `reopen`.
+- **A retired machine refuses everything not decided for it (M-D).** The
+  lists are inverted: `restore_gate::NODE_COMMANDS` (`node`, `vault-sync`,
+  `backup`, `vault-search`, `session-search`, `secrets`, `deploy`,
+  `approvals`, `delete-guard`, plus the always-exempt commands) and
+  `restore_gate::NODE_DBS` (the per-machine `vault_sync.db`,
+  `vault_index.db`, `backup_offsite.db`, and `approvals.db` for the hook,
+  `chore_state.db` for vault sync's watermark, `session_index.db` for the
+  index of this machine's transcripts). Every other command and every other
+  database under `memory/` is refused there, so `skills suggest`, `usage`,
+  `agents`, `engineers`, `broker`, `actions` and their databases fail
+  loudly too, and a new command or database is refused until it is added.
+  Every Rust open goes through `admit_db` (`db::open`, and now the
+  credential redaction); a test walks the sources and fails on a new direct
+  SQLite open or a `memory/*.db` name a retired node would admit without a
+  decision.
+- **Smaller ones.** `export --stop --dry-run` notes that the listed running
+  jobs are what `--stop` stops (L-6). The runbook stops
+  `nucleus-backup.service` with its timer (L-7).
+
 ### The dashboard on the homelab
 
 ADR-011 is unchanged: the dashboard has no public route. It moves with the
@@ -1221,12 +1304,24 @@ not serve a node daemon in this layout, so nothing opens 7787 towards it.
   run (N-L3, N-L8); the returning import deleting the stale login copy
   (N-L7). Core: the retired marker (`restore_gate` test), `open()` with a
   gate held and a fence present. The `nucleus` binary: `deploy --root X
-  move` found as a move (N-L5).
+  move` found as a move (N-L5). Review r3 (`r3_*`): only the live control
+  plane exports, never an empty bundle, a live one refuses every import,
+  and the genesis record's refusals (M-A); a refused import (missing
+  `--set-aside-existing`, a mistyped move id or confirmation) records
+  nothing on the source and the plain reopen still works (M-C); the token
+  outside the workspace and a copied token refused after a reopen (L-1); a
+  confirmed import resuming after the source retired, and a changed
+  manifest not resuming that way (L-4); a login left in the workspace
+  refused by the hand-over, moved aside by `abort` and taken by `retire`
+  (L-2); the stuck-export message naming `abort` (L-3); every `memory/*.db`
+  the code names refused on a retired node unless on the node list, the
+  node and other commands, and a scan for direct SQLite opens (M-D). The
+  CLI's strict-terminal rule (L-1, `lib.rs`).
 - `tools/tests/test-deploy-scripts.sh` (fakes for systemctl, loginctl,
   launchctl, curl, sudo, tailscale and nucleus, a copy of the repository and
   a fake home): the systemd installer per role, the switch to role node,
   dry run (no directory created) and linger; standby of the control units
-  before the import, `--first-control-plane`, and their enabling once live
+  before the import (no flag skips it, review r3), and their enabling once live
   (systemd and launchd); the service check passing, failing, warning on a
   unit in standby, and in `--alert` mode; the launchd role filter and its
   dry run listing the Caddy removal; Caddy on a node (exit 3, `--dry-run`)
@@ -1242,7 +1337,9 @@ not serve a node daemon in this layout, so nothing opens 7787 towards it.
   live machine, an unknown state, and an enabled control unit in standby
   (N-M3); `restart-bots.sh` starting no standby bot and skipping a
   disabled one on the live machine (N-M1); the macOS Caddy plist rendered
-  without the token on a command line (N-L9).
+  without the token on a command line (N-L9). Review r3: both installers
+  with `NUCLEUS_MACHINE_ROLE` unset read the live state and enable no
+  control job in standby (M-B).
 - Core: the two machine examples load over the base example. Backup: local
   repositories, the password file checks and arguments, the local probe on
   the root filesystem. Reminders: the two system seeds. WhatsApp: the gate,
