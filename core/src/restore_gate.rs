@@ -323,17 +323,45 @@ pub fn open_if_own(workspace_root: &Path, txn: &str) -> Result<bool> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, broken: impl Fn(String) -> T) -> Option<T> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Some(serde_json::from_str(&text).unwrap_or_else(|e| broken(format!("{} cannot be parsed: {e}", path.display())))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(broken(format!("{} cannot be read: {e}", path.display()))),
+    read_json_checked(path, &broken).unwrap_or_else(|e| Some(broken(format!("{} cannot be read: {e}", path.display()))))
+}
+
+/// [`read_json`], except that a read error which says nothing about the
+/// file ([`transient`]: this process is out of descriptors or memory, or was
+/// interrupted) is returned as the error instead of counting as broken.
+fn read_json_checked<T: serde::de::DeserializeOwned>(path: &Path, broken: &impl Fn(String) -> T) -> std::io::Result<Option<T>> {
+    #[cfg(test)]
+    if let Some(errno) = INJECTED_READ_ERROR.with(|c| c.get()) {
+        return Err(std::io::Error::from_raw_os_error(errno));
     }
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(serde_json::from_str(&text).unwrap_or_else(|e| broken(format!("{} cannot be parsed: {e}", path.display()))))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if transient(&e) => Err(e),
+        Err(e) => Ok(Some(broken(format!("{} cannot be read: {e}", path.display())))),
+    }
+}
+
+/// A read error caused by this process's own state, not by the file: too
+/// many open files (the process's or the system's), no memory, interrupted.
+fn transient(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR | libc::EAGAIN))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: make every gate and fence read on this thread fail with this errno.
+    static INJECTED_READ_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+fn broken_gate(reason: String) -> Gate {
+    Gate { txn: "unknown".into(), since: String::new(), reason }
 }
 
 /// The gate file alone (not the move fence). A file that cannot be read or
 /// parsed counts as closed by the transaction `unknown`.
 pub fn gate_file(workspace_root: &Path) -> Option<Gate> {
-    read_json(&path(workspace_root), |reason| Gate { txn: "unknown".into(), since: String::new(), reason })
+    read_json(&path(workspace_root), broken_gate)
 }
 
 /// The closed gate, if any: the gate file, else the move fence. A file that
@@ -341,6 +369,17 @@ pub fn gate_file(workspace_root: &Path) -> Option<Gate> {
 /// as the reason.
 pub fn closed(workspace_root: &Path) -> Option<Gate> {
     gate_file(workspace_root).or_else(|| fence(workspace_root).map(|f| f.as_gate()))
+}
+
+/// [`closed`] for a process that is already admitted: a transient read
+/// error ([`transient`]) is an error, not a closed gate, so the caller can
+/// refuse one transaction instead of stopping the process for a restore
+/// that is not happening.
+fn closed_checked(workspace_root: &Path) -> std::io::Result<Option<Gate>> {
+    if let Some(g) = read_json_checked(&path(workspace_root), &broken_gate)? {
+        return Ok(Some(g));
+    }
+    Ok(read_json_checked(&fence_path(workspace_root), &broken_fence)?.map(|f| f.as_gate()))
 }
 
 // ── the move fence (ADR-047) ───────────────────────────────────────────────
@@ -379,14 +418,18 @@ pub fn fence_path(workspace_root: &Path) -> PathBuf {
 
 /// The move fence, if any. Unreadable counts as fenced (move id `unknown`).
 pub fn fence(workspace_root: &Path) -> Option<Fence> {
-    read_json(&fence_path(workspace_root), |reason| Fence {
+    read_json(&fence_path(workspace_root), broken_fence)
+}
+
+fn broken_fence(reason: String) -> Fence {
+    Fence {
         move_id: "unknown".into(),
         direction: "unknown".into(),
         seq: u64::MAX,
         peer: String::new(),
         since: String::new(),
         reason,
-    })
+    }
 }
 
 /// Set (or replace) the move fence. Only `nucleus deploy move` calls this,
@@ -548,25 +591,35 @@ pub fn root_of_db(db: &Path) -> Option<PathBuf> {
 /// restore started after it was admitted: the process exits at once with
 /// [`STOPPED_BY_RESTORE`], so it neither writes nor keeps the restore
 /// waiting. The restoring process is always admitted.
+///
+/// Only a gate or fence that was read, or a damaged one, stops the process.
+/// When reading them fails for a reason of this process's own (out of file
+/// descriptors, [`transient`]), the call is refused with an error and the
+/// process keeps running: nothing is written, and a long-running process
+/// near its descriptor limit is not stopped by a restore that does not
+/// exist.
 pub fn admit(root: &Path) -> Result<()> {
     let k = key(root);
     let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-    match holds.get(&k) {
+    let held = match holds.get(&k) {
         Some(Hold::Restorer(_)) => return Ok(()),
-        Some(Hold::Shared(..)) => {
-            return match closed(&k) {
-                Some(g) => {
-                    eprintln!(
-                        "{:#}; this process stops now (exit {STOPPED_BY_RESTORE}) so the restore can run",
-                        refused(&k, &format!("rollback {}, since {}", g.txn, g.since))
-                    );
-                    std::process::exit(STOPPED_BY_RESTORE);
-                }
-                None => Ok(()),
-            };
-        }
-        None => {}
+        Some(Hold::Shared(..)) => true,
+        None => false,
+    };
+    if held {
+        // Not under the mutex: a test's panic must not poison it, and the
+        // read needs no other thread to wait.
+        drop(holds);
+        return match closed_checked(&k) {
+            Ok(Some(g)) => stop_for_restore(&k, &g),
+            Ok(None) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!(
+                "the restore gate of {} cannot be read now ({e}); this transaction is refused and nothing is written",
+                k.display()
+            )),
+        };
     }
+    prune_orphaned(&mut holds);
     // The registry entry first: every holder of the shared lock has one.
     let reg = register(&k)?;
     let f = lock_file(&k)?;
@@ -578,6 +631,43 @@ pub fn admit(root: &Path) -> Result<()> {
     }
     holds.insert(k, Hold::Shared(f, reg));
     Ok(())
+}
+
+/// Drop the shared holds whose writers lock is no longer the file at its
+/// path (the root was removed, or its `memory/` replaced). A restore locks
+/// the file at the path, so such a hold keeps nothing waiting and protects
+/// nothing; it only keeps two descriptors open until the process exits. A
+/// later admission of that root takes the lock of the current file. Run
+/// before each new admission, so a process that admits many short-lived
+/// roots (the test suites) does not run out of descriptors.
+fn prune_orphaned(holds: &mut BTreeMap<PathBuf, Hold>) {
+    use std::os::unix::fs::MetadataExt;
+    holds.retain(|root, hold| {
+        let Hold::Shared(f, _) = hold else { return true };
+        let Ok(held) = f.metadata() else { return true };
+        match std::fs::metadata(root.join(WRITERS_LOCK)) {
+            Ok(now) => (now.dev(), now.ino()) == (held.dev(), held.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    });
+}
+
+/// An admitted writer found the gate closed: it stops at once so the restore
+/// can run. In this crate's unit tests it panics instead, so a test can fail
+/// but never end the test process (which runs every other test too).
+fn stop_for_restore(root: &Path, g: &Gate) -> Result<()> {
+    let msg = format!(
+        "{:#}; this process stops now (exit {STOPPED_BY_RESTORE}) so the restore can run",
+        refused(root, &format!("rollback {}, since {}: {}", g.txn, g.since, g.reason))
+    );
+    #[cfg(test)]
+    panic!("{msg}");
+    #[cfg(not(test))]
+    {
+        eprintln!("{msg}");
+        std::process::exit(STOPPED_BY_RESTORE);
+    }
 }
 
 /// One process that holds the shared writers lock of a root.
@@ -972,6 +1062,81 @@ mod tests {
         }
         assert!(admit_db(&root.join("memory/whatsapp.db")).is_err());
         release_shared(&root);
+    }
+
+    /// The core suite once ran out of file descriptors (a 1024 soft limit):
+    /// an admitted writer's next pool check could not read the gate file,
+    /// counted it as closed by `unknown` and ended the test process with
+    /// exit 75. A transient read error now refuses one transaction; a gate
+    /// that was read still stops the writer (a panic in unit tests).
+    #[test]
+    fn an_admitted_writer_out_of_descriptors_is_refused_and_keeps_running() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("ws");
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        admit(&root).unwrap();
+        for errno in [libc::EMFILE, libc::ENFILE] {
+            INJECTED_READ_ERROR.with(|c| c.set(Some(errno)));
+            let r = admit(&root);
+            INJECTED_READ_ERROR.with(|c| c.set(None));
+            let e = r.unwrap_err();
+            assert!(format!("{e:#}").contains("cannot be read now"), "{e:#}");
+        }
+        admit(&root).unwrap();
+        // A damaged gate is not transient: it still counts as closed.
+        assert!(!transient(&std::io::Error::from_raw_os_error(libc::EACCES)));
+        assert!(!transient(&std::io::Error::from_raw_os_error(libc::EISDIR)));
+        // A real gate on an admitted root stops the writer; in a unit test
+        // that is a panic of this test, never the end of the process.
+        close(&root, &Gate { txn: "r-9".into(), since: "now".into(), reason: "restore".into() }).unwrap();
+        let stopped = std::panic::catch_unwind(|| admit(&root));
+        let msg = stopped.unwrap_err();
+        let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("rollback r-9") && msg.contains("stops now"), "{msg}");
+        open(&root, "r-9").unwrap();
+        admit(&root).unwrap();
+        release_shared(&root);
+    }
+
+    /// Each admitted root keeps two descriptors until the process exits;
+    /// the holds of removed roots are dropped at the next admission, so a
+    /// process that admits many short-lived roots does not run out of them.
+    #[test]
+    fn the_holds_of_removed_roots_are_dropped_at_the_next_admission() {
+        let held = |root: &Path| matches!(HOLDS.lock().unwrap_or_else(|e| e.into_inner()).get(&key(root)), Some(Hold::Shared(..)));
+        let gone = tempfile::tempdir().unwrap();
+        let gone_root = gone.path().join("ws");
+        std::fs::create_dir_all(gone_root.join("memory")).unwrap();
+        admit(&gone_root).unwrap();
+        let k = key(&gone_root);
+        let replaced = tempfile::tempdir().unwrap();
+        let replaced_root = replaced.path().join("ws");
+        std::fs::create_dir_all(replaced_root.join("memory")).unwrap();
+        admit(&replaced_root).unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let kept_root = kept.path().join("ws");
+        std::fs::create_dir_all(kept_root.join("memory")).unwrap();
+        admit(&kept_root).unwrap();
+        assert!(held(&gone_root) && held(&replaced_root) && held(&kept_root));
+
+        drop(gone);
+        // Its memory/ replaced: the held lock file is not the one at the path.
+        std::fs::rename(replaced_root.join("memory"), replaced_root.join("memory.old")).unwrap();
+        std::fs::create_dir_all(replaced_root.join("memory")).unwrap();
+        let next = tempfile::tempdir().unwrap();
+        admit(next.path()).unwrap();
+        let holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!holds.contains_key(&k), "the removed root's hold is dropped");
+        assert!(!holds.contains_key(&key(&replaced_root)), "the replaced root's hold is dropped");
+        drop(holds);
+        assert!(held(&kept_root), "a live root keeps its hold");
+        // The replaced root is admitted again on the current file.
+        admit(&replaced_root).unwrap();
+        assert!(held(&replaced_root));
+        assert_eq!(live_writers(&replaced_root).len(), 1);
+        for r in [&replaced_root, &kept_root, &next.path().to_path_buf()] {
+            release_shared(r);
+        }
     }
 
     #[test]
