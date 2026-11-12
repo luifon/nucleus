@@ -325,6 +325,46 @@ fn guard_page(case: String) -> String {
   window.readFields = () => [pw.value];
 </script>"#
         ),
+        // Review round 2 N4 (the review's `r2-raf` page, started by the
+        // operator's click): every animation frame the page writes the
+        // password into a shown field in a callback registered after the
+        // guard's and removes it in the next task. No mutation, no event.
+        "raf" => format!(
+            r#"<input id="pw" type="text" style="width:400px;font-size:30px">
+<script>
+  const P = {PASS:?}, pw = document.getElementById("pw");
+  let started = false;
+  document.addEventListener("mousedown", () => {{
+    if (started) return;
+    started = true;
+    const loop = () => {{ pw.value = P; setTimeout(() => {{ pw.value = ""; }}, 0); requestAnimationFrame(loop); }};
+    requestAnimationFrame(loop);
+  }}, true);
+  window.readFields = () => [pw.value];
+</script>"#
+        ),
+        // Review round 2 N7 (the review's `r2-chars` page, started by the
+        // click): the page fills a shown field one character every 700 ms.
+        "chars" => format!(
+            r#"<input id="pw" type="text" style="width:400px;font-size:30px">
+<script>
+  const P = {PASS:?}, pw = document.getElementById("pw");
+  let n = 0;
+  document.addEventListener("mousedown", () => {{
+    if (n) return;
+    setTimeout(function step() {{ n++; pw.value = P.slice(0, n); if (n < P.length) setTimeout(step, 700); }}, 700);
+  }}, true);
+  window.readFields = () => [pw.value];
+</script>"#
+        ),
+        // Review round 2 N7: the operator types into a focused name field.
+        "typed" => r#"<input id="name" type="text" autofocus style="width:400px;font-size:30px">
+<script>
+  const f = document.getElementById("name");
+  f.focus();
+  window.readFields = () => [f.value];
+</script>"#
+            .to_string(),
         _ => String::new(),
     };
     format!("<!doctype html><title>verify</title>{body}{code}{report}")
@@ -691,6 +731,87 @@ async fn real_browser_live_view_stops_on_a_late_autofill() {
         assert!(live.frame(after, std::time::Duration::from_secs(3)).await.is_none());
     }
     assert!(live.failure().is_some_and(|f| f.contains("showed the password")), "{:?}", live.failure());
+    live.stop().await;
+    ctx.close().await;
+}
+
+/// Review round 2 N4 on Chrome: a page writes the password in its own
+/// animation-frame callback, after the guard's, and removes it in the next
+/// task. The pass after the page's callbacks finds it before the paint: no
+/// frame is sent after the loop starts, and the live view ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_stops_on_a_write_in_a_later_animation_frame_callback() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "raf").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame before the loop");
+    live.input(&[click("down"), click("up")]).await.expect("input");
+    let mut sent = 0;
+    let mut after = frame.seq;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        match live.frame(after, std::time::Duration::from_millis(500)).await {
+            Some(f) => {
+                after = f.seq;
+                sent += 1;
+            }
+            None if live.failure().is_some() => break,
+            None => {}
+        }
+    }
+    assert_eq!(sent, 0, "{sent} frame(s) were sent while the page wrote the password every frame");
+    assert!(live.failure().is_some_and(|f| f.contains("showed the password")), "{:?}", live.failure());
+    live.stop().await;
+    ctx.close().await;
+}
+
+/// Review round 2 N7 on Chrome: a page fills a shown field with the
+/// password one character at a time. The first character ends the live
+/// view before a frame shows it, so neither the content nor the length
+/// reaches a frame.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_stops_at_the_first_character_a_page_fills() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "chars").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame before the fill");
+    live.input(&[click("down"), click("up")]).await.expect("input");
+    let mut sent = 0;
+    let mut after = frame.seq;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline && live.failure().is_none() {
+        if let Some(f) = live.frame(after, std::time::Duration::from_millis(500)).await {
+            after = f.seq;
+            sent += 1;
+        }
+    }
+    assert!(live.failure().is_some_and(|f| f.contains("showed the password")), "{:?}", live.failure());
+    assert!(live.frame(after, std::time::Duration::from_secs(2)).await.is_none());
+    // The click itself paints nothing; any frame after it would show a
+    // character of the password.
+    assert_eq!(sent, 0, "{sent} frame(s) were sent while the page filled the field");
+    live.stop().await;
+    ctx.close().await;
+}
+
+/// Review round 2 N7 on Chrome: the 1-character prefix rule does not apply
+/// to what the operator types. He types the password's first letter into
+/// a name field; the live view stays up and the field keeps it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_live_view_lets_the_operator_type_a_first_letter() {
+    let r = rig().await;
+    let mut ctx = held_guard(&r, "typed").await;
+    let live = ctx.live_view(&item().password).await.expect("live view");
+    let frame = live.frame(0, std::time::Duration::from_secs(10)).await.expect("a frame");
+    let first = PASS[..1].to_string();
+    live.input(&[crate::broker::protocol::InputEvent::Text { text: first.clone() }]).await.expect("input");
+    let values = reported_after(&r, report_count(&r)).await;
+    assert_eq!(values, vec![first], "the typed letter was removed");
+    let _ = live.frame(frame.seq, std::time::Duration::from_secs(2)).await;
+    assert!(live.failure().is_none(), "{:?}", live.failure());
     live.stop().await;
     ctx.close().await;
 }

@@ -142,9 +142,14 @@ pub const LOCAL_STORAGE: &str = r#"/*nucleus:local_storage*/(() => {
 /// open ones found while walking and the closed ones passed in. A place
 /// "shows" the password when, compared without letter case:
 /// - an `input` or `textarea` value, or a field's `value` attribute, holds
-///   it or is a prefix of it of 4 or more characters (review L6: a
-///   `maxlength` field keeps a prefix); a textarea's default text holds
-///   it (`form.reset()` would put either back);
+///   it, or a text field's value is a prefix of it (review L6: a
+///   `maxlength` field keeps a prefix). The prefix counts from 1 character
+///   (review round 2 N7: a page that fills the field one character at a
+///   time would otherwise show the first 3), except for a value the
+///   operator typed (the last trusted `input` event left it), which counts
+///   from 4 characters so his own typing of a name does not end the view;
+///   a textarea's default text holds it (`form.reset()` would put either
+///   back);
 /// - any other attribute holds it;
 /// - the rendered text of the document, or the text of a shadow root,
 ///   holds it.
@@ -155,8 +160,14 @@ pub const LOCAL_STORAGE: &str = r#"/*nucleus:local_storage*/(() => {
 /// is emptied as well, the page is told through `input` and `change`
 /// events (a framework that keeps the value forgets it), and a monitor is
 /// installed: a mutation observer and `input`/`change`/`reset` listeners
-/// on every root, and a check before every rendered frame
-/// (`requestAnimationFrame`). Each later sighting is counted (and emptied
+/// on every root, a check at the start of every rendered frame
+/// (`requestAnimationFrame`), and a check after the page's own
+/// animation-frame callbacks and layout, before the paint (review round 2
+/// N4): a `ResizeObserver` created in each frame's animation-frame
+/// callback reports its first observation in that frame's resize step,
+/// which the browser runs after every animation-frame callback. A value a
+/// page writes in its own animation-frame callback and removes in the next
+/// task is found there and emptied before it is painted. Each later sighting is counted (and emptied
 /// where it can be). Returns what a second pass still finds: the page put
 /// a value back at once, or text shows it.
 ///
@@ -168,19 +179,29 @@ pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret,
   const K = "__nucleusLiveGuard";
   let g = globalThis[K];
   if (!g) {
-    g = globalThis[K] = { secret: "", sightings: 0, closed: [], watched: new WeakSet() };
+    g = globalThis[K] = { secret: "", sightings: 0, closed: [], watched: new WeakSet(), typed: new WeakMap() };
     const low = s => String(s).toLowerCase();
-    g.matches = (v, prefix) => {
+    // `min`: the shortest prefix of the password that counts (0: none).
+    g.matches = (v, min) => {
       if (typeof v !== "string" || v === "" || typeof g.secret !== "string" || g.secret === "") return false;
       const a = low(v), s = low(g.secret);
-      return a.includes(s) || (prefix && a.length >= 4 && s.startsWith(a));
+      return a.includes(s) || (min > 0 && a.length >= min && s.startsWith(a));
     };
+    const TEXT = ["text", "search", "email", "url", "tel", "password", "number"];
+    g.textual = el => el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && TEXT.includes(el.type));
+    // A text field's value: from 1 character, or 4 when the operator typed it.
+    g.fieldMin = el => (!g.textual(el) ? 0 : g.typed.get(el) === el.value ? 4 : 1);
     g.watch = root => {
       if (g.watched.has(root)) return;
       g.watched.add(root);
       new MutationObserver(() => g.sight()).observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
       for (const t of ["input", "change", "reset"]) {
-        root.addEventListener(t, () => { g.sight(); setTimeout(() => g.sight(), 0); }, true);
+        root.addEventListener(t, e => {
+          // Only the browser makes trusted events: the operator's input.
+          if (t === "input" && e.isTrusted && e.target && typeof e.target.value === "string") g.typed.set(e.target, e.target.value);
+          g.sight();
+          setTimeout(() => g.sight(), 0);
+        }, true);
       }
     };
     g.roots = () => {
@@ -206,7 +227,7 @@ pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret,
           const isInput = el instanceof HTMLInputElement, isArea = el instanceof HTMLTextAreaElement;
           if (isInput || isArea) {
             const v = el.value;
-            const hit = g.matches(v, true);
+            const hit = g.matches(v, g.fieldMin(el));
             if (v !== "" && (hit || (all && isInput && el.type === "password"))) {
               el.value = "";
               if (hit) cleared++;
@@ -214,16 +235,16 @@ pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret,
                 el.dispatchEvent(new Event("input", { bubbles: true }));
                 el.dispatchEvent(new Event("change", { bubbles: true }));
               }
-              if (g.matches(el.value, true)) left++;
+              if (g.matches(el.value, g.fieldMin(el))) left++;
             }
-            if (isArea && g.matches(el.defaultValue, true)) {
+            if (isArea && g.matches(el.defaultValue, 1)) {
               el.defaultValue = "";
               cleared++;
             }
           }
           for (const a of Array.from(el.attributes)) {
             const valueAttr = (isInput || isArea) && a.name === "value";
-            if (!g.matches(a.value, valueAttr)) continue;
+            if (!g.matches(a.value, valueAttr && g.textual(el) ? 1 : 0)) continue;
             if (valueAttr) {
               el.removeAttribute("value");
               cleared++;
@@ -239,7 +260,7 @@ pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret,
         } else {
           text = root.textContent;
         }
-        if (g.matches(text, false)) left++;
+        if (g.matches(text, 0)) left++;
       }
       } finally { g.busy = false; }
       return { cleared, left };
@@ -250,7 +271,16 @@ pub const CLEAR_PASSWORDS: &str = r#"/*nucleus:clear_passwords*/function(secret,
       const r = g.scan(false, false);
       g.sightings += r.cleared + r.left;
     };
-    const tick = () => { g.sight(); requestAnimationFrame(tick); };
+    const tick = () => {
+      g.sight();
+      // The pass after the page's animation-frame callbacks (review round 2
+      // N4): a new observer's first observation of the root element is
+      // delivered in this frame's resize step, before the paint.
+      if (g.ro) g.ro.disconnect();
+      g.ro = new ResizeObserver(() => g.sight());
+      g.ro.observe(document.documentElement);
+      requestAnimationFrame(tick);
+    };
     requestAnimationFrame(tick);
   }
   g.secret = secret;

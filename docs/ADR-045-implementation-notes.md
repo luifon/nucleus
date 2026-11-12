@@ -999,8 +999,15 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
     reached is an error and fails closed.
   - **What counts as shown** (compared without letter case): an `input` or
     `textarea` value, or a field's `value` attribute, that holds the
-    password or is a prefix of it of 4 or more characters (a `maxlength`
-    field keeps a prefix); a textarea's default text; any other attribute
+    password, or a text field's value that is a prefix of it (a
+    `maxlength` field keeps a prefix). A prefix counts from 1 character
+    (review round 2 N7: with 4, a page that fills the field one character
+    at a time showed the first 3 in frames, and the number of frames before
+    the stop told the length), except for a value the operator typed (the
+    last trusted `input` event, which only the browser makes, left it),
+    which counts from 4 characters so his own typing of a name that starts
+    like the password does not end the view; a textarea's default text;
+    any other attribute
     that holds it; the document's rendered text (`innerText`) or a shadow
     root's text. Field values and `value` attributes are emptied (the
     attribute too, so `form.reset()` brings back nothing); attributes and
@@ -1008,8 +1015,13 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
   - **Start.** Before the screencast, mode `start` also empties every
     non-empty password field and fires `input` and `change` so a framework
     forgets its copy, then installs a guard in each frame: a mutation
-    observer and `input`/`change`/`reset` listeners on every root, and a
-    pass before every rendered frame (`requestAnimationFrame`). A second
+    observer and `input`/`change`/`reset` listeners on every root, a pass
+    at the start of every rendered frame (`requestAnimationFrame`), and a
+    pass after the page's own animation-frame callbacks and layout, before
+    the paint (review round 2 N4). For the last one the guard creates a new
+    `ResizeObserver` of the root element in each frame's animation-frame
+    callback; the browser delivers its first observation in that frame's
+    resize step, which runs after every animation-frame callback. A second
     pass that still finds the password (a field the page fills again at
     once, or text) refuses the live view: the login answers
     `needs_operator` without a step and the page closes.
@@ -1019,8 +1031,11 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
     `check` in every frame (installing the guard in a new frame or
     document), and every 250 ms between frames (a guard that emptied a
     field before the paint produces no new frame). The frame was taken
-    before the check, so a page that showed the password when it was taken
-    still shows it or its guard counted it. Any count above 0, or a check
+    before the check; a page that showed the password in a field when it
+    was taken either still shows it, or the guard's pass before that paint
+    counted it, including a value written in the page's own animation-frame
+    callback and removed in the next task (the review's `r2-raf` page sent
+    806 frames with the password before this pass existed; now none). Any count above 0, or a check
     that fails twice, stops the live view: the kept frame is dropped, the
     screencast stops, no frame or input is accepted after it, and the step
     ends with `password_shown` (`LiveView::failure`, read by the step's
@@ -1038,10 +1053,20 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
     already received it for the fill. The value reaches the browser only
     in zeroed message bytes (`Cdp::send_secret` with `SECRET_SLOT`; the
     fill uses it too, review L5).
-  - **Not covered.** A value the page writes and removes again between two
-    passes without a DOM change (no mutation; a property write) can be in
-    one frame; a password drawn into a canvas or an image, or put into a
-    stylesheet's `content`, is not read.
+  - **Not covered.** A page that sets out to show the password can still
+    do so; the guard limits what an ordinary page shows. A field value
+    written after the guard's last pass before the paint is in that frame,
+    and the broker's check after the frame does not see it once removed:
+    a page does this with its own `ResizeObserver` created after the
+    guard's in the same frame, and it can repeat it in every frame, so the
+    password can be in every frame, not one. The same class: a password
+    drawn into a canvas or an image, put into a stylesheet's `content`
+    (a `<style>` element or CSSOM `insertRule`), or written in reverse
+    order with `unicode-bidi: bidi-override` (the DOM text does not hold
+    the password, the painted text does) is not read. A page that does
+    any of this already holds the password (the broker filled it), so it
+    can also send it anywhere; the live view is not a defense against such
+    a page.
   The Mac check of the first round found that the first version selected
   fields by `type="password"` only (`real_browser_live_view_empties_a_shown_password`).
 - **The step ends at once for frames and input** (review M4). Each step has
@@ -1412,9 +1437,11 @@ root's.
   longer applies.
 - The site's own page may keep the filled password in its script state and
   show it again after the broker emptied the field; the live view then
-  stops and the step ends (fix round H2). A page that writes the value and
-  removes it again between two guard passes without a DOM change is not
-  detected for that frame (see Part 7).
+  stops and the step ends (fix round H2). A value written in the page's own
+  animation-frame callback is found by the pass before the paint (review
+  round 2 N4); a page that writes after that pass, or draws the password
+  in a canvas, a stylesheet or reversed text, is not detected (see Part 7,
+  "Not covered").
 
 - The value verb no longer has the same-user residual of ADR-028 §2 and
   ADR-045 Consequences: no process of the workspace user can receive a
