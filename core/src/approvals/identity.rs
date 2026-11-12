@@ -121,7 +121,16 @@ impl ActionIdentity {
                 None => "submit a web form".to_string(),
             },
             ActionKind::GitPush if self.tool == ENGINEER_OUTPUT_TOOL => {
-                "publish an engineer's knowledge to its repository (a draft pull request)".to_string()
+                // Both values are code-derived (the registry's `owner/repo`
+                // and `gh repo view`), never model text (review N2).
+                let field = |k: &str| {
+                    self.input[k].as_str().map(|v| v.chars().filter(|c| !c.is_control()).take(100).collect::<String>())
+                };
+                format!(
+                    "publish an engineer's knowledge to {} ({}) as a draft pull request",
+                    field("repository").unwrap_or_else(|| "its repository".into()),
+                    field("visibility").map(|v| v.to_uppercase()).unwrap_or_else(|| "visibility unknown".into())
+                )
             }
             ActionKind::GitPush => "run git push".to_string(),
             ActionKind::Delete => "delete files outside its working folder".to_string(),
@@ -132,6 +141,17 @@ impl ActionIdentity {
 /// The `tool` of an engineer's repository output (ADR-042 §3.4): Nucleus
 /// code, not a session's tool call, asks the operator before it publishes.
 pub const ENGINEER_OUTPUT_TOOL: &str = "nucleus-engineer-output";
+
+/// Whether a request with `tool` may be allowed only where the operator
+/// sees the repository, its visibility and the full diff: the dashboard's
+/// approvals page or the terminal (review N2). A WhatsApp or chat answer
+/// can deny it, never allow it.
+pub fn allow_needs_dashboard(tool: &str) -> bool {
+    tool == ENGINEER_OUTPUT_TOOL
+}
+
+/// Where such a request may be allowed (`Decision::via`).
+pub const DASHBOARD_ONLY_VIAS: &[&str] = &["dashboard", "terminal"];
 
 /// The action hash (ADR-040 §2).
 pub fn action_hash(id: &ActionIdentity) -> String {

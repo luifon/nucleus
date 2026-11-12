@@ -50,7 +50,9 @@ pub fn notice_text(cfg: &ApprovalsConfig, public_url: Option<&str>, r: &Request)
     match r.route() {
         super::Route::Background => {
             let m = cfg.background_expiry_minutes.to_string();
-            fill(&cfg.texts.notice_background, &[("n", &n), ("agent", &r.agent), ("what", &r.what), ("minutes", &m), ("link", &link)])
+            let template =
+                if super::identity::allow_needs_dashboard(&r.tool) { &cfg.texts.notice_dashboard_only } else { &cfg.texts.notice_background };
+            fill(template, &[("n", &n), ("agent", &r.agent), ("what", &r.what), ("minutes", &m), ("link", &link)])
         }
         super::Route::Chat => {
             let m = cfg.chat_whatsapp_after_minutes.to_string();

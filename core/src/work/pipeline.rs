@@ -1605,7 +1605,13 @@ async fn approval_pending(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::Appr
     pool.close().await;
     Ok(rows
         .into_iter()
-        .map(|r| decide::ApprovalPending { request: r.id, agent: r.agent, what: r.what, action_hash: r.action_hash })
+        .map(|r| decide::ApprovalPending {
+            request: r.id,
+            dashboard_only: crate::approvals::identity::allow_needs_dashboard(&r.tool),
+            agent: r.agent,
+            what: r.what,
+            action_hash: r.action_hash,
+        })
         .collect())
 }
 
@@ -1653,6 +1659,16 @@ async fn approval_decided(
         store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} is not open"))).await?;
         return Ok(Outcome::Refused { answer: body });
     };
+    // A publication is allowed only where its diff is shown (review N2):
+    // a WhatsApp "allow" is refused with the dashboard link, before any
+    // confirmation question.
+    if allow && a.dashboard_only {
+        let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+        let body = fill(&a_texts.dashboard_only, &[("n", &request.to_string()), ("link", &link)]);
+        answer(ctx, origin, &body, msg_ref, false).await?;
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} can be allowed only on the dashboard"))).await?;
+        return Ok(Outcome::Refused { answer: body });
+    }
     // Named only when the number cannot also be an item's (review M4); and
     // "several wait" counts the items and the requests together, so a bare
     // "approve" meant for a plan is never run as an approval unconfirmed.
@@ -1729,6 +1745,13 @@ async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, has
                 tracing::warn!(request, err = %format!("{e:#}"), "approvals: typing the decision now failed; the tick retries");
             }
             Outcome::Approval { request, allow, answer: body }
+        }
+        Err(ast::NotDecided::DashboardOnly) => {
+            let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+            let body = fill(&t.dashboard_only, &[("n", &n), ("link", &link)]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&ast::NotDecided::DashboardOnly.to_string())).await?;
+            Outcome::Refused { answer: body }
         }
         Err(why) => {
             let body = fill(&t.not_open, &[("n", &n)]);
@@ -2511,9 +2534,14 @@ pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Resu
     crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
 }
 
-/// The engineer of the item's repository.
-fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
-    let profiles = agent_profiles(ctx).context("loading the agent profiles (ADR-042)")?;
+/// The engineer of the item's repository, from the registry bytes whose
+/// hash was checked (review L5), like every other path the registry
+/// decides.
+async fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let profiles = trusted_agent_profiles(ctx, &pool).await;
+    pool.close().await;
+    let profiles = profiles.context("loading the agent profiles (ADR-042)")?;
     Ok(crate::agents::profiles::engineer_for_repo(&profiles, &item.repo).cloned())
 }
 
@@ -2525,7 +2553,7 @@ fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profile
 /// another repository) fails the step: knowledge that code cannot vouch
 /// for never reaches a worker.
 async fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
-    let Some(p) = item_engineer(ctx, item)? else { return Ok(None) };
+    let Some(p) = item_engineer(ctx, item).await? else { return Ok(None) };
     let pool = crate::skill_learner::open(&ctx.ws).await?;
     let k = crate::agents::trust::trusted_knowledge(&ctx.ws, Some(&pool), &p).await;
     pool.close().await;
@@ -2549,7 +2577,7 @@ async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
     if store::meta(&ctx.db, &key).await?.is_some() {
         return Ok(());
     }
-    let Some(profile) = item_engineer(ctx, item)? else {
+    let Some(profile) = item_engineer(ctx, item).await? else {
         store::set_meta(&ctx.db, &key, "no-engineer").await?;
         return Ok(());
     };

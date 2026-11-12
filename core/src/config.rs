@@ -2063,6 +2063,12 @@ pub struct ApprovalTexts {
     pub chat_block_header: String,
     /// The chat session's instruction for approval answers (`{handled}`).
     pub chat_block_instruction: String,
+    /// A new request that only the dashboard or the terminal may allow (an
+    /// engineer's publication, ADR-042 §3.4): `{n}`, `{agent}`, `{what}`,
+    /// `{minutes}`, `{link}`.
+    pub notice_dashboard_only: String,
+    /// The answer to a WhatsApp "allow" of such a request (`{n}`, `{link}`).
+    pub dashboard_only: String,
 }
 
 impl Default for ApprovalTexts {
@@ -2094,6 +2100,14 @@ impl Default for ApprovalTexts {
                                      (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
                                      run `./target/release/nucleus work interpret-latest` and follow its output. \
                                      When it says the message was handled, end your turn with exactly: {handled}"
+                .into(),
+            notice_dashboard_only: "🔐 Approval #{n}: {agent} wants to {what}. Allow it on the dashboard, where the \
+                                    repository, its visibility and the full diff are shown, within {minutes} minutes \
+                                    (\"deny #{n}\" works here too). {link}"
+                .into(),
+            dashboard_only: "Request #{n} publishes to a repository, so it can be allowed only on the dashboard (or in \
+                             the terminal), where the repository, its visibility and the full diff are shown; nothing \
+                             was done. {link}"
                 .into(),
         }
     }

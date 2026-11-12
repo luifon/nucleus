@@ -326,13 +326,13 @@ Design choices made by these fixes; each one fails closed.
   from the reviewed part too.
 - **Skills and hooks (part B).** See §3.4 of the ADR. Hook templates are
   code (`repo_output::HookTemplate`); knowledge picks one and gives a
-  `command:` that `check_hook_command` accepts (a program from
-  `HOOK_PROGRAMS`, at most 8 words of `[A-Za-z0-9._:=@+-/]`, no absolute
-  path, no `..`, no `-c`/`-e`/`exec`-style word). The script single-quotes
+  `command:` that `check_hook_command` accepts (third round: one of the
+  closed `HOOK_FORMS`). The script single-quotes
   the words. The project `.claude/settings.json` is changed only when it is
   already in the form Nucleus writes (pretty JSON as serde prints it);
   otherwise the output blocks rather than reformatting the owner's file.
-  Only entries whose command runs `.claude/hooks/nucleus-*` are Nucleus's.
+  Only entries whose command is exactly one Nucleus writes are Nucleus's
+  (third round).
   Hooks are not written by `local` output.
 - **Lows.** L1: a `nucleus-*` rule, skill or hook in the base is removed
   only when it carries this engineer's managed comment. L2: knowledge with a
@@ -346,6 +346,91 @@ Design choices made by these fixes; each one fails closed.
   are deleted. A removal in `git::commit_files` now goes through
   `update-index --index-info` (the old `--force-remove` needs a working
   tree and failed on the bare mirror).
+
+## Review fixes, third round (2026-11-11)
+
+Design choices made by these fixes; each one fails closed.
+
+- **Quotes and claims (M3, N1).** `evidence::quotes_support` keeps
+  negations, modals and order words (`not`, `never`, `always`, `must`,
+  `only`, `before`, `after`, `first`, `then`, `unless`, …; any `n't` is
+  `not`) as polarity words. Every sentence of an edit's new text must be
+  stated by one sentence of one quote: the longest common subsequence of
+  the words, every polarity word of either side inside that match (a
+  dropped, added or moved negation or order word refuses it), every
+  identifier, path or number inside it, at most one meaning word in five
+  reworded. A leading "no," / "yes," / "ok," of the quote is an answer to
+  the agent and is not part of the sentence. `evidence::edit_supported`
+  also requires the words an edit's `old` text loses to be named in the
+  quotes. The check is lexical: it cannot tell what the operator meant, so
+  every session-review suggestion (origin `learner`) carries the note
+  `SUPPORT_NOT_CHECKED` with each claim next to the quotes, and
+  `auto_edit::try_knowledge` leaves it pending before any review
+  ("support not checked"). Suggestions a session files with
+  `nucleus agents knowledge suggest` (origin `session`) and skill patches
+  keep their earlier automatic path (code resolves the quotes, a second
+  reviewer reads them); they were not part of this finding.
+- **Where a publication is allowed (N2).** `approvals::identity::
+  allow_needs_dashboard` marks the engineer-output tool; `store::decide`
+  refuses an `allow` for it unless `via` is `dashboard` or `terminal`
+  (`NotDecided::DashboardOnly`), in the same transaction as every other
+  check. A deny works from anywhere. The WhatsApp notice uses
+  `[approvals.texts] notice_dashboard_only`, and the interpreter path
+  answers an "allow" with `dashboard_only` (the request number and the
+  dashboard link) before any confirmation question. `what()` names the
+  repository and the visibility, both code-derived. The approvals page
+  shows the notes as preformatted text, one note per line, so the diff
+  keeps its line breaks and indentation.
+- **Hook scripts (N3).** `git::file_mode` gives `100755` to a path
+  `.claude/hooks/nucleus-*.sh` (one level, nothing else) and `100644` to
+  every other file; the mode is decided from the path by code, never
+  passed by a caller. A test runs the committed script as Claude Code
+  does: a failing check before `git commit` exits 2.
+- **Hook commands (N4).** `repo_output::HOOK_FORMS` is a closed list of
+  `(program, subcommand, exact flags, operand kind)`: `cargo
+  test|check|clippy|build|fmt`, `npm|pnpm test`, `npm|pnpm|yarn run
+  <script>`, `yarn test`, `go test|vet|build ./…`, `pytest`, `make
+  <target>`, `just <recipe>`, `ruff check|format`, `./gradlew <task>`,
+  `./mvnw <phase>`. Operands are plain words (no `=`, no `:` except a
+  script name, no leading `-`); a flag must be on the form's list; `--` is
+  allowed only for cargo, followed by listed words. No word may hold a
+  URL, start with `+`, be absolute, contain `..` or `~`, or use `@`.
+  Anything else is refused, including `npm x/exec/install`, `dlx`, `bun`,
+  `deno`, `uv`, `go run`, `cargo install`, `make -f/-C/VAR=`, `pytest
+  -p/-c`, `mvn group:artifact:goal`.
+- **Settings ownership (L-a).** An entry is Nucleus's only when its
+  command is exactly one Nucleus writes for this engineer
+  (`repo_output::owned_commands`: the engineer's script of every
+  template, plus the first version's engineer-less path when that base
+  script carries the engineer's marker). A group or event list is removed
+  only when that removal emptied it; an owner's empty group stays.
+- **Files Nucleus did not write (L-b).** Before the commit, every file
+  `draft-pr` writes at a Nucleus path (rule, skill, hook script) is read
+  from the base; one without this engineer's managed comment blocks the
+  output and is named. A CLAUDE.md block whose comment names another
+  engineer blocks too. Hook scripts carry the engineer's name
+  (`nucleus-<engineer>-<template>.sh`); the old engineer-less script is
+  removed when it carries the engineer's marker. Rule and skill slugs stay
+  without the name (a clash with another engineer blocks rather than
+  overwrites), and the block markers stay as they are (a second
+  engineer's block is refused, not added).
+- **A push that fails after a grant (L-c).** The state becomes
+  `push-failed` with the request number and the error; the next run makes
+  a new request for the same change (the grant was used and is never
+  reused).
+- **Skill bodies (L-d).** A `Procedure:` body containing "!`" (Claude
+  Code's shell preprocessing in skills and commands) is refused. The
+  approval request lists which files are skills and which are hook
+  scripts.
+- **Stage-task engineer (L5).** `item_engineer` builds the profiles from
+  the checked registry bytes (`trusted_agent_profiles`).
+- **Left.** The dashboard's knowledge accept does not print the "will be
+  proposed in <repo>" line (M4 residual): it needs an API type change,
+  and every publication is now an approval shown on the dashboard with
+  the repository, visibility and diff. `start_profile_task`'s reading of
+  `WHATSAPP_ALLOWED_DM_JIDS` and the operator LIDs has no test of its own
+  (the caller is detected from the process tree; the predicate is
+  tested).
 
 ## Not done
 

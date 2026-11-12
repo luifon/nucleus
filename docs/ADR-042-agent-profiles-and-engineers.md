@@ -162,8 +162,10 @@ Each engineer has a per-repository output setting with three values:
   modes` sub-sections, Rule 11, or the output is blocked); a section whose
   heading is `Hook: <template>` enables one of a fixed set of code-owned
   hook templates with values code checks (today `check-before-commit` with
-  a `command:` line: one build or test runner from a fixed list, at most 8
-  plain words); every other section goes into one managed block of
+  a `command:` line that must be one of a closed list of exact forms that
+  run only the repository's own code, such as `cargo test`, `npm run
+  <script>` or `make <target>`; the script is committed executable and
+  named after the engineer); every other section goes into one managed block of
   CLAUDE.md (between `nucleus-engineer:begin` and `:end` markers; the rest
   of the file is kept), at most `[agents] claude_md_max_chars`. A model
   never writes shell text into a hook. Tests and lints are not generated.
@@ -174,11 +176,14 @@ Each engineer has a per-repository output setting with three values:
 - Only accepted knowledge is written (its trusted hash), with the profiles
   built from the registry bytes whose recorded hash was checked. Nothing
   reaches a repository without the operator: every `draft-pr` publication
-  is an ADR-040 approval request (background route: WhatsApp DM and
-  dashboard) that shows the repository and its visibility, the branch, the
+  is an ADR-040 approval request that shows the repository and its
+  visibility, the branch, the
   base commit, the exact files and the whole diff (code-built; the
-  knowledge text appears only inside the diff, in a data fence). The
-  operator approves that exact change once; knowledge an automatic edit
+  knowledge text appears only inside the diff, in a data fence). It can be
+  allowed only on the dashboard's approvals page or in the terminal, where
+  all of that is shown; WhatsApp gets a notice naming the repository and
+  its visibility, and an "allow" there is refused with the dashboard link.
+  The operator approves that exact change once; knowledge an automatic edit
   wrote (§6) is never published on its own, and a public repository needs
   the approval every time. Knowledge has its sources recorded at accept;
   content recorded for another repository is never published. The change
@@ -247,7 +252,11 @@ An engineer learns from two sources:
    engineer's repository (§3.2); sessions Nucleus started are skipped. The
    review sees the operator's typed turns, the assistant's text and tool
    names, never tool results; a change is filed only when every operator
-   quote it rests on is found in his typed turns. The same review records
+   quote it rests on is found in his typed turns and the change repeats
+   the quoted sentence's words, negations and order. Code cannot check
+   that the operator meant the change, so these suggestions are marked
+   "support not checked", show each claim next to its quotes, and always
+   wait for the operator (never automatic mode, §6). The same review records
    the operator's corrections of the agent (§8). Area agents learn the same
    way from the operator's sessions in the area's folder.
 

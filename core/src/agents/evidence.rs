@@ -231,41 +231,182 @@ pub fn automated_transcript(transcript: &str) -> Option<String> {
     None
 }
 
-/// Words a support check ignores: they carry no claim.
+/// Words a support check ignores: they carry no claim. Negations, modals
+/// and order words are not here (review N1): they decide what a sentence
+/// says, so they are [`POLARITY_WORDS`] and must match exactly.
 const FUNCTION_WORDS: &[&str] = &[
-    "the", "and", "for", "that", "this", "with", "from", "into", "are", "was", "were", "has", "have", "had", "not", "but",
-    "you", "your", "its", "our", "out", "all", "any", "can", "will", "would", "should", "must", "use", "used", "when",
-    "then", "than", "also", "only", "each", "every", "here", "there", "they", "them", "which", "what", "who", "how", "why",
-    "about", "before", "after", "always", "never", "is", "be", "to", "of", "in", "on", "a", "an", "it", "as", "at", "by",
-    "or", "if", "do", "does", "no", "yes", "so", "we", "he", "she", "his", "her",
+    "the", "and", "for", "that", "this", "with", "from", "into", "are", "was", "were", "has", "have", "had", "but", "you",
+    "your", "its", "our", "out", "all", "any", "can", "will", "would", "use", "used", "when", "also", "each", "here",
+    "there", "they", "them", "which", "what", "who", "how", "why", "about", "is", "be", "to", "of", "in", "on", "a", "an",
+    "it", "as", "at", "by", "or", "if", "do", "does", "did", "yes", "so", "we", "he", "she", "his", "her", "please",
 ];
 
-fn claim_words(text: &str) -> Vec<String> {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/'))
-        .map(|w| w.trim_matches(|c: char| c == '.' || c == '-' || c == '/').to_lowercase())
-        .filter(|w| w.chars().count() >= 3 && !FUNCTION_WORDS.contains(&w.as_str()))
+/// Words that turn, limit or order a claim. A claim and the quoted
+/// sentence it rests on must carry the same ones, in the same order.
+const POLARITY_WORDS: &[&str] = &[
+    "not", "no", "never", "none", "nor", "nothing", "nobody", "neither", "without", "cannot", "avoid", "stop", "always",
+    "must", "should", "only", "every", "before", "after", "first", "then", "last", "unless", "except", "instead", "until",
+    "but", "than", "more", "less", "fewer", "later", "earlier",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Word {
+    /// Carries the claim's content; up to one in five may be reworded.
+    Content(String),
+    /// An identifier, path or number: never reworded.
+    Hard(String),
+    /// A negation, modal or order word: never dropped, added or moved.
+    Polarity(String),
+}
+
+impl Word {
+    fn text(&self) -> &str {
+        match self {
+            Word::Content(s) | Word::Hard(s) | Word::Polarity(s) => s,
+        }
+    }
+}
+
+fn words_of(text: &str) -> Vec<Word> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/' || c == '\'' || c == '’'))
+        .filter_map(|w| {
+            let w = w.trim_matches(|c: char| c == '.' || c == '-' || c == '/' || c == '\'' || c == '’').to_lowercase().replace('’', "'");
+            if w.is_empty() {
+                return None;
+            }
+            // `don't`, `isn't`, `cannot`, `can't`: a negation.
+            if w.ends_with("n't") || w == "cannot" {
+                return Some(Word::Polarity("not".into()));
+            }
+            if POLARITY_WORDS.contains(&w.as_str()) {
+                return Some(Word::Polarity(w));
+            }
+            if w.chars().count() < 3 || FUNCTION_WORDS.contains(&w.as_str()) {
+                return None;
+            }
+            if w.chars().any(|c| c.is_ascii_digit() || c == '/' || c == '_' || c == '.') {
+                Some(Word::Hard(w))
+            } else {
+                Some(Word::Content(w))
+            }
+        })
         .collect()
 }
 
-/// Whether the operator's `quotes` contain the claim of `new_text` (review
-/// M3): every word of the claim that carries meaning (identifiers, paths,
-/// numbers and words of three or more letters, function words aside) must
-/// occur in the quotes, up to one word in five for rewording. A change the
-/// quotes do not state is refused, whatever the quote itself is.
-pub fn quotes_support(quotes: &[String], new_text: &str) -> bool {
-    let said: std::collections::HashSet<String> = quotes.iter().flat_map(|q| claim_words(q)).collect();
-    let claim = claim_words(new_text);
-    if claim.is_empty() || said.is_empty() {
-        return false;
+/// The sentences of `text`, each as its words. A leading `no,` / `yes,` /
+/// `ok,` is an answer to the agent, not part of the sentence after it.
+fn sentences(text: &str) -> Vec<Vec<Word>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let end = matches!(c, '!' | '?' | ';' | '\n') || (c == '.' && chars.get(i + 1).is_none_or(|n| n.is_whitespace()));
+        if end {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
     }
-    let missing = claim.iter().filter(|w| !said.contains(*w)).count();
-    // Code, paths and numbers are never reworded.
-    let hard_missing = claim
-        .iter()
-        .filter(|w| !said.contains(*w))
-        .any(|w| w.chars().any(|c| c.is_ascii_digit() || c == '/' || c == '_' || c == '.'));
-    !hard_missing && missing * 5 <= claim.len()
+    out.push(cur);
+    out.iter()
+        .map(|s| {
+            let t = s.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '*' || c == '>' || c == '#');
+            let lower = t.to_lowercase();
+            let t = ["no,", "nope,", "yes,", "ok,", "okay,", "right,"]
+                .iter()
+                .find(|p| lower.starts_with(*p))
+                .map_or(t, |p| &t[p.len()..]);
+            words_of(t)
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
 }
+
+/// Whether one quoted sentence states `claim` (one sentence of an edit):
+/// the claim's words appear in the sentence in the same order (a longest
+/// common subsequence), every polarity word of either side is part of that
+/// match, every identifier is, and at most one content word in five is
+/// reworded.
+fn sentence_states(said: &[Word], claim: &[Word]) -> bool {
+    let (n, m) = (claim.len(), said.len());
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if claim[i] == said[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    // Walk one longest match, preferring to match polarity and hard words.
+    let (mut i, mut j) = (0, 0);
+    let mut claim_hit = vec![false; n];
+    let mut said_hit = vec![false; m];
+    while i < n && j < m {
+        if claim[i] == said[j] && lcs[i][j] == lcs[i + 1][j + 1] + 1 {
+            claim_hit[i] = true;
+            said_hit[j] = true;
+            i += 1;
+            j += 1;
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let polarity_ok = claim.iter().zip(&claim_hit).all(|(w, h)| *h || !matches!(w, Word::Polarity(_)))
+        && said.iter().zip(&said_hit).all(|(w, h)| *h || !matches!(w, Word::Polarity(_)));
+    let hard_ok = claim.iter().zip(&claim_hit).all(|(w, h)| *h || !matches!(w, Word::Hard(_)));
+    let content = claim.iter().filter(|w| matches!(w, Word::Content(_))).count();
+    let missing = claim.iter().zip(&claim_hit).filter(|(w, h)| !**h && matches!(w, Word::Content(_))).count();
+    polarity_ok && hard_ok && missing * 5 <= content && claim_hit.iter().any(|h| *h)
+}
+
+/// Whether the operator's `quotes` state the claim of `new_text` (review M3,
+/// N1): every sentence of the text must be stated by one sentence of one
+/// quote ([`sentence_states`]): same negations, modals and order words, the
+/// same identifiers, paths and numbers, the meaning words in the same order
+/// with at most one in five reworded. A lexical check: it refuses a claim
+/// that drops, adds or moves a negation or an order word, and a claim the
+/// quotes do not name; it cannot tell that a sentence is meant (the
+/// suggestion says so, see [`SUPPORT_NOT_CHECKED`]).
+pub fn quotes_support(quotes: &[String], new_text: &str) -> bool {
+    let said: Vec<Vec<Word>> = quotes.iter().flat_map(|q| sentences(q)).collect();
+    let claims = sentences(new_text);
+    !claims.is_empty() && !said.is_empty() && claims.iter().all(|c| said.iter().any(|s| sentence_states(s, c)))
+}
+
+/// Whether the quotes support an edit as a whole: what it adds
+/// ([`quotes_support`]) and what it removes. The words an edit's `old` text
+/// loses (its identifiers and meaning words that the new text does not
+/// keep) must be named in the quotes, so a short quoted `new` cannot carry
+/// the removal of a rule the operator never mentioned. `Err` says what is
+/// unsupported.
+pub fn edit_supported(quotes: &[String], old: Option<&str>, new_text: &str) -> std::result::Result<(), String> {
+    if !new_text.trim().is_empty() && !quotes_support(quotes, new_text) {
+        return Err(format!("the quotes do not state {:?}", new_text.chars().take(80).collect::<String>()));
+    }
+    let old = old.unwrap_or("");
+    if new_text.trim().is_empty() && old.trim().is_empty() {
+        return Err("the edit is empty".into());
+    }
+    let kept: std::collections::HashSet<String> = words_of(new_text).iter().map(|w| w.text().to_string()).collect();
+    let said: std::collections::HashSet<String> = quotes.iter().flat_map(|q| words_of(q)).map(|w| w.text().to_string()).collect();
+    let lost: Vec<Word> = words_of(old).into_iter().filter(|w| !matches!(w, Word::Polarity(_)) && !kept.contains(w.text())).collect();
+    let unnamed: Vec<&str> = lost.iter().filter(|w| !said.contains(w.text())).map(|w| w.text()).collect();
+    let hard = lost.iter().any(|w| matches!(w, Word::Hard(_)) && !said.contains(w.text()));
+    if hard || unnamed.len() * 5 > lost.len() {
+        return Err(format!("the quotes do not mention what the edit removes ({})", unnamed.iter().take(6).copied().collect::<Vec<_>>().join(", ")));
+    }
+    Ok(())
+}
+
+/// The note a suggestion from model-cited quotes carries (review M3): code
+/// checked that each quote is text the operator typed and that the change
+/// repeats its words, not that the operator meant the change.
+pub const SUPPORT_NOT_CHECKED: &str = "support not checked: code verified that each quote is text the operator typed in the \
+reviewed part and that each change repeats its words, negations and order; whether the operator meant the change is for \
+the operator to judge. Never applied in automatic mode.";
+
+/// The short form of [`SUPPORT_NOT_CHECKED`] for a pending reason.
+pub const SUPPORT_NOT_CHECKED_SHORT: &str = "support not checked";
 
 /// Verify `quotes` against the operator's typed turns of `transcript` (the
 /// text of the session `session_id`). Every quote must be found; at least
@@ -489,11 +630,46 @@ mod tests {
     #[test]
     fn a_quote_supports_only_the_claim_it_states() {
         let q = vec!["No, in this repository always run `make lint` before `make test`.".to_string()];
-        assert!(quotes_support(&q, "Run `make lint` before `make test`."));
+        assert!(quotes_support(&q, "Always run `make lint` before `make test`."));
+        assert!(quotes_support(&q, "In this repository, always run `make lint` before `make test`."));
         assert!(!quotes_support(&q, "Deploy to production on fridays with `make release`."));
         assert!(!quotes_support(&q, "Run `make lint` before `make test` in src/api/v2."), "a path the quote does not name");
         assert!(!quotes_support(&[], "Run `make lint`."));
         assert!(!quotes_support(&q, ""));
+    }
+
+    /// Review N1: an edit that inverts, weakens or reorders the operator's
+    /// sentence, or removes a rule he never mentioned, is refused.
+    #[test]
+    fn an_inverted_or_reordered_claim_is_not_supported() {
+        let q = vec!["always run `make lint` before `make test`".to_string()];
+        for claim in [
+            "Never run `make lint` before `make test`.",
+            "Do not run `make lint` before `make test`.",
+            "Don't run `make lint` before `make test`.",
+            "Run `make lint` after `make test`.",
+            "Run `make test` before `make lint`.",
+            "Always run `make test` before `make lint`.",
+            "Run `make lint` before `make test`.",
+        ] {
+            assert!(!quotes_support(&q, claim), "{claim}");
+        }
+        // A negation in the quote may not be dropped either.
+        let neg = vec!["never push straight to `main`".to_string()];
+        assert!(!quotes_support(&neg, "Push straight to `main`."));
+        assert!(quotes_support(&neg, "Never push straight to `main`."));
+        // Words spread over two quotes do not make one claim.
+        let split = vec!["always run the linter".to_string(), "the tests are in `make test`".to_string()];
+        assert!(!quotes_support(&split, "Always run the linter in `make test`."));
+        // Every sentence of a longer edit needs its own quoted sentence.
+        assert!(!quotes_support(&q, "Always run `make lint` before `make test`. Deploy on fridays."));
+        // What an edit removes must be named in the quotes.
+        assert!(edit_supported(&q, Some("Run `cargo fmt` before `make test`.\n"), "Always run `make lint` before `make test`.").is_err());
+        assert!(edit_supported(&q, Some("Never run `make lint` before `make test`."), "Always run `make lint` before `make test`.").is_ok());
+        let drop = vec!["we no longer install with `yarn`, so drop that rule".to_string()];
+        assert!(edit_supported(&drop, Some("Install with `yarn`.\n"), "").is_ok());
+        assert!(edit_supported(&drop, Some("Run `tools/release.sh` on fridays.\n"), "").is_err());
+        assert!(edit_supported(&q, None, "").is_err());
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ import {
   listApprovals,
   type ApprovalRequest,
 } from "@/lib/api";
-import { KIND_LABEL, identityView, isOpen, linkedRequest, timeLeft } from "@/lib/approvals";
+import { KIND_LABEL, identityView, isOpen, linkedRequest, notesText, timeLeft } from "@/lib/approvals";
 
 // "Ask me first" approvals (ADR-040). Reading needs nothing beyond the
 // tailnet (ADR-015); Allow and Deny need this browser's unlock, a fresh
@@ -168,7 +168,11 @@ function RequestDetail({ id, unlocked, onDecided }: { id: number; unlocked: bool
         {v.notes.length > 0 && (
           <>
             <dt className={muted}>notes</dt>
-            <dd>{v.notes.join("; ")}</dd>
+            <dd>
+              <pre className="max-h-[32rem] overflow-auto whitespace-pre-wrap break-all rounded bg-black/20 p-2 font-mono">
+                {notesText(v.notes)}
+              </pre>
+            </dd>
           </>
         )}
         <dt className={muted}>action hash</dt>

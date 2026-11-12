@@ -1297,6 +1297,16 @@ pub async fn list_dir(mirror: &Path, rev: &str, dir: &str) -> Result<Vec<String>
 /// directory of the mirror, with the configured identity and `spec`'s
 /// message. `None` when the result equals the base's tree. Nothing reads a
 /// working tree: the texts come from the caller.
+/// The mode `commit_files` gives `path`, decided by code from the path
+/// alone (review N3): a Nucleus hook script (`.claude/hooks/nucleus-*.sh`)
+/// is executable, so Claude Code can run it; every other file is not.
+pub fn file_mode(path: &str) -> &'static str {
+    let hook = path
+        .strip_prefix(".claude/hooks/nucleus-")
+        .is_some_and(|leaf| leaf.ends_with(".sh") && !leaf.contains('/'));
+    if hook { "100755" } else { "100644" }
+}
+
 pub async fn commit_files(mirror: &Path, base_sha: &str, files: &[(String, Option<String>)], spec: &CommitSpec) -> Result<Option<String>> {
     if !base_sha.chars().all(|c| c.is_ascii_hexdigit()) || base_sha.len() < 40 {
         bail!("{base_sha:?} is not a commit id");
@@ -1334,7 +1344,7 @@ pub async fn commit_files(mirror: &Path, base_sha: &str, files: &[(String, Optio
                 if !blob.ok {
                     bail!("git hash-object failed: {}", blob.stderr);
                 }
-                let info = format!("100644,{},{path}", blob.stdout.trim());
+                let info = format!("{},{},{path}", file_mode(path), blob.stdout.trim());
                 let up = mirror_git(mirror, &[], &["update-index", "--add", "--cacheinfo", &info], &env).await?;
                 if !up.ok {
                     bail!("git update-index failed: {}", up.stderr);

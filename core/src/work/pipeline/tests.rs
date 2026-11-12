@@ -3443,7 +3443,7 @@ fn approval_answers_are_confirmed_when_items_wait_or_numbers_clash() {
         waiting: true,
         discussion: false,
     };
-    let req = |n: i64| decide::ApprovalPending { request: n, agent: "tasks".into(), what: "run git push".into(), action_hash: "h".into() };
+    let req = |n: i64| decide::ApprovalPending { request: n, agent: "tasks".into(), what: "run git push".into(), action_hash: "h".into(), dashboard_only: false };
     // One request alone, named: runs at once.
     assert!(!approval_needs_confirmation("allow #9", 9, true, &[], &[req(9)]));
     // A bare "approve" while plan #4 also waits: the interpreter may have
@@ -3901,10 +3901,40 @@ async fn procedures_and_hooks_reach_the_draft_pr_and_foreign_nucleus_files_stay(
     let skill = ls.lines().find(|l| l.starts_with(".claude/skills/nucleus-release-a-new-version-")).expect("a skill");
     let text = remote_file(&f, "nucleus/engineer-widget", skill).unwrap();
     assert!(text.contains("description: \"Release a new version\"") && text.contains("# Failure modes"), "{text}");
-    let script = remote_file(&f, "nucleus/engineer-widget", ".claude/hooks/nucleus-check-before-commit.sh").unwrap();
+    let hook = ".claude/hooks/nucleus-widget-check-before-commit.sh";
+    let script = remote_file(&f, "nucleus/engineer-widget", hook).unwrap();
     assert!(script.contains("'make' 'check'"), "{script}");
     let settings = remote_file(&f, "nucleus/engineer-widget", ".claude/settings.json").unwrap();
-    assert!(settings.contains("PreToolUse") && settings.contains("nucleus-check-before-commit.sh"), "{settings}");
+    let v: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], format!("\"$CLAUDE_PROJECT_DIR\"/{hook}"), "{settings}");
+    // Review N3: the script is committed executable, and it runs as Claude
+    // Code runs it: a failing check blocks a commit (exit 2), a passing one
+    // and another command do not.
+    let ls = std::process::Command::new("git")
+        .args(["--git-dir", &f.remote.to_string_lossy(), "ls-tree", "nucleus/engineer-widget", hook])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ls.stdout).starts_with("100755 blob "), "{}", String::from_utf8_lossy(&ls.stdout));
+    let checkout = tempfile::tempdir().unwrap();
+    sh(checkout.path(), &format!("git clone -q --branch nucleus/engineer-widget {} c", f.remote.display()));
+    let project = checkout.path().join("c");
+    let run = |makefile: &str, input: &str| {
+        std::fs::write(project.join("Makefile"), makefile).unwrap();
+        let mut child = std::process::Command::new(project.join(hook))
+            .env("CLAUDE_PROJECT_DIR", &project)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the hook script is executable");
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait().unwrap().code()
+    };
+    let commit = r#"{"tool_name":"Bash","tool_input":{"command":"git commit -m x"}}"#;
+    assert_eq!(run("check:\n\tfalse\n", commit), Some(2), "a failing check blocks the commit");
+    assert_eq!(run("check:\n\ttrue\n", commit), Some(0));
+    assert_eq!(run("check:\n\tfalse\n", r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#), Some(0));
     assert_eq!(remote_file(&f, "nucleus/engineer-widget", ".claude/rules/nucleus-mine.md").as_deref(), Some("Mine.\n"));
     // The procedure and the hook go away with their sections; the owner's
     // file with the prefix stays.
@@ -3920,7 +3950,7 @@ async fn procedures_and_hooks_reach_the_draft_pr_and_foreign_nucleus_files_stay(
     let Outcome::AwaitingApproval(n2) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
     let id: crate::approvals::ActionIdentity = serde_json::from_str(&request(&f, n2).await.identity_json).unwrap();
     let notes = id.notes.join("\n");
-    assert!(notes.contains("- remove .claude/hooks/nucleus-check-before-commit.sh") && notes.contains("- remove .claude/settings.json"), "{notes}");
+    assert!(notes.contains("- remove .claude/hooks/nucleus-widget-check-before-commit.sh") && notes.contains("- remove .claude/settings.json"), "{notes}");
     assert!(!notes.contains("- remove .claude/rules/nucleus-mine.md"), "{notes}");
     grant(&f, n2).await;
     assert!(matches!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::Proposed { .. }));
@@ -3966,19 +3996,138 @@ async fn the_output_uses_the_registry_bytes_that_were_checked() {
     let e = crate::agents::profiles::engineer_for_repo(&trusted, "acme/widget").unwrap();
     assert_eq!(e.engineer.as_ref().unwrap().output, crate::agents::profiles::RepoOutput::DraftPr);
     // A registry changed after it was recorded (the engineer pointed at
-    // another repository) is refused before any profile is built from it.
+    // another repository): the tick's output step itself refuses it, so no
+    // request is made and nothing is pushed anywhere.
     std::fs::write(
         crate::agents::profiles::registry_path(ws),
         "[[engineer]]\nname = \"widget\"\ngithub = \"acme/public-other\"\noutput = \"draft-pr\"\n",
     )
     .unwrap();
-    assert!(crate::agents::trust::trusted_profiles(&pool, ws, &crate::agents::Registry::default(), &["acme/widget".into()]).await.is_err());
-    // The registry text the profiles are built from is the one whose hash
-    // matched: building from the checked text gives the recorded engineer,
-    // whatever the file says now.
-    let recorded = "[[engineer]]\nname = \"widget\"\ngithub = \"acme/widget\"\noutput = \"draft-pr\"\n";
-    let built = crate::agents::profiles::load_from_text(ws, &crate::agents::Registry::default(), &["acme/widget".into()], Some(recorded)).unwrap();
-    assert!(crate::agents::profiles::engineer_for_repo(&built, "acme/public-other").is_none());
+    let r = super::tick(&f.ctx, true).await.unwrap();
+    assert!(r.errors.iter().any(|e| e.contains("engineers' output") && e.contains("not the text Nucleus last wrote")), "{:?}", r.errors);
+    assert!(crate::agents::repo_output::state(&pool, "widget").await.unwrap().is_none(), "no output ran");
+    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
+    assert_eq!(f.gh.calls.lock().unwrap().iter().filter(|c| c.contains("repo view")).count(), 0);
+}
+
+/// Review L5: the stage task's engineer is built from the checked registry
+/// bytes; a changed registry fails the step instead of naming an engineer.
+#[tokio::test]
+async fn a_stage_task_takes_its_engineer_from_the_checked_registry() {
+    let f = fixture().await;
+    in_refinement(&f).await;
+    let (_pool, _) = engineer_with(&f, "off", "", KNOWLEDGE).await;
+    let item = item1(&f).await;
+    assert!(super::engineer_agent(&f.ctx, &item).await.unwrap().is_some());
+    std::fs::write(
+        crate::agents::profiles::registry_path(&f.ctx.ws),
+        "[[engineer]]\nname = \"widget\"\ngithub = \"acme/widget\"\noutput = \"off\"\n# changed\n",
+    )
+    .unwrap();
+    let err = super::engineer_agent(&f.ctx, &item).await.unwrap_err();
+    assert!(format!("{err:#}").contains("not the text Nucleus last wrote"), "{err:#}");
+}
+
+/// Review N2: a publication can be allowed only where the operator sees the
+/// repository, its visibility and the full diff. WhatsApp shows both in the
+/// notice and refuses an "allow" with the dashboard link.
+#[tokio::test]
+async fn an_engineer_publication_is_allowed_only_on_the_dashboard_or_the_terminal() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
+    f.gh.set("repo view", true, r#"{"visibility":"PUBLIC"}"#, "");
+    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
+    let r = request(&f, n).await;
+    assert!(r.what.contains("acme/widget") && r.what.contains("PUBLIC"), "{}", r.what);
+    let notice = crate::approvals::route::notice_text(&f.ctx.approvals, Some("https://nucleus.example.invalid"), &r);
+    assert!(notice.contains("acme/widget (PUBLIC)") && notice.contains("on the dashboard"), "{notice}");
+    assert!(notice.contains(&format!("https://nucleus.example.invalid/approvals?request={n}")), "{notice}");
+    assert!(!notice.contains(&format!("Answer \"allow #{n}\"")), "{notice}");
+    // The operator answers "allow" in the DM: refused with the link, the
+    // request still waits, nothing is pushed.
+    f.interp.answer(approval_reading(n, "allow"));
+    inbound_dm(&f, "w-eng-1", &format!("allow #{n}")).await;
+    tick(&f).await;
+    assert_eq!(approval_state(&f, n).await, "pending");
+    let out = outbound(&f).await;
+    assert!(out.iter().any(|(t, b)| t == "dm" && b.contains(&format!("Request #{n} publishes to a repository")) && b.contains("only on the dashboard")), "{out:?}");
+    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
+    // The store refuses it too, whatever path a WhatsApp or chat answer took.
+    let ap = crate::approvals::store::open(&f.ctx.ws).await.unwrap();
+    let ep = crate::approvals::epoch::current(&f.ctx.ws).unwrap();
+    for via in ["whatsapp", "chat", "dm"] {
+        let d = crate::approvals::store::Decision { allow: true, expected_hash: Some(&r.action_hash), via, cause: via, notify: false, chat_session: None };
+        let res = crate::approvals::store::decide(&ap, &ep.token, &f.ctx.approvals, n, &d).await.unwrap();
+        assert_eq!(res.unwrap_err(), crate::approvals::store::NotDecided::DashboardOnly, "{via}");
+    }
+    // The dashboard's answer (bound to the hash it showed) grants it.
+    let d = crate::approvals::store::Decision { allow: true, expected_hash: Some(&r.action_hash), via: "dashboard", cause: "dash-1", notify: false, chat_session: None };
+    assert_eq!(crate::approvals::store::decide(&ap, &ep.token, &f.ctx.approvals, n, &d).await.unwrap().unwrap().state, "granted");
+    ap.close().await;
+    assert!(matches!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap(), Outcome::Proposed { .. }));
+}
+
+/// The grant binds the tree: a base that moved after the request makes a
+/// new request; the old grant publishes nothing.
+#[tokio::test]
+async fn a_grant_for_one_base_never_publishes_another() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
+    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
+    let work = f.remote.parent().unwrap().to_path_buf();
+    sh(&work.join("seed"), "echo more > more.txt && git add . && git commit -qm more && git push -q origin HEAD:main");
+    grant(&f, n).await;
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
+    assert!(matches!(out, Outcome::AwaitingApproval(m) if m != n), "{out:?}");
+    assert_eq!(request(&f, n).await.state, "granted", "the old grant is not used");
+    assert!(remote_file(&f, "nucleus/engineer-widget", "CLAUDE.md").is_none());
+}
+
+/// Review L-c: a push that fails after the grant was used says so, and the
+/// next run asks for a new approval instead of blocking with "was used".
+#[tokio::test]
+async fn a_failed_push_after_a_grant_asks_again() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    let (pool, p) = engineer_with(&f, "draft-pr", "", KNOWLEDGE).await;
+    let Outcome::AwaitingApproval(n) = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap() else { panic!() };
+    grant(&f, n).await;
+    let hook = f.remote.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.is_err());
+    let st = crate::agents::repo_output::state(&pool, "widget").await.unwrap().unwrap();
+    assert_eq!(st.outcome, super::super::engineer_pr::PUSH_FAILED);
+    assert!(st.detail.as_deref().is_some_and(|d| d.contains(&format!("approval #{n}")) && d.contains("new approval")), "{:?}", st.detail);
+    std::fs::remove_file(&hook).unwrap();
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
+    assert!(matches!(out, Outcome::AwaitingApproval(m) if m != n), "{out:?}");
+}
+
+/// Review L-b: a file at a Nucleus path that this engineer did not write
+/// (the owner's, another engineer's) is never overwritten.
+#[tokio::test]
+async fn a_foreign_file_at_a_nucleus_path_blocks_the_output() {
+    use crate::agents::repo_output::Outcome;
+    let f = fixture().await;
+    let k = format!("{KNOWLEDGE}\n## Hook: check-before-commit\ncommand: make check\n");
+    let work = f.remote.parent().unwrap().to_path_buf();
+    sh(
+        &work.join("seed"),
+        "mkdir -p .claude/hooks && printf '#!/bin/sh\\necho mine\\n' > .claude/hooks/nucleus-widget-check-before-commit.sh && git add . && git commit -qm mine && git push -q origin HEAD:main",
+    );
+    let (pool, p) = engineer_with(&f, "draft-pr", "", &k).await;
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, false).await.unwrap();
+    assert!(matches!(&out, Outcome::Blocked(why) if why.contains(".claude/hooks/nucleus-widget-check-before-commit.sh") && why.contains("does not overwrite")), "{out:?}");
+    // Another engineer's CLAUDE.md block is not replaced either.
+    sh(&work.join("seed"), "git rm -q .claude/hooks/nucleus-widget-check-before-commit.sh && git commit -qm rm && git push -q origin HEAD:main");
+    let theirs = crate::agents::repo_output::block("gadget", "Their fact.");
+    std::fs::write(work.join("seed/CLAUDE.md"), format!("{theirs}\n")).unwrap();
+    sh(&work.join("seed"), "git add CLAUDE.md && git commit -qm theirs && git push -q origin HEAD:main");
+    let out = super::super::engineer_pr::propose(&f.ctx, &pool, &p, true).await.unwrap();
+    assert!(matches!(&out, Outcome::Blocked(why) if why.contains("another engineer")), "{out:?}");
 }
 
 #[tokio::test]
