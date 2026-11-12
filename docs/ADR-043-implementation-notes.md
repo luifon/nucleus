@@ -515,12 +515,12 @@ hash check), and `tools/tests/test-build.sh` (the Linux path with a fake
   restore gate; the pipeline test that a confirmation asked in an earlier
   epoch is neither shown, answered nor claimable without the invalidation
   step (H4); the existing work tests (205) with migration 13 (now 15).
-- The review's reproductions (`/tmp/review-043-repro.py`, protocol number
-  changed to 2) against the debug binary: A refused before the rename, C
+- The review's reproductions A to F (protocol number changed to 2) against
+  the debug binary: A refused before the rename, C
   rolled back with `a.db` moved aside, D refused at load, E reports the
   added-column write, F rolled back.
 
-Second review (`/tmp/review-043-r2.md`), one regression test per finding,
+Second review, one regression test per finding,
 from the review's reproduction where it had one. The fake service manager
 now keeps which jobs are loaded (a second stop finds nothing to unload, a
 start loads them), can fail a start, can crash inside a stop, and returns a
@@ -591,8 +591,7 @@ A–F still pass; B now keeps the write made with the unchanged schema.
   `tools/jobs.toml`, `{root}` the checkout), and **verification on the live
   system** (codesign, new inode, a vault read from a launchd job, a real
   `launchctl bootout`/`bootstrap` cycle, reboot during a window): not done,
-  by instruction. ADR-030's "Install" paragraph still describes the plain
-  `mv`.
+  by instruction.
 - **Review L3 / r2 L1 / r3 L1**: the source-text count is gone. Every store
   migrates through `migrate::migrate(pool, &SCHEMA)`; the `nucleus` binary
   installs `schemas::ALL` as the registry at start, and `migrate` refuses a
@@ -607,7 +606,7 @@ A–F still pass; B now keeps the write made with the unchanged schema.
   `r3_h1_install_over_a_real_previous_build` with `NUCLEUS_PREV_BIN` set.
   No older build is built by the test suite.
 
-Third review (`/tmp/review-043-r3.md`), one regression test per finding,
+Third review, one regression test per finding,
 from the review's reproduction where it had one.
 
 | Finding | Change | Test |

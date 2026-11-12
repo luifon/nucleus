@@ -489,7 +489,7 @@ yet):
 
 ## Not covered by the hook (layer-2 sandbox territory)
 
-The round-2 review (`/tmp/review-041-r2.md`) found these forms. Under the
+The round-2 review found these forms. Under the
 threat model of this round, the hook stops deletes caused by a mistaken or
 badly formed command and refuses what it cannot read; a session that
 constructs a bypass on purpose is the write sandbox's case (layer 2), which
