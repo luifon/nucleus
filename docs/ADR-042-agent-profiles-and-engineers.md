@@ -1,7 +1,11 @@
 # ADR-042 — Agent profiles, per-repo engineers, automatic edits and the agent track record
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12, not installed (the engineers'
+`SessionStart` hook is installed by the operator). Open: the reviewer's
+isolation (footnote 1) and the parts listed under "Not done" in
+[ADR-042-implementation-notes.md](ADR-042-implementation-notes.md), which
+also records the decisions of the review rounds.
 
 **Relates to:**
 - [[ADR-016]] — the agent registry. `agents.toml` stays the committed list
@@ -413,26 +417,29 @@ later.
 
 ## Open questions / footnotes
 
-1. **Reviewer setup.** The setup of the second reviewer (how Codex and the
-   fallback Claude session are started, what they can read, which tools
-   they have) is to be hardened later. The first version records the
-   decision to use a second review; it does not claim the reviewer is
-   isolated.
-2. The diff-size limit of §6.3 and the size limit of CLAUDE.md under
-   `draft-pr` (§3.4) are in `nucleus.toml`: `auto_max_diff_chars = 2000`
-   and `claude_md_max_chars = 8000` (the managed block Nucleus writes, not
-   the operator's own text around it).
-3. The file name and format of the private registry under `.nucleus/` are
-   not decided.
-4. How the engineer reaches a pipeline step's session is not decided: as
-   text in the brief outside the data fence (it would count against
-   `tasks::MAX_BRIEF_CHARS`) or as an appended system prompt.
-5. Which bot sessions the machine-wide `SessionStart` hook skips is decided
-   when the hook is built and tested in a bot session.
-6. Where the daily digest of automatic edits is delivered (a line in the
-   ADR-046 daily message, or its own message) is not decided.
-7. When the base commit tracks a `CLAUDE.local.md`, whether the import
-   keeps the base version or refuses the import is not decided.
+1. **Reviewer setup.** Open. Codex runs `codex exec` with its read-only
+   sandbox, in an empty folder, `--ephemeral` and `--ignore-rules`; it still
+   reads the operator's Codex configuration and login. The decision is to
+   use a second review; it does not claim the reviewer is isolated.
+2. Decided: the diff-size limit of §6.3 and the size limit of CLAUDE.md
+   under `draft-pr` (§3.4) are in `nucleus.toml`: `[agents]
+   auto_max_diff_chars = 2000` and `claude_md_max_chars = 8000` (the
+   managed block Nucleus writes, not the operator's own text around it).
+3. Decided: the private registry is `.nucleus/agents/registry.toml`
+   (`[[engineer]]` and `[[area]]` tables); each profile's files are in
+   `.nucleus/agents/<name>/`, and retired profiles move to
+   `.nucleus/agents/.archive/`.
+4. Decided: the engineer reaches a pipeline step as text appended to the
+   worker's system prompt (`tasks.agent_context`), inside a data fence, so
+   it does not count against `tasks::MAX_BRIEF_CHARS`.
+5. Decided: the `SessionStart` hook skips every session that has
+   `NUCLEUS_SESSION` set; every Nucleus spawn sets it.
+6. Decided: the daily digest of automatic edits is delivered through
+   ADR-046: each automatic edit of the last 24 hours is an `automatic edit`
+   item of the "what needs you" view and its daily message.
+   `nucleus agents auto digest` prints it on the terminal.
+7. Decided: a `CLAUDE.local.md` that the base commit tracks keeps its base
+   version; the item's commit neither changes nor deletes it.
 8. The first area and the two later areas are named in the private
    registry, not here.
 

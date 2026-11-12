@@ -1,6 +1,8 @@
 # ADR-039 — Daily encrypted backup to the homelab
 
-**Status:** Accepted (2026-11-03) — Implemented (2026-11-03)
+**Status:** Accepted (2026-11-03) — Implemented (2026-11-03). The off-site
+amendment (2026-11-11) and the backup on the homelab as control plane
+(ADR-047) are implemented (2026-11-12); not installed.
 
 **Builds on:**
 - [[ADR-016]] — the agent registry; the backup is a `maintenance` agent.
@@ -172,7 +174,21 @@ under that directory. `--path` takes the same syntax as `[backup] paths` and
 includes both the original and the staged path. Without the Mac, on the
 homelab: `restic -r <path> --password-file <root-only file> restore latest
 --target <dir>`; the SQLite copies are then under
-`<dir>/<staging dir>/sqlite/<original path>`.
+`<dir>/<staging dir>/work/sqlite/<original path>` (`<staging dir>/sqlite/`
+for the snapshots of the first day).
+
+### On the homelab (ADR-047)
+
+With the control plane on the homelab, the homelab runs the same job from a
+systemd timer (generated from `tools/jobs.toml`, job `backup`, both roles).
+`NUCLEUS_BACKUP_REPOSITORY` may then be an absolute local path on the HDD;
+the HDD guard runs the same `findmnt` probe locally. Linux has no login
+Keychain: `[backup] password_file` names a file only its owner can read,
+and restic gets `--password-file`. The Mac keeps a backup of what only it
+holds (its sessions, browser logins and configuration) to its own
+repository on the homelab over SFTP, with its own `snapshot_host`
+(`tools/deploy/nucleus.mac.toml.example`). Details in the implementation
+notes.
 
 ### Configuration split
 
@@ -180,7 +196,8 @@ homelab: `restic -r <path> --password-file <root-only file> restore latest
   identify one operator's setup). Unset: the scheduled job does nothing.
 - `nucleus.toml` `[backup]`: schedule, check schedule and subset, retention,
   paths, excludes, Keychain item names, staging directory, snapshot host
-  name, retry interval, SSH timeout, restic binary, alert switch.
+  name, retry interval, SSH timeout, restic binary, alert switch and alert
+  channels, the password file (Linux), the off-site status file.
 
 ## Consequences
 
@@ -213,13 +230,14 @@ homelab: `restic -r <path> --password-file <root-only file> restore latest
 
 ## Amendment: off-site copy (2026-11-11)
 
-**Status:** accepted (2026-11-11). Built; see
+**Status:** accepted (2026-11-11); implemented 2026-11-12, not installed
+(the operator sets it up on the homelab). See
 [ADR-039-implementation-notes.md](ADR-039-implementation-notes.md).
 
 **Relates to:** [[ADR-045]] (the storage key is kept in the secret store
 and reaches the job only through the broker's value verb), [[ADR-046]] (a
 failed or overdue off-site copy is listed in the "what needs you" view),
-[[ADR-047]] (stage 3 moves the control plane to the homelab).
+[[ADR-047]] (the control plane moves to the homelab).
 
 ### Context
 
@@ -227,8 +245,8 @@ A check on 2026-11-11 found that both restic repositories, the homelab's
 own and this one (712 MiB), are on the same HDD as the media library.
 Losing that disk loses both backups. The Consequences section above records
 that limit and leaves the off-site copy out of the original decision. The
-limit matters more once the control plane moves to the homelab (ADR-047,
-stage 3), because the homelab then holds the live data as well.
+limit matters more with the control plane on the homelab (ADR-047),
+because the homelab then holds the live data as well.
 
 A mirror of the backup disk was considered first. The operator will not add
 a second disk soon, so the off-site copy is the only second copy of the

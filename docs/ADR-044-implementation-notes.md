@@ -1,8 +1,8 @@
 # ADR-044 — Checked session output: implementation notes
 
 Date: 2026-11-11
-Status: built on branch `luifon/feat-checked-output`; ADR-044 is still a
-draft (proposed).
+Status: implemented 2026-11-12 (merged into the integration branch); not
+installed.
 
 These notes record how ADR-044 was built and every implementation detail
 the ADR left open (its footnotes 1–6). Where the ADR is explicit, the code

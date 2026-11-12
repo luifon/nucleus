@@ -3,8 +3,6 @@
 Layer 1, the delete guard hook: built, not installed (this part of the
 notes, up to "Layer 2 — the write sandbox"). Layer 2: built and tested,
 turned on nowhere (the section "Layer 2 — the write sandbox" at the end).
-These notes are merged into ADR-041 ("Implementation notes" and
-"Verification") when the ADR is accepted.
 
 The second revision follows an adversarial review of the first commit. The
 design rules it applies, and the findings each one answers, are in "Design
@@ -61,8 +59,8 @@ the rewrite request. `delete-guard check --cwd <dir> --session <id> --
 - The hook runs before every Bash call of every session, bots included; a
   compiled binary starts in a few milliseconds.
 - The installer copies the `delete-guard` binary of this crate next to the
-  wrapper. It does not depend on a Nucleus build or on a checkout, and a
-  machine without Nucleus (the homelab, ADR-041 §3) can use it.
+  wrapper. It does not depend on a Nucleus build or on a checkout, so a
+  machine without Nucleus can use it.
 - `nucleus delete-guard` runs the same library, for terminals where the
   `nucleus` binary is at hand. Neither logs: stdout is the hook's answer.
 
@@ -715,7 +713,7 @@ must be a folder below the home folder (`npm config set prefix
 writing its `bin` would let a sandboxed command replace programs that run
 unsandboxed later. With `npm_prefix` empty a global install is not part of
 the sandboxed workflow (it fails sandboxed and, in the trial, is retried
-after the permission prompt). The old key `npm_global` is gone.
+after the permission prompt).
 
 `denyWrite` for every profile holds each file whose change would undo a
 protection or make the operator's own unsandboxed programs run code later:
@@ -841,7 +839,7 @@ The doctor also checks, without changing anything:
 - `SpawnOptions` written as literals (examples, integration tests) have
   `sandbox: None` and pass no `--settings`.
 
-### Installer (stage 1)
+### Installer for the interactive sessions
 
 `tools/sandbox/install-sandbox-settings.sh [--settings FILE] [--workspace
 DIR] [--binary FILE] [--uninstall]`:
@@ -881,7 +879,8 @@ the second exchange moves to the temporary path; the installer reports the
 refusal and that content is not merged back. A symlinked settings file is
 followed and its target replaced.
 
-The steps of stage 1, none of them run:
+Turning the sandbox on for the interactive sessions (ADR-041 §3 step 1),
+run by the operator; none of these has run:
 
 1. Deploy this build and restart the Rust services and the WhatsApp bot, so
    every Nucleus session passes `{"sandbox":{"enabled":false}}`; check one
@@ -1318,7 +1317,7 @@ macOS reports real paths (`/private/var/…`); both forms are matched. Tool
 result text is not trusted: a command's output can imitate a violation line,
 so a proposal is accepted only by the operator.
 
-### Linux (the homelab, stage 3)
+### Linux (the homelab, ADR-041 §3 step 3)
 
 Requirements (documentation): `bubblewrap` and `socat` from the
 distribution's packages (`apt-get install bubblewrap socat`), unprivileged
@@ -1364,15 +1363,15 @@ Claude Code enforces them.
 
 1. The network side is not configured: with the sandbox on, a bot command
    that uses tmux (`nucleus session-send`), the docker socket, or a local
-   HTTP server may be refused. Stage 2 needs per-profile
+   HTTP server may be refused. Step 2 of §3 needs per-profile
    `network.allowUnixSockets` / `allowedDomains` decisions; `collect`
    reports these denials under "other".
 2. Whether a `denyWrite` path that does not exist when the session starts
    (`memory/approvals.db` before the first request) is still denied when it
    is created later, on macOS and on Linux.
 3. Tier-2 memory is under `~/.claude/projects/`, which Claude Code's own
-   protection of `~/.claude` may deny whatever `allowWrite` says; stage 1
-   shows it.
+   protection of `~/.claude` may deny whatever `allowWrite` says; step 1
+   of §3 shows it.
 4. The vault's `.obsidian/plugins` holds code Obsidian runs; it is writable
    with the vault. Not denied without an operator decision.
 5. The remote worker posture digest (ADR-047, `tasks::worker_posture`) does
@@ -1417,7 +1416,7 @@ Claude Code enforces them.
   and a real `<sandbox_violations>` block read by `collect`.
 - The installer and the `claude` function on the real files, an
   Orca-dispatched agent started through the function with the file
-  installed, and the stage-1 week.
+  installed, and the week of §3 step 1.
 - A bot session with the switch on (`nucleus-test-*`), per profile.
 - `nucleus sandbox doctor` and the tests on Linux (the homelab), including
   `renameat2(RENAME_EXCHANGE)`.

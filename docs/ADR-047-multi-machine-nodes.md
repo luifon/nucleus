@@ -1,11 +1,12 @@
 # ADR-047 — Multi-machine Nucleus: nodes, placement and vault sync
 
 Date: 2026-11-11
-Status: accepted; the end state is built (2026-11-11), not installed. The
-operator decided to deploy the final state directly, without a staged
-rollout: the control plane runs on the homelab, the Mac is a node, placement
-and vault sync are on. What is built is in [[ADR-047-implementation-notes]];
-the install order is §8.
+Status: accepted; implemented 2026-11-12 (code, templates, scripts and
+tests), not installed: the operator runs the install order of §8. The end
+state is deployed directly: the control plane runs on the homelab, the Mac
+is a node, placement and vault sync are on. Open: the review of unusual
+vault changes (§5, footnote 3). What is built is in
+[[ADR-047-implementation-notes]]; the runbook is `tools/deploy/README.md`.
 
 **Relates to:**
 - [[ADR-011]] — the tailnet perimeter. Nodes talk only over the tailnet. The
@@ -33,8 +34,8 @@ the install order is §8.
   only it holds.
 - [[ADR-026]] — the heartbeat covers the homelab: a system condition watcher
   reports a stopped homelab service.
-- [[ADR-041]] — the delete guard and sandbox roll out to the homelab as
-  their third step.
+- [[ADR-041]] — the delete guard is installed on the homelab as on every
+  machine; the sandbox is turned on there last (ADR-041 §3).
 - [[ADR-043]] — the restore gate's writers lock and early check also hold the fence of a machine the control
   plane moved out of (§8); the move starts a new authorization epoch.
 - [[ADR-045]] — each node has its own broker and operational account;
@@ -50,8 +51,8 @@ on the homelab, which has more RAM and CPU, without losing context. The Mac
 is where the operator watches work such as the job-application tasks, and
 running Nucleus, his larger projects and other heavy work on it limits what
 he can do there. Later there will be more machines and the load will be
-spread across them. The operator asked for a design for stage 4 from the
-start, so later stages do not need rework.
+spread across them. The design holds for more machines from the start, so
+adding one needs no rework.
 
 ## Decision
 
@@ -95,8 +96,8 @@ A task that states no requirement and no pin runs on the control plane; a
 task leaves it only when it opts in with a pin or a requirement of its own.
 Work bound to the control plane's databases, the vault or the Mac declares
 it (`needs:db`, `needs:vault`, `needs:mac`, a Mac-only app), and every task a
-chat session starts declares the databases and the vault (stage-2 review,
-2026-11-11).
+chat session starts declares the databases and the vault (review of the node
+daemon, 2026-11-11).
 
 ### 3. Per-machine pins
 
@@ -132,9 +133,9 @@ moving the control plane in stages (2026-11-11).
   homelab (it owns `news.db`); the widget's feed folder is synced to the
   Mac.
 
-Stage 1 (Orca build workers on the homelab, §6) and the node daemon (stage
-2) were done before this decision; more machines (stage 4) remain the
-target the design is built for.
+The homelab as a build-worker machine (§6) and the node daemon were built
+before this decision. More machines are what the design is built for: each
+one is a node with its own role and capabilities.
 
 ### 5. The vault on every node
 
@@ -172,8 +173,8 @@ Every machine that runs Nucleus has the Obsidian vault.
 
 ### 6. Worker machine requirements
 
-Stage 1 (done 2026-11-11) prepared the homelab as a worker machine for
-build workers. Every worker machine meets these requirements:
+The homelab was prepared as a worker machine for build workers on
+2026-11-11. Every worker machine meets these requirements:
 
 - **A dedicated worker user.** Non-root, no groups, no password, linger on
   (its user services run without a login).
@@ -222,7 +223,7 @@ new one is proven (the ADR-011 rule).
    and restore test; Caddy rendered and started on the homelab's tailnet
    address, checked with the hostname pinned to that address. The jobs are
    installed but the bots, the ticks and the dashboard are not enabled (a
-   reboot starts none of them) until the import. Gate: `tools/systemd/check.sh` passes, the
+   reboot starts none of them) until the move goes live there. Gate: `tools/systemd/check.sh` passes, the
    heartbeat's service watcher fires on a stopped test unit and stops firing
    when it is back, a restore from the homelab's own repository succeeds.
 2. **The move.** On the Mac, `nucleus deploy move export --stop` stops the
@@ -230,11 +231,19 @@ new one is proven (the ADR-011 rule).
    flight, copies the databases with the SQLite backup API and the WhatsApp
    login state into a bundle, and fences the Mac (a fence file that no
    rollback removes; the login state leaves the workspace). The bundle is
-   copied to the homelab over the tailnet; `nucleus deploy move import
-   --from <bundle> --move-id <id> --start` verifies it, takes it only if it
-   is the newest move, installs it, starts a new authorization epoch and
-   enables and starts the jobs there. Rollback before the homelab imported
-   it: `nucleus deploy move reopen` on the Mac. After it: the same move in
+   copied to the homelab over the tailnet. Three commands follow, each
+   typed in a terminal of its own machine: `nucleus deploy move import
+   --from <bundle> --move-id <id>` on the homelab verifies the bundle, takes
+   it only if it is the newest move, installs it in standby (still fenced)
+   and prints a receipt; `nucleus deploy move hand-over confirm --move-id
+   <id> --receipt <receipt>` on the Mac records the hand-over to that one
+   machine and signs a go-live code with a key made for this move, which
+   never leaves the Mac; `nucleus deploy move live --move-id <id> --start`
+   on the homelab verifies the code for its own machine id and installed
+   state, starts a new authorization epoch, lifts its fence and enables and
+   starts the jobs. Nothing secret travels between the machines. Rollback
+   before the confirm: `nucleus deploy move discard` on the homelab and
+   `nucleus deploy move reopen` on the Mac. After it: the same move in
    reverse.
 3. **The dashboard moves off the Mac.** The hostname's DNS record is pointed
    at the homelab's tailnet address (`tools/caddy/dns-point.sh`, dry run
@@ -347,8 +356,10 @@ new one is proven (the ADR-011 rule).
   state; the bundle has every outbound message once (pending ones still
   pending); the source refuses Nucleus commands and has no login state;
   the import refuses a damaged bundle and a target with its own state (or
-  sets it aside on request); the reverse move brings the target's newer
-  state back; `reopen` undoes an export.
+  sets it aside on request); only the target whose receipt the source
+  confirmed goes live, and a copied bundle, receipt or code makes no second
+  machine live; the reverse move brings the target's newer state back;
+  `reopen` undoes an export before the confirm.
 - **Homelab gate (§8 step 1):** the heartbeat's service watcher reports a
   stopped homelab service, and a restore test from the homelab's backups
   succeeds, before the control plane moves.

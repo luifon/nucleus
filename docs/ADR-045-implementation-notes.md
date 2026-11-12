@@ -308,8 +308,8 @@ its rows must be redacted in place.
 ## Part 2 — the broker
 
 Code: `core/src/broker/`, `core/src/cmd/broker.rs`,
-`core/src/operator_confirmation.rs`,
-`nucleus-dashboard/api/src/handlers/broker.rs`.
+`nucleus-dashboard/api/src/handlers/broker.rs` (the ADR-040 §6 gate is
+`nucleus-dashboard/api/src/handlers/operator_gate.rs`).
 
 ### Process
 
@@ -463,7 +463,7 @@ Part 4 implements this list (`ChromeBrowser`); it was the brief for it:
 - fill by frame id and node id, and read the frame's security origin in the
   same step as the fill.
 
-### Not built yet
+### Not built
 
 - The visible-window fallback for device-bound passkeys (§6): the broker's
   browser is always headless.
@@ -915,10 +915,9 @@ anything is sent:
    (`curl $NUCLEUS_PUBLIC_URL/broker/api/lock` arrives from the machine's
    own tailnet address), a missing or unreadable forwarded client. So the
    live view is used from the phone or another computer on the tailnet,
-   never from the machine that runs the sessions. The earlier loopback
-   ancestry check (`session_reason`, review M1, M2) is removed: a detached
-   process or any request through the proxy passed it, and on macOS an
-   empty `lsof` answer passed as "another user".
+   never from the machine that runs the sessions. No ancestry check of a
+   loopback caller is made (review M1, M2): a detached process or any
+   request through the proxy would pass one.
 2. **ADR-040 §6** (`OperatorGate`, 401/403 as for approvals).
 
 The unlock route also asks the broker's `status` first and refuses (403
@@ -1527,9 +1526,7 @@ root's.
   `unlock = true`, the master password is typed into that dashboard's page
   (served from a root-owned directory, hardened process), so that page is
   a second place where it can be captured, outside the workspace user's
-  reach. The earlier residual text ("it still needs the master password …
-  and the operator confirmation cookie") overstated the old design and no
-  longer applies.
+  reach.
 - The site's own page may keep the filled password in its script state and
   show it again after the broker emptied the field; the live view then
   stops and the step ends (fix round H2). A value written in the page's own
@@ -1540,7 +1537,7 @@ root's.
 
 - The value verb no longer has the same-user residual of ADR-028 §2 and
   ADR-045 Consequences: no process of the workspace user can receive a
-  value. ADR-045's text should say so when it is accepted. What remains is
+  value. What remains is
   root, the consumer user and the broker user, which are outside the threat
   model of a session.
 - The broker identifies the caller by the pid of the socket's peer

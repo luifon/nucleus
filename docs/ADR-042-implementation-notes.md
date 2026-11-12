@@ -2,9 +2,9 @@
 
 Date: 2026-11-11
 
-What the first build of [[ADR-042]] does, which open questions it decided,
-and what it does not do yet. Everything listed as not done fails closed:
-it writes nothing, or it refuses.
+What the build of [[ADR-042]] does, which open questions it decided, and
+what it does not do. Everything listed as not done fails closed: it writes
+nothing, or it refuses.
 
 ## Built
 
@@ -24,7 +24,8 @@ it writes nothing, or it refuses.
 | §3.6 operator sessions: `SessionStart` hook | `core/src/agents/session_hook.rs`, `tools/hooks/engineer-session-start.sh.example`, `nucleus engineers context --hook`, `nucleus engineers install-hook` |
 | §3.7 knowledge file, 12,000-character limit, first draft, size review | `core/src/skill_learner/knowledge.rs` (skill_learner.db v6), `core/src/agents/knowledge_review.rs`, `core/src/agents/refs.rs` |
 | §3.8.1 learning from pipeline results | `knowledge_review::worklog_review` |
-| §4 knowledge suggestions on the terminal and the dashboard | `nucleus agents knowledge …`, `/agents/api/knowledge*` |
+| §4 knowledge suggestions on the terminal and the dashboard | `nucleus agents knowledge …`, `/agents/api/knowledge*`; the dashboard's accept needs ADR-040's operator confirmation (`OperatorGate`: a TOTP code or a passkey; without one set up the accept is refused and the operator accepts from the terminal) |
+| ADR-046 items: knowledge suggestions, monthly reviews, automatic edits of the last 24 hours | `core/src/needs_you/` (`knowledge suggestion`, `agent review`, `automatic edit`) |
 | §6 automatic edits, second review, revert, digest | `core/src/skill_learner/auto.rs`, `auto_edit.rs` (skill_learner.db v7), `nucleus agents auto …`, `nucleus skills revert <id>` |
 | §6.2 evidence the reviewer reads, resolved by code | `core/src/agents/evidence.rs` |
 | recorded hashes of knowledge, registry and reviewer | `core/src/agents/trust.rs` (skill_learner.db `trusted_files`, v9), `nucleus agents trust …` |
@@ -438,19 +439,10 @@ Design choices made by these fixes; each one fails closed.
    `Procedure:` and `Hook:` sections; it never generates a test or a lint.
    One hook template exists (`check-before-commit`); a hook that needs other
    shell text is the operator's to write.
-2. **ADR-040 (done at integration, 2026-11-11).** The dashboard's accept
-   routes (skill and knowledge suggestions) check ADR-040's `OperatorGate`,
-   the same gate as the approvals page: a browser unlocked with a TOTP code
-   accepts; without the unlock (401) or without a confirmation method set
-   up (403) the accept is refused, and the operator accepts from the
-   terminal. The `Adr040NotBuilt` placeholder is removed.
-3. **ADR-046.** The review items (`track_record::items`) and the pending
-   knowledge suggestions (`knowledge::list`) are stored for the "what needs
-   you" view; the view does not exist yet. The agents page lists both.
-4. **Root commit of pipeline engineers.** An implicit pipeline engineer
+2. **Root commit of pipeline engineers.** An implicit pipeline engineer
    stores no root commit; a checkout without its GitHub remote does not
    find it. `nucleus engineers add owner/repo --checkout <dir>` stores it.
-5. **A write boundary for workers' shells.** Workers that run as a profile
+3. **A write boundary for workers' shells.** Workers that run as a profile
    are denied the file tools under `.nucleus/agents/`; a `code` worker's
    shell can still write any file the operator can. The readers' checks
    above (store rows, recorded hashes, the pinned reviewer, the committed
@@ -458,23 +450,23 @@ Design choices made by these fixes; each one fails closed.
    rewrites skill_learner.db is not stopped. A full block needs the ADR-041
    write sandbox or a separate OS identity. A `code` area agent's shell has
    the same reach.
-6. **Reviewer isolation (footnote 1).** Codex runs `codex exec` with the
+4. **Reviewer isolation (footnote 1).** Codex runs `codex exec` with the
    read-only sandbox, in an empty directory, `--ephemeral`,
    `--ignore-rules`; it still reads the operator's Codex configuration and
    login.
-7. **Verification on a case-sensitive file system.** The import test ran
+5. **Verification on a case-sensitive file system.** The import test ran
    on the build machine's case-insensitive file system. The code skips
    every letter-case variant of `CLAUDE.local.md` on both kinds.
-8. **The hook in a real bot session.** The skip was tested with
+6. **The hook in a real bot session.** The skip was tested with
    `NUCLEUS_SESSION` set on the script; the hook was not installed (the
    installer was tested against temporary settings files only). Install
    it with `nucleus engineers install-hook --settings ~/.claude/settings.json`.
-9. **The second build ran in tests only.** No draft pull request was opened
+7. **The second build ran in tests only.** No draft pull request was opened
    on GitHub, no `CLAUDE.local.md` was written into a real checkout, no
    WhatsApp question went through a live DM session, the TypeScript change
    was not type-checked (no `node_modules` in the build worktree), and no
    real transcript directory was reviewed. The tests use a local bare
    remote, a scripted `gh`, temporary checkouts and scripted models.
-10. **A `draft-pr` engineer outside the pipeline** needs the pipeline's pinned
+8. **A `draft-pr` engineer outside the pipeline** needs the pipeline's pinned
     `gh`: with `[work]` off or without repositories, its output blocks with
     that reason.

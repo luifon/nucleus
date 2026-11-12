@@ -1,9 +1,8 @@
 # ADR-043 implementation notes — update generations, snapshots and rollback
 
-Status: implemented on a branch, not installed on the live system. ADR-043 is
-still a draft; these notes record the choices made while building it, the
-changes made after the three adversarial reviews (`/tmp/review-043.md`,
-`/tmp/review-043-r2.md`, `/tmp/review-043-r3.md`), and what is still open.
+Status: implemented 2026-11-12, not installed on the live system. These
+notes record the choices made while building ADR-043, the changes made
+after the three adversarial reviews, and what is still open.
 
 ## What was built
 
@@ -398,16 +397,16 @@ space reserve is dropped.
   links of existing parts resolved) with `<root>/target` (M2).
 - The install runs the candidate's code; the supervisor and every recovery
   run the target's binary; the candidate runs only as a child process.
-- Supervisor protocol is now 2 (journal, gate, `--dir`); an install opens a
-  window only when the target prints 2.
+- The supervisor protocol is 3 (see "Supervisor protocol"); an install
+  opens a window only when the target prints 3 and reads this build's
+  state.
 - Alerts: alert-first, one key per event, `alerts.log`, WhatsApp DM through
   the outbound queue and optional ntfy. New alerts: settings unreadable,
   rollback blocked (retried), rollback interrupted, recovery failed, install
   undone after an interruption.
 - Window length, interval, fix inside the window, operator answers: as
-  before. `nucleus rollback` with snapshots still previews and refuses
-  (that refusal was replaced at the integration with ADR-040; see "Open
-  items").
+  before. `nucleus rollback` with snapshots previews the lost writes and
+  asks for an ADR-040 approval (below).
 
 ## Signature check (M8)
 
@@ -547,7 +546,7 @@ A–F still pass; B now keeps the write made with the unchanged schema.
 
 ## Open items
 
-- **ADR-040 approvals (done at integration, 2026-11-11).** `nucleus
+- **ADR-040 approvals.** `nucleus
   rollback` with snapshots prints the writes that would be lost and asks for
   the operator's approval: an ADR-040 delete request whose manifest names
   every database the rollback may restore or move aside. It exits with
@@ -588,12 +587,12 @@ A–F still pass; B now keeps the write made with the unchanged schema.
   after the baseline (read before the install's restart); a job that never
   runs in the window is not checked by `service-health` (check.sh still
   checks it is loaded).
-- **Self-test cost**, **install of the plist** (paths assume the checkout at
-  `__USER_HOME__/Development/nucleus`), **verification on the live system**
-  (codesign, new inode, a vault read from a launchd job, a real `launchctl
-  bootout`/`bootstrap` cycle, reboot during a window) and **ADR text**
-  (ADR-043 status, ADR-030's "Install" paragraph) are unchanged from the first
-  version: not done, by instruction.
+- **Self-test cost**, **install of the job** (generated from
+  `tools/jobs.toml`, `{root}` the checkout), and **verification on the live
+  system** (codesign, new inode, a vault read from a launchd job, a real
+  `launchctl bootout`/`bootstrap` cycle, reboot during a window): not done,
+  by instruction. ADR-030's "Install" paragraph still describes the plain
+  `mv`.
 - **Review L3 / r2 L1 / r3 L1**: the source-text count is gone. Every store
   migrates through `migrate::migrate(pool, &SCHEMA)`; the `nucleus` binary
   installs `schemas::ALL` as the registry at start, and `migrate` refuses a
