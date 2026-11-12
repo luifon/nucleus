@@ -11,8 +11,8 @@ import { splitSuggestions, suggestionFromSearch, withSuggestion } from "@/lib/su
 // Skill suggestions (ADR-038) at the top of the Skills page: the pending
 // ones first, then the decided ones (accepted, rejected, superseded) in a
 // collapsed history. One suggestion is open at a time; the open one is in
-// the URL (`/skills?suggestion=<id>`), which is also the link the WhatsApp
-// notice sends. An accept or a reject closes the suggestion (it moves to the
+// the URL (`/skills?suggestion=<id>`), which is also the link the "what
+// needs you" page (ADR-046) gives each pending suggestion. An accept or a reject closes the suggestion (it moves to the
 // history) and shows its result at the top of the section.
 
 export default function SuggestionsSection({ onLibraryChanged }: { onLibraryChanged: () => void }) {

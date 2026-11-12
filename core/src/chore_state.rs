@@ -15,6 +15,14 @@
 //!
 //! Losing this file costs one extra transcript and one wider catch-up
 //! window — it is never backed up.
+//!
+//! **Per-machine watermarks** (ADR-047 review r4 L3). `chore_state.db` moves
+//! with the control plane (`nucleus deploy move`). The watermarks of the jobs
+//! every machine runs for itself (the backup, vault sync: keys starting with
+//! one of [`MACHINE_KEY_PREFIXES`]) live in `memory/machine_state.db`
+//! instead, which never moves: after a move the target's backup reads its own
+//! schedule and alert state, not the source's. [`watermark`] and
+//! [`set_watermark`] pick the database from the key.
 
 use anyhow::Result;
 use sqlx::SqlitePool;
@@ -22,7 +30,7 @@ use std::path::Path;
 
 pub const DB_PATH: &str = "memory/chore_state.db";
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration {
         version: 1,
         name: "adr029-chore-state",
@@ -51,9 +59,42 @@ const MIGRATIONS: &[crate::migrate::Migration] = &[
     },
 ];
 
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
+
+/// This machine's own watermarks (review r4 L3): never moved.
+pub const MACHINE_DB_PATH: &str = "memory/machine_state.db";
+
+/// Watermark keys that belong to this machine, not to the control plane.
+pub const MACHINE_KEY_PREFIXES: &[&str] = &["backup.", "vault-sync."];
+
+pub const MACHINE_MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+    version: 1,
+    name: "adr047-machine-state",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS watermarks (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    ),
+}];
+
+/// `machine_state.db` and its migrations (ADR-043).
+pub const MACHINE_SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: MACHINE_DB_PATH, migrations: MACHINE_MIGRATIONS };
+
+/// The database a watermark key lives in.
+pub fn schema_for_key(key: &str) -> &'static crate::migrate::Schema {
+    if MACHINE_KEY_PREFIXES.iter().any(|p| key.starts_with(p)) { &MACHINE_SCHEMA } else { &SCHEMA }
+}
+
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
-    let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    open_schema(workspace_root, &SCHEMA).await
+}
+
+async fn open_schema(workspace_root: &Path, schema: &crate::migrate::Schema) -> Result<SqlitePool> {
+    let pool = crate::db::open(&workspace_root.join(schema.db)).await?;
+    crate::migrate::migrate(&pool, schema).await?;
     Ok(pool)
 }
 
@@ -113,7 +154,7 @@ pub async fn clear_daily_session(workspace_root: &Path, key: &str) -> Result<()>
 }
 
 pub async fn watermark(workspace_root: &Path, key: &str) -> Result<Option<String>> {
-    let pool = open(workspace_root).await?;
+    let pool = open_schema(workspace_root, schema_for_key(key)).await?;
     let row: Option<(String,)> = sqlx::query_as("SELECT value FROM watermarks WHERE key = ?1")
         .bind(key)
         .fetch_optional(&pool)
@@ -125,7 +166,7 @@ pub async fn watermark(workspace_root: &Path, key: &str) -> Result<Option<String
 /// not write (a health check): never creates or migrates the database.
 /// `None` when the database or the key does not exist.
 pub async fn watermark_read_only(workspace_root: &Path, key: &str) -> Result<Option<String>> {
-    let path = workspace_root.join(DB_PATH);
+    let path = workspace_root.join(schema_for_key(key).db);
     if !path.exists() {
         return Ok(None);
     }
@@ -140,7 +181,7 @@ pub async fn watermark_read_only(workspace_root: &Path, key: &str) -> Result<Opt
 }
 
 pub async fn set_watermark(workspace_root: &Path, key: &str, value: &str) -> Result<()> {
-    let pool = open(workspace_root).await?;
+    let pool = open_schema(workspace_root, schema_for_key(key)).await?;
     sqlx::query(
         "INSERT INTO watermarks (key, value, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET
@@ -202,7 +243,7 @@ mod tests {
         // A database at version 1 with a cursor written before the rename.
         {
             let pool = crate::db::open(&root.join(DB_PATH)).await.unwrap();
-            crate::migrate::migrate(&pool, &MIGRATIONS[..1]).await.unwrap();
+            crate::migrate::migrate_steps(&pool, &MIGRATIONS[..1]).await.unwrap();
             sqlx::query("INSERT INTO watermarks (key, value, updated_at) VALUES ('intake:github:acme/widget', '2026-09-20T10:00:00Z', 't')")
                 .execute(&pool)
                 .await
@@ -213,6 +254,29 @@ mod tests {
         assert_eq!(watermark(&root, "work:github:acme/widget").await.unwrap().as_deref(), Some("2026-09-20T10:00:00Z"));
         assert_eq!(watermark(&root, "intake:github:acme/widget").await.unwrap(), None);
         assert_eq!(watermark(&root, "news:feed").await.unwrap().as_deref(), Some("7"), "other keys are untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Review r4 L3: the backup's and vault sync's watermarks are this
+    /// machine's own (`machine_state.db`, never moved); the control plane's
+    /// stay in `chore_state.db`.
+    #[tokio::test]
+    async fn r4_per_machine_watermarks_live_outside_the_moved_database() {
+        let root = tmp_root();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        set_watermark(&root, "backup.scheduled", "2026-11-11T05:30:00Z").await.unwrap();
+        set_watermark(&root, "vault-sync.history", "x").await.unwrap();
+        set_watermark(&root, "distiller:day", "2026-11-10").await.unwrap();
+        assert!(root.join(MACHINE_DB_PATH).exists());
+        // What a move carries is chore_state.db: replace it with another
+        // machine's copy, as an import does.
+        let _ = std::fs::remove_file(root.join(DB_PATH));
+        let _ = std::fs::remove_file(root.join(format!("{DB_PATH}-wal")));
+        let _ = std::fs::remove_file(root.join(format!("{DB_PATH}-shm")));
+        assert_eq!(watermark(&root, "backup.scheduled").await.unwrap().as_deref(), Some("2026-11-11T05:30:00Z"));
+        assert_eq!(watermark(&root, "vault-sync.history").await.unwrap().as_deref(), Some("x"));
+        assert_eq!(watermark_read_only(&root, "backup.scheduled").await.unwrap().as_deref(), Some("2026-11-11T05:30:00Z"));
+        assert_eq!(watermark(&root, "distiller:day").await.unwrap(), None, "the control plane's keys moved with chore_state.db");
         let _ = std::fs::remove_dir_all(&root);
     }
 

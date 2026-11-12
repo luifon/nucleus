@@ -10,8 +10,11 @@ members = [
     "chores/skill-gap-learner",
     "chores/vault-check",
     "chores/backup",
+    "chores/generations",
+    "chores/deploy",
     "nucleus-dashboard/api",
     "nucleus",
+    "tools/hooks/delete-guard",
 ]
 
 [workspace.package]
@@ -73,4 +76,17 @@ inherits = "release"
 # The issue pipeline hashes git and gh before every spawn (ADR-036); an
 # unoptimized sha2 makes that slow in debug builds and tests.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# The secret-store adapter tests generate an RSA key (ADR-045); unoptimized
+# big-integer code makes that take tens of seconds.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+# The adapter refuses PBKDF2 below 600 000 rounds (ADR-045 review M2); its
+# tests derive with that count.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.hmac]
 opt-level = 3

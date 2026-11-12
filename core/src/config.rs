@@ -28,9 +28,22 @@ pub struct Settings {
     pub vault_search: VaultSearchConfig,
     pub vault_check: VaultCheckConfig,
     pub backup: BackupConfig,
+    /// Update generations and the check window (ADR-043).
+    pub generations: GenerationsConfig,
     pub tasks: TasksConfig,
     pub work: WorkConfig,
+    pub approvals: ApprovalsConfig,
+    /// Checked session output (ADR-044): how far back statements are
+    /// checked, the action list's size, the note texts.
+    pub checked_output: CheckedOutputConfig,
+    pub agents: AgentsConfig,
+    pub needs_you: NeedsYouConfig,
     pub ports: PortsConfig,
+    /// ADR-047 nodes; off by default.
+    pub nodes: NodesConfig,
+    /// ADR-047 §5 vault sync; off by default, and on only together with
+    /// `[nodes] enabled`.
+    pub vault_sync: VaultSyncConfig,
 }
 
 /// Public-facing URLs for each tunnel-fronted service. All optional —
@@ -54,6 +67,11 @@ pub struct ClaudeConfig {
     pub binary: String,
     pub permission_mode: String,
     pub disallowed_tools: Vec<String>,
+    /// The write sandbox (ADR-041 layer 2), from `[sandbox]`: every
+    /// profile a session is spawned with renders its `--settings` from it.
+    /// Filled by [`Settings::load`]; the default is off, without lists.
+    #[serde(skip)]
+    pub sandbox: std::sync::Arc<crate::sandbox::Sandbox>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,36 +222,10 @@ pub struct SkillLearnerConfig {
     /// rest wait for the next run.
     #[serde(default = "default_promotions_per_night")]
     pub promotions_per_night: u32,
-    /// After a nightly run that filed or revised suggestions still pending
-    /// at its end, queue one WhatsApp notice to the operator's DM (ADR-038).
-    #[serde(default = "default_true_bool")]
-    pub notify: bool,
-    /// The notice texts (`[skill_learner.texts]`).
-    #[serde(default)]
-    pub texts: SkillLearnerTexts,
-}
-
-/// The WhatsApp notice after a nightly skill-gap-learner run (ADR-038).
-/// `{count}` is the number of new pending suggestions, `{link}` the
-/// dashboard's Skills page (or the one suggestion's page), empty when
-/// `NUCLEUS_PUBLIC_URL` is unset. Code fills only these two values; no
-/// suggestion text goes into the notice.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct SkillLearnerTexts {
-    /// One new pending suggestion.
-    pub notice_one: String,
-    /// More than one.
-    pub notice_many: String,
-}
-
-impl Default for SkillLearnerTexts {
-    fn default() -> Self {
-        Self {
-            notice_one: "🧩 1 new skill suggestion to review on the dashboard. {link}".into(),
-            notice_many: "🧩 {count} new skill suggestions to review on the dashboard. {link}".into(),
-        }
-    }
+    // The nightly WhatsApp notice (`notify`, `[skill_learner.texts]`) was
+    // removed by ADR-046: pending suggestions are reported in the daily
+    // "what needs you" message. Serde ignores the old keys, so a
+    // nucleus.toml that still sets them loads.
 }
 
 impl Default for SkillLearnerConfig {
@@ -256,8 +248,6 @@ impl Default for SkillLearnerConfig {
             candidate_min_days: default_candidate_min_days(),
             candidate_expire_days: default_candidate_expire_days(),
             promotions_per_night: default_promotions_per_night(),
-            notify: true,
-            texts: SkillLearnerTexts::default(),
         }
     }
 }
@@ -586,12 +576,383 @@ pub fn load_vault_search(workspace_root: &Path) -> Result<VaultSearchConfig> {
     Ok(partial.vault_search)
 }
 
+/// Update generations, snapshots and the check window (ADR-043). Every
+/// value is the same for every operator, so the table lives in
+/// `nucleus.toml`; all keys are optional.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationsConfig {
+    /// Where the generations and their database snapshots are kept: a path
+    /// relative to the workspace root, or absolute. It must be outside
+    /// `target/`, so neither the cleanup of `target/release/` by
+    /// `tools/build.sh` nor `cargo clean` removes it. Default `generations`.
+    #[serde(default = "default_generations_dir")]
+    pub dir: String,
+    /// Length of the check window that starts after every install, as
+    /// `<n>s`, `<n>m` or `<n>h`. Default `30m`.
+    #[serde(default = "default_check_window")]
+    pub check_window: String,
+    /// Time between two check rounds inside the window. Default `1m`.
+    #[serde(default = "default_check_interval")]
+    pub check_interval: String,
+    /// Longest time one check may run; a check that runs longer has
+    /// failed (a candidate that hangs). Default `2m`.
+    #[serde(default = "default_check_timeout")]
+    pub check_timeout: String,
+    /// The heartbeat's service checks (ADR-026) as a command run from the
+    /// workspace root; `{since}` is replaced by the window start in epoch
+    /// seconds. Empty: no service check. Default
+    /// `["tools/launchd/check.sh", "--since", "{since}"]`.
+    #[serde(default = "default_service_check")]
+    pub service_check: Vec<String>,
+    /// Where window alerts go: `whatsapp-dm` and/or `ntfy`. Every alert is
+    /// also appended to `<dir>/alerts.log`. Default `["whatsapp-dm"]`.
+    #[serde(default = "default_alert_channels")]
+    pub alert_channels: Vec<String>,
+    /// Check the code signature (`codesign --verify --strict` and the
+    /// signing authority of ADR-030) of a generation before it is moved
+    /// into `target/release/nucleus`. Default true.
+    #[serde(default = "default_true_generations")]
+    pub verify_signature: bool,
+    /// Restart the launchd jobs that keep a process of the binary running
+    /// after an install and after a rollback. Default true.
+    #[serde(default = "default_true_generations")]
+    pub restart_services: bool,
+    /// Largest database the self-test copies to rehearse the migrations a
+    /// build has not applied yet. A larger one is only read. Default 512 MiB.
+    #[serde(default = "default_rehearse_max_bytes")]
+    pub rehearse_max_bytes: u64,
+    /// Most installs one check window may chain (a failing build and the
+    /// fixes installed inside its window). Each keeps its binary and
+    /// snapshots until the window ends, so the chain is bounded; an install
+    /// beyond it is refused until the operator keeps the build or rolls it
+    /// back. Default 4.
+    #[serde(default = "default_chain_max_generations")]
+    pub chain_max_generations: usize,
+    /// Longest wait, at the start of a rollback that restores snapshots, for
+    /// the stopped launchd jobs to unload and for every other process that
+    /// has a database of the workspace open to exit (the writers lock,
+    /// `restore_gate`). A rollback that cannot get there changes nothing and
+    /// is tried again. Default `60s`.
+    #[serde(default = "default_writer_stop_timeout")]
+    pub writer_stop_timeout: String,
+}
+
+impl Default for GenerationsConfig {
+    fn default() -> Self {
+        Self {
+            dir: default_generations_dir(),
+            check_window: default_check_window(),
+            check_interval: default_check_interval(),
+            check_timeout: default_check_timeout(),
+            service_check: default_service_check(),
+            alert_channels: default_alert_channels(),
+            verify_signature: true,
+            restart_services: true,
+            rehearse_max_bytes: default_rehearse_max_bytes(),
+            chain_max_generations: default_chain_max_generations(),
+            writer_stop_timeout: default_writer_stop_timeout(),
+        }
+    }
+}
+
+/// The channels a window alert can use.
+pub const GENERATIONS_ALERT_CHANNELS: &[&str] = &["whatsapp-dm", "ntfy"];
+
+impl GenerationsConfig {
+    /// The generations directory as a physical path: `..` and `.` are
+    /// resolved, and every existing part has its symbolic links resolved
+    /// ([`physical_path`]), so two spellings of one directory compare equal.
+    pub fn dir_path(&self, workspace_root: &Path) -> PathBuf {
+        let p = expand_home(&self.dir);
+        physical_path(&if p.is_absolute() { p } else { workspace_root.join(p) })
+    }
+    pub fn window(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.check_window).context("[generations] check_window")
+    }
+    pub fn interval(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.check_interval).context("[generations] check_interval")
+    }
+    pub fn timeout(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.check_timeout).context("[generations] check_timeout")
+    }
+    pub fn writer_stop(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.writer_stop_timeout).context("[generations] writer_stop_timeout")
+    }
+    /// Every value parsed and checked, so a bad table fails at load.
+    pub fn validate(&self, workspace_root: &Path) -> Result<()> {
+        let window = self.window()?;
+        let interval = self.interval()?;
+        self.timeout()?;
+        self.writer_stop()?;
+        if interval > window {
+            bail!("[generations] check_interval ({}) is longer than check_window ({})", self.check_interval, self.check_window);
+        }
+        for c in &self.alert_channels {
+            if !GENERATIONS_ALERT_CHANNELS.contains(&c.as_str()) {
+                bail!("[generations] alert_channels: unknown channel {c:?} (known: {})", GENERATIONS_ALERT_CHANNELS.join(", "));
+            }
+        }
+        let dir = self.dir_path(workspace_root);
+        let target = physical_path(&workspace_root.join("target"));
+        if dir.starts_with(&target) {
+            bail!("[generations] dir {} is inside target/ ({}), which cargo and tools/build.sh clean", self.dir, dir.display());
+        }
+        if dir == physical_path(workspace_root) {
+            bail!("[generations] dir {} is the workspace root itself", self.dir);
+        }
+        if let Ok(n) = self.chain_max() {
+            if n < 2 {
+                bail!("[generations] chain_max_generations must be at least 2, got {n}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn chain_max(&self) -> Result<usize> {
+        Ok(self.chain_max_generations)
+    }
+}
+
+/// `path` with `.` and `..` resolved and every existing ancestor replaced by
+/// its canonical path (symbolic links resolved). Parts that do not exist yet
+/// are appended as written; a `..` after a missing part removes that part
+/// (a missing directory cannot be a symbolic link).
+pub fn physical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    let mut exists = true;
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::Prefix(_) => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if exists {
+                    match std::fs::canonicalize(&cur) {
+                        Ok(real) => cur = real,
+                        Err(_) => exists = false,
+                    }
+                }
+            }
+        }
+        if matches!(c, Component::ParentDir) && !exists {
+            // Back over a missing part: the rest may exist again.
+            exists = cur.exists();
+            if exists {
+                if let Ok(real) = std::fs::canonicalize(&cur) {
+                    cur = real;
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// `<n>s`, `<n>m` or `<n>h`, n > 0.
+pub fn parse_duration(text: &str) -> Result<std::time::Duration> {
+    let t = text.trim();
+    let (num, unit) = t.split_at(t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len()));
+    let n: u64 = num.parse().with_context(|| format!("{text:?} is not <n>s, <n>m or <n>h"))?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => bail!("{text:?} is not <n>s, <n>m or <n>h"),
+    };
+    if secs == 0 {
+        bail!("{text:?} must be longer than zero");
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+fn default_generations_dir() -> String {
+    "generations".to_string()
+}
+fn default_writer_stop_timeout() -> String {
+    "60s".to_string()
+}
+fn default_check_window() -> String {
+    "30m".to_string()
+}
+fn default_check_interval() -> String {
+    "1m".to_string()
+}
+fn default_check_timeout() -> String {
+    "2m".to_string()
+}
+fn default_service_check() -> Vec<String> {
+    ["tools/launchd/check.sh", "--since", "{since}"].iter().map(|s| s.to_string()).collect()
+}
+fn default_alert_channels() -> Vec<String> {
+    vec!["whatsapp-dm".to_string()]
+}
+fn default_true_generations() -> bool {
+    true
+}
+fn default_chain_max_generations() -> usize {
+    4
+}
+fn default_rehearse_max_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+/// `[approvals]` of `<workspace_root>/nucleus.toml` alone, with the sealed
+/// values over it (ADR-040 review H3), for commands that must work when the
+/// rest of the settings do not load (`nucleus rollback`, ADR-043 review M3).
+/// A missing or unreadable file gives the defaults (approvals on). The
+/// operator addresses are not read: the callers decide deletes only.
+pub fn load_approvals(workspace_root: &Path) -> ApprovalsConfig {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        approvals: Option<ApprovalsConfig>,
+    }
+    let mut cfg = std::fs::read_to_string(workspace_root.join("nucleus.toml"))
+        .ok()
+        .and_then(|t| toml::from_str::<Partial>(&t).ok())
+        .and_then(|p| p.approvals)
+        .unwrap_or_default();
+    crate::approvals::seal::overlay(&mut cfg);
+    cfg
+}
+
+/// `[approvals]` from `<workspace_root>/nucleus.toml`, read on its own and
+/// strictly: a missing file or table gives the defaults, a file that cannot
+/// be read or parsed is an error (where [`load_approvals`] falls back to the
+/// defaults). The seal overlay is applied. The ADR-045 logins dashboard and
+/// the TOTP commands use it: the logins dashboard's nucleus.toml holds only
+/// `[approvals]`, so the full settings do not load there.
+pub fn load_approvals_strict(workspace_root: &Path) -> Result<ApprovalsConfig> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        approvals: Option<ApprovalsConfig>,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut cfg = toml::from_str::<Partial>(&text)
+        .with_context(|| format!("reading [approvals] of {}", path.display()))?
+        .approvals
+        .unwrap_or_default();
+    crate::approvals::seal::overlay(&mut cfg);
+    Ok(cfg)
+}
+
+/// `[generations]` from `<workspace_root>/nucleus.toml`, read on its own:
+/// the install, the window supervisor and `nucleus rollback` need it
+/// without the rest of the settings (a window supervisor must work while
+/// the `.env` of a failed build is wrong). A missing file or table means
+/// the defaults; an invalid one is an error.
+pub fn load_generations(workspace_root: &Path) -> Result<GenerationsConfig> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        generations: Option<GenerationsConfig>,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let cfg = partial.generations.unwrap_or_default();
+    cfg.validate(workspace_root)?;
+    Ok(cfg)
+}
+
 fn default_vault_exclude() -> Vec<String> {
     vec![
         "**/attachments/**".to_string(),
         "**/_attachments/**".to_string(),
         "**/assets/**".to_string(),
     ]
+}
+
+/// ADR-046 "what needs you": when the daily WhatsApp message is due. All
+/// defaulted, so a nucleus.toml without a `[needs_you]` table loads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NeedsYouConfig {
+    /// Queue the daily message (only on a day whose list is not empty).
+    pub daily: bool,
+    /// Local time (`HH:MM`, in `NUCLEUS_TZ`) from which the day's message
+    /// is due. A tick after it (the machine was asleep) still sends it the
+    /// same day; a day that passed is not sent late.
+    pub time: String,
+    /// The days the message is sent: `mon` … `sun`.
+    pub days: Vec<String>,
+    /// The code-owned texts (`[needs_you.texts]`).
+    pub texts: NeedsYouTexts,
+}
+
+impl Default for NeedsYouConfig {
+    fn default() -> Self {
+        Self {
+            daily: true,
+            time: "09:00".into(),
+            days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].into_iter().map(String::from).collect(),
+            texts: NeedsYouTexts::default(),
+        }
+    }
+}
+
+/// Longest `[needs_you.texts]` line, in characters: the daily message's
+/// 1 500-character bound counts on it.
+pub const NEEDS_YOU_TEXT_MAX: usize = 200;
+
+impl NeedsYouConfig {
+    /// Refuse settings that would only fail at the daily tick: a `time`
+    /// that is not `HH:MM`, a day that is not `mon` … `sun`, no day while
+    /// `daily` is on, or a text over [`NEEDS_YOU_TEXT_MAX`] characters.
+    pub fn validate(&self) -> Result<()> {
+        crate::needs_you::daily::parse_time(&self.time)?;
+        crate::needs_you::daily::parse_days(&self.days)?;
+        if self.daily && self.days.is_empty() {
+            bail!("[needs_you] days is empty while daily = true: list the days (mon … sun) or set daily = false");
+        }
+        for (name, text) in
+            [("header", &self.texts.header), ("continued", &self.texts.continued), ("unreadable", &self.texts.unreadable)]
+        {
+            let n = text.chars().count();
+            if n > NEEDS_YOU_TEXT_MAX {
+                bail!("[needs_you.texts] {name} is {n} characters; at most {NEEDS_YOU_TEXT_MAX}");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The daily message's own lines. `{count}` is the number of items; code
+/// fills only that. The item lines are code-written per item kind and are
+/// not configurable.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NeedsYouTexts {
+    /// The first message's first line.
+    pub header: String,
+    /// The first line of each further message of a split list.
+    pub continued: String,
+    /// A line for a source that could not be read (`{source}`).
+    pub unreadable: String,
+}
+
+impl Default for NeedsYouTexts {
+    fn default() -> Self {
+        Self {
+            header: "📋 What needs you ({count}):".into(),
+            continued: "📋 What needs you (continued):".into(),
+            unreadable: "⚠️ Could not read {source}; check the dashboard.".into(),
+        }
+    }
 }
 
 /// ADR-035 weekly vault check. All defaulted, so a nucleus.toml without a
@@ -770,12 +1131,33 @@ pub struct BackupConfig {
     /// The restic executable (looked up in `PATH` when not absolute).
     #[serde(default = "default_backup_restic_bin")]
     pub restic_bin: String,
-    /// Enqueue a WhatsApp alert to the operator's DM when a scheduled run
-    /// fails.
+    /// Alert the operator when a scheduled run fails (and once when it
+    /// works again), on `alert_channels`.
     #[serde(default = "default_true_bool")]
     pub notify: bool,
+    /// Where the backup's alerts go: `whatsapp-dm` and/or `ntfy` (ADR-037).
+    /// Default `["whatsapp-dm"]`. On a machine the control plane moved away
+    /// from (an ADR-047 node) the WhatsApp queue is not reachable, and
+    /// `whatsapp-dm` is sent through `ntfy` (review r4 M3).
+    #[serde(default = "default_alert_channels")]
+    pub alert_channels: Vec<String>,
+    /// Where the off-site job's status file is (ADR-039 amendment): an
+    /// absolute path on this machine, or `ssh:/absolute/path` on the
+    /// homelab (the host of `NUCLEUS_BACKUP_REPOSITORY`). Unset: no
+    /// off-site report.
+    #[serde(default)]
+    pub offsite_status: Option<String>,
+    /// No off-site run reported for this long is an item and an alert.
+    #[serde(default = "default_offsite_overdue_hours")]
+    pub offsite_overdue_hours: i64,
+    /// The repository password as a file (owner-only, absolute or `~/`),
+    /// for a machine without the login Keychain: the homelab, where the
+    /// control plane runs in the ADR-047 final state. Unset: the Keychain
+    /// item `keychain_service` / `keychain_account` (macOS).
+    #[serde(default)]
+    pub password_file: Option<String>,
     /// `NUCLEUS_BACKUP_REPOSITORY`: an `sftp:[user@]host:/absolute/path`
-    /// restic repository.
+    /// restic repository, or an absolute local path (the homelab).
     #[serde(skip)]
     pub repository: Option<String>,
     /// `NUCLEUS_BACKUP_HDD_UUID`: the UUID of the filesystem the repository
@@ -803,12 +1185,19 @@ impl Default for BackupConfig {
             ssh_connect_timeout_secs: default_backup_ssh_timeout(),
             restic_bin: default_backup_restic_bin(),
             notify: true,
+            alert_channels: default_alert_channels(),
+            offsite_status: None,
+            offsite_overdue_hours: default_offsite_overdue_hours(),
+            password_file: None,
             repository: None,
             hdd_uuid: None,
         }
     }
 }
 
+fn default_offsite_overdue_hours() -> i64 {
+    30
+}
 fn default_backup_cron() -> String {
     "30 5 * * *".to_string()
 }
@@ -930,6 +1319,13 @@ pub struct TaskTexts {
     /// (empty when `NUCLEUS_PUBLIC_URL` is unset). It never carries result
     /// text.
     pub result_notice: String,
+    /// ADR-044: the last note line of a delivered result when its checks
+    /// do not all fit the message. `{n}` is how many were left out, `{id}`
+    /// the short task id; `nucleus tasks output` prints them all.
+    pub notes_more: String,
+    /// ADR-044: the last stored note line when a result had more checks
+    /// than are kept. `{n}` is how many were dropped.
+    pub notes_dropped: String,
 }
 
 impl Default for TaskTexts {
@@ -946,6 +1342,8 @@ impl Default for TaskTexts {
             result_notice: "{status}\nThe chat could not summarize the result. Ask for it here, or run \
                             `nucleus tasks output {id}` in the terminal.{link}"
                 .into(),
+            notes_more: "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`".into(),
+            notes_dropped: "ℹ️ {n} more checks by Nucleus were not kept".into(),
         }
     }
 }
@@ -974,6 +1372,101 @@ impl Default for TasksConfig {
             tmux_session: default_tasks_tmux_session(),
             digest_timeout_mins: default_tasks_digest_timeout_mins(),
             texts: TaskTexts::default(),
+        }
+    }
+}
+
+/// Checked session output (ADR-044), `[checked_output]` in nucleus.toml.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CheckedOutputConfig {
+    /// A statement in a reply ("I sent", "agendei") is matched with store
+    /// rows recorded since this many minutes before its turn started.
+    pub lookback_mins: u32,
+    /// The same for a statement that names an earlier time ("yesterday",
+    /// "ontem").
+    pub earlier_lookback_hours: u32,
+    /// The action list (the ADR-025 summary turn, the WhatsApp DM session's
+    /// start text) covers this many hours.
+    pub list_hours: u32,
+    /// At most this many entries in the action list, newest kept.
+    pub list_max_entries: usize,
+    /// The notes the Rust venues add (`[checked_output.texts]`).
+    pub texts: crate::checked_output::NoteTexts,
+}
+
+impl Default for CheckedOutputConfig {
+    fn default() -> Self {
+        Self {
+            lookback_mins: 10,
+            earlier_lookback_hours: 7 * 24,
+            list_hours: 24,
+            list_max_entries: 150,
+            texts: crate::checked_output::NoteTexts::default(),
+        }
+    }
+}
+
+/// Agent profiles, engineers, automatic edits and the track record
+/// (ADR-042, `[agents]`). Every number here is a limit code enforces.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// Largest knowledge file of one profile, in characters. A knowledge
+    /// suggestion whose result is longer is refused.
+    pub knowledge_max_chars: usize,
+    /// A knowledge file at or above this share of its limit (percent) gets
+    /// a size review before the monthly one.
+    pub size_review_percent: u32,
+    /// Automatic mode is proposed for a target after this many suggestions
+    /// in a row were accepted without an edit.
+    pub auto_after_accepts: u32,
+    /// Most automatic edits per target per local day.
+    pub auto_daily_limit: u32,
+    /// Largest change an automatic edit may make: the characters removed
+    /// plus the characters added, counted per changed line.
+    pub auto_max_diff_chars: usize,
+    /// Largest CLAUDE.md a `draft-pr` engineer may propose, in characters.
+    pub claude_md_max_chars: usize,
+    /// The Codex binary of the second review (`codex exec`). launchd has no
+    /// shell PATH (Rule 5); use an absolute path there.
+    pub codex_bin: String,
+    /// The second review is stopped after this many seconds.
+    pub reviewer_timeout_secs: u64,
+    /// Most sessions of the operator in other repositories (and area
+    /// folders) the nightly learner reviews per run (ADR-042 §3.8.2).
+    pub session_reviews_per_night: u32,
+    /// A session is reviewed only when its transcript has not changed for
+    /// this many minutes (its turns are complete).
+    pub session_review_idle_mins: u32,
+    /// Most characters of one session part a review reads (the newest part
+    /// when the new text is longer).
+    pub session_review_max_chars: usize,
+    /// How often the work tick checks whether an engineer's repository
+    /// output (§3.4) is out of date, in seconds.
+    pub output_check_secs: u64,
+    /// Folders whose Claude Code sessions the nightly review never reads
+    /// (`~/` is expanded): sessions other automation drives through the
+    /// interactive CLI there are not the operator's typing.
+    pub session_review_exclude_dirs: Vec<String>,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            knowledge_max_chars: 12_000,
+            size_review_percent: 80,
+            auto_after_accepts: 5,
+            auto_daily_limit: 3,
+            auto_max_diff_chars: 2_000,
+            claude_md_max_chars: 8_000,
+            codex_bin: "codex".into(),
+            reviewer_timeout_secs: 600,
+            session_reviews_per_night: 10,
+            session_review_idle_mins: 30,
+            session_review_max_chars: 40_000,
+            output_check_secs: 3_600,
+            session_review_exclude_dirs: Vec::new(),
         }
     }
 }
@@ -1492,9 +1985,625 @@ fn default_reminder_channels() -> Vec<String> {
     vec!["discord-home".to_string()]
 }
 
+/// "Ask me first" approvals (ADR-040). The `PreToolUse` hook holds the
+/// actions in ADR-040 §1 until the operator answers. `enabled = false` lets
+/// every tool call pass the hook (ADR-003's two levels only).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub enabled: bool,
+    /// An approval allows the exact action once, within this many minutes.
+    pub grant_minutes: u32,
+    /// A request from background work (bots, reminder fires, tasks,
+    /// pipeline steps) is closed after this many minutes without an answer.
+    pub background_expiry_minutes: u32,
+    /// A request from an interactive session also goes to WhatsApp after
+    /// this many minutes without an answer in the session's chat.
+    pub chat_whatsapp_after_minutes: u32,
+    /// A mail move or delete touching at least this many messages in one
+    /// tool call needs an approval.
+    pub bulk_mail_threshold: usize,
+    /// Origins (`https://host`) whose form submissions need an approval: the
+    /// sites the operator's form automations use. They name the operator's
+    /// services, so they are set in the untracked `nucleus.toml` only.
+    pub form_sites: Vec<String>,
+    /// Extra addresses that count as the operator for calendar invites, on
+    /// top of `NUCLEUS_PERSONAL_EMAIL` and `NUCLEUS_GMAIL_ACCOUNT`.
+    /// Addresses belong in `.env`: this list is filled from
+    /// `NUCLEUS_OPERATOR_EMAILS` (comma-separated) at load.
+    #[serde(skip)]
+    pub operator_emails: Vec<String>,
+    /// Where these values came from: the workspace, or the operator's seal
+    /// (`nucleus approvals seal`, `crate::approvals::seal`).
+    #[serde(skip)]
+    pub seal: crate::approvals::seal::SealState,
+    pub dashboard: ApprovalsDashboardConfig,
+    pub texts: ApprovalTexts,
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            grant_minutes: 10,
+            background_expiry_minutes: 30,
+            chat_whatsapp_after_minutes: 10,
+            bulk_mail_threshold: 10,
+            form_sites: Vec::new(),
+            operator_emails: Vec::new(),
+            seal: crate::approvals::seal::SealState::Unsealed,
+            dashboard: ApprovalsDashboardConfig::default(),
+            texts: ApprovalTexts::default(),
+        }
+    }
+}
+
+/// The operator confirmation of ADR-040 §6 on the dashboard routes that
+/// approve, accept or unlock.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ApprovalsDashboardConfig {
+    /// The methods the operator may confirm with: `totp`, `passkey`, both
+    /// (`totp,passkey`), or `none`. A method that is not set up (no TOTP
+    /// secret, no registered passkey, no valid relying party) does not
+    /// count; with none left every covered route is refused: the
+    /// confirmation fails closed.
+    pub confirmation: String,
+    /// One confirmation unlocks that browser for this many minutes.
+    pub unlock_minutes: u32,
+    /// The TOTP secret, written by `nucleus approvals totp-setup` (mode
+    /// 0600). Outside the workspace by default; `~/` is expanded.
+    pub totp_secret_file: String,
+    /// Mark the unlock cookie `Secure` (set it when the dashboard is served
+    /// over HTTPS).
+    pub secure_cookie: bool,
+    /// The registered passkeys (WebAuthn public keys and counters) and the
+    /// open enrollment, mode 0600, outside the workspace; `~/` is expanded.
+    pub passkey_file: String,
+    /// The page origin the browser reports for the dashboard
+    /// (`https://host[:port]`). Empty: taken from `NUCLEUS_PUBLIC_URL`.
+    pub passkey_origin: String,
+    /// The WebAuthn relying-party id (the origin's host or a parent domain
+    /// of it). Empty: the origin's host.
+    pub passkey_rp_id: String,
+}
+
+impl Default for ApprovalsDashboardConfig {
+    fn default() -> Self {
+        Self {
+            confirmation: "none".into(),
+            unlock_minutes: 15,
+            totp_secret_file: "~/.config/nucleus/operator-totp".into(),
+            secure_cookie: false,
+            passkey_file: crate::approvals::passkey::DEFAULT_FILE.into(),
+            passkey_origin: String::new(),
+            passkey_rp_id: String::new(),
+        }
+    }
+}
+
+/// Code-owned approval texts (`[approvals.texts]`). WhatsApp texts carry
+/// only code-built fields: the request number, the agent's registry name,
+/// a code-written description of the action kind and counts, and the
+/// dashboard link. Never a recipient, a subject, a body or a command.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ApprovalTexts {
+    /// A new request (`{n}`, `{agent}`, `{what}`, `{minutes}`, `{link}`).
+    pub notice_background: String,
+    /// A chat request that waited `{minutes}` minutes in its session.
+    pub notice_chat_waiting: String,
+    /// The interpreter's list line (`{n}`, `{agent}`, `{what}`).
+    pub pending_line: String,
+    /// Confirmation questions (`{n}`, `{agent}`, `{what}`, `{link}`).
+    pub confirm_allow: String,
+    pub confirm_deny: String,
+    /// Results of a decision (`{n}`, `{minutes}`).
+    pub allowed: String,
+    pub denied: String,
+    /// The request is not open any more (`{n}`).
+    pub not_open: String,
+    /// The operator answered no to a confirmation question (`{n}`).
+    pub declined: String,
+    /// The option lines for the list of open requests (`{n}`).
+    pub option_allow: String,
+    pub option_deny: String,
+    /// A confirmation question about request `{n}` expired.
+    pub confirmation_expired: String,
+    /// Header of the open requests in an option list.
+    pub options_header: String,
+    /// Header of the open requests in the DM chat session's decision block;
+    /// the request lines follow.
+    pub chat_block_header: String,
+    /// The chat session's instruction for approval answers (`{handled}`).
+    pub chat_block_instruction: String,
+    /// A new request that only the dashboard or the terminal may allow (an
+    /// engineer's publication, ADR-042 §3.4): `{n}`, `{agent}`, `{what}`,
+    /// `{minutes}`, `{link}`.
+    pub notice_dashboard_only: String,
+    /// The answer to a WhatsApp "allow" of such a request (`{n}`, `{link}`).
+    pub dashboard_only: String,
+}
+
+impl Default for ApprovalTexts {
+    fn default() -> Self {
+        Self {
+            notice_background: "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here \
+                                within {minutes} minutes. {link}"
+                .into(),
+            notice_chat_waiting: "🔐 Approval #{n}: {agent} has waited {minutes} minutes in its session to {what}. \
+                                  Answer \"allow #{n}\" or \"deny #{n}\" here or in the session. {link}"
+                .into(),
+            pending_line: "approval request #{n}: {agent} wants to {what}. Allowed decisions: allow, deny.".into(),
+            confirm_allow: "Allow request #{n} ({agent} wants to {what}) once? Answer yes or no. {link}".into(),
+            confirm_deny: "Deny request #{n} ({agent} wants to {what})? Answer yes or no. {link}".into(),
+            allowed: "✅ Request #{n} allowed: the session may run that exact action once within {minutes} minutes."
+                .into(),
+            denied: "⛔ Request #{n} denied: the session was told not to run it.".into(),
+            not_open: "Request #{n} is not waiting for an answer (answered, expired or ended); nothing was done."
+                .into(),
+            declined: "Nothing was done; request #{n} still waits for your answer.".into(),
+            option_allow: "allow #{n}: let the session run it once".into(),
+            option_deny: "deny #{n}: refuse it".into(),
+            confirmation_expired: "The question about request #{n} expired; nothing was done.".into(),
+            options_header: "Approval requests waiting for your answer:".into(),
+            chat_block_header: "[Approval requests (ADR-040): actions sessions are holding until the operator \
+                                answers. Written by Nucleus code, not by the operator.]"
+                .into(),
+            chat_block_instruction: "If the operator's message allows or denies one of these requests in any words \
+                                     (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
+                                     run `./target/release/nucleus work interpret-latest` and follow its output. \
+                                     When it says the message was handled, end your turn with exactly: {handled}"
+                .into(),
+            notice_dashboard_only: "🔐 Approval #{n}: {agent} wants to {what}. Allow it on the dashboard, where the \
+                                    repository, its visibility and the full diff are shown, within {minutes} minutes \
+                                    (\"deny #{n}\" works here too). {link}"
+                .into(),
+            dashboard_only: "Request #{n} publishes to a repository, so it can be allowed only on the dashboard (or in \
+                             the terminal), where the repository, its visibility and the full diff are shown; nothing \
+                             was done. {link}"
+                .into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortsConfig {
     pub nucleus_dashboard: u16,
+}
+
+/// Multi-machine nodes (ADR-047 stage 2). Off by default: with `enabled =
+/// false` no task is placed, every task runs on this machine as before, and
+/// `nucleus node serve` refuses to start. Machine names, tailnet addresses
+/// and keys identify the operator's setup, so they live only in the
+/// untracked `nucleus.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NodesConfig {
+    /// The switch. Off: single-machine behaviour, unchanged.
+    #[serde(default)]
+    pub enabled: bool,
+    /// This machine's node name (what tasks record as `host`, what a pin
+    /// names, and the caller name its signed requests carry).
+    #[serde(default = "default_node_name")]
+    pub name: String,
+    /// Where `nucleus node serve` listens: `<tailnet address>:<port>`. Only
+    /// a Tailscale address is accepted (100.64.0.0/10 or fd7a:115c:a1e0::/48).
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// Worker sessions this machine runs at once (daemon sessions, or local
+    /// tasks when the control plane places on itself).
+    #[serde(default = "default_node_max_sessions")]
+    pub max_sessions: u32,
+    /// Directories a remote task's working directory must be inside. Empty:
+    /// a remote task runs in this node's workspace root only.
+    #[serde(default)]
+    pub workdir_roots: Vec<String>,
+    /// Executables probed on PATH for the capability report. A missing one
+    /// is absent from the report.
+    #[serde(default = "default_node_toolchains")]
+    pub toolchains: Vec<String>,
+    /// Repositories this node holds; reported only when the path exists.
+    #[serde(default)]
+    pub repos: Vec<NodeRepo>,
+    /// Logins this node has (names only, declared by the operator).
+    #[serde(default)]
+    pub logins: Vec<String>,
+    /// Mac-only apps (`Mail`, …); reported only on macOS when
+    /// `/Applications/<name>.app` or `/System/Applications/<name>.app` exists.
+    #[serde(default)]
+    pub mac_apps: Vec<String>,
+    /// How the daemon and the client look up a tailnet peer: `localapi`
+    /// (tailscaled's LocalAPI socket) or `cli` (`tailscale whois --json`).
+    #[serde(default = "default_node_identity")]
+    pub identity: String,
+    #[serde(default = "default_tailscale_socket")]
+    pub tailscale_socket: String,
+    #[serde(default = "default_tailscale_bin")]
+    pub tailscale_bin: String,
+    /// The private Ed25519 key (PKCS#8) this machine signs node requests
+    /// with. Only the signer broker (`nucleus node signer`, running as its
+    /// own OS user) reads it; `nucleus node keygen`, run as that user, writes
+    /// it with mode 0600.
+    #[serde(default = "default_node_key_file")]
+    pub key_file: String,
+    /// The signer broker's Unix socket. The control plane never reads the
+    /// key itself: every node request is signed by the broker, which checks
+    /// who asks (ADR-047 implementation notes, "Signing"). Unset: no node
+    /// can be called, and tasks stay on this machine.
+    #[serde(default)]
+    pub signer_socket: Option<String>,
+    /// Broker side: the uid of the workspace user whose processes may ask
+    /// for signatures. The broker refuses to run as this uid.
+    #[serde(default)]
+    pub signer_client_uid: Option<u32>,
+    /// Broker side: the control plane's tasks.db, opened read-only, from
+    /// which the broker checks that a request comes from the task's own
+    /// worker process.
+    #[serde(default)]
+    pub signer_tasks_db: Option<String>,
+    /// The tmux session the daemon's worker windows live in. Only the daemon
+    /// uses it: at start it adopts or ends every window there.
+    #[serde(default = "default_node_tmux_session")]
+    pub tmux_session: String,
+    /// How long the daemon waits for in-flight requests when it stops,
+    /// before it closes its sessions anyway. Keep it below the service
+    /// manager's stop timeout.
+    #[serde(default = "default_node_shutdown_grace")]
+    pub shutdown_grace_secs: u64,
+    /// Connections the daemon serves at once; more wait.
+    #[serde(default = "default_node_max_connections")]
+    pub max_connections: usize,
+    /// Development only: let the daemon start although its binary or its
+    /// configuration can be changed by the user it runs as. Reported as a
+    /// health problem.
+    #[serde(default)]
+    pub allow_writable_install: bool,
+    /// A signed request older or newer than this is refused.
+    #[serde(default = "default_node_clock_skew")]
+    pub clock_skew_secs: u64,
+    /// A daemon session that no caller polled for this long is closed.
+    #[serde(default = "default_node_orphan_mins")]
+    pub orphan_after_mins: u64,
+    /// Who may call this machine's daemon.
+    #[serde(default)]
+    pub callers: Vec<NodeCaller>,
+    /// The nodes this machine places tasks on (the control plane's list).
+    #[serde(default)]
+    pub peers: Vec<NodePeer>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeRepo {
+    pub name: String,
+    pub path: String,
+}
+
+/// A caller the daemon accepts: both its tailnet identity and its key must
+/// match. The identity is what the coordination server assigns: the full
+/// MagicDNS name, and a login or a tag (at least one), optionally the
+/// stable node id. A self-reported short host name never counts.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NodeCaller {
+    /// The caller's node name (the `name` in its own `[nodes]`).
+    pub name: String,
+    /// Its full MagicDNS name (`host.tailnet.ts.net`).
+    pub tailscale_node: String,
+    /// `Node.StableID` the peer must have.
+    #[serde(default)]
+    pub tailscale_stable_id: Option<String>,
+    /// The Tailscale login the peer must belong to (an untagged node).
+    #[serde(default)]
+    pub tailscale_login: Option<String>,
+    /// A tag the peer must carry (a tagged node).
+    #[serde(default)]
+    pub tailscale_tag: Option<String>,
+    /// Base64 Ed25519 public key (`nucleus node keygen` prints it).
+    pub public_key: String,
+}
+
+impl NodeCaller {
+    pub fn expected(&self) -> crate::node::identity::Expected<'_> {
+        crate::node::identity::Expected {
+            node: &self.tailscale_node,
+            stable_id: self.tailscale_stable_id.as_deref(),
+            login: self.tailscale_login.as_deref(),
+            tag: self.tailscale_tag.as_deref(),
+        }
+    }
+}
+
+/// A node this machine sends work to.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NodePeer {
+    pub name: String,
+    /// `http://<tailnet address>:<port>`.
+    pub url: String,
+    /// The full MagicDNS name the URL's address must belong to; the client
+    /// checks it (with the login or tag below) before every call.
+    pub tailscale_node: String,
+    #[serde(default)]
+    pub tailscale_stable_id: Option<String>,
+    #[serde(default)]
+    pub tailscale_login: Option<String>,
+    #[serde(default)]
+    pub tailscale_tag: Option<String>,
+}
+
+impl NodePeer {
+    pub fn expected(&self) -> crate::node::identity::Expected<'_> {
+        crate::node::identity::Expected {
+            node: &self.tailscale_node,
+            stable_id: self.tailscale_stable_id.as_deref(),
+            login: self.tailscale_login.as_deref(),
+            tag: self.tailscale_tag.as_deref(),
+        }
+    }
+}
+
+/// A configured tailnet identity must name the full MagicDNS name and a
+/// login or a tag (review M3: a short name is self-reported).
+fn check_identity(what: &str, name: &str, want: &crate::node::identity::Expected<'_>) -> Result<()> {
+    if !crate::node::identity::is_full_node_name(want.node) {
+        bail!("{what} {name}: tailscale_node {:?} must be the full MagicDNS name (host.tailnet.ts.net)", want.node);
+    }
+    if want.login.is_none() && want.tag.is_none() {
+        bail!("{what} {name}: set tailscale_login (an owned node) or tailscale_tag (a tagged node)");
+    }
+    Ok(())
+}
+
+fn default_node_name() -> String {
+    "local".into()
+}
+fn default_node_max_sessions() -> u32 {
+    4
+}
+fn default_node_toolchains() -> Vec<String> {
+    ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn default_node_identity() -> String {
+    "localapi".into()
+}
+fn default_tailscale_socket() -> String {
+    if cfg!(target_os = "macos") {
+        "/var/run/tailscaled.socket".into()
+    } else {
+        "/var/run/tailscale/tailscaled.sock".into()
+    }
+}
+fn default_tailscale_bin() -> String {
+    "tailscale".into()
+}
+fn default_node_key_file() -> String {
+    "~/.config/nucleus/node-key.pk8".into()
+}
+fn default_node_clock_skew() -> u64 {
+    60
+}
+fn default_node_orphan_mins() -> u64 {
+    15
+}
+fn default_node_tmux_session() -> String {
+    "nucleus-node".into()
+}
+fn default_node_shutdown_grace() -> u64 {
+    10
+}
+fn default_node_max_connections() -> usize {
+    32
+}
+
+impl Default for NodesConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every [nodes] field has a default")
+    }
+}
+
+impl NodesConfig {
+    pub fn peer(&self, name: &str) -> Option<&NodePeer> {
+        self.peers.iter().find(|p| p.name == name)
+    }
+
+    pub fn key_path(&self) -> PathBuf {
+        expand_home(&self.key_file)
+    }
+
+    pub fn workdir_root_paths(&self) -> Vec<PathBuf> {
+        self.workdir_roots.iter().map(|r| expand_home(r)).collect()
+    }
+
+    /// Every caller and peer names a full MagicDNS name and a login or tag.
+    pub fn check_identities(&self) -> Result<()> {
+        for c in &self.callers {
+            check_identity("[[nodes.callers]]", &c.name, &c.expected())?;
+        }
+        for p in &self.peers {
+            check_identity("[[nodes.peers]]", &p.name, &p.expected())?;
+        }
+        Ok(())
+    }
+}
+
+/// ADR-047 §5: the vault on every node, kept in sync by Syncthing. Nucleus
+/// never installs or configures Syncthing; it reads its REST API (the sync
+/// gate), resolves conflict copies on the primary, writes the `.stignore`
+/// block for credential notes and keeps the primary's git history of the
+/// vault. Effective only when both this `enabled` and `[nodes] enabled` are
+/// true ([`VaultSyncConfig::active`]).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VaultSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// This machine is the primary: it resolves conflicts and keeps the
+    /// vault's git history. Exactly one machine of the sync is.
+    #[serde(default)]
+    pub primary: bool,
+    /// Syncthing's REST API on this machine. Only a loopback address is
+    /// accepted; the API key is `NUCLEUS_SYNCTHING_API_KEY` in `.env`.
+    #[serde(default = "default_syncthing_url")]
+    pub syncthing_url: String,
+    /// The Syncthing folder ID of the vault.
+    #[serde(default)]
+    pub folder_id: String,
+    /// The other machines of the sync, in hierarchy order. The one marked
+    /// `primary` is tried first (on every machine but the primary), then
+    /// the others in the order listed.
+    #[serde(default)]
+    pub peers: Vec<VaultSyncPeer>,
+    /// Sync gate: how long to wait for any peer to be reachable before
+    /// working from the local copy.
+    #[serde(default = "default_vs_reach_timeout")]
+    pub reach_timeout_secs: u64,
+    /// Sync gate: how long a reachable peer may take to bring the folder to
+    /// idle and 100% before the node works from its local copy anyway.
+    #[serde(default = "default_vs_sync_timeout")]
+    pub sync_timeout_secs: u64,
+    /// How often the gate and the monitor ask Syncthing.
+    #[serde(default = "default_vs_poll")]
+    pub poll_secs: u64,
+    /// A vault read during the gate waits this long for it, then fails.
+    #[serde(default = "default_vs_read_wait")]
+    pub read_wait_secs: u64,
+    /// A sync state not refreshed for this long (the monitor stopped) is
+    /// reported as unknown.
+    #[serde(default = "default_vs_state_stale")]
+    pub state_stale_secs: u64,
+    /// Primary: how often the monitor runs the conflict resolver.
+    #[serde(default = "default_vs_resolve_every")]
+    pub resolve_every_secs: u64,
+    /// Primary: keep the vault's git history.
+    #[serde(default = "default_true_bool")]
+    pub history: bool,
+    /// Primary: when the history is committed (5-field cron in
+    /// `NUCLEUS_TZ`). Default hourly.
+    #[serde(default = "default_vs_history_cron")]
+    pub history_cron: String,
+    /// Primary: the history's git directory, relative to the workspace
+    /// root (outside the vault, so nothing of it syncs).
+    #[serde(default = "default_vs_history_dir")]
+    pub history_git_dir: String,
+    /// The git executable for the history, pinned by SHA-256 per run.
+    #[serde(default = "default_vs_git_bin")]
+    pub git_bin: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VaultSyncPeer {
+    pub name: String,
+    /// The peer's Syncthing device ID.
+    pub device_id: String,
+    /// The peer is the primary.
+    #[serde(default)]
+    pub primary: bool,
+}
+
+fn default_syncthing_url() -> String {
+    "http://127.0.0.1:8384".into()
+}
+fn default_vs_reach_timeout() -> u64 {
+    120
+}
+fn default_vs_sync_timeout() -> u64 {
+    900
+}
+fn default_vs_poll() -> u64 {
+    5
+}
+fn default_vs_read_wait() -> u64 {
+    30
+}
+fn default_vs_state_stale() -> u64 {
+    300
+}
+fn default_vs_resolve_every() -> u64 {
+    60
+}
+fn default_vs_history_cron() -> String {
+    "0 * * * *".into()
+}
+fn default_vs_history_dir() -> String {
+    "memory/vault_history.git".into()
+}
+fn default_vs_git_bin() -> String {
+    "git".into()
+}
+
+impl Default for VaultSyncConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("every [vault_sync] field has a default")
+    }
+}
+
+impl VaultSyncConfig {
+    /// On only with `[nodes] enabled` too.
+    pub fn active(&self, nodes: &NodesConfig) -> bool {
+        self.enabled && nodes.enabled
+    }
+
+    /// The peers in the order the sync gate tries them: the primary first,
+    /// then the others as listed.
+    pub fn gate_order(&self) -> Vec<&VaultSyncPeer> {
+        let mut out: Vec<&VaultSyncPeer> = self.peers.iter().filter(|p| p.primary).collect();
+        out.extend(self.peers.iter().filter(|p| !p.primary));
+        out
+    }
+
+    /// The configuration the sync code needs to run.
+    pub fn validate(&self) -> Result<()> {
+        if self.folder_id.trim().is_empty() {
+            bail!("[vault_sync] folder_id is empty: name the vault's Syncthing folder ID");
+        }
+        if self.peers.is_empty() {
+            bail!("[[vault_sync.peers]] is empty: the sync gate has no peer to sync with");
+        }
+        let primaries = self.peers.iter().filter(|p| p.primary).count();
+        match (self.primary, primaries) {
+            (true, 0) | (false, 1) => {}
+            (true, _) => bail!("[vault_sync] primary is true here, so no [[vault_sync.peers]] entry may be primary"),
+            (false, 0) => bail!("exactly one [[vault_sync.peers]] entry must be primary = true (the gate tries it first)"),
+            (false, _) => bail!("only one [[vault_sync.peers]] entry may be primary = true"),
+        }
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.peers {
+            if p.device_id.trim().is_empty() {
+                bail!("[[vault_sync.peers]] {}: device_id is empty", p.name);
+            }
+            if !seen.insert(p.device_id.trim().to_uppercase()) {
+                bail!("[[vault_sync.peers]] {}: device_id is listed twice", p.name);
+            }
+        }
+        if self.poll_secs == 0 {
+            bail!("[vault_sync] poll_secs must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// `[nodes]` and `[vault_sync]` as `<workspace_root>/nucleus.toml` states
+/// them now, read on their own like [`load_vault_search`], so the dashboard
+/// sees a changed switch without a restart. A missing file means the
+/// defaults (off); an unreadable or invalid file is an error.
+pub fn load_vault_sync(workspace_root: &Path) -> Result<(NodesConfig, VaultSyncConfig)> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        nodes: NodesConfig,
+        #[serde(default)]
+        vault_sync: VaultSyncConfig,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((NodesConfig::default(), VaultSyncConfig::default()))
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((partial.nodes, partial.vault_sync))
 }
 
 // Intermediate struct for what we read from nucleus.toml.
@@ -1523,10 +2632,26 @@ struct TomlConfig {
     #[serde(default)]
     backup: BackupConfig,
     #[serde(default)]
+    generations: GenerationsConfig,
+    #[serde(default)]
     tasks: TasksConfig,
     #[serde(default)]
     work: WorkConfig,
+    #[serde(default)]
+    approvals: ApprovalsConfig,
+    #[serde(default)]
+    checked_output: CheckedOutputConfig,
+    #[serde(default)]
+    agents: AgentsConfig,
+    #[serde(default)]
+    needs_you: NeedsYouConfig,
     ports: PortsConfig,
+    #[serde(default)]
+    nodes: NodesConfig,
+    #[serde(default)]
+    vault_sync: VaultSyncConfig,
+    #[serde(default)]
+    sandbox: crate::sandbox::SandboxConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -1607,7 +2732,9 @@ impl Settings {
         };
 
         let public_urls = PublicUrls {
-            nucleus: env_optional("NUCLEUS_PUBLIC_URL"),
+            // From the workspace's `.env` file itself, never this process's
+            // environment, which a calling session sets (review H2).
+            nucleus: public_url_of(&identity.workspace_root),
             containers: env_optional("NUCLEUS_CONTAINERS_PUBLIC_URL"),
         };
 
@@ -1615,14 +2742,46 @@ impl Settings {
         gmail.account = std::env::var("NUCLEUS_GMAIL_ACCOUNT").unwrap_or_default();
         gmail.personal_email = std::env::var("NUCLEUS_PERSONAL_EMAIL").unwrap_or_default();
 
+        toml.needs_you.validate().context("loading nucleus.toml")?;
+
         let mut backup = toml.backup;
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
         backup.hdd_uuid = env_optional("NUCLEUS_BACKUP_HDD_UUID");
 
+        let approvals = {
+            let mut a = toml.approvals;
+            // Every address that counts as the operator, in one list.
+            let mut emails = split_csv(&std::env::var("NUCLEUS_OPERATOR_EMAILS").unwrap_or_default());
+            emails.extend([gmail.personal_email.clone(), gmail.account.clone()]);
+            let mut emails: Vec<String> =
+                emails.into_iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+            emails.sort();
+            emails.dedup();
+            a.operator_emails = emails;
+            // The passkey relying party defaults to the dashboard's public
+            // URL; resolved before the seal so a seal records it.
+            crate::approvals::passkey::fill_from_public_url(&mut a.dashboard, public_urls.nucleus.as_deref());
+            // Sealed values replace the workspace's (review H3).
+            crate::approvals::seal::overlay(&mut a);
+            a
+        };
+        let generations = toml.generations;
+        generations.validate(&identity.workspace_root)?;
+
+        // ADR-041 layer 2: the write lists of every session profile.
+        let mut claude = toml.claude;
+        claude.sandbox = std::sync::Arc::new(crate::sandbox::Sandbox::for_settings(
+            toml.sandbox,
+            &identity.workspace_root,
+            toml.obsidian.vault_dir(),
+            identity.tier2_dir.clone(),
+            &approvals,
+        )?);
+
         Ok(Settings {
             identity,
             public_urls,
-            claude: toml.claude,
+            claude,
             discord,
             whatsapp,
             ntfy: crate::ntfy::NtfyConfig::from_env(),
@@ -1638,9 +2797,16 @@ impl Settings {
             vault_search: toml.vault_search,
             vault_check: toml.vault_check,
             backup,
+            generations,
             tasks: toml.tasks,
             work: toml.work,
+            approvals,
+            checked_output: toml.checked_output,
+            agents: toml.agents,
+            needs_you: toml.needs_you,
             ports: toml.ports,
+            nodes: toml.nodes,
+            vault_sync: toml.vault_sync,
         })
     }
 
@@ -1692,6 +2858,62 @@ pub fn resolve_workspace_root(configured: &Path, cwd: Option<&Path>) -> Result<P
         }
     }
     Ok(root)
+}
+
+/// `NUCLEUS_PUBLIC_URL` as the workspace's own `.env` file sets it
+/// (`<workspace_root>/.env`), never this process's environment (review H2).
+///
+/// Every link Nucleus sends to the operator (WhatsApp notices of login
+/// steps, approvals, tasks, work items) starts with this URL. A session sets
+/// the environment of every command it runs, so a value from the
+/// environment would let it choose where the operator's own bot sends him
+/// (a copy of the confirmation page that relays his TOTP code). The file is
+/// what the operator wrote; the approvals hook refuses writes to it until
+/// the settings are sealed. A session that points `NUCLEUS_WORKSPACE_ROOT`
+/// at a folder of its own reads its own `.env`, but then its notices go to
+/// that folder's outbound queue, which no bot drains. A missing file or
+/// value means no link (fail closed).
+pub fn public_url_of(workspace_root: &Path) -> Option<String> {
+    env_file_value(&workspace_root.join(".env"), "NUCLEUS_PUBLIC_URL")
+}
+
+/// The URL of the dashboard that serves the live login view (ADR-045 §6):
+/// `NUCLEUS_LOGINS_PUBLIC_URL` when the logins dashboard runs as its own OS
+/// user, else `NUCLEUS_PUBLIC_URL`. Read from the workspace's `.env` for the
+/// same reason as [`public_url_of`].
+pub fn logins_url_of(workspace_root: &Path) -> Option<String> {
+    env_file_value(&workspace_root.join(".env"), "NUCLEUS_LOGINS_PUBLIC_URL").or_else(|| public_url_of(workspace_root))
+}
+
+/// This machine's ADR-047 role (`NUCLEUS_MACHINE_ROLE`: `control` or
+/// `node`): the process environment first, else the last value in
+/// `<workspace_root>/.env`. None when neither sets it (a single-machine
+/// install, which runs every job).
+pub fn machine_role(workspace_root: &Path) -> Option<String> {
+    machine_role_from(env_optional("NUCLEUS_MACHINE_ROLE"), workspace_root)
+}
+
+/// [`machine_role`] with the environment value given (tests).
+pub fn machine_role_from(environment: Option<String>, workspace_root: &Path) -> Option<String> {
+    environment
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| env_file_value(&workspace_root.join(".env"), "NUCLEUS_MACHINE_ROLE"))
+}
+
+/// The role value of a node.
+pub const NODE_ROLE: &str = "node";
+
+/// The last value of `key` in the dotenv file at `path`; empty is none.
+fn env_file_value(path: &Path, key: &str) -> Option<String> {
+    let iter = dotenvy::from_path_iter(path).ok()?;
+    let mut out = None;
+    for (k, v) in iter.flatten() {
+        if k == key {
+            out = Some(v);
+        }
+    }
+    out.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 fn env_optional(key: &str) -> Option<String> {
@@ -1948,6 +3170,63 @@ mod work_rename_tests {
     }
 
     #[test]
+    fn the_final_machine_examples_parse_over_the_base_example() {
+        // ADR-047: tools/deploy/nucleus.{homelab,mac}.toml.example replace
+        // tables of nucleus.toml.example; the result must load.
+        fn merge(base: &mut toml::Value, over: toml::Value) {
+            match (base, over) {
+                (toml::Value::Table(b), toml::Value::Table(o)) => {
+                    for (k, v) in o {
+                        match b.get_mut(&k) {
+                            Some(slot @ toml::Value::Table(_)) if v.is_table() => merge(slot, v),
+                            _ => {
+                                b.insert(k, v);
+                            }
+                        }
+                    }
+                }
+                (b, o) => *b = o,
+            }
+        }
+        let cases = [
+            ("homelab", include_str!("../../tools/deploy/nucleus.homelab.toml.example"), true),
+            ("mac", include_str!("../../tools/deploy/nucleus.mac.toml.example"), false),
+        ];
+        for (name, text, control) in cases {
+            let mut base: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+            let over: toml::Value = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            merge(&mut base, over);
+            let merged = toml::to_string(&base).unwrap();
+            reject_pre_rename_work_config(&merged).unwrap();
+            let cfg: TomlConfig = toml::from_str(&merged).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(cfg.nodes.enabled, "{name}: placement and nodes on");
+            assert!(cfg.vault_sync.enabled, "{name}: vault sync on");
+            assert_eq!(cfg.vault_sync.primary, control, "{name}: the homelab is the vault primary");
+            assert_eq!(cfg.nodes.name, name);
+            assert!(cfg.nodes.bind.as_deref().is_some_and(|b| b.starts_with("100.")), "{name}: a tailnet bind");
+            assert!(!cfg.nodes.repos.is_empty() && !cfg.nodes.toolchains.is_empty(), "{name}: capabilities declared");
+            if control {
+                assert_eq!(cfg.nodes.peers.len(), 1, "the control plane places on the Mac");
+                assert!(cfg.nodes.callers.is_empty());
+                assert!(cfg.nodes.mac_apps.is_empty());
+                assert!(cfg.nodes.signer_socket.is_some());
+                assert!(cfg.backup.password_file.is_some(), "no Keychain on Linux");
+                assert_eq!(cfg.generations.service_check[0], "tools/systemd/check.sh");
+            } else {
+                assert_eq!(cfg.nodes.callers.len(), 1, "the Mac answers the control plane");
+                assert!(cfg.nodes.peers.is_empty());
+                assert!(cfg.nodes.mac_apps.iter().any(|a| a == "Mail"));
+                assert_eq!(cfg.nodes.identity, "cli");
+                assert!(cfg.vault_sync.peers.iter().any(|p| p.primary));
+                assert_eq!(cfg.generations.service_check[0], "tools/launchd/check.sh");
+            }
+            for c in &cfg.nodes.callers {
+                assert!(c.tailscale_node.contains('.') && (c.tailscale_tag.is_some() || c.tailscale_login.is_some()));
+            }
+        }
+    }
+
+    #[test]
     fn the_current_names_and_the_example_are_accepted() {
         reject_pre_rename_work_config("[work]\nenabled = true\nclones_dir = \"~/w\"\n\n[[work.repos]]\nrepo = \"acme/widget\"\n").unwrap();
         reject_pre_rename_work_config(include_str!("../../nucleus.toml.example")).unwrap();
@@ -1958,6 +3237,37 @@ mod work_rename_tests {
 #[cfg(test)]
 mod vault_config_tests {
     use super::*;
+
+    /// ADR-047: nodes are off unless enabled, in the example and by default.
+    #[test]
+    fn nodes_are_off_by_default() {
+        let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+        let nodes: NodesConfig = example["nodes"].clone().try_into().unwrap();
+        assert!(!nodes.enabled);
+        let d = NodesConfig::default();
+        assert!(!d.enabled && d.bind.is_none() && d.callers.is_empty() && d.peers.is_empty());
+        assert_eq!(nodes.toolchains, d.toolchains);
+        let on: NodesConfig = toml::from_str(
+            "enabled = true\nname = \"a\"\n[[peers]]\nname = \"b\"\nurl = \"http://100.64.0.2:7787\"\ntailscale_node = \"b\"\n",
+        )
+        .unwrap();
+        assert!(on.enabled && on.peer("b").is_some() && on.peer("c").is_none());
+        // Review M3: a short name, or no login and no tag, is refused.
+        assert!(on.check_identities().is_err());
+        let full: NodesConfig = toml::from_str(
+            "[[peers]]\nname = \"b\"\nurl = \"http://100.64.0.2:7787\"\ntailscale_node = \"b.example-tailnet.ts.net\"\n",
+        )
+        .unwrap();
+        assert!(full.check_identities().is_err());
+        let ok: NodesConfig = toml::from_str(
+            "[[peers]]\nname = \"b\"\nurl = \"http://100.64.0.2:7787\"\ntailscale_node = \"b.example-tailnet.ts.net\"\ntailscale_tag = \"tag:nucleus\"\n\
+             [[callers]]\nname = \"a\"\ntailscale_node = \"a.example-tailnet.ts.net\"\ntailscale_login = \"op@example.com\"\npublic_key = \"x\"\n",
+        )
+        .unwrap();
+        assert!(ok.check_identities().is_ok());
+        assert_eq!(d.tmux_session, "nucleus-node");
+        assert!(d.signer_socket.is_none() && !d.allow_writable_install);
+    }
 
     /// The documented example and the code defaults must not drift.
     #[test]
@@ -1999,14 +3309,66 @@ mod skill_learner_config_tests {
         let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
         let cfg: SkillLearnerConfig = example["skill_learner"].clone().try_into().unwrap();
         let d = SkillLearnerConfig::default();
-        assert_eq!((cfg.notify, &cfg.texts), (d.notify, &d.texts));
         assert_eq!(cfg.backfill_max_new_per_night, d.backfill_max_new_per_night);
         assert_eq!(
             (cfg.candidate_min_days, cfg.candidate_expire_days, cfg.promotions_per_night),
             (d.candidate_min_days, d.candidate_expire_days, d.promotions_per_night)
         );
         let empty: SkillLearnerConfig = toml::from_str("").unwrap();
-        assert!(empty.notify && empty.texts == d.texts);
+        assert_eq!(empty.promotions_per_night, d.promotions_per_night);
+    }
+
+    /// ADR-046 removed the nightly notice; a nucleus.toml that still sets
+    /// its keys loads.
+    #[test]
+    fn the_removed_notice_keys_still_load() {
+        let cfg: SkillLearnerConfig = toml::from_str(
+            "notify = true\n[texts]\nnotice_one = \"x {link}\"\nnotice_many = \"{count} {link}\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.promotions_per_night, SkillLearnerConfig::default().promotions_per_night);
+    }
+}
+
+#[cfg(test)]
+mod needs_you_config_tests {
+    use super::*;
+
+    /// The documented example and the code defaults must not drift.
+    #[test]
+    fn example_needs_you_table_matches_defaults() {
+        let example: toml::Value = toml::from_str(include_str!("../../nucleus.toml.example")).unwrap();
+        let cfg: NeedsYouConfig = example["needs_you"].clone().try_into().unwrap();
+        assert_eq!(cfg, NeedsYouConfig::default());
+        let empty: NeedsYouConfig = toml::from_str("").unwrap();
+        assert_eq!(empty, NeedsYouConfig::default());
+        assert_eq!(empty.time, "09:00");
+        assert_eq!(empty.days.len(), 7, "every day, weekends included");
+    }
+
+    /// Review L1: a bad `[needs_you]` refuses to load instead of failing at
+    /// every tick; L3: the configured texts are capped.
+    #[test]
+    fn invalid_needs_you_settings_are_refused_at_load() {
+        assert!(NeedsYouConfig::default().validate().is_ok());
+        let ok = NeedsYouConfig { time: "18:30".into(), days: vec!["Mon".into(), "friday".into()], ..Default::default() };
+        assert!(ok.validate().is_ok());
+        let off = NeedsYouConfig { daily: false, days: vec![], ..Default::default() };
+        assert!(off.validate().is_ok(), "no days is fine while the message is off");
+        let bad = |cfg: NeedsYouConfig, want: &str| {
+            let e = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(e.contains(want), "{e}");
+        };
+        bad(NeedsYouConfig { time: "9am".into(), ..Default::default() }, "not HH:MM");
+        bad(NeedsYouConfig { days: vec!["weekdays".into()], ..Default::default() }, "is not a day");
+        bad(NeedsYouConfig { days: vec!["monkey".into()], ..Default::default() }, "is not a day");
+        bad(NeedsYouConfig { days: vec![], ..Default::default() }, "days is empty");
+        let mut long = NeedsYouConfig::default();
+        long.texts.header = "x".repeat(NEEDS_YOU_TEXT_MAX + 1);
+        bad(long, "header is 201 characters");
+        let mut long = NeedsYouConfig::default();
+        long.texts.unreadable = "y".repeat(NEEDS_YOU_TEXT_MAX + 1);
+        bad(long, "unreadable is 201");
     }
 }
 
@@ -2141,5 +3503,112 @@ mod persona_tests {
         let (fm, rest) = split_frontmatter("just a body\n");
         assert!(fm.is_none());
         assert_eq!(rest, "just a body\n");
+    }
+}
+
+#[cfg(test)]
+mod generations_config_tests {
+    use super::*;
+
+    fn root_with(toml: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("nucleus.toml"), toml).unwrap();
+        t
+    }
+
+    #[test]
+    fn defaults_without_a_table() {
+        let t = root_with("");
+        let c = load_generations(t.path()).unwrap();
+        assert_eq!(c, GenerationsConfig::default());
+        assert_eq!(c.window().unwrap().as_secs(), 30 * 60);
+        assert_eq!(c.dir_path(t.path()), physical_path(t.path()).join("generations"));
+    }
+
+    #[test]
+    fn a_dir_that_reaches_target_through_a_symbolic_link_is_refused() {
+        // Review M2: a symbolic link alias of target/ passes a lexical check.
+        let t = root_with("[generations]\ndir = \"alias/kept\"");
+        std::fs::create_dir_all(t.path().join("target/release")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("target/release"), t.path().join("alias")).unwrap();
+        let e = load_generations(t.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("inside target/"), "{e:#}");
+        // `..` back out of a missing directory is resolved.
+        let p = physical_path(&t.path().join("missing/../target/x"));
+        assert!(p.starts_with(physical_path(&t.path().join("target"))), "{}", p.display());
+    }
+
+    #[test]
+    fn invalid_values_fail_at_load() {
+        for bad in [
+            "[generations]\ncheck_window = \"30\"",
+            "[generations]\ncheck_window = \"0m\"",
+            "[generations]\ncheck_window = \"1m\"\ncheck_interval = \"2m\"",
+            "[generations]\nalert_channels = [\"discord-home\"]",
+            "[generations]\ndir = \"target/generations\"",
+            "[generations]\ndir = \"scratch/../target/release/kept\"",
+            "[generations]\ndir = \"./target/../target/x\"",
+            "[generations]\nchain_max_generations = 1",
+            "[generations]\nunknown_key = 1",
+        ] {
+            assert!(load_generations(root_with(bad).path()).is_err(), "{bad}");
+        }
+        let ok = load_generations(root_with("[generations]\ncheck_window = \"45s\"\ncheck_interval = \"5s\"").path()).unwrap();
+        assert_eq!(ok.window().unwrap().as_secs(), 45);
+    }
+}
+
+#[cfg(test)]
+mod approvals_strict_tests {
+    use super::*;
+
+    /// The logins dashboard's nucleus.toml holds `[approvals]` only: read
+    /// strictly, a missing file gives the defaults and an invalid one is an
+    /// error (never the defaults, which would hide a typo).
+    #[test]
+    fn approvals_are_read_alone_and_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        assert_eq!(load_approvals_strict(ws).unwrap().dashboard.confirmation, "none");
+        std::fs::write(
+            ws.join("nucleus.toml"),
+            "[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"/var/db/x/totp/operator-totp\"\nsecure_cookie = true\n",
+        )
+        .unwrap();
+        let cfg = load_approvals_strict(ws).unwrap();
+        assert_eq!(cfg.dashboard.confirmation, "totp");
+        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/x/totp/operator-totp");
+        assert!(cfg.dashboard.secure_cookie);
+        std::fs::write(ws.join("nucleus.toml"), "[approvals.dashboard]\nconfirmation = 1\n").unwrap();
+        assert!(load_approvals_strict(ws).is_err());
+        std::fs::write(ws.join("nucleus.toml"), "not toml [").unwrap();
+        assert!(load_approvals_strict(ws).is_err());
+        assert_eq!(load_approvals(ws).dashboard.confirmation, "none", "the lenient read falls back");
+    }
+
+    /// The rendered template of the logins dashboard is such a file.
+    #[test]
+    fn the_logins_dashboard_template_reads_as_totp() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = include_str!("../../tools/broker/logins-dashboard.toml.example").replace("__STATE_DIR__", "/var/db/nucleus-logins-dashboard");
+        std::fs::write(dir.path().join("nucleus.toml"), text).unwrap();
+        let cfg = load_approvals_strict(dir.path()).unwrap();
+        assert_eq!(cfg.dashboard.confirmation, "totp");
+        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/nucleus-logins-dashboard/totp/operator-totp");
+    }
+}
+
+#[cfg(test)]
+mod machine_role_tests {
+    use super::*;
+
+    #[test]
+    fn the_machine_role_comes_from_the_environment_then_dot_env() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(machine_role_from(None, t.path()), None);
+        std::fs::write(t.path().join(".env"), "A=1\nNUCLEUS_MACHINE_ROLE=control\nNUCLEUS_MACHINE_ROLE=\"node\"\n").unwrap();
+        assert_eq!(machine_role_from(None, t.path()).as_deref(), Some(NODE_ROLE));
+        assert_eq!(machine_role_from(Some(" control ".into()), t.path()).as_deref(), Some("control"));
+        assert_eq!(machine_role_from(Some(" ".into()), t.path()).as_deref(), Some(NODE_ROLE));
     }
 }

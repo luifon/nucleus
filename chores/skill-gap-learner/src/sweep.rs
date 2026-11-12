@@ -323,8 +323,7 @@ async fn load(env: &Env<'_>, c: &Candidate, window: usize) -> Result<Loaded> {
 }
 
 /// A pass that stopped on an error, with what it did until then: the
-/// suggestions it filed before the error are stored and still need their
-/// notice.
+/// suggestions it filed before the error are stored and still counted.
 #[derive(Debug)]
 pub struct PassFailed {
     pub report: Box<PassReport>,

@@ -1,0 +1,20 @@
+# ADR-039 amendment: when the off-site copy runs. Rule: start and finish
+# outside the ADR-039 backup's window (05:30 in [backup] cron, retrying for
+# [backup] retry_minutes = 60, then forget --prune). The copy reads the
+# sources without a lock, so an overlap cannot block that backup; the rule
+# keeps the copy from reading a repository while its prune deletes packs
+# (which would only fail the copy until the next night). 00:30 + 15 min of
+# random delay + TimeoutStartSec=4h ends by 04:45. It copies the previous
+# morning's snapshot. A missed run (the homelab was off) runs at the next
+# boot.
+
+[Unit]
+Description=Nightly Nucleus off-site backup copy
+
+[Timer]
+OnCalendar=*-*-* 00:30:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

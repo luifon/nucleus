@@ -106,6 +106,14 @@ Use `__USER_HOME__` and let `tools/launchd/install.sh` substitute `$HOME`
 at install time. We've hit this once — the discord bot couldn't find
 `claude` when launchd-spawned despite a working shell. Don't recreate.
 
+The same holds for the systemd user units on Linux (ADR-047). Both sets of
+templates are generated from `tools/jobs.toml`: edit a job there, run
+`./target/release/nucleus deploy units write`, and never edit a
+`tools/launchd/*.plist.example` or generated `tools/systemd/nucleus-*`
+template by hand (`cargo test -p deploy` fails on drift). Each machine's
+`NUCLEUS_MACHINE_ROLE` (`control` / `node`) decides which jobs its install
+script installs.
+
 ## Rule 6 — Outbound messages to shared audiences need explicit user authorization
 
 Both bots can technically send anywhere their accounts are authed for. Before
@@ -297,8 +305,13 @@ gated one-shots keep watching every tick ("fire as soon as X" — e.g.
 appears). `--condition-mode change` fires only on a false→true
 transition (a persistently-true condition alerts once, not every
 match). Truthy stdout of the form `{"context":"..."}` is appended to
-the fire payload as evidence. Use this instead of scheduling a
-skill-fire that spawns a session just to discover there's nothing to
+the fire payload as evidence. A `--condition` or `--fallback-cmd` runs
+later outside the sandbox (ADR-041 M7): a watcher created from a session
+waits for the operator's approval of its command (an ADR-040 request that
+shows the exact command; until then the condition counts as false), so tell
+him the request number and do not retry. From his terminal it runs at once. The approval
+covers the script files the command runs (their SHA-256): a changed script
+waits for a new approval. Use this instead of scheduling a skill-fire that spawns a session just to discover there's nothing to
 do — the check costs a subprocess, the session only spawns on change.
 A broken watcher (timeout/spawn failure) is recorded as a failure;
 one-shots auto-pause on it, fix the script and `reminders resume`.
@@ -315,8 +328,9 @@ Other subcommands:
 - `reminders history [--days N] [--channel c] [--reminder id]` — audit
   log of fire attempts (per channel, success/error)
 
-Delivery is once-per-minute via launchd (`reminders-tick.plist`,
-`StartInterval=60`). A reminder due at 16:45:00 fires somewhere in
+Delivery is once-per-minute by the `reminders-tick` job (`tools/jobs.toml`:
+a launchd plist on the Mac, a systemd timer on Linux), on the machine that
+runs the control plane (ADR-047); a node refuses `reminders`. A reminder due at 16:45:00 fires somewhere in
 [16:45:00, 16:45:59]. **Fire-late policy:** if `next_fire_at` is in
 the past (laptop closed, missed minute, whatever) the next tick fires
 it anyway — one delivery, then advance to the next future match.
@@ -467,7 +481,10 @@ No pass writes a skill. The operator decides them with
 dashboard; accept writes into `.nucleus/.claude/skills/` with
 `flavor: learned` + `created_by: agent`, after the SKILL.md contract check
 (the `# Failure modes` requirement below is enforced mechanically), and
-moves retired skills to `.archive/` (never deletes). The only change the
+moves retired skills to `.archive/` (never deletes). The same nightly run
+reviews the operator's own sessions in repositories that have an engineer
+and in area agents' folders and files **knowledge suggestions** for that
+profile (ADR-042), decided with `nucleus agents knowledge …`. The only change the
 learner makes without the operator is the archive of agent-created,
 unpinned skills idle past `archive_after_days`. `nucleus skill-gap-learner
 backlog` lists sessions whose completed turns wait too long for review.
@@ -551,7 +568,10 @@ JSON-parsed numbers.
   <venue>` outside a chat session; inside the WhatsApp DM session the origin
   comes from the session's task scope). Inspect or stop tasks with
   `tasks list|status|output|cancel`. The result is delivered to the origin
-  automatically; do not message the operator about it yourself.
+  automatically; do not message the operator about it yourself. With
+  `[nodes] enabled` (ADR-047) a task the operator starts may be placed with
+  `--host <node>` or `--requires <key>` (`app:Mail`, `needs:mac`, …); a
+  chat session cannot pass them, and its tasks stay on the control plane.
 - The tasks CLI, `session-send` and the WhatsApp send scripts decide what a
   caller may do from the process tree: the start environment of the
   outermost ancestor that carries `NUCLEUS_SESSION` (`core/src/caller.rs`,
@@ -733,6 +753,52 @@ JSON-parsed numbers.
   from the first read fails closed. Task titles and branch names are code-owned;
   issue text reaches a session only inside the data fence. The PR body is built from code-owned fields, and the
   diff and all public text pass `tools/check-secrets.sh` first.
+
+## Rule 15 — "Ask me first" approvals (ADR-040)
+
+- A global `PreToolUse` hook (`nucleus approvals hook`, installed by
+  `tools/hooks/install-approvals-hook.sh`) holds sending email, moving or
+  deleting many mail messages at once, calendar invites to anyone but the
+  operator, form submissions on the configured sites, `git push` outside the
+  work pipeline, and deletes the ADR-041 delete guard escalates. When it
+  refuses a call with "waiting for approval #N", end your turn with exactly
+  that line. Do not retry, rephrase or work around the call. After the
+  approval, run exactly the same call once, unchanged.
+- A call the hook cannot resolve (a message piped from another command, an
+  expansion, a script that builds the message) is refused; rewrite it with
+  the destinations and the payload as arguments or files named in the
+  command.
+- Never answer an approval request yourself, and never touch what an
+  answer depends on: the hook refuses writes to `memory/approvals.db`, the
+  epoch marker, the installed hook files, Claude Code settings files, git's
+  hooks folder, and (until the settings are sealed) `nucleus.toml` and
+  `.env`; reads of the secrets under `~/.config/nucleus/`; running the hook
+  by hand; and typing an answer into a pane. `nucleus approvals allow`,
+  `rules add` and `seal` need the operator's terminal and a TOTP code typed
+  on it; in an interactive session the operator answers in the chat
+  (`allow #N` / `deny #N`, read from the prompt hook, never from the
+  transcript); background requests are answered on WhatsApp (through the
+  ADR-036 interpreter) or on the dashboard behind the ADR-040 §6
+  confirmation.
+- Every `git push` is also checked by git's pre-push hook
+  (`tools/hooks/approvals-pre-push.sh`): never push with `--no-verify`, a
+  changed `core.hooksPath` or `GIT_*` variables.
+- The ADR-041 delete guard (`delete-guard`, a second global `PreToolUse`
+  hook) refuses a Bash command that deletes or overwrites and returns the
+  exact list of what it would remove with a token. Check the list, then
+  send the same command again with `# delete-guard: <token>` at its end;
+  a changed list or command needs a new token. A command it cannot read
+  (a variable in a delete operand, `eval` of built text, inline code that
+  deletes) is refused: rewrite it in a plain form, or move the files to
+  the Trash. Large, outside or top-level deletes become an approval
+  request as above.
+- `memory/approvals.db` is written only through `nucleus_core::approvals`;
+  its rows carry a MAC under a key outside the workspace. ADR-040 and
+  ADR-043 share one authorization epoch (`memory/authorization-epoch.json`,
+  written only by `nucleus_core::authz_epoch`): a restore of database
+  snapshots starts a new one, which ends every outstanding grant, request
+  and confirmation (ADR-043 §4).
+  Details: `docs/ADR-040-implementation-notes.md`.
 
 ## When in doubt
 

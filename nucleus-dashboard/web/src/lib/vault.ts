@@ -46,6 +46,7 @@ export const FINDING_KINDS: { kind: string; label: string }[] = [
   { kind: "unknown_source", label: "unknown source" },
   { kind: "empty_file", label: "empty files" },
   { kind: "oversized", label: "oversized, not checked" },
+  { kind: "sync_conflict", label: "sync conflicts, not merged" },
 ];
 
 export type FindingGroup = { kind: string; label: string; findings: VaultFinding[] };
@@ -72,6 +73,7 @@ export const COUNT_COLUMNS: { key: keyof CheckCounts; label: string }[] = [
   { key: "unknown_source", label: "unknown source" },
   { key: "empty_files", label: "empty files" },
   { key: "oversized", label: "oversized" },
+  { key: "sync_conflicts", label: "sync conflicts" },
   { key: "fixed", label: "fixed" },
 ];
 
@@ -87,4 +89,14 @@ export function formatDelta(d: number): string {
   if (d > 0) return `+${d}`;
   if (d < 0) return `−${Math.abs(d)}`;
   return "±0";
+}
+
+export type VaultTab = "recent" | "search" | "check" | "conflicts";
+
+/** The vault page's tab. Tabs map to routes so the WhatsApp summary can
+ *  link straight to the check (`/vault/check`); a "what needs you" link
+ *  (`/vault?conflict=N`, ADR-046) opens the conflicts tab. */
+export function vaultTab(path: string | undefined, query: URLSearchParams): VaultTab {
+  if (path === "search" || path === "check" || path === "conflicts") return path;
+  return query.has("conflict") ? "conflicts" : "recent";
 }

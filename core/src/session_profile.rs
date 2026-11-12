@@ -25,6 +25,7 @@ use crate::claude_session::{
     AskOptions, PoolConfig, Session, SpawnOptions, transcript_ends_with_clean_reply_async,
 };
 use crate::config::ClaudeConfig;
+use crate::sandbox::{SandboxSpec, WriteProfile};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,7 +63,13 @@ fn resolve_permission_mode(claude: &ClaudeConfig) -> Option<PermissionMode> {
     }
 }
 
-fn base_spawn(ctx: &ProfileContext) -> SpawnOptions {
+/// The write sandbox (ADR-041 layer 2) a profile's sessions get: the
+/// Settings-derived `[sandbox]` with the profile's write lists.
+fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
+    SandboxSpec { sandbox: ctx.claude.sandbox.clone(), profile }
+}
+
+fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
     SpawnOptions {
         workspace_root: ctx.workspace_root.to_path_buf(),
         append_system_prompt: None,
@@ -81,6 +88,7 @@ fn base_spawn(ctx: &ProfileContext) -> SpawnOptions {
         env: vec![],
         state_root: None,
         no_tools: false,
+        sandbox: Some(sandbox_spec(ctx, write)),
     }
 }
 
@@ -89,7 +97,7 @@ impl SessionProfile {
     /// distiller passes). 180s ceiling, 3s quiescence, end_turn-gated.
     pub fn one_shot_utility(ctx: &ProfileContext) -> Self {
         Self {
-            spawn: base_spawn(ctx),
+            spawn: base_spawn(ctx, WriteProfile::Utility),
             ask: AskOptions {
                 max_wait: Duration::from_secs(180),
                 quiescent_window: Duration::from_secs(3),
@@ -105,7 +113,7 @@ impl SessionProfile {
     /// daily-report skill-fire failure mode, 2026-05-26).
     pub fn one_shot_agentic(ctx: &ProfileContext) -> Self {
         Self {
-            spawn: base_spawn(ctx),
+            spawn: base_spawn(ctx, WriteProfile::Agentic),
             ask: AskOptions {
                 max_wait: Duration::from_secs(300),
                 quiescent_window: Duration::from_secs(5),
@@ -134,7 +142,7 @@ impl SessionProfile {
     /// the argv ignore `add_dirs` and `allowed_tools`, so the chainable
     /// setters cannot widen it. 120s ceiling.
     pub fn one_shot_no_tools(ctx: &ProfileContext) -> Self {
-        let mut spawn = base_spawn(ctx);
+        let mut spawn = base_spawn(ctx, WriteProfile::NoBash);
         spawn.permission_mode = Some(PermissionMode::DontAsk);
         spawn.no_tools = true;
         Self {
@@ -209,10 +217,26 @@ impl SessionProfile {
         self
     }
 
+    /// The write lists of another kind of session (ADR-041 layer 2): the
+    /// task workers map their [`crate::tasks::WorkerProfile`] here. The
+    /// sandbox configuration itself stays the Settings-derived one.
+    pub fn sandbox_profile(mut self, profile: WriteProfile) -> Self {
+        if let Some(spec) = &mut self.spawn.sandbox {
+            spec.profile = profile;
+        }
+        self
+    }
+
     /// Add tool patterns on top of the Settings denylist (never replaces it).
     pub fn extend_disallowed_tools(mut self, extra: Vec<String>) -> Self {
         self.spawn.disallowed_tools.extend(extra);
         self
+    }
+
+    /// Read-only view of the resolved spawn options (posture comparisons,
+    /// ADR-047 review L5). Spawning still goes through [`Self::spawn`].
+    pub fn spawn_options(&self) -> &SpawnOptions {
+        &self.spawn
     }
 
     /// The options a profile resolved to. Test-only: production call sites
@@ -280,15 +304,20 @@ impl SessionProfile {
             .spawn()
             .await
             .with_context(|| format!("spawning one-shot session ({label})"))?;
+        let started = chrono::Utc::now();
         let raw = session.ask(message, ask).await;
         let session_id = session.session_id().to_string();
+        // ADR-044: read before close(), from the ask's own start (a daily
+        // session's transcript holds earlier fires too).
+        let turn_started = session.last_turn_started().unwrap_or(started);
+        let tool_failures = session.last_turn_tool_failures().await;
         // Capture before close(); the transcript persists after the tmux
         // window dies, so the caller can inspect how the session ended.
         let transcript_path = session.transcript_path().to_path_buf();
         let _ = session.close().await;
         let reply = raw.with_context(|| format!("one-shot ask() failed ({label})"))?;
         let ended_clean = transcript_ends_with_clean_reply_async(&transcript_path).await;
-        Ok(OneShotOutcome { reply, session_id, transcript_path, ended_clean })
+        Ok(OneShotOutcome { reply, session_id, transcript_path, ended_clean, turn_started, tool_failures })
     }
 }
 
@@ -304,6 +333,10 @@ pub struct OneShotOutcome {
     /// model's monologue under the operator's identity (a daily-report fire,
     /// 2026-05-25 and 2026-05-26).
     pub ended_clean: bool,
+    /// When the ask's turn started, and the tools whose failed calls in it
+    /// no later success answered (ADR-044 §1).
+    pub turn_started: chrono::DateTime<chrono::Utc>,
+    pub tool_failures: Vec<String>,
 }
 
 /// Pool profile for interactive conversational venues (Discord, dashboard
@@ -327,6 +360,9 @@ pub fn interactive_pool(
             tmux_session: ctx.tmux_session.to_string(),
             idle_timeout,
             agent_label: Some(ctx.agent_label.to_string()),
+            // Chat venues (Discord, the dashboard chat) write where skill
+            // fires do.
+            sandbox: Some(sandbox_spec(ctx, WriteProfile::Agentic)),
         },
         AskOptions {
             max_wait: Duration::from_secs(180),
@@ -347,6 +383,7 @@ mod tests {
                 binary: "claude".into(),
                 permission_mode: "auto".into(),
                 disallowed_tools: vec!["Bash(rm *)".into()],
+                sandbox: Default::default(),
             },
         )
     }

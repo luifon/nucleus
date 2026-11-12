@@ -32,6 +32,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct RemindersState {
     pub pool: SqlitePool,
+    /// The workspace root: cancelling removes the reminder's recorded
+    /// commands from `memory/reminder-commands.db` (review round 3 F3).
+    pub workspace_root: std::path::PathBuf,
 }
 
 pub fn router(state: Arc<RemindersState>) -> Router {
@@ -193,9 +196,9 @@ async fn cancel(
     State(s): State<Arc<RemindersState>>,
     Json(req): Json<IdReq>,
 ) -> Result<Json<ReminderView>, RemindersError> {
-    let changed = store::cancel(&s.pool, req.id)
+    let changed = reminders::commands::cancel_with_commands(&s.workspace_root, &s.pool, req.id)
         .await
-        .map_err(|e| RemindersError::Other(e.to_string()))?;
+        .map_err(|e| RemindersError::Other(format!("{e:#}")))?;
     if !changed {
         return Err(RemindersError::NotFound(req.id));
     }
@@ -266,5 +269,37 @@ impl IntoResponse for RemindersError {
             Self::Other(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (code, Json(serde_json::json!({ "error": msg }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review round 3 F3: cancelling on the dashboard removes the reminder's
+    /// recorded commands, so setting its row back to `active` runs nothing.
+    #[tokio::test]
+    async fn the_dashboard_cancel_removes_the_recorded_commands() {
+        nucleus_core::approvals::seal::use_key_for_tests(b"dashboard crate test key");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool = store::open(&d.path().join("memory/reminders.db")).await.unwrap();
+        let id = store::insert_with_channels(
+            &pool, Some("t"), "", "*/5 * * * *", false, Utc::now(), &["whatsapp-dm".to_string()], "user",
+            Some("run"), Some(("true", "while-true")), None, Some("echo fallback"),
+        )
+        .await
+        .unwrap();
+        let cmds = reminders::commands::open(d.path()).await.unwrap();
+        cmds.record(id, reminders::commands::Kind::Condition, "true").await.unwrap();
+        cmds.record(id, reminders::commands::Kind::Fallback, "echo fallback").await.unwrap();
+        let state = Arc::new(RemindersState { pool: pool.clone(), workspace_root: d.path().to_path_buf() });
+        let view = cancel(State(state), Json(IdReq { id })).await.map_err(|e| format!("{e:?}")).unwrap();
+        assert_eq!(view.0.inner.status, "cancelled");
+        // A session sets the row back to active.
+        sqlx::query("UPDATE reminders SET status = 'active' WHERE id = ?1").bind(id).execute(&pool).await.unwrap();
+        assert!(!cmds.is_recorded(id, reminders::commands::Kind::Condition, "true").await.unwrap());
+        assert!(!cmds.is_recorded(id, reminders::commands::Kind::Fallback, "echo fallback").await.unwrap());
+        cmds.close().await;
     }
 }

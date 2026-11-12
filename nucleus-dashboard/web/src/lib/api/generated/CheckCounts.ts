@@ -14,6 +14,10 @@ unknown_source: number, empty_files: number,
  */
 oversized: number,
 /**
+ * Syncthing conflict copies left in the vault (ADR-047).
+ */
+sync_conflicts: number,
+/**
  * Fixes applied in this run.
  */
 fixed: number, };

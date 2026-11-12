@@ -30,6 +30,8 @@ pub struct ChatState {
     pub ask_options: AskOptions,
     /// Settings posture for the one-shot title generator.
     pub claude: ClaudeConfig,
+    /// ADR-044: the reply check's windows and note texts.
+    pub checked_output: nucleus_core::config::CheckedOutputConfig,
     pub persona_display_name: String,
     /// Turns and titles running for a chat after their request returned.
     pub background: Background,
@@ -185,7 +187,8 @@ async fn get_info(State(s): State<Arc<ChatState>>) -> Json<ChatInfo> {
 }
 
 /// Versioned migrations (ADR-020).
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
+    nucleus_core::migrate::Migration {
     version: 1,
     name: "baseline-obsidian-chat",
     step: nucleus_core::migrate::Step::Sql(
@@ -207,10 +210,20 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate:
         CREATE INDEX IF NOT EXISTS idx_obs_msgs_chat ON obsidian_messages(chat_id)
         "#,
     ),
-}];
+    },
+    // ADR-042 §8: one row per turn, for the agents' track record.
+    nucleus_core::migrate::Migration {
+        version: 2,
+        name: "adr042-venue-turns",
+        step: nucleus_core::migrate::Step::Sql(nucleus_core::venue_turns::TABLE_SQL),
+    },
+];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: "memory/chat.db", migrations: MIGRATIONS };
 
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
-    nucleus_core::migrate::migrate(pool, MIGRATIONS).await?;
+    nucleus_core::migrate::migrate(pool, &SCHEMA).await?;
     Ok(())
 }
 
@@ -363,7 +376,18 @@ async fn send_message(
 /// failed turn, so the page never waits on a task that no longer runs.
 async fn run_turn(s: Arc<ChatState>, chat: ChatRow, message: String, mut guard: TurnGuard) {
     let id = chat.id.clone();
-    let StoredTurn { ask: ask_result, titling } = match complete_turn(&s, &chat, &message, &mut guard).await {
+    let started = Utc::now().to_rfc3339();
+    let turn = complete_turn(&s, &chat, &message, &mut guard).await;
+    // ADR-042 §8: the turn's record for the track record.
+    let (ok, noted) = match &turn {
+        Ok(Some(t)) => (true, t.noted),
+        Ok(None) => (true, false),
+        Err(_) => (false, false),
+    };
+    if let Err(e) = nucleus_core::venue_turns::record(&s.pool, &started, ok, noted).await {
+        tracing::warn!(chat = %id, "recording the chat turn failed: {e:#}");
+    }
+    let StoredTurn { ask: ask_result, titling, .. } = match turn {
         Ok(Some(stored)) => stored,
         // The chat was deleted while the turn ran; nothing to show.
         Ok(None) => return,
@@ -397,6 +421,8 @@ async fn run_turn(s: Arc<ChatState>, chat: ChatRow, message: String, mut guard: 
 struct StoredTurn {
     ask: AskResult,
     titling: Option<TitlingGuard>,
+    /// Code added ADR-044 notes to the reply.
+    noted: bool,
 }
 
 /// Ask the chat's session and store the user message and the reply in one
@@ -419,10 +445,23 @@ async fn complete_turn(
         s.vault_path, message
     );
 
-    let ask_result = s
+    let mut ask_result = s
         .sessions
         .ask(&chat.id, &prompt, chat.claude_session_id.clone(), s.ask_options.clone())
         .await?;
+    // ADR-044: code adds its notes (tool failures the reply does not
+    // mention, action statements no store confirms) before the reply is
+    // stored and shown.
+    let raw_reply = ask_result.reply.clone();
+    ask_result.reply = nucleus_core::checked_output::check_reply(
+        &s.workspace_root,
+        &s.checked_output,
+        &nucleus_core::checked_output::ListScope::Operator,
+        &ask_result.reply,
+        &ask_result.tool_failures,
+        ask_result.turn_started,
+    )
+    .await;
 
     let assistant_now = Utc::now().to_rfc3339();
     let _gate = s.commit_gate.write().await;
@@ -458,7 +497,8 @@ async fn complete_turn(
     tx.commit().await?;
     let titling = if chat.title.is_none() { s.background.start_titling(&chat.id) } else { None };
     guard.finish(None);
-    Ok(Some(StoredTurn { ask: ask_result, titling }))
+    let noted = ask_result.reply != raw_reply;
+    Ok(Some(StoredTurn { ask: ask_result, titling, noted }))
 }
 
 /// Title the chat in a separate one-shot session, in a task of its own: it

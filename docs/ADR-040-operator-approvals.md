@@ -1,7 +1,10 @@
 # ADR-040 — "Ask me first" approvals
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12, not installed (the operator runs
+`tools/hooks/install-approvals-hook.sh` on each machine). Not built:
+footnotes 1 and 2. What was built and the decisions of the review rounds
+are in [ADR-040-implementation-notes.md](ADR-040-implementation-notes.md).
 
 **Relates to:**
 - [ADR-003](ADR-003-permissions.md) — amended. ADR-003 has two levels for
@@ -67,6 +70,10 @@ approval:
 - Deleting files outside the session's own working folder. ADR-041 decides
   when a delete needs the operator; when it does, it creates a request of
   this ADR.
+- A condition or fallback command that a Claude session sets on a reminder
+  (ADR-041 §4): the reminder is stored and its command waits for a request
+  of this ADR (kind `reminder_command`); Nucleus records the command when
+  the operator approves.
 
 Out of scope: posting to social media, GitHub comments outside the work
 pipeline, and payments. Nucleus does not do these and will not.
@@ -86,8 +93,9 @@ bot can reach. See footnote 1 for the planned contacts feature.
 2. The hook's refusal text tells the session to end its turn with
    "waiting for approval #N". The session does not retry on its own.
 3. When the operator approves, Nucleus types a code-written message into
-   that session (a typed prompt, ADR-021 and ADR-033). The hook then allows
-   that exact action once, within 10 minutes of the approval. At that
+   that session (a typed prompt, ADR-021 and ADR-033). The hook then lets
+   that exact action pass once, within 10 minutes of the approval
+   (`[approvals] grant_minutes`). At that
    attempt the hook resolves the action again and computes its action hash
    again; it allows the call only when the new hash equals the approved
    one. An action whose hash differs is a new request.
@@ -129,20 +137,23 @@ delete has no manifest.
 What each attempt carries:
 
 - the first attempt carries nothing; the hook records the request, or for
-  a delete under ADR-041's threshold returns the manifest and its hash;
-- a second attempt of a delete under ADR-041's threshold carries the
-  manifest hash (ADR-041 §1.4);
-- an attempt after an approval carries the request number; the hook
-  computes the action hash and, for a delete, the manifest hash, and
-  compares them with the hashes stored in that request.
+  a delete under ADR-041's threshold returns the manifest and a token;
+- a second attempt of a delete under ADR-041's threshold carries that token
+  (ADR-041 §1.4);
+- an attempt after an approval carries nothing new: the session sends the
+  same call again, and the hook computes the action hash and, for a
+  delete, the manifest hash, and looks for a grant with those hashes.
 
 ### 3. Saved rules
 
-An approval can be saved as a rule for one agent and one site ("always
-allow here"). The job-application automation gets saved rules for its
-application sites, so it keeps running without a request per form. Any
-other session that submits a form on those sites still asks. A saved rule
-never applies to a different agent or a different site.
+An approval can be saved as a rule for one automation and one site
+("always allow here"). The automation is the identity Nucleus gives a
+reminder fire (`NUCLEUS_AUTOMATION=reminder:<id>`, read from the process
+tree), not a label the session chooses. The job-application automation
+gets saved rules for its application sites, so it keeps running without a
+request per form. Any other session that submits a form on those sites
+still asks. A saved rule never applies to a different automation or a
+different site.
 
 ### 4. Where requests go
 
@@ -168,7 +179,8 @@ never applies to a different agent or a different site.
 
 ### 5. Expiry
 
-- A request from background work expires after 30 minutes.
+- A request from background work expires after 30 minutes
+  (`[approvals] background_expiry_minutes`).
 - A request from a chat waits until the operator answers it or sends a new
   message in that chat. A new message ends the request.
 - Both values are settings in `nucleus.toml`.
@@ -204,6 +216,40 @@ browser could act through the cookie. Nucleus sessions never drive the
 operator's own browser; their browsers are the isolated browsers of
 ADR-022.
 
+### 7. Trust anchors and residuals
+
+Sessions run as the operator's OS user. What an approval depends on is
+protected in layers; the write sandbox of ADR-041 §2 is the layer that
+makes them hold against a session that tries on purpose, and while it is
+off the residuals below remain.
+
+| Anchor | Protection now | Closed by the sandbox |
+|---|---|---|
+| The operator's answer in a chat | Read only from the `UserPromptSubmit` hook input, never from the transcript; the hook refuses tool calls that run the hook by hand or type an answer into a tmux pane | `denyWrite` on the store and `denyRead` on the approvals key: a forged hook run inside a sandboxed command cannot record a decision |
+| The operator's terminal (`allow`, `rules add`, `seal`) | No Claude session among the ancestors **and** a TOTP code typed on `/dev/tty`; without a TOTP secret these commands refuse | `denyRead` on the TOTP secret |
+| `memory/approvals.db`, `memory/authorization-epoch.json` | Every row and the marker carry an HMAC under the approvals key (`~/.config/nucleus/approvals-key`, outside the workspace, path fixed in code); a row that does not verify grants nothing and is not listed; the hook refuses commands and file tools that name them | `denyWrite` on both, `denyRead`+`denyWrite` on the key |
+| `nucleus.toml`, `.env` (enabled, scope, times, operator addresses, the dashboard's confirmation and secret file) | `nucleus approvals seal` stores them with an HMAC outside the workspace; once sealed the workspace values are ignored; a seal that does not verify keeps approvals on; the hook refuses writes to both files while unsealed | `denyWrite` on the seal file |
+| The hook binary and wrapper, the Claude Code settings files, git's hooks folder | The hook runs a copy outside the workspace (`~/.local/share/nucleus/hooks`); the hook refuses writes to these paths | `denyWrite` on them |
+| `git push` | The PreToolUse hook and git's pre-push check, which compares the URL, each commit and each remote ref with the approval | Programs that turn git's hooks off without naming it in the command |
+
+Residuals while the sandbox is off:
+
+- A session that reads the approvals key or the TOTP secret (both are files
+  of the same user) can forge rows, a seal, or codes. A session can also
+  start a process outside its own process tree (a new tmux server or
+  window) that looks like the operator's terminal; it still needs a TOTP
+  code there.
+- A program or inline code that writes a protected file without naming it
+  in the command (a path built at run time) is not seen by the hook.
+- A session that saved a row or the epoch marker while they were valid can
+  write that copy back: the MAC verifies. It can repeat an approved action
+  once more within its grant time, or bring back an earlier epoch.
+- A session can type `allow #N` into its own tmux pane with a command the
+  hook does not recognise as typing.
+- The browser page and field values come from the session transcript.
+- The ADR-036 WhatsApp rows (`memory/work.db`, `memory/whatsapp.db`) are
+  files the session can write; ADR-033 records the same limit.
+
 ## Consequences
 
 - Each action in the scope stops at the hook until the operator answers.
@@ -238,19 +284,37 @@ ADR-022.
 2. ntfy push with Allow and Deny buttons (ADR-037): later, only if WhatsApp
    is too slow. It needs the phone on the tailnet and a new authenticated
    endpoint.
-3. How the hook recognises a browser form submission (which browser tool
-   call, which page) for the two portals in the scope, and how it reads the
-   page origin and the submitted field values for the action hash, is not
-   yet decided.
-4. Where the request store lives (a database under `memory/`) and its
-   owning module are decided at build time, under ADR-020's single-writer
-   rule.
-5. Where the passkey registration and the TOTP secret are stored, so that
-   no session or worker can read them, and how they are registered, is
-   decided at build time.
+3. Decided at build time: the sites are configured (`[approvals]
+   form_sites`); a browser call that can submit is in scope when the
+   session's current page, read from the browser tools' results in the
+   transcript, is on one of them, and the field-values hash covers every
+   browser call since the page loaded except pure reads.
+4. Decided at build time: the store is `memory/approvals.db`, written only
+   through `nucleus_core::approvals::store`, one `BEGIN IMMEDIATE`
+   transaction per transition.
+5. Decided at build time: the TOTP secret
+   and the passkey store are files of mode 0600 under `~/.config/nucleus/`,
+   outside the workspace; the hook refuses reads and writes of both, and
+   the ADR-041 sandbox denies them when it is on. The TOTP secret is made in the
+   operator's terminal (`nucleus approvals totp-setup`). A passkey is
+   registered on the dashboard with a one-time enrollment code that the
+   operator's terminal issues (`nucleus approvals passkey-enroll`, with a
+   TOTP code; passkeys need a TOTP secret, so none is trusted on first
+   use); the dashboard's public origin
+   (`NUCLEUS_PUBLIC_URL`, or a `nucleus.toml` override) is the passkey's
+   relying party and is sealed with the other approval settings.
+6. The authorization epoch (`memory/authorization-epoch.json`) is shared
+   with ADR-043: a restore of database snapshots starts a new one, which
+   ends every grant, request and confirmation.
+7. A task worker on another machine (ADR-047) asks through its node
+   daemon; the control plane holds the request and decides it.
 
 ## Verification
 
+- Integrity, unit: a request row, a saved rule, the epoch marker or a seal
+  written without the approvals key grants nothing; an `allow #N` written
+  into the transcript grants nothing; a prompt-hook answer for another
+  session's request decides nothing.
 - Hook, unit: each action in the scope is refused and records one request
   with its hash; actions outside the scope pass; the same action after an
   approval passes once within 10 minutes, a second attempt and an attempt
@@ -266,8 +330,9 @@ ADR-022.
 - Shared record, unit: an approved delete whose command is unchanged but
   whose dry run now gives a different manifest is refused, and a different
   command with the same manifest is refused.
-- Saved rules: an allowed agent on a saved site passes; another agent on
-  the same site and the same agent on another site are refused and asked.
+- Saved rules: the automation of a rule on its saved site passes; another
+  automation or session on the same site and the same automation on
+  another site are refused and asked.
 - Routing: a request from an interactive session goes to its chat, and to
   WhatsApp after 10 minutes without an answer; a request from background
   work goes to WhatsApp and the dashboard; every request appears in the

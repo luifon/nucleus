@@ -93,6 +93,65 @@ const DELIVERY_RETRY_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 const DELIVERY_MAX_CHARS: usize = 12_000;
 const INJECT_MAX_CHARS: usize = 6_000;
 const DISCORD_MAX_CHARS: usize = 1_900;
+/// Discord's own limit for one message; the body after redaction must fit.
+const DISCORD_HARD_LIMIT: usize = 2_000;
+/// ADR-044: the most note lines and characters of notes a delivered result
+/// message carries; the rest are counted in one line that names
+/// `nucleus tasks output`, which prints them all.
+const DELIVERED_NOTES_MAX_LINES: usize = 6;
+const DELIVERED_NOTES_MAX_CHARS: usize = 600;
+/// The most note lines stored with a result.
+const STORED_NOTES_MAX_LINES: usize = 60;
+
+/// The first lines of `lines` that fit `max_lines` and `max_chars`, and how
+/// many were left out (a line that does not fit is left out whole, never
+/// cut).
+fn fit_lines(lines: &[String], max_lines: usize, max_chars: usize) -> (Vec<String>, usize) {
+    let mut kept = Vec::new();
+    let mut chars = 0;
+    for l in lines {
+        let n = l.chars().count() + 1;
+        if kept.len() < max_lines && chars + n <= max_chars {
+            chars += n;
+            kept.push(l.clone());
+        }
+    }
+    let left = lines.len() - kept.len();
+    (kept, left)
+}
+
+/// The notes of a result as stored: at most `STORED_NOTES_MAX_LINES`, then
+/// one line counting the rest.
+fn stored_notes(lines: &[String], texts: &crate::config::TaskTexts) -> Vec<String> {
+    let (mut kept, left) = fit_lines(lines, STORED_NOTES_MAX_LINES - 1, usize::MAX);
+    if left > 0 {
+        kept.push(texts.notes_dropped.replace("{n}", &left.to_string()));
+    }
+    kept
+}
+
+/// The notes a delivered result message carries: bounded by
+/// `DELIVERED_NOTES_MAX_*`, so a result can always be delivered; the rest
+/// are counted in a line that names `nucleus tasks output {id}`.
+fn delivered_notes(stored: Option<&str>, t: &Task, texts: &crate::config::TaskTexts) -> Vec<String> {
+    let lines: Vec<String> =
+        stored.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+    let more = |n: usize| texts.notes_more.replace("{n}", &n.to_string()).replace("{id}", t.short_id());
+    let (mut kept, left) = fit_lines(&lines, DELIVERED_NOTES_MAX_LINES, DELIVERED_NOTES_MAX_CHARS);
+    if left > 0 {
+        // Room for the count line: drop kept lines until it fits.
+        let budget = DELIVERED_NOTES_MAX_CHARS.saturating_sub(more(lines.len()).chars().count() + 1);
+        while kept.len() >= DELIVERED_NOTES_MAX_LINES
+            || kept.iter().map(|l| l.chars().count() + 1).sum::<usize>() > budget
+        {
+            if kept.pop().is_none() {
+                break;
+            }
+        }
+        kept.push(more(lines.len() - kept.len()));
+    }
+    kept
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -185,6 +244,19 @@ pub struct Task {
     /// The worker's tool posture ([`WorkerProfile`]): `agentic`,
     /// `read-only` or `code`.
     pub profile: String,
+    /// The agent profile the worker session runs as (ADR-042): its label
+    /// for the run log and usage attribution (ADR-016, ADR-034). `None`:
+    /// the generic `tasks` label.
+    pub agent_label: Option<String>,
+    /// The node the task runs on (ADR-047), set when the worker places it.
+    /// `None`: this machine, as before nodes (always so while `[nodes]
+    /// enabled` is false).
+    pub host: Option<String>,
+    /// The node the operator pinned the task to, if any.
+    pub host_pin: Option<String>,
+    /// The task's requirements as JSON ([`crate::node::placement::Requirements`]);
+    /// `None`: none.
+    pub requirements: Option<String>,
 }
 
 /// What a worker session may do. The Settings denylist always applies; a
@@ -224,8 +296,9 @@ impl WorkerProfile {
 
     /// Tool patterns the profile refuses, on top of the Settings denylist
     /// and the worker denylist. A denylist is not isolation: a `code`
-    /// session can still write a script that opens a socket. OS sandboxing
-    /// is deferred (ADR-036); these refusals stop the ordinary paths.
+    /// session can still write a script that opens a socket. The OS write
+    /// sandbox is ADR-041 layer 2 ([`Self::write_profile`], off until
+    /// `[sandbox] enabled`); these refusals stop the ordinary paths.
     pub fn disallowed_tools(self) -> Vec<String> {
         match self {
             Self::Agentic => vec![],
@@ -258,6 +331,17 @@ impl WorkerProfile {
                 }
                 v
             }
+        }
+    }
+
+    /// The write sandbox lists of the profile (ADR-041 layer 2): an
+    /// agentic worker writes where skill fires do, a code worker only in
+    /// its clone and the build tool folders, a read-only worker has no Bash.
+    pub fn write_profile(self) -> crate::sandbox::WriteProfile {
+        match self {
+            Self::Agentic => crate::sandbox::WriteProfile::Agentic,
+            Self::ReadOnly => crate::sandbox::WriteProfile::NoBash,
+            Self::Code => crate::sandbox::WriteProfile::Code,
         }
     }
 
@@ -299,7 +383,8 @@ pub struct TaskEvent {
     /// created | queued_for_slot | started | progress | background |
     /// runtime_guard | done | failed | cancelled | interrupted |
     /// delivery_queued | digest_requested | digest_queued | digest_missing |
-    /// delivered | delivery_failed | delivery_given_up | delivery_noted
+    /// delivered | delivery_failed | delivery_given_up | delivery_noted |
+    /// placed | placement
     pub kind: String,
     pub message: String,
 }
@@ -330,7 +415,36 @@ pub struct NewTask {
     /// Must be an existing absolute directory.
     pub workdir: Option<PathBuf>,
     pub profile: WorkerProfile,
+    /// The agent profile the worker runs as (ADR-042). Set only by
+    /// in-process producers (the issue pipeline), never from the CLI.
+    pub agent: Option<TaskAgent>,
+    /// Pin the task to a node (ADR-047). Needs `[nodes] enabled`.
+    pub host_pin: Option<String>,
+    /// What the task needs from the node it runs on (ADR-047).
+    pub requirements: crate::node::placement::Requirements,
 }
+
+/// The agent profile of a task's worker (ADR-042 §3.6, §7).
+#[derive(Debug, Clone)]
+pub struct TaskAgent {
+    /// The run-log and usage label (`engineer-<name>`): a lowercase
+    /// kebab-case name.
+    pub label: String,
+    /// Text appended to the worker's system prompt (the profile's
+    /// knowledge, wrapped by code). At most [`MAX_AGENT_CONTEXT_CHARS`].
+    pub context: String,
+}
+
+/// The system prompt of a task's worker session: the worker rules, the
+/// profile's rules, and the agent profile's context (ADR-042) when the task
+/// runs as one.
+pub fn worker_system_prompt(profile: WorkerProfile, agent_context: Option<&str>) -> String {
+    format!("{WORKER_PROMPT}{}{}", profile.prompt(), agent_context.map(|c| format!("\n\n{c}")).unwrap_or_default())
+}
+
+/// Longest agent context a task carries. The knowledge file's own limit
+/// (`[agents] knowledge_max_chars`) is lower; this bounds the column.
+pub const MAX_AGENT_CONTEXT_CHARS: usize = 64_000;
 
 /// Which tasks a caller may see and act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,52 +555,90 @@ ALTER TABLE tasks ADD COLUMN profile TEXT NOT NULL DEFAULT 'agentic'";
 const SCHEMA_V6: &str = "
 ALTER TABLE tasks ADD COLUMN delivery_inbox_ref INTEGER";
 
+/// v7: code-written notes on a result (ADR-044): tool failures the result
+/// does not mention and statements about Nucleus's actions no store
+/// confirms. One note per line; NULL for none. Delivered with the result
+/// (below the WhatsApp digest, the notice and the Discord message).
+const SCHEMA_V7: &str = "
+ALTER TABLE tasks ADD COLUMN result_notes TEXT";
+
+/// v8: the agent profile a worker runs as (ADR-042): its label, and the
+/// text appended to its system prompt (an engineer's knowledge).
+const SCHEMA_V8: &str = "
+ALTER TABLE tasks ADD COLUMN agent_label TEXT;
+ALTER TABLE tasks ADD COLUMN agent_context TEXT";
+
+/// v9: the node a task runs on, its pin and its requirements (ADR-047).
+/// NULL host: this machine, as every task before nodes.
+const SCHEMA_V9: &str = "
+ALTER TABLE tasks ADD COLUMN host TEXT;
+ALTER TABLE tasks ADD COLUMN host_pin TEXT;
+ALTER TABLE tasks ADD COLUMN requirements TEXT";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
 const TASK_COLUMNS: &str = "id, kind, title, brief, origin, origin_ref, parent_id, requested_by, \
     status, created_at, started_at, finished_at, heartbeat_at, cancel_requested_at, runner_pid, \
     session_id, tmux_window, transcript_path, result, error, delivered_at, delivery_claimed_at, \
-    delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile";
+    delivery_queued_at, delivery_failed_at, delivery_error, workdir, profile, agent_label, host, host_pin, requirements";
+
+/// Versioned migrations (ADR-020).
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration {
+        version: 1,
+        name: "baseline tasks ledger",
+        step: crate::migrate::Step::Sql(SCHEMA_V1),
+    },
+    crate::migrate::Migration {
+        version: 2,
+        name: "delivery claim, origin and session indexes",
+        step: crate::migrate::Step::Sql(SCHEMA_V2),
+    },
+    crate::migrate::Migration {
+        version: 3,
+        name: "run token, confirmed whatsapp delivery, discord outbox",
+        step: crate::migrate::Step::Sql(SCHEMA_V3),
+    },
+    crate::migrate::Migration {
+        version: 4,
+        name: "delivery given up, operator note",
+        step: crate::migrate::Step::Sql(SCHEMA_V4),
+    },
+    crate::migrate::Migration {
+        version: 5,
+        name: "worker directory and profile",
+        step: crate::migrate::Step::Sql(SCHEMA_V5),
+    },
+    crate::migrate::Migration {
+        version: 6,
+        name: "result digest by the chat session",
+        step: crate::migrate::Step::Sql(SCHEMA_V6),
+    },
+    crate::migrate::Migration {
+        version: 7,
+        name: "checked result notes",
+        step: crate::migrate::Step::Sql(SCHEMA_V7),
+    },
+    crate::migrate::Migration {
+        version: 8,
+        name: "agent profile of a worker",
+        step: crate::migrate::Step::Sql(SCHEMA_V8),
+    },
+    crate::migrate::Migration {
+        version: 9,
+        name: "task host, pin and requirements (nodes)",
+        step: crate::migrate::Step::Sql(SCHEMA_V9),
+    },
+];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: TASKS_DB_PATH, migrations: MIGRATIONS };
 
 /// Open (creating and migrating) tasks.db. Writers only.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(TASKS_DB_PATH)).await?;
-    crate::migrate::migrate(
-        &pool,
-        &[
-            crate::migrate::Migration {
-                version: 1,
-                name: "baseline tasks ledger",
-                step: crate::migrate::Step::Sql(SCHEMA_V1),
-            },
-            crate::migrate::Migration {
-                version: 2,
-                name: "delivery claim, origin and session indexes",
-                step: crate::migrate::Step::Sql(SCHEMA_V2),
-            },
-            crate::migrate::Migration {
-                version: 3,
-                name: "run token, confirmed whatsapp delivery, discord outbox",
-                step: crate::migrate::Step::Sql(SCHEMA_V3),
-            },
-            crate::migrate::Migration {
-                version: 4,
-                name: "delivery given up, operator note",
-                step: crate::migrate::Step::Sql(SCHEMA_V4),
-            },
-            crate::migrate::Migration {
-                version: 5,
-                name: "worker directory and profile",
-                step: crate::migrate::Step::Sql(SCHEMA_V5),
-            },
-            crate::migrate::Migration {
-                version: 6,
-                name: "result digest by the chat session",
-                step: crate::migrate::Step::Sql(SCHEMA_V6),
-            },
-        ],
-    )
+    crate::migrate::migrate(&pool, &SCHEMA)
     .await
     .context("migrating tasks.db")?;
     Ok(pool)
@@ -516,6 +668,26 @@ async fn add_event_on(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Store a running task's result notes (ADR-044), before its terminal
+/// transition.
+async fn set_result_notes(pool: &SqlitePool, task_id: &str, notes: &str) -> Result<()> {
+    sqlx::query("UPDATE tasks SET result_notes = ?2 WHERE id = ?1 AND status = 'running'")
+        .bind(task_id)
+        .bind(notes)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A task's result notes (ADR-044), one per line; `None` for none.
+pub async fn result_notes(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
+    let v: Option<Option<String>> = sqlx::query_scalar("SELECT result_notes FROM tasks WHERE id = ?1")
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(v.flatten().filter(|n| !n.trim().is_empty()))
 }
 
 pub async fn add_event(pool: &SqlitePool, task_id: &str, kind: &str, message: &str) -> Result<()> {
@@ -555,6 +727,20 @@ fn validate(t: &mut NewTask) -> Result<()> {
     if t.brief.is_empty() {
         bail!("a task needs a brief");
     }
+    if let Some(a) = &t.agent {
+        // A label is a profile name with its kind prefix (`engineer-`), so
+        // it has its own limit: a valid name always gives a valid label.
+        if !crate::agents::profiles::valid_label(&a.label) {
+            bail!(
+                "the agent label {:?} is not lowercase kebab-case of at most {} characters",
+                a.label,
+                crate::agents::profiles::MAX_LABEL_CHARS
+            );
+        }
+        if a.context.chars().count() > MAX_AGENT_CONTEXT_CHARS {
+            bail!("the agent context is longer than {MAX_AGENT_CONTEXT_CHARS} characters");
+        }
+    }
     let n = t.brief.chars().count();
     if n > MAX_BRIEF_CHARS {
         bail!(
@@ -573,6 +759,12 @@ fn validate(t: &mut NewTask) -> Result<()> {
     if let Some(dir) = &t.workdir {
         if !dir.is_absolute() || !dir.is_dir() {
             bail!("the task's working directory {} is not an existing absolute directory", dir.display());
+        }
+    }
+    t.host_pin = t.host_pin.take().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+    if let Some(h) = &t.host_pin {
+        if !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || h.len() > 64 {
+            bail!("node name {h:?} is not valid (letters, digits, - and _)");
         }
     }
     Ok(())
@@ -602,8 +794,8 @@ pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO tasks (id, kind, title, brief, origin, origin_ref, parent_id, requested_by,
-                            status, created_at, workdir, profile)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11)",
+                            status, created_at, workdir, profile, agent_label, agent_context, host_pin, requirements)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )
     .bind(&id)
     .bind(&t.kind)
@@ -616,6 +808,10 @@ pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<
     .bind(&now)
     .bind(t.workdir.as_ref().map(|d| d.to_string_lossy().into_owned()))
     .bind(t.profile.as_str())
+    .bind(t.agent.as_ref().map(|a| a.label.clone()))
+    .bind(t.agent.as_ref().map(|a| a.context.clone()))
+    .bind(&t.host_pin)
+    .bind(if t.requirements.is_empty() { None } else { Some(serde_json::to_string(&t.requirements)?) })
     .execute(&mut *tx)
     .await?;
     for (rel, target) in &t.links {
@@ -1154,8 +1350,9 @@ pub async fn run_worker(
                     logged_wait = true;
                 }
                 heartbeat(&pool, &task.id, pid).await?;
-                if let Err(e) = sweep(workspace_root, &pool, &settings.tasks).await {
-                    tracing::warn!(err = %e, "tasks: sweep while waiting for a slot failed");
+                match sweep(workspace_root, &pool, &settings.tasks).await {
+                    Ok(marked) => close_remote_sessions(settings, &marked).await,
+                    Err(e) => tracing::warn!(err = %e, "tasks: sweep while waiting for a slot failed"),
                 }
                 tokio::time::sleep(CAP_POLL).await;
             }
@@ -1166,14 +1363,41 @@ pub async fn run_worker(
     let mut sup = Supervisor::new(&settings.tasks, &task.id, pid);
     add_event(&pool, &task.id, "started", &format!("worker pid {pid}")).await?;
 
-    // 2. Run the session; any error becomes a failed task.
-    let outcome = drive_session(settings, workspace_root, &pool, &task, &mut sup).await;
+    // 2. Place the task (ADR-047; this machine while nodes are off), then
+    //    run the session; any error becomes a failed task.
+    let outcome = match place_task(settings, &pool, &task).await {
+        Err(e) => Ok(Outcome::Failed(format!("placement: {e:#}"))),
+        Ok(None) => drive_session(settings, workspace_root, &pool, &task, &mut sup).await,
+        Ok(Some(client)) => {
+            let posture = WorkerProfile::parse(&task.profile).map(|p| worker_posture(settings, p)).unwrap_or_default();
+            let approvals = RemoteApprovals { cfg: settings.approvals.clone(), public_url: settings.public_urls.nucleus.clone() };
+            drive_remote(workspace_root, &pool, &task, &mut sup, &client, posture, &approvals).await
+        }
+    };
     let (status, result, error) = match outcome {
         Ok(Outcome::Superseded) => {
             tracing::info!(task = task.short_id(), "task finished by another process — worker exits");
             return Ok(());
         }
-        Ok(Outcome::Done(text)) => (TaskStatus::Done, Some(text), None),
+        Ok(Outcome::Done { text, tool_failures }) => {
+            // ADR-044: check the result before it is delivered; the notes
+            // are stored before the terminal transition, so every delivery
+            // (the worker's or a sweep's) carries them.
+            let notes = crate::checked_output::reply_notes(
+                workspace_root,
+                &settings.checked_output,
+                &crate::checked_output::ListScope::Operator,
+                &text,
+                &tool_failures,
+                sup.claimed_at,
+            )
+            .await;
+            if !notes.is_empty() {
+                let notes = stored_notes(&notes, &settings.tasks.texts);
+                set_result_notes(&pool, &task.id, &notes.join("\n")).await?;
+            }
+            (TaskStatus::Done, Some(text), None)
+        }
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
         Err(e) => (TaskStatus::Failed, None, Some(format!("{e:#}"))),
     };
@@ -1184,8 +1408,11 @@ pub async fn run_worker(
     Ok(())
 }
 
+#[derive(Debug)]
 enum Outcome {
-    Done(String),
+    /// The final text, and the tools whose failed calls in the task's turns
+    /// no later success answered (ADR-044).
+    Done { text: String, tool_failures: Vec<String> },
     Failed(String),
     /// Another process finished the task (cancel, sweep): stop, write nothing.
     Superseded,
@@ -1198,6 +1425,9 @@ struct Supervisor {
     task_id: String,
     pid: u32,
     started: Instant,
+    /// Wall-clock time of the claim: the ADR-044 statement check matches
+    /// the result's statements with rows recorded since then.
+    claimed_at: chrono::DateTime<chrono::Utc>,
     limit: Duration,
     limit_hours: u32,
     last_beat: Instant,
@@ -1209,6 +1439,7 @@ impl Supervisor {
             task_id: task_id.to_string(),
             pid,
             started: Instant::now(),
+            claimed_at: chrono::Utc::now(),
             limit: Duration::from_secs(cfg.max_runtime_hours.max(1) as u64 * 3600),
             limit_hours: cfg.max_runtime_hours.max(1),
             last_beat: Instant::now(),
@@ -1246,6 +1477,110 @@ impl Supervisor {
     }
 }
 
+/// The session posture of a task worker: the worker prompt, the worker and
+/// profile denylists on top of the Settings posture, and the worker markers
+/// in the `claude` start environment (`NUCLEUS_SESSION=worker`,
+/// `NUCLEUS_TASK_WORKER=<id>`) that the process-tree caller checks read. A
+/// local worker and a node daemon (ADR-047) build it with this one function,
+/// so a remote session has exactly the posture of a local one.
+///
+/// `remote_node`: the node daemon's name when it runs the session for the
+/// control plane; the worker is told it is not on the control plane.
+pub fn worker_profile(
+    settings: &Settings,
+    workspace_root: &Path,
+    workdir: &Path,
+    task_id: &str,
+    profile: WorkerProfile,
+    remote_node: Option<&str>,
+) -> SessionProfile {
+    worker_profile_as(settings, workspace_root, workdir, task_id, profile, remote_node, None)
+}
+
+/// The agent profile a worker runs as (ADR-042): its label and the text
+/// appended to its system prompt (an engineer's knowledge, in a data fence).
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerAgent<'a> {
+    pub label: &'a str,
+    pub context: Option<&'a str>,
+}
+
+/// [`worker_profile`] for a worker that runs as an agent profile (ADR-042):
+/// its label, its knowledge in the system prompt, and the file tools denied
+/// under `.nucleus/agents/`. A remote worker (ADR-047) never carries one:
+/// pipeline tasks run where their clone is.
+pub fn worker_profile_as(
+    settings: &Settings,
+    workspace_root: &Path,
+    workdir: &Path,
+    task_id: &str,
+    profile: WorkerProfile,
+    remote_node: Option<&str>,
+    agent: Option<WorkerAgent<'_>>,
+) -> SessionProfile {
+    let ctx = ProfileContext {
+        workspace_root: workdir,
+        claude: &settings.claude,
+        tmux_session: &settings.tasks.tmux_session,
+        agent_label: agent.map(|a| a.label).unwrap_or(TASKS_AGENT_LABEL),
+    };
+    let mut denied = worker_denylist();
+    denied.extend(profile.disallowed_tools());
+    if agent.is_some() {
+        denied.extend(crate::agents::profiles::worker_denied_paths(workspace_root));
+    }
+    let remote = match remote_node {
+        Some(n) => format!("{REMOTE_WORKER_NOTE}{n}.\n"),
+        None => String::new(),
+    };
+    let mut p = SessionProfile::one_shot_agentic(&ctx)
+        .system_prompt(format!("{}{remote}", worker_system_prompt(profile, agent.and_then(|a| a.context))))
+        .window_name(format!("task-{}", &task_id[..8.min(task_id.len())]))
+        .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
+        .env(crate::caller::ENV_TASK_WORKER, task_id.to_string());
+    // A node's worker asks the control plane for approvals through the
+    // daemon (ADR-040 on ADR-047): the hook reads this from the process tree.
+    if let Some(n) = remote_node {
+        p = p.env(crate::proc_tree::ENV_NODE_WORKER, n.to_string());
+    }
+    p.state_root(workspace_root)
+        .extend_disallowed_tools(denied)
+        .sandbox_profile(profile.write_profile())
+}
+
+/// Told to a worker that a node daemon runs for the control plane.
+const REMOTE_WORKER_NOTE: &str = "\n\nThis session runs on a node, not on the control plane: \
+the control plane's databases (reminders, tasks, WhatsApp, work items) and the vault are not \
+here, and a write to this machine's copies is lost. Do not schedule reminders or write notes; \
+put what the operator should keep in your final message. Node: ";
+
+/// A digest of the worker posture `profile` gets from these settings: the
+/// permission mode, the denied and allowed tools, the tool switch and the
+/// system prompt (without the remote note). The control plane sends it with
+/// a remote start; a node whose digest differs refuses (review L5).
+pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
+    use sha2::{Digest, Sha256};
+    let probe = "0".repeat(32);
+    let ws = Path::new("/");
+    let p = worker_profile(settings, ws, ws, &probe, profile, None);
+    let spawn = p.spawn_options();
+    let mut denied = spawn.disallowed_tools.clone();
+    denied.sort();
+    denied.dedup();
+    let mut allowed = spawn.allowed_tools.clone();
+    allowed.sort();
+    allowed.dedup();
+    let text = format!(
+        "posture-v1\n{:?}\n{}\n{}\n{}\n{}",
+        spawn.permission_mode,
+        denied.join("\u{1f}"),
+        allowed.join("\u{1f}"),
+        spawn.no_tools,
+        spawn.append_system_prompt.as_deref().unwrap_or_default()
+    );
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 async fn drive_session(
     settings: &Settings,
     workspace_root: &Path,
@@ -1253,7 +1588,7 @@ async fn drive_session(
     task: &Task,
     sup: &mut Supervisor,
 ) -> Result<Outcome> {
-    let worker_profile = WorkerProfile::parse(&task.profile)
+    let posture = WorkerProfile::parse(&task.profile)
         .with_context(|| format!("task {} has an unknown worker profile {:?}", task.short_id(), task.profile))?;
     // The session's working directory: the task's own (a checkout of
     // another repo, ADR-036) or the workspace root.
@@ -1267,21 +1602,10 @@ async fn drive_session(
         }
         None => workspace_root.to_path_buf(),
     };
-    let ctx = ProfileContext {
-        workspace_root: &workdir,
-        claude: &settings.claude,
-        tmux_session: &settings.tasks.tmux_session,
-        agent_label: TASKS_AGENT_LABEL,
-    };
-    let mut denied = worker_denylist();
-    denied.extend(worker_profile.disallowed_tools());
-    let profile = SessionProfile::one_shot_agentic(&ctx)
-        .system_prompt(format!("{WORKER_PROMPT}{}", worker_profile.prompt()))
-        .window_name(format!("task-{}", task.short_id()))
-        .env(crate::proc_tree::ENV_SESSION, crate::proc_tree::SESSION_WORKER)
-        .env(crate::caller::ENV_TASK_WORKER, task.id.clone())
-        .state_root(workspace_root)
-        .extend_disallowed_tools(denied);
+    let agent_context: Option<String> =
+        sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
+    let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });
+    let profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
     let brief = worker_message(task);
 
     // Spawn and type the brief under supervision: a cancel, the runtime
@@ -1325,12 +1649,514 @@ async fn drive_session(
         }
     };
 
-    let result = follow(pool, task, sup, &mut session, offset).await;
+    let result = follow(workspace_root, pool, task, sup, &mut session, offset).await;
     let _ = session.close().await;
     result
 }
 
+/// Adds the tool names of `new` to `failures`, each once (ADR-044).
+fn collect_failures<'a>(failures: &mut Vec<String>, new: impl Iterator<Item = &'a String>) {
+    for f in new {
+        if !failures.contains(f) {
+            failures.push(f.clone());
+        }
+    }
+}
+
+// ── nodes (ADR-047) ─────────────────────────────────────────────────────
+
+/// How long a remote worker tolerates a node that does not answer before
+/// the task fails.
+const REMOTE_UNREACHABLE_LIMIT: Duration = Duration::from_secs(120);
+/// How often a remote worker reads the node's transcript.
+const REMOTE_POLL: Duration = Duration::from_secs(1);
+
+/// Decide where a claimed task runs and record it. `None`: this machine.
+///
+/// With `[nodes] enabled = false` every task runs here and nothing is
+/// recorded; a pinned task or one with requirements other than the control
+/// plane's fails (it was created while nodes were on). A task with a
+/// working directory runs here, where that directory is, and only if this
+/// machine meets its requirements. A task with no requirement and no pin
+/// runs here, on the control plane (review H1: a task never leaves the
+/// control plane unless it opts in), and so does one that needs only the
+/// control plane (`needs:db`, `needs:vault`). Otherwise the reports of this
+/// machine and of every configured peer that answers go to
+/// [`crate::node::placement::place`].
+async fn place_task(
+    settings: &Settings,
+    pool: &SqlitePool,
+    task: &Task,
+) -> Result<Option<crate::node::client::NodeClient>> {
+    let cfg = &settings.nodes;
+    // Clients are built only when placement can use them: a task that opts
+    // out of the control plane by a pin elsewhere or a requirement of its own.
+    let opts_out = task.host_pin.as_deref().is_some_and(|p| p != cfg.name)
+        || task
+            .requirements
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<crate::node::placement::Requirements>(j).ok())
+            .is_some_and(|r| !r.only_control_plane());
+    let wants_peers = cfg.enabled && task.workdir.is_none() && !cfg.peers.is_empty() && opts_out;
+    let clients = if wants_peers { crate::node::client::clients(settings) } else { Ok(Vec::new()) };
+    place_with(cfg, pool, task, clients).await
+}
+
+/// This machine's report, as the control plane: it alone holds the
+/// databases and (until the §5 sync gate) a current vault.
+async fn local_report(cfg: &crate::config::NodesConfig, pool: &SqlitePool, task: &Task) -> Result<crate::node::capabilities::Capabilities> {
+    let running_here: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND id != ?1 AND (host IS NULL OR host = ?2)",
+    )
+    .bind(&task.id)
+    .bind(&cfg.name)
+    .fetch_one(pool)
+    .await?;
+    let cfg = cfg.clone();
+    let mut here =
+        tokio::task::spawn_blocking(move || crate::node::capabilities::detect(&cfg, running_here as u32)).await?;
+    here.control_plane = true;
+    here.vault = true;
+    Ok(here)
+}
+
+/// [`place_task`] with the peer clients given (tests pass clients of a
+/// daemon on 127.0.0.1 with a fake tailnet identity).
+async fn place_with(
+    cfg: &crate::config::NodesConfig,
+    pool: &SqlitePool,
+    task: &Task,
+    clients: Result<Vec<crate::node::client::NodeClient>>,
+) -> Result<Option<crate::node::client::NodeClient>> {
+    use crate::node::placement::{self, Requirements};
+    let reqs: Requirements = match task.requirements.as_deref() {
+        Some(j) => serde_json::from_str(j).context("the task's stored requirements")?,
+        None => Requirements::default(),
+    };
+    if !cfg.enabled {
+        // This machine is the control plane: needs:db / needs:vault are met.
+        if task.host_pin.is_some() || !reqs.only_control_plane() {
+            bail!("the task is pinned to a node or has requirements, but [nodes] enabled is false in nucleus.toml");
+        }
+        return Ok(None);
+    }
+    let local = cfg.name.clone();
+    let pin = task.host_pin.as_deref();
+    if task.workdir.is_some() {
+        if let Some(pin) = pin.filter(|p| *p != local) {
+            bail!("the task's working directory is on this machine ({local}); it cannot run on {pin}");
+        }
+        // Its requirements still hold (review L4): this machine must meet them.
+        if !reqs.is_empty() {
+            let missing = reqs.missing(&local_report(cfg, pool, task).await?);
+            if !missing.is_empty() {
+                bail!(
+                    "the task's working directory is on this machine ({local}), which lacks: {}",
+                    missing.join(", ")
+                );
+            }
+        }
+        record_host(pool, task, &local, "its working directory is on this machine").await?;
+        return Ok(None);
+    }
+    if pin.is_none_or(|p| p == local) && reqs.only_control_plane() {
+        let reason = if pin.is_some() {
+            "pinned to the control plane"
+        } else if reqs.is_empty() {
+            "no requirement and no pin: the control plane (ADR-047 default)"
+        } else {
+            "it needs the control plane's databases or vault"
+        };
+        record_host(pool, task, &local, reason).await?;
+        return Ok(None);
+    }
+    let mut candidates = vec![local_report(cfg, pool, task).await?];
+    let mut unreachable: Vec<String> = Vec::new();
+    let peers: Vec<_> = cfg.peers.iter().filter(|p| p.name != local).map(|p| p.name.clone()).collect();
+    let clients = match clients {
+        Ok(c) => c.into_iter().filter(|c| c.node() != local).collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::warn!(err = %format!("{e:#}"), "tasks: node clients unavailable; placing on this machine only");
+            add_event(pool, &task.id, "placement", &format!("node clients unavailable: {e:#}")).await?;
+            unreachable.extend(peers);
+            Vec::new()
+        }
+    };
+    let reports = futures::future::join_all(clients.iter().map(|c| c.capabilities())).await;
+    for (c, r) in clients.iter().zip(reports) {
+        match r {
+            Ok(caps) => candidates.push(caps),
+            Err(e) => {
+                tracing::warn!(node = c.node(), err = %format!("{e:#}"), "tasks: node did not answer");
+                unreachable.push(c.node().to_string());
+            }
+        }
+    }
+    let chosen = placement::place(&reqs, &candidates, pin, &unreachable)?;
+    if chosen.node == local {
+        record_host(pool, task, &local, &chosen.reason).await?;
+        return Ok(None);
+    }
+    // Never a silent run here (review L4): the chosen node must have a client.
+    let Some(client) = clients.iter().find(|c| c.node() == chosen.node) else {
+        bail!("node {} was chosen but this machine has no client for it", chosen.node);
+    };
+    record_host(pool, task, &chosen.node, &chosen.reason).await?;
+    Ok(Some(client.for_task(&task.id)))
+}
+
+async fn record_host(pool: &SqlitePool, task: &Task, node: &str, reason: &str) -> Result<()> {
+    sqlx::query("UPDATE tasks SET host = ?2 WHERE id = ?1 AND status = 'running'")
+        .bind(&task.id)
+        .bind(node)
+        .execute(pool)
+        .await?;
+    add_event(pool, &task.id, "placed", &format!("runs on {node}: {reason}")).await
+}
+
+/// Close the node sessions of tasks the sweep interrupted (review L9): the
+/// local window cleanup cannot reach a window on another machine, and the
+/// node would otherwise keep it until its orphan reaper fires.
+pub async fn close_remote_sessions(settings: &Settings, tasks: &[Task]) {
+    let remote: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.session_id.is_some() && t.host.as_deref().is_some_and(|h| h != settings.nodes.name))
+        .collect();
+    if remote.is_empty() || !settings.nodes.enabled {
+        return;
+    }
+    match crate::node::client::clients(settings) {
+        Ok(clients) => {
+            close_remote_with(&clients, &remote).await;
+        }
+        Err(e) => tracing::warn!(err = %format!("{e:#}"), "tasks: cannot close remote sessions of interrupted tasks"),
+    }
+}
+
+/// [`close_remote_sessions`] with the clients given. Returns how many closed.
+async fn close_remote_with(clients: &[crate::node::client::NodeClient], tasks: &[&Task]) -> usize {
+    let mut closed = 0;
+    for t in tasks {
+        let (Some(host), Some(sid)) = (t.host.as_deref(), t.session_id.as_deref()) else { continue };
+        let Some(c) = clients.iter().find(|c| c.node() == host) else { continue };
+        match tokio::time::timeout(Duration::from_secs(20), c.for_task(&t.id).close(sid)).await {
+            Ok(Ok(())) => closed += 1,
+            Ok(Err(e)) => tracing::warn!(task = t.short_id(), err = %format!("{e:#}"), "tasks: closing a remote session failed"),
+            Err(_) => tracing::warn!(task = t.short_id(), "tasks: closing a remote session timed out"),
+        }
+    }
+    closed
+}
+
+/// Run the task in a worker session on another node: the node starts it
+/// with the same posture as [`drive_session`], the brief is typed through
+/// the node, and its transcript comes back here, into
+/// `memory/logs/tasks/<id>.transcript.jsonl`, which the task records as its
+/// transcript.
+async fn drive_remote(
+    workspace_root: &Path,
+    pool: &SqlitePool,
+    task: &Task,
+    sup: &mut Supervisor,
+    client: &crate::node::client::NodeClient,
+    posture: String,
+    approvals: &RemoteApprovals,
+) -> Result<Outcome> {
+    let node = client.node().to_string();
+    let copy = workspace_root.join("memory/logs/tasks").join(format!("{}.transcript.jsonl", task.id));
+    if let Some(dir) = copy.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let brief = worker_message(task);
+    let req = crate::node::SpawnWorker {
+        task_id: task.id.clone(),
+        profile: task.profile.clone(),
+        workdir: None,
+        posture,
+    };
+    let setup = async {
+        let s = client.spawn_worker(&req).await?;
+        let recorded = sqlx::query(
+            "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4 WHERE id = ?1",
+        )
+        .bind(&task.id)
+        .bind(&s.session_id)
+        .bind(format!("{node}:{}", s.tmux_target))
+        .bind(copy.to_string_lossy().to_string())
+        .execute(pool)
+        .await;
+        if let Err(e) = recorded {
+            let _ = client.close(&s.session_id).await;
+            return Err(anyhow::Error::from(e));
+        }
+        match client.submit(&s.session_id, &brief).await {
+            Ok(offset) => Ok((s.session_id, offset)),
+            Err(e) => {
+                let _ = client.close(&s.session_id).await;
+                Err(e)
+            }
+        }
+    };
+    tokio::pin!(setup);
+    let (sid, offset) = loop {
+        tokio::select! {
+            r = &mut setup => break r?,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                // A session the node started before the setup was dropped
+                // is closed by the node once nobody reads it.
+                if let Some(o) = sup.check(pool).await? {
+                    return Ok(o);
+                }
+            }
+        }
+    };
+    add_event(pool, &task.id, "progress", &format!("worker session {sid} started on node {node}")).await?;
+    let result = follow_remote(workspace_root, approvals, pool, task, sup, client, &sid, offset, &copy).await;
+    if let Err(e) = client.close(&sid).await {
+        tracing::warn!(node = %node, session = %sid, err = %format!("{e:#}"), "tasks: closing the remote session failed");
+    }
+    result
+}
+
+/// The control plane's approval settings, for a remote task's requests.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteApprovals {
+    pub cfg: crate::config::ApprovalsConfig,
+    pub public_url: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn follow_remote(
+    workspace_root: &Path,
+    approvals: &RemoteApprovals,
+    pool: &SqlitePool,
+    task: &Task,
+    sup: &mut Supervisor,
+    client: &crate::node::client::NodeClient,
+    sid: &str,
+    mut offset: u64,
+    copy: &Path,
+) -> Result<Outcome> {
+    use tokio::io::AsyncWriteExt;
+    // Owner-only, like the transcripts it copies (review L8).
+    let mut out = tokio::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(copy).await?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    let mut tracker = TurnTracker::new();
+    let mut turns = Turns::new(sid);
+    let mut failing_since: Option<Instant> = None;
+    loop {
+        match client.transcript(sid, offset).await {
+            Ok(c) => {
+                failing_since = None;
+                if c.replaced {
+                    return Ok(Outcome::Failed(format!(
+                        "the session transcript on node {} was truncated or replaced while the task ran",
+                        client.node()
+                    )));
+                }
+                if !c.chunk.is_empty() {
+                    out.write_all(c.chunk.as_bytes()).await?;
+                    out.flush().await?;
+                    offset = c.end;
+                    for ev in tracker.feed(&c.chunk) {
+                        if let Some(o) = turns.on(workspace_root, pool, task, ev).await? {
+                            return Ok(o);
+                        }
+                    }
+                }
+                // ADR-040 on ADR-047: the session's hook waits on the node
+                // for this control plane to record and decide its request.
+                if c.pending_asks > 0 {
+                    answer_asks(workspace_root, approvals, pool, task, client, sid).await;
+                }
+                if !c.alive {
+                    return Ok(Outcome::Failed(format!("the worker session window on node {} closed", client.node())));
+                }
+            }
+            Err(e) => {
+                let since = *failing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > REMOTE_UNREACHABLE_LIMIT {
+                    return Ok(Outcome::Failed(format!(
+                        "node {} did not answer for {} s: {e:#}",
+                        client.node(),
+                        REMOTE_UNREACHABLE_LIMIT.as_secs()
+                    )));
+                }
+            }
+        }
+        if let Some(o) = sup.check(pool).await? {
+            return Ok(o);
+        }
+        // The session ended its turn waiting: type the decision message
+        // (the tick cannot reach a node's session), then see whether the
+        // request closed.
+        if turns.waiting.is_some() && turns.last_wait_check.elapsed() >= WAIT_CHECK {
+            type_decisions(workspace_root, approvals, task, client, sid).await;
+        }
+        if let Some(o) = turns.recheck(workspace_root).await {
+            return Ok(o);
+        }
+        tokio::time::sleep(REMOTE_POLL).await;
+    }
+}
+
+/// Record and decide every approval ask of the remote session in this
+/// control plane's store, and answer each through the node. A failed list
+/// or answer is retried at the next poll; the hook on the node refuses its
+/// action when no answer comes in time.
+async fn answer_asks(
+    workspace_root: &Path,
+    approvals: &RemoteApprovals,
+    pool: &SqlitePool,
+    task: &Task,
+    client: &crate::node::client::NodeClient,
+    sid: &str,
+) {
+    let asks = match client.approvals(sid).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: reading the node's approval requests failed");
+            return;
+        }
+    };
+    let side = crate::approvals::remote::TaskSide {
+        task_id: &task.id,
+        session_id: sid,
+        node: client.node(),
+        // A node's worker never runs as an agent profile (ADR-042).
+        agent: TASKS_AGENT_LABEL,
+    };
+    for a in asks {
+        let answer =
+            crate::approvals::remote::decide(workspace_root, &approvals.cfg, approvals.public_url.as_deref(), &side, &a.ask).await;
+        let note = match (answer.outcome.as_str(), answer.request) {
+            ("pending", Some(n)) => format!("approval #{n} requested from node {}", client.node()),
+            ("granted", Some(n)) => format!("approval #{n} used on node {}", client.node()),
+            ("granted", None) => format!("an approved action ran on node {}", client.node()),
+            _ => format!("an action on node {} was refused (ADR-040)", client.node()),
+        };
+        if let Err(e) = client.answer(sid, &a.id, &answer).await {
+            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: answering the node's approval request failed");
+            // The decision was recorded here: a grant it used is spent and
+            // nothing ran (review L1). The task's log says so; the session's
+            // hook refuses its action, and a retry asks again.
+            if let Some(n) = answer.request {
+                let note = format!(
+                    "the answer to approval #{n} ({}) did not reach node {}: the action was not run{}",
+                    answer.outcome,
+                    client.node(),
+                    if answer.outcome == "granted" { ", and the one-time grant was used" } else { "" }
+                );
+                let _ = add_event(pool, &task.id, "progress", &note).await;
+            }
+            continue;
+        }
+        let _ = add_event(pool, &task.id, "progress", &note).await;
+    }
+}
+
+/// Type the due decision messages of this task's requests into its remote
+/// session (`Delivery::Task`).
+async fn type_decisions(
+    workspace_root: &Path,
+    approvals: &RemoteApprovals,
+    task: &Task,
+    client: &crate::node::client::NodeClient,
+    sid: &str,
+) {
+    let due = match crate::approvals::remote::due_messages(workspace_root, &approvals.cfg, &task.id).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(task = task.short_id(), err = %format!("{e:#}"), "tasks: reading due approval messages failed");
+            return;
+        }
+    };
+    for (n, text) in due {
+        let typed = client.submit(sid, &text).await;
+        let err = typed.as_ref().err().map(|e| format!("{e:#}"));
+        if let Err(e) = crate::approvals::remote::mark_typed(workspace_root, n, err.as_deref()).await {
+            tracing::warn!(task = task.short_id(), request = n, err = %format!("{e:#}"), "tasks: recording a typed approval message failed");
+        }
+    }
+}
+
+/// What a worker keeps across the turns of its session, local or remote:
+/// the approval the session waits on (ADR-040) and the tool failures of
+/// every turn (ADR-044: the task's result answers the brief across all its
+/// turns).
+struct Turns {
+    session_id: String,
+    /// The text of the turn that ended waiting for an approval, re-checked
+    /// until the answer arrives or the request closes.
+    waiting: Option<String>,
+    last_wait_check: Instant,
+    failures: Vec<String>,
+}
+
+/// How often a waiting worker re-reads its request.
+const WAIT_CHECK: Duration = Duration::from_secs(5);
+
+impl Turns {
+    fn new(session_id: &str) -> Self {
+        Self { session_id: session_id.to_string(), waiting: None, last_wait_check: Instant::now(), failures: Vec::new() }
+    }
+
+    /// One transcript event. `Some(outcome)` ends the task.
+    async fn on(&mut self, workspace_root: &Path, pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Option<Outcome>> {
+        if let TrackEvent::TurnEnd { final_text: Some(text), pending_bg: 0, tool_failures } = &ev {
+            match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
+                Ok(Some(crate::approvals::route::SessionWait::Waiting { request: n, tool })) => {
+                    // The hook's refusal of the call that waits is not a
+                    // failure: the session runs that call again after the
+                    // answer (ADR-040). The turn's other failures count
+                    // (ADR-044).
+                    collect_failures(&mut self.failures, tool_failures.iter().filter(|f| **f != tool));
+                    add_event(pool, &task.id, "progress", &format!("waiting for the operator's approval #{n}")).await?;
+                    self.waiting = Some(text.clone());
+                    self.last_wait_check = Instant::now();
+                    return Ok(None);
+                }
+                Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
+                    return Ok(Some(Outcome::Failed(format!("approval #{request} {why}"))));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Ok(Some(Outcome::Failed(format!("the approval state could not be read: {e:#}"))));
+                }
+            }
+        }
+        self.waiting = None;
+        if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
+            collect_failures(&mut self.failures, tool_failures.iter());
+        }
+        Ok(on_event(pool, task, ev).await?.map(|o| match o {
+            Outcome::Done { text, .. } => Outcome::Done { text, tool_failures: self.failures.clone() },
+            o => o,
+        }))
+    }
+
+    /// While the session waits: every [`WAIT_CHECK`], whether its request
+    /// closed without a way forward (`Some`: fail the task).
+    async fn recheck(&mut self, workspace_root: &Path) -> Option<Outcome> {
+        let text = self.waiting.as_ref()?;
+        if self.last_wait_check.elapsed() < WAIT_CHECK {
+            return None;
+        }
+        self.last_wait_check = Instant::now();
+        match crate::approvals::route::session_wait(workspace_root, &self.session_id, text).await {
+            Ok(Some(crate::approvals::route::SessionWait::Closed { request, why })) => {
+                Some(Outcome::Failed(format!("approval #{request} {why}")))
+            }
+            _ => None,
+        }
+    }
+}
+
 async fn follow(
+    workspace_root: &Path,
     pool: &SqlitePool,
     task: &Task,
     sup: &mut Supervisor,
@@ -1341,13 +2167,14 @@ async fn follow(
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
+    let mut turns = Turns::new(session.session_id());
     loop {
         // Read what the session appended.
         match read_from(&transcript, offset, identity).await {
             Read::Data(chunk, end) => {
                 offset = end;
                 for ev in tracker.feed(&chunk) {
-                    if let Some(o) = on_event(pool, task, ev).await? {
+                    if let Some(o) = turns.on(workspace_root, pool, task, ev).await? {
                         return Ok(o);
                     }
                 }
@@ -1363,6 +2190,9 @@ async fn follow(
         }
 
         if let Some(o) = sup.check(pool).await? {
+            return Ok(o);
+        }
+        if let Some(o) = turns.recheck(workspace_root).await {
             return Ok(o);
         }
         if last_alive_check.elapsed() >= Duration::from_secs(10) {
@@ -1387,7 +2217,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
             add_event(pool, &task.id, "background", &format!("background command {id} was refused and never started"))
                 .await?;
         }
-        TrackEvent::TurnEnd { final_text, pending_bg } if pending_bg > 0 => {
+        TrackEvent::TurnEnd { final_text, pending_bg, .. } if pending_bg > 0 => {
             // The model ended its turn while background work runs; the next
             // turn continues the task.
             let note = final_text.unwrap_or_default();
@@ -1403,7 +2233,7 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
             if let Some(what) = infra_failure_description(&text) {
                 return Ok(Some(Outcome::Failed(format!("{what}: {}", clip(&text, 300)))));
             }
-            return Ok(Some(Outcome::Done(text)));
+            return Ok(Some(Outcome::Done { text, tool_failures: Vec::new() }));
         }
         _ => {}
     }
@@ -1463,6 +2293,23 @@ fn clip(s: &str, max: usize) -> String {
 
 // ── delivery ─────────────────────────────────────────────────────────────
 
+/// The Discord message of a result: the result, cut to leave room for the
+/// (bounded) notes, then redacted. Redaction can lengthen the text, so the
+/// length is checked after it and the result cut further until the message
+/// fits Discord's limit; the notes are never cut.
+fn discord_body(outcome: &str, notes: &[String], redact: impl Fn(&str) -> String) -> String {
+    let note_chars = notes.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+    let mut room = DISCORD_MAX_CHARS.saturating_sub(note_chars + 1);
+    loop {
+        let body = redact(&crate::checked_output::notes::with_notes(&clip(outcome, room), notes));
+        let len = body.chars().count();
+        if len <= DISCORD_HARD_LIMIT || room == 0 {
+            return body;
+        }
+        room = room.saturating_sub(len - DISCORD_HARD_LIMIT + 16);
+    }
+}
+
 /// The operator-facing status line of a finished task.
 fn status_line(t: &Task, texts: &crate::config::TaskTexts) -> String {
     let template = match t.status() {
@@ -1494,16 +2341,12 @@ pub fn task_link(public_url: Option<&str>, id: &str) -> String {
     }
 }
 
-fn public_url() -> Option<String> {
-    std::env::var("NUCLEUS_PUBLIC_URL").ok().filter(|v| !v.trim().is_empty())
-}
-
 /// The body of the digest request for the originating chat session: the
 /// facts only. The bot types it inside the agent-message envelope (sender
 /// `task:<id>`, marked as not written by the operator, every line prefixed)
 /// with its code-owned note that tells the session to write the digest; the
 /// session's reply is what the operator gets.
-fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
+fn digest_request_body(t: &Task, public_url: Option<&str>, notes: &[String]) -> String {
     let mut out = format!(
         "Background task {} ({:?}) ended with status {}.\nFull result: ./target/release/nucleus tasks output {}",
         t.short_id(),
@@ -1530,6 +2373,13 @@ fn digest_request_body(t: &Task, public_url: Option<&str>) -> String {
         }
         (_, _, Some(e)) => out.push_str(&format!("\nReason: {}", clip(e, 1_000))),
         _ => {}
+    }
+    if !notes.is_empty() {
+        out.push_str(&format!(
+            "\nChecks by Nucleus on this result (code-written; Nucleus adds them below your reply, so do not \
+             repeat them):\n{}",
+            notes.join("\n")
+        ));
     }
     out
 }
@@ -1800,7 +2650,11 @@ async fn settle_digest_requests(workspace_root: &Path, pool: &SqlitePool, cfg: &
                     let Some(reason) = reason else { return Ok(()) };
                     let chat = whatsapp_chat(workspace_root, &t).await?;
                     let sender = format!("task:{}", t.short_id());
-                    let body = result_notice(&t, &cfg.texts, public_url().as_deref());
+                    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), &t, &cfg.texts);
+                    let body = crate::checked_output::notes::with_notes(
+                        &result_notice(&t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref()),
+                        &notes,
+                    );
                     // A digest that arrives between the read above and this
                     // insert keeps the key; the notice is then not queued.
                     let o = crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key).await?;
@@ -2102,6 +2956,9 @@ async fn deliver_inner(
 ) -> Result<Delivered> {
     let key = format!("task:{}:{}", t.id, t.status);
     let sender = format!("task:{}", t.short_id());
+    // ADR-044: code-written notes on the result go out with every message
+    // that carries or replaces it.
+    let notes = delivered_notes(result_notes(pool, &t.id).await?.as_deref(), t, &cfg.texts);
     match t.origin.as_str() {
         "whatsapp-dm" => {
             let chat = whatsapp_chat(workspace_root, t).await?;
@@ -2116,7 +2973,8 @@ async fn deliver_inner(
                 // key. The session is not asked again; it already has the
                 // result.
                 let key = format!("{key}:message:r{redrives}");
-                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &result_notice(t, &cfg.texts, public_url().as_deref()), &sender, &key)
+                let body = crate::checked_output::notes::with_notes(&result_notice(t, &cfg.texts, crate::config::public_url_of(workspace_root).as_deref()), &notes);
+                crate::whatsapp_queue::enqueue_text_once(&wa, &chat, &body, &sender, &key)
                     .await
                     .map(|q| Delivered::Queued { outbound_id: q, note: format!("whatsapp outbound #{q} (notice)") })
             } else {
@@ -2124,10 +2982,16 @@ async fn deliver_inner(
                     &wa,
                     &chat,
                     &sender,
-                    &digest_request_body(t, public_url().as_deref()),
+                    &digest_request_body(t, crate::config::public_url_of(workspace_root).as_deref(), &notes),
                     &sender,
                     &format!("{key}:context"),
                     &format!("{key}:message"),
+                    crate::whatsapp_queue::ReplyCheck {
+                        notes: Some(notes.join("\n").as_str()),
+                        // The digest's own statements are checked from the
+                        // task's start (ADR-044, M1 of the review).
+                        since: Some(t.started_at.as_deref().unwrap_or(&t.created_at)),
+                    },
                 )
                 .await
                 .map(|i| Delivered::Requested { inbox_id: i, note: format!("chat-session inbox #{i}: digest requested") })
@@ -2141,7 +3005,7 @@ async fn deliver_inner(
                 .filter(|c| !c.trim().is_empty())
                 .context("DISCORD_HOME_CHANNEL_ID is not set")?;
             let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
-            let body = rules.redact(&clip(&outcome_message(t, &cfg.texts), DISCORD_MAX_CHARS)).text;
+            let body = discord_body(&outcome_message(t, &cfg.texts), &notes, |b| rules.redact(b).text);
             let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
                 let channel = channel.clone();
                 async move { crate::discord_sdk::send_message_once(&channel, &b, true, &nonce).await }
@@ -2172,6 +3036,411 @@ mod tests {
         TasksConfig { tmux_session: "nucleus-test-tasks-unit".into(), ..TasksConfig::default() }
     }
 
+    /// M8: however many notes a result has, its message fits the
+    /// transport. A worker with many failed tools stores at most
+    /// `STORED_NOTES_MAX_LINES`; a delivery carries a bounded part and counts
+    /// the rest; the Discord body fits 2 000 characters after a redaction
+    /// that lengthens the text.
+    #[test]
+    fn result_notes_never_make_a_result_undeliverable() {
+        let texts = crate::config::TaskTexts::default();
+        let many: Vec<String> = (0..500).map(|i| format!("⚠️ A step failed: mcp__server_{i}__a_rather_long_tool_name")).collect();
+        let stored = stored_notes(&many, &texts);
+        assert_eq!(stored.len(), STORED_NOTES_MAX_LINES);
+        assert_eq!(stored.last().unwrap(), &format!("ℹ️ {} more checks by Nucleus were not kept", 500 - (STORED_NOTES_MAX_LINES - 1)));
+
+        let mut t = sample_task();
+        t.id = "ab12cd34ef567890".into();
+        let delivered = delivered_notes(Some(&stored.join("\n")), &t, &texts);
+        let chars: usize = delivered.iter().map(|l| l.chars().count() + 1).sum();
+        assert!(delivered.len() <= DELIVERED_NOTES_MAX_LINES && chars <= DELIVERED_NOTES_MAX_CHARS, "{delivered:?}");
+        let left = STORED_NOTES_MAX_LINES - (delivered.len() - 1);
+        assert_eq!(delivered.last().unwrap(), &format!("ℹ️ {left} more checks by Nucleus: `nucleus tasks output ab12cd34`"));
+        // A few notes go out whole, without a count line.
+        let few = vec!["⚠️ A step failed: Bash".to_string()];
+        assert_eq!(delivered_notes(Some(&few.join("\n")), &t, &texts), few);
+
+        // A long result, a redaction that lengthens every `x` to 10
+        // characters: the body still fits, with every note whole.
+        let outcome = "x".repeat(10_000);
+        let body = discord_body(&outcome, &delivered, |b| b.replace('x', "[REDACTED]"));
+        assert!(body.chars().count() <= DISCORD_HARD_LIMIT, "{}", body.chars().count());
+        assert!(body.ends_with(&delivered.join("\n")), "{body}");
+    }
+
+    // ── nodes (ADR-047) ──
+
+    fn nodes_cfg(enabled: bool) -> crate::config::NodesConfig {
+        let mut c = crate::config::NodesConfig::default();
+        c.enabled = enabled;
+        c.name = "mac".into();
+        c
+    }
+
+    #[tokio::test]
+    async fn nodes_off_keeps_every_task_here() {
+        let (_d, pool) = temp_pool().await;
+        let t = create(&pool, new_task("plain"), &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        assert!(place_with(&nodes_cfg(false), &pool, &t, Ok(vec![])).await.unwrap().is_none());
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        assert_eq!((t.host, t.host_pin, t.requirements), (None, None, None));
+        assert!(events(&pool, &t.id).await.unwrap().iter().all(|e| e.kind != "placed"));
+        // A pinned task cannot run with nodes off.
+        let mut pinned = new_task("pinned");
+        pinned.host_pin = Some("homelab".into());
+        let p = create(&pool, pinned, &Scope::Operator).await.unwrap();
+        assert!(place_with(&nodes_cfg(false), &pool, &p, Ok(vec![])).await.is_err());
+        let mut bad = new_task("bad pin");
+        bad.host_pin = Some("../x".into());
+        assert!(create(&pool, bad, &Scope::Operator).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_task_with_a_workdir_stays_on_this_machine() {
+        let (d, pool) = temp_pool().await;
+        let mut nt = new_task("pipeline");
+        nt.workdir = Some(d.path().to_path_buf());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.unwrap().is_none());
+        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
+        let mut nt = new_task("pipeline pinned away");
+        nt.workdir = Some(d.path().to_path_buf());
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_task_runs_on_its_node_and_its_transcript_comes_back() {
+        use crate::node::sign::Signer;
+        let (d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 2);
+        let addr = crate::node::client::tests::start(state).await;
+        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+
+        let mut nt = new_task("remote");
+        nt.host_pin = Some("homelab".into());
+        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-such-tool").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(t.requirements.as_deref().unwrap().contains("none-such-tool"));
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        // The fake node lacks the required toolchain: the pin fails closed.
+        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap_err();
+        assert!(format!("{e:#}").contains("lacks"), "{e:#}");
+
+        let mut nt = new_task("remote");
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("remote");
+        assert_eq!(c.node(), "homelab");
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        assert_eq!(t.host.as_deref(), Some("homelab"));
+
+        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap();
+        let Outcome::Done { text, .. } = outcome else { panic!("not done") };
+        assert!(text.starts_with("echo: [Nucleus background task"), "{text}");
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The node session is closed and the transcript copy is here.
+        assert!(!host.alive.load(std::sync::atomic::Ordering::SeqCst));
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        let copy = PathBuf::from(t.transcript_path.unwrap());
+        assert!(copy.starts_with(d.path()));
+        // Review L8: the copy is the owner's only.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(std::fs::read_to_string(copy).unwrap().contains("turn_duration"));
+        assert!(t.tmux_window.unwrap().starts_with("homelab:"));
+        let kinds: Vec<String> = events(&pool, &t.id).await.unwrap().into_iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&"placed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn placement_skips_a_node_that_does_not_answer() {
+        use crate::node::sign::Signer;
+        let (_d, pool) = temp_pool().await;
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        // Nothing listens on this port.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let c = crate::node::client::tests::client(dead, signer, "homelab.example-tailnet.ts.net", "mac");
+        // A requirement this machine meets, so placement asks the peers.
+        let mut nt = new_task("anywhere");
+        nt.requirements = crate::node::placement::Requirements::parse("ram:1").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap().is_none());
+        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
+        // Pinned to the silent node: an error that says so.
+        let mut nt = new_task("pinned");
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let c = crate::node::client::tests::client(dead, signer, "homelab.example-tailnet.ts.net", "mac");
+        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap_err();
+        assert!(format!("{e:#}").contains("did not answer"), "{e:#}");
+    }
+
+    /// Review H1: a task with no requirement (the chat default) stays on the
+    /// control plane although an idle node has far more free capacity; the
+    /// nodes are not even asked. A chat task's declared needs keep it there
+    /// too.
+    #[tokio::test]
+    async fn a_task_without_requirements_stays_on_the_control_plane() {
+        use crate::node::sign::Signer;
+        let (_d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 64);
+        let addr = crate::node::client::tests::start(state).await;
+        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let mut cfg = nodes_cfg(true);
+        cfg.max_sessions = 1;
+        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
+        for (title, reqs, scope) in [
+            ("plain", crate::node::placement::Requirements::default(), Scope::Operator),
+            ("from chat", crate::node::placement::Requirements::chat_default(), chat.clone()),
+            ("db and vault", crate::node::placement::Requirements::parse("needs:db,needs:vault").unwrap(), Scope::Operator),
+        ] {
+            let mut nt = new_task(title);
+            nt.requirements = reqs;
+            let t = create(&pool, nt, &scope).await.unwrap();
+            assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+            assert!(place_with(&cfg, &pool, &t, Ok(vec![client()])).await.unwrap().is_none(), "{title}");
+            let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+            assert_eq!(t.host.as_deref(), Some("mac"), "{title}");
+        }
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A database-bound task pinned to the node fails instead of moving.
+        let mut nt = new_task("db pinned away");
+        nt.requirements = crate::node::placement::Requirements::parse("needs:db").unwrap();
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let e = place_with(&cfg, &pool, &t, Ok(vec![client()])).await.unwrap_err();
+        assert!(format!("{e:#}").contains("databases"), "{e:#}");
+        // An operator task that opts in (a Linux-only need) goes to the node.
+        let mut nt = new_task("opted in");
+        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-here").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        // Neither machine has that toolchain: an error, never a silent run here.
+        assert!(place_with(&cfg, &pool, &t, Ok(vec![client()])).await.is_err());
+    }
+
+    /// Review L4: a task with a working directory keeps its requirements;
+    /// this machine must meet them.
+    #[tokio::test]
+    async fn a_workdir_task_keeps_its_requirements() {
+        let (d, pool) = temp_pool().await;
+        let mut nt = new_task("pipeline with needs");
+        nt.workdir = Some(d.path().to_path_buf());
+        nt.requirements = crate::node::placement::Requirements::parse("toolchain:none-such-tool").unwrap();
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let e = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.unwrap_err();
+        assert!(format!("{e:#}").contains("none-such-tool"), "{e:#}");
+        assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host, None);
+    }
+
+    /// ADR-040 on ADR-047 with ADR-044: a worker on a node whose push git's
+    /// pre-push check stops waits for the operator exactly as a local
+    /// worker (review M2: it used to end the task "done"): the request is
+    /// recorded in the control plane's store (never the node's) for the
+    /// task's session, the decision message reaches the session through the
+    /// node, the approval covers the push once, and a tool failure of an
+    /// earlier turn still reaches the result.
+    #[tokio::test]
+    async fn a_remote_worker_waits_for_an_approval_through_the_node() {
+        use crate::approvals::remote::{HookAsk, NodeAsk};
+        use crate::node::sign::Signer;
+        use std::sync::atomic::Ordering;
+        let (d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 2);
+        host.quiet.store(true, Ordering::SeqCst);
+        let addr = crate::node::client::tests::start(state.clone()).await;
+        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let mut nt = new_task("remote push");
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![c])).await.unwrap().expect("remote");
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        let worker = {
+            let (pool, t, c, ws) = (pool.clone(), t.clone(), c.clone(), d.path().to_path_buf());
+            tokio::spawn(async move {
+                let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+                let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
+                drive_remote(&ws, &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await
+            })
+        };
+        async fn until<F: Fn() -> bool>(what: &str, f: F) {
+            for _ in 0..1500 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for {what}");
+        }
+        until("the brief", || host.typed.lock().unwrap().len() == 1).await;
+        let (sid, _, transcript) = state.sessions_for_tests().await.pop().unwrap();
+        let append = |lines: Vec<serde_json::Value>| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            for l in lines {
+                writeln!(f, "{l}").unwrap();
+            }
+        };
+        let asker = crate::node::server::Asker { task_id: t.id.clone(), session_id: sid.clone() };
+        let push = || HookAsk {
+            ask: NodeAsk::PrePush {
+                remote: "origin".into(),
+                url: "https://example.invalid/acme/widget.git".into(),
+                repo: "/srv/work/widget".into(),
+                updates: vec![format!("refs/heads/main {} refs/heads/main {}", "a".repeat(40), crate::approvals::prepush::ZERO)],
+            },
+            wait_secs: 20,
+        };
+
+        // 1. git's pre-push check of the session's push asks: the control
+        //    plane records request #1 for this task's session and answers
+        //    "waiting for approval #1".
+        let a = state.handle_ask(&asker, push()).await;
+        assert_eq!((a.outcome.as_str(), a.request), ("pending", Some(1)), "{a:?}");
+        assert!(a.message.contains("waiting for approval #1"));
+        let ap = crate::approvals::store::open(d.path()).await.unwrap();
+        let r = crate::approvals::store::get(&ap, 1).await.unwrap().unwrap();
+        assert_eq!(r.session_id, sid);
+        assert_eq!(r.delivery(), crate::approvals::Delivery::Task(t.id.clone()));
+        assert!(!node_dir.path().join("memory/approvals.db").exists(), "the node holds no approval state");
+
+        // 2. The session's turn: a failed Read, the refused push, and the
+        //    waiting line.
+        append(vec![
+            serde_json::json!({"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/srv/work/missing"}}]}}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"no such file"}]}}),
+            serde_json::json!({"type":"assistant","message":{"id":"m2","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"git push origin main"}}]}}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":a.message}]}}),
+            serde_json::json!({"type":"assistant","message":{"id":"m3","stop_reason":"end_turn","content":[{"type":"text","text":"waiting for approval #1"}]}}),
+            serde_json::json!({"type":"system","subtype":"turn_duration"}),
+        ]);
+        for _ in 0..1500 {
+            let ev = events(&pool, &t.id).await.unwrap();
+            if ev.iter().any(|e| e.message.contains("waiting for the operator's approval #1")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!worker.is_finished(), "the worker keeps the task while the request waits");
+
+        // 3. The operator allows #1: the worker types the decision message
+        //    through the node.
+        let ep = crate::approvals::epoch::current(d.path()).unwrap();
+        let dec = crate::approvals::store::Decision {
+            allow: true,
+            expected_hash: None,
+            via: "terminal",
+            cause: "t",
+            notify: true,
+            chat_session: None,
+        };
+        crate::approvals::store::decide(&ap, &ep.token, &crate::config::ApprovalsConfig::default(), 1, &dec).await.unwrap().unwrap();
+        until("the decision message", || {
+            host.typed.lock().unwrap().iter().any(|p| p.starts_with(crate::approvals::route::TYPED_PREFIX) && p.contains("#1"))
+        })
+        .await;
+        for _ in 0..500 {
+            if crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().notify == "sent" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().notify, "sent");
+
+        // 4. The session runs the same push again: granted, once.
+        let g = state.handle_ask(&asker, push()).await;
+        assert_eq!(g.outcome.as_str(), "granted", "{g:?}");
+        assert_eq!(crate::approvals::store::get(&ap, 1).await.unwrap().unwrap().state, "used");
+
+        // 5. The final turn: the result keeps the earlier turn's failure,
+        //    not the refusal that waited.
+        append(vec![
+            serde_json::json!({"type":"assistant","message":{"id":"m4","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git push origin main"}}]}}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"ok"}]}}),
+            serde_json::json!({"type":"assistant","message":{"id":"m5","stop_reason":"end_turn","content":[{"type":"text","text":"Pushed the branch."}]}}),
+            serde_json::json!({"type":"system","subtype":"turn_duration"}),
+        ]);
+        let o = tokio::time::timeout(Duration::from_secs(20), worker).await.unwrap().unwrap().unwrap();
+        let Outcome::Done { text, tool_failures } = o else { panic!("not done: {o:?}") };
+        assert_eq!(text, "Pushed the branch.");
+        assert_eq!(tool_failures, vec!["Read".to_string()]);
+        ap.close().await;
+    }
+
+    /// Review L9 + M2 at the worker: a remote window that closes fails the
+    /// task at the next poll, and the sweep's close reaches the node.
+    #[tokio::test]
+    async fn remote_sessions_end_and_are_closed() {
+        use crate::node::sign::Signer;
+        use std::sync::atomic::Ordering;
+        let (d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node(node_dir.path(), &signer, 4);
+        let addr = crate::node::client::tests::start(state.clone()).await;
+        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let mut nt = new_task("remote");
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let s = c
+            .spawn_worker(&crate::node::SpawnWorker {
+                task_id: t.id.clone(),
+                profile: "agentic".into(),
+                workdir: None,
+                posture: crate::node::server::tests::FAKE_POSTURE.into(),
+            })
+            .await
+            .unwrap();
+        // The window dies on the node: the worker fails at its next poll.
+        host.alive.store(false, Ordering::SeqCst);
+        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+        let copy = d.path().join("copy.jsonl");
+        let o = tokio::time::timeout(Duration::from_secs(10), follow_remote(d.path(), &RemoteApprovals::default(), &pool, &t, &mut sup, &c, &s.session_id, 0, &copy))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(o, Outcome::Failed(ref m) if m.contains("closed")), "{o:?}");
+        // The sweep closes the remote session of an interrupted task.
+        sqlx::query("UPDATE tasks SET host = 'homelab', session_id = ?2, status = 'interrupted' WHERE id = ?1")
+            .bind(&t.id)
+            .bind(&s.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        assert_eq!(state_sessions(&state).await, 1);
+        assert_eq!(close_remote_with(&[c], &[&t]).await, 1);
+        assert_eq!(state_sessions(&state).await, 0);
+    }
+
+    async fn state_sessions(state: &crate::node::server::NodeState) -> u32 {
+        state.session_count().await
+    }
+
     fn new_task(title: &str) -> NewTask {
         NewTask {
             kind: "general".into(),
@@ -2184,7 +3453,23 @@ mod tests {
             links: vec![("issue".into(), "example#1".into())],
             workdir: None,
             profile: WorkerProfile::Agentic,
+            agent: None,
+            host_pin: None,
+            requirements: Default::default(),
         }
+    }
+
+    /// Review M4: the label of an engineer with the longest valid name
+    /// (`engineer-` + 40 characters = 49) is accepted by task validation.
+    #[test]
+    fn the_longest_engineer_label_is_a_valid_task_label() {
+        let mut t = new_task("t");
+        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(40)), context: String::new() });
+        validate(&mut t).unwrap();
+        t.agent = Some(TaskAgent { label: format!("engineer-{}", "a".repeat(crate::agents::profiles::MAX_NAME_CHARS)), context: String::new() });
+        validate(&mut t).unwrap();
+        t.agent = Some(TaskAgent { label: "Not Kebab".into(), context: String::new() });
+        assert!(validate(&mut t).is_err());
     }
 
     /// Another contact on the DM allowlist (not the operator).
@@ -2475,6 +3760,43 @@ mod tests {
         let t = get(pool, &t.id, &Scope::Operator).await.unwrap();
         deliver(d.path(), pool, &cfg(), &t).await;
         get(pool, &t.id, &Scope::Operator).await.unwrap()
+    }
+
+    /// ADR-044: a result's notes go with the digest request (a section the
+    /// session is told not to repeat), as the request's reply notes (the bot
+    /// adds them below the digest), and into the notice that replaces a
+    /// missing digest.
+    #[tokio::test]
+    async fn result_notes_travel_with_every_whatsapp_message_of_the_result() {
+        let (d, pool) = temp_pool().await;
+        let t = create(&pool, dm_task("report", "5511999999999@s.whatsapp.net"), &Scope::Operator).await.unwrap();
+        claim(&pool, &t.id, 1, 6).await.unwrap();
+        let notes = "⚠️ A step failed: Bash\n⚠️ Not found in the records: a reminder scheduled";
+        set_result_notes(&pool, &t.id, notes).await.unwrap();
+        finish(&pool, &t.id, TaskStatus::Done, Some("All done."), None).await.unwrap();
+        assert_eq!(result_notes(&pool, &t.id).await.unwrap().as_deref(), Some(notes));
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        deliver(d.path(), &pool, &cfg(), &t).await;
+        let wa = crate::whatsapp_queue::open(d.path()).await.unwrap();
+        let (payload, reply_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
+        assert!(payload.contains("Checks by Nucleus") && payload.ends_with(notes), "{payload}");
+        assert_eq!(reply_notes.as_deref(), Some(notes));
+        // The session could not take the request: the notice carries them.
+        sqlx::query("UPDATE session_inbox SET status = 'failed'").execute(&wa).await.unwrap();
+        wa.close().await;
+        sweep(d.path(), &pool, &cfg()).await.unwrap();
+        let rows = outbound_rows(d.path()).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(format!("{rows:?}").contains("A step failed: Bash"), "{rows:?}");
+        // A task without notes has none anywhere.
+        let (d2, pool2) = temp_pool().await;
+        let t2 = finished_dm_task(&d2, &pool2, "42 lines").await;
+        assert_eq!(result_notes(&pool2, &t2.id).await.unwrap(), None);
+        let wa = crate::whatsapp_queue::open(d2.path()).await.unwrap();
+        let (payload, reply_notes): (String, Option<String>) =
+            sqlx::query_as("SELECT payload, reply_notes FROM session_inbox").fetch_one(&wa).await.unwrap();
+        assert!(!payload.contains("Checks by Nucleus") && reply_notes.is_none(), "{payload}");
     }
 
     /// The result goes to the origin chat session only; the operator's
@@ -2908,9 +4230,8 @@ mod tests {
         assert!(matches!(read_from(&p, end, id).await, Read::Replaced));
     }
 
-    #[test]
-    fn outcome_message_shapes() {
-        let mut t = Task {
+    fn sample_task() -> Task {
+        Task {
             id: "0123456789abcdef".into(),
             kind: "general".into(),
             title: "T".into(),
@@ -2938,7 +4259,16 @@ mod tests {
             delivery_error: None,
             workdir: None,
             profile: "agentic".into(),
-        };
+            agent_label: None,
+            host: None,
+            host_pin: None,
+            requirements: None,
+        }
+    }
+
+    #[test]
+    fn outcome_message_shapes() {
+        let mut t = sample_task();
         let texts = crate::config::TaskTexts::default();
         assert_eq!(outcome_message(&t, &texts), "⚠️ Task 01234567 failed — T\nboom");
         t.status = "done".into();
@@ -2952,16 +4282,16 @@ mod tests {
         );
         assert!(result_notice(&t, &texts, Some("https://dash.example.invalid/"))
             .ends_with("in the terminal.\nhttps://dash.example.invalid/tasks?task=0123456789abcdef"));
-        let body = digest_request_body(&t, Some("https://dash.example.invalid"));
+        let body = digest_request_body(&t, Some("https://dash.example.invalid"), &[]);
         assert_eq!(
             body,
             "Background task 01234567 (\"T\") ended with status done.\nFull result: ./target/release/nucleus tasks \
              output 01234567\nDashboard: https://dash.example.invalid/tasks?task=0123456789abcdef\nResult:\nr"
         );
         t.result = Some("x".repeat(INJECT_MAX_CHARS + 10));
-        let body = digest_request_body(&t, None);
+        let body = digest_request_body(&t, None, &[]);
         assert!(body.contains("cut at 6000 characters") && !body.contains("Dashboard:"), "{body}");
         t.status = "failed".into();
-        assert!(digest_request_body(&t, None).ends_with("\nReason: boom"));
+        assert!(digest_request_body(&t, None, &[]).ends_with("\nReason: boom"));
     }
 }

@@ -1,0 +1,589 @@
+//! The control plane's side of a node call (ADR-047 §1).
+//!
+//! Before every request the client checks who it is talking to: the peer
+//! URL must be a tailnet address (an IP literal, so no DNS answer can
+//! redirect it), and tailscaled must say that address belongs to the
+//! configured `tailscale_node` (with its login or tag). Then it has the
+//! request signed by the signer broker ([`super::signer`]): the control
+//! plane never holds the key itself.
+//!
+//! The client trusts a node's answers only as far as it must (review L3):
+//! answers are read up to [`MAX_RESPONSE_BYTES`], a started session's id
+//! and window are checked before they are stored, and a node's claim to
+//! hold the control plane's databases or a current vault is ignored.
+
+use super::capabilities::{Capabilities, Health};
+use super::identity::IdentityProvider;
+use super::sign;
+use super::signer::{RequestSigner, SignRequest};
+use super::{AskRequest, Asked, ErrorBody, SpawnWorker, Spawned, Submitted, TranscriptChunk, TypeText};
+use crate::config::NodePeer;
+use anyhow::{bail, Context, Result};
+use serde::de::DeserializeOwned;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// One transcript poll: short, so a hung node does not hold back a cancel
+/// (review L9).
+pub const POLL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Largest answer read from a node: a transcript chunk
+/// (`server::MAX_CHUNK_BYTES`) JSON-escaped, with room to spare.
+pub const MAX_RESPONSE_BYTES: usize = 3 * super::server::MAX_CHUNK_BYTES as usize;
+
+#[derive(Clone)]
+pub struct NodeClient {
+    peer: NodePeer,
+    /// This machine's node name (the caller the node knows).
+    caller: String,
+    signer: Arc<dyn RequestSigner>,
+    /// The task this client works for; the signer broker signs session
+    /// requests only for that task's own worker.
+    task: Option<String>,
+    identity: Arc<dyn IdentityProvider>,
+    http: reqwest::Client,
+    /// Refuse a peer URL that is not a tailnet address. Only tests turn it
+    /// off, to reach a daemon on 127.0.0.1.
+    require_tailnet: bool,
+}
+
+impl std::fmt::Debug for NodeClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeClient").field("node", &self.peer.name).field("url", &self.peer.url).finish()
+    }
+}
+
+impl NodeClient {
+    pub fn new(
+        peer: NodePeer,
+        caller: String,
+        signer: Arc<dyn RequestSigner>,
+        identity: Arc<dyn IdentityProvider>,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building the node HTTP client")?;
+        Ok(Self { peer, caller, signer, task: None, identity, http, require_tailnet: true })
+    }
+
+    /// A client for the session requests of one task.
+    pub fn for_task(&self, task_id: &str) -> Self {
+        let mut c = self.clone();
+        c.task = Some(task_id.to_string());
+        c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_any_address(mut self) -> Self {
+        self.require_tailnet = false;
+        self
+    }
+
+    pub fn node(&self) -> &str {
+        &self.peer.name
+    }
+
+    /// The peer's socket address from its URL (`http://<ip>:<port>`).
+    fn addr(&self) -> Result<SocketAddr> {
+        let url = url::Url::parse(&self.peer.url).with_context(|| format!("node {}: bad url", self.peer.name))?;
+        if url.scheme() != "http" {
+            bail!("node {}: the url must be http://<tailnet address>:<port> (the tailnet encrypts it)", self.peer.name);
+        }
+        let host = url.host().with_context(|| format!("node {}: the url has no host", self.peer.name))?;
+        let ip: std::net::IpAddr = match host {
+            url::Host::Ipv4(v4) => v4.into(),
+            url::Host::Ipv6(v6) => v6.into(),
+            url::Host::Domain(_) => bail!("node {}: the url must name an IP address, not a host name", self.peer.name),
+        };
+        if self.require_tailnet && !super::identity::is_tailnet_ip(ip) {
+            bail!("node {}: {ip} is not a tailnet address", self.peer.name);
+        }
+        let port = url.port().with_context(|| format!("node {}: the url has no port", self.peer.name))?;
+        Ok(SocketAddr::new(ip, port))
+    }
+
+    /// tailscaled must say the address belongs to the configured node.
+    async fn verify_peer(&self, addr: SocketAddr) -> Result<()> {
+        match self.identity.whois(addr).await? {
+            Some(who) if who.matches(&self.peer.expected()) => Ok(()),
+            Some(who) => bail!(
+                "node {}: {} belongs to tailnet node {}, not {}; refusing to call it",
+                self.peer.name,
+                addr.ip(),
+                who.node,
+                self.peer.tailscale_node
+            ),
+            None => bail!("node {}: {} is not a tailnet peer; refusing to call it", self.peer.name, addr.ip()),
+        }
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<Option<T>> {
+        let addr = self.addr()?;
+        self.verify_peer(addr).await?;
+        let bytes = match &body {
+            Some(b) => serde_json::to_vec(b)?,
+            None => Vec::new(),
+        };
+        let signed = self
+            .signer
+            .sign(&SignRequest {
+                target: self.peer.name.clone(),
+                caller: self.caller.clone(),
+                method: method.as_str().to_string(),
+                path: path.to_string(),
+                body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
+                task_id: self.task.clone(),
+            })
+            .await
+            .with_context(|| format!("signing a request to node {}", self.peer.name))?;
+        let url = format!("http://{addr}{path}");
+        let mut req = self
+            .http
+            .request(method, &url)
+            .timeout(timeout)
+            .header(sign::HEADER_CALLER, &self.caller)
+            .header(sign::HEADER_TIMESTAMP, signed.ts.to_string())
+            .header(sign::HEADER_NONCE, &signed.nonce)
+            .header(sign::HEADER_SIGNATURE, &signed.signature);
+        if body.is_some() {
+            req = req.header("content-type", "application/json").body(bytes);
+        }
+        let mut resp = req.send().await.with_context(|| format!("calling node {}", self.peer.name))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        // Bounded read: a broken or hostile node cannot fill memory.
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.with_context(|| format!("reading node {}'s answer", self.peer.name))? {
+            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                bail!("node {}'s answer is larger than {MAX_RESPONSE_BYTES} bytes", self.peer.name);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        if !status.is_success() {
+            let msg = serde_json::from_str::<ErrorBody>(&text).map(|e| e.error).unwrap_or(text);
+            bail!("node {} answered {}: {}", self.peer.name, status.as_u16(), msg);
+        }
+        Ok(Some(serde_json::from_str(&text).with_context(|| format!("node {}: unexpected answer", self.peer.name))?))
+    }
+
+    async fn call_some<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<T> {
+        self.call(method, path, body, timeout).await?.with_context(|| format!("node {}: empty answer", self.peer.name))
+    }
+
+    pub async fn capabilities(&self) -> Result<Capabilities> {
+        let c: Capabilities = self.call_some(reqwest::Method::GET, "/v1/capabilities", None, Duration::from_secs(15)).await?;
+        let mut c = c;
+        if c.node != self.peer.name {
+            bail!("node {} reports itself as {}", self.peer.name, c.node);
+        }
+        // Only the control plane holds its databases and (until the §5 sync
+        // gate) a current vault; a node's claim is not taken.
+        c.control_plane = false;
+        c.vault = false;
+        Ok(c)
+    }
+
+    pub async fn health(&self) -> Result<Health> {
+        self.call_some(reqwest::Method::GET, "/v1/health", None, Duration::from_secs(15)).await
+    }
+
+    pub async fn spawn_worker(&self, req: &SpawnWorker) -> Result<Spawned> {
+        let s: Spawned = self
+            .call_some(reqwest::Method::POST, "/v1/sessions", Some(serde_json::to_value(req)?), Duration::from_secs(180))
+            .await?;
+        check_spawned(&self.peer.name, &s)?;
+        Ok(s)
+    }
+
+    pub async fn submit(&self, session: &str, text: &str) -> Result<u64> {
+        let r: Submitted = self
+            .call_some(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{session}/submit"),
+                Some(serde_json::to_value(TypeText { text: text.into() })?),
+                CALL_TIMEOUT,
+            )
+            .await?;
+        Ok(r.offset)
+    }
+
+    pub async fn ask(&self, session: &str, text: &str, max_wait: Duration) -> Result<String> {
+        let r: Asked = self
+            .call_some(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{session}/ask"),
+                Some(serde_json::to_value(AskRequest { text: text.into(), max_wait_secs: max_wait.as_secs().max(1) })?),
+                max_wait + Duration::from_secs(30),
+            )
+            .await?;
+        Ok(r.reply)
+    }
+
+    pub async fn transcript(&self, session: &str, offset: u64) -> Result<TranscriptChunk> {
+        self.call_some(
+            reqwest::Method::GET,
+            &format!("/v1/sessions/{session}/transcript?offset={offset}"),
+            None,
+            POLL_TIMEOUT,
+        )
+        .await
+    }
+
+    /// The approval asks of the session's hook waiting for this control
+    /// plane (ADR-040 on ADR-047).
+    pub async fn approvals(&self, session: &str) -> Result<Vec<crate::approvals::remote::ListedAsk>> {
+        let v: Vec<crate::approvals::remote::ListedAsk> = self
+            .call_some(reqwest::Method::GET, &format!("/v1/sessions/{session}/approvals"), None, POLL_TIMEOUT)
+            .await?;
+        if v.len() > super::server::MAX_ASKS_PER_SESSION || v.iter().any(|a| !crate::approvals::remote::is_ask_id(&a.id)) {
+            bail!("node {} answered approval asks that are not well-formed", self.peer.name);
+        }
+        Ok(v)
+    }
+
+    /// Answer one approval ask of the session.
+    pub async fn answer(&self, session: &str, ask: &str, answer: &crate::approvals::remote::RemoteAnswer) -> Result<()> {
+        if !crate::approvals::remote::is_ask_id(ask) {
+            bail!("not an approval ask id");
+        }
+        let _: Option<serde_json::Value> = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/v1/sessions/{session}/approvals/{ask}"),
+                Some(serde_json::to_value(answer)?),
+                POLL_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn close(&self, session: &str) -> Result<()> {
+        let _: Option<serde_json::Value> =
+            self.call(reqwest::Method::DELETE, &format!("/v1/sessions/{session}"), None, Duration::from_secs(30)).await?;
+        Ok(())
+    }
+}
+
+/// What a node says it started must look like a session before it is
+/// stored in tasks.db or put into a URL: a UUID and a tmux window id.
+pub fn check_spawned(node: &str, s: &Spawned) -> Result<()> {
+    if !super::is_session_id(&s.session_id) {
+        bail!("node {node} answered a session id that is not a UUID");
+    }
+    let t = &s.tmux_target;
+    if !(t.len() > 1 && t.len() <= 12 && t.starts_with('@') && t[1..].chars().all(|c| c.is_ascii_digit())) {
+        bail!("node {node} answered a tmux window that is not a window id");
+    }
+    if s.transcript_path.len() > 4096 || s.transcript_path.chars().any(char::is_control) {
+        bail!("node {node} answered an unusable transcript path");
+    }
+    Ok(())
+}
+
+/// A client for every configured peer, from settings: requests are signed
+/// by the signer broker at `[nodes] signer_socket` (never by a key this
+/// process reads), and peers are identified by full tailnet identity.
+pub fn clients(settings: &crate::config::Settings) -> Result<Vec<NodeClient>> {
+    let cfg = &settings.nodes;
+    if cfg.peers.is_empty() {
+        return Ok(vec![]);
+    }
+    cfg.check_identities()?;
+    let Some(socket) = cfg.signer_socket.as_deref() else {
+        bail!(
+            "[nodes] signer_socket is not set: node requests are signed only by the signer broker \
+             (`nucleus node signer`, run as its own OS user); tasks stay on this machine"
+        );
+    };
+    let signer: Arc<dyn RequestSigner> = Arc::new(super::signer::Broker {
+        socket: crate::config::expand_home(socket),
+        require_other_uid: true,
+    });
+    let identity: Arc<dyn IdentityProvider> = Arc::from(super::identity::from_config(cfg)?);
+    cfg.peers
+        .iter()
+        .map(|p| NodeClient::new(p.clone(), cfg.name.clone(), signer.clone(), identity.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::node::identity::{Fixed, PeerIdentity};
+    use crate::node::server::tests::{control_identity, test_node, FAKE_POSTURE, OPERATOR_LOGIN};
+    use crate::node::sign::Signer;
+    use crate::node::signer::LocalKey;
+
+    pub(crate) async fn start(state: Arc<crate::node::server::NodeState>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::node::server::serve(state, listener, std::future::pending()));
+        addr
+    }
+
+    pub(crate) fn test_peer(addr: SocketAddr) -> NodePeer {
+        NodePeer {
+            name: "homelab".into(),
+            url: format!("http://{addr}"),
+            tailscale_node: "homelab.example-tailnet.ts.net".into(),
+            tailscale_stable_id: None,
+            tailscale_login: Some(OPERATOR_LOGIN.into()),
+            tailscale_tag: None,
+        }
+    }
+
+    /// A client of the fake node at `addr`, signing with `signer` in
+    /// process (tests only: the control plane signs through the broker).
+    pub(crate) fn client(addr: SocketAddr, signer: Arc<Signer>, node_identity: &str, caller: &str) -> NodeClient {
+        let mut ids = Fixed::default();
+        ids.peers.insert(
+            addr.ip(),
+            PeerIdentity {
+                node: node_identity.into(),
+                stable_id: String::new(),
+                host: node_identity.split('.').next().unwrap().into(),
+                login: Some(OPERATOR_LOGIN.into()),
+                tags: vec![],
+            },
+        );
+        NodeClient::new(test_peer(addr), caller.into(), Arc::new(LocalKey(signer)), Arc::new(ids)).unwrap().allow_any_address()
+    }
+
+    #[tokio::test]
+    async fn a_session_round_trip_through_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = test_node(dir.path(), &signer, 1);
+        let addr = start(state).await;
+        let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+
+        let caps = c.capabilities().await.unwrap();
+        assert_eq!(caps.node, "homelab");
+        assert_eq!(caps.active_sessions, 0);
+        assert!(c.health().await.unwrap().node == "homelab");
+
+        let task = "0123456789abcdef0123456789abcdef".to_string();
+        let s = c.spawn_worker(&SpawnWorker { task_id: task.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.unwrap();
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The node is full (max_sessions = 1).
+        let full = c.spawn_worker(&SpawnWorker { task_id: task.clone(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await;
+        assert!(format!("{:#}", full.unwrap_err()).contains("503"));
+
+        let off = c.submit(&s.session_id, "hello").await.unwrap();
+        assert_eq!(off, 0);
+        let t = c.transcript(&s.session_id, off).await.unwrap();
+        assert!(t.alive && !t.replaced);
+        assert!(t.chunk.contains("echo: hello") && t.chunk.ends_with('\n'));
+        let again = c.transcript(&s.session_id, t.end).await.unwrap();
+        assert_eq!((again.chunk.as_str(), again.end), ("", t.end));
+        assert_eq!(c.ask(&s.session_id, "q", Duration::from_secs(5)).await.unwrap(), "echo: q");
+
+        c.close(&s.session_id).await.unwrap();
+        assert!(!host.alive.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(c.transcript(&s.session_id, 0).await.is_err());
+        // Bad requests.
+        assert!(c.spawn_worker(&SpawnWorker { task_id: "short".into(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.is_err());
+        assert!(c.spawn_worker(&SpawnWorker { task_id: task.clone(), profile: "root".into(), workdir: None, posture: FAKE_POSTURE.into() }).await.is_err());
+        assert!(c
+            .spawn_worker(&SpawnWorker { task_id: task, profile: "code".into(), workdir: Some("/etc".into()), posture: FAKE_POSTURE.into() })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = test_node(dir.path(), &signer, 2);
+        let addr = start(state.clone()).await;
+        let spawn = SpawnWorker { task_id: "0123456789abcdef0123456789abcdef".into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() };
+
+        // A key the node does not know.
+        let stranger = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let e = client(addr, stranger, "homelab.example-tailnet.ts.net", "mac").spawn_worker(&spawn).await.unwrap_err();
+        assert!(format!("{e:#}").contains("401"), "{e:#}");
+        // A caller name the node does not know.
+        let e = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "laptop").capabilities().await.unwrap_err();
+        assert!(format!("{e:#}").contains("401"), "{e:#}");
+        // The client refuses a node whose tailnet identity is not the configured one.
+        let e = client(addr, signer.clone(), "imposter.example-tailnet.ts.net", "mac").capabilities().await.unwrap_err();
+        assert!(format!("{e:#}").contains("refusing"), "{e:#}");
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A request from a tailnet device that is not the caller's machine:
+        // same key, but the connection's peer is another node.
+        let mut cfg2 = state.cfg.clone();
+        cfg2.callers[0].tailscale_node = "other.example-tailnet.ts.net".into();
+        let host2 = Arc::new(crate::node::server::tests::FakeHost::new(dir.path()));
+        let state2 =
+            crate::node::server::NodeState::new(cfg2, dir.path().to_path_buf(), host2.clone(), Arc::new(control_identity()))
+                .allow_any_peer();
+        let addr2 = start(state2).await;
+        let e = client(addr2, signer.clone(), "homelab.example-tailnet.ts.net", "mac").spawn_worker(&spawn).await.unwrap_err();
+        assert!(format!("{e:#}").contains("401"), "{e:#}");
+        assert_eq!(host2.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A peer tailscaled does not know at all.
+        let state3 = crate::node::server::NodeState::new(
+            state.cfg.clone(),
+            dir.path().to_path_buf(),
+            host2.clone(),
+            Arc::new(Fixed::default()),
+        )
+        .allow_any_peer();
+        let addr3 = start(state3).await;
+        let e = client(addr3, signer.clone(), "homelab.example-tailnet.ts.net", "mac").capabilities().await.unwrap_err();
+        assert!(format!("{e:#}").contains("401"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn tampered_and_replayed_requests_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = test_node(dir.path(), &signer, 2);
+        let addr = start(state).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = serde_json::to_vec(&SpawnWorker {
+            task_id: "0123456789abcdef0123456789abcdef".into(),
+            profile: "agentic".into(),
+            workdir: None,
+            posture: FAKE_POSTURE.into(),
+        })
+        .unwrap();
+        let ts = chrono::Utc::now().timestamp();
+        let nonce = sign::nonce();
+        let sig = signer.sign(&sign::canonical("homelab", "mac", "POST", "/v1/sessions", ts, &nonce, &body));
+        let send = |b: Vec<u8>, path: &str| {
+            http.post(format!("http://{addr}{path}"))
+                .header(sign::HEADER_CALLER, "mac")
+                .header(sign::HEADER_TIMESTAMP, ts.to_string())
+                .header(sign::HEADER_NONCE, &nonce)
+                .header(sign::HEADER_SIGNATURE, &sig)
+                .header("content-type", "application/json")
+                .body(b)
+                .send()
+        };
+        // A changed body or path breaks the signature.
+        let mut tampered = body.clone();
+        tampered[10] ^= 1;
+        assert_eq!(send(tampered, "/v1/sessions").await.unwrap().status(), 401);
+        assert_eq!(send(body.clone(), "/v1/sessions?x=1").await.unwrap().status(), 401);
+        // The genuine request works once; the replay is refused.
+        assert_eq!(send(body.clone(), "/v1/sessions").await.unwrap().status(), 200);
+        assert_eq!(send(body.clone(), "/v1/sessions").await.unwrap().status(), 401);
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // No signature at all.
+        let r = http.get(format!("http://{addr}/v1/capabilities")).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+    }
+
+    #[test]
+    fn peer_urls() {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let mk = |url: &str| {
+            NodeClient::new(
+                NodePeer {
+                    name: "n".into(),
+                    url: url.into(),
+                    tailscale_node: "n.example-tailnet.ts.net".into(),
+                    tailscale_stable_id: None,
+                    tailscale_login: None,
+                    tailscale_tag: None,
+                },
+                "c".into(),
+                Arc::new(LocalKey(signer.clone())),
+                Arc::new(Fixed::default()),
+            )
+            .unwrap()
+        };
+        assert!(mk("http://100.64.1.2:7787").addr().is_ok());
+        assert!(mk("http://127.0.0.1:7787").addr().is_err());
+        assert!(mk("http://node.example-tailnet.ts.net:7787").addr().is_err());
+        assert!(mk("https://100.64.1.2:7787").addr().is_err());
+        assert!(mk("http://100.64.1.2").addr().is_err());
+    }
+
+    /// Review L3: a node that answers a malformed session id or window is
+    /// refused before anything is stored or put into a URL; an oversized
+    /// answer is cut off.
+    #[tokio::test]
+    async fn node_answers_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = test_node(dir.path(), &signer, 2);
+        host.bad_ids.store(true, std::sync::atomic::Ordering::SeqCst);
+        let addr = start(state).await;
+        let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let e = c
+            .spawn_worker(&SpawnWorker { task_id: "e".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not a UUID"), "{e:#}");
+        let ok = Spawned { session_id: uuid::Uuid::new_v4().to_string(), tmux_target: "@12".into(), transcript_path: "/x".into() };
+        assert!(check_spawned("n", &ok).is_ok());
+        assert!(check_spawned("n", &Spawned { tmux_target: "x:@1".into(), ..ok.clone() }).is_err());
+        assert!(check_spawned("n", &Spawned { tmux_target: "@1;rm".into(), ..ok.clone() }).is_err());
+        assert!(check_spawned("n", &Spawned { transcript_path: "a\nb".into(), ..ok.clone() }).is_err());
+
+        // An answer larger than the cap.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n").await;
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..(MAX_RESPONSE_BYTES / chunk.len() + 2) {
+                if s.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let e = client(big_addr, signer, "homelab.example-tailnet.ts.net", "mac").health().await.unwrap_err();
+        assert!(format!("{e:#}").contains("larger than"), "{e:#}");
+    }
+
+    /// Review M3 at the client: a node whose address belongs to a device with
+    /// the right short name but another login is not called.
+    #[tokio::test]
+    async fn the_client_checks_the_full_identity() {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut ids = Fixed::default();
+        ids.peers.insert(
+            addr.ip(),
+            PeerIdentity {
+                node: "homelab.example-tailnet.ts.net".into(),
+                stable_id: String::new(),
+                host: "homelab".into(),
+                login: Some("guest@example.com".into()),
+                tags: vec![],
+            },
+        );
+        let c = NodeClient::new(test_peer(addr), "mac".into(), Arc::new(LocalKey(signer)), Arc::new(ids))
+            .unwrap()
+            .allow_any_address();
+        let e = c.capabilities().await.unwrap_err();
+        assert!(format!("{e:#}").contains("refusing"), "{e:#}");
+    }
+}

@@ -73,7 +73,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let workspace_root = settings.workspace_root()?;
     let pool = db::open(&workspace_root.join(DB_PATH)).await?;
 
-    nucleus_core::migrate::migrate(&pool, store::MIGRATIONS)
+    nucleus_core::migrate::migrate(&pool, &store::SCHEMA)
         .await
         .context("migrating news.db")?;
     // Data seeding, not schema — re-applied every boot so a change to the

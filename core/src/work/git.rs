@@ -622,6 +622,7 @@ async fn import_in(
     if !out.ok {
         bail!("git add failed: {}", out.stderr);
     }
+    keep_base_local_md(mirror, &base_listing, &env).await?;
     let staged = mirror_git(mirror, &pre, &["ls-files", "--stage", "-z"], &env).await?;
     let staged_links = gitlinks(&staged.stdout, false);
     for link in &staged_links {
@@ -777,6 +778,46 @@ impl BaseTree {
     }
 }
 
+/// The file name Claude Code reads as the operator's local instructions.
+pub const LOCAL_MD: &str = "CLAUDE.local.md";
+
+/// True when the last component of `rel` is `CLAUDE.local.md` in any
+/// letter case (on a case-insensitive file system every variant is the
+/// same file; on a case-sensitive one a variant is skipped too, which only
+/// leaves out more).
+pub fn is_local_md(rel: &[u8]) -> bool {
+    let name = rel.rsplit(|b| *b == b'/').next().unwrap_or(rel);
+    name.eq_ignore_ascii_case(LOCAL_MD.as_bytes())
+}
+
+/// Put every `CLAUDE.local.md` of the base tree back into the import's
+/// index with its base mode and object, so the item's commit neither
+/// changes nor deletes one (ADR-042 §3.4, footnote 7: the base version is
+/// kept). A path that is not UTF-8 refuses the import.
+async fn keep_base_local_md(mirror: &Path, base_listing: &[u8], env: &[(&str, &str)]) -> Result<()> {
+    for rec in base_listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = rec.iter().position(|b| *b == b'\t') else { continue };
+        let (head, path) = (&rec[..tab], &rec[tab + 1..]);
+        if !is_local_md(path) {
+            continue;
+        }
+        let head = String::from_utf8_lossy(head);
+        let mut parts = head.split(' ');
+        let (Some(mode), Some(_kind), Some(sha)) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("unexpected ls-tree record for a CLAUDE.local.md");
+        };
+        let Ok(path) = std::str::from_utf8(path) else {
+            refuse!("the base tracks a CLAUDE.local.md whose path is not UTF-8; nothing was imported");
+        };
+        let info = format!("{mode},{sha},{path}");
+        let out = mirror_git(mirror, &[], &["update-index", "--add", "--cacheinfo", &info], env).await?;
+        if !out.ok {
+            bail!("keeping the base {path} failed: {}", out.stderr);
+        }
+    }
+    Ok(())
+}
+
 fn join_rel(parent: &[u8], name: &[u8]) -> Vec<u8> {
     if parent.is_empty() {
         name.to_vec()
@@ -850,6 +891,14 @@ async fn walk_clone(
                     next.push((rel, is_ignored));
                 }
                 Kind::File | Kind::Symlink => {
+                    // A CLAUDE.local.md is never imported (ADR-042 §3.4):
+                    // an engineer may write one into a checkout, excluded
+                    // only through `.git/info/exclude`, which this walk does
+                    // not read. A tracked one keeps its base version
+                    // (restored after `git add`, see `keep_base_local_md`).
+                    if is_local_md(&rel) {
+                        continue;
+                    }
                     if !is_ignored || tracked {
                         out.push((rel, false));
                     }
@@ -1065,6 +1114,28 @@ pub async fn added_text(mirror: &Path, base_sha: &str, sha: &str, max_bytes: usi
     Ok(Some(out))
 }
 
+/// The whole diff of `sha` against `base_sha` (three lines of context, as
+/// a reviewer reads it), at most `max_bytes`; `None` when longer.
+pub async fn diff_text(mirror: &Path, base_sha: &str, sha: &str, max_bytes: usize) -> Result<Option<String>> {
+    let Some(raw) = run_capped(
+        mirror,
+        &[format!("--git-dir={}", mirror.display())],
+        &["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--text", base_sha, sha],
+        &[],
+        max_bytes,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+}
+
+/// The tree id of commit `sha`.
+pub async fn tree_of(mirror: &Path, sha: &str) -> Result<String> {
+    Ok(mirror_ok(mirror, &["rev-parse", &format!("{sha}^{{tree}}")]).await?.trim().to_string())
+}
+
 /// The file names and added lines of a `git diff -U0` text. `---` / `+++`
 /// are file headers only outside a hunk (after `diff --git`, before the
 /// first `@@`); inside a hunk every line starting with `+` is an added line,
@@ -1139,6 +1210,198 @@ pub async fn push(
 ) -> Result<()> {
     reset_mirror(mirror, remote).await?;
     check_push_target(branch, item, remote_default)?;
+    for id in std::iter::once(sha).chain(last_pushed) {
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() < 40 {
+            bail!("{id:?} is not a commit id");
+        }
+    }
+    let out = mirror_git(
+        mirror,
+        &remote.credential_args()?,
+        &[
+            "push",
+            "--quiet",
+            "--no-verify",
+            "--no-follow-tags",
+            &format!("--force-with-lease=refs/heads/{branch}:{}", last_pushed.unwrap_or("")),
+            &remote.url,
+            &format!("{sha}:refs/heads/{branch}"),
+        ],
+        &[],
+    )
+    .await?;
+    if !out.ok {
+        bail!("pushing {branch} failed: {}", out.stderr);
+    }
+    Ok(())
+}
+
+/// The branch an engineer's CLAUDE.md draft pull request lives on
+/// (ADR-042 §3.4).
+pub fn engineer_branch(profile: &str) -> String {
+    format!("nucleus/engineer-{profile}")
+}
+
+/// Refuse to push an engineer's change anywhere but its own branch
+/// ([`engineer_branch`]), and never to the default branch or a protected
+/// name.
+pub fn check_engineer_push_target(branch: &str, profile: &str, default_branch: &str) -> Result<()> {
+    check_branch_name(branch)?;
+    if branch != engineer_branch(profile) {
+        bail!("refusing to push to {branch:?}: an engineer's change goes only to {}", engineer_branch(profile));
+    }
+    let leaf = branch.rsplit('/').next().unwrap_or(branch);
+    if branch.eq_ignore_ascii_case(default_branch)
+        || PROTECTED_BRANCHES.iter().any(|p| branch.eq_ignore_ascii_case(p) || leaf.eq_ignore_ascii_case(p))
+    {
+        bail!("refusing to push to the protected branch {branch:?}");
+    }
+    Ok(())
+}
+
+/// The text of `path` at commit `rev` in the mirror, at most `max` bytes;
+/// `None` when the path does not exist there or is not a regular file.
+pub async fn show_file(mirror: &Path, rev: &str, path: &str, max: usize) -> Result<Option<String>> {
+    let spec = format!("{rev}:{path}");
+    let kind = mirror_git(mirror, &[], &["cat-file", "-t", &spec], &[]).await?;
+    if !kind.ok || kind.stdout.trim() != "blob" {
+        return Ok(None);
+    }
+    let mode = mirror_ok(mirror, &["ls-tree", rev, "--", path]).await?;
+    if !mode.starts_with("100644") && !mode.starts_with("100755") {
+        bail!("{path} at {rev} is not a regular file");
+    }
+    let Some(raw) = run_capped(mirror, &[format!("--git-dir={}", mirror.display())], &["cat-file", "blob", &spec], &[], max).await? else {
+        bail!("{path} at {rev} has more than {max} bytes");
+    };
+    Ok(Some(String::from_utf8(raw).with_context(|| format!("{path} at {rev} is not UTF-8"))?))
+}
+
+/// The commit `refs/heads/<branch>` of the mirror holds.
+pub async fn branch_sha(mirror: &Path, branch: &str) -> Result<String> {
+    check_branch_name(branch)?;
+    Ok(mirror_ok(mirror, &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")]).await?.trim().to_string())
+}
+
+/// The file paths directly under `dir` at commit `rev`.
+pub async fn list_dir(mirror: &Path, rev: &str, dir: &str) -> Result<Vec<String>> {
+    let out = mirror_git(mirror, &[], &["ls-tree", "--name-only", "-z", rev, "--", &format!("{dir}/")], &[]).await?;
+    if !out.ok {
+        return Ok(vec![]);
+    }
+    Ok(out.stdout.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+/// One commit on `base_sha` that writes each `(path, Some(text))` and
+/// removes each `(path, None)`, built in a private index in a scratch
+/// directory of the mirror, with the configured identity and `spec`'s
+/// message. `None` when the result equals the base's tree. Nothing reads a
+/// working tree: the texts come from the caller.
+/// The mode `commit_files` gives `path`, decided by code from the path
+/// alone (review N3): a Nucleus hook script (`.claude/hooks/nucleus-*.sh`)
+/// is executable, so Claude Code can run it; every other file is not.
+pub fn file_mode(path: &str) -> &'static str {
+    let hook = path
+        .strip_prefix(".claude/hooks/nucleus-")
+        .is_some_and(|leaf| leaf.ends_with(".sh") && !leaf.contains('/'));
+    if hook { "100755" } else { "100644" }
+}
+
+pub async fn commit_files(mirror: &Path, base_sha: &str, files: &[(String, Option<String>)], spec: &CommitSpec) -> Result<Option<String>> {
+    if !base_sha.chars().all(|c| c.is_ascii_hexdigit()) || base_sha.len() < 40 {
+        bail!("{base_sha:?} is not a commit id");
+    }
+    for (p, _) in files {
+        let bad = p.is_empty()
+            || p.starts_with('/')
+            || p.split('/').any(|c| c.is_empty() || c == "." || c == ".." || c.eq_ignore_ascii_case(".git"))
+            || p.chars().any(|c| c.is_control());
+        if bad {
+            bail!("{p:?} is not a path Nucleus writes");
+        }
+    }
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(mirror.join(format!("{SCRATCH_PREFIX}engineer-{}", uuid::Uuid::new_v4().simple())));
+    std::fs::create_dir(&scratch.0)?;
+    let index = scratch.0.join("index");
+    let index_s = index.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index_s.as_str())];
+    let out = mirror_git(mirror, &[], &["read-tree", base_sha], &env).await?;
+    if !out.ok {
+        bail!("git read-tree failed: {}", out.stderr);
+    }
+    for (i, (path, text)) in files.iter().enumerate() {
+        match text {
+            Some(t) => {
+                let f = scratch.0.join(format!("blob-{i}"));
+                std::fs::write(&f, t)?;
+                let blob = mirror_git(mirror, &[], &["hash-object", "-w", "--no-filters", "--", &f.to_string_lossy()], &[]).await?;
+                if !blob.ok {
+                    bail!("git hash-object failed: {}", blob.stderr);
+                }
+                let info = format!("{},{},{path}", file_mode(path), blob.stdout.trim());
+                let up = mirror_git(mirror, &[], &["update-index", "--add", "--cacheinfo", &info], &env).await?;
+                if !up.ok {
+                    bail!("git update-index failed: {}", up.stderr);
+                }
+            }
+            None => {
+                // `--force-remove` needs a working tree; a zero mode through
+                // `--index-info` removes the entry from the private index.
+                use tokio::io::AsyncWriteExt;
+                let mut cmd = git_command(mirror, &[format!("--git-dir={}", mirror.display())], &["update-index", "--index-info"], &env)?;
+                cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+                let mut child = cmd.spawn().context("running git update-index")?;
+                let mut stdin = child.stdin.take().context("no stdin")?;
+                stdin.write_all(format!("0 0000000000000000000000000000000000000000\t{path}\n").as_bytes()).await?;
+                drop(stdin);
+                let out = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output()).await.context("git update-index timed out")??;
+                if !out.status.success() {
+                    bail!("git update-index failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+            }
+        }
+    }
+    let tree = mirror_git(mirror, &[], &["write-tree"], &env).await?;
+    if !tree.ok {
+        bail!("git write-tree failed: {}", tree.stderr);
+    }
+    let tree = tree.stdout.trim().to_string();
+    let base_tree = mirror_ok(mirror, &["rev-parse", &format!("{base_sha}^{{tree}}")]).await?;
+    if tree == base_tree.trim() {
+        return Ok(None);
+    }
+    let ident = [
+        ("GIT_AUTHOR_NAME", spec.author_name.as_str()),
+        ("GIT_AUTHOR_EMAIL", spec.author_email.as_str()),
+        ("GIT_COMMITTER_NAME", spec.author_name.as_str()),
+        ("GIT_COMMITTER_EMAIL", spec.author_email.as_str()),
+    ];
+    let commit = mirror_git(mirror, &[], &["commit-tree", &tree, "-p", base_sha, "-m", &spec.message], &ident).await?;
+    if !commit.ok {
+        bail!("creating the engineer's commit failed: {}", commit.stderr);
+    }
+    Ok(Some(commit.stdout.trim().to_string()))
+}
+
+/// Push exactly `sha` to the engineer's own branch at the configured URL,
+/// leased like [`push`]: `last_pushed` `None` only creates the branch.
+pub async fn push_engineer(
+    mirror: &Path,
+    remote: &Remote,
+    sha: &str,
+    profile: &str,
+    remote_default: &str,
+    last_pushed: Option<&str>,
+) -> Result<()> {
+    reset_mirror(mirror, remote).await?;
+    let branch = engineer_branch(profile);
+    check_engineer_push_target(&branch, profile, remote_default)?;
     for id in std::iter::once(sha).chain(last_pushed) {
         if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() < 40 {
             bail!("{id:?} is not a commit id");
@@ -1505,6 +1768,35 @@ mod tests {
         assert!(out(&mirror, &["--git-dir=.", "ls-tree", &sha, "dir"]).starts_with("120000 "));
         let all = out(&mirror, &["--git-dir=.", "ls-tree", "-r", "--name-only", &sha]);
         assert!(!all.contains("dir/"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn claude_local_md_is_never_imported_and_a_tracked_one_keeps_its_base() {
+        let (_d, root, remote) = fixture();
+        let seed = root.join("seed");
+        sh(&seed, "mkdir -p sub && echo base > sub/CLAUDE.local.md && git add sub && git commit -qm local && git push -q origin HEAD:main");
+        let work = root.join("work");
+        let mirror = sync_mirror(&work, "acme/widget", &remote).await.unwrap();
+        let wt = worktree_path(&work, "acme/widget", 9);
+        let (base, _) = prepare_clone(&mirror, &wt, "main", 9, Some("nucleus/item-9")).await.unwrap();
+        // An engineer's local file (untracked), a letter-case variant in
+        // another directory, a change to the tracked one, and a real change.
+        std::fs::write(wt.join("CLAUDE.local.md"), "private notes\n").unwrap();
+        std::fs::create_dir_all(wt.join("other")).unwrap();
+        std::fs::write(wt.join("other/claude.LOCAL.md"), "variant\n").unwrap();
+        std::fs::write(wt.join("sub/CLAUDE.local.md"), "changed\n").unwrap();
+        std::fs::write(wt.join("a.txt"), "real change\n").unwrap();
+        let sha = import(&mirror, &remote, &wt, &base, 9, &spec(), &LIMITS).await.unwrap().unwrap();
+        assert_eq!(changed_files(&mirror, &base, &sha).await.unwrap(), ["a.txt"]);
+        assert_eq!(out(&mirror, &["--git-dir=.", "show", &format!("{sha}:sub/CLAUDE.local.md")]), "base\n");
+        // A deleted tracked one is kept too.
+        std::fs::remove_file(wt.join("sub/CLAUDE.local.md")).unwrap();
+        let sha = import(&mirror, &remote, &wt, &base, 9, &spec(), &LIMITS).await.unwrap().unwrap();
+        assert_eq!(changed_files(&mirror, &base, &sha).await.unwrap(), ["a.txt"]);
+        // Only a CLAUDE.local.md changed: no commit at all.
+        std::fs::write(wt.join("a.txt"), std::fs::read(seed.join("a.txt")).unwrap()).unwrap();
+        assert_eq!(import(&mirror, &remote, &wt, &base, 9, &spec(), &LIMITS).await.unwrap(), None);
+        assert!(is_local_md(b"x/Claude.Local.MD") && !is_local_md(b"CLAUDE.md") && !is_local_md(b"CLAUDE.local.md.bak"));
     }
 
     #[tokio::test]

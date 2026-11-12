@@ -17,6 +17,7 @@
 //!   nucleus skills suggestions accept 12 --draft <sha256 printed by show>
 //!   nucleus skills suggestions reject 12 --reason "too narrow"
 //!   nucleus skills suggestions edit 12 --file draft.md
+//!   nucleus skills revert 3            # undo automatic edit 3 (ADR-042)
 //!   nucleus skills suggest --kind patch --name some-skill --base <sha256> \
 //!     --rationale "step 3 uses the old flag" --file - <<'EOF'
 //!   …full SKILL.md…
@@ -99,6 +100,10 @@ enum Cmd {
         #[arg(long)]
         why_new: Option<String>,
     },
+    /// Undo an automatic edit of a skill or a knowledge file (ADR-042 §6):
+    /// restore the text it replaced and turn automatic mode off for that
+    /// target. The id is the one in the automatic-edit digest.
+    Revert { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -180,6 +185,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let roots = LibraryRoots::for_workspace(&ws);
     match cli.cmd {
         Cmd::Suggestions { cmd } => suggestions_cmd(&ws, &roots, cmd).await,
+        Cmd::Revert { id } => {
+            let caller = caller::detect(&ws).await?;
+            if !caller.is_human_terminal() {
+                bail!("only the operator at a terminal may revert an automatic edit (caller: {:?}, in a Claude session: {})", caller.role, caller.in_session);
+            }
+            let pool = skill_learner::open(&ws).await?;
+            println!("{}", skill_learner::auto_edit::revert(&ws, &pool, id).await?);
+            Ok(())
+        }
         Cmd::Suggest { kind, name, rationale, file, edits, base, session, quotes, overrides_rejected, why_new } => {
             let base = match (kind, base) {
                 (KindArg::Patch, None) => {
@@ -340,9 +354,16 @@ async fn suggestions_cmd(ws: &Path, roots: &LibraryRoots, cmd: SuggestionsCmd) -
             Ok(())
         }
         SuggestionsCmd::Accept { id, draft_hash } => {
-            require_operator(&caller::detect(ws).await?, "accept")?;
+            let caller = caller::detect(ws).await?;
+            require_operator(&caller, "accept")?;
             let pool = skill_learner::open(ws).await?;
-            let out = suggestions::accept(&pool, ws, roots, id, &draft_hash).await?;
+            // Only the operator at a terminal builds the automatic-mode
+            // streak (ADR-042 §6.5).
+            let out = if caller.is_human_terminal() {
+                suggestions::accept(&pool, ws, roots, id, &draft_hash).await?
+            } else {
+                suggestions::accept_by_session(&pool, ws, roots, id, &draft_hash).await?
+            };
             println!("accepted #{id}: wrote {}", out.path);
             for r in &out.retired {
                 println!("retired {} → .archive/{}", r.name, r.archived_as);

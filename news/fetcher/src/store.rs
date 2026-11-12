@@ -31,6 +31,9 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 5, name: "sortable-vote-timestamps", step: Step::Rust(normalize_vote_timestamps) },
 ];
 
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: crate::DB_PATH, migrations: MIGRATIONS };
+
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(async move {
         sqlx::query(
@@ -761,7 +764,7 @@ pub(crate) mod testdb {
     pub async fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let pool = nucleus_core::db::open(&dir.path().join("news.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, MIGRATIONS).await.unwrap();
+        nucleus_core::migrate::migrate(&pool, &SCHEMA).await.unwrap();
         sqlx::query("INSERT INTO sources (name, url, kind, enabled) VALUES ('Test', 'x', 'feed', 1)")
             .execute(&pool)
             .await

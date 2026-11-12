@@ -62,6 +62,7 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
         env: vec![],
         state_root: None,
         no_tools: false,
+        sandbox: None,
     })
     .await
     .expect("spawn");
@@ -153,6 +154,7 @@ async fn typing_time_64k() {
         env: vec![],
         state_root: None,
         no_tools: false,
+        sandbox: None,
     })
     .await
     .expect("spawn");

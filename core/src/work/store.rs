@@ -409,27 +409,33 @@ pub fn adopt_legacy_db(workspace_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Versioned migrations (ADR-020).
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration { version: 1, name: "work schema", step: crate::migrate::Step::Sql(SCHEMA_V1) },
+    crate::migrate::Migration { version: 2, name: "hidden-content hold", step: crate::migrate::Step::Sql(SCHEMA_V2) },
+    crate::migrate::Migration { version: 3, name: "no comment approval", step: crate::migrate::Step::Sql(SCHEMA_V3) },
+    crate::migrate::Migration { version: 4, name: "operator confirmations", step: crate::migrate::Step::Sql(SCHEMA_V4) },
+    crate::migrate::Migration { version: 5, name: "no whatsapp groups", step: crate::migrate::Step::Sql(SCHEMA_V5) },
+    crate::migrate::Migration { version: 6, name: "whatsapp notices", step: crate::migrate::Step::Sql(SCHEMA_V6) },
+    crate::migrate::Migration { version: 7, name: "plan versions", step: crate::migrate::Step::Rust(schema_v7) },
+    crate::migrate::Migration { version: 8, name: "work rename", step: crate::migrate::Step::Sql(SCHEMA_V8) },
+    crate::migrate::Migration { version: 9, name: "review stages", step: crate::migrate::Step::Sql(SCHEMA_V9) },
+    crate::migrate::Migration { version: 10, name: "note details", step: crate::migrate::Step::Sql(SCHEMA_V10) },
+    crate::migrate::Migration { version: 11, name: "last viewed", step: crate::migrate::Step::Sql(SCHEMA_V11) },
+    crate::migrate::Migration { version: 12, name: "deferred notices", step: crate::migrate::Step::Sql(SCHEMA_V12) },
+    crate::migrate::Migration { version: 13, name: "approval confirmations", step: crate::migrate::Step::Sql(SCHEMA_V13) },
+    crate::migrate::Migration { version: 14, name: "action times", step: crate::migrate::Step::Sql(SCHEMA_V14) },
+    crate::migrate::Migration { version: 15, name: "confirmation epoch", step: crate::migrate::Step::Sql(SCHEMA_V15) },
+];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: super::WORK_DB_PATH, migrations: MIGRATIONS };
+
 /// Open (creating and migrating) work.db. Writers only.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     adopt_legacy_db(workspace_root)?;
     let pool = crate::db::open(&workspace_root.join(super::WORK_DB_PATH)).await?;
-    crate::migrate::migrate(
-        &pool,
-        &[
-            crate::migrate::Migration { version: 1, name: "work schema", step: crate::migrate::Step::Sql(SCHEMA_V1) },
-            crate::migrate::Migration { version: 2, name: "hidden-content hold", step: crate::migrate::Step::Sql(SCHEMA_V2) },
-            crate::migrate::Migration { version: 3, name: "no comment approval", step: crate::migrate::Step::Sql(SCHEMA_V3) },
-            crate::migrate::Migration { version: 4, name: "operator confirmations", step: crate::migrate::Step::Sql(SCHEMA_V4) },
-            crate::migrate::Migration { version: 5, name: "no whatsapp groups", step: crate::migrate::Step::Sql(SCHEMA_V5) },
-            crate::migrate::Migration { version: 6, name: "whatsapp notices", step: crate::migrate::Step::Sql(SCHEMA_V6) },
-            crate::migrate::Migration { version: 7, name: "plan versions", step: crate::migrate::Step::Rust(schema_v7) },
-            crate::migrate::Migration { version: 8, name: "work rename", step: crate::migrate::Step::Sql(SCHEMA_V8) },
-            crate::migrate::Migration { version: 9, name: "review stages", step: crate::migrate::Step::Sql(SCHEMA_V9) },
-            crate::migrate::Migration { version: 10, name: "note details", step: crate::migrate::Step::Sql(SCHEMA_V10) },
-            crate::migrate::Migration { version: 11, name: "last viewed", step: crate::migrate::Step::Sql(SCHEMA_V11) },
-            crate::migrate::Migration { version: 12, name: "deferred notices", step: crate::migrate::Step::Sql(SCHEMA_V12) },
-        ],
-    )
+    crate::migrate::migrate(&pool, &SCHEMA)
     .await
     .context("migrating work.db")?;
     Ok(pool)
@@ -490,8 +496,56 @@ const SCHEMA_V11: &str = "ALTER TABLE items ADD COLUMN last_viewed_at TEXT";
 /// nothing is sent).
 const SCHEMA_V12: &str = "ALTER TABLE item_messages ADD COLUMN wa_hold TEXT";
 
+/// Approval answers on WhatsApp (ADR-040 §4) use the same confirmation
+/// questions as item decisions: a question about an approval request has no
+/// item (`item_id` NULL) and binds to the request number and the action
+/// hash the operator was shown. SQLite cannot drop a NOT NULL constraint,
+/// so the table is rebuilt with its rows.
+const SCHEMA_V13: &str = "
+CREATE TABLE confirmations_v13 (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope        TEXT NOT NULL,
+    item_id      INTEGER REFERENCES items(id),
+    decision     TEXT NOT NULL,
+    plan_version INTEGER,
+    hold_hash    TEXT,
+    question     TEXT NOT NULL,
+    asked_by     TEXT NOT NULL,
+    answer_ref   TEXT,
+    state        TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    closed_at    TEXT,
+    approval_id  INTEGER,
+    action_hash  TEXT
+);
+INSERT INTO confirmations_v13 (id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state,
+                               created_at, expires_at, closed_at)
+    SELECT id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state,
+           created_at, expires_at, closed_at FROM confirmations;
+DROP TABLE confirmations;
+ALTER TABLE confirmations_v13 RENAME TO confirmations;
+CREATE INDEX idx_confirmations_scope ON confirmations(scope, state, id)";
+
+/// When the pipeline pushed an item's branch, opened its draft pull request
+/// and posted its issue comment (ADR-044): the action list and the check of
+/// statements in replies read these.
+const SCHEMA_V14: &str = "
+ALTER TABLE items ADD COLUMN pushed_at TEXT;
+ALTER TABLE items ADD COLUMN pr_opened_at TEXT;
+ALTER TABLE items ADD COLUMN comment_posted_at TEXT";
+
+/// The authorization epoch a confirmation was asked in (ADR-043 §4). A
+/// confirmation counts as open only in the epoch it was asked in
+/// ([`open_confirmation`], [`claim_confirmation`]), so a question that a
+/// snapshot restore brings back is refused even when the restore stopped
+/// before it closed the open questions. Rows that exist when this runs get
+/// epoch 0: in a later epoch they are refused, and the operator is asked
+/// again.
+const SCHEMA_V15: &str = "ALTER TABLE confirmations ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0";
+
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the item tables exist.
@@ -1090,6 +1144,36 @@ pub async fn not_merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i6
         .await?)
 }
 
+/// Items merged in the last `days` days that have no recorded revert yet
+/// (the review poll looks for a merged pull request that reverts them).
+pub async fn merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Ok(sqlx::query_scalar(
+        "SELECT i.id FROM items i
+          WHERE i.stage = 'merged' AND i.closed_at > ?1 AND i.pr_url IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'revert:' || i.id)
+          ORDER BY i.id",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Items that reached `merged` or `not_merged` in the last `days` days and
+/// have no ADR-042 work-log entry for that result yet.
+pub async fn work_log_pending_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Ok(sqlx::query_scalar(
+        "SELECT i.id FROM items i
+          WHERE i.stage IN ('merged', 'not_merged') AND i.closed_at > ?1
+            AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'worklog:' || i.id || ':' || i.stage)
+          ORDER BY i.id",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Record that notice `message_id` waits: `hold` names why and what it was
 /// about (`viewed:<stage>:<plan version>`).
 pub async fn set_wa_hold(pool: &SqlitePool, message_id: i64, hold: &str) -> Result<()> {
@@ -1227,6 +1311,9 @@ const SETTABLE: &[&str] = &[
     "stale_reason",
     "base_sha",
     "pushed_sha",
+    "pushed_at",
+    "pr_opened_at",
+    "comment_posted_at",
     "hold_stage",
     "hold_json",
     "hold_hash",
@@ -1572,6 +1659,50 @@ pub async fn plan_versions(pool: &SqlitePool, id: i64) -> Result<Vec<PlanVersion
         .await?)
 }
 
+/// The newest message of `thread` that a refinement turn has still to read:
+/// an operator message, or a Nucleus note that asks the agent to shorten a
+/// refused plan.
+pub fn pending_agent_message(thread: &[ItemMessage]) -> Option<i64> {
+    thread
+        .iter()
+        .filter(|m| m.pending_agent == 1 && matches!(m.author.as_str(), "operator" | "nucleus"))
+        .map(|m| m.id)
+        .max()
+}
+
+/// Whether a refinement item with no turn running waits for the operator
+/// (ADR-036): the agent has answered at least once and nothing waits for
+/// the agent. Otherwise the next work tick starts a refinement turn. The
+/// pipeline's refinement step and the "what needs you" view (ADR-046) both
+/// decide it here.
+pub fn refinement_waits_for_operator(thread: &[ItemMessage]) -> bool {
+    pending_agent_message(thread).is_none() && thread.iter().any(|m| m.author == "agent")
+}
+
+/// The stages in which an item can wait for the operator (ADR-046).
+pub const OPERATOR_STAGES: [Stage; 4] = [Stage::Refinement, Stage::Held, Stage::Failed, Stage::Blocked];
+
+/// Every item in one of [`OPERATOR_STAGES`], oldest first, without a cap.
+pub async fn items_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Item>> {
+    let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(",");
+    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE stage IN ({stages}) ORDER BY id"))
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Open the existing work database read-only without renaming anything:
+/// work.db, or the legacy intake.db while it has not been adopted yet.
+/// `None` when neither exists. For readers outside the pipeline (ADR-046).
+pub async fn open_existing_read_only(workspace_root: &Path) -> Result<Option<SqlitePool>> {
+    for rel in [super::WORK_DB_PATH, LEGACY_DB_PATH] {
+        let path = workspace_root.join(rel);
+        if path.exists() {
+            return Ok(Some(crate::db::open_read_only(&path).await?));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn messages(pool: &SqlitePool, id: i64) -> Result<Vec<ItemMessage>> {
     Ok(sqlx::query_as(
         "SELECT id, item_id, at, author, via, body, pending_agent, read_by_task, wa_state, notice, plan_version, details, wa_hold
@@ -1699,6 +1830,7 @@ pub async fn inbound_finish(pool: &SqlitePool, msg_ref: &str, state: &str, error
 pub struct Confirmation {
     pub id: i64,
     pub scope: String,
+    /// The item; 0 for a question about an approval request.
     pub item_id: i64,
     pub decision: String,
     pub plan_version: Option<i64>,
@@ -1709,15 +1841,24 @@ pub struct Confirmation {
     pub state: String,
     pub created_at: String,
     pub expires_at: String,
+    /// A question about approval request `approval_id` (ADR-040), bound to
+    /// the action hash it showed.
+    pub approval_id: Option<i64>,
+    pub action_hash: Option<String>,
+    /// The authorization epoch it was asked in (ADR-043 §4).
+    pub epoch: i64,
 }
 
-const CONFIRMATION_COLUMNS: &str =
-    "id, scope, item_id, decision, plan_version, hold_hash, question, asked_by, answer_ref, state, created_at, expires_at";
+const CONFIRMATION_COLUMNS: &str = "id, scope, COALESCE(item_id, 0) AS item_id, decision, plan_version, hold_hash, question, \
+     asked_by, answer_ref, state, created_at, expires_at, approval_id, action_hash, epoch";
 
 /// What a new confirmation binds to.
 pub struct NewConfirmation<'a> {
     pub scope: &'a str,
-    pub item_id: i64,
+    /// The item; `None` for a question about an approval request.
+    pub item_id: Option<i64>,
+    pub approval_id: Option<i64>,
+    pub action_hash: Option<&'a str>,
     pub decision: &'a str,
     pub plan_version: Option<i64>,
     pub hold_hash: Option<&'a str>,
@@ -1725,6 +1866,8 @@ pub struct NewConfirmation<'a> {
     /// The operator message the question answers.
     pub asked_by: &'a str,
     pub expires_at: &'a str,
+    /// The current authorization epoch (`authz_epoch::current`).
+    pub epoch: u64,
 }
 
 /// Ask a confirmation: an earlier open question in the same scope is
@@ -1739,8 +1882,9 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
         .execute(&mut *tx)
         .await?;
     let id = sqlx::query(
-        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at,
+                                    approval_id, action_hash, epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(c.scope)
     .bind(c.item_id)
@@ -1751,6 +1895,9 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     .bind(c.asked_by)
     .bind(&now)
     .bind(c.expires_at)
+    .bind(c.approval_id)
+    .bind(c.action_hash)
+    .bind(epoch_i64(c.epoch)?)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -1759,20 +1906,39 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     Ok(id)
 }
 
+fn epoch_i64(epoch: u64) -> Result<i64> {
+    i64::try_from(epoch).context("authorization epoch out of range")
+}
+
 /// The open question in `scope` that operator message `msg_ref` may answer:
-/// pending, not expired at `now`, and not being answered by another
-/// message.
-pub async fn open_confirmation(pool: &SqlitePool, scope: &str, msg_ref: &str, now: &str) -> Result<Option<Confirmation>> {
+/// pending, not expired at `now`, asked in the current authorization epoch
+/// `epoch` (ADR-043 §4), and not being answered by another message.
+pub async fn open_confirmation(pool: &SqlitePool, scope: &str, msg_ref: &str, now: &str, epoch: u64) -> Result<Option<Confirmation>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CONFIRMATION_COLUMNS} FROM confirmations
-          WHERE scope = ?1 AND state = 'pending' AND expires_at > ?3 AND (answer_ref IS NULL OR answer_ref = ?2)
+          WHERE scope = ?1 AND state = 'pending' AND expires_at > ?3 AND (answer_ref IS NULL OR answer_ref = ?2) AND epoch = ?4
           ORDER BY id DESC LIMIT 1"
     ))
     .bind(scope)
     .bind(msg_ref)
     .bind(now)
+    .bind(epoch_i64(epoch)?)
     .fetch_optional(pool)
     .await?)
+}
+
+/// Close every open question created before `epoch_started_at` (ADR-043
+/// §4: a restore of snapshots starts a new authorization epoch, and the
+/// confirmations outstanding at the restore are asked again).
+pub async fn close_confirmations_before(pool: &SqlitePool, epoch_started_at: &str) -> Result<u64> {
+    let r = sqlx::query(
+        "UPDATE confirmations SET state = 'replaced', closed_at = ?2 WHERE state = 'pending' AND created_at < ?1",
+    )
+    .bind(epoch_started_at)
+    .bind(crate::timestamp::now())
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 /// Pending questions in `scope` that expired before `now`: marked
@@ -1796,13 +1962,16 @@ pub async fn expire_confirmations(pool: &SqlitePool, scope: &str, now: &str) -> 
 }
 
 /// Record that operator message `msg_ref` is being applied as the answer
-/// to confirmation `id`. False when the question is no longer open for it.
-pub async fn claim_confirmation(pool: &SqlitePool, id: i64, msg_ref: &str) -> Result<bool> {
+/// to confirmation `id`. False when the question is no longer open for it,
+/// or was asked in another authorization epoch than `epoch` (ADR-043 §4).
+pub async fn claim_confirmation(pool: &SqlitePool, id: i64, msg_ref: &str, epoch: u64) -> Result<bool> {
     let res = sqlx::query(
-        "UPDATE confirmations SET answer_ref = ?2 WHERE id = ?1 AND state = 'pending' AND (answer_ref IS NULL OR answer_ref = ?2)",
+        "UPDATE confirmations SET answer_ref = ?2
+          WHERE id = ?1 AND state = 'pending' AND (answer_ref IS NULL OR answer_ref = ?2) AND epoch = ?3",
     )
     .bind(id)
     .bind(msg_ref)
+    .bind(epoch_i64(epoch)?)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -1838,6 +2007,19 @@ pub async fn reask_confirmation(pool: &SqlitePool, id: i64, msg_ref: &str) -> Re
     mark_applied(&mut tx, Some(msg_ref)).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// A restore of database snapshots started a new authorization epoch
+/// (ADR-043 §4): every confirmation question still open, answered or not,
+/// is closed as `invalidated`, so no answer can apply a decision that was
+/// asked for before the restore. The operator is asked again. Returns how
+/// many were closed.
+pub async fn invalidate_open_confirmations(pool: &SqlitePool) -> Result<u64> {
+    let done = sqlx::query("UPDATE confirmations SET state = 'invalidated', closed_at = ?1 WHERE state = 'pending'")
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected())
 }
 
 /// Another message came instead of an answer: the open questions in
@@ -1948,6 +2130,18 @@ pub async fn cache_collaborator(pool: &SqlitePool, repo: &str, login: &str, trus
 
 pub async fn meta(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT value FROM meta WHERE key = ?1").bind(key).fetch_optional(pool).await?)
+}
+
+/// Remove every `revertpoll:<id>` row of an item the revert poll no longer
+/// watches (`watched`): its poll time is not needed again (review L8).
+pub async fn prune_revert_polls(pool: &SqlitePool, watched: &[i64]) -> Result<u64> {
+    let keep: Vec<String> = watched.iter().map(|i| format!("'revertpoll:{i}'")).collect();
+    let sql = if keep.is_empty() {
+        "DELETE FROM meta WHERE key LIKE 'revertpoll:%'".to_string()
+    } else {
+        format!("DELETE FROM meta WHERE key LIKE 'revertpoll:%' AND key NOT IN ({})", keep.join(","))
+    };
+    Ok(sqlx::query(&sql).execute(pool).await?.rows_affected())
 }
 
 pub async fn set_meta(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
@@ -2126,7 +2320,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
         // A database at version 2, as the deployed code left it.
         let pool = crate::db::open(&dir.path().join(super::super::WORK_DB_PATH)).await.unwrap();
-        crate::migrate::migrate(
+        crate::migrate::migrate_steps(
             &pool,
             &[
                 crate::migrate::Migration { version: 1, name: "work schema", step: crate::migrate::Step::Sql(SCHEMA_V1) },
@@ -2214,7 +2408,7 @@ pub(crate) mod tests {
     pub(crate) async fn db_at_v4(dir: &Path) -> SqlitePool {
         std::fs::create_dir_all(dir.join("memory")).unwrap();
         let pool = crate::db::open(&dir.join(super::super::WORK_DB_PATH)).await.unwrap();
-        crate::migrate::migrate(
+        crate::migrate::migrate_steps(
             &pool,
             &[
                 crate::migrate::Migration { version: 1, name: "work schema", step: crate::migrate::Step::Sql(SCHEMA_V1) },

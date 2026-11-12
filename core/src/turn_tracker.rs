@@ -77,7 +77,15 @@ pub enum TrackEvent {
     /// message, or `None` when that message had no text (an interrupted
     /// turn). `pending_bg` counts background tasks still running: the model
     /// ended its turn while waiting for them, and another turn will follow.
-    TurnEnd { final_text: Option<String>, pending_bg: usize },
+    /// `tool_failures` names the tools whose failed calls in this turn no
+    /// later success of the same tool answered (ADR-044 §1, see
+    /// [`crate::checked_output::FailureLog`]); omitted when empty.
+    TurnEnd {
+        final_text: Option<String>,
+        pending_bg: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_failures: Vec<String>,
+    },
 }
 
 /// Incremental parser. Feed it raw transcript bytes in order; it buffers a
@@ -91,6 +99,8 @@ pub struct TurnTracker {
     /// Text accumulated for `last_msg_id`.
     last_msg_text: String,
     pending_bg: BTreeSet<String>,
+    /// Tool calls and failures of the open turn (ADR-044).
+    failures: crate::checked_output::FailureLog,
 }
 
 impl TurnTracker {
@@ -197,6 +207,9 @@ impl TurnTracker {
                     // failed result of a background call means the command never
                     // started (the permission classifier or the operator
                     // refused it).
+                    if self.open {
+                        self.failures.tool_results(items);
+                    }
                     for b in items {
                         if b.get("type").and_then(Value::as_str) == Some("tool_result")
                             && b.get("is_error").and_then(Value::as_bool) == Some(true)
@@ -238,6 +251,7 @@ impl TurnTracker {
             self.open = true;
             self.last_msg_id = None;
             self.last_msg_text.clear();
+            self.failures.reset();
         }
         out.push(TrackEvent::Prompt { origin, text, starts_turn });
     }
@@ -261,6 +275,9 @@ impl TurnTracker {
         if self.last_msg_id.as_deref() != Some(id.as_str()) {
             self.last_msg_id = Some(id);
             self.last_msg_text.clear();
+        }
+        if self.open {
+            self.failures.assistant(msg);
         }
         let Some(blocks) = msg.get("content").and_then(Value::as_array) else { return };
         let mut text = String::new();
@@ -306,7 +323,9 @@ impl TurnTracker {
         self.open = false;
         self.last_msg_id = None;
         self.last_msg_text.clear();
-        out.push(TrackEvent::TurnEnd { final_text, pending_bg: self.pending_bg.len() });
+        let tool_failures = self.failures.failures();
+        self.failures.reset();
+        out.push(TrackEvent::TurnEnd { final_text, pending_bg: self.pending_bg.len(), tool_failures });
     }
 }
 

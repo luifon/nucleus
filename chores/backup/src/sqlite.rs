@@ -15,8 +15,12 @@ const BUSY_DEADLINE: Duration = Duration::from_secs(120);
 const BUSY_PAUSE: Duration = Duration::from_millis(250);
 
 /// Copy `src` to `dest` in one read transaction, then check the copy with
-/// `PRAGMA quick_check`. `dest` must not exist.
+/// `PRAGMA quick_check`. `dest` must not exist. Refused while a restore
+/// holds the database's root (`nucleus_core::restore_gate`).
 pub fn snapshot(src: &Path, dest: &Path) -> Result<u64> {
+    // A copy taken while a restore rewrites the database would be torn
+    // (ADR-043 §4): the copy is admitted like a writer.
+    nucleus_core::restore_gate::admit_db(src)?;
     if dest.exists() {
         bail!("{} already exists", dest.display());
     }

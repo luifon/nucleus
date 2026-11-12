@@ -441,7 +441,7 @@ function Evidence({ s }: { s: Suggestion }) {
                 {e.agent && <span>{e.agent}</span>}
                 <span>{shortDate(e.created_at)}</span>
               </div>
-              {e.note && <p className="mt-1 leading-relaxed text-[var(--color-nucleus-text)]">{e.note}</p>}
+              {e.note && <p className="mt-1 whitespace-pre-wrap leading-relaxed text-[var(--color-nucleus-text)]">{e.note}</p>}
               {e.quotes.length > 0 && (
                 <div className="mt-1.5 space-y-1.5">
                   {e.quotes.map((q, k) => (

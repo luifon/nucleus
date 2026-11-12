@@ -14,6 +14,9 @@ import {
   Gauge,
   ListChecks,
   Inbox,
+  ShieldCheck,
+  BellDot,
+  KeyRound,
   Menu,
   X,
   type LucideIcon,
@@ -30,6 +33,12 @@ import DocumentsPage from "./pages/DocumentsPage";
 import UsagePage from "./pages/UsagePage";
 import TasksPage from "./pages/TasksPage";
 import WorkPage from "./pages/WorkPage";
+import ApprovalsPage from "./pages/ApprovalsPage";
+import NeedsYouPage from "./pages/NeedsYouPage";
+import LoginsPage from "./pages/LoginsPage";
+import { usePolling } from "./lib/hooks";
+import { getNeedsYou } from "./lib/api";
+import { badgeText, waitingCount } from "./lib/needsYou";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 
 type RouteEntry = {
@@ -49,13 +58,16 @@ export const SIDEBAR_GROUPS: readonly SidebarGroup[] = ["daily", "manage", "obse
 // Icons mirror the Iconize convention from ADR-014.
 export const ROUTES: RouteEntry[] = [
   { path: "/",          label: "dashboard", icon: LayoutDashboard, group: "daily",         impl: "scaffolded" },
+  { path: "/needs-you", label: "needs you", icon: BellDot,         group: "daily",         impl: "scaffolded" },
   { path: "/chat",      label: "chat",      icon: MessageSquare,   group: "daily",         impl: "scaffolded" },
   { path: "/work",      label: "work",      icon: Inbox,           group: "daily",         impl: "scaffolded" },
+  { path: "/approvals", label: "approvals", icon: ShieldCheck,     group: "daily",         impl: "scaffolded" },
   { path: "/documents", label: "documents", icon: FolderLock,      group: "daily",         impl: "scaffolded" },
   { path: "/news",      label: "news",      icon: Newspaper,       group: "daily",         impl: "scaffolded" },
   { path: "/reminders", label: "reminders", icon: Bell,            group: "manage",        impl: "scaffolded" },
   { path: "/skills",    label: "skills",    icon: Sparkles,        group: "manage",        impl: "scaffolded" },
   { path: "/vault",     label: "vault",     icon: Database,        group: "manage",        impl: "scaffolded" },
+  { path: "/logins",    label: "logins",    icon: KeyRound,        group: "manage",        impl: "scaffolded" },
   { path: "/agents",    label: "agents",    icon: Boxes,           group: "observability", impl: "scaffolded" },
   { path: "/tasks",     label: "tasks",     icon: ListChecks,      group: "observability", impl: "scaffolded" },
   { path: "/diary",     label: "diary",     icon: BookOpen,        group: "observability", impl: "scaffolded" },
@@ -93,6 +105,10 @@ function PendingPage({ label, Icon }: { label: string; Icon: LucideIcon }) {
 export default function App() {
   const [navOpen, setNavOpen] = useState(false);
   const location = useLocation();
+  // ADR-046: the count of what waits on the operator, always visible in the
+  // sidebar and the top bar.
+  const needsYou = usePolling((signal?: AbortSignal) => getNeedsYou(signal), NEEDS_YOU_POLL_MS);
+  const waiting = waitingCount(needsYou.data);
 
   // Close the mobile drawer whenever the route changes.
   useEffect(() => {
@@ -109,9 +125,9 @@ export default function App() {
           aria-hidden
         />
       )}
-      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} />
+      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} waiting={waiting} />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} />
+        <TopBar onMenuToggle={() => setNavOpen((v) => !v)} navOpen={navOpen} waiting={waiting} />
         <div className="flex-1 overflow-auto">
           {/* Keyed by pathname so navigating away from a crashed page
               auto-resets the boundary; sidebar/topbar stay alive. */}
@@ -124,6 +140,9 @@ export default function App() {
               <Route path="/reminders" element={<RemindersPage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/work" element={<WorkPage />} />
+              <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/needs-you" element={<NeedsYouPage />} />
+              <Route path="/logins" element={<LoginsPage />} />
               {/* The page was /intake before the rename; WhatsApp notices sent
                   before it still link there. */}
               <Route path="/intake" element={<LegacyWorkRedirect />} />
@@ -144,7 +163,10 @@ export default function App() {
   );
 }
 
-function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** How often the always-visible "needs you" count refreshes. */
+const NEEDS_YOU_POLL_MS = 60_000;
+
+function Sidebar({ open, onClose, waiting }: { open: boolean; onClose: () => void; waiting: number }) {
 
   return (
     <nav
@@ -178,7 +200,7 @@ function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
         {SIDEBAR_GROUPS.map((g, i) => (
           <div key={g}>
             {i > 0 && <div className="my-4 border-t border-[var(--color-nucleus-border)]" />}
-            <SidebarSection label={g} items={ROUTES.filter((r) => r.group === g)} onNavigate={onClose} />
+            <SidebarSection label={g} items={ROUTES.filter((r) => r.group === g)} onNavigate={onClose} waiting={waiting} />
           </div>
         ))}
       </div>
@@ -197,10 +219,12 @@ function SidebarSection({
   label,
   items,
   onNavigate,
+  waiting,
 }: {
   label: string;
   items: RouteEntry[];
   onNavigate: () => void;
+  waiting: number;
 }) {
   return (
     <div>
@@ -226,6 +250,11 @@ function SidebarSection({
             >
               <r.icon size={15} strokeWidth={1.75} className="shrink-0" />
               <span>{r.label}</span>
+              {r.path === "/needs-you" && badgeText(waiting) && (
+                <span className="ml-auto rounded-full bg-[var(--color-status-warn)] px-1.5 text-[10px] leading-4 text-[var(--color-nucleus-bg)]">
+                  {badgeText(waiting)}
+                </span>
+              )}
               {r.impl === "pending" && (
                 <span className="ml-auto text-[10px] text-[var(--color-nucleus-faint)] opacity-70">soon</span>
               )}
@@ -237,7 +266,7 @@ function SidebarSection({
   );
 }
 
-function TopBar({ onMenuToggle, navOpen }: { onMenuToggle: () => void; navOpen: boolean }) {
+function TopBar({ onMenuToggle, navOpen, waiting }: { onMenuToggle: () => void; navOpen: boolean; waiting: number }) {
   const location = useLocation();
   const current = ROUTES.find((r) => (r.path === "/" ? location.pathname === "/" : location.pathname.startsWith(r.path)));
   const Icon = current?.icon ?? LayoutDashboard;
@@ -267,6 +296,15 @@ function TopBar({ onMenuToggle, navOpen }: { onMenuToggle: () => void; navOpen: 
       </div>
 
       <div className="flex items-center gap-4 text-xs text-[var(--color-nucleus-faint)]">
+        {badgeText(waiting) && (
+          <NavLink
+            to="/needs-you"
+            className="flex items-center gap-1.5 text-[var(--color-status-warn)] hover:text-[var(--color-nucleus-accent)]"
+          >
+            <BellDot size={12} strokeWidth={2} />
+            <span>{badgeText(waiting)} need you</span>
+          </NavLink>
+        )}
         <ConnectionPill />
       </div>
     </header>

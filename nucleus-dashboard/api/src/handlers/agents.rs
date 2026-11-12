@@ -32,19 +32,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::Command;
 
-#[derive(Clone)]
+mod profiles;
+#[cfg(test)]
+mod profiles_tests;
+
 pub struct AgentsState {
     pub workspace_root: PathBuf,
     pub registry: Registry,
     /// For resolving persona display names (ADR-009).
     pub identity: Identity,
+    /// The ADR-036 repositories: each has an engineer (ADR-042).
+    pub pipeline_repos: Vec<String>,
+    pub agents: nucleus_core::config::AgentsConfig,
+    /// The ADR-040 §6 operator confirmation a knowledge accept needs (the
+    /// dashboard's one gate, shared with the approvals and skills routes).
+    pub gate: Arc<super::operator_gate::OperatorGate>,
+    pub write_lock: tokio::sync::Mutex<()>,
 }
 
 pub fn router(state: Arc<AgentsState>) -> Router {
+    use axum::routing::post;
     Router::new()
         .route("/list", get(list_agents))
         .route("/runs", get(list_runs))
         .route("/log", get(get_log))
+        .route("/profiles", get(profiles::list_profiles))
+        .route("/knowledge", get(profiles::list_knowledge))
+        .route("/auto-edits", get(profiles::list_auto_edits))
+        .route("/knowledge/detail", get(profiles::knowledge_detail))
+        .route("/knowledge/reject", post(profiles::knowledge_reject))
+        .route("/knowledge/accept", post(profiles::knowledge_accept))
         .with_state(state)
 }
 

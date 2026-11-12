@@ -442,7 +442,7 @@ mod tests {
     async fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let pool = nucleus_core::db::open(&dir.path().join("news.db")).await.unwrap();
-        nucleus_core::migrate::migrate(&pool, store::MIGRATIONS).await.unwrap();
+        nucleus_core::migrate::migrate(&pool, &store::SCHEMA).await.unwrap();
         sqlx::query("INSERT INTO sources (id, name, url) VALUES (1, 'Feed', 'https://feed.example/rss')")
             .execute(&pool)
             .await

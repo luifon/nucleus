@@ -1063,6 +1063,8 @@ pub async fn reject(pool: &SqlitePool, id: i64, reason: Option<&str>) -> Result<
         bail!("suggestion #{id} is not pending");
     }
     tx.commit().await?;
+    let name: String = sqlx::query_scalar("SELECT name FROM suggestions WHERE id = ?1").bind(id).fetch_one(pool).await?;
+    super::auto::record_decision(pool, super::auto::TargetKind::Skill, &name, false, false).await?;
     Ok(())
 }
 
@@ -1198,10 +1200,55 @@ pub async fn accept(
     accept_locked(pool, workspace_root, roots, id, draft_hash, &library).await
 }
 
+/// [`accept`] by a Claude session the operator started (ADR-038 lets it
+/// accept): the same checks and write, but it does not count toward the
+/// streak that proposes automatic mode (ADR-042 §6.5). Only the operator's
+/// own decisions at a terminal or on the dashboard count; a session that
+/// read outside text must not build the proposal by accepting its own
+/// suggestions.
+pub async fn accept_by_session(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    id: i64,
+    draft_hash: &str,
+) -> Result<AcceptOutcome> {
+    let library = super::library_lock(workspace_root, std::time::Duration::from_secs(10)).await?;
+    accept_inner(pool, workspace_root, roots, id, draft_hash, &library).await
+}
+
 /// [`accept`] for a caller that already holds the library write lock, to
 /// keep it past the write (the dashboard holds it through its `.nucleus`
 /// commit, so the commit holds no other writer's change).
 pub async fn accept_locked(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    id: i64,
+    draft_hash: &str,
+    library: &super::LibraryLock,
+) -> Result<AcceptOutcome> {
+    let edited = get(pool, id).await?.map(|s| s.edited).unwrap_or(false);
+    let out = accept_inner(pool, workspace_root, roots, id, draft_hash, library).await?;
+    // The operator's decision counts toward automatic mode (ADR-042 §6.5).
+    super::auto::record_decision(pool, super::auto::TargetKind::Skill, &out.name, true, edited).await?;
+    Ok(out)
+}
+
+/// [`accept_locked`] for an automatic edit (ADR-042 §6): the same checks
+/// and write, without counting as an operator decision.
+pub async fn accept_locked_auto(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    roots: &LibraryRoots,
+    id: i64,
+    draft_hash: &str,
+    library: &super::LibraryLock,
+) -> Result<AcceptOutcome> {
+    accept_inner(pool, workspace_root, roots, id, draft_hash, library).await
+}
+
+async fn accept_inner(
     pool: &SqlitePool,
     workspace_root: &Path,
     roots: &LibraryRoots,
@@ -1782,7 +1829,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // A store at version 3, with rows.
         let pool = crate::db::open(&path).await.unwrap();
-        crate::migrate::migrate(&pool, &super::super::MIGRATIONS[..3]).await.unwrap();
+        crate::migrate::migrate_steps(&pool, &super::super::MIGRATIONS[..3]).await.unwrap();
         for (id, sup) in [(2, None), (1, Some(2))] {
             sqlx::query(
                 "INSERT INTO suggestions (id, kind, name, draft, rationale, origin, status, superseded_by, created_at, updated_at)

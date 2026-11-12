@@ -41,7 +41,7 @@ pub const MATCH_END: char = '\u{3}';
 /// title, headings, tags, path, meta, body.
 const BM25_WEIGHTS: &str = "12.0, 4.0, 4.0, 3.0, 1.5, 1.0";
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
     version: 1,
     name: "adr035-vault-index",
     step: crate::migrate::Step::Sql(
@@ -85,6 +85,9 @@ crate::migrate::Migration {
     ),
 }];
 
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
+
 /// Open the index for reading. `Ok(None)` when it does not exist yet (no
 /// writer has run). Never creates or migrates the file.
 pub async fn open_read_only(workspace_root: &Path) -> Result<Option<SqlitePool>> {
@@ -114,7 +117,7 @@ impl Writer {
     /// from `<workspace_root>/nucleus.toml`.
     pub async fn open_at(workspace_root: &Path, db: &Path, lock_path: &Path) -> Result<Self> {
         let pool = crate::db::open(db).await?;
-        crate::migrate::migrate(&pool, MIGRATIONS).await?;
+        crate::migrate::migrate(&pool, &SCHEMA).await?;
         Ok(Self { pool, lock_path: lock_path.to_path_buf(), workspace_root: workspace_root.to_path_buf() })
     }
 

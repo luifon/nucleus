@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { CheckCounts, CheckRunSummary, VaultFinding } from "@/lib/api/vault";
-import { COUNT_COLUMNS, countDelta, formatDelta, groupFindings, MATCH_END, MATCH_START, splitSnippet } from "./vault";
+import { COUNT_COLUMNS, countDelta, formatDelta, groupFindings, MATCH_END, MATCH_START, splitSnippet, vaultTab } from "./vault";
 
 const S = MATCH_START;
 const E = MATCH_END;
@@ -51,6 +51,7 @@ function run(id: number, broken: number): CheckRunSummary {
     unknown_source: 0,
     empty_files: 0,
     oversized: 0,
+    sync_conflicts: 0,
     fixed: 0,
   };
   return { id, started_at: "2026-01-01T00:00:00.000Z", trigger: "scheduled", applied: false, notes_scanned: 1, duration_ms: 1, counts };
@@ -75,8 +76,21 @@ describe("COUNT_COLUMNS", () => {
       unknown_source: 0,
       empty_files: 0,
       oversized: 0,
+      sync_conflicts: 0,
       fixed: 0,
     };
     expect(COUNT_COLUMNS.map((c) => c.key).sort()).toEqual(Object.keys(counts).sort());
+  });
+});
+
+describe("vaultTab", () => {
+  test("the path names the tab; ?conflict=N opens the conflicts tab", () => {
+    const q = (s: string) => new URLSearchParams(s);
+    expect(vaultTab(undefined, q(""))).toBe("recent");
+    expect(vaultTab("check", q(""))).toBe("check");
+    expect(vaultTab("conflicts", q(""))).toBe("conflicts");
+    expect(vaultTab(undefined, q("conflict=3"))).toBe("conflicts");
+    expect(vaultTab("search", q("conflict=3"))).toBe("search");
+    expect(vaultTab("nonsense", q(""))).toBe("recent");
   });
 });

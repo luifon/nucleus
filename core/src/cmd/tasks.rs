@@ -70,6 +70,17 @@ enum Cmd {
         /// Reference to attach, as `rel=target` (repeatable), e.g. `issue=org/repo#12`.
         #[arg(long = "link")]
         links: Vec<String>,
+        /// Pin the task to a node (ADR-047; needs `[nodes] enabled`).
+        /// Operator only.
+        #[arg(long)]
+        host: Option<String>,
+        /// What the task needs from its node, e.g.
+        /// `os:linux,toolchain:cargo,repo:nucleus,login:gh,app:Mail,ram:8192`;
+        /// `needs:db`, `needs:vault`, `needs:mac` keep it on the control plane
+        /// or the Mac. Without any, the task runs on the control plane
+        /// (ADR-047; needs `[nodes] enabled`). Operator only.
+        #[arg(long)]
+        requires: Option<String>,
     },
     /// List tasks, newest first.
     List {
@@ -146,6 +157,91 @@ fn authorize(caller: &Caller, cmd: &Cmd) -> Result<Scope> {
     Ok(scope)
 }
 
+/// Start a task that runs as an agent profile (ADR-042: a question to an
+/// engineer, an area agent's session), with the same caller rules as
+/// `tasks start`: the operator, or a WhatsApp DM chat session for its own
+/// chat (the origin comes from its scope), never from a turn that reacts to
+/// an agent message. The worker's folder, posture and knowledge come from
+/// `t`, which code built from the trusted registry, never from arguments.
+pub async fn start_profile_task(
+    ws: &std::path::Path,
+    settings: &crate::config::Settings,
+    t: crate::agents::profile_task::ProfileTask,
+    requested_by: &str,
+) -> Result<Task> {
+    let caller = caller::detect(ws).await?;
+    let probe = Cmd::Start {
+        title: t.title.clone(),
+        brief: None,
+        brief_file: None,
+        origin: None,
+        origin_ref: None,
+        requested_by: requested_by.into(),
+        kind: t.kind.into(),
+        parent: None,
+        links: vec![],
+        host: None,
+        requires: None,
+    };
+    let scope = authorize(&caller, &probe)?;
+    if let Scope::Origin { .. } = &scope {
+        let lids = crate::whatsapp_queue::accepted_operator_lids(&ws.join(crate::whatsapp_queue::WHATSAPP_DB_PATH)).await;
+        profile_scope_allowed(&scope, crate::whatsapp_queue::allowed_dm_digits().first().map(String::as_str), &lids)?;
+    }
+    let (origin, origin_ref) = match &scope {
+        Scope::Operator => ("cli".to_string(), None),
+        Scope::Origin { origin, origin_ref } => (origin.clone(), Some(origin_ref.clone())),
+    };
+    if matches!(scope, Scope::Origin { .. }) && !matches!(requested_by, "operator" | "model") {
+        bail!("--requested-by must be operator or model");
+    }
+    let pool = tasks::open(ws).await?;
+    let swept = tasks::sweep(ws, &pool, &settings.tasks).await?;
+    tasks::close_remote_sessions(settings, &swept).await;
+    let task = tasks::create(
+        &pool,
+        NewTask {
+            kind: t.kind.into(),
+            title: t.title,
+            brief: t.brief,
+            origin,
+            origin_ref,
+            parent_id: None,
+            requested_by: requested_by.into(),
+            links: vec![],
+            workdir: Some(t.workdir),
+            profile: t.worker,
+            agent: Some(t.agent),
+            host_pin: None,
+            // The knowledge stays on the control plane.
+            requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
+        },
+        &scope,
+    )
+    .await?;
+    tasks::launch_worker(ws, &pool, &task.id).await?;
+    Ok(task)
+}
+
+/// Engineer questions and area sessions carry the operator's private
+/// knowledge, and their result goes back to the chat that asked (review
+/// M2). From a chat, only the operator's own identity may start one (the
+/// `isOperatorId` rule: his phone digits or one of his LIDs); another
+/// allowed contact's DM is refused in code, whatever its session was told.
+pub(crate) fn profile_scope_allowed(scope: &Scope, operator_phone: Option<&str>, operator_lids: &[String]) -> Result<()> {
+    match scope {
+        Scope::Operator => Ok(()),
+        Scope::Origin { origin, origin_ref }
+            if origin == "whatsapp-dm" && crate::whatsapp_queue::is_operator_chat_in(origin_ref, operator_phone, operator_lids) =>
+        {
+            Ok(())
+        }
+        Scope::Origin { .. } => bail!(
+            "only the operator may ask an engineer or start an area agent; this chat is not the operator's own DM"
+        ),
+    }
+}
+
 /// Entry point for `nucleus tasks`. `args` includes argv[0].
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
@@ -170,9 +266,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     // Every operator-facing command first settles tasks whose worker died
     // and retries unfinished deliveries, so what it prints is true.
     let swept = tasks::sweep(&ws, &pool, &settings.tasks).await?;
+    tasks::close_remote_sessions(&settings, &swept).await;
 
     match cli.cmd {
-        Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links } => {
+        Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links, host, requires } => {
+            let requirements = match &requires {
+                Some(spec) => crate::node::placement::Requirements::parse(spec)?,
+                None => Default::default(),
+            };
+            check_placement_args(&scope, settings.nodes.enabled, host.as_deref(), &requirements)?;
+            let requirements = declared_requirements(&scope, requirements);
             let (origin, origin_ref) = match &scope {
                 Scope::Operator => (origin.unwrap_or_else(|| "cli".into()), origin_ref),
                 Scope::Origin { origin: o, origin_ref: r } => {
@@ -219,6 +322,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     // choose where a worker runs or relax its posture.
                     workdir: None,
                     profile: tasks::WorkerProfile::Agentic,
+                    agent: None,
+                    host_pin: host,
+                    requirements,
                 },
                 &scope,
             )
@@ -271,6 +377,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     t.created_at,
                     t.started_at.as_deref().unwrap_or("-"),
                     t.finished_at.as_deref().unwrap_or("-"));
+                if let Some(h) = &t.host {
+                    println!("runs on node {h}");
+                } else if let Some(h) = &t.host_pin {
+                    println!("pinned to node {h}");
+                }
                 if let Some(w) = &t.tmux_window {
                     println!("session window {w} in tmux session {}", settings.tasks.tmux_session);
                 }
@@ -297,7 +408,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Output { id } => {
             let t = tasks::get(&pool, &id, &scope).await?;
             match (&t.result, t.status().is_terminal()) {
-                (Some(r), _) => println!("{r}"),
+                (Some(r), _) => {
+                    // ADR-044: the code-written notes on the result follow it.
+                    let notes: Vec<String> = tasks::result_notes(&pool, &t.id).await?.into_iter().collect();
+                    println!("{}", crate::checked_output::notes::with_notes(r, &notes));
+                }
                 (None, true) => println!(
                     "task {} ended as {} with no result{}",
                     t.short_id(),
@@ -330,6 +445,40 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     Ok(())
 }
 
+/// `--host` and `--requires` choose where a worker runs: the operator only
+/// (a chat session must not choose that), and only with nodes enabled.
+fn check_placement_args(
+    scope: &Scope,
+    nodes_enabled: bool,
+    host: Option<&str>,
+    requirements: &crate::node::placement::Requirements,
+) -> Result<()> {
+    if host.is_none() && requirements.is_empty() {
+        return Ok(());
+    }
+    if !matches!(scope, Scope::Operator) {
+        bail!("--host and --requires are for the operator; a chat session's task runs where Nucleus places it");
+    }
+    if !nodes_enabled {
+        bail!("--host and --requires need [nodes] enabled = true in nucleus.toml (ADR-047); every task runs on this machine");
+    }
+    Ok(())
+}
+
+/// What a task declares about where it may run. A chat session's task
+/// (review H1) works from a conversation whose reminders, tasks and notes
+/// live on the control plane: it needs the databases and the vault, so it
+/// never leaves the control plane, whatever free capacity a node has.
+fn declared_requirements(
+    scope: &Scope,
+    given: crate::node::placement::Requirements,
+) -> crate::node::placement::Requirements {
+    match scope {
+        Scope::Operator => given,
+        Scope::Origin { .. } => crate::node::placement::Requirements { control_plane: true, vault: true, ..given },
+    }
+}
+
 fn line(t: &Task) -> String {
     let dur = duration(t).map(|d| format!(" · {d}")).unwrap_or_default();
     format!("{} {:<11} {}{}", t.short_id(), t.status, t.title, dur)
@@ -353,8 +502,28 @@ fn duration(t: &Task) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_operators_own_chat_may_start_a_profile_task() {
+        let phone = Some("5511999990000");
+        let lids = vec!["123456789012345".to_string()];
+        let chat = |r: &str| Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: r.into() };
+        assert!(profile_scope_allowed(&Scope::Operator, phone, &lids).is_ok());
+        assert!(profile_scope_allowed(&chat("5511999990000@s.whatsapp.net"), phone, &lids).is_ok());
+        assert!(profile_scope_allowed(&chat("123456789012345@lid"), phone, &lids).is_ok());
+        // Another allowed contact's DM is refused in code (review M2).
+        assert!(profile_scope_allowed(&chat("5511888880000@s.whatsapp.net"), phone, &lids).is_err());
+        assert!(profile_scope_allowed(&chat("999999999999999@lid"), phone, &lids).is_err());
+        // A LID is never matched by phone digits, a group never counts, and
+        // without a configured operator nobody is the operator.
+        assert!(profile_scope_allowed(&chat("123456789012345@s.whatsapp.net"), phone, &lids).is_err());
+        assert!(profile_scope_allowed(&chat("5511999990000-1@g.us"), phone, &lids).is_err());
+        assert!(profile_scope_allowed(&chat("5511999990000@s.whatsapp.net"), None, &[]).is_err());
+        let other = Scope::Origin { origin: "discord-home".into(), origin_ref: "5511999990000".into() };
+        assert!(profile_scope_allowed(&other, phone, &lids).is_err());
+    }
+
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
     }
 
     fn start() -> Cmd {
@@ -368,7 +537,37 @@ mod tests {
             kind: "general".into(),
             parent: None,
             links: vec![],
+            host: None,
+            requires: None,
         }
+    }
+
+    #[test]
+    fn placement_flags_are_for_the_operator_with_nodes_on() {
+        use crate::node::placement::Requirements;
+        let none = Requirements::default();
+        let req = Requirements::parse("os:linux").unwrap();
+        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
+        assert!(check_placement_args(&Scope::Operator, false, None, &none).is_ok());
+        assert!(check_placement_args(&chat, false, None, &none).is_ok());
+        assert!(check_placement_args(&Scope::Operator, false, Some("homelab"), &none).is_err());
+        assert!(check_placement_args(&Scope::Operator, false, None, &req).is_err());
+        assert!(check_placement_args(&chat, true, Some("homelab"), &none).is_err());
+        assert!(check_placement_args(&chat, true, None, &req).is_err());
+        assert!(check_placement_args(&Scope::Operator, true, Some("homelab"), &req).is_ok());
+    }
+
+    /// Review H1: a chat session's task declares the control plane's
+    /// databases and vault; the operator's keeps what he gave.
+    #[test]
+    fn a_chat_task_declares_the_control_plane() {
+        use crate::node::placement::Requirements;
+        let chat = Scope::Origin { origin: "whatsapp-dm".into(), origin_ref: "x".into() };
+        let r = declared_requirements(&chat, Requirements::default());
+        assert!(r.control_plane && r.vault && r.only_control_plane());
+        assert!(declared_requirements(&Scope::Operator, Requirements::default()).is_empty());
+        let op = Requirements::parse("os:linux").unwrap();
+        assert_eq!(declared_requirements(&Scope::Operator, op.clone()), op);
     }
 
     #[test]

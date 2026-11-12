@@ -65,8 +65,12 @@ pub fn is_known_channel(c: &str) -> bool {
 /// `NUCLEUS_TZ`, falls back to POSIX `TZ`, then to `America/Sao_Paulo`
 /// per ADR-006.
 pub fn nucleus_tz() -> Tz {
-    let candidates = [std::env::var("NUCLEUS_TZ").ok(), std::env::var("TZ").ok()];
-    for c in candidates.iter().flatten() {
+    tz_from(std::env::var("NUCLEUS_TZ").ok().as_deref(), std::env::var("TZ").ok().as_deref())
+}
+
+/// [`nucleus_tz`] from the values of `NUCLEUS_TZ` and `TZ`.
+pub fn tz_from(nucleus_tz: Option<&str>, tz: Option<&str>) -> Tz {
+    for c in [nucleus_tz, tz].into_iter().flatten() {
         if c.is_empty() {
             continue;
         }
@@ -79,13 +83,13 @@ pub fn nucleus_tz() -> Tz {
 
 pub async fn open(path: &Path) -> Result<SqlitePool> {
     let pool = nucleus_core::db::open(path).await?;
-    nucleus_core::migrate::migrate(&pool, MIGRATIONS).await?;
+    nucleus_core::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 
 /// Versioned migrations (ADR-020). v1 is this DB's historical
 /// `ensure_schema` body, which heals a pre-ADR-006 DB.
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
     nucleus_core::migrate::Migration {
         version: 1,
         name: "baseline-adr006-008-015",
@@ -189,7 +193,34 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         name: "daily-session-to-core",
         step: nucleus_core::migrate::Step::Sql("DROP TABLE IF EXISTS reminder_daily_session"),
     },
+    // When a reminder was cancelled (ADR-044): the action list and the
+    // check of "I cancelled the reminder" in a reply read it. Not named
+    // `cancelled_at`: the legacy cleanup in `ensure_schema` drops a column
+    // of that name.
+    nucleus_core::migrate::Migration {
+        version: 9,
+        name: "cancel-time",
+        step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminders ADD COLUMN cancel_recorded_at TEXT"),
+    },
+    // ADR-043 review H6: the start of a channel attempt is committed before
+    // the external action (a message, an invite, a session), and the
+    // outcome clears it. A row that still has it when the next tick reads
+    // it belongs to an attempt interrupted between the action and its
+    // receipt (a crash, a job stopped for a restore): the outcome is
+    // unknown, so the channel is held for the operator and never run again
+    // automatically. A rollback's reconciliation reads the same column.
+    nucleus_core::migrate::Migration {
+        version: 10,
+        name: "channel-attempt-started",
+        step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminder_channels ADD COLUMN attempt_started_at TEXT"),
+    },
 ];
+
+/// The text a held channel carries in `last_error` (code-owned English).
+pub const INTERRUPTED_ATTEMPT: &str = "held: an earlier attempt was interrupted before its outcome was recorded; the action may have happened. Check it and fire the reminder again by hand if needed";
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: crate::DB_PATH, migrations: MIGRATIONS };
 
 fn baseline_v1(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(ensure_schema(pool))
@@ -635,6 +666,45 @@ pub async fn set_title(pool: &SqlitePool, id: i64, title: Option<&str>) -> Resul
     Ok(res.rows_affected())
 }
 
+/// Set or clear (`None`) a reminder's condition command (ADR-024). A new
+/// command starts with no last evaluation; the mode stays (default
+/// `while-true`). Clearing removes the mode and the state too. Returns the
+/// rows updated (0: no such reminder).
+pub async fn set_condition_cmd(pool: &SqlitePool, id: i64, cmd: Option<&str>) -> Result<u64> {
+    let res = match cmd {
+        Some(c) => sqlx::query(
+            "UPDATE reminders SET condition_cmd = ?1, condition_mode = COALESCE(condition_mode, 'while-true'),
+                    condition_state = CASE WHEN condition_cmd IS ?1 THEN condition_state ELSE NULL END,
+                    condition_checked_at = CASE WHEN condition_cmd IS ?1 THEN condition_checked_at ELSE NULL END
+              WHERE id = ?2",
+        )
+        .bind(c)
+        .bind(id)
+        .execute(pool)
+        .await?,
+        None => sqlx::query(
+            "UPDATE reminders SET condition_cmd = NULL, condition_mode = NULL, condition_state = NULL,
+                    condition_checked_at = NULL WHERE id = ?1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?,
+    };
+    Ok(res.rows_affected())
+}
+
+/// Set or clear (`None`) the fallback command of a skill-fire reminder.
+/// Returns the rows updated (0: no such reminder, or a `--body` reminder,
+/// which has no fallback).
+pub async fn set_fallback_cmd(pool: &SqlitePool, id: i64, cmd: Option<&str>) -> Result<u64> {
+    let res = sqlx::query("UPDATE reminders SET fallback_cmd = ?1 WHERE id = ?2 AND (system_prompt IS NOT NULL OR ?1 IS NULL)")
+        .bind(cmd)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// Insert a reminder + its channel rows in a single transaction.
 /// Returns the new reminder id.
 #[allow(clippy::too_many_arguments)]
@@ -844,6 +914,88 @@ pub struct FireOutcome<'a> {
     pub error: Option<&'a str>,
 }
 
+/// Commit the start of an attempt on `channels` before the external
+/// action (ADR-043 review H6). [`record_channel_fire`] clears it.
+pub async fn begin_attempts(pool: &SqlitePool, reminder_id: i64, channels: &[String], at: DateTime<Utc>) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    for ch in channels {
+        sqlx::query(
+            "UPDATE reminder_channels SET attempt_started_at = ?1
+              WHERE reminder_id = ?2 AND channel = ?3 AND status = 'pending'",
+        )
+        .bind(at.to_rfc3339())
+        .bind(reminder_id)
+        .bind(ch)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The pending channels of `reminder_id` whose last attempt started and
+/// recorded no outcome: an earlier process stopped between the action and
+/// its receipt. The tick lock serializes ticks, so no attempt of this tick
+/// is among them.
+pub async fn interrupted_channels(pool: &SqlitePool, reminder_id: i64) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT channel FROM reminder_channels
+          WHERE reminder_id = ?1 AND status = 'pending' AND attempt_started_at IS NOT NULL
+          ORDER BY channel",
+    )
+    .bind(reminder_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Hold an interrupted channel: `failed`, with [`INTERRUPTED_ATTEMPT`],
+/// and an audit row. It is never attempted again automatically.
+pub async fn hold_interrupted(pool: &SqlitePool, reminder_id: i64, channel: &str, at: DateTime<Utc>) -> Result<()> {
+    let now = at.to_rfc3339();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE reminder_channels SET status = 'failed', last_error = ?1, last_attempt_at = ?2
+          WHERE reminder_id = ?3 AND channel = ?4 AND status = 'pending'",
+    )
+    .bind(INTERRUPTED_ATTEMPT)
+    .bind(&now)
+    .bind(reminder_id)
+    .bind(channel)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO reminder_fires (reminder_id, fired_at, channel, success, msg_id, error)
+         VALUES (?1, ?2, ?3, 0, NULL, ?4)",
+    )
+    .bind(reminder_id)
+    .bind(&now)
+    .bind(channel)
+    .bind(INTERRUPTED_ATTEMPT)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Due reminders that have channel rows but none pending (every channel
+/// held or ended, and the schedule never advanced): advanced like a
+/// finished fire, so a held occurrence does not stop the next ones.
+pub async fn advance_without_pending(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT r.id FROM reminders r
+          WHERE r.status IN ('active', 'pending') AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
+            AND EXISTS (SELECT 1 FROM reminder_channels c WHERE c.reminder_id = r.id)
+            AND NOT EXISTS (SELECT 1 FROM reminder_channels c WHERE c.reminder_id = r.id AND c.status = 'pending')",
+    )
+    .bind(now.to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    for id in &ids {
+        advance_after_fire(pool, *id).await?;
+    }
+    Ok(ids)
+}
+
 /// Record the outcome of one channel attempt for one reminder. Updates
 /// the `reminder_channels` row (success → `sent`; failure → bump
 /// attempts and possibly flip to `failed`) and appends a
@@ -861,7 +1013,7 @@ pub async fn record_channel_fire(
     if outcome.success {
         sqlx::query(
             "UPDATE reminder_channels
-                SET status = 'sent', last_attempt_at = ?1, last_error = NULL
+                SET status = 'sent', last_attempt_at = ?1, last_error = NULL, attempt_started_at = NULL
               WHERE reminder_id = ?2 AND channel = ?3",
         )
         .bind(&now)
@@ -876,6 +1028,7 @@ pub async fn record_channel_fire(
                 SET attempts = attempts + 1,
                     last_error = ?1,
                     last_attempt_at = ?2,
+                    attempt_started_at = NULL,
                     status = CASE
                                WHEN attempts + 1 >= ?3 THEN 'failed'
                                ELSE 'pending'
@@ -1041,7 +1194,7 @@ pub async fn advance_after_fire(pool: &SqlitePool, reminder_id: i64) -> Result<(
         // Reset every channel row for the next fire.
         sqlx::query(
             "UPDATE reminder_channels
-                SET status = 'pending', attempts = 0, last_error = NULL
+                SET status = 'pending', attempts = 0, last_error = NULL, attempt_started_at = NULL
               WHERE reminder_id = ?1",
         )
         .bind(reminder_id)
@@ -1056,10 +1209,11 @@ pub async fn advance_after_fire(pool: &SqlitePool, reminder_id: i64) -> Result<(
 pub async fn cancel(pool: &SqlitePool, id: i64) -> Result<bool> {
     let res = sqlx::query(
         "UPDATE reminders
-            SET status = 'cancelled', next_fire_at = NULL
+            SET status = 'cancelled', next_fire_at = NULL, cancel_recorded_at = ?2
           WHERE id = ?1 AND status IN ('active', 'pending', 'paused')",
     )
     .bind(id)
+    .bind(Utc::now().to_rfc3339())
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
@@ -1199,6 +1353,11 @@ struct SeedRow {
     channels: &'static [&'static str],
     /// Opt into daily-session continuity (one claude session per day).
     daily_session: bool,
+    /// ADR-024 condition watcher: (command, mode).
+    condition: Option<(&'static str, &'static str)>,
+    /// Also deliver to ntfy when it is configured on this machine (ADR-037):
+    /// an alert about the WhatsApp bot itself must not depend on it.
+    ntfy_when_configured: bool,
 }
 
 const DEFAULT_SEEDS: &[SeedRow] = &[
@@ -1221,6 +1380,27 @@ const DEFAULT_SEEDS: &[SeedRow] = &[
         one_shot: false,
         channels: &[CHANNEL_WHATSAPP_DM],
         daily_session: true,
+        condition: None,
+        ntfy_when_configured: false,
+    },
+    // ADR-047 (the control plane on the homelab): the heartbeat's
+    // deterministic half for the machine's services. Every 5 minutes
+    // `tools/systemd/check.sh --alert` checks the Nucleus user units, the
+    // system units the control plane needs (Tailscale, Caddy, the signer),
+    // Syncthing and linger; it fires once when something goes down
+    // (`change`), with the failing checks as evidence, and again only after
+    // everything passed in between. On a machine without systemd (the Mac)
+    // the check exits 1 and nothing fires. No claude session.
+    SeedRow {
+        title: "homelab-services",
+        body: "⚠️ A service on the control plane is down (ADR-047). Run tools/systemd/check.sh on the homelab.",
+        system_prompt: None,
+        cron: "*/5 * * * *",
+        one_shot: false,
+        channels: &[CHANNEL_WHATSAPP_DM],
+        daily_session: false,
+        condition: Some(("tools/systemd/check.sh --alert", "change")),
+        ntfy_when_configured: true,
     },
 ];
 
@@ -1241,7 +1421,10 @@ async fn seed_reminders(pool: &SqlitePool, seeds: &[SeedRow]) -> Result<()> {
         }
 
         let next = next_match_utc(seed.cron, Utc::now(), tz)?;
-        let channels: Vec<String> = seed.channels.iter().map(|s| s.to_string()).collect();
+        let mut channels: Vec<String> = seed.channels.iter().map(|s| s.to_string()).collect();
+        if seed.ntfy_when_configured && nucleus_core::ntfy::NtfyConfig::from_env().is_some() {
+            channels.push(CHANNEL_NTFY.to_string());
+        }
         let id = insert_with_channels(
             pool,
             Some(seed.title),
@@ -1252,7 +1435,7 @@ async fn seed_reminders(pool: &SqlitePool, seeds: &[SeedRow]) -> Result<()> {
             &channels,
             "system",
             seed.system_prompt,
-            None,
+            seed.condition,
             None,
             None,
         )
@@ -1369,10 +1552,46 @@ mod seed_tests {
         one_shot: false,
         channels: &[CHANNEL_DISCORD_HOME],
         daily_session: false,
+        condition: None,
+        ntfy_when_configured: false,
     }];
 
     /// Seeding twice inserts one row; the row starts active with a
     /// computed next fire time.
+    #[tokio::test]
+    async fn h6_an_attempt_interrupted_before_its_receipt_is_held_not_repeated() {
+        // ADR-043 review H6: the external action succeeded, then the process
+        // stopped before record_channel_fire. The channel row still says
+        // pending with attempts = 0; the started attempt is the evidence.
+        let pool = temp_pool("interrupted").await;
+        let due = Utc::now() - chrono::Duration::minutes(1);
+        let id = insert_with_channels(&pool, None, "dentist", "", true, due, &["calendar".to_string()], "test", None, None, None, None)
+            .await
+            .unwrap();
+        begin_attempts(&pool, id, &["calendar".to_string()], due).await.unwrap();
+        // (the invite is created here; the process stops before the receipt)
+        assert_eq!(interrupted_channels(&pool, id).await.unwrap(), vec!["calendar".to_string()]);
+        hold_interrupted(&pool, id, "calendar", Utc::now()).await.unwrap();
+        let (status, err): (String, Option<String>) =
+            sqlx::query_as("SELECT status, last_error FROM reminder_channels WHERE reminder_id = ?1").bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "failed", "held, never pending again");
+        assert_eq!(err.as_deref(), Some(INTERRUPTED_ATTEMPT));
+        assert!(pending_due_with_channels(&pool, Utc::now()).await.unwrap().is_empty(), "nothing to deliver again");
+        // The occurrence is closed so the schedule does not stay stuck.
+        assert_eq!(advance_without_pending(&pool, Utc::now()).await.unwrap(), vec![id]);
+        let st: String = sqlx::query_scalar("SELECT status FROM reminders WHERE id = ?1").bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(st, "fired");
+        // A recorded outcome clears the mark: no hold for a finished attempt.
+        let id2 = insert_with_channels(&pool, None, "b", "", true, due, &["calendar".to_string()], "test", None, None, None, None)
+            .await
+            .unwrap();
+        begin_attempts(&pool, id2, &["calendar".to_string()], due).await.unwrap();
+        record_channel_fire(&pool, id2, "calendar", Utc::now(), FireOutcome { success: false, msg_id: None, error: Some("timeout") })
+            .await
+            .unwrap();
+        assert!(interrupted_channels(&pool, id2).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn seeding_is_idempotent() {
         let pool = temp_pool("idempotent").await;
@@ -1397,10 +1616,30 @@ mod seed_tests {
         assert_eq!(rows[0].status, "cancelled");
     }
 
+    /// ADR-044: a cancel records when it happened (the action list and the
+    /// check of "I cancelled the reminder" read it); a second cancel does
+    /// not move it.
+    #[tokio::test]
+    async fn cancel_records_its_time() {
+        let pool = temp_pool("cancel-time").await;
+        seed_reminders(&pool, TEST_SEEDS).await.unwrap();
+        let id = system_rows(&pool, "test-seed").await[0].id;
+        let before = Utc::now();
+        assert!(cancel(&pool, id).await.unwrap());
+        let at: Option<String> = sqlx::query_scalar("SELECT cancel_recorded_at FROM reminders WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let at = DateTime::parse_from_rfc3339(&at.expect("recorded")).unwrap().with_timezone(&Utc);
+        assert!(at >= before - chrono::Duration::seconds(1));
+        assert!(!cancel(&pool, id).await.unwrap(), "already cancelled");
+    }
+
     /// The default seed set is the ADR-026 heartbeat only, with its
     /// daily-session flag applied.
     #[tokio::test]
-    async fn default_seeds_are_the_heartbeat() {
+    async fn default_seeds_are_the_heartbeat_and_the_homelab_services_watch() {
         let pool = temp_pool("defaults").await;
         seed_default_reminders(&pool).await.unwrap();
         let all: Vec<Reminder> = list_all(&pool, true, true)
@@ -1409,9 +1648,17 @@ mod seed_tests {
             .into_iter()
             .filter(|r| r.created_by == "system")
             .collect();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].title.as_deref(), Some("heartbeat"));
-        assert!(all[0].daily_session);
+        assert_eq!(all.len(), 2);
+        let by = |t: &str| all.iter().find(|r| r.title.as_deref() == Some(t)).unwrap_or_else(|| panic!("no {t}"));
+        assert!(by("heartbeat").daily_session);
+        let svc = by("homelab-services");
+        assert_eq!(svc.condition_cmd.as_deref(), Some("tools/systemd/check.sh --alert"));
+        assert_eq!(svc.condition_mode.as_deref(), Some("change"));
+        assert!(svc.system_prompt.is_none(), "deterministic: no claude session");
+        assert!(!svc.daily_session);
+        // Seeding again adds nothing.
+        seed_default_reminders(&pool).await.unwrap();
+        assert_eq!(list_all(&pool, true, true).await.unwrap().iter().filter(|r| r.created_by == "system").count(), 2);
     }
 }
 

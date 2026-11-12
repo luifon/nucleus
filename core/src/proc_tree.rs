@@ -63,6 +63,14 @@ pub const SESSION_WORKER: &str = "worker";
 pub const SESSION_CHAT: &str = "chat";
 /// Session kind every other Rust-spawned session gets by default.
 pub const SESSION_AGENT: &str = "agent";
+/// A stable identity of the automation a session runs for
+/// (`reminder:<id>`), set at spawn; saved approval rules bind to it
+/// (ADR-040 §3, review M5).
+pub const ENV_AUTOMATION: &str = "NUCLEUS_AUTOMATION";
+/// Set by a node daemon (ADR-047) on the worker sessions it runs for a
+/// control plane: the node's name. Its approval requests go to the control
+/// plane through the daemon, never to this machine's store (ADR-040).
+pub const ENV_NODE_WORKER: &str = "NUCLEUS_NODE_WORKER";
 
 /// The variables that identify a Nucleus session. A process Nucleus starts
 /// outside a session (the detached task worker, a tmux server) must not
@@ -73,6 +81,8 @@ pub const SESSION_VARS: &[&str] = &[
     crate::caller::ENV_TASK_SCOPE,
     crate::caller::ENV_TASK_WORKER,
     crate::caller::ENV_CLAUDE_SESSION,
+    ENV_AUTOMATION,
+    ENV_NODE_WORKER,
 ];
 
 /// One process of the tree, as the classifier needs it.
@@ -120,6 +130,11 @@ pub struct NucleusSession {
     pub scope: Option<String>,
     pub worker: Option<String>,
     pub session_id: Option<String>,
+    /// [`ENV_AUTOMATION`] of the session's start environment.
+    pub automation: Option<String>,
+    /// [`ENV_NODE_WORKER`] of the session's start environment: the node
+    /// daemon that runs this worker for a control plane.
+    pub node: Option<String>,
 }
 
 impl NucleusSession {
@@ -166,6 +181,8 @@ fn nucleus_of(node: &Node, env: &BTreeMap<String, String>) -> Option<NucleusSess
         scope: nonempty(env, crate::caller::ENV_TASK_SCOPE),
         worker: nonempty(env, crate::caller::ENV_TASK_WORKER),
         session_id: node.session_id.clone(),
+        automation: nonempty(env, ENV_AUTOMATION),
+        node: nonempty(env, ENV_NODE_WORKER),
     })
 }
 
@@ -531,6 +548,11 @@ pub fn origin() -> Origin {
     classify(&snapshot())
 }
 
+/// The origin of another process of this user (a socket peer).
+pub fn origin_of(pid: i32) -> Origin {
+    classify(&snapshot_of(pid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,6 +628,45 @@ mod tests {
         assert_eq!(session_id_from_args(&args(&["--model", "m", "--resume", "def"])).as_deref(), Some("def"));
         assert_eq!(session_id_from_args(&args(&["--resume=ghi"])).as_deref(), Some("ghi"));
         assert_eq!(session_id_from_args(&args(&["--resume"])), None);
+    }
+
+    /// Linux (ADR-047 nodes): the `/proc` reader sees the start environment
+    /// of an ancestor, so a process below a marked worker is that worker's,
+    /// whatever its own environment says.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_reader_finds_the_marked_ancestor() {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "env -u NUCLEUS_SESSION -u NUCLEUS_TASK_WORKER sleep 30 & echo $!; wait"])
+            .env(ENV_SESSION, SESSION_WORKER)
+            .env(crate::caller::ENV_TASK_WORKER, "feedface")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let sleep_pid: i32 = line.trim().parse().unwrap();
+        // `$!` is known before the background job has exec'd sleep.
+        for _ in 0..200 {
+            if std::fs::read_to_string(format!("/proc/{sleep_pid}/comm")).is_ok_and(|c| c.trim() == "sleep") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // `env -u` execs sleep with the marker removed from its own environment.
+        let own = node_of(sleep_pid, sys::args(sleep_pid));
+        assert!(own.env.as_ref().is_some_and(|e| !e.contains_key(ENV_SESSION)), "{own:?}");
+        let got = classify(&snapshot_of(sleep_pid));
+        unsafe { libc::kill(sleep_pid, libc::SIGKILL) };
+        let _ = child.wait();
+        match got {
+            Origin::Nucleus(n) => {
+                assert_eq!(n.kind, SESSION_WORKER);
+                assert_eq!(n.worker.as_deref(), Some("feedface"));
+            }
+            other => panic!("expected the marked sh ancestor, got {other:?}"),
+        }
     }
 
     /// The live snapshot of the test process: its chain ends at the root,

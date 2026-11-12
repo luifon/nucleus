@@ -1,0 +1,19 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus reminders tick (ADR-006)
+#
+# Skill-fire reminders spawn a claude session (ADR-008), so the tick sets
+# NUCLEUS_CLAUDE_BIN (CLAUDE.md Rule 5).
+#
+# Starts nucleus-reminders-tick.service; enable the timer, not the service.
+
+[Unit]
+Description=Start: Nucleus reminders tick (ADR-006)
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

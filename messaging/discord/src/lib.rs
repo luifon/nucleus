@@ -99,7 +99,8 @@ impl Handler {
         Some((false, cleaned))
     }
 
-    async fn process(&self, http: Arc<Http>, job: Job) -> Result<()> {
+    /// One turn. Returns whether code added ADR-044 notes to the reply.
+    async fn process(&self, http: Arc<Http>, job: Job) -> Result<bool> {
         let _typing = job.channel_id.start_typing(&http);
 
         // Persisted session_id for graceful restart — None means first ever
@@ -129,11 +130,25 @@ impl Handler {
         )
         .await?;
 
+        let mut noted = false;
         let reply = if result.reply.trim().is_empty() {
             "(no response)".to_string()
         } else {
-            result.reply.clone()
+            // ADR-044: code adds its notes (tool failures the reply does not
+            // mention, action statements no store confirms) before it is sent.
+            nucleus_core::checked_output::check_reply(
+                &self.workspace_root,
+                &self.settings.checked_output,
+                &nucleus_core::checked_output::ListScope::Operator,
+                &result.reply,
+                &result.tool_failures,
+                result.turn_started,
+            )
+            .await
         };
+        if reply != result.reply && !result.reply.trim().is_empty() {
+            noted = true;
+        }
         send_chunked(&http, job.channel_id, &reply).await?;
 
         // Diary auto-append.
@@ -151,7 +166,7 @@ impl Handler {
             &summary,
             diary::Tag::Observation,
         );
-        Ok(())
+        Ok(noted)
     }
 }
 
@@ -252,8 +267,18 @@ impl EventHandler for Handler {
             prompt,
         };
         let http = ctx.http.clone();
-        match self.process(http.clone(), job).await {
-            Ok(()) => {}
+        let started = chrono::Utc::now().to_rfc3339();
+        let result = self.process(http.clone(), job).await;
+        // ADR-042 §8: the turn's record for the track record.
+        let (ok, noted) = match &result {
+            Ok(n) => (true, *n),
+            Err(_) => (false, false),
+        };
+        if let Err(e) = nucleus_core::venue_turns::record(&self.pool, &started, ok, noted).await {
+            tracing::warn!(error = ?e, "discord: recording the turn failed");
+        }
+        match result {
+            Ok(_) => {}
             Err(e) => {
                 tracing::error!(error = ?e, "discord: process failed");
                 let err_msg = format!(":warning: handler error:\n```\n{}\n```", e);
@@ -366,11 +391,12 @@ async fn handle_forget(cmd: &CommandInteraction) -> Result<String> {
 }
 
 /// Versioned migrations (ADR-020).
-const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
-    version: 1,
-    name: "baseline-channel-sessions",
-    step: nucleus_core::migrate::Step::Sql(
-        r#"
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
+    nucleus_core::migrate::Migration {
+        version: 1,
+        name: "baseline-channel-sessions",
+        step: nucleus_core::migrate::Step::Sql(
+            r#"
         CREATE TABLE IF NOT EXISTS channel_sessions (
             channel_id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,
@@ -379,8 +405,18 @@ const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate:
             turns INTEGER NOT NULL DEFAULT 0
         )
         "#,
-    ),
-}];
+        ),
+    },
+    // ADR-042 §8: one row per turn, for the agents' track record.
+    nucleus_core::migrate::Migration {
+        version: 2,
+        name: "adr042-venue-turns",
+        step: nucleus_core::migrate::Step::Sql(nucleus_core::venue_turns::TABLE_SQL),
+    },
+];
+
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
 async fn lookup_session(pool: &SqlitePool, channel_id: u64) -> Result<Option<String>> {
     let row: Option<(String,)> = sqlx::query_as(
@@ -475,7 +511,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
 
     let db_path = workspace_root.join(DB_PATH);
     let pool = db::open(&db_path).await.context("opening discord.db")?;
-    nucleus_core::migrate::migrate(&pool, MIGRATIONS)
+    nucleus_core::migrate::migrate(&pool, &SCHEMA)
         .await
         .context("migrating discord.db")?;
 
@@ -525,6 +561,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         let sessions = sessions.clone();
         let db_pool = pool.clone();
         let root = workspace_root.clone();
+        let checked = settings.checked_output.clone();
         tokio::spawn(async move {
             loop {
                 let _lock = nucleus_core::compaction_lock::wait_for_daily_compaction(&root, AGENT_NAME).await;
@@ -536,7 +573,12 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                     }
                 };
                 let stats = sessions
-                    .daily_compact(AGENT_NAME, stored, nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET)
+                    .daily_compact(
+                        AGENT_NAME,
+                        stored,
+                        nucleus_core::compaction_lock::DAILY_COMPACTION_BUDGET,
+                        nucleus_core::checked_output::operator_action_list(&root, &checked).await.as_deref(),
+                    )
                     .await;
                 tracing::info!(
                     "discord: daily compaction done — considered={} compacted={} skipped={} failed={}",

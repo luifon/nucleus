@@ -2,6 +2,7 @@
 //!
 //! Modules:
 //! - [`agents`] — the agent registry loaded from `agents.toml` (see ADR-016).
+//! - [`authz_epoch`] — the authorization epoch a snapshot restore starts (ADR-043).
 //! - [`claude`] — shared `PermissionMode` enum.
 //! - [`claude_session`] — long-lived interactive `claude` sessions driven via
 //!   tmux.
@@ -18,8 +19,14 @@
 //! - [`vault`] — vault search index and vault check over the Obsidian vault (ADR-035).
 
 pub mod agent_msg;
+pub mod approvals;
 pub mod agents;
+pub mod authz_epoch;
+pub mod backup_offsite;
+pub mod restore_gate;
+pub mod broker;
 pub mod caller;
+pub mod checked_output;
 pub mod chore_state;
 pub mod claude;
 pub mod claude_session;
@@ -33,10 +40,15 @@ pub mod health;
 pub mod work;
 pub mod memory;
 pub mod migrate;
+pub mod needs_you;
+pub mod node;
 pub mod ntfy;
+pub mod local_peer;
 pub mod proc_tree;
 pub mod runlog;
+pub mod sandbox;
 pub mod secret_filter;
+pub mod credential_scan;
 pub mod session_index;
 pub mod session_profile;
 pub mod skill_learner;
@@ -44,6 +56,7 @@ pub mod skills;
 pub mod tasks;
 pub mod timestamp;
 pub mod usage;
+pub mod venue_turns;
 pub mod vault;
 pub mod turn_tracker;
 pub mod whatsapp_queue;

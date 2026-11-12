@@ -1,9 +1,13 @@
 pub mod agents;
+pub mod approvals;
+pub mod operator_gate;
+pub mod broker;
 pub mod chat;
 pub mod dashboard;
 pub mod diary;
 pub mod documents;
 pub mod work;
+pub mod needs_you;
 pub mod news;
 pub mod reminders;
 pub mod skills;

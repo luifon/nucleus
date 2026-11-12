@@ -31,7 +31,11 @@ uuid = { workspace = true }
 bollard = { workspace = true }
 reqwest = { workspace = true }
 ts-rs = { workspace = true }
+async-trait = { workspace = true }
+zeroize = "1"
+libc = "0.2"
 
 [dev-dependencies]
+nucleus-core = { workspace = true, features = ["test-soft"] }
 tempfile = "3"
-async-trait = { workspace = true }
+base64 = "0.22"

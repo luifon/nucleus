@@ -1,7 +1,11 @@
 # ADR-042 — Agent profiles, per-repo engineers, automatic edits and the agent track record
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12, not installed (the engineers'
+`SessionStart` hook is installed by the operator). Open: the reviewer's
+isolation (footnote 1) and the parts listed under "Not done" in
+[ADR-042-implementation-notes.md](ADR-042-implementation-notes.md), which
+also records the decisions of the review rounds.
 
 **Relates to:**
 - [[ADR-016]] — the agent registry. `agents.toml` stays the committed list
@@ -129,8 +133,8 @@ Each engineer has a per-repository output setting with three values:
 | Value | What Nucleus writes into the repository |
 |---|---|
 | `off` | nothing |
-| `draft-pr` | CLAUDE.md changes, proposed as a draft pull request |
-| `local` | a `CLAUDE.local.md` file in the checkout, never committed |
+| `draft-pr` | CLAUDE.md, rules, skills and hooks, proposed as a draft pull request after the operator approves the exact change |
+| `local` | a `CLAUDE.local.md` file and skills in the checkout, never committed |
 
 - `draft-pr` is for the operator's own repositories. The draft pull
   request is opened by Nucleus code, as every ADR-036 network step is; no
@@ -153,6 +157,48 @@ Each engineer has a per-repository output setting with three values:
   - only facts about the whole repository → CLAUDE.md, which has a size
     limit of its own.
 
+  Code routes by the knowledge file's own structure, never by guessing
+  what a sentence is: a section whose heading is `Paths: <glob>, …` becomes
+  `.claude/rules/nucleus-<slug>.md` with `paths` frontmatter; a section
+  whose heading is `Procedure: <what it does>` becomes the skill
+  `.claude/skills/nucleus-<slug>/SKILL.md` (the heading is its quoted
+  `description`; it must have `When to invoke`, `Steps` and `Failure
+  modes` sub-sections, Rule 11, or the output is blocked); a section whose
+  heading is `Hook: <template>` enables one of a fixed set of code-owned
+  hook templates with values code checks (today `check-before-commit` with
+  a `command:` line that must be one of a closed list of exact forms that
+  run only the repository's own code, such as `cargo test`, `npm run
+  <script>` or `make <target>`; the script is committed executable and
+  named after the engineer); every other section goes into one managed block of
+  CLAUDE.md (between `nucleus-engineer:begin` and `:end` markers; the rest
+  of the file is kept), at most `[agents] claude_md_max_chars`. A model
+  never writes shell text into a hook. Tests and lints are not generated.
+  Under `local` the general and path sections go into one managed block of
+  `CLAUDE.local.md` and procedures become excluded skills in the checkout;
+  hooks are never written locally (a hook runs commands, so it reaches a
+  checkout only through a reviewed pull request).
+- Only accepted knowledge is written (its trusted hash), with the profiles
+  built from the registry bytes whose recorded hash was checked. Nothing
+  reaches a repository without the operator: every `draft-pr` publication
+  is an ADR-040 approval request that shows the repository and its
+  visibility, the branch, the
+  base commit, the exact files and the whole diff (code-built; the
+  knowledge text appears only inside the diff, in a data fence). It can be
+  allowed only on the dashboard's approvals page or in the terminal, where
+  all of that is shown; WhatsApp gets a notice naming the repository and
+  its visibility, and an "allow" there is refused with the dashboard link.
+  The operator approves that exact change once; knowledge an automatic edit
+  wrote (§6) is never published on its own, and a public repository needs
+  the approval every time. Knowledge has its sources recorded at accept;
+  content recorded for another repository is never published. The change
+  is one commit on `nucleus/engineer-<name>`, built from the mirror without
+  a working tree, scanned by the secret guard, pushed leased on the commit
+  Nucleus pushed last (a branch Nucleus did not push blocks), and opened as
+  a draft pull request, or pushed to the open one. The work tick checks the
+  output at most once per `[agents] output_check_secs` (at once after a
+  grant); `nucleus engineers publish` runs it now and asks again after an
+  expired or denied request.
+
 #### 3.5 Work log
 
 The work log is written by code only, never by the agent. Each entry
@@ -169,7 +215,12 @@ from ADR-036's in-review poll) and the pull request's review comments.
   in Nucleus bot sessions, so the hook skips bot sessions where the
   engineer does not apply.
 - From WhatsApp, as read-only questions ("ask the engineer of X"): the
-  answer comes from a read-only session loaded with that engineer.
+  answer comes from a read-only session loaded with that engineer. The DM
+  session runs `nucleus engineers ask <name|owner/repo>`, which starts an
+  ADR-033 task: a `read-only` worker in the registry's checkout (an empty
+  folder when there is none) with the engineer's label and accepted
+  knowledge. The answer is the task's result and reaches the DM through
+  the outbound queue like every task result.
 
 #### 3.7 Knowledge file
 
@@ -200,7 +251,18 @@ An engineer learns from two sources:
 2. The operator's own sessions in that repository. The skill-gap learner
    (ADR-017, ADR-038) reads the transcripts of every repository that has an
    engineer, in addition to this workspace's transcripts, and files
-   knowledge suggestions for that engineer.
+   knowledge suggestions for that engineer. A transcript belongs to an
+   engineer when the working directory it records resolves to that
+   engineer's repository (§3.2); sessions Nucleus started are skipped. The
+   review sees the operator's typed turns, the assistant's text and tool
+   names, never tool results; a change is filed only when every operator
+   quote it rests on is found in his typed turns and the change repeats
+   the quoted sentence's words, negations and order. Code cannot check
+   that the operator meant the change, so these suggestions are marked
+   "support not checked", show each claim next to its quotes, and always
+   wait for the operator (never automatic mode, §6). The same review records
+   the operator's corrections of the agent (§8). Area agents learn the same
+   way from the operator's sessions in the area's folder.
 
 ### 4. Knowledge suggestions
 
@@ -227,7 +289,11 @@ The first area agent covers one area of the operator's life that he chose;
 it is separate from the engineer of any repository that serves the same
 area. Two more areas follow once the format has been tested on the first
 one. An area profile has the same parts as an engineer profile (knowledge
-file, work log, skills, permission profile).
+file, work log, skills, permission profile), and a folder (`workdir`).
+`nucleus areas run <name>` starts an area agent's session: an ADR-033 task
+with the area's permission (`read-only` or `code`), in its folder, with its
+label and accepted knowledge; from the WhatsApp DM the result goes back to
+the DM.
 
 ### 6. Automatic edits (skills and agent knowledge)
 
@@ -279,12 +345,18 @@ later.
 - It is written by code from facts: the stores and logs of each
   subsystem. It is never written from the agent's own report.
 - **Engineers:** items handled, merged and not merged, test results,
-  refinement rounds, reverted pull requests, knowledge suggestions
-  accepted, rejected and reverted.
+  refinement rounds, reverted pull requests (a merged pull request whose
+  `Reverts owner/repo#N` line or `revert-N-…` head branch names the item's
+  merged pull request, looked up by the review poll for 30 days after the
+  merge), knowledge suggestions accepted, rejected and reverted, the
+  operator's corrections.
 - **Area agents:** tasks finished and failed, approvals denied (ADR-040),
-  the operator's corrections (detected by the skill-gap learner), work-log
+  the operator's corrections (detected by the skill-gap learner: verified
+  quotes of his typed turns in his sessions in the area's folder), work-log
   entries.
-- **Venue agents:** turns, failed turns, ⚠️ notes.
+- **Venue agents:** turns, failed turns, ⚠️ notes (WhatsApp from its turn
+  engine; Discord and the dashboard chat from a `venue_turns` row their code
+  writes per turn).
 - **All agents:** usage count, estimated cost (ADR-034), last use.
 - **Monthly review.** Once a month a review recommends, for each agent,
   keep, split, merge or retire, with the numbers. The recommendations go
@@ -345,24 +417,29 @@ later.
 
 ## Open questions / footnotes
 
-1. **Reviewer setup.** The setup of the second reviewer (how Codex and the
-   fallback Claude session are started, what they can read, which tools
-   they have) is to be hardened later. The first version records the
-   decision to use a second review; it does not claim the reviewer is
-   isolated.
-2. The diff-size limit of §6.3 and the size limit of CLAUDE.md under
-   `draft-pr` (§3.4) have no number yet; both go in `nucleus.toml`.
-3. The file name and format of the private registry under `.nucleus/` are
-   not decided.
-4. How the engineer reaches a pipeline step's session is not decided: as
-   text in the brief outside the data fence (it would count against
-   `tasks::MAX_BRIEF_CHARS`) or as an appended system prompt.
-5. Which bot sessions the machine-wide `SessionStart` hook skips is decided
-   when the hook is built and tested in a bot session.
-6. Where the daily digest of automatic edits is delivered (a line in the
-   ADR-046 daily message, or its own message) is not decided.
-7. When the base commit tracks a `CLAUDE.local.md`, whether the import
-   keeps the base version or refuses the import is not decided.
+1. **Reviewer setup.** Open. Codex runs `codex exec` with its read-only
+   sandbox, in an empty folder, `--ephemeral` and `--ignore-rules`; it still
+   reads the operator's Codex configuration and login. The decision is to
+   use a second review; it does not claim the reviewer is isolated.
+2. Decided: the diff-size limit of §6.3 and the size limit of CLAUDE.md
+   under `draft-pr` (§3.4) are in `nucleus.toml`: `[agents]
+   auto_max_diff_chars = 2000` and `claude_md_max_chars = 8000` (the
+   managed block Nucleus writes, not the operator's own text around it).
+3. Decided: the private registry is `.nucleus/agents/registry.toml`
+   (`[[engineer]]` and `[[area]]` tables); each profile's files are in
+   `.nucleus/agents/<name>/`, and retired profiles move to
+   `.nucleus/agents/.archive/`.
+4. Decided: the engineer reaches a pipeline step as text appended to the
+   worker's system prompt (`tasks.agent_context`), inside a data fence, so
+   it does not count against `tasks::MAX_BRIEF_CHARS`.
+5. Decided: the `SessionStart` hook skips every session that has
+   `NUCLEUS_SESSION` set; every Nucleus spawn sets it.
+6. Decided: the daily digest of automatic edits is delivered through
+   ADR-046: each automatic edit of the last 24 hours is an `automatic edit`
+   item of the "what needs you" view and its daily message.
+   `nucleus agents auto digest` prints it on the terminal.
+7. Decided: a `CLAUDE.local.md` that the base commit tracks keeps its base
+   version; the item's commit neither changes nor deletes it.
 8. The first area and the two later areas are named in the private
    registry, not here.
 

@@ -75,6 +75,11 @@ pub struct Ctx {
     /// `NUCLEUS_PUBLIC_URL`: the dashboard's public address, for the item
     /// link in every WhatsApp notice. `None`: notices carry no link.
     pub public_url: Option<String>,
+    /// `[approvals]` (ADR-040): open approval requests join the list of
+    /// pending decisions the operator's DM messages are read with.
+    pub approvals: crate::config::ApprovalsConfig,
+    /// `[agents]` (ADR-042): the limits of the engineers' repository output.
+    pub agents: crate::config::AgentsConfig,
 }
 
 impl Ctx {
@@ -108,6 +113,8 @@ impl Ctx {
             viewer: tokio::sync::OnceCell::new(),
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
+            approvals: settings.approvals.clone(),
+            agents: settings.agents.clone(),
         })
     }
 }
@@ -184,6 +191,25 @@ pub struct TickReport {
     pub skipped_locked: usize,
 }
 
+/// The part of a tick that reads the operator's DM messages and publishes
+/// the DM session's decision block, for when the issue pipeline is off but
+/// approvals are on (ADR-040: approval answers use the same path).
+pub async fn tick_inbound(ctx: &Ctx) -> Result<TickReport> {
+    let mut r = TickReport::default();
+    if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
+        if let Err(e) = ingest_whatsapp(ctx).await {
+            r.errors.push(format!("reading WhatsApp replies: {e:#}"));
+        }
+        if let Err(e) = report_interrupted(ctx).await {
+            r.errors.push(format!("reporting interrupted DM messages: {e:#}"));
+        }
+    }
+    if let Err(e) = publish_chat_block(ctx).await {
+        r.errors.push(format!("publishing the DM session's decision list: {e:#}"));
+    }
+    Ok(r)
+}
+
 /// One pass: poll due sources, read operator replies, advance every open
 /// item, deliver thread messages, clean up closed items.
 pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
@@ -196,6 +222,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = admit_events(ctx, &mut r).await {
             r.errors.push(format!("admitting events: {e:#}"));
         }
+        if let Err(e) = poll_reverts(ctx, &mut r).await {
+            r.errors.push(format!("looking for reverted pull requests: {e:#}"));
+        }
+        engineer_outputs(ctx, force_poll, &mut r).await;
     }
     if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
         if let Err(e) = ingest_whatsapp(ctx).await {
@@ -210,6 +240,8 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     // A PR closed without a merge is read again for a while (reopened or
     // merged later).
     ids.extend(store::not_merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
+    // A merged item whose work-log entry failed is tried again.
+    ids.extend(store::work_log_pending_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
@@ -229,6 +261,9 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             }
         }
         let item = store::item(&ctx.db, id).await?;
+        if let Err(e) = record_work_log(ctx, &item).await {
+            r.errors.push(format!("#{id} work log: {e:#}"));
+        }
         if let Err(e) = flush_whatsapp(ctx, &item).await {
             r.errors.push(format!("#{id} WhatsApp delivery: {e:#}"));
         }
@@ -655,6 +690,8 @@ pub enum Outcome {
     Unclear { answer: String },
     /// The operator answered no to a confirmation question.
     Declined { answer: String },
+    /// An approval request (ADR-040) was allowed or denied.
+    Approval { request: i64, allow: bool, answer: String },
     /// The decision was refused (the item does not allow it now, or the
     /// operator action refused it), with the reason and the option list.
     Refused { answer: String },
@@ -705,7 +742,7 @@ pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -
     let origin = Origin::Dashboard { item: n };
     let scope = origin.scope();
     let waiting = pending_for(ctx, &item).is_some_and(|p| p.waiting);
-    let question = store::open_confirmation(&ctx.db, &scope, "", &arrived_at).await?.is_some();
+    let question = store::open_confirmation(&ctx.db, &scope, "", &arrived_at, epoch(ctx)?).await?.is_some();
     let canvas = kind == ReplyKind::Canvas || decide::is_canvas_discussion(text);
     if canvas || !(waiting || question) {
         let r = reply(ctx, n, text, "dashboard").await?;
@@ -746,19 +783,26 @@ pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Re
     let now = crate::timestamp::now();
     let origin = Origin::Dashboard { item: n };
     let msg_ref = dashboard_ref(n)?;
-    let open = store::open_confirmation(&ctx.db, &origin.scope(), &msg_ref, &now).await?.filter(|c| c.id == question);
+    let open = store::open_confirmation(&ctx.db, &origin.scope(), &msg_ref, &now, epoch(ctx)?).await?.filter(|c| c.id == question);
     let Some(c) = open else {
         return refuse(format!("The question about item #{n} is no longer open (answered, replaced or expired); nothing was done."));
     };
     store::inbound_receive(&ctx.db, &msg_ref, 0, &origin.scope()).await?;
     let pending = pending_list(ctx, &origin).await?;
-    let outcome = settle(ctx, &origin, &pending, c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
+    let outcome = settle(ctx, &origin, &pending, &[], c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
     Ok(DashboardOutcome { item: store::item(&ctx.db, n).await?, outcome })
 }
 
 /// The open confirmation question of item `n`'s dashboard page, if any.
-pub async fn dashboard_question(db: &SqlitePool, n: i64) -> Result<Option<store::Confirmation>> {
-    store::open_confirmation(db, &decide::dashboard_scope(n), "", &crate::timestamp::now()).await
+pub async fn dashboard_question(db: &SqlitePool, ws: &std::path::Path, n: i64) -> Result<Option<store::Confirmation>> {
+    let epoch = crate::authz_epoch::current(ws)?;
+    store::open_confirmation(db, &decide::dashboard_scope(n), "", &crate::timestamp::now(), epoch).await
+}
+
+/// The current authorization epoch (ADR-043 §4). An unreadable epoch file
+/// is an error, so no confirmation is treated as open (fail closed).
+fn epoch(ctx: &Ctx) -> Result<u64> {
+    crate::authz_epoch::current(&ctx.ws)
 }
 
 /// The [`store::inbound_receive`] key of one dashboard message or answer.
@@ -911,7 +955,7 @@ async fn report_interrupted(ctx: &Ctx) -> Result<()> {
 
 /// The confirmation question open in the DM, if any.
 async fn open_dm_question(ctx: &Ctx) -> Result<Option<i64>> {
-    Ok(store::open_confirmation(&ctx.db, "dm", "", &crate::timestamp::now()).await?.map(|c| c.id))
+    Ok(store::open_confirmation(&ctx.db, "dm", "", &crate::timestamp::now(), epoch(ctx)?).await?.map(|c| c.id))
 }
 
 /// Interpret one stored row once, on the chat session's request.
@@ -1024,6 +1068,11 @@ async fn handle_message(
         return Ok(Handled::Earlier); // applied or refused before
     }
     let t = &ctx.cfg.texts;
+    // A restore started a new authorization epoch (ADR-043 §4): questions
+    // asked before it are asked again.
+    if let Some(ep) = crate::approvals::epoch::existing(&ctx.ws) {
+        store::close_confirmations_before(&ctx.db, &ep.started_at).await?;
+    }
     if let Some(n) = origin.item() {
         let open = matches!(store::item(&ctx.db, n).await, Ok(it) if !it.stage().is_terminal());
         if !open {
@@ -1035,14 +1084,15 @@ async fn handle_message(
     }
     let now = crate::timestamp::now();
     let scope = origin.scope();
-    let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c| {
-        fill(&t.confirmation_expired, &[("n", &c.item_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())])
+    let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c| match c.approval_id {
+        Some(a) => fill(&ctx.approvals.texts.confirmation_expired, &[("n", &a.to_string())]),
+        None => fill(&t.confirmation_expired, &[("n", &c.item_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())]),
     });
     // A question counts for this message only when it was sent before the
     // message arrived; otherwise it is neither shown nor replaced. One whose
     // order cannot be confirmed (a missing WhatsApp timestamp) is shown, so
     // an answer to it is recognized and the question asked again.
-    let (open, unverified) = match store::open_confirmation(&ctx.db, &scope, msg_ref, &now).await? {
+    let (open, unverified) = match store::open_confirmation(&ctx.db, &scope, msg_ref, &now, epoch(ctx)?).await? {
         Some(c) => match question_seen(ctx, origin, &c, arrived).await? {
             Seen::Yes => (Some(c), false),
             Seen::Unverified => (Some(c), true),
@@ -1051,15 +1101,16 @@ async fn handle_message(
         None => (None, false),
     };
     let pending = pending_list(ctx, origin).await?;
+    let approvals = approval_pending(ctx, origin).await?;
     let not_a_decision = |why: &'static str| async move {
         store::inbound_finish(&ctx.db, msg_ref, "applied", Some(why)).await.map(|_| Handled::NotADecision)
     };
-    if pending.is_empty() && open.is_none() {
+    if pending.is_empty() && approvals.is_empty() && open.is_none() {
         // Nothing waits for a decision: no model is asked.
         if matches!(trigger, Trigger::ChatSession { .. }) {
             return not_a_decision("nothing waits for a decision; the chat session answers").await;
         }
-        let body = paragraphs(&[late.as_deref(), Some(&decide::options_text(t, &pending))]);
+        let body = paragraphs(&[late.as_deref(), Some(&options_all(ctx, &pending, &approvals))]);
         answer(ctx, origin, &body, msg_ref, false).await?;
         store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
         return Ok(Handled::Done(Outcome::Unclear { answer: body }));
@@ -1067,7 +1118,11 @@ async fn handle_message(
     let request = decide::Request {
         message: text.to_string(),
         origin: origin.describe(),
-        pending: pending.iter().map(decide::pending_line).collect(),
+        pending: pending
+            .iter()
+            .map(decide::pending_line)
+            .chain(approvals.iter().map(|a| decide::approval_line(&ctx.approvals.texts, a)))
+            .collect(),
         confirmation: open.as_ref().map(|c| c.question.clone()),
     };
     let reading = decide::parse_reading(&ctx.interpreter.interpret(&request).await?);
@@ -1078,7 +1133,9 @@ async fn handle_message(
             // Fail closed: not taken as an answer. The same question is
             // sent again and becomes the one the next answer is checked
             // against.
-            keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
+            if c.approval_id.is_none() {
+                keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
+            }
             answer(ctx, origin, &c.question, msg_ref, true).await?;
             store::reask_confirmation(&ctx.db, c.id, msg_ref).await?;
             return Ok(Handled::Done(Outcome::Asked { item: c.item_id, question: c.question.clone() }));
@@ -1092,7 +1149,7 @@ async fn handle_message(
     // answer, and the pipeline sends nothing.
     if let Trigger::ChatSession { asked } = trigger {
         let answer = matches!((&reading, &open), (Reading::Confirm, Some(_)) | (Reading::Decline, Some(_)));
-        let decision = matches!(reading, Reading::Decision { .. });
+        let decision = matches!(reading, Reading::Decision { .. } | Reading::Approval { .. });
         if let (Some(asked_by), false, true) = (asked, answer, decision) {
             // A decision after the question this run asked: not run, and not
             // left silently to the session; the operator reads it under the
@@ -1112,8 +1169,8 @@ async fn handle_message(
         }
     }
     let outcome = match (reading, open) {
-        (Reading::Confirm, Some(c)) => settle(ctx, origin, &pending, c, true, text, msg_ref, late).await,
-        (Reading::Decline, Some(c)) => settle(ctx, origin, &pending, c, false, text, msg_ref, late).await,
+        (Reading::Confirm, Some(c)) => settle(ctx, origin, &pending, &approvals, c, true, text, msg_ref, late).await,
+        (Reading::Decline, Some(c)) => settle(ctx, origin, &pending, &approvals, c, false, text, msg_ref, late).await,
         (reading, open) => {
             // Any other message ends an open question: a later "yes" does
             // not answer it.
@@ -1124,9 +1181,14 @@ async fn handle_message(
                 Reading::Decision { item, decision } => {
                     decided(ctx, origin, &pending, item, decision, typed, text, msg_ref).await
                 }
+                Reading::Approval { request, allow } => {
+                    approval_decided(ctx, origin, &pending, &approvals, request, allow, typed, text, msg_ref).await
+                }
                 Reading::Discussion { item } => discussed(ctx, origin, &pending, item, text, msg_ref).await,
-                Reading::Unclear { question } => unclear(ctx, origin, &pending, question, late, text, msg_ref).await,
-                Reading::Confirm | Reading::Decline => unclear(ctx, origin, &pending, None, late, text, msg_ref).await,
+                Reading::Unclear { question } => unclear(ctx, origin, &pending, &approvals, question, late, text, msg_ref).await,
+                Reading::Confirm | Reading::Decline => {
+                    unclear(ctx, origin, &pending, &approvals, None, late, text, msg_ref).await
+                }
             }
         }
     };
@@ -1141,12 +1203,28 @@ async fn settle(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
     c: store::Confirmation,
     yes: bool,
     text: &str,
     msg_ref: &str,
     late: Option<String>,
 ) -> Result<Outcome> {
+    if let Some(request) = c.approval_id {
+        // A question about an approval request (ADR-040).
+        if !yes {
+            let body = fill(&ctx.approvals.texts.declined, &[("n", &request.to_string())]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
+            return Ok(Outcome::Declined { answer: body });
+        }
+        if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
+            return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
+        }
+        let allow = c.decision == "allow";
+        let Some(hash) = c.action_hash.as_deref() else { bail!("confirmation {} has no action hash", c.id) };
+        return run_approval(ctx, origin, request, allow, hash, msg_ref).await;
+    }
     keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
     if !yes {
         let body = fill(&ctx.cfg.texts.declined, &[("n", &c.item_id.to_string())]);
@@ -1154,8 +1232,8 @@ async fn settle(
         store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
         return Ok(Outcome::Declined { answer: body });
     }
-    if !store::claim_confirmation(&ctx.db, c.id, msg_ref).await? {
-        return unclear(ctx, origin, pending, None, late, text, msg_ref).await;
+    if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
+        return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
     }
     let Some(decision) = Decision::parse(&c.decision) else { bail!("confirmation {} has an unknown decision", c.id) };
     run_decision(ctx, origin, c.item_id, decision, c.plan_version, c.hold_hash.as_deref(), msg_ref).await
@@ -1168,13 +1246,20 @@ async fn settle(
 /// lines.
 pub async fn chat_block(ctx: &Ctx) -> Result<String> {
     let pending = pending_decisions(ctx).await?;
-    if pending.is_empty() {
-        return Ok(String::new());
-    }
+    let approvals = approval_pending(ctx, &Origin::Dm { item: None }).await?;
     let t = &ctx.cfg.texts;
-    let mut out = vec![t.chat_block_header.clone()];
-    out.extend(pending.iter().map(|p| format!("- {}", decide::pending_line(p))));
-    out.push(fill(&t.chat_block_instruction, &[("handled", WORK_HANDLED)]));
+    let mut out = Vec::new();
+    if !pending.is_empty() {
+        out.push(t.chat_block_header.clone());
+        out.extend(pending.iter().map(|p| format!("- {}", decide::pending_line(p))));
+        out.push(fill(&t.chat_block_instruction, &[("handled", WORK_HANDLED)]));
+    }
+    if !approvals.is_empty() {
+        let a = &ctx.approvals.texts;
+        out.push(a.chat_block_header.clone());
+        out.extend(approvals.iter().map(|p| format!("- {}", decide::approval_line(a, p))));
+        out.push(fill(&a.chat_block_instruction, &[("handled", WORK_HANDLED)]));
+    }
     Ok(out.join("\n"))
 }
 
@@ -1361,13 +1446,16 @@ async fn decided(
         &ctx.db,
         &store::NewConfirmation {
             scope: &origin.scope(),
-            item_id: item,
+            item_id: Some(item),
+            approval_id: None,
+            action_hash: None,
             decision: decision.as_str(),
             plan_version: p.plan_version,
             hold_hash: p.hold_hash.as_deref(),
             question: &question,
             asked_by: msg_ref,
             expires_at: &expires,
+            epoch: epoch(ctx)?,
         },
     )
     .await?;
@@ -1470,10 +1558,12 @@ async fn discussed(
 /// The interpreter did not understand the message: its question (one plain
 /// line that passed the secret guard) or the fixed `unclear` text, then
 /// what each item waits for and what each option does.
+#[allow(clippy::too_many_arguments)]
 async fn unclear(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
     question: Option<String>,
     late: Option<String>,
     text: &str,
@@ -1488,13 +1578,190 @@ async fn unclear(
         }
     }
     let head = asked.unwrap_or_else(|| t.unclear.clone());
-    let body = paragraphs(&[late.as_deref(), Some(&head), Some(&decide::options_text(t, pending))]);
+    let body = paragraphs(&[late.as_deref(), Some(&head), Some(&options_all(ctx, pending, approvals))]);
     if let Some(n) = origin.item() {
         keep_message(ctx, origin, n, text, msg_ref).await?;
     }
     answer(ctx, origin, &body, msg_ref, true).await?;
     store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
     Ok(Outcome::Unclear { answer: body })
+}
+
+// ── approval requests (ADR-040) ──────────────────────────────────────────
+
+/// The open approval requests a DM message is read with: only for the
+/// operator's DM, only while approvals are on. Code-built lines only.
+async fn approval_pending(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::ApprovalPending>> {
+    if !ctx.approvals.enabled || !matches!(origin, Origin::Dm { .. }) {
+        return Ok(Vec::new());
+    }
+    if !ctx.ws.join(crate::approvals::APPROVALS_DB_PATH).exists() {
+        return Ok(Vec::new());
+    }
+    let ep = crate::approvals::epoch::current(&ctx.ws)?;
+    let pool = crate::approvals::store::open(&ctx.ws).await?;
+    crate::approvals::store::close_due(&pool, &ep.token).await?;
+    let rows = crate::approvals::store::open_requests(&pool, &ep.token).await?;
+    pool.close().await;
+    Ok(rows
+        .into_iter()
+        .map(|r| decide::ApprovalPending {
+            request: r.id,
+            dashboard_only: crate::approvals::identity::allow_needs_dashboard(&r.tool),
+            agent: r.agent,
+            what: r.what,
+            action_hash: r.action_hash,
+        })
+        .collect())
+}
+
+/// The option list for the items and the open approval requests.
+fn options_all(ctx: &Ctx, pending: &[decide::Pending], approvals: &[decide::ApprovalPending]) -> String {
+    let t = &ctx.cfg.texts;
+    if approvals.is_empty() {
+        return decide::options_text(t, pending);
+    }
+    let mut parts = Vec::new();
+    if !pending.is_empty() {
+        parts.push(decide::options_text(t, pending));
+    }
+    let mut lines = vec![ctx.approvals.texts.options_header.clone()];
+    lines.extend(decide::approval_options(&ctx.approvals.texts, approvals));
+    if pending.is_empty() {
+        lines.push(t.options_footer.clone());
+    }
+    parts.push(lines.join("\n"));
+    parts.join("\n\n")
+}
+
+/// The interpreter read an answer to approval request `request`. It runs
+/// only for a request of the list, bound to the hash the list showed.
+/// ADR-036's confirmation rules apply: an answer from a voice note or a
+/// forwarded message, and a request the operator did not name while
+/// several wait, are confirmed first.
+#[allow(clippy::too_many_arguments)]
+async fn approval_decided(
+    ctx: &Ctx,
+    origin: &Origin,
+    pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
+    request: i64,
+    allow: bool,
+    typed: bool,
+    text: &str,
+    msg_ref: &str,
+) -> Result<Outcome> {
+    let a_texts = &ctx.approvals.texts;
+    let Some(a) = approvals.iter().find(|a| a.request == request) else {
+        let refused = fill(&a_texts.not_open, &[("n", &request.to_string())]);
+        let body = paragraphs(&[Some(&refused), Some(&options_all(ctx, pending, approvals))]);
+        answer(ctx, origin, &body, msg_ref, true).await?;
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} is not open"))).await?;
+        return Ok(Outcome::Refused { answer: body });
+    };
+    // A publication is allowed only where its diff is shown (review N2):
+    // a WhatsApp "allow" is refused with the dashboard link, before any
+    // confirmation question.
+    if allow && a.dashboard_only {
+        let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+        let body = fill(&a_texts.dashboard_only, &[("n", &request.to_string()), ("link", &link)]);
+        answer(ctx, origin, &body, msg_ref, false).await?;
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} can be allowed only on the dashboard"))).await?;
+        return Ok(Outcome::Refused { answer: body });
+    }
+    // Named only when the number cannot also be an item's (review M4); and
+    // "several wait" counts the items and the requests together, so a bare
+    // "approve" meant for a plan is never run as an approval unconfirmed.
+    let confirm = approval_needs_confirmation(text, request, typed, pending, approvals);
+    if !confirm {
+        return run_approval(ctx, origin, request, allow, &a.action_hash, msg_ref).await;
+    }
+    let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+    let template = if allow { &a_texts.confirm_allow } else { &a_texts.confirm_deny };
+    let question = crate::work::one_line(&crate::work::fill_once(
+        template,
+        &[("n", &request.to_string()), ("agent", &a.agent), ("what", &a.what), ("link", &link)],
+    ));
+    answer(ctx, origin, &question, msg_ref, true).await?;
+    let expires =
+        (chrono::Utc::now() + chrono::Duration::minutes(CONFIRMATION_MINUTES)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    store::ask_confirmation(
+        &ctx.db,
+        &store::NewConfirmation {
+            scope: &origin.scope(),
+            item_id: None,
+            approval_id: Some(request),
+            action_hash: Some(&a.action_hash),
+            decision: if allow { "allow" } else { "deny" },
+            plan_version: None,
+            hold_hash: None,
+            question: &question,
+            asked_by: msg_ref,
+            expires_at: &expires,
+            epoch: epoch(ctx)?,
+        },
+    )
+    .await?;
+    Ok(Outcome::Asked { item: 0, question })
+}
+
+/// ADR-036's confirmation rule for an approval answer read by the
+/// interpreter: a voice note or a forward, a request that was not named
+/// unambiguously while anything else waits, and a number that is also an
+/// item's are confirmed first.
+pub(crate) fn approval_needs_confirmation(
+    text: &str,
+    request: i64,
+    typed: bool,
+    pending: &[decide::Pending],
+    approvals: &[decide::ApprovalPending],
+) -> bool {
+    let clash = pending.iter().any(|p| p.item == request);
+    let named = decide::names_number(text, request) && !clash;
+    let waiting = pending.len() + approvals.len();
+    !typed || clash || (!named && waiting > 1)
+}
+
+/// Apply the operator's answer to approval request `request`, bound to
+/// `hash`, then type it into the waiting session.
+async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, hash: &str, msg_ref: &str) -> Result<Outcome> {
+    use crate::approvals::store as ast;
+    let ep = crate::approvals::epoch::current(&ctx.ws)?;
+    let pool = ast::open(&ctx.ws).await?;
+    let d = ast::Decision { allow, expected_hash: Some(hash), via: origin.via(), cause: msg_ref, notify: true, chat_session: None };
+    let result = ast::decide(&pool, &ep.token, &ctx.approvals, request, &d).await?;
+    let n = request.to_string();
+    let t = &ctx.approvals.texts;
+    let outcome = match result {
+        Ok(r) => {
+            let body = if allow {
+                fill(&t.allowed, &[("n", &n), ("minutes", &ctx.approvals.grant_minutes.to_string())])
+            } else {
+                fill(&t.denied, &[("n", &n)])
+            };
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
+            if let Err(e) = crate::approvals::route::deliver(&ctx.ws, &pool, &ctx.approvals, &r).await {
+                tracing::warn!(request, err = %format!("{e:#}"), "approvals: typing the decision now failed; the tick retries");
+            }
+            Outcome::Approval { request, allow, answer: body }
+        }
+        Err(ast::NotDecided::DashboardOnly) => {
+            let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+            let body = fill(&t.dashboard_only, &[("n", &n), ("link", &link)]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&ast::NotDecided::DashboardOnly.to_string())).await?;
+            Outcome::Refused { answer: body }
+        }
+        Err(why) => {
+            let body = fill(&t.not_open, &[("n", &n)]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&why.to_string())).await?;
+            Outcome::Refused { answer: body }
+        }
+    };
+    pool.close().await;
+    Ok(outcome)
 }
 
 // ── operator actions ─────────────────────────────────────────────────────
@@ -2202,6 +2469,7 @@ async fn start_task(
     if ev.source == "github" {
         links.push(("issue".to_string(), ev.external_id.clone()));
     }
+    let agent = engineer_agent(ctx, item).await?;
     let task = tasks::create(
         &ctx.tasks_db,
         NewTask {
@@ -2225,6 +2493,11 @@ async fn start_task(
             links,
             workdir: Some(workdir.to_path_buf()),
             profile,
+            agent,
+            // The item's clone lives on this machine, so its tasks run here
+            // until clones move to the nodes (ADR-047 stage 2 notes).
+            host_pin: None,
+            requirements: Default::default(),
         },
         &Scope::Operator,
     )
@@ -2237,6 +2510,115 @@ async fn start_task(
     ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
     tracing::info!(item = item.id, task = task.short_id(), kind, "work: stage task started");
     Ok(task.id)
+}
+
+// ── engineers (ADR-042) ───────────────────────────────────────────────────
+
+/// Every agent profile, with this pipeline's repositories as engineers.
+/// `agents.toml` is read when the workspace has one.
+fn agent_profiles(ctx: &Ctx) -> Result<Vec<crate::agents::profiles::Profile>> {
+    let path = ctx.ws.join("agents.toml");
+    let registry =
+        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
+    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
+    crate::agents::profiles::load(&ctx.ws, &registry, &repos)
+}
+
+/// [`agent_profiles`] from the private registry bytes whose hash was
+/// checked (review M1): what decides where an engineer writes.
+pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Result<Vec<crate::agents::profiles::Profile>> {
+    let path = ctx.ws.join("agents.toml");
+    let registry =
+        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
+    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
+    crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
+}
+
+/// The engineer of the item's repository, from the registry bytes whose
+/// hash was checked (review L5), like every other path the registry
+/// decides.
+async fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let profiles = trusted_agent_profiles(ctx, &pool).await;
+    pool.close().await;
+    let profiles = profiles.context("loading the agent profiles (ADR-042)")?;
+    Ok(crate::agents::profiles::engineer_for_repo(&profiles, &item.repo).cloned())
+}
+
+/// The agent a stage task runs as: the engineer of the item's repository,
+/// with its knowledge appended to the worker's system prompt (ADR-042
+/// §3.6), inside a data fence. Every pipeline repository has an engineer
+/// (a retired one's repository runs without). An error (a broken private
+/// registry, a knowledge file changed outside Nucleus, a directory of
+/// another repository) fails the step: knowledge that code cannot vouch
+/// for never reaches a worker.
+async fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
+    let Some(p) = item_engineer(ctx, item).await? else { return Ok(None) };
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let k = crate::agents::trust::trusted_knowledge(&ctx.ws, Some(&pool), &p).await;
+    pool.close().await;
+    let k = k?;
+    let context = crate::agents::profiles::knowledge_context(&p, &k.text, k.recorded_by.as_deref()).unwrap_or_default();
+    Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
+}
+
+/// Append the item's result to its engineer's work log once (ADR-042
+/// §3.5): item, plan version, result, and the review comments of
+/// collaborators on its pull request. The entry is recorded in work.db's
+/// meta so it is written once per result, and retried on the next tick
+/// when it fails.
+async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
+    let result = match item.stage() {
+        Stage::Merged => "merged",
+        Stage::NotMerged => "not_merged",
+        _ => return Ok(()),
+    };
+    let key = format!("worklog:{}:{result}", item.id);
+    if store::meta(&ctx.db, &key).await?.is_some() {
+        return Ok(());
+    }
+    let Some(profile) = item_engineer(ctx, item).await? else {
+        store::set_meta(&ctx.db, &key, "no-engineer").await?;
+        return Ok(());
+    };
+    let mut comments = Vec::new();
+    if let Some(url) = &item.pr_url {
+        let number: u64 = pr_number(url).parse().with_context(|| format!("no pull request number in {url}"))?;
+        let viewer = ctx.viewer().await?.to_string();
+        let gate = ctx.cfg.repo(&item.repo).map(|r| github_adapter(ctx, r)).context("the item's repository is not configured")?;
+        for c in github::pr_comments(&*ctx.gh, &item.repo, number).await? {
+            // Nucleus's own comments are code-owned text; anyone who is not
+            // a collaborator never reaches a profile (ADR-042 §3.7).
+            if c.author.eq_ignore_ascii_case(&viewer) || !gate.is_collaborator(&c.author, true).await.unwrap_or(false) {
+                continue;
+            }
+            comments.push(crate::agents::worklog::ReviewComment {
+                author: c.author,
+                body: c.body,
+                kind: c.kind.to_string(),
+                url: c.url,
+                at: c.at,
+            });
+        }
+    }
+    let entry = crate::agents::worklog::WorkLogEntry {
+        key: crate::agents::worklog::WorkLogEntry::key_for(item.id, result),
+        at: crate::timestamp::now(),
+        item: item.id,
+        repo: item.repo.clone(),
+        plan_version: item.approved_version,
+        result: result.into(),
+        pr_url: item.pr_url.clone(),
+        tests: item.tests_status.clone(),
+        classification: item.classification.clone(),
+        review_comments: comments,
+    };
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let appended = crate::agents::worklog::append(&pool, &ctx.ws, &profile, entry).await;
+    pool.close().await;
+    appended?;
+    store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
+    Ok(())
 }
 
 fn worktree(item: &Item) -> Result<PathBuf> {
@@ -2368,13 +2750,8 @@ async fn step_refinement(ctx: &Ctx, item: &Item) -> Result<()> {
             let thread = store::messages(&ctx.db, item.id).await?;
             // New operator messages, or a Nucleus note that asks the agent to
             // shorten a refused plan.
-            let pending = thread
-                .iter()
-                .filter(|m| m.pending_agent == 1 && matches!(m.author.as_str(), "operator" | "nucleus"))
-                .map(|m| m.id)
-                .max();
-            let answered_before = thread.iter().any(|m| m.author == "agent");
-            if pending.is_none() && answered_before {
+            let pending = store::pending_agent_message(&thread);
+            if store::refinement_waits_for_operator(&thread) {
                 return Ok(()); // waiting for the operator
             }
             let ev = store::event(&ctx.db, item.event_id).await?;
@@ -2687,7 +3064,13 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
     let mut lease = item.pushed_sha.clone();
     match (&at_remote, &item.pushed_sha) {
         (Some(r), _) if *r == sha => {
-            store::update(&ctx.db, item.id, Stage::Pr, vec![("pushed_sha", sha.clone().into())]).await?;
+            let mut set = vec![("pushed_sha", sha.clone().into())];
+            // ADR-044: a push made before a crash, recognized now; its time
+            // is when it was recognized.
+            if item.pushed_sha.as_deref() != Some(sha.as_str()) {
+                set.push(("pushed_at", crate::timestamp::now().into()));
+            }
+            store::update(&ctx.db, item.id, Stage::Pr, set).await?;
             already_pushed = true;
         }
         (Some(r), None) => {
@@ -2749,9 +3132,16 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
             return Ok(());
         }
         git::push(&mirror, &remote, &sha, &branch, item.id, &remote_default, lease.as_deref()).await?;
-        store::update(&ctx.db, item.id, Stage::Pr, vec![("pushed_sha", sha.clone().into())]).await?;
+        store::update(
+            &ctx.db,
+            item.id,
+            Stage::Pr,
+            vec![("pushed_sha", sha.clone().into()), ("pushed_at", crate::timestamp::now().into())],
+        )
+        .await?;
     }
     let viewer = ctx.viewer().await?.to_string();
+    let mut opened_now = false;
     let url = match github::find_pr(&*ctx.gh, &item.repo, &branch, &viewer).await? {
         Some(u) => u,
         None => {
@@ -2759,11 +3149,19 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
             if !tools_unchanged(ctx, item, "the pull request").await? {
                 return Ok(());
             }
+            opened_now = true;
             github::create_draft_pr(&*ctx.gh, &item.repo, &branch, &base_ref, &title, &body).await?
         }
     };
-    if item.pr_url.as_deref() != Some(url.as_str())
-        && !store::update(&ctx.db, item.id, Stage::Pr, vec![("pr_url", Val::from(url.clone()))]).await?
+    // ADR-044: when the pipeline opened the pull request (a pull request
+    // found from an earlier attempt keeps the time that attempt recorded,
+    // or none when it crashed before recording it).
+    let mut pr_set = vec![("pr_url", Val::from(url.clone()))];
+    if opened_now {
+        pr_set.push(("pr_opened_at", crate::timestamp::now().into()));
+    }
+    if (opened_now || item.pr_url.as_deref() != Some(url.as_str()))
+        && !store::update(&ctx.db, item.id, Stage::Pr, pr_set).await?
     {
         return Ok(());
     }
@@ -2852,7 +3250,11 @@ async fn post_pr_link(ctx: &Ctx, item: &Item, ev: &Event, url: &str, first: &Rev
         Stage::Pr,
         StageEvent::Finished,
         "draft PR open; link posted on the issue",
-        vec![("comment_state", "posted".into()), ("comment_url", Val::Text(posted))],
+        vec![
+            ("comment_state", "posted".into()),
+            ("comment_url", Val::Text(posted)),
+            ("comment_posted_at", crate::timestamp::now().into()),
+        ],
     )
     .await?
     {
@@ -2934,6 +3336,100 @@ async fn step_in_review(ctx: &Ctx, item: &Item) -> Result<()> {
         note(ctx, item.id, &fill_vars(text, &vars), None).await?;
     }
     Ok(())
+}
+
+/// Merged items of the last [`NOT_MERGED_WATCH_DAYS`] days: once per poll
+/// interval each, look for a merged pull request that reverts the item's
+/// pull request ([`github::find_revert`]) and record it in the item's meta
+/// (`revert:<id>`, the reverting pull request's URL). The agents' track
+/// record counts these (ADR-042 §8). A failed read is retried later; it
+/// never changes the item.
+async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
+    let interval = ctx.cfg.github.poll_interval_secs.max(30) as i64;
+    let watched = store::merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?;
+    store::prune_revert_polls(&ctx.db, &watched).await?;
+    for id in watched {
+        let key = format!("revertpoll:{id}");
+        if let Some(t) = store::meta(&ctx.db, &key).await? {
+            if chrono::DateTime::parse_from_rfc3339(&t)
+                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < interval)
+            {
+                continue;
+            }
+        }
+        store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
+        let item = store::item(&ctx.db, id).await?;
+        let (Some(url), Some(branch)) = (item.pr_url.as_deref(), item.branch.as_deref()) else { continue };
+        let Ok(number) = pr_number(url).parse::<u64>() else { continue };
+        match github::find_revert(&*ctx.gh, &item.repo, number, branch).await {
+            Ok(Some(revert)) => {
+                store::set_meta(&ctx.db, &format!("revert:{id}"), &revert).await?;
+                tracing::info!(item = id, revert, "work: the merged pull request was reverted");
+                r.steps.push(format!("#{id}: reverted by {revert}"));
+            }
+            Ok(None) => {}
+            Err(e) => r.errors.push(format!("#{id} revert lookup: {e:#}")),
+        }
+    }
+    Ok(())
+}
+
+/// The engineers' repository output (ADR-042 §3.4), at most once per
+/// `[agents] output_check_secs` (every tick with `--force`): each engineer
+/// whose accepted knowledge changed gets its draft pull request or its
+/// `CLAUDE.local.md` ([`super::engineer_pr::run_all`]).
+async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
+    let key = "engineer-output:last";
+    // An approval the operator just granted is used before it expires.
+    let granted = match crate::skill_learner::open_read_only(&ctx.ws).await {
+        Ok(Some(pool)) => {
+            let g = super::engineer_pr::granted_waiting(&ctx.ws, &pool).await;
+            pool.close().await;
+            g
+        }
+        _ => false,
+    };
+    if !force && !granted {
+        if let Ok(Some(t)) = store::meta(&ctx.db, key).await {
+            if chrono::DateTime::parse_from_rfc3339(&t)
+                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < ctx.agents.output_check_secs as i64)
+            {
+                return;
+            }
+        }
+    }
+    let _ = store::set_meta(&ctx.db, key, &crate::timestamp::now()).await;
+    // A cheap look first: most workspaces have no engineer with output.
+    match agent_profiles(ctx) {
+        Ok(p) if !p.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) => {
+            return;
+        }
+        _ => {}
+    }
+    let pool = match crate::skill_learner::open(&ctx.ws).await {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            return;
+        }
+    };
+    // The profiles used are parsed from the registry bytes that were checked.
+    let profiles = match trusted_agent_profiles(ctx, &pool).await {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            pool.close().await;
+            return;
+        }
+    };
+    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None, false).await {
+        if line.contains(": failed (") || line.contains(": blocked (") {
+            r.errors.push(format!("engineer output {line}"));
+        } else if !line.ends_with(": unchanged") {
+            r.steps.push(format!("engineer output {line}"));
+        }
+    }
+    pool.close().await;
 }
 
 /// How long the review poll keeps reading a pull request closed without a

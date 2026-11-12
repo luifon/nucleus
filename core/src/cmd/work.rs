@@ -349,11 +349,27 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     };
     let result = match cli.cmd {
         Cmd::Tick { poll } => {
-            if !ctx.cfg.enabled {
+            // Approvals (ADR-040) ride on the same per-minute tick: expiries,
+            // WhatsApp notices, typed decision messages; and their WhatsApp
+            // answers come through the same inbound path as item decisions.
+            if ctx.approvals.enabled {
+                match crate::approvals::route::tick(&ctx.ws, &ctx.approvals, ctx.public_url.as_deref()).await {
+                    Ok(a) => {
+                        for e in &a.errors {
+                            eprintln!("approvals: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("approvals tick: {e:#}"),
+                }
+            }
+            let r = if ctx.cfg.enabled {
+                pipeline::tick(&ctx, poll).await?
+            } else if ctx.approvals.enabled {
+                pipeline::tick_inbound(&ctx).await?
+            } else {
                 println!("work is disabled ([work] enabled = false)");
                 return Ok(());
-            }
-            let r = pipeline::tick(&ctx, poll).await?;
+            };
             for p in &r.polled {
                 println!("polled {p}");
             }
@@ -450,7 +466,7 @@ mod tests {
     use super::*;
 
     fn caller(role: Role, hop: u8) -> Caller {
-        Caller { role, agent: None, session_id: None, inbound_hop: hop }
+        Caller { role, agent: None, session_id: None, inbound_hop: hop, in_session: false }
     }
 
     #[tokio::test]

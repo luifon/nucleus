@@ -1,0 +1,98 @@
+# ADR-047 final state — the MAC (a node): the sections of nucleus.toml that
+# differ from nucleus.toml.example on this machine.
+#
+# Build the Mac's nucleus.toml from nucleus.toml.example and replace each
+# table below with the one here. Machine names, tailnet addresses, device IDs
+# and keys identify your setup: they go in the untracked nucleus.toml, never
+# here; the values below are placeholders (100.64.0.10 is the Mac,
+# 100.64.0.20 the homelab).
+#
+# .env on this machine:   NUCLEUS_MACHINE_ROLE=node
+#                         NUCLEUS_NTFY_URL, NUCLEUS_NTFY_TOPIC, NUCLEUS_NTFY_TOKEN
+#                           (the node's alerts: the WhatsApp queue is on the homelab)
+#                         NUCLEUS_BACKUP_REPOSITORY=sftp:<homelab>:/<backup disk>/<mac repository>
+#                         NUCLEUS_BACKUP_HDD_UUID=<the HDD's filesystem UUID>
+#                         NUCLEUS_SYNCTHING_API_KEY=<from tools/syncthing/setup.sh>
+#
+# With NUCLEUS_MACHINE_ROLE=node, tools/launchd/install.sh installs only the
+# node's jobs (the node daemon, vault sync, backup, the update supervisor)
+# and removes the bots, the ticks and the dashboard (they run on the
+# homelab), and the Mac's Caddy no longer serves the dashboard.
+
+# ── the node daemon: Mac-only work for the control plane ─────────────────
+[nodes]
+enabled = true
+name = "mac"
+bind = "100.64.0.10:7787"
+# The operator works here: keep room for him.
+max_sessions = 2
+workdir_roots = ["~/Development"]
+toolchains = ["cargo", "rustc", "node", "npm", "python3", "git", "gh", "tmux", "claude"]
+repos = [{ name = "nucleus", path = "~/Development/nucleus" }]
+# Browser logins stay on the Mac until their collections are shared to the
+# homelab (ADR-045); tasks that need one declare login:browser.
+logins = ["gh", "browser"]
+# Reported only when the .app exists; a task declares app:Mail etc.
+mac_apps = ["Mail", "Calendar", "Hammerspoon"]
+# The macOS Tailscale app has no plain LocalAPI socket.
+identity = "cli"
+tailscale_bin = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+tmux_session = "nucleus-node"
+
+# Who may call this daemon: the control plane, by full MagicDNS name and tag,
+# and its public key (`nucleus node pubkey` on the homelab, as the signer
+# user).
+[[nodes.callers]]
+name = "homelab"
+tailscale_node = "homelab.example-tailnet.ts.net"
+tailscale_tag = "tag:nucleus-control"
+public_key = "<output of `nucleus node pubkey` on the homelab>"
+
+# ── vault sync: a peer of the primary ─────────────────────────────────────
+[vault_sync]
+enabled = true
+primary = false
+syncthing_url = "http://127.0.0.1:8384"
+folder_id = "nucleus-vault"
+reach_timeout_secs = 120
+sync_timeout_secs = 900
+
+[[vault_sync.peers]]
+name = "homelab"
+device_id = "HHHHHHH-GGGGGGG-FFFFFFF-EEEEEEE-DDDDDDD-CCCCCCC-BBBBBBB-AAAAAAA"
+primary = true
+
+# ── news: the notch widget reads the folder the homelab writes ───────────
+[news]
+widget_feed_dir = "~/nucleus-news-feed"
+
+# ── backup: what only the Mac holds ───────────────────────────────────────
+# The databases and the WhatsApp login moved to the homelab (its own backup
+# covers them). The Mac keeps the operator's sessions, browser logins and its
+# own configuration; restic writes them to the homelab over SFTP with the
+# password from the login Keychain, as before.
+[backup]
+snapshot_host = "nucleus-mac"
+paths = [
+  ".nucleus", ".env", "nucleus.toml",
+  ".claude/settings.local.json",
+  "docs/ROADMAP.md", "docs/TODO.md", "docs/PRIVATE.md",
+  "{claude_project}",
+  "~/.claude/settings.json", "~/.claude/CLAUDE.md", "~/.claude/skills",
+  "~/.claude/output-styles", "~/.claude/hooks", "~/.claude/statusline-command.sh",
+  "~/.nucleus/playwright-storage.json",
+  "~/.cloudflared",
+  "~/.config/commit-guard", "~/.config/git/hooks",
+  "~/Library/LaunchAgents/{launchd_prefix}.*.plist",
+]
+# No offsite_status here: only the control plane (the homelab) runs the
+# off-site copy and reports its status. A node refuses both (ADR-047).
+# A node cannot reach the WhatsApp queue (it moved to the homelab): the
+# backup's alerts go to the phone through ntfy (NUCLEUS_NTFY_* in .env).
+alert_channels = ["ntfy"]
+
+[generations]
+service_check = ["tools/launchd/check.sh", "--since", "{since}"]
+restart_services = true
+# Update window alerts: through ntfy, as the backup's (see [backup]).
+alert_channels = ["ntfy"]

@@ -91,17 +91,23 @@ backfill_max_new_per_night = 5  # stop the backfill for the night above this man
 candidate_min_days = 2
 candidate_expire_days = 14
 promotions_per_night = 5     # promotion reviews per run
-# After a nightly run that filed or revised suggestions (any pass), one WhatsApp message to
-# the operator's DM with the count and the dashboard link (NUCLEUS_PUBLIC_URL +
-# /skills; no link when unset). Never carries suggestion text.
-notify = true
+# Pending suggestions are reported in the daily "what needs you" message
+# ([needs_you], ADR-046); the nightly notice (notify, [skill_learner.texts]) was removed.
 
-# {count} = new pending suggestions, {link} = the dashboard page (empty when
-# NUCLEUS_PUBLIC_URL is unset). Keep {link} bare: WhatsApp breaks a URL inside
-# `*` bold markers.
-[skill_learner.texts]
-notice_one = "🧩 1 new skill suggestion to review on the dashboard. {link}"
-notice_many = "🧩 {count} new skill suggestions to review on the dashboard. {link}"
+[needs_you]
+# ADR-046: one WhatsApp message to the operator's DM listing what waits on him
+# (work items, approvals, logins, suggestions, reviews, failed reminder fires),
+# sent only on a day whose list is not empty. Code-owned lines only; split at
+# 1 500 characters. The dashboard page /needs-you shows the same list.
+daily = true
+time = "09:00"   # local time in NUCLEUS_TZ; a later tick the same day still sends it
+days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+# {count} = number of items, {source} = a source that could not be read.
+[needs_you.texts]
+header = "📋 What needs you ({count}):"
+continued = "📋 What needs you (continued):"
+unreadable = "⚠️ Could not read {source}; check the dashboard."
 
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.
@@ -238,7 +244,15 @@ snapshot_host = "nucleus"
 retry_minutes = 60                   # after a failed scheduled run
 ssh_connect_timeout_secs = 20
 restic_bin = "restic"
-notify = true                        # WhatsApp DM alert on a scheduled failure
+notify = true                        # alert on a scheduled failure
+alert_channels = ["whatsapp-dm"]     # and/or "ntfy"; a retired node (ADR-047) sends whatsapp-dm through ntfy
+# Off-site copy (ADR-039 amendment). The upload itself is configured on the
+# homelab in a root-owned file (tools/systemd/backup-offsite.toml.example);
+# here only where its status file is read from. "ssh:/path" reads it on the
+# host of NUCLEUS_BACKUP_REPOSITORY. Unset: no off-site report. Set it only
+# on the control plane: a node (NUCLEUS_MACHINE_ROLE=node) ignores it.
+# offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
+offsite_overdue_hours = 30
 
 # ADR-033 WhatsApp turn engine. Every value is optional.
 # ack_after_secs: an operator message without an answer this long gets one
@@ -271,6 +285,14 @@ permission_stall_secs = 120
 # [whatsapp.texts.infra_reasons]
 # usage_limit = "the account reached its usage limit"
 
+# ADR-044 notes the WhatsApp bot adds below a reply (also under
+# [whatsapp.texts]); {tool} = a tool name, {action} = an action label.
+# step_failed = "⚠️ A step failed: {tool}"
+# action_not_found = "⚠️ Not found in the records: {action}"
+# action_not_checkable = "ℹ️ Not checkable: {action}"
+# [whatsapp.texts.action_labels]
+# whatsapp_message = "a WhatsApp message sent"
+
 # ADR-033 background task workers (`nucleus tasks`). Internal safety limits:
 # a task past max_concurrent waits queued for a slot; a worker past
 # max_runtime_hours (counted from the moment it takes a slot) is stopped and
@@ -299,6 +321,37 @@ max_runtime_hours = 12
 # result text. {status} = the status line, {link} = a new line with the task's
 # dashboard page (empty without NUCLEUS_PUBLIC_URL).
 # result_notice = "{status}\nThe chat could not summarize the result. Ask for it here, or run `nucleus tasks output {id}` in the terminal.{link}"
+# ADR-044: a delivered result carries at most 6 note lines (600 characters);
+# the rest are counted in notes_more ({n} = how many, {id} = short task id).
+# A result keeps at most 60 note lines; notes_dropped counts the rest.
+# notes_more = "ℹ️ {n} more checks by Nucleus: `nucleus tasks output {id}`"
+# notes_dropped = "ℹ️ {n} more checks by Nucleus were not kept"
+
+# ADR-044 checked session output. Before a session's reply is sent (Discord,
+# dashboard chat, skill-fires, task results; WhatsApp uses [whatsapp.texts]),
+# code adds notes: a tool failure the reply does not mention, and a statement
+# about Nucleus's own actions ("sent", "scheduled", "pushed") that no store
+# confirms or that no store can confirm. A statement is matched with rows
+# recorded since lookback_mins before its turn started (earlier_lookback_hours
+# when it names an earlier time, "yesterday"). The action list given to the
+# daily summary turn and the WhatsApp DM session covers list_hours. A
+# statement is confirmed only by a record bound to it (its named reminder,
+# task, item or pull request URL; a send's source, medium and recipient; a
+# reminder's or task's title words); one that no record can be bound to is
+# "not checkable". The operator's DM gets every action; any other chat only
+# its own.
+# [checked_output]
+# lookback_mins = 10
+# earlier_lookback_hours = 168
+# list_hours = 24
+# list_max_entries = 150
+# [checked_output.texts]
+# step_failed = "⚠️ A step failed: {tool}"
+# not_found = "⚠️ Not found in the records: {action}"
+# not_checkable = "ℹ️ Not checkable: {action}"
+# check_failed = "⚠️ The statements about actions in this reply were not checked: {error}"
+# [checked_output.texts.labels]
+# push = "a push"
 
 # ADR-036 work items and the issue pipeline (`nucleus work`, dashboard
 # /work). Off unless enabled and at least one repo is listed. An issue enters
@@ -366,6 +419,25 @@ max_runtime_hours = 12
 # [work.texts]
 # approve_hint = "Plan v{version} is ready. When it is right, tell me to approve it, …"
 
+# ADR-042 agent profiles. Engineers and area agents live in the private
+# registry .nucleus/agents/registry.toml (never in a tracked file); each
+# repository in [[work.repos]] gets an engineer without an entry there.
+# Every value is optional.
+# [agents]
+# knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
+# size_review_percent = 80      # a file at this share of its limit gets a size review
+# auto_after_accepts = 5        # automatic mode is proposed after N accepts in a row without edits
+# auto_daily_limit = 3          # automatic edits per target per day
+# auto_max_diff_chars = 2000    # largest change an automatic edit may make
+# claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose
+# codex_bin = "/opt/homebrew/bin/codex"   # the second review; launchd has no PATH (Rule 5)
+# reviewer_timeout_secs = 600
+# session_reviews_per_night = 10  # operator sessions in other repositories / area folders reviewed per night
+# session_review_idle_mins = 30   # a session is reviewed once its transcript was quiet this long
+# session_review_max_chars = 40000
+# output_check_secs = 3600        # how often the work tick checks engineers' repository output (draft-pr, local)
+# session_review_exclude_dirs = []  # folders whose Claude Code sessions the nightly review never reads (other automation's worktrees)
+
 # ADR-027 WhatsApp connection circuit breaker. Defaults are sane; every
 # value is optional. ladder_ms = reconnect backoff per consecutive quick
 # failure; open_threshold failures within window_ms open the circuit
@@ -414,3 +486,231 @@ max_runtime_hours = 12
 # output = 22.5
 # cache_read = 0.6
 # cache_write = 7.5
+
+# ADR-040 "ask me first" approvals. The PreToolUse hook
+# (tools/hooks/install-approvals-hook.sh) holds these actions until you answer:
+# sending email, moving or deleting many mail messages at once, calendar
+# invites to anyone but you, form submissions on form_sites, git push outside
+# the work pipeline, and deletes the ADR-041 delete guard escalates.
+# After `nucleus approvals seal` (terminal, with a TOTP code once one is set
+# up) the values of [approvals] and [approvals.dashboard] below, and the
+# operator addresses from .env, come from the seal in ~/.config/nucleus/:
+# edits here take effect only after sealing again.
+[approvals]
+# enabled = true
+# An approval allows that exact action once within this many minutes.
+# grant_minutes = 10
+# A request from background work (bots, reminder fires, tasks, pipeline
+# steps) closes after this many minutes without an answer.
+# background_expiry_minutes = 30
+# A request from your own interactive session also goes to WhatsApp after
+# this many minutes without an answer in its chat.
+# chat_whatsapp_after_minutes = 10
+# One mail tool call moving or deleting at least this many messages.
+# bulk_mail_threshold = 10
+# Origins whose form submissions need your approval. They name the services
+# you use, so set them in your own nucleus.toml only.
+# form_sites = ["https://forms.example.invalid"]
+
+# ADR-040 §6: Allow and Deny on the dashboard (and accepting a skill
+# suggestion) need a fresh confirmation. "totp" after
+# `nucleus approvals totp-setup` in a terminal; "none" refuses those routes.
+[approvals.dashboard]
+# How the operator confirms on the dashboard (ADR-040 §6): "totp",
+# "passkey", "totp,passkey" or "none" (every covered route refused).
+# confirmation = "none"
+# unlock_minutes = 15
+# totp_secret_file = "~/.config/nucleus/operator-totp"
+# secure_cookie = false
+# Passkeys (WebAuthn): registered with a code from
+# `nucleus approvals passkey-enroll`, which needs a TOTP code, so run
+# `nucleus approvals totp-setup` first (also for "passkey" alone). The origin and relying-party id default
+# to NUCLEUS_PUBLIC_URL (from .env); set them here only to override it.
+# passkey_file = "~/.config/nucleus/operator-passkeys"
+# passkey_origin = ""
+# passkey_rp_id = ""
+
+# Code-owned WhatsApp texts. {n} = request number, {agent} = the agent's
+# registry name, {what} = a code-written phrase (kind and counts only),
+# {minutes}, {link} = the dashboard page (empty without NUCLEUS_PUBLIC_URL).
+[approvals.texts]
+# notice_background = "🔐 Approval #{n}: {agent} wants to {what}. Answer \"allow #{n}\" or \"deny #{n}\" here within {minutes} minutes. {link}"
+
+# ADR-043 update generations and rollback. tools/build.sh keeps the last 3
+# signed builds in `dir` (outside target/), snapshots the databases whose
+# schema a new build changes, and starts a check window after every install.
+# A window supervisor started from the previous generation runs the checks;
+# a failed check alerts at once, and a build still failing at the end of the
+# window is rolled back. Every key is optional. `dir` must resolve (after
+# symbolic links and `..`) outside target/. `chain_max_generations` bounds the
+# installs one window may chain (a failing build and its fixes). A rollback
+# that restores snapshots stops the Nucleus launchd jobs first (with
+# `restart_services`) and, in every case, waits up to `writer_stop_timeout`
+# until no process has a database of the workspace open; when that does not
+# happen it changes nothing and is tried again. The signature check
+# compares the designated requirement (identifier and leaf certificate hash)
+# with NUCLEUS_CODESIGN_REQUIREMENT, or with the one pinned at the first check.
+# [generations]
+# dir = "generations"
+# check_window = "30m"
+# check_interval = "1m"
+# check_timeout = "2m"
+# service_check = ["tools/launchd/check.sh", "--since", "{since}"]
+# alert_channels = ["whatsapp-dm"]
+# verify_signature = true
+# restart_services = true
+# rehearse_max_bytes = 536870912
+# chain_max_generations = 4
+# writer_stop_timeout = "60s"
+
+# ADR-047 multi-machine nodes. Off by default: every task runs on this
+# machine and `nucleus node serve` refuses to start. The two-machine layout
+# (control plane on the homelab, the Mac as a node) sets this table and the
+# others that differ per machine from tools/deploy/nucleus.homelab.toml.example
+# and tools/deploy/nucleus.mac.toml.example. Machine names, tailnet addresses
+# and keys identify your setup and stay in nucleus.toml (untracked); the
+# values below are placeholders.
+[nodes]
+enabled = false
+# This machine's node name (tasks record it as `host`; pins name it).
+# name = "control"
+# Where `nucleus node serve` listens: this machine's tailnet address only.
+# bind = "100.64.0.10:7787"
+# Worker sessions this machine runs at once.
+# max_sessions = 4
+# A remote task's working directory must be inside one of these.
+# workdir_roots = ["~/Development"]
+# Executables probed on PATH for the capability report (missing = absent).
+# toolchains = ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
+# Declared capabilities: repos (reported when the path exists), logins,
+# Mac-only apps (reported on macOS when the .app exists).
+# repos = [{ name = "nucleus", path = "~/Development/nucleus" }]
+# logins = ["gh"]
+# mac_apps = ["Mail"]
+# How peers are identified: "localapi" (tailscaled socket; Linux) or "cli"
+# (`tailscale whois --json`; the macOS app).
+# identity = "localapi"
+# tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+# tailscale_bin = "tailscale"
+# The signing key. Only the signer broker reads it: `nucleus node keygen`,
+# run as the broker's own OS user, creates it (mode 0600).
+# key_file = "~/.config/nucleus/node-key.pk8"
+# The control plane asks the signer broker (`nucleus node signer`, its own OS
+# user) for every node request's signature; unset: no node is called.
+# signer_socket = "/var/run/nucleus-signer/signer.sock"
+# Broker side: the workspace user's uid, and the control plane's tasks.db
+# (read-only; the broker signs only for a task's own worker process).
+# signer_client_uid = 501
+# signer_tasks_db = "/path/to/workspace/memory/tasks.db"
+# clock_skew_secs = 60
+# A daemon session no caller read for this long is closed.
+# orphan_after_mins = 15
+# The daemon's own tmux session; at start it adopts or ends every worker
+# window there (must differ from [tasks] tmux_session).
+# tmux_session = "nucleus-node"
+# How long a stopping daemon waits for in-flight requests.
+# shutdown_grace_secs = 10
+# Requests the daemon serves at once.
+# max_connections = 32
+# Development only: serve although the binary or config is writable by the
+# daemon's user (reported as a health problem).
+# allow_writable_install = false
+
+# Who may call this machine's daemon: tailnet identity AND key must match.
+# tailscale_node is the full MagicDNS name; set tailscale_login (an owned
+# device) or tailscale_tag (a tagged one), optionally tailscale_stable_id.
+# [[nodes.callers]]
+# name = "control"
+# tailscale_node = "control.example-tailnet.ts.net"
+# tailscale_login = "you@example.com"
+# public_key = "<output of `nucleus node keygen` on that machine>"
+
+# Nodes this machine places tasks on (the control plane's list). A task runs
+# on a node only when it opts in (a pin, or a requirement the control plane
+# does not meet); everything else stays here.
+# [[nodes.peers]]
+# name = "worker"
+# url = "http://100.64.0.20:7787"
+# tailscale_node = "worker.example-tailnet.ts.net"
+# tailscale_tag = "tag:nucleus-node"
+
+# ─── ADR-047 §5: the vault on every node (Syncthing) ─────────────────────
+# Off by default; on only with [nodes] enabled too. Nucleus never installs or
+# configures Syncthing: it reads its REST API on loopback with
+# NUCLEUS_SYNCTHING_API_KEY (.env). `nucleus vault-sync run` is the gate and
+# monitor; see docs/ADR-047-implementation-notes.md ("Vault sync").
+[vault_sync]
+enabled = false
+# This machine resolves conflicts and keeps the vault's git history.
+primary = false
+syncthing_url = "http://127.0.0.1:8384"
+# The vault's Syncthing folder ID.
+folder_id = ""
+# Sync gate: wait this long for any peer, then work from the local copy.
+reach_timeout_secs = 120
+# Sync gate: a reachable peer gets this long to finish.
+sync_timeout_secs = 900
+poll_secs = 5
+# A vault read during the gate waits this long, then fails.
+read_wait_secs = 30
+# A state the monitor has not refreshed for this long is reported.
+state_stale_secs = 300
+# Primary only:
+resolve_every_secs = 60
+history = true
+history_cron = "0 * * * *"
+history_git_dir = "memory/vault_history.git"
+git_bin = "git"
+
+# The other machines, in hierarchy order: the one with primary = true is
+# tried first (on every machine but the primary), then the rest as listed.
+# [[vault_sync.peers]]
+# name = "homelab"
+# device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
+# primary = true
+
+# ADR-041 layer 2: the Claude Code write sandbox. Every Nucleus session is
+# started with `--settings` holding its profile's write lists (see
+# `nucleus sandbox show`). While `enabled` is false that is
+# {"sandbox":{"enabled":false}}. The operator's interactive sessions get the
+# `interactive` profile through tools/claude-wrapper.zsh after
+# tools/sandbox/install-sandbox-settings.sh has run; no allowWrite list goes
+# into the user settings file. Entries are absolute paths or `~/` paths; only a
+# trailing `/**` wildcard is allowed.
+[sandbox]
+enabled = false
+# Must stay true: false (commands run unsandboxed when the sandbox cannot
+# start) is refused.
+fail_if_unavailable = true
+# Nucleus sessions; must stay false: true (a blocked command may run outside
+# the sandbox) is refused.
+allow_unsandboxed_commands = false
+# The operator's interactive sessions (during the first week of ADR-041 §3
+# the retry outside the sandbox stays allowed).
+interactive_allow_unsandboxed_commands = true
+# The interactive and code profiles (defaults shown; Linux uses
+# ~/.cache/sccache for sccache). CARGO_HOME, RUSTUP_HOME, CARGO_TARGET_DIR,
+# SCCACHE_DIR and npm_config_cache from the environment are added.
+toolchain_write = ["~/.cargo", "~/.rustup", "~/.npm", "~/Library/Caches/Mozilla.sccache"]
+# The npm global prefix for the interactive profile (its lib/node_modules,
+# bin and share/man); a folder below the home folder, e.g. "~/.npm-global".
+# Empty: global installs are not part of the sandboxed workflow.
+npm_prefix = ""
+# Extra denyWrite entries for every profile.
+extra_deny = []
+# The user-level fallback: the installer puts sandbox.enabled = true, the
+# denyWrite list every profile has and no allowWrite into the user settings
+# file, so a Claude Code session that no launcher gives --settings (a deep
+# link, the desktop app, an IDE extension, bash) runs sandboxed to its
+# working folder and the temp folder. false: the installer removes it.
+user_fallback = true
+# Entries of the workspace root that agentic sessions may write besides
+# memory/ and .nucleus/ (names, no path). Every other entry (the source
+# folders, target/, .git, generations/) is denied to them.
+agentic_workspace_write = []
+
+[sandbox.extra_write]
+interactive = []
+utility = []
+agentic = []
+code = []

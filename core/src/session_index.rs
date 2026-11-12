@@ -45,7 +45,7 @@ pub fn is_synthetic_agent(agent: &str) -> bool {
     SYNTHETIC_AGENT_PREFIXES.iter().any(|p| agent.starts_with(p))
 }
 
-const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
     version: 1,
     name: "adr023-session-index",
     step: crate::migrate::Step::Sql(
@@ -71,9 +71,12 @@ const MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
     ),
 }];
 
+/// This database and its migrations (ADR-043).
+pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
+
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &SCHEMA).await?;
     Ok(pool)
 }
 

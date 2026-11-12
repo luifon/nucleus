@@ -1,0 +1,816 @@
+//! "What needs you" (ADR-046): one list, built by code, of everything that
+//! waits on the operator, and the daily WhatsApp message that carries it.
+//!
+//! Each [`Source`] reads its own store and reports [`Pending`] facts: the
+//! item kind, its number, and the few code-owned fields its line needs (a
+//! plan version, a stage, a count). The line and its recommendation are
+//! written here, per item kind ([`Pending::line`]); a source cannot add text
+//! to a line, so no model output or outside text reaches one. A source may
+//! attach the text its store already holds as a recommendation (a
+//! suggestion's rationale, a review's recommendation): that text is shown
+//! only on the dashboard, labelled as the source's, after the secret filter
+//! and [`SOURCE_TEXT_CHARS`] ([`Entry::with_source_text`]). The WhatsApp
+//! message never carries it.
+//!
+//! Sources read the work items (ADR-036), the skill suggestions (ADR-038),
+//! the agent questions of work items in refinement, the approval requests
+//! (ADR-040, ADR-041 delete escalations included), the knowledge
+//! suggestions, monthly agent reviews and automatic edits of the last 24
+//! hours (ADR-042); the reminders crate adds the failed reminder fires
+//! (ADR-006), and the ADR-045 login items come from the locked-broker store
+//! (`broker::alert`) and the login client's record
+//! ([`sources::BrokerLogins`]). Job applications
+//! have their [`Pending`] variant and line here already; until their store
+//! exists they are [`NotBuilt`] and report nothing. A branch that builds one
+//! implements [`Source`] for its store and replaces the [`NotBuilt`] entry
+//! in [`core_sources`].
+
+pub mod daily;
+pub mod sources;
+
+use anyhow::Result;
+use serde::Serialize;
+
+/// Longest source text (a rationale, a reviewer's recommendation) the
+/// dashboard shows, in characters, after the secret filter.
+pub const SOURCE_TEXT_CHARS: usize = 280;
+
+/// What kind of thing waits. The dashboard groups and labels lines by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename = "NeedsYouKind")]
+pub enum Kind {
+    /// ADR-040 approval requests, ADR-041 delete escalations included.
+    ApprovalRequest,
+    /// ADR-045 login steps and a locked broker with a waiting consumer.
+    LoginStep,
+    /// ADR-036 work items waiting for a decision.
+    WorkItem,
+    /// A session's open question to the operator.
+    SessionQuestion,
+    /// ADR-038 skill suggestions.
+    SkillSuggestion,
+    /// ADR-042 knowledge suggestions.
+    KnowledgeSuggestion,
+    /// ADR-042 monthly agent track-record reviews.
+    AgentReview,
+    /// ADR-042 §6 automatic edits of a skill or of an agent's knowledge, in
+    /// the last 24 hours: kept unless the operator reverts one.
+    AutoEdit,
+    /// ADR-047 §5 vault sync conflicts the resolver could not merge.
+    VaultConflict,
+    /// ADR-039 amendment: the off-site backup copy failed, is near its size
+    /// limit, or has not run.
+    Backup,
+    /// ADR-006 reminders whose last fire failed.
+    FailedFire,
+    /// Job applications that need action.
+    JobApplication,
+}
+
+impl Kind {
+    /// The kind's short label, the first word of its line.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::ApprovalRequest => "approval",
+            Kind::LoginStep => "login",
+            Kind::WorkItem => "work",
+            Kind::SessionQuestion => "question",
+            Kind::SkillSuggestion => "skill suggestion",
+            Kind::KnowledgeSuggestion => "knowledge suggestion",
+            Kind::AgentReview => "agent review",
+            Kind::AutoEdit => "automatic edit",
+            Kind::VaultConflict => "vault conflict",
+            Kind::Backup => "backup",
+            Kind::FailedFire => "reminder",
+            Kind::JobApplication => "job application",
+        }
+    }
+}
+
+/// Why a work item stopped and waits for retry or cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkStop {
+    Failed,
+    /// A check before a privileged step stopped it.
+    Blocked,
+}
+
+/// What an ADR-045 login needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginNeed {
+    /// The broker is locked and refused `waiting` secret requests in this
+    /// locked period: row `wait` of `memory/broker_waits.db`
+    /// (`broker::alert`), the line's number. One WhatsApp alert went out
+    /// for it.
+    /// `failed`: unlocks that failed in the period (a wrong master
+    /// password; review M3), alerted once on WhatsApp too.
+    BrokerLocked { wait: i64, waiting: u64, failed: u64 },
+    /// The last `nucleus broker login` stopped at a step only the operator
+    /// can do (a one-time code, a CAPTCHA, a phone approval), and no login
+    /// succeeded since. The broker holds the page for the dashboard's live
+    /// login view (ADR-045 §6). The step's id is not stored, so this line
+    /// carries no number.
+    OperatorStep,
+}
+
+/// An ADR-042 monthly review's recommendation for one agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Keep,
+    Split,
+    Merge,
+    Retire,
+}
+
+impl ReviewVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReviewVerdict::Keep => "keep",
+            ReviewVerdict::Split => "split",
+            ReviewVerdict::Merge => "merge",
+            ReviewVerdict::Retire => "retire",
+        }
+    }
+}
+
+/// What an ADR-042 automatic edit changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoEditTarget {
+    Skill,
+    Knowledge,
+}
+
+/// One thing that waits, as code-owned facts. Numbers are the source's own
+/// ids (the work item number, the request number, the suggestion id …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    /// ADR-040: an approval request; `delete` for an ADR-041 escalation.
+    Approval { request: i64, delete: bool },
+    /// ADR-045: a login that needs the operator.
+    Login { need: LoginNeed },
+    /// ADR-036: plan version `version` waits for approval.
+    WorkPlan { item: i64, version: i64 },
+    /// ADR-036: held for `findings` hidden-content findings.
+    WorkHeld { item: i64, findings: usize },
+    /// ADR-036: failed or blocked; waits for retry or cancel.
+    WorkStopped { item: i64, stop: WorkStop },
+    /// The refinement agent of a work item asked and waits for the
+    /// operator's reply (ADR-036): a session's open question.
+    WorkQuestion { item: i64 },
+    /// ADR-038: a pending skill suggestion (`patch` for a patch of an
+    /// existing skill).
+    SkillSuggestion { id: i64, patch: bool },
+    /// ADR-042: a pending knowledge suggestion.
+    KnowledgeSuggestion { id: i64 },
+    /// ADR-042: a monthly review recommendation waiting for a decision.
+    AgentReview { id: i64, verdict: ReviewVerdict },
+    /// ADR-042 §6: automatic edit `id`, applied in the last 24 hours and not
+    /// reverted (the daily digest of automatic edits).
+    AutoEdit { id: i64, target: AutoEditTarget },
+    /// ADR-047 §5: open row `id` of `vault_sync.db` `conflicts`. The note's
+    /// path never reaches the line.
+    VaultConflict { id: i64 },
+    /// ADR-039 amendment: open row `id` of `backup_offsite.db`
+    /// `offsite_items`.
+    OffsiteBackup { id: i64, problem: crate::backup_offsite::Problem },
+    /// ADR-006: the reminder's last `failures` occurrences in a row failed
+    /// (a delivery that used up its retries, or a broken watcher), read from
+    /// its fire log. `paused` when it was paused for it (a broken watcher of
+    /// a one-shot); `one_shot` when it will not fire again on its own.
+    FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
+    /// A job application that needs action.
+    JobApplication { id: i64 },
+}
+
+/// A line's code-written parts.
+struct Written {
+    kind: Kind,
+    number: i64,
+    /// The line shows `#<number>` (false for items without an id).
+    numbered: bool,
+    state: String,
+    recommendation: String,
+    route: String,
+}
+
+fn plural(n: impl Into<i64>, one: &str, many: &str) -> String {
+    let n = n.into();
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+impl Pending {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Pending::Approval { .. } => Kind::ApprovalRequest,
+            Pending::Login { .. } => Kind::LoginStep,
+            Pending::WorkPlan { .. } | Pending::WorkHeld { .. } | Pending::WorkStopped { .. } => Kind::WorkItem,
+            Pending::WorkQuestion { .. } => Kind::SessionQuestion,
+            Pending::SkillSuggestion { .. } => Kind::SkillSuggestion,
+            Pending::KnowledgeSuggestion { .. } => Kind::KnowledgeSuggestion,
+            Pending::AgentReview { .. } => Kind::AgentReview,
+            Pending::AutoEdit { .. } => Kind::AutoEdit,
+            Pending::VaultConflict { .. } => Kind::VaultConflict,
+            Pending::OffsiteBackup { .. } => Kind::Backup,
+            Pending::FailedFire { .. } => Kind::FailedFire,
+            Pending::JobApplication { .. } => Kind::JobApplication,
+        }
+    }
+
+    /// The code-written state, recommendation and dashboard route of this
+    /// item kind. Every word here is code; only numbers come from stores.
+    fn written(&self) -> Written {
+        let w = |number: i64, state: String, recommendation: String, route: String| Written {
+            kind: self.kind(),
+            number,
+            numbered: true,
+            state,
+            recommendation,
+            route,
+        };
+        match *self {
+            Pending::Approval { request, delete } => w(
+                request,
+                if delete { "delete escalation waits".into() } else { "request waits".into() },
+                format!("approve or deny #{request}"),
+                format!("/approvals?request={request}"),
+            ),
+            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed: 0 } } => w(
+                wait,
+                format!(
+                    "the login broker is locked and refused {} since it was locked",
+                    plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
+                ),
+                "unlock it with `nucleus broker unlock` in a terminal of your account on this machine".into(),
+                format!("/logins?wait={wait}"),
+            ),
+            Pending::Login { need: LoginNeed::BrokerLocked { wait, waiting, failed } } => w(
+                wait,
+                format!(
+                    "the login broker is locked; {} failed and it refused {} since it was locked",
+                    plural(failed.min(i64::MAX as u64) as i64, "unlock", "unlocks"),
+                    plural(waiting.min(i64::MAX as u64) as i64, "request", "requests")
+                ),
+                "if those unlocks were not yours, someone is trying the master password: check the broker log, then unlock it yourself".into(),
+                format!("/logins?wait={wait}"),
+            ),
+            Pending::Login { need: LoginNeed::OperatorStep } => Written {
+                numbered: false,
+                ..w(
+                    2,
+                    "a login stopped at a step only you can do".into(),
+                    "finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again".into(),
+                    "/logins".into(),
+                )
+            },
+            Pending::WorkPlan { item, version } => w(
+                item,
+                format!("plan v{version} ready"),
+                format!("approve plan v{version} of #{item} or discuss it"),
+                format!("/work?item={item}"),
+            ),
+            Pending::WorkHeld { item, findings } => w(
+                item,
+                format!("held for {}", plural(findings as i64, "hidden-content finding", "hidden-content findings")),
+                format!("review the findings, then release or cancel #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::WorkStopped { item, stop: WorkStop::Failed } => w(
+                item,
+                "failed".into(),
+                format!("retry or cancel #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::WorkStopped { item, stop: WorkStop::Blocked } => w(
+                item,
+                "blocked by a check".into(),
+                format!("check the block, then retry or cancel #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::WorkQuestion { item } => w(
+                item,
+                "the refinement agent waits for your reply".into(),
+                format!("answer on work item #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::SkillSuggestion { id, patch } => w(
+                id,
+                if patch { "skill patch pending".into() } else { "new skill pending".into() },
+                format!("accept or reject suggestion #{id}"),
+                format!("/skills?suggestion={id}"),
+            ),
+            Pending::KnowledgeSuggestion { id } => w(
+                id,
+                "knowledge change pending".into(),
+                format!("accept or reject knowledge suggestion #{id}"),
+                format!("/agents?knowledge={id}"),
+            ),
+            Pending::AgentReview { id, verdict } => w(
+                id,
+                format!("monthly review recommends {}", verdict.as_str()),
+                format!("decide on review #{id}"),
+                format!("/agents?review={id}"),
+            ),
+            Pending::AutoEdit { id, target } => w(
+                id,
+                match target {
+                    AutoEditTarget::Skill => "a skill was changed automatically".into(),
+                    AutoEditTarget::Knowledge => "an agent's knowledge was changed automatically".into(),
+                },
+                format!("keep it, or undo it with `nucleus skills revert {id}`"),
+                format!("/agents?auto_edit={id}"),
+            ),
+            Pending::VaultConflict { id } => w(
+                id,
+                "a sync conflict the resolver could not merge".into(),
+                format!("merge it by hand; `nucleus vault-sync conflicts` shows #{id}"),
+                format!("/vault?conflict={id}"),
+            ),
+            Pending::OffsiteBackup { id, problem } => {
+                use crate::backup_offsite::Problem;
+                let (state, recommendation) = match problem {
+                    Problem::Failed { runs } => (
+                        format!("the off-site backup copy failed ({runs} in a row)"),
+                        "read the job's journal on the homelab (journalctl -u nucleus-backup-offsite); unlock the broker if it is locked".to_string(),
+                    ),
+                    Problem::NearLimit { percent } => (
+                        format!("the off-site copy is at {percent}% of its size limit"),
+                        "decide which repositories go off-site, or raise the limit".to_string(),
+                    ),
+                    Problem::Overdue => (
+                        "no off-site backup run was reported recently".to_string(),
+                        "check the off-site timer on the homelab".to_string(),
+                    ),
+                };
+                w(id, state, recommendation, format!("/needs-you?backup={id}"))
+            }
+            Pending::FailedFire { reminder, failures, paused, one_shot } => {
+                let state = if paused {
+                    format!("paused after {}", plural(failures, "failed fire", "failed fires in a row"))
+                } else {
+                    format!("last fire failed ({} in a row)", failures)
+                };
+                let recommendation = if paused {
+                    format!("fix reminder #{reminder}, then resume or cancel it")
+                } else if one_shot {
+                    format!("check reminder #{reminder}; it will not fire again on its own")
+                } else {
+                    format!("check reminder #{reminder} before its next fire")
+                };
+                w(reminder, state, recommendation, format!("/reminders?reminder={reminder}"))
+            }
+            // The dashboard has no page for job applications: the line
+            // links to its own mark on the "what needs you" page.
+            Pending::JobApplication { id } => w(
+                id,
+                "needs action".into(),
+                format!("act on application #{id}"),
+                format!("/needs-you?application={id}"),
+            ),
+        }
+    }
+
+    /// The line's full text: `<kind> #<n> · <state> → <recommendation>`.
+    pub fn text(&self) -> String {
+        let w = self.written();
+        if w.numbered {
+            format!("{} #{} · {} → {}", w.kind.label(), w.number, w.state, w.recommendation)
+        } else {
+            format!("{} · {} → {}", w.kind.label(), w.state, w.recommendation)
+        }
+    }
+
+    /// The dashboard line, without source text.
+    pub fn line(&self) -> Line {
+        let w = self.written();
+        Line {
+            kind: w.kind,
+            number: w.number,
+            text: self.text(),
+            state: w.state,
+            recommendation: w.recommendation,
+            route: w.route,
+            source_label: None,
+            source_text: None,
+            since: None,
+        }
+    }
+
+    /// The label of the source text this kind may carry on the dashboard.
+    fn source_label(&self) -> Option<&'static str> {
+        match self {
+            Pending::SkillSuggestion { .. } | Pending::KnowledgeSuggestion { .. } => {
+                Some("the suggestion's rationale (reviewer text)")
+            }
+            Pending::AgentReview { .. } => Some("the monthly review's recommendation (reviewer text)"),
+            _ => None,
+        }
+    }
+}
+
+/// What a source reports: one pending item, optionally with the text its
+/// store holds as a recommendation and when it started waiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub pending: Pending,
+    /// Raw source text (a rationale, a reviewer's recommendation): shown on
+    /// the dashboard only, labelled, after the secret filter and the cap.
+    /// Ignored for kinds that carry none.
+    pub source_text: Option<String>,
+    /// When the item started waiting (RFC 3339), when the store knows.
+    pub since: Option<String>,
+}
+
+impl Entry {
+    pub fn new(pending: Pending) -> Self {
+        Entry { pending, source_text: None, since: None }
+    }
+
+    pub fn with_source_text(mut self, text: impl Into<String>) -> Self {
+        self.source_text = Some(text.into());
+        self
+    }
+
+    pub fn since(mut self, at: impl Into<String>) -> Self {
+        self.since = Some(at.into());
+        self
+    }
+}
+
+/// One line of the view, as the dashboard receives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, rename = "NeedsYouLine")]
+pub struct Line {
+    pub kind: Kind,
+    /// The source's own number of the item.
+    #[ts(type = "number")]
+    pub number: i64,
+    /// The whole code-written line, as the daily message carries it.
+    pub text: String,
+    /// The code-written state.
+    pub state: String,
+    /// The code-written default recommendation.
+    pub recommendation: String,
+    /// The dashboard page where the operator acts on the item.
+    pub route: String,
+    /// Whose text `source_text` is. Set only together with it.
+    pub source_label: Option<String>,
+    /// The source's own recommendation, after the secret filter and the
+    /// length cap. Dashboard only.
+    pub source_text: Option<String>,
+    /// When the item started waiting (RFC 3339), when the store knows.
+    pub since: Option<String>,
+}
+
+/// The whole view.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, rename = "NeedsYouList")]
+pub struct List {
+    pub lines: Vec<Line>,
+    /// Sources whose store could not be read: the list may be incomplete.
+    pub unreadable: Vec<String>,
+}
+
+impl List {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.unreadable.is_empty()
+    }
+}
+
+/// One store of pending work. An implementation reads its store and
+/// reports what waits; it never writes text into a line.
+#[async_trait::async_trait]
+pub trait Source: Send + Sync {
+    /// The source's name, for logs and the unreadable list (code-owned).
+    fn name(&self) -> &'static str;
+    /// Everything that waits now. A store that does not exist yet is an
+    /// empty list, not an error.
+    async fn pending(&self) -> Result<Vec<Entry>>;
+}
+
+/// A source whose store is built on another branch: reports nothing until
+/// that branch replaces it with a reader of its store.
+pub struct NotBuilt {
+    pub name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl Source for NotBuilt {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The source text as the dashboard shows it: credentials redacted, on one
+/// line, at most [`SOURCE_TEXT_CHARS`] characters (cut with `…`). `None`
+/// when nothing is left.
+pub fn clean_source_text(rules: &crate::secret_filter::CredentialRules, text: &str) -> Option<String> {
+    let redacted = rules.redact(text).text;
+    let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= SOURCE_TEXT_CHARS {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(SOURCE_TEXT_CHARS - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// Build the list from `sources`, in kind order then number order. A source
+/// that fails is named in `unreadable`; the others still report.
+pub async fn collect(sources: &[Box<dyn Source>], rules: &crate::secret_filter::CredentialRules) -> List {
+    let mut entries = Vec::new();
+    let mut unreadable = Vec::new();
+    for s in sources {
+        match s.pending().await {
+            Ok(found) => entries.extend(found),
+            Err(e) => {
+                tracing::warn!(source = s.name(), "needs-you: a source could not be read: {e:#}");
+                unreadable.push(s.name().to_string());
+            }
+        }
+    }
+    let mut lines: Vec<Line> = entries
+        .into_iter()
+        .map(|e| {
+            let mut line = e.pending.line();
+            if let (Some(label), Some(raw)) = (e.pending.source_label(), e.source_text.as_deref()) {
+                if let Some(text) = clean_source_text(rules, raw) {
+                    line.source_label = Some(label.to_string());
+                    line.source_text = Some(text);
+                }
+            }
+            line.since = e.since;
+            line
+        })
+        .collect();
+    lines.sort_by_key(|l| (l.kind, l.number));
+    lines.dedup_by(|a, b| a.kind == b.kind && a.number == b.number && a.text == b.text);
+    List { lines, unreadable }
+}
+
+/// The sources core reads, plus the not-yet-built ones. The reminders crate
+/// adds the failed-fire source (`reminders::needs_you::sources`).
+pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
+    vec![
+        Box::new(sources::ApprovalRequests { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::WorkItems { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::AgentReviews { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::AutoEdits { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::VaultConflicts { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::OffsiteBackup { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(NotBuilt { name: "job applications" }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret_filter::CredentialRules;
+
+    /// Review T5: the kinds whose stores are not built yet are each one
+    /// named source that reports nothing; the built ones read their stores
+    /// and report nothing (and create nothing) for an empty workspace.
+    #[tokio::test]
+    async fn each_not_built_kind_is_a_named_source_that_reports_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let all = core_sources(tmp.path());
+        let names: Vec<&str> = all.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "approval requests",
+                "login steps",
+                "work items",
+                "skill suggestions",
+                "knowledge suggestions",
+                "agent reviews",
+                "automatic edits",
+                "vault conflicts",
+                "off-site backup",
+                "job applications"
+            ]
+        );
+        for s in &all {
+            assert!(s.pending().await.unwrap().is_empty(), "{} reported something", s.name());
+        }
+        let list = collect(&all, &CredentialRules::default()).await;
+        assert!(list.is_empty());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "no store is created");
+    }
+
+    /// One fixture per item kind: each gives exactly one line, with its
+    /// code-written recommendation.
+    pub(crate) fn fixtures() -> Vec<(Pending, &'static str)> {
+        vec![
+            (Pending::Approval { request: 4, delete: false }, "approval #4 · request waits → approve or deny #4"),
+            (
+                Pending::Approval { request: 5, delete: true },
+                "approval #5 · delete escalation waits → approve or deny #5",
+            ),
+            (
+                Pending::Login { need: LoginNeed::BrokerLocked { wait: 3, waiting: 2, failed: 0 } },
+                "login #3 · the login broker is locked and refused 2 requests since it was locked → unlock it with `nucleus broker unlock` in a terminal of your account on this machine",
+            ),
+            (
+                Pending::Login { need: LoginNeed::BrokerLocked { wait: 4, waiting: 0, failed: 1 } },
+                "login #4 · the login broker is locked; 1 unlock failed and it refused 0 requests since it was locked → if those unlocks were not yours, someone is trying the master password: check the broker log, then unlock it yourself",
+            ),
+            (
+                Pending::Login { need: LoginNeed::OperatorStep },
+                "login · a login stopped at a step only you can do → finish it in the live login view, or log in with tools/playwright-auth and run the waiting task again",
+            ),
+            (
+                Pending::WorkPlan { item: 12, version: 2 },
+                "work #12 · plan v2 ready → approve plan v2 of #12 or discuss it",
+            ),
+            (
+                Pending::WorkHeld { item: 13, findings: 1 },
+                "work #13 · held for 1 hidden-content finding → review the findings, then release or cancel #13",
+            ),
+            (
+                Pending::WorkStopped { item: 14, stop: WorkStop::Failed },
+                "work #14 · failed → retry or cancel #14",
+            ),
+            (
+                Pending::WorkStopped { item: 15, stop: WorkStop::Blocked },
+                "work #15 · blocked by a check → check the block, then retry or cancel #15",
+            ),
+            (
+                Pending::WorkQuestion { item: 16 },
+                "question #16 · the refinement agent waits for your reply → answer on work item #16",
+            ),
+            (
+                Pending::SkillSuggestion { id: 7, patch: false },
+                "skill suggestion #7 · new skill pending → accept or reject suggestion #7",
+            ),
+            (
+                Pending::KnowledgeSuggestion { id: 8 },
+                "knowledge suggestion #8 · knowledge change pending → accept or reject knowledge suggestion #8",
+            ),
+            (
+                Pending::AgentReview { id: 9, verdict: ReviewVerdict::Merge },
+                "agent review #9 · monthly review recommends merge → decide on review #9",
+            ),
+            (
+                Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill },
+                "automatic edit #11 · a skill was changed automatically → keep it, or undo it with `nucleus skills revert 11`",
+            ),
+            (
+                Pending::AutoEdit { id: 12, target: AutoEditTarget::Knowledge },
+                "automatic edit #12 · an agent's knowledge was changed automatically → keep it, or undo it with `nucleus skills revert 12`",
+            ),
+            (
+                Pending::VaultConflict { id: 6 },
+                "vault conflict #6 · a sync conflict the resolver could not merge → merge it by hand; `nucleus vault-sync conflicts` shows #6",
+            ),
+            (
+                Pending::OffsiteBackup { id: 7, problem: crate::backup_offsite::Problem::Failed { runs: 2 } },
+                "backup #7 · the off-site backup copy failed (2 in a row) → read the job's journal on the homelab (journalctl -u nucleus-backup-offsite); unlock the broker if it is locked",
+            ),
+            (
+                Pending::OffsiteBackup { id: 8, problem: crate::backup_offsite::Problem::NearLimit { percent: 84 } },
+                "backup #8 · the off-site copy is at 84% of its size limit → decide which repositories go off-site, or raise the limit",
+            ),
+            (
+                Pending::OffsiteBackup { id: 9, problem: crate::backup_offsite::Problem::Overdue },
+                "backup #9 · no off-site backup run was reported recently → check the off-site timer on the homelab",
+            ),
+            (
+                Pending::FailedFire { reminder: 21, failures: 2, paused: false, one_shot: false },
+                "reminder #21 · last fire failed (2 in a row) → check reminder #21 before its next fire",
+            ),
+            (
+                Pending::JobApplication { id: 3 },
+                "job application #3 · needs action → act on application #3",
+            ),
+        ]
+    }
+
+    struct Fixed(&'static str, Vec<Entry>);
+
+    #[async_trait::async_trait]
+    impl Source for Fixed {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        async fn pending(&self) -> Result<Vec<Entry>> {
+            Ok(self.1.clone())
+        }
+    }
+
+    struct Broken;
+
+    #[async_trait::async_trait]
+    impl Source for Broken {
+        fn name(&self) -> &'static str {
+            "broken store"
+        }
+        async fn pending(&self) -> Result<Vec<Entry>> {
+            anyhow::bail!("disk on fire")
+        }
+    }
+
+    #[test]
+    fn every_kind_has_its_code_written_line() {
+        for (p, want) in fixtures() {
+            assert_eq!(p.text(), want);
+            let line = p.line();
+            assert!(line.route.starts_with('/'), "{}", line.route);
+            if line.text.contains(&format!("#{}", line.number)) {
+                assert!(line.route.ends_with(&line.number.to_string()), "{}", line.route);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_fixture_gives_exactly_one_line_and_an_empty_source_none() {
+        let rules = CredentialRules::default();
+        for (p, want) in fixtures() {
+            let sources: Vec<Box<dyn Source>> =
+                vec![Box::new(Fixed("one", vec![Entry::new(p.clone())])), Box::new(Fixed("empty", vec![])), Box::new(NotBuilt { name: "later" })];
+            let list = collect(&sources, &rules).await;
+            assert_eq!(list.lines.len(), 1);
+            assert_eq!(list.lines[0].text, want);
+            assert!(list.unreadable.is_empty());
+        }
+        let none: Vec<Box<dyn Source>> = vec![Box::new(NotBuilt { name: "a" }), Box::new(Fixed("b", vec![]))];
+        assert!(collect(&none, &rules).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn source_text_is_dashboard_only_filtered_capped_and_labelled() {
+        let rules = CredentialRules::from_env_text("API_TOKEN=supersecretvalue123\n");
+        let long = format!("Use it daily with supersecretvalue123. {}", "word ".repeat(200));
+        let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
+            "s",
+            vec![
+                Entry::new(Pending::SkillSuggestion { id: 3, patch: true }).with_source_text(long),
+                // A kind without a source label never shows source text.
+                Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }).with_source_text("MODEL TEXT"),
+            ],
+        ))];
+        let list = collect(&sources, &rules).await;
+        let skill = list.lines.iter().find(|l| l.kind == Kind::SkillSuggestion).unwrap();
+        let text = skill.source_text.as_deref().unwrap();
+        assert!(!text.contains("supersecretvalue123"));
+        assert!(text.contains("[redacted]"));
+        assert!(text.chars().count() <= SOURCE_TEXT_CHARS);
+        assert!(text.ends_with('…'));
+        assert!(skill.source_label.as_deref().unwrap().contains("rationale"));
+        assert!(!skill.text.contains("Use it daily"), "the line never carries source text");
+        let work = list.lines.iter().find(|l| l.kind == Kind::WorkItem).unwrap();
+        assert_eq!((work.source_text.as_deref(), work.source_label.as_deref()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_failing_source_is_named_and_the_others_still_report() {
+        let sources: Vec<Box<dyn Source>> =
+            vec![Box::new(Broken), Box::new(Fixed("ok", vec![Entry::new(Pending::JobApplication { id: 1 })]))];
+        let list = collect(&sources, &CredentialRules::default()).await;
+        assert_eq!(list.unreadable, vec!["broken store".to_string()]);
+        assert_eq!(list.lines.len(), 1);
+        assert!(!list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lines_are_ordered_by_kind_then_number() {
+        let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
+            "mix",
+            vec![
+                Entry::new(Pending::FailedFire { reminder: 1, failures: 1, paused: true, one_shot: true }),
+                Entry::new(Pending::WorkPlan { item: 9, version: 1 }),
+                Entry::new(Pending::WorkQuestion { item: 3 }),
+                Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }),
+                Entry::new(Pending::Approval { request: 30, delete: false }),
+            ],
+        ))];
+        let list = collect(&sources, &CredentialRules::default()).await;
+        let order: Vec<(Kind, i64)> = list.lines.iter().map(|l| (l.kind, l.number)).collect();
+        assert_eq!(
+            order,
+            vec![
+                (Kind::ApprovalRequest, 30),
+                (Kind::WorkItem, 2),
+                (Kind::WorkItem, 9),
+                (Kind::SessionQuestion, 3),
+                (Kind::FailedFire, 1)
+            ]
+        );
+        assert_eq!(
+            list.lines[4].text,
+            "reminder #1 · paused after 1 failed fire → fix reminder #1, then resume or cancel it"
+        );
+    }
+}

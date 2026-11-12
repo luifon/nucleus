@@ -14,6 +14,9 @@
 //!   `memory/vault_check.db` (also written only by this module).
 //!
 //! - [`access`] — what the dashboard may open and list.
+//! - [`sync`] — the vault on every node (ADR-047 §5): the sync gate, the
+//!   read guard that reports the local copy's age, the conflict resolver,
+//!   the `.stignore` block and the primary's git history.
 //!
 //! All start from the same walk ([`scan`]) and the same exclusion rules
 //! ([`exclude`]). Excluded files are never indexed, never returned by a
@@ -30,6 +33,7 @@ pub mod fsx;
 pub mod index;
 pub mod note;
 pub mod scan;
+pub mod sync;
 
 /// Largest note the index, the check and the dashboard read. A larger
 /// Markdown file (an export or a pasted log synced into the vault) is

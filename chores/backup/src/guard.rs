@@ -2,6 +2,9 @@
 //! the repository path on the homelab must be the configured one (by UUID)
 //! and must not be the homelab's root filesystem.
 //!
+//! On the homelab itself (ADR-047: the control plane runs there) the
+//! repository is a local path on the HDD, and the same probe runs locally.
+//!
 //! When the HDD is not mounted, its mount point is an ordinary directory on
 //! the system disk. restic would then write the repository to the system
 //! disk without an error, so the guard asks the homelab which filesystem
@@ -43,6 +46,45 @@ pub fn parse_sftp_repo(repo: &str) -> Result<SftpRepo> {
         bail!("NUCLEUS_BACKUP_REPOSITORY: the path cannot be /");
     }
     Ok(SftpRepo { host: host.to_string(), path: path.trim_end_matches('/').to_string() })
+}
+
+/// Where the repository is: on the homelab over SFTP (the Mac), or a local
+/// path (the homelab, ADR-047).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Repo {
+    Sftp(SftpRepo),
+    Local { path: String },
+}
+
+impl Repo {
+    pub fn path(&self) -> &str {
+        match self {
+            Repo::Sftp(r) => &r.path,
+            Repo::Local { path } => path,
+        }
+    }
+    pub fn is_local(&self) -> bool {
+        matches!(self, Repo::Local { .. })
+    }
+}
+
+/// `sftp:host:/absolute/path`, or an absolute local path.
+pub fn parse_repo(repo: &str) -> Result<Repo> {
+    let r = repo.trim();
+    if r.starts_with('/') {
+        if r.split('/').any(|c| c == "..") {
+            bail!("NUCLEUS_BACKUP_REPOSITORY: the path must contain no `..`");
+        }
+        let path = r.trim_end_matches('/');
+        if path.is_empty() {
+            bail!("NUCLEUS_BACKUP_REPOSITORY: the path cannot be /");
+        }
+        return Ok(Repo::Local { path: path.to_string() });
+    }
+    if r.starts_with("sftp:") {
+        return Ok(Repo::Sftp(parse_sftp_repo(r)?));
+    }
+    bail!("NUCLEUS_BACKUP_REPOSITORY must be sftp:host:/absolute/path or an absolute local path")
 }
 
 /// One `findmnt -P` line.
@@ -184,18 +226,28 @@ pub enum ProbeError {
     Output(anyhow::Error),
 }
 
-/// Run the probe over SSH and decide.
+/// Run the probe for `path` of `repo` (over SSH, or locally for a local
+/// repository) and decide.
 pub async fn check(
-    host: &str,
+    repo: &Repo,
     path: &str,
     expected_uuid: &str,
     connect_timeout_secs: u32,
 ) -> std::result::Result<Verdict, ProbeError> {
-    let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args(["-o", "BatchMode=yes", "-o", &format!("ConnectTimeout={connect_timeout_secs}"), "--", host])
-        .arg(probe_command(path))
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+    let mut cmd = match repo {
+        Repo::Sftp(r) => {
+            let mut c = tokio::process::Command::new("ssh");
+            c.args(["-o", "BatchMode=yes", "-o", &format!("ConnectTimeout={connect_timeout_secs}"), "--", &r.host])
+                .arg(probe_command(path));
+            c
+        }
+        Repo::Local { .. } => {
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.arg("-c").arg(probe_command(path));
+            c
+        }
+    };
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
     let limit = Duration::from_secs(u64::from(connect_timeout_secs) + 60);
     let out = match tokio::time::timeout(limit, cmd.output()).await {
         Err(_) => return Err(ProbeError::Ssh(format!("ssh did not finish within {}s", limit.as_secs()))),
@@ -237,6 +289,32 @@ mod tests {
         assert!(parse_sftp_repo("sftp:host:/srv/../etc").is_err());
         assert!(parse_sftp_repo("sftp:-oProxyCommand=x:/srv").is_err());
         assert!(parse_sftp_repo("sftp::/srv").is_err());
+    }
+
+    #[test]
+    fn local_and_sftp_repositories() {
+        assert_eq!(parse_repo("/srv/backups/r/").unwrap(), Repo::Local { path: "/srv/backups/r".into() });
+        assert!(parse_repo("/srv/backups/r").unwrap().is_local());
+        assert!(matches!(parse_repo("sftp:backup-host:/srv/r").unwrap(), Repo::Sftp(_)));
+        assert!(parse_repo("/").is_err());
+        assert!(parse_repo("/srv/../etc").is_err());
+        assert!(parse_repo("relative/r").is_err());
+        assert!(parse_repo("s3:https://x/b").is_err());
+    }
+
+    /// The local probe runs the same findmnt lines on this machine; on a
+    /// machine with findmnt it decides (here: the path is on the root
+    /// filesystem, so it is refused whatever the expected UUID).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_probe_refuses_the_root_filesystem() {
+        if std::process::Command::new("findmnt").arg("--version").output().is_err() {
+            return;
+        }
+        let t = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+        let repo = parse_repo(t.path().to_str().unwrap()).unwrap();
+        let v = check(&repo, repo.path(), "c0ffee00-1111-2222-3333-444455556666", 5).await.unwrap();
+        assert!(!v.passed(), "{v:?}");
     }
 
     #[test]

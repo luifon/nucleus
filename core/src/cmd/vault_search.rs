@@ -13,6 +13,11 @@
 //! Porter stemming and accent folding are on (`orcamento` finds `orçamento`).
 //! Credential notes and excluded folders are never indexed or returned.
 //!
+//! With ADR-047 vault sync on, the command first passes the sync gate's
+//! read guard: while this machine is syncing it waits (then fails), and
+//! when it works from its local copy every result says how old the copy is
+//! (a first line of text output, `vault_copy` in JSON).
+//!
 //! This command is the only writer of `memory/vault_index.db` (ADR-020,
 //! ADR-035). The dashboard runs `nucleus vault-search --reindex` before a
 //! search and reads the index read-only.
@@ -50,6 +55,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let settings = crate::config::Settings::load().context("loading settings")?;
     let workspace_root = settings.workspace_root()?;
     let vault = settings.obsidian.vault_dir();
+    let notice = crate::vault::sync::state::guard_with(&workspace_root, &settings.nodes, &settings.vault_sync, true).await?;
     let writer = index::Writer::open(&workspace_root).await?;
 
     let t0 = std::time::Instant::now();
@@ -70,6 +76,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         );
     }
     if cli.reindex && cli.query.is_empty() {
+        if let Some(n) = &notice {
+            eprintln!("{n}");
+        }
         return Ok(());
     }
     let query = cli.query.join(" ");
@@ -84,8 +93,18 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         h.snippet = h.snippet.replace(index::MATCH_START, "[").replace(index::MATCH_END, "]");
     }
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        #[derive(serde::Serialize)]
+        struct Out<'a> {
+            #[serde(flatten)]
+            result: &'a index::VaultSearchResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            vault_copy: Option<&'a str>,
+        }
+        println!("{}", serde_json::to_string_pretty(&Out { result: &result, vault_copy: notice.as_deref() })?);
         return Ok(());
+    }
+    if let Some(n) = &notice {
+        println!("({n})\n");
     }
     if result.hits.is_empty() {
         println!("no notes match {query:?}");

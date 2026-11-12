@@ -86,6 +86,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cfg = &settings.vault_check;
     let vault = settings.obsidian.vault_dir();
     let ex = Exclusions::load(&workspace_root)?;
+    // ADR-047 sync gate: no vault work while this machine syncs; a check
+    // on a local copy says how old the copy is.
+    if let Some(notice) = nucleus_core::vault::sync::state::read_guard(&workspace_root, true).await? {
+        eprintln!("{notice}");
+    }
     let link = settings
         .public_urls
         .nucleus
@@ -259,8 +264,8 @@ fn print_counts(r: &CheckReport) {
         r.run_id.map(|id| format!(", run #{id}")).unwrap_or_default(),
     );
     println!(
-        "  duplicates {} · broken links {} · orphans {} · stale inbox {} · frontmatter {} · unknown source {} · empty files {} · oversized {} · fixed {}",
-        c.duplicates, c.broken_links, c.orphans, c.stale_inbox, c.missing_frontmatter, c.unknown_source, c.empty_files, c.oversized, c.fixed
+        "  duplicates {} · broken links {} · orphans {} · stale inbox {} · frontmatter {} · unknown source {} · empty files {} · oversized {} · sync conflicts {} · fixed {}",
+        c.duplicates, c.broken_links, c.orphans, c.stale_inbox, c.missing_frontmatter, c.unknown_source, c.empty_files, c.oversized, c.sync_conflicts, c.fixed
     );
     let not_applied = r
         .findings
@@ -286,6 +291,7 @@ fn print_report(r: &CheckReport, show: usize) {
         (check::KIND_UNKNOWN_SOURCE, "unknown source"),
         (check::KIND_EMPTY_FILE, "empty files"),
         (check::KIND_OVERSIZED, "oversized, not checked"),
+        (check::KIND_SYNC_CONFLICT, "sync conflicts, not merged"),
     ];
     for (kind, label) in kinds {
         let items: Vec<_> = r.findings.iter().filter(|f| f.kind == kind).collect();

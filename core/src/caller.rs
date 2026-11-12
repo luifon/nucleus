@@ -80,12 +80,27 @@ pub struct Caller {
     /// Highest `hop:` of an agent message the current turn read; 0 when the
     /// turn read none or no transcript was found.
     pub inbound_hop: u8,
+    /// A Claude session is in the caller's process tree: a session the
+    /// operator started, a Nucleus session, or `CLAUDE_CODE_SESSION_ID` in
+    /// the environment. Such a caller is a model acting on what it read,
+    /// never the operator himself, even when [`Role::Operator`] lets it
+    /// use tasks (ADR-033).
+    pub in_session: bool,
 }
 
 impl Caller {
     /// The operator, for tests and in-process callers.
     pub fn operator() -> Self {
-        Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0 }
+        Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false }
+    }
+
+    /// The operator at a terminal: no Claude session in the process tree.
+    /// Decisions that change what agents load (accepting knowledge, turning
+    /// automatic mode on, retiring a profile, approving a file) need this;
+    /// a session the operator started is a model that may have read outside
+    /// text, so it can file suggestions but not decide them.
+    pub fn is_human_terminal(&self) -> bool {
+        self.role == Role::Operator && !self.in_session && self.inbound_hop == 0
     }
 
     /// A Nucleus session of any kind (chat, worker, other).
@@ -132,7 +147,8 @@ pub(crate) async fn caller_for(workspace_root: &Path, origin: &Origin, env_sessi
         _ => None,
     };
     let role = role_for(workspace_root, origin, env_session).await;
-    Caller { role, agent, session_id, inbound_hop }
+    let in_session = env_session.is_some() || !matches!(origin, Origin::Terminal);
+    Caller { role, agent, session_id, inbound_hop, in_session }
 }
 
 async fn role_for(workspace_root: &Path, origin: &Origin, env_session: Option<&str>) -> Role {
@@ -169,7 +185,7 @@ async fn role_for(workspace_root: &Path, origin: &Origin, env_session: Option<&s
     }
 }
 
-async fn session_is_worker(workspace_root: &Path, sid: &str) -> bool {
+pub(crate) async fn session_is_worker(workspace_root: &Path, sid: &str) -> bool {
     let path = workspace_root.join(TASKS_DB_PATH);
     if !path.exists() {
         return false;
@@ -185,7 +201,7 @@ async fn session_is_worker(workspace_root: &Path, sid: &str) -> bool {
     hit.is_some()
 }
 
-async fn session_is_chat(workspace_root: &Path, sid: &str) -> bool {
+pub(crate) async fn session_is_chat(workspace_root: &Path, sid: &str) -> bool {
     let path = workspace_root.join(WHATSAPP_DB_PATH);
     if !path.exists() {
         return false;
@@ -308,6 +324,24 @@ mod tests {
         assert_eq!(current_turn_hop_of(&prev), 1);
     }
 
+    /// Review H1: a Claude session the operator started is not the
+    /// operator at a terminal, and neither is any caller whose environment
+    /// names a Claude session.
+    #[tokio::test]
+    async fn only_a_terminal_without_a_claude_session_is_the_human_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let term = caller_for(ws, &Origin::Terminal, None).await;
+        assert!(term.is_human_terminal());
+        let op_session = caller_for(ws, &Origin::OperatorSession { session_id: Some("s1".into()) }, None).await;
+        assert_eq!(op_session.role, Role::Operator, "it keeps the operator's task rights (ADR-033)");
+        assert!(!op_session.is_human_terminal());
+        let env = caller_for(ws, &Origin::Terminal, Some("s2")).await;
+        assert!(!env.is_human_terminal());
+        assert!(!caller_for(ws, &Origin::Detached, None).await.is_human_terminal());
+        assert!(!caller_for(ws, &Origin::Unknown("x".into()), None).await.is_human_terminal());
+    }
+
     #[test]
     fn scope_hash_is_hex_sha256() {
         assert_eq!(
@@ -358,6 +392,8 @@ mod tests {
                 scope: scope.map(str::to_string),
                 worker: worker.map(str::to_string),
                 session_id: None,
+                automation: None,
+                node: None,
             })
         };
         let ws = dir.path();

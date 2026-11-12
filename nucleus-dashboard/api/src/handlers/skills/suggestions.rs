@@ -106,6 +106,8 @@ pub(super) async fn accept(
     payload: Result<Json<AcceptSuggestionReq>, JsonRejection>,
 ) -> Result<Json<SuggestionAcceptResp>, SkillsError> {
     same_origin(&headers)?;
+    // Accepting changes what sessions may do: ADR-040 §6.
+    s.gate.check(&headers).map_err(SkillsError::Gate)?;
     let Json(req) = payload?;
     let pool = writable(&s, req.id).await?;
     // Both locks are held through the `.nucleus` commit, as for a move or

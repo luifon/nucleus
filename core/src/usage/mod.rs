@@ -43,7 +43,7 @@ const MAX_WARNINGS: usize = 20;
 /// Open for writing (the refresh). Applies migrations.
 pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
     let pool = crate::db::open(&workspace_root.join(DB_PATH)).await?;
-    crate::migrate::migrate(&pool, schema::MIGRATIONS).await?;
+    crate::migrate::migrate(&pool, &schema::SCHEMA).await?;
     Ok(pool)
 }
 

@@ -16,6 +16,9 @@ distiller = { path = "../chores/distiller" }
 skill-gap-learner = { path = "../chores/skill-gap-learner" }
 vault-check = { path = "../chores/vault-check" }
 backup = { path = "../chores/backup" }
+delete-guard = { path = "../tools/hooks/delete-guard" }
+generations = { path = "../chores/generations" }
+deploy = { path = "../chores/deploy" }
 discord = { path = "../messaging/discord" }
 gmail = { path = "../messaging/gmail" }
 news-fetcher = { path = "../news/fetcher" }
@@ -26,3 +29,4 @@ anyhow = { workspace = true }
 [dev-dependencies]
 sqlx = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"

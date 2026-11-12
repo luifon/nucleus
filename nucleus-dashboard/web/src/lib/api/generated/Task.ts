@@ -50,4 +50,25 @@ workdir: string | null,
  * The worker's tool posture ([`WorkerProfile`]): `agentic`,
  * `read-only` or `code`.
  */
-profile: string, };
+profile: string,
+/**
+ * The agent profile the worker session runs as (ADR-042): its label
+ * for the run log and usage attribution (ADR-016, ADR-034). `None`:
+ * the generic `tasks` label.
+ */
+agent_label: string | null,
+/**
+ * The node the task runs on (ADR-047), set when the worker places it.
+ * `None`: this machine, as before nodes (always so while `[nodes]
+ * enabled` is false).
+ */
+host: string | null,
+/**
+ * The node the operator pinned the task to, if any.
+ */
+host_pin: string | null,
+/**
+ * The task's requirements as JSON ([`crate::node::placement::Requirements`]);
+ * `None`: none.
+ */
+requirements: string | null, };

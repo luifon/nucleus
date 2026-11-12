@@ -19,6 +19,7 @@
 // Schema: `sent_messages`, created by ChatSessionStore (db.ts).
 
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import { PLACEHOLDER_MAX_AGE_SECONDS, proto, type WAMessage } from "@whiskeysockets/baileys";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -38,7 +39,7 @@ export class SentMessageStore {
   readonly maxRows: number;
 
   constructor(dbPath: string, opts: SentStoreOptions = {}) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.retentionMs = Math.max(opts.retentionMs ?? SENT_RETENTION_MS, SENT_MIN_RETENTION_MS);
     this.maxRows = Math.max(1, Math.floor(opts.maxRows ?? SENT_MAX_ROWS));

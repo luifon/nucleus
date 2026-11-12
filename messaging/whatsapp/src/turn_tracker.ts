@@ -8,6 +8,12 @@
 // (`system` record with subtype `turn_duration`). The chat engine delivers
 // each turn's final text exactly once from these events, instead of
 // returning the first text followed by a quiet transcript.
+//
+// A turn_end also names the tools whose failed calls in the turn no later
+// success of the same tool answered (`tool_failures`, ADR-044; omitted when
+// none): the engine adds a note for each one its reply does not mention.
+
+import { FailureLog } from "./checked_output.js";
 
 export type TrackEvent =
   | { type: "prompt"; origin: string; text: string; starts_turn: boolean }
@@ -18,7 +24,7 @@ export type TrackEvent =
   | { type: "bg_finished"; id: string }
   | { type: "bg_never_started"; id: string }
   | { type: "compacted"; trigger: string }
-  | { type: "turn_end"; final_text: string | null; pending_bg: number };
+  | { type: "turn_end"; final_text: string | null; pending_bg: number; tool_failures?: string[] };
 
 export class TurnTracker {
   private partial = "";
@@ -26,6 +32,8 @@ export class TurnTracker {
   private lastMsgId: string | null = null;
   private lastMsgText = "";
   private readonly pendingBg = new Set<string>();
+  /** Tool calls and failures of the open turn (ADR-044). */
+  private readonly failures = new FailureLog();
 
   /** True while a turn has started and not yet ended. */
   turnOpen(): boolean {
@@ -102,6 +110,7 @@ export class TurnTracker {
         // Tool results are part of the running turn, not prompts. A failed
         // result of a background call means the command never started (the
         // permission classifier or the operator refused it).
+        if (this.open) this.failures.toolResults(content);
         for (const b of content) {
           if (b?.type === "tool_result" && b.is_error === true && typeof b.tool_use_id === "string") {
             if (this.pendingBg.delete(b.tool_use_id)) out.push({ type: "bg_never_started", id: b.tool_use_id });
@@ -125,6 +134,7 @@ export class TurnTracker {
       this.open = true;
       this.lastMsgId = null;
       this.lastMsgText = "";
+      this.failures.reset();
     }
     out.push({ type: "prompt", origin, text, starts_turn: startsTurn });
   }
@@ -145,6 +155,7 @@ export class TurnTracker {
       this.lastMsgId = id;
       this.lastMsgText = "";
     }
+    if (this.open) this.failures.assistant(msg);
     if (!Array.isArray(msg.content)) return;
     let text = "";
     for (const b of msg.content) {
@@ -168,7 +179,11 @@ export class TurnTracker {
     this.open = false;
     this.lastMsgId = null;
     this.lastMsgText = "";
-    out.push({ type: "turn_end", final_text: finalText, pending_bg: this.pendingBg.size });
+    const toolFailures = this.failures.failures();
+    this.failures.reset();
+    const ev: Extract<TrackEvent, { type: "turn_end" }> = { type: "turn_end", final_text: finalText, pending_bg: this.pendingBg.size };
+    if (toolFailures.length > 0) ev.tool_failures = toolFailures;
+    out.push(ev);
   }
 }
 

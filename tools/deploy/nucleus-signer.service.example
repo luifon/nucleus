@@ -1,0 +1,39 @@
+# ADR-047 signer broker on a Linux control plane (the homelab), as a systemd
+# *system* service running as its own OS user. Installed by
+# tools/deploy/setup-signer-user.sh, which substitutes __SIGNER_USER__.
+#
+# The broker holds the control plane's node signing key and signs a node
+# request only for a task's own worker process (it reads the workspace's
+# memory/tasks.db read-only). It must not run as the workspace user.
+# RuntimeDirectory gives the socket's folder (/run/nucleus-signer, 0755: the
+# workspace user connects; the broker checks its peer credentials).
+# The configuration directory is root-owned (nucleus.toml and .env copied
+# from the workspace), so the workspace user cannot point the broker at
+# another key, socket or ledger.
+
+[Unit]
+Description=Nucleus node signer broker (ADR-047)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=__SIGNER_USER__
+Group=__SIGNER_USER__
+WorkingDirectory=/etc/nucleus-signer
+ExecStart=/usr/local/lib/nucleus-signer/nucleus node signer
+Environment=NUCLEUS_LOG=info
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+RuntimeDirectory=nucleus-signer
+RuntimeDirectoryMode=0755
+StateDirectory=nucleus-signer
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/run/nucleus-signer
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

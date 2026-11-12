@@ -1,0 +1,26 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus weekly vault check (ADR-035)
+#
+# ADR-035: the weekly vault check. The service manager wakes it hourly; the
+# command itself decides whether the [vault_check] cron in nucleus.toml
+# (default Sunday 20:00) is due, so the schedule is a nucleus.toml setting and
+# a missed slot runs at the next wake. Deterministic: no claude session, so no
+# NUCLEUS_CLAUDE_BIN.
+#
+# Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
+# PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
+
+[Unit]
+Description=Nucleus weekly vault check (ADR-035)
+
+[Service]
+Type=oneshot
+WorkingDirectory=__USER_HOME__/Development/nucleus
+ExecStart=__USER_HOME__/Development/nucleus/target/release/nucleus vault-check --scheduled
+Environment=TZ=__TZ__
+Environment=NUCLEUS_LOG=info
+Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:__USER_HOME__/Development/nucleus/memory/vault-check.log
+StandardError=append:__USER_HOME__/Development/nucleus/memory/vault-check.log
+TimeoutStartSec=infinity

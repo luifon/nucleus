@@ -1,7 +1,11 @@
 # ADR-041 — Delete guard and write sandbox
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted; implemented 2026-11-12 (both layers built and tested).
+Installed nowhere: the operator installs the delete guard on each machine,
+and the sandbox is off (`[sandbox] enabled = false`) until it is turned on
+in the order of §3. What was built, and the decisions taken in the review
+rounds, are in [ADR-041-implementation-notes.md](ADR-041-implementation-notes.md).
 
 **Relates to:**
 - [ADR-003](ADR-003-permissions.md) — extended. ADR-003 blocks `rm` through
@@ -56,13 +60,19 @@ can delete.
      2026-11-11): `mv` or `cp` onto an existing file or folder, `dd of=`
      onto an existing file, `sed -i` and other in-place edits, `git rm`,
      and `git stash drop` / `git stash clear`.
-3. **First attempt.** The hook runs the dry run itself: glob expansion,
-   `find` without `-delete`, `git clean -n`, `rsync --dry-run`, or the
-   matching docker list command. It refuses the command and returns the
-   exact list of what would be deleted, plus a hash of that list.
-4. **Second attempt.** The session runs the command again with the hash.
-   The hook computes the list again and allows the command only if the
-   list is unchanged.
+3. **First attempt.** The hook runs the dry run itself, with its own
+   code only: it runs nothing the command names and writes nothing (its own
+   glob expansion and `find`, read-only git, GET requests to the docker
+   daemon's API, SQLite opened read-only, its own rsync comparison). It
+   refuses the command and returns the exact list of what would be
+   deleted, plus a single-use token bound to the session, the working
+   folder, the command and the SHA-256 of the list.
+4. **Second attempt.** The session runs the command again with
+   `# delete-guard: <token>` at its end. The hook computes the list again
+   and lets the command pass only if the token was issued for this
+   session, folder, command and list less than 10 minutes ago; the token
+   then is spent. To let a command run the hook prints nothing, so the
+   normal permission flow still decides.
 5. **Always to the operator**, even with a matching hash, when:
    - the list has more than 20 items; or
    - a path is outside the working folder, `/tmp` and Nucleus `memory/`;
@@ -102,12 +112,16 @@ can delete.
    Script files and build tools pass: what a program does is the
    sandbox's job (section 2).
 7. **Distribution.** The hook is global: it runs on every machine and in
-   every session, bots included. Its file is committed in the Nucleus
-   repository under `tools/hooks/`, because it is useful on its own. An
-   install script adds it to the user-level Claude Code settings file on
-   each machine. The hook is installed on every machine and every session
-   from the start; the staged rollout of section 3 applies only to the
-   sandbox.
+   every session, bots included. It is a standalone binary, `delete-guard`
+   (crate `tools/hooks/delete-guard/`, wrapper `tools/hooks/delete-guard.sh`;
+   `nucleus delete-guard hook|check` runs the same code), so a machine
+   without a Nucleus build can use it. `tools/hooks/install-delete-guard.sh`
+   copies the binary and the wrapper to `~/.local/share/nucleus/hooks/`,
+   adds one entry to the user-level Claude Code settings file and writes the
+   machine's configuration (`~/.config/nucleus/delete-guard.toml`: the
+   allowed and protected folders, the `[approvals]` program). The hook is
+   installed on every machine at once; the order of section 3 applies only
+   to the sandbox.
 
 ### 2. Layer 2 — the write sandbox
 
@@ -124,14 +138,50 @@ paths in `sandbox.filesystem.allowWrite`.
   vault, the cargo home folder, the npm global folder, `.nucleus/`, and
   Nucleus `memory/`. Bot sessions need a list per `SessionProfile`
   (ADR-020).
+- Sessions that no launcher gives its own sandbox settings (a deep link,
+  the desktop app, an IDE extension, a session started from bash) get a
+  user-level fallback: the sandbox on, the working folder and the temp
+  folder writable, and the deny list every profile has. The fallback holds
+  no `allowWrite` list, so it widens no session.
+- Agentic bot sessions start in the workspace, which Claude Code makes
+  writable. Their profile denies every entry of the workspace root except
+  `memory/`, `.nucleus/` and configured names, so their commands cannot
+  change the source, the build output or the git repository.
+- Each session gets its settings at launch (`--settings`): the Rust
+  sessions from their `SessionProfile`, the WhatsApp sessions from the
+  same binary's answer, the operator's terminal sessions from the `claude`
+  function of `tools/claude-wrapper.zsh`
+  (`~/.config/nucleus/sandbox/interactive.json`, written by
+  `tools/sandbox/install-sandbox-settings.sh`). `nucleus sandbox
+  settings|show|collect|doctor` renders the settings, shows a profile's
+  lists, proposes `allowWrite` entries from the violations in the
+  transcripts, and checks the machine.
 
-### 3. Sandbox rollout
+### 3. Turning the sandbox on
 
-1. The operator's interactive sessions on the Mac, for one week. Collect
-   the `allowWrite` entries those sessions need.
+The switch is `[sandbox] enabled` in `nucleus.toml` (default `false`;
+while it is off every Nucleus session passes the sandbox off). It is
+turned on in this order:
+
+1. The operator's interactive sessions on the Mac, for one week, with
+   `nucleus sandbox collect` gathering the `allowWrite` entries those
+   sessions need (`[sandbox.extra_write]`).
 2. Bot sessions, with per-profile lists. Tested in a bot session first,
    because global hooks and settings run in bot sessions too.
-3. The homelab.
+3. The homelab (`nucleus sandbox doctor` checks bubblewrap there).
+
+### 4. Reminder commands
+
+A reminder's condition watcher and fallback command (ADR-024, ADR-006) run
+from the minute tick outside every sandbox. The tick runs one only when
+`memory/reminder-commands.db` records its SHA-256, and the hashes of the
+files it runs, under a MAC with the approvals key. A command set from the
+operator's terminal is recorded at once. One set from any Claude session
+(a bot, a task, a skill fire, the operator's own session) is stored with
+the reminder and waits for an ADR-040 request of kind `reminder_command`,
+which shows the exact command; Nucleus records it when the operator
+approves. `reminders authorize --all-existing` records, from the
+operator's terminal, the commands that existed before the store.
 
 ## Consequences
 
@@ -160,17 +210,28 @@ paths in `sandbox.filesystem.allowWrite`.
 - **The hook alone.** Python scripts and build tools delete without the
   hook seeing it; the sandbox covers them.
 
-## Open questions / footnotes
+## Decisions taken at build time (former open questions)
 
-1. Whether ADR-003's `Bash(rm:*)` denylist entry stays next to the guard
-   or is replaced by it is not decided.
-2. How the session passes the hash on the second attempt (an environment
-   prefix or a marker in the command) is decided at build time; the
-   parser must read it.
-3. The paths of the protected top-level folders differ per machine, so
-   they are configured per machine, outside committed files.
-4. The hash algorithm for the action hash and the manifest hash is shared
-   with ADR-040 and is decided at build time.
+1. ADR-003's `Bash(rm *)` denylist entry is still in the bot profiles,
+   next to the guard; whether the guard replaces it is not decided.
+2. The session passes the token as a trailing comment,
+   `# delete-guard: <token>`; it counts only when the command parses to the
+   same syntax tree with and without it.
+3. The allowed and protected folders are configured per machine in
+   `~/.config/nucleus/delete-guard.toml`, outside committed files. The home
+   folder is always protected.
+4. Every hash is SHA-256: the manifest hash over the sorted list lines, the
+   action hash over the tool name, the working folder, the session id and
+   the command (the same action hash as ADR-040).
+5. Sessions that no launcher covers get the user-level fallback (§2):
+   `[sandbox] user_fallback = true`.
+6. Agentic sessions keep the workspace as their working folder, with the
+   denies of §2.
+
+Still open: footnote 1, the sandbox's network side (bot commands that use tmux, the
+docker socket or a local HTTP server may need `network` entries per
+profile), and the other points under "Open questions" in the
+implementation notes.
 
 ## Verification
 
@@ -199,8 +260,8 @@ paths in `sandbox.filesystem.allowWrite`.
   installed on a machine, it is tested in a bot session; a delete there
   goes through both attempts, and an escalated delete reaches WhatsApp
   through ADR-040.
-- Sandbox: in each rollout stage, a command that writes outside the
+- Sandbox: at each step of §3, a command that writes outside the
   allowed folders fails, a write into an `allowWrite` path succeeds, and a
   Python script that deletes outside the allowed folders fails. Each bot
-  profile is tested with its own list in a bot session before stage 2 is
-  enabled.
+  profile is tested with its own list in a bot session before step 2 of §3
+  is turned on.

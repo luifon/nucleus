@@ -1,5 +1,6 @@
 // Uses node:sqlite (Node 22.5+, stable in Node 24). No native build needed.
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -52,7 +53,7 @@ export class ChatSessionStore {
 
   constructor(dbPath: string) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -303,6 +304,12 @@ export class ChatSessionStore {
       ["reply_status", "reply_status TEXT"],
       ["reply_outbound_id", "reply_outbound_id INTEGER"],
       ["reply_error", "reply_error TEXT"],
+      // ADR-044: code-written note lines the producer attached (a task
+      // result's notes); the engine adds them below the session's reply.
+      ["reply_notes", "reply_notes TEXT"],
+      // ADR-044: when the checked work started (a task's start); the
+      // reply's own statements are checked from then.
+      ["reply_check_since", "reply_check_since TEXT"],
     ]);
     addColumnsIfMissing(this.db, "chat_inbound", [
       // The complete message text; text_preview stays the short form the
@@ -502,7 +509,7 @@ export class PendingStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
   }
 
@@ -642,7 +649,7 @@ export class OutboundQueueStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
   }
 
@@ -996,7 +1003,7 @@ export class PendingPlansStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
   }
 

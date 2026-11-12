@@ -32,6 +32,7 @@
 // Tables are created by ChatSessionStore (db.ts); construct that first.
 
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import { createHash } from "node:crypto";
 import { fill } from "./texts.js";
 
@@ -80,6 +81,11 @@ export interface InboxRow {
   /** Set when the producer wants the session's reply sent (a task result's
    *  digest request): the outbound dedup key of that reply. */
   replyKey: string | null;
+  /** ADR-044: note lines to add below that reply; null for none. */
+  replyNotes: string | null;
+  /** ADR-044: RFC 3339 time the reply's statements are checked from (the
+   *  task's start); null: the reply's turn start. */
+  replyCheckSince: string | null;
 }
 
 /** One note the boot sweep (or a stopped session) queued. */
@@ -190,7 +196,7 @@ export class TurnStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
   }
@@ -663,7 +669,7 @@ export class TurnStore {
     return (
       this.db
         .prepare(
-          `SELECT id, chat, sender, payload, attempts, enqueued_at, reply_key FROM session_inbox
+          `SELECT id, chat, sender, payload, attempts, enqueued_at, reply_key, reply_notes, reply_check_since FROM session_inbox
             WHERE status = 'pending' ORDER BY id LIMIT ?`,
         )
         .all(limit) as any[]
@@ -675,6 +681,8 @@ export class TurnStore {
       attempts: r.attempts,
       enqueuedAt: r.enqueued_at,
       replyKey: r.reply_key ?? null,
+      replyNotes: r.reply_notes ?? null,
+      replyCheckSince: r.reply_check_since ?? null,
     }));
   }
 

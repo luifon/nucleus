@@ -1,5 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control
+  Nucleus news fetcher (ADR-031)
+
+  Two runs a day (ADR-031). The widget shows a rolling 24h window, so the
+  evening run refreshes it without discarding the morning's. On the control
+  plane the widget feed directory ([news] widget_feed_dir) is a Syncthing
+  folder shared with the Mac, where the notch widget reads it (ADR-047).
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -22,22 +32,10 @@
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
-    <!-- Two runs a day (ADR-031). The widget shows a rolling 24h window, so
-         the evening run refreshes it without discarding the morning's. -->
     <key>StartCalendarInterval</key>
     <array>
-        <dict>
-            <key>Hour</key>
-            <integer>9</integer>
-            <key>Minute</key>
-            <integer>0</integer>
-        </dict>
-        <dict>
-            <key>Hour</key>
-            <integer>19</integer>
-            <key>Minute</key>
-            <integer>0</integer>
-        </dict>
+        <dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+        <dict><key>Hour</key><integer>19</integer><key>Minute</key><integer>0</integer></dict>
     </array>
     <key>RunAtLoad</key>
     <false/>

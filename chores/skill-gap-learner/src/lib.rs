@@ -16,10 +16,9 @@
 //!
 //! Every model pass files skill suggestions for the operator; none writes a
 //! skill. The operator accepts or rejects them (`nucleus skills
-//! suggestions`, the dashboard). At the end of the run, when any pass filed
-//! or revised suggestions that are still pending, one WhatsApp notice goes
-//! to the operator's DM with their count and the dashboard link
-//! ([`notice`]).
+//! suggestions`, the dashboard). Pending suggestions reach WhatsApp only in
+//! the daily "what needs you" message (ADR-046), which replaced the nightly
+//! notice of ADR-038.
 //!
 //! `sweep`, `backfill` and `promote` run steps 1, 2 and 3 alone, with
 //! `--limit` and `--dry-run` for a manual check (a dry run works on a
@@ -27,7 +26,6 @@
 //! sessions whose completed turns have waited too long for review, for the
 //! heartbeat; it writes nothing.
 
-mod notice;
 mod parts;
 mod prefilter;
 mod promote;
@@ -390,7 +388,7 @@ async fn backlog(workspace_root: &Path, settings: &Settings, hours: u32) -> Resu
 }
 
 /// What the nightly run's passes did: their summary lines, the first error,
-/// and every suggestion they filed or revised (the notice counts them).
+/// and every suggestion they filed or revised (the run logs their count).
 #[derive(Default)]
 struct Nightly {
     lines: Vec<String>,
@@ -429,7 +427,7 @@ async fn nightly_sweep(workspace_root: &Path, settings: &Settings, out: &mut Nig
             }
             Err(e) => {
                 // The suggestions filed before the error are stored: they
-                // still get their notice.
+                // are still counted.
                 if let Some(failed) = e.downcast_ref::<sweep::PassFailed>() {
                     out.filed.extend(failed.report.created.iter().map(|(id, _)| *id));
                     out.filed.extend(&failed.report.revised);
@@ -437,34 +435,6 @@ async fn nightly_sweep(workspace_root: &Path, settings: &Settings, out: &mut Nig
                 out.fail(format!("{} pass failed: {e:#}", pass.as_str()));
             }
         }
-    }
-}
-
-/// Queue the WhatsApp notice for the suggestions the run filed or revised
-/// that are still pending (none when there are none). A failure is logged;
-/// it does not stop the run.
-async fn notify_suggestions(workspace_root: &Path, settings: &Settings, filed: &[i64]) {
-    let cfg = &settings.skill_learner;
-    if !cfg.notify || filed.is_empty() {
-        return;
-    }
-    let result = async {
-        let pool = skill_learner::open(workspace_root).await?;
-        let pending = notice::new_pending(&pool, filed).await?;
-        if pending.is_empty() {
-            return Ok(None);
-        }
-        let store = skill_learner::store_id(&pool).await?;
-        let wa = nucleus_core::whatsapp_queue::open(workspace_root).await?;
-        notice::queue(&wa, &store, &cfg.texts, settings.public_urls.nucleus.as_deref(), &pending)
-            .await
-            .map(|row| row.map(|r| (r, pending.len())))
-    }
-    .await;
-    match result {
-        Ok(Some((row, n))) => tracing::info!("learn: queued the WhatsApp notice for {n} new suggestion(s) (outbound #{row})"),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("learn: the WhatsApp notice for new suggestions was not queued: {e:#}"),
     }
 }
 
@@ -532,7 +502,7 @@ async fn library_review(
     let lib = review::Library::load(&pool, &roots, summary_fn(workspace_root)()).await?;
     match review::review(&backend, &pool, workspace_root, &roots, &lib, task, origin).await {
         Ok(o) => {
-            // The suggestions are stored: they are returned (for the notice)
+            // The suggestions are stored: they are returned (and counted)
             // even when the run row cannot be closed.
             let mut filed: Vec<i64> = o.created.iter().map(|(id, _, _)| *id).collect();
             filed.extend(o.revised.iter().map(|(_, new)| *new));
@@ -567,8 +537,9 @@ async fn library_review(
 /// (ADR-038), the candidate workflows, then the ADR-017 periodic arm: pure
 /// auto-archive of stale agent-created skills, the gap pass over recent
 /// diaries and the curator, both as suggestions. A step that fails does not
-/// stop the later ones; the run reports the first failure at the end, after
-/// the one WhatsApp notice for everything the run filed.
+/// stop the later ones; the run reports the first failure at the end.
+/// Pending suggestions are reported in the daily "what needs you" message
+/// (ADR-046), not by this run.
 async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     let operator_root = skills::personal_skills_root(workspace_root);
     let cfg = &settings.skill_learner;
@@ -613,8 +584,7 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     // run when nights were missed (ADR-029 watermark).
     let today = chrono::Local::now().date_naive();
     let floor = today - chrono::Duration::days(GAP_WINDOW_DAYS - 1);
-    // No `?` before the notice: the suggestions filed above get it whatever
-    // fails here.
+    // No `?` here: a failure is recorded and the later steps still run.
     let from = match chore_state::resume_date_after(workspace_root, LEARN_WATERMARK_KEY, GAP_WINDOW_DAYS - 1).await {
         Ok(d) => d.min(floor),
         Err(e) => {
@@ -667,8 +637,22 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         }
     };
 
-    // One notice for the whole run.
-    notify_suggestions(workspace_root, settings, &run.filed).await;
+    // 6. ADR-042 knowledge reviews of every engineer and area profile:
+    // the work-log review when there are new results, the size review when
+    // it is due. Each files at most one knowledge suggestion; none writes a
+    // knowledge file.
+    if cfg.enabled {
+        knowledge_reviews(workspace_root, settings, &mut run).await;
+    }
+
+    // The operator hears about pending suggestions in the daily "what
+    // needs you" message (ADR-046); the run only logs how many it filed.
+    let mut filed = run.filed.clone();
+    filed.sort_unstable();
+    filed.dedup();
+    if !filed.is_empty() {
+        tracing::info!("learn: {} suggestion(s) filed or revised this run", filed.len());
+    }
 
     let summary = format!("stale={stale} archived={} · {gap_summary} · {curate_summary}", archived.len());
     let nothing_happened = archived.is_empty()
@@ -691,6 +675,101 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
         Some(e) => bail!("skill-gap-learner: {e}"),
         None => Ok(()),
     }
+}
+
+async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut Nightly) {
+    let registry = match nucleus_core::agents::Registry::load_workspace(workspace_root, &nucleus_core::agents::pipeline_repos(settings)) {
+        Ok(r) => r,
+        Err(e) => {
+            run.fail(format!("knowledge reviews: loading the agent profiles failed: {e:#}"));
+            return;
+        }
+    };
+    let pool = match skill_learner::open(workspace_root).await {
+        Ok(p) => p,
+        Err(e) => {
+            run.fail(format!("knowledge reviews: opening the store failed: {e:#}"));
+            return;
+        }
+    };
+    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone() };
+    let lines =
+        nucleus_core::agents::knowledge_review::run_due(workspace_root, &pool, &settings.agents, &registry.profiles, &model).await;
+    for line in lines {
+        tracing::info!("learn: {line}");
+        run.lines.push(line);
+    }
+    // ADR-042 §3.8.2: the operator's own sessions in the repositories that
+    // have an engineer and in the area agents' folders.
+    if let Some(root) = nucleus_core::agents::repo_sessions::projects_root() {
+        let lines = nucleus_core::agents::knowledge_review::run_session_reviews(
+            workspace_root,
+            &pool,
+            &settings.agents,
+            &registry.profiles,
+            &root,
+            &nucleus_core::agents::knowledge_review::excluded_session_dirs(workspace_root, &settings.work.clones_dir, &settings.agents),
+            &model,
+        )
+        .await;
+        for line in lines {
+            tracing::info!("learn: {line}");
+            run.lines.push(line);
+        }
+    }
+
+    // ADR-042 §8: this month's track-record review items (once a month:
+    // a month that has them is left as it is).
+    match nucleus_core::agents::track_record::monthly_review(
+        workspace_root,
+        &pool,
+        &settings.agents,
+        &registry.profiles,
+        &nucleus_core::agents::track_record::this_month(),
+    )
+    .await
+    {
+        Ok(ids) if !ids.is_empty() => run.lines.push(format!("agent review: {} item(s) for this month", ids.len())),
+        Ok(_) => {}
+        Err(e) => run.fail(format!("the monthly agent review failed: {e:#}")),
+    }
+
+    // ADR-042 §6: pending suggestions of targets in automatic mode, after
+    // the second review and the code checks; then the digest of the edits.
+    // The reviewer is chosen by code: the Codex binary the operator
+    // recorded (`nucleus agents trust reviewer`). An unrecorded or changed
+    // binary stops the automatic edits for this run; suggestions wait.
+    use nucleus_core::skill_learner::auto_edit;
+    let codex = auto_edit::CodexReviewer::trusted(
+        &pool,
+        &settings.agents.codex_bin,
+        Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
+    )
+    .await;
+    match codex {
+        Ok(codex) => {
+            let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
+            let roots = skills::LibraryRoots::for_workspace(workspace_root);
+            let reviewers = auto_edit::Reviewers::new(&codex, &claude);
+            for line in auto_edit::process_pending(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, &reviewers).await {
+                tracing::info!("learn: {line}");
+                run.lines.push(line);
+            }
+        }
+        Err(e) => {
+            // Only worth a line when some target is in automatic mode.
+            let any_on = nucleus_core::skill_learner::auto::targets(&pool, settings.agents.auto_after_accepts)
+                .await
+                .map(|t| t.iter().any(|t| t.on))
+                .unwrap_or(false);
+            if any_on {
+                run.lines.push(format!("automatic edits did not run: {e:#}"));
+            }
+        }
+    }
+    // The operator sees each automatic edit for a day in the "what needs
+    // you" list and its daily message (ADR-046, `needs_you::sources::AutoEdits`);
+    // `nucleus agents auto digest` prints the terminal digest.
 }
 
 /// Archive agent-created, unpinned skills whose last activity is older than
@@ -818,6 +897,32 @@ fn read_all_diaries(workspace_root: &Path, diary_root_rel: &str, days: i64, budg
 
 #[cfg(test)]
 mod tests {
+    /// ADR-046 removed ADR-038's nightly WhatsApp notice: no file of this
+    /// crate queues an outbound message any more. Pending suggestions reach
+    /// the operator only through the daily "what needs you" message. (A
+    /// structural check: running `learn` end to end needs a review session.)
+    #[test]
+    fn the_learner_queues_no_whatsapp_message() {
+        let files = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("parts.rs", include_str!("parts.rs")),
+            ("prefilter.rs", include_str!("prefilter.rs")),
+            ("promote.rs", include_str!("promote.rs")),
+            ("review.rs", include_str!("review.rs")),
+            ("source.rs", include_str!("source.rs")),
+            ("sweep.rs", include_str!("sweep.rs")),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let on_disk = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "rs")).count();
+        assert_eq!(on_disk, files.len(), "a new source file must be added to this check");
+        let banned = [concat!("whatsapp", "_queue"), concat!("outbound", "_queue"), concat!("enqueue", "_text")];
+        for (name, text) in files {
+            for b in banned {
+                assert!(!text.contains(b), "{name} mentions {b}");
+            }
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
 

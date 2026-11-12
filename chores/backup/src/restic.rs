@@ -16,6 +16,26 @@ pub struct Restic {
     pub keychain_service: String,
     pub keychain_account: String,
     pub ssh_connect_timeout_secs: u32,
+    /// `[backup] password_file` (the homelab, ADR-047): restic reads the
+    /// password from this file instead of the login Keychain.
+    pub password_file: Option<PathBuf>,
+}
+
+/// Check `[backup] password_file`: absolute, a regular file (not a link),
+/// readable by its owner only.
+pub fn check_password_file(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !p.is_absolute() {
+        bail!("[backup] password_file must be absolute or start with ~/");
+    }
+    let meta = std::fs::symlink_metadata(p).with_context(|| format!("[backup] password_file {}", p.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("[backup] password_file {} is not a regular file", p.display());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!("[backup] password_file {} must be readable by its owner only (chmod 600)", p.display());
+    }
+    Ok(())
 }
 
 /// Keychain names go into restic's `--password-command`, which restic
@@ -41,28 +61,36 @@ impl Restic {
             keychain_service: keychain_service.to_string(),
             keychain_account: keychain_account.to_string(),
             ssh_connect_timeout_secs,
+            password_file: None,
         })
+    }
+
+    /// Read the password from `path` instead of the Keychain.
+    pub fn with_password_file(mut self, path: PathBuf) -> Result<Self> {
+        check_password_file(&path)?;
+        self.password_file = Some(path);
+        Ok(self)
     }
 
     /// The options every command shares. The password is read by restic
     /// from the login Keychain; it is never in this process's arguments,
     /// environment or logs.
     pub fn base_args(&self) -> Vec<String> {
-        vec![
-            "--repo".into(),
-            self.repository.clone(),
-            "--password-command".into(),
-            format!(
-                "/usr/bin/security find-generic-password -s {} -a {} -w",
-                self.keychain_service, self.keychain_account
-            ),
-            "--option".into(),
-            format!("sftp.args=-o BatchMode=yes -o ConnectTimeout={}", self.ssh_connect_timeout_secs),
-            // Wait for a lock another restic process holds instead of
-            // failing (a manual run during the scheduled one).
-            "--retry-lock".into(),
-            "10m".into(),
-        ]
+        let mut args: Vec<String> = vec!["--repo".into(), self.repository.clone()];
+        match &self.password_file {
+            Some(p) => args.extend(["--password-file".into(), p.to_string_lossy().into_owned()]),
+            None => args.extend([
+                "--password-command".into(),
+                format!("/usr/bin/security find-generic-password -s {} -a {} -w", self.keychain_service, self.keychain_account),
+            ]),
+        }
+        if self.repository.trim_start().starts_with("sftp:") {
+            args.extend(["--option".into(), format!("sftp.args=-o BatchMode=yes -o ConnectTimeout={}", self.ssh_connect_timeout_secs)]);
+        }
+        // Wait for a lock another restic process holds instead of failing
+        // (a manual run during the scheduled one).
+        args.extend(["--retry-lock".into(), "10m".into()]);
+        args
     }
 
     pub fn command(&self, args: &[String]) -> tokio::process::Command {
@@ -242,6 +270,25 @@ pub fn bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_repository_with_a_password_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let pw = t.path().join("pw");
+        std::fs::write(&pw, "x").unwrap();
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let r = Restic::new("restic", "/srv/backups/r", "nucleus-backup", "restic", 20).unwrap();
+        assert!(r.clone().with_password_file(pw.clone()).is_err(), "readable by others");
+        assert!(r.clone().with_password_file(PathBuf::from("pw")).is_err(), "relative");
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&pw, &link).unwrap();
+        assert!(r.clone().with_password_file(link).is_err(), "a link");
+        let args = r.with_password_file(pw.clone()).unwrap().base_args();
+        assert!(args.windows(2).any(|w| w[0] == "--password-file" && w[1] == pw.to_str().unwrap()));
+        assert!(!args.iter().any(|a| a.contains("security") || a.contains("sftp.args")), "{args:?}");
+    }
 
     #[test]
     fn keychain_names() {

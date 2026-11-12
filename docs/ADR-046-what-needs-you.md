@@ -1,7 +1,9 @@
 # ADR-046 — "What needs you" view
 
 Date: 2026-11-11
-Status: proposed
+Status: accepted (2026-11-11); implemented 2026-11-12, not installed. Not
+built: the job-application source (it lists nothing until that store
+exists). See [ADR-046-implementation-notes.md](ADR-046-implementation-notes.md).
 
 **Relates to:**
 - [ADR-015](ADR-015-nucleus-dashboard-unified-operator-app.md) — the
@@ -16,8 +18,12 @@ Status: proposed
   are reported through that daily message.
 - [ADR-040](ADR-040-operator-approvals.md) — every open approval request,
   including ADR-041 delete escalations, is listed.
-- ADR-042 (agent profiles) — the monthly agent track-record review and
-  knowledge suggestions are listed.
+- ADR-042 (agent profiles) — the monthly agent track-record review,
+  knowledge suggestions and the automatic edits of the last 24 hours are
+  listed.
+- ADR-039 (off-site amendment), ADR-047 (vault sync) — a failed, overdue or
+  nearly full off-site copy and a sync conflict the resolver left are
+  listed.
 - ADR-045 (browser logins through Vaultwarden) — login steps that need the
   operator are listed.
 - [ADR-036](ADR-036-work-items-and-issue-pipeline.md) — work items waiting
@@ -61,9 +67,14 @@ labelled as that source's text, after the secret filter and a length cap.
 - Skill suggestions (ADR-038) and knowledge suggestions (ADR-042).
 - Agent track-record reviews (ADR-042): the monthly keep / split / merge /
   retire recommendations.
+- Automatic edits of a skill or an agent's knowledge in the last 24 hours
+  (ADR-042 §6), each with the command that reverts it.
 - Failed reminder fires (ADR-006).
-- Job applications that need action.
-- Unanswered questions from sessions.
+- Off-site backup problems (ADR-039 amendment) and vault sync conflicts
+  (ADR-047 §5).
+- Job applications that need action (not built: no store yet).
+- Unanswered questions from sessions: the refinement agent of a work item
+  waiting for the operator's reply (footnote 2).
 
 ### 3. Dashboard page
 
@@ -118,14 +129,21 @@ item's page or from this view; one confirmation unlocks that browser for
   messages for the same pending suggestions; the old notice is removed in
   the same change.
 
-## Open questions / footnotes
+## Decisions taken at build time (former open questions)
 
-1. The dashboard route name and its place in the navigation are decided at
-   build time.
-2. "Unanswered questions from sessions" needs a source that records a
-   session's open question; which store holds it is decided at build time.
-3. The length cap for a source's own recommendation text on the dashboard
-   is decided at build time.
+1. The page is `/needs-you`, the first entry after the dashboard in the
+   sidebar's daily group; the sidebar entry and the top bar show the count
+   on every page.
+2. The only store that records a session's open question to the operator
+   is the work item thread (ADR-036): the refinement agent's wait for a
+   reply is the session-question source. Other sessions' questions need a
+   store before they can be listed.
+3. A source's own recommendation text is cut at 280 characters on the
+   dashboard, after the secret filter.
+
+The daily message is `[needs_you]` in `nucleus.toml` (`daily`, `days`,
+`time`, `[needs_you.texts]`), sent by the reminders tick; `nucleus needs-you
+list|preview` prints the list and the day's message.
 
 ## Verification
 

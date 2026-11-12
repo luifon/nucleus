@@ -146,6 +146,19 @@ schedule      = "30 5 * * *"
 log_path      = "memory/backup.log"
 diary_key     = "backup"
 
+[[agent]]
+name          = "generations-supervisor"
+class         = "maintenance"
+launch        = "launchd-cron"
+runtime       = "rust"
+launchd_label = "dev.nucleus.generations-supervisor"
+# ADR-043: the check window after an install of a new build. Runs from the
+# previous generation's copy (generations/supervisor/nucleus); launchd starts
+# it every minute so an open window continues after a reboot. Exits at once
+# when no window is open.
+schedule      = "* * * * *"
+log_path      = "memory/generations-supervisor.log"
+
 # ── infra (host process / scheduler; no operator persona) ──
 
 [[agent]]

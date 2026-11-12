@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { RefreshCw, Database } from "lucide-react";
 import PageShell from "@/components/PageShell";
 import Select from "@/components/Select";
@@ -7,12 +7,13 @@ import Tabs from "@/components/Tabs";
 import VaultFileRow from "@/components/vault/VaultFileRow";
 import VaultSearchPanel from "@/components/vault/VaultSearchPanel";
 import VaultCheckPanel from "@/components/vault/VaultCheckPanel";
+import VaultConflictsPanel from "@/components/vault/VaultConflictsPanel";
 import { useFetch } from "@/lib/hooks";
 import { listRecentVault, listVaultBuckets } from "@/lib/api";
+import { vaultTab, type VaultTab as TabValue } from "@/lib/vault";
 
 const ALL = "__all__";
 
-type TabValue = "recent" | "search" | "check";
 
 const SUBTITLES: Record<TabValue, string> = {
   recent:
@@ -21,20 +22,18 @@ const SUBTITLES: Record<TabValue, string> = {
     "Full-text search over the vault (ADR-035): titles, headings, tags, frontmatter and text. Credential notes and excluded folders are never indexed or shown.",
   check:
     "Weekly structural check (ADR-035): duplicates, broken links, orphans, stale inbox, frontmatter, sources, empty files. Written by nucleus vault-check.",
+  conflicts:
+    "Sync conflicts the resolver could not merge (ADR-047): compare the copy with the note, merge by hand, then delete the copy. Read from vault_sync.db.",
 };
-
-// Tabs map to routes so the WhatsApp summary can link straight to the
-// check (`/vault/check`).
-function tabFromParam(p: string | undefined): TabValue {
-  return p === "search" || p === "check" ? p : "recent";
-}
 
 export default function VaultPage() {
   const { tab: tabParam } = useParams();
+  const [query] = useSearchParams();
   const navigate = useNavigate();
-  const tab = tabFromParam(tabParam);
+  const tab = vaultTab(tabParam, query);
   const [bucket, setBucket] = useState<string>(ALL);
   const [checkRefresh, setCheckRefresh] = useState(0);
+  const [conflictsRefresh, setConflictsRefresh] = useState(0);
 
   const buckets = useFetch(listVaultBuckets);
   const files = useFetch(
@@ -64,6 +63,8 @@ export default function VaultPage() {
             onClick={() => {
               if (tab === "check") {
                 setCheckRefresh((n) => n + 1);
+              } else if (tab === "conflicts") {
+                setConflictsRefresh((n) => n + 1);
               } else {
                 buckets.refetch();
                 files.refetch();
@@ -82,6 +83,7 @@ export default function VaultPage() {
           { value: "recent", label: "recent" },
           { value: "search", label: "search" },
           { value: "check", label: "check" },
+          { value: "conflicts", label: "conflicts" },
         ]}
         value={tab}
         onChange={(next) => navigate(next === "recent" ? "/vault" : `/vault/${next}`)}
@@ -91,6 +93,8 @@ export default function VaultPage() {
         <VaultSearchPanel bucketOptions={options} />
       ) : tab === "check" ? (
         <VaultCheckPanel refreshKey={checkRefresh} />
+      ) : tab === "conflicts" ? (
+        <VaultConflictsPanel refreshKey={conflictsRefresh} />
       ) : (
         <>
           <div className="mb-5 flex flex-wrap items-center gap-4 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-4 py-2.5">

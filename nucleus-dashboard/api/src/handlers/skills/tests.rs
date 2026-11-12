@@ -24,12 +24,17 @@ impl Fixture {
         Self { _tmp: tmp, ws, home, roots, pool }
     }
 
+    /// A state whose ADR-040 confirmation passes (the routes behind it are
+    /// tested here; the refusal in `accept_needs_the_operator_confirmation`).
     fn state(&self) -> Arc<SkillsState> {
-        Arc::new(SkillsState::with_roots(
-            self.roots.clone(),
-            private_dir(&self.ws),
-            Some(self.pool.clone()),
-        ))
+        let mut st = SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone()));
+        st.gate = Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests());
+        Arc::new(st)
+    }
+
+    /// The production default: no operator confirmation set up.
+    fn locked_state(&self) -> Arc<SkillsState> {
+        Arc::new(SkillsState::with_roots(self.roots.clone(), private_dir(&self.ws), Some(self.pool.clone())))
     }
 
     fn global(&self) -> PathBuf {
@@ -719,6 +724,22 @@ mod suggestion_routes {
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
         let (_, review) = call(&app, "GET", &format!("/suggestions/detail?id={a}"), None).await;
         assert_eq!(review["suggestion"]["status"], "pending");
+    }
+
+    #[tokio::test]
+    async fn accept_needs_the_operator_confirmation() {
+        let f = Fixture::new().await;
+        let a = file(&f, SuggestionKind::Create, "service-deploy").await;
+        let app = router(f.locked_state());
+        let (_, review) = call(&app, "GET", &format!("/suggestions/detail?id={a}"), None).await;
+        let shown = review["draft_hash"].as_str().unwrap().to_string();
+        let (code, err) = call(&app, "POST", "/suggestions/accept", Some(serde_json::json!({"id": a, "draft_hash": shown}))).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{err}");
+        assert!(err["error"].as_str().unwrap().contains("confirmation"), "{err}");
+        assert!(!f.roots.personal.join("service-deploy").exists());
+        // Reading and rejecting stay on ADR-015's model.
+        let (code, _) = call(&app, "GET", "/suggestions", None).await;
+        assert_eq!(code, StatusCode::OK);
     }
 
     #[tokio::test]

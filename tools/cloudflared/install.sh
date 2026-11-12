@@ -4,6 +4,7 @@
 #
 # Usage:
 #   TUNNEL_UUID=<uuid> ./tools/cloudflared/install.sh
+#   TUNNEL_UUID=<uuid> ./tools/cloudflared/install.sh --homelab   # homelab.yaml.example
 #
 # Placeholders substituted:
 #   __USER_HOME__          → $HOME
@@ -30,6 +31,18 @@ if [ -f "$WORKSPACE_ROOT/.env" ]; then
 fi
 
 : "${TUNNEL_UUID:?TUNNEL_UUID is required (cloudflared tunnel create <name>; look up the UUID)}"
+
+# ADR-047: the homelab's tunnel carries no Nucleus route (ADR-011).
+if [ "${1:-}" = "--homelab" ]; then
+  dest="$SCRIPT_DIR/homelab.yaml"
+  sed -e "s|__USER_HOME__|$HOME|g" -e "s|__TUNNEL_UUID__|$TUNNEL_UUID|g" \
+    "$SCRIPT_DIR/homelab.yaml.example" > "$dest"
+  if grep -q "$(echo "${NUCLEUS_PUBLIC_URL:-//none}" | sed -E 's#^[a-z]+://##; s#/.*$##')" "$dest"; then
+    echo "refusing: $dest names the Nucleus hostname" >&2; rm -f "$dest"; exit 1
+  fi
+  echo "wrote $dest (tunnel=$TUNNEL_UUID); next: cp $dest ~/.cloudflared/config.yml && restart cloudflared"
+  exit 0
+fi
 
 # Extract `host` from a URL like https://foo.bar/path → foo.bar.
 host_from_url() {

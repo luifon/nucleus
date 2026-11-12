@@ -551,6 +551,113 @@ pub async fn pr_state(gh: &dyn GhRunner, repo: &str, url: &str, branch: &str, au
     })
 }
 
+/// A merged pull request of `repo` that reverts pull request `number`
+/// (head branch `branch`): GitHub's revert button names the new head branch
+/// `revert-<number>-<branch>` and writes `Reverts <repo>#<number>` as the
+/// body's line; either one, on a pull request that is merged, counts.
+/// Returns its URL.
+pub async fn find_revert(gh: &dyn GhRunner, repo: &str, number: u64, branch: &str) -> Result<Option<String>> {
+    let line = format!("reverts {}#{number}", repo.to_ascii_lowercase());
+    let head = format!("revert-{number}-{branch}");
+    let pick = |v: &serde_json::Value| {
+        v.as_array().and_then(|a| {
+            a.iter()
+                .find(|p| {
+                    p["mergedAt"].as_str().is_some_and(|m| !m.is_empty())
+                        && (p["headRefName"].as_str() == Some(head.as_str())
+                            || p["body"].as_str().is_some_and(|b| b.lines().any(|l| l.trim().to_ascii_lowercase() == line)))
+                })
+                .and_then(|p| p["url"].as_str())
+                .map(str::to_string)
+        })
+    };
+    let by_body = gh_json(
+        gh,
+        args(&[
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "merged",
+            "--search",
+            &format!("\"Reverts {repo}#{number}\" in:body"),
+            "--limit",
+            "30",
+            "--json",
+            "url,body,headRefName,mergedAt",
+        ]),
+    )
+    .await?;
+    if let Some(url) = pick(&by_body) {
+        return Ok(Some(url));
+    }
+    // A revert whose body was edited: GitHub's head branch name (review L8).
+    let by_head = gh_json(
+        gh,
+        args(&["pr", "list", "--repo", repo, "--state", "merged", "--head", &head, "--limit", "30", "--json", "url,body,headRefName,mergedAt"]),
+    )
+    .await?;
+    Ok(pick(&by_head))
+}
+
+/// `PUBLIC`, `PRIVATE` or `INTERNAL`, as GitHub reports the repository's
+/// visibility.
+pub async fn repo_visibility(gh: &dyn GhRunner, repo: &str) -> Result<String> {
+    let v = gh_json(gh, args(&["repo", "view", repo, "--json", "visibility"])).await?;
+    v["visibility"].as_str().map(|s| s.to_ascii_uppercase()).context("gh repo view gave no visibility")
+}
+
+/// A comment on a pull request, before the collaborator filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrComment {
+    pub author: String,
+    pub body: String,
+    /// `review`, `review-comment` or `comment`.
+    pub kind: &'static str,
+    pub url: Option<String>,
+    pub at: Option<String>,
+}
+
+/// Most pages (100 each) read per comment list of a pull request.
+const PR_COMMENT_PAGES: u32 = 3;
+
+/// The reviews, line comments and conversation comments of pull request
+/// `number` in `repo`, oldest first within each list. Empty bodies (an
+/// approval without text) are skipped. The caller filters by author.
+pub async fn pr_comments(gh: &dyn GhRunner, repo: &str, number: u64) -> Result<Vec<PrComment>> {
+    let mut out = Vec::new();
+    for (path, kind, at_key) in [
+        (format!("repos/{repo}/pulls/{number}/reviews"), "review", "submitted_at"),
+        (format!("repos/{repo}/pulls/{number}/comments"), "review-comment", "created_at"),
+        (format!("repos/{repo}/issues/{number}/comments"), "comment", "created_at"),
+    ] {
+        for page in 1..=PR_COMMENT_PAGES {
+            let v = gh_json(gh, args(&["api", "-X", "GET", &path, "-f", "per_page=100", "-f", &format!("page={page}")])).await?;
+            let arr = v.as_array().cloned().with_context(|| format!("{path} did not return a list"))?;
+            let n = arr.len();
+            for c in arr {
+                let body = c["body"].as_str().unwrap_or_default().trim().to_string();
+                let author = c["user"]["login"].as_str().unwrap_or_default().to_string();
+                if body.is_empty() || author.is_empty() {
+                    continue;
+                }
+                out.push(PrComment {
+                    author,
+                    body,
+                    kind,
+                    url: c["html_url"].as_str().map(str::to_string),
+                    at: c[at_key].as_str().map(str::to_string),
+                });
+            }
+            if n < 100 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Open a DRAFT pull request. Never merges; never marks it ready.
 pub async fn create_draft_pr(
     gh: &dyn GhRunner,
@@ -686,6 +793,22 @@ pub(crate) mod tests {
             }
             Ok(answer)
         }
+    }
+
+    #[tokio::test]
+    async fn a_revert_whose_body_was_edited_is_found_by_its_head_branch() {
+        let gh = FakeGh::default();
+        gh.on("in:body", true, "[]", "");
+        let merged = serde_json::json!([{ "url": "https://example.invalid/acme/widget/pull/9", "body": "Edited.", "headRefName": "revert-5-nucleus/item-1", "mergedAt": "2026-09-28T00:00:00Z" }]);
+        gh.on("--head revert-5-nucleus/item-1", true, &merged.to_string(), "");
+        let url = find_revert(&gh, "acme/widget", 5, "nucleus/item-1").await.unwrap();
+        assert_eq!(url.as_deref(), Some("https://example.invalid/acme/widget/pull/9"));
+        // An open revert does not count.
+        let gh = FakeGh::default();
+        gh.on("in:body", true, "[]", "");
+        let open = serde_json::json!([{ "url": "u", "body": "", "headRefName": "revert-5-nucleus/item-1", "mergedAt": null }]);
+        gh.on("--head revert-5-nucleus/item-1", true, &open.to_string(), "");
+        assert_eq!(find_revert(&gh, "acme/widget", 5, "nucleus/item-1").await.unwrap(), None);
     }
 
     pub(crate) fn issue_json(n: u64, labels: &[&str], state: &str, updated: &str) -> serde_json::Value {

@@ -11,18 +11,32 @@
 # Install: cargo builds with the `install-build` profile (Cargo.toml) into
 # target/install-build/, which no job runs. This script copies
 # target/install-build/nucleus to a temporary file in target/release/, signs
-# and verifies the copy, and moves it over target/release/nucleus.
-# target/release/nucleus is written only by that final `mv`, never in place:
-# macOS stops a signed file that was changed in place when it launches it
-# ("Code Signature Invalid", termination reason CODESIGNING), and an in-place
-# change also affects the running processes of the old file. If signing or verification fails, target/release/nucleus stays
-# unchanged.
+# and verifies the copy, and hands it to `<copy> generations install`
+# (ADR-043), which keeps it as a numbered generation in [generations] dir
+# (default generations/, outside target/), snapshots the databases whose
+# schema the build changes, moves a copy over target/release/nucleus by a
+# rename, restarts the jobs that keep a process of the binary, and starts the
+# check window supervisor from the previous generation. The last 3
+# generations are kept; `nucleus rollback` installs the previous one.
+# target/release/nucleus is only ever replaced by a rename, never changed in
+# place: macOS stops a signed file that was changed in place when it launches
+# it ("Code Signature Invalid", termination reason CODESIGNING), and an
+# in-place change also affects the running processes of the old file. If
+# signing, verification or the install's checks fail, target/release/nucleus
+# stays unchanged.
 #
 # target/release/ holds only the installed binary. After every install this
 # script deletes every other entry there (deps/, build/, .fingerprint/, … from
 # a bare `cargo build --release`), so cargo cannot later change the installed
 # file through its hard link to deps/nucleus-<hash>. Running processes of the
 # old binary keep the file they have open.
+#
+# Linux (ADR-047 nodes): there is no code signing and no Full Disk Access
+# grant. The script skips the identity check and the signing, and the
+# generations install checks the build by its SHA-256 instead (the copy moved
+# into place must be a stored generation's binary). After the install the
+# installed file must have the hash of the copy. The launchd job check is
+# skipped; the install's check window reads the systemd units.
 #
 # Job check: after the install, `tools/launchd/check.sh --since <build start>
 # --repair --start` checks the launchd jobs (tools/launchd/README.md). A failed
@@ -48,10 +62,21 @@ IDENTIFIER="${NUCLEUS_CODESIGN_ID:-dev.nucleus}"
 BIN="target/release/nucleus"
 BUILT="target/install-build/nucleus"
 JOB_CHECK="$REPO/tools/launchd/check.sh"
+OS="$(uname -s)"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
 
 verify() {
   local path="${1:-$BIN}"
   [ -f "$path" ] || { echo "✖ $path not built" >&2; return 1; }
+  if [ "$OS" = Linux ]; then
+    [ -x "$path" ] || { echo "✖ $path is not executable" >&2; return 1; }
+    echo "✓ $path (Linux: no code signing; sha256 $(sha256_of "$path"))"
+    return 0
+  fi
   if ! codesign --verify --strict "$path" 2>/dev/null; then
     echo "✖ $path fails signature verification" >&2; return 1
   fi
@@ -119,7 +144,7 @@ fi
 # No -v: a self-signed certificate is untrusted by design and never appears in
 # the "valid identities" list. Trust is irrelevant here — the privacy grant
 # matches on the leaf certificate hash, not on a trust chain.
-if ! security find-identity -p codesigning | grep -qF "$CN"; then
+if [ "$OS" != Linux ] && ! security find-identity -p codesigning | grep -qF "$CN"; then
   echo "✖ no code-signing identity '$CN' in the keychain." >&2
   echo "  Run ./tools/codesign/create-identity.sh first (ADR-030)." >&2
   exit 1
@@ -142,10 +167,36 @@ cp "$BUILT" "$NEW"
 chmod 755 "$NEW"
 
 # --force because the linker already ad-hoc signed it; we replace that.
-codesign --force --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
+if [ "$OS" != Linux ]; then
+  codesign --force --sign "$CN" --identifier "$IDENTIFIER" "$NEW"
+fi
 verify "$NEW"
-mv -f "$NEW" "$BIN"
+NEW_SHA="$(sha256_of "$NEW")"
+
+# ADR-043: the new build becomes a generation and is moved into place by the
+# install, which also opens the check window.
+BUILT_AT="$(stat -f %m "$BUILT" 2>/dev/null || stat -c %Y "$BUILT")"
+SOURCE_REV="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)"
+if [ -n "$SOURCE_REV" ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  SOURCE_REV="$SOURCE_REV+changes"
+fi
+# NUCLEUS_INSTALL_WITHOUT_WINDOW=1: install even when the installed build
+# cannot supervise this build's check window (the install says so and is
+# refused otherwise); there is then no automatic rollback (ADR-043).
+WITHOUT_WINDOW=""
+[ "${NUCLEUS_INSTALL_WITHOUT_WINDOW:-}" = 1 ] && WITHOUT_WINDOW="--without-window"
+if ! "$NEW" generations install --binary "$REPO/$NEW" --root "$REPO" --built-at "$BUILT_AT" \
+    ${SOURCE_REV:+--source-rev "$SOURCE_REV"} ${WITHOUT_WINDOW:+"$WITHOUT_WINDOW"}; then
+  echo "✖ the install of the new build failed (see above)" >&2
+  exit 1
+fi
 verify "$BIN"
+if [ "$OS" = Linux ] && [ "$(sha256_of "$BIN")" != "$NEW_SHA" ]; then
+  # A build identical to the installed generation is reported unchanged and
+  # has the same hash; any other hash is not this build.
+  echo "✖ $BIN does not have the hash of the new build ($NEW_SHA)" >&2
+  exit 1
+fi
 
 # target/release/ holds only the installed binary.
 removed="$(find target/release -mindepth 1 -maxdepth 1 ! -name nucleus -print | sort)"
@@ -159,6 +210,11 @@ fi
 
 if [ "$JOB_CHECK_ON" = 0 ]; then
   echo "job check skipped (--no-job-check)"
+  exit 0
+fi
+
+if [ "$OS" = Linux ]; then
+  echo "job check skipped on Linux: tools/launchd/check.sh checks launchd jobs; the check window reads the systemd units"
   exit 0
 fi
 

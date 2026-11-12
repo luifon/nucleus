@@ -14,6 +14,8 @@
 use anyhow::{Result, bail};
 use std::ffi::OsString;
 
+mod schemas;
+
 const USAGE: &str = "\
 nucleus — Nucleus services and operator tools
 
@@ -26,9 +28,12 @@ Services (run by launchd):
   discord               Discord bot daemon
   gmail-metabolism      daily inbox sweep
   vault-check           weekly structural check of the Obsidian vault
-  backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore)
+  backup <sub>          encrypted daily backup to the homelab (run|status|plan|guard|snapshots|check|restore|offsite)
   news-fetcher          feed pull + profile ranking → widget feed
   dashboard             web dashboard + API
+  node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)
+  vault-sync <sub>      the vault on every node (run|gate|status|resolve|conflicts|stignore|commit)
+  deploy <sub>          job templates from tools/jobs.toml and the control-plane move (units|move)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -37,8 +42,25 @@ Operator tools:
   skills <sub>          skill suggestions (suggestions list|show|accept|…, suggest)
   usage <sub>           token and cost accounting (refresh|report)
   tasks <sub>           background tasks (start|list|status|output|cancel|sweep)
+  needs-you <sub>       what waits on you (list|preview)
   work <sub>          issue pipeline (tick|list|show|reply|approve-plan|…)
   events <sub>          report and list pipeline events (emit|list)
+  approvals <sub>       ask-me-first approvals (hook|list|show|allow|deny|rules|tick|…)
+  delete-guard <sub>    Bash PreToolUse hook: dry run before deletes (hook|check)
+  actions <sub>         Nucleus's own actions from its stores (list|check)
+  engineers <sub>       per-repository engineers (list|add|resolve|show|ask|publish|output)
+  areas <sub>           area agents (list|run)
+  agents <sub>          agent profiles: knowledge, reviews, automatic mode, track record
+  secrets <sub>         credential cleanup scan, read-only (scan|cleanup)
+  sandbox <sub>         Claude Code write sandbox lists (settings|show|collect|doctor)
+  broker <sub>          login broker (serve|status|unlock|lock|login)
+
+Updates (ADR-043):
+  generations <sub>     kept builds and the check window (install|supervise|status|keep|rollback-now)
+  rollback              install the previous generation again
+  self-test             check this build without writing to the databases
+  schema-versions       the migration versions of every database, as JSON
+  --version             print the version
 
 Every command accepts --help.
 ";
@@ -59,6 +81,10 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // ADR-043 (review r3 L1): every store migrates only its registered
+    // schema, so a database missing from the registry fails at its first
+    // open instead of running without update snapshots.
+    nucleus_core::migrate::install_registry(schemas::ALL);
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
         print!("{USAGE}");
@@ -67,13 +93,54 @@ async fn main() -> Result<()> {
     let cmd = argv.remove(1);
     let name = cmd.to_string_lossy().to_string();
 
+    // Read by the install and by every check round of the window (ADR-043):
+    // no tracing setup, no settings, no I/O.
+    if matches!(name.as_str(), "--version" | "-V" | "version") {
+        println!("nucleus {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    // ADR-043 §4: while a rollback restores database snapshots, no command
+    // that can write to them runs (the rollback and the checks still do).
+    // `deploy move` sets and lifts the ADR-047 move fence and is the only
+    // `deploy` subcommand exempt from the gate (review M4).
+    let gate_name = if name == "deploy" && deploy_subcommand(&argv[1..]).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
+    nucleus_core::restore_gate::check(&gate_name, &nucleus_core::restore_gate::roots_of_this_process())?;
+
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
     let mut sub: Vec<OsString> = vec![OsString::from(format!("nucleus {name}"))];
     sub.extend(argv.into_iter().skip(1));
 
+    // The delete guard (ADR-041) is a Claude Code hook: its stdout is the
+    // hook's JSON answer, so it runs before any logging is set up and never
+    // logs.
+    if name == "delete-guard" {
+        std::process::exit(delete_guard::run(sub));
+    }
+
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(name.as_str(), "tasks" | "session-send" | "session-search" | "work" | "events" | "skills") {
+    if matches!(
+        name.as_str(),
+        "tasks"
+            | "session-send"
+            | "session-search"
+            | "work"
+            | "events"
+            | "skills"
+            | "approvals"
+            | "actions"
+            | "generations"
+            | "rollback"
+            | "self-test"
+            | "schema-versions"
+            | "engineers"
+            | "areas"
+            | "agents"
+            | "secrets"
+            | "sandbox"
+            | "deploy"
+    ) {
         nucleus_core::init_tracing_stderr();
     } else {
         nucleus_core::init_tracing();
@@ -97,6 +164,7 @@ async fn main() -> Result<()> {
             nucleus_dashboard::run(sub).await
         }
         "reminders" => reminders::run(sub).await,
+        "needs-you" => reminders::needs_you::run(sub).await,
         "skill-gap-learner" => skill_gap_learner::run(sub).await,
         "gmail-metabolism" => gmail::run(sub).await,
         "session-search" => nucleus_core::cmd::session_search::run(sub).await,
@@ -109,6 +177,24 @@ async fn main() -> Result<()> {
         "tasks" => nucleus_core::cmd::tasks::run(sub).await,
         "work" => nucleus_core::cmd::work::run(sub).await,
         "events" => nucleus_core::cmd::events::run(sub).await,
+        "approvals" => nucleus_core::cmd::approvals::run(sub).await,
+        "actions" => nucleus_core::cmd::actions::run(sub).await,
+        "generations" => generations::run(sub).await,
+        "rollback" => generations::run_rollback(sub).await,
+        "self-test" => generations::run_self_test(sub, schemas::ALL).await,
+        "schema-versions" => {
+            no_args(&name, &sub, "print the migration versions of every database as JSON")?;
+            generations::print_schema_versions(schemas::ALL)
+        }
+        "engineers" => nucleus_core::cmd::engineers::run(sub).await,
+        "areas" => nucleus_core::cmd::areas::run(sub).await,
+        "agents" => nucleus_core::cmd::agents::run(sub).await,
+        "node" => nucleus_core::cmd::node::run(sub).await,
+        "secrets" => nucleus_core::cmd::secrets::run(sub).await,
+        "sandbox" => nucleus_core::cmd::sandbox::run(sub).await,
+        "broker" => nucleus_core::cmd::broker::run(sub).await,
+        "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
+        "deploy" => deploy::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())
@@ -117,5 +203,41 @@ async fn main() -> Result<()> {
             eprint!("{USAGE}");
             bail!("unknown command: {other}");
         }
+    }
+}
+
+/// The subcommand of `nucleus deploy …`, past its global options (`--root
+/// <dir>` or `--root=<dir>`, review N-L5): `deploy --root X move …` is a
+/// move as much as `deploy move --root X …`.
+fn deploy_subcommand(args: &[OsString]) -> Option<String> {
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(|a| a.to_string_lossy().to_string()) {
+        if a == "--root" {
+            i += 2;
+        } else if a.starts_with("--root=") {
+            i += 1;
+        } else {
+            return Some(a);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod deploy_gate_tests {
+    use super::deploy_subcommand;
+    use std::ffi::OsString;
+
+    fn v(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_move_subcommand_is_found_past_the_global_root() {
+        assert_eq!(deploy_subcommand(&v(&["move", "status"])).as_deref(), Some("move"));
+        assert_eq!(deploy_subcommand(&v(&["--root", "/w", "move", "reopen"])).as_deref(), Some("move"));
+        assert_eq!(deploy_subcommand(&v(&["--root=/w", "move"])).as_deref(), Some("move"));
+        assert_eq!(deploy_subcommand(&v(&["--root", "/w", "units", "write"])).as_deref(), Some("units"));
+        assert_eq!(deploy_subcommand(&v(&["--root"])), None);
     }
 }

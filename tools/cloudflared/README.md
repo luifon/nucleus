@@ -57,3 +57,16 @@ Placeholders substituted at install time:
 The generated `nucleus.yaml` (and `~/.cloudflared/config.yml`) encode your
 specific tunnel UUID, credential path, and hostnames — gitignored. Only
 `nucleus.yaml.example` is checked in.
+
+## ADR-047: the homelab and the Mac's route
+
+The dashboard never goes through the tunnel (ADR-011); moving the control
+plane to the homelab does not change that. Two helpers:
+
+- `remove-route.sh [--config <file>] [--host <hostname>] [--apply]` removes
+  one hostname's ingress rule (default: the dashboard's) from a config,
+  keeping a `.pre-adr047.bak` copy and validating the result. Run it on the
+  Mac after the move, so no copy of the dashboard's route is left there.
+- `homelab.yaml.example` (`TUNNEL_UUID=<uuid> ./tools/cloudflared/install.sh
+  --homelab`) is the homelab tunnel's base: a 404 catch-all and no Nucleus
+  route; routes of other projects are added above it.

@@ -1,0 +1,101 @@
+# ADR-047 final state — the HOMELAB (the control plane): the sections of
+# nucleus.toml that differ from nucleus.toml.example on this machine.
+#
+# Build the homelab's nucleus.toml from nucleus.toml.example and replace each
+# table below with the one here (`nucleus deploy` does not merge files for
+# you; a test merges the two to check they parse). Machine names, tailnet
+# addresses, device IDs and keys identify your setup: they go in the
+# untracked nucleus.toml, never here; the values below are placeholders
+# (100.64.0.20 is the homelab, 100.64.0.10 the Mac).
+#
+# .env on this machine:   NUCLEUS_MACHINE_ROLE=control
+#                         NUCLEUS_BACKUP_REPOSITORY=/<backup disk>/<nucleus repository>   (local: ADR-047)
+#                         NUCLEUS_BACKUP_HDD_UUID=<the HDD's filesystem UUID>
+#                         NUCLEUS_SYNCTHING_API_KEY=<from tools/syncthing/setup.sh>
+
+# ── nodes and placement ─────────────────────────────────────────────────
+# Placement is on: the control plane places a task that opts in (a pin, or a
+# requirement only another node meets) on that node. Mac-only work (Apple
+# Mail, EventKit, the notch widget, browser logins) declares app:/login:
+# requirements and goes to the Mac; everything else runs here.
+[nodes]
+enabled = true
+name = "homelab"
+# The control plane does not serve a node daemon itself in this layout (no
+# [[nodes.callers]]); bind stays set so `nucleus node caps` reports the
+# address. Its tailnet address only.
+bind = "100.64.0.20:7787"
+max_sessions = 6
+workdir_roots = ["~/Development"]
+toolchains = ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
+repos = [{ name = "nucleus", path = "~/Development/nucleus" }]
+logins = ["gh"]
+mac_apps = []
+identity = "localapi"
+tailscale_socket = "/var/run/tailscale/tailscaled.sock"
+# The signer broker runs as its own OS user (tools/deploy/setup-signer-user.sh).
+signer_socket = "/run/nucleus-signer/signer.sock"
+# Broker side (read by `nucleus node signer`): the workspace user's uid and
+# this workspace's tasks.db, read-only.
+signer_client_uid = 1001
+signer_tasks_db = "/home/<worker user>/Development/nucleus/memory/tasks.db"
+key_file = "/var/lib/nucleus-signer/node-key.pk8"
+
+# The Mac, the node for Mac-only work. A tagged device: name it by its full
+# MagicDNS name and tag (never a short name).
+[[nodes.peers]]
+name = "mac"
+url = "http://100.64.0.10:7787"
+tailscale_node = "mac.example-tailnet.ts.net"
+tailscale_tag = "tag:nucleus-mac"
+
+# ── vault sync: the homelab is the primary ────────────────────────────────
+[vault_sync]
+enabled = true
+primary = true
+syncthing_url = "http://127.0.0.1:8384"
+folder_id = "nucleus-vault"
+reach_timeout_secs = 120
+sync_timeout_secs = 900
+history = true
+history_cron = "0 * * * *"
+history_git_dir = "memory/vault_history.git"
+
+[[vault_sync.peers]]
+name = "mac"
+device_id = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
+
+# ── news: the widget's feed reaches the Mac through Syncthing ────────────
+# news-fetcher runs here (it owns memory/news.db); the notch widget on the
+# Mac reads the same folder, shared by tools/syncthing/setup.sh.
+[news]
+widget_feed_dir = "~/nucleus-news-feed"
+
+# ── backup: the homelab backs itself up to its own HDD ────────────────────
+# A local repository (NUCLEUS_BACKUP_REPOSITORY is an absolute path); the
+# HDD guard runs the same findmnt probe locally. No login Keychain on Linux:
+# the password is a file only this user can read (chmod 600).
+[backup]
+password_file = "~/.config/nucleus/restic-password"
+staging_dir = "~/.cache/nucleus-backup"
+snapshot_host = "nucleus"
+paths = [
+  "memory", ".nucleus", ".env", "nucleus.toml",
+  ".claude/settings.local.json",
+  "messaging/whatsapp/auth",
+  "docs/ROADMAP.md", "docs/TODO.md", "docs/PRIVATE.md",
+  "tools/cloudflared/*.yaml",
+  "{claude_project}", "{vault}",
+  "~/.claude/settings.json", "~/.claude/CLAUDE.md", "~/.claude/skills",
+  "~/.claude/hooks",
+  "~/.cloudflared",
+  "~/.config/commit-guard", "~/.config/git/hooks",
+  "~/.config/systemd/user/nucleus-*",
+]
+# The off-site job runs on this machine: its status file is local.
+offsite_status = "/var/lib/nucleus-backup-offsite/status.json"
+
+# ── updates: the Linux service check ──────────────────────────────────────
+[generations]
+service_check = ["tools/systemd/check.sh", "--since", "{since}"]
+restart_services = true
