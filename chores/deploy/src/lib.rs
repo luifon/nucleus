@@ -12,7 +12,7 @@ pub mod units;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use nucleus_core::proc_tree::{self, Origin};
+use nucleus_core::proc_tree::{self, Origin, Snapshot};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,6 +62,16 @@ enum UnitsCmd {
 enum MoveCmd {
     /// What an export would copy, and what stops it now. Changes nothing.
     Plan,
+    /// Once, on the machine that runs the control plane and never moved it:
+    /// record it as the first control plane (the genesis record), so it
+    /// reads `live` and may export (review M-A).
+    Init {
+        /// Required: this machine runs the control plane today, and no other does.
+        #[arg(long)]
+        first_control_plane: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Copy the state into a bundle and fence this machine.
     Export {
         /// The bundle directory to create (outside the workspace).
@@ -91,19 +101,27 @@ enum MoveCmd {
         #[arg(long)]
         start: bool,
         /// The bundle's move id, as the dry run prints it (confirms the bundle).
+        /// The import then asks, on this terminal, for the source's hand-over
+        /// token and, once every check passed, for its confirmation.
         #[arg(long)]
         move_id: Option<String>,
-        /// Read the hand-over token from stdin, piped from the source's
-        /// `deploy move hand-over` (the import refuses without it).
-        #[arg(long)]
-        hand_over_stdin: bool,
     },
-    /// On the source, at import time: record that the move was handed over
-    /// and print its token for the target's import (pipe it, never show it).
-    /// Refused after a reopen; after it, `reopen` is refused.
+    /// On the source, in a terminal, step 1: show the move's hand-over token
+    /// for the target's import, after you typed the code shown. Records
+    /// nothing. Refused after a reopen.
     HandOver {
         #[arg(long)]
         move_id: String,
+    },
+    /// On the source, in a terminal, step 2: the target's import passed its
+    /// checks and shows a proof. Records the hand-over (from then on `reopen`
+    /// is refused; the rollback is the reverse move) and prints the
+    /// confirmation the import asks for.
+    Confirm {
+        #[arg(long)]
+        move_id: String,
+        #[arg(long)]
+        proof: String,
     },
     /// Clear the gate of a move whose export or import was killed half-way.
     Abort {
@@ -121,10 +139,6 @@ enum MoveCmd {
         /// shows no import of this move.
         #[arg(long, default_value = "")]
         target_checked: String,
-        /// Reopen although the move was handed over: only when the target's
-        /// import never started (its `deploy move status` shows no import).
-        #[arg(long)]
-        after_hand_over: bool,
         #[arg(long)]
         dry_run: bool,
         /// Enable and start the control plane's jobs again.
@@ -168,8 +182,9 @@ fn workspace_root(given: Option<PathBuf>) -> PathBuf {
 /// Who may run what. Reading is open to the operator's terminal and
 /// sessions and to Nucleus sessions; writing templates is the operator's;
 /// a move (which fences or replaces the control plane) is the operator's
-/// terminal only.
-fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
+/// terminal only. `strict`: the caller is a terminal with no `claude`
+/// process on it at all ([`strict_terminal`]).
+fn authorize(origin: &Origin, strict: bool, cmd: &Cmd) -> Result<()> {
     let read_only = matches!(
         cmd,
         Cmd::Units { cmd: UnitsCmd::Check | UnitsCmd::List { .. } }
@@ -182,16 +197,21 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
                     | MoveCmd::Reopen { dry_run: true, .. }
                     | MoveCmd::Retire { dry_run: true, .. }
                     | MoveCmd::Abort { dry_run: true, .. }
+                    | MoveCmd::Init { dry_run: true, .. }
             }
     );
-    // The hand-over runs on the source over ssh from the target's terminal
-    // (no controlling terminal there): the operator's terminal or a detached
-    // process, never a Claude or Nucleus session (review N-H1).
-    if matches!(cmd, Cmd::Move { cmd: MoveCmd::HandOver { .. } }) {
+    // Review L-1: the token and the hand-over decision are the operator's,
+    // typed in a terminal. A detached process (setsid, ssh without a
+    // terminal) is refused, and so is a process on a terminal where a
+    // `claude` process runs (a session's command that forked away from it
+    // keeps that terminal). The CLI then asks for a code shown on /dev/tty.
+    if matches!(cmd, Cmd::Move { cmd: MoveCmd::HandOver { .. } | MoveCmd::Confirm { .. } }) {
         return match origin {
-            Origin::Terminal | Origin::Detached => Ok(()),
             Origin::Unknown(r) => bail!("nucleus deploy cannot identify its caller: {r}"),
-            _ => bail!("the hand-over is run by the target's import (ssh from its terminal), not by a Claude or Nucleus session"),
+            Origin::Terminal if strict => Ok(()),
+            Origin::Terminal => bail!("a Claude session runs on this terminal; run the hand-over in a terminal of its own"),
+            Origin::Detached => bail!("the hand-over is typed in a terminal on this machine (no terminal here: a detached process, or ssh without -t)"),
+            _ => bail!("the hand-over is the operator's, in a terminal; not a Claude or Nucleus session"),
         };
     }
     match origin {
@@ -205,6 +225,114 @@ fn authorize(origin: &Origin, cmd: &Cmd) -> Result<()> {
     }
 }
 
+/// A terminal with no `claude` process on it and none above the caller
+/// (review L-1): [`proc_tree::classify`] says Terminal, the caller has a
+/// controlling terminal, and no `claude` process shares it.
+fn strict_terminal(s: &Snapshot) -> bool {
+    s.tty.is_some() && proc_tree::classify(s) == Origin::Terminal && !s.tty_peers.iter().any(|n| n.claude)
+}
+
+// ── the operator's terminal (/dev/tty) ─────────────────────────────────────
+
+/// The controlling terminal, read and written directly: what a command
+/// shows there never passes through its stdout or stdin.
+struct Tty {
+    r: std::io::BufReader<std::fs::File>,
+    w: std::fs::File,
+}
+
+impl Tty {
+    fn open() -> Result<Tty> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|e| anyhow::anyhow!("this needs a terminal (/dev/tty: {e})"))?;
+        Ok(Tty { w: f.try_clone()?, r: std::io::BufReader::new(f) })
+    }
+
+    fn say(&mut self, text: &str) -> Result<()> {
+        use std::io::Write;
+        self.w.write_all(text.as_bytes())?;
+        self.w.flush()?;
+        Ok(())
+    }
+
+    /// One line typed on the terminal; without echo when `echo` is false.
+    fn ask(&mut self, prompt: &str, echo: bool) -> Result<String> {
+        use std::io::BufRead;
+        use std::os::fd::AsRawFd;
+        self.say(prompt)?;
+        let fd = self.w.as_raw_fd();
+        // SAFETY: termios is plain data; tcgetattr fills it for a valid fd.
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        let quiet = !echo && unsafe { libc::tcgetattr(fd, &mut old) } == 0;
+        if quiet {
+            let mut new = old;
+            new.c_lflag &= !libc::ECHO;
+            // SAFETY: a termios copied from tcgetattr, for the same fd.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &new) };
+        }
+        let mut line = String::new();
+        let r = self.r.read_line(&mut line);
+        if quiet {
+            // SAFETY: restores the attributes read above.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+            let _ = self.say("\n");
+        }
+        r?;
+        Ok(line.trim().to_string())
+    }
+}
+
+/// A code to type back: 6 characters that are hard to confuse.
+fn random_code() -> Result<String> {
+    use std::io::Read;
+    const ALPHABET: &[u8] = b"ACDEFHJKMNPRTUVWXY3479";
+    let mut r = [0u8; 6];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut r)?;
+    Ok(r.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect())
+}
+
+/// Show a code on the terminal and require it typed back (review L-1).
+fn require_typed_code(tty: &mut Tty, what: &str) -> Result<()> {
+    let code = random_code()?;
+    tty.say(&format!("{what}: type {code} to go on (anything else stops here)\n"))?;
+    let typed = tty.ask("code: ", true)?;
+    if !typed.eq_ignore_ascii_case(&code) {
+        bail!("the code was not typed; nothing shown, nothing changed");
+    }
+    Ok(())
+}
+
+/// The import's side of the hand-over, asked on its terminal.
+struct TtyHandOver;
+
+impl moving::HandOver for TtyHandOver {
+    fn token(&self, m: &moving::BundleManifest) -> Result<String> {
+        let mut t = Tty::open()?;
+        t.say(&format!(
+            "The import needs the hand-over of move {id}. In a terminal on {host} (its own terminal, or ssh -t), run:\n  {step}\n\
+             type the code it shows there; it then shows the token. Enter that token here (it is not echoed).\n",
+            id = m.move_id,
+            host = m.source_host,
+            step = moving::hand_over_step(m)
+        ))?;
+        t.ask("hand-over token: ", false)
+    }
+
+    fn confirm(&self, m: &moving::BundleManifest, proof: &str) -> Result<String> {
+        let mut t = Tty::open()?;
+        t.say(&format!(
+            "Every check passed here. In the terminal on {host}, run:\n  {step}\n\
+             It records the hand-over there (from then on only the reverse move undoes the move). Enter the confirmation it prints.\n",
+            host = m.source_host,
+            step = moving::confirm_step(m, proof)
+        ))?;
+        t.ask("confirmation: ", true)
+    }
+}
+
 const WRITER_TIMEOUT: Duration = Duration::from_secs(30);
 /// `deploy move live`: exit status for standby, and for a state that cannot
 /// be decided (any other status, a missing binary included, is unknown too).
@@ -213,8 +341,9 @@ pub const LIVE_UNKNOWN_EXIT: i32 = 4;
 
 pub async fn run(args: Vec<OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
-    let origin = proc_tree::origin();
-    authorize(&origin, &cli.cmd)?;
+    let snap = proc_tree::snapshot();
+    let origin = proc_tree::classify(&snap);
+    authorize(&origin, strict_terminal(&snap), &cli.cmd)?;
     let root = workspace_root(cli.root);
     match cli.cmd {
         Cmd::Units { cmd } => run_units(&root, cmd),
@@ -289,14 +418,41 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                 std::process::exit(LIVE_UNKNOWN_EXIT);
             }
         },
-        MoveCmd::HandOver { move_id } => {
-            // SAFETY: isatty on a standard descriptor.
-            if unsafe { libc::isatty(1) } == 1 {
-                bail!("the hand-over token is not shown on a terminal: pipe it into the target's import (`ssh <this machine> 'nucleus deploy move hand-over …' | nucleus deploy move import … --hand-over-stdin`)");
+        MoveCmd::Init { first_control_plane, dry_run } => {
+            let refusals = moving::init_refusals(root)?;
+            if dry_run {
+                println!("init would write {}/{}.json (this machine reads `live` from then on, and may export)", moving::MOVED_IN, moving::GENESIS);
+                if !refusals.is_empty() {
+                    println!("refused now:");
+                    for r in &refusals {
+                        println!("  - {r}");
+                    }
+                }
+                println!("dry run: nothing changed");
+                return Ok(());
             }
-            let token = moving::hand_over(root, &move_id)?;
-            println!("{token}");
-            eprintln!("move {move_id} handed over: `reopen` is refused here from now on; the rollback is the reverse move");
+            if !first_control_plane {
+                bail!("pass --first-control-plane: this machine runs the control plane today and no other machine does (run it once, here only)");
+            }
+            let p = moving::init_first_control_plane(root)?;
+            println!("recorded {}: this machine holds the control plane (`nucleus deploy move live` says live)", p.display());
+            Ok(())
+        }
+        MoveCmd::HandOver { move_id } => {
+            // The checks first: a refused hand-over asks for nothing.
+            let token = moving::hand_over_token(root, &move_id)?;
+            let mut tty = Tty::open()?;
+            require_typed_code(&mut tty, &format!("hand-over of move {move_id}"))?;
+            tty.say(&format!(
+                "hand-over token of move {move_id} (enter it in the import on the target; it records nothing here, \
+                 and after a reopen here it is worth nothing):\n{token}\n"
+            ))?;
+            Ok(())
+        }
+        MoveCmd::Confirm { move_id, proof } => {
+            let ack = moving::confirm_hand_over(root, &move_id, &proof)?;
+            println!("confirmation: {ack}");
+            println!("move {move_id} is handed over: `reopen` is refused here from now on; the rollback is the reverse move");
             Ok(())
         }
         MoveCmd::Abort { txn, dry_run } => {
@@ -330,6 +486,10 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             match moving::export(root, &to, &opts)? {
                 moving::ExportOutcome::DryRun(plan) => {
                     print!("{}", plan.describe());
+                    if stop && plan.refusals.iter().any(|r| r.contains("stop the control plane's jobs first")) {
+                        // Review L-6.
+                        println!("note: the dry run stops nothing, so the jobs that run now are listed above; the export with --stop stops them first");
+                    }
                     println!("an export would:");
                     for c in moving::export_changes(root, &to) {
                         println!("  - {c}");
@@ -341,10 +501,12 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                         "exported move {id} (sequence {seq}, {n} entries) for {target} to {b}\n\
                          this machine is fenced ({fence}): Nucleus commands refuse to run here, and the WhatsApp login state is in {out}/{id}/whatsapp-auth\n\
                          next: copy the bundle to {target} (e.g. rsync -a over the tailnet), then there:\n  \
-                         nucleus deploy move import --from <bundle> --dry-run\n  {cmd} --start\n\
-                         the bundle alone cannot be imported: the import asks this machine for the hand-over (ssh), which is refused after a reopen\n\
-                         rollback before the hand-over: nucleus deploy move reopen --move-id {id} --target-checked {target} --start",
-                        cmd = moving::hand_over_command(&manifest, Path::new("<bundle>")),
+                         ./target/release/nucleus deploy move import --from <bundle> --dry-run\n  {cmd} --start\n\
+                         the import asks for this machine's hand-over, typed in a terminal here: `{step}` shows the token, and once the import's \
+                         checks passed `… confirm --move-id {id} --proof <proof>` records the hand-over\n\
+                         rollback before the confirm: ./target/release/nucleus deploy move reopen --move-id {id} --target-checked {target} --start",
+                        cmd = moving::import_command(&manifest, Path::new("<bundle>")),
+                        step = moving::hand_over_step(&manifest),
                         id = manifest.move_id,
                         seq = manifest.seq,
                         n = manifest.entries.len(),
@@ -357,18 +519,8 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             }
             Ok(())
         }
-        MoveCmd::Import { from, dry_run, set_aside_existing, start, move_id, hand_over_stdin } => {
-            let hand_over = if hand_over_stdin && !dry_run {
-                use std::io::Read;
-                let mut t = String::new();
-                std::io::stdin().take(4096).read_to_string(&mut t)?;
-                if t.trim().is_empty() {
-                    bail!("no hand-over token on stdin: the source refused the hand-over or could not be reached (see its message above)");
-                }
-                Some(t)
-            } else {
-                None
-            };
+        MoveCmd::Import { from, dry_run, set_aside_existing, start, move_id } => {
+            let hand_over: Option<Box<dyn moving::HandOver>> = if dry_run { None } else { Some(Box::new(TtyHandOver)) };
             let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT, move_id, hand_over, hook: None };
             match moving::import(root, &from, &opts)? {
                 moving::ImportOutcome::DryRun { manifest, existing, refusals, changes } => {
@@ -390,7 +542,12 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                         println!("  - {c}");
                     }
                     if refusals.is_empty() {
-                        println!("the import can run, with the source's live hand-over:\n  {} [--start]", moving::hand_over_command(&manifest, &from));
+                        println!(
+                            "the import can run: {} [--start]\n  it asks for the hand-over token (`{}` in a terminal on {}) and, once its checks passed, for the confirmation",
+                            moving::import_command(&manifest, &from),
+                            moving::hand_over_step(&manifest),
+                            manifest.source_host
+                        );
                     } else {
                         println!("refused:");
                         for r in refusals {
@@ -452,8 +609,8 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             );
             Ok(())
         }
-        MoveCmd::Reopen { move_id, target_checked, after_hand_over, dry_run, start } => {
-            let changes = moving::reopen(root, &move_id, &target_checked, after_hand_over, dry_run)?;
+        MoveCmd::Reopen { move_id, target_checked, dry_run, start } => {
+            let changes = moving::reopen(root, &move_id, &target_checked, dry_run)?;
             if dry_run {
                 println!("reopen of move {move_id} would:");
                 for c in changes {
@@ -500,29 +657,65 @@ mod tests {
             node: None,
         });
         let op = Origin::OperatorSession { session_id: None };
-        assert!(authorize(&nucleus, &cmd(&["units", "check"])).is_ok());
-        assert!(authorize(&nucleus, &cmd(&["move", "status"])).is_ok());
-        assert!(authorize(&nucleus, &cmd(&["move", "export", "--to", "/x", "--dry-run"])).is_ok());
-        assert!(authorize(&nucleus, &cmd(&["move", "export", "--to", "/x"])).is_err());
-        assert!(authorize(&nucleus, &cmd(&["units", "write"])).is_err());
-        assert!(authorize(&op, &cmd(&["units", "write"])).is_ok());
-        assert!(authorize(&op, &cmd(&["move", "import", "--from", "/x"])).is_err());
-        assert!(authorize(&op, &cmd(&["move", "reopen", "--move-id", "a"])).is_err());
-        assert!(authorize(&op, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
-        assert!(authorize(&op, &cmd(&["move", "retire", "--move-id", "a", "--dry-run"])).is_ok());
-        assert!(authorize(&nucleus, &cmd(&["move", "live"])).is_ok());
-        assert!(authorize(&nucleus, &cmd(&["move", "reopen", "--move-id", "a", "--target-checked", "h"])).is_err());
-        assert!(authorize(&nucleus, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
-        assert!(authorize(&Origin::Terminal, &cmd(&["move", "import", "--from", "/x"])).is_ok());
-        assert!(authorize(&Origin::Detached, &cmd(&["move", "export", "--to", "/x"])).is_err());
-        assert!(authorize(&Origin::Unknown("x".into()), &cmd(&["units", "check"])).is_err());
-        // Review N-H1: the hand-over runs over ssh (detached) or in a terminal.
-        assert!(authorize(&Origin::Detached, &cmd(&["move", "hand-over", "--move-id", "a"])).is_ok());
-        assert!(authorize(&Origin::Terminal, &cmd(&["move", "hand-over", "--move-id", "a"])).is_ok());
-        assert!(authorize(&op, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
-        assert!(authorize(&nucleus, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
-        assert!(authorize(&Origin::Unknown("x".into()), &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
-        assert!(authorize(&op, &cmd(&["move", "abort", "--txn", "move-out-a"])).is_err());
-        assert!(authorize(&op, &cmd(&["move", "abort", "--txn", "move-out-a", "--dry-run"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["units", "check"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "status"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "export", "--to", "/x", "--dry-run"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "export", "--to", "/x"])).is_err());
+        assert!(authorize(&nucleus, false, &cmd(&["units", "write"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["units", "write"])).is_ok());
+        assert!(authorize(&op, false, &cmd(&["move", "import", "--from", "/x"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "reopen", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "retire", "--move-id", "a", "--dry-run"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "live"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "reopen", "--move-id", "a", "--target-checked", "h"])).is_err());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
+        assert!(authorize(&Origin::Terminal, false, &cmd(&["move", "import", "--from", "/x"])).is_ok());
+        assert!(authorize(&Origin::Detached, false, &cmd(&["move", "export", "--to", "/x"])).is_err());
+        assert!(authorize(&Origin::Unknown("x".into()), false, &cmd(&["units", "check"])).is_err());
+        // Review L-1: the hand-over and its confirm only in a terminal with
+        // no claude process on it; never detached (setsid, ssh without -t).
+        for step in [&["move", "hand-over", "--move-id", "a"][..], &["move", "confirm", "--move-id", "a", "--proof", "p"][..]] {
+            assert!(authorize(&Origin::Detached, false, &cmd(step)).is_err(), "{step:?}");
+            assert!(authorize(&Origin::Detached, true, &cmd(step)).is_err(), "{step:?}");
+            assert!(authorize(&Origin::Terminal, true, &cmd(step)).is_ok(), "{step:?}");
+            assert!(authorize(&Origin::Terminal, false, &cmd(step)).is_err(), "{step:?}: a claude process on the terminal");
+            assert!(authorize(&op, true, &cmd(step)).is_err(), "{step:?}");
+            assert!(authorize(&nucleus, true, &cmd(step)).is_err(), "{step:?}");
+        }
+        assert!(authorize(&op, false, &cmd(&["move", "init", "--first-control-plane"])).is_err());
+        assert!(authorize(&Origin::Terminal, false, &cmd(&["move", "init", "--first-control-plane"])).is_ok());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "init", "--dry-run"])).is_ok());
+        assert!(authorize(&op, false, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&Origin::Unknown("x".into()), false, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "abort", "--txn", "move-out-a"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "abort", "--txn", "move-out-a", "--dry-run"])).is_ok());
+    }
+
+    fn node(pid: i32, claude: bool) -> proc_tree::Node {
+        proc_tree::Node { pid, claude, env: Some(Default::default()), session_id: None }
+    }
+
+    /// Review L-1: what the hand-over accepts as the operator's terminal.
+    #[test]
+    fn a_strict_terminal_has_no_claude_on_it() {
+        let snap = |tty: Option<&str>, ancestors: Vec<proc_tree::Node>, peers: Vec<proc_tree::Node>| Snapshot {
+            tty: tty.map(str::to_string),
+            ancestors,
+            tty_peers: peers,
+            complete: true,
+        };
+        // A shell in a terminal.
+        assert!(strict_terminal(&snap(Some("/dev/pts/3"), vec![node(10, false)], vec![])));
+        // setsid -f / nohup without a terminal: detached.
+        assert!(!strict_terminal(&snap(None, vec![], vec![])));
+        // A session's command that forked away (re-parented, same terminal):
+        // the operator's claude still runs on that terminal.
+        assert!(!strict_terminal(&snap(Some("/dev/pts/3"), vec![], vec![node(77, true)])));
+        // Below a claude process.
+        assert!(!strict_terminal(&snap(Some("/dev/pts/3"), vec![node(77, true)], vec![])));
+        // An unreadable chain.
+        assert!(!strict_terminal(&Snapshot { complete: false, ..snap(Some("/dev/pts/3"), vec![], vec![]) }));
     }
 }

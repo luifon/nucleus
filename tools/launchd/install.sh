@@ -32,12 +32,14 @@
 # removes the bots, the ticks and the dashboard that moved to the homelab.
 # Unset: every template is installed (the single-machine layout).
 #
-# Standby (ADR-047 review H4): with role control, the control-only jobs are
-# written but disabled (`launchctl disable`, not bootstrapped) until this
-# machine holds the control plane by its move records (`nucleus deploy move
-# live`); `nucleus deploy move import --start` enables them. A login or a
-# reboot then loads none of them. --first-control-plane skips the check
-# (a machine that is the control plane without a move). The state is read
+# Standby (ADR-047 review H4, M-B): whenever the control-only jobs are
+# installed (role control, or no role set), they are written but disabled
+# (`launchctl disable`, not bootstrapped) until this machine holds the
+# control plane by its move records (`nucleus deploy move live`); `nucleus
+# deploy move import --start` enables them. A login or a reboot then loads
+# none of them. The machine that runs the control plane and never moved it
+# records that once with `nucleus deploy move init --first-control-plane`
+# (the genesis record), and reads live from then on. The state is read
 # through tools/deploy/control-state.sh, as by every ADR-047 script (review
 # N-M2): in standby, a control job that is loaded makes the script refuse
 # before any change (it never boots out a running control plane), and so
@@ -51,7 +53,6 @@
 #   ./tools/launchd/install.sh caddy             # just the caddy perimeter daemon
 #   ./tools/launchd/install.sh newsyslog         # just the log-rotation config
 #   ./tools/launchd/install.sh --uninstall       # boot out + remove all (incl. caddy, newsyslog)
-#   ./tools/launchd/install.sh --first-control-plane   # role control without a move
 #   NUCLEUS_LAUNCHD_PREFIX=tech.mycompany ./tools/launchd/install.sh
 
 set -euo pipefail
@@ -217,12 +218,11 @@ uninstall() {
   fi
 }
 
-DRY_RUN=0 FIRST_CONTROL=0 UNINSTALL=0 FILTER=""
+DRY_RUN=0 UNINSTALL=0 FILTER=""
 for a in "$@"; do
   case "$a" in
     --uninstall) UNINSTALL=1 ;;
     --dry-run) DRY_RUN=1 ;;
-    --first-control-plane) FIRST_CONTROL=1 ;;
     -*) echo "unknown option: $a" >&2; exit 2 ;;
     *) FILTER="$a" ;;
   esac
@@ -263,8 +263,10 @@ loaded_control_jobs() {
   printf '%s' "${out# }"
 }
 
+# Control-only jobs are installed with role control and with no role set
+# (every job, review M-B): both read the live state.
 STANDBY=0
-if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
+if [ "$ROLE" != node ]; then
   control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
   case "$CONTROL_STATE" in
     live) ;;
@@ -272,11 +274,11 @@ if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
       STANDBY=1
       busy_jobs="$(loaded_control_jobs)"
       if [ -n "$busy_jobs" ]; then
-        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_jobs is loaded. If this is the control plane and it never moved, run again with --first-control-plane; on a standby machine boot it out by hand"
+        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_jobs is loaded. If this is the control plane and it never moved, record that once (nucleus deploy move init --first-control-plane) and run again; on a standby machine boot it out by hand"
       fi
       echo "standby: this machine does not hold the control plane ($CONTROL_REASON); the control jobs are written but disabled until \`nucleus deploy move import --start\`"
       ;;
-    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end; --first-control-plane only for a control plane that never moved" ;;
+    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end" ;;
   esac
 elif [ "$ROLE" = node ] && [ -z "$FILTER" ]; then
   has_control=""

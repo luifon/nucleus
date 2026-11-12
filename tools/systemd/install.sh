@@ -14,16 +14,18 @@
 # of that role are installed; an installed Nucleus unit of another role, or
 # whose template is gone, is stopped, disabled and removed. Unset: every job.
 #
-# Standby (ADR-047 review H4, N-M2): with role control, the control-only
-# jobs (the bots, ticks, dashboard and chores) are installed but NOT enabled
-# or started until this machine holds the control plane by its move records
-# (`nucleus deploy move live`, read through tools/deploy/control-state.sh:
-# an import finished here, or an export reopened, and no fence). A reboot, a
-# user-manager restart or an update window's restart then starts none of
-# them; `nucleus deploy move import --start` enables them. The jobs of both
-# roles (backup, vault sync, the update supervisor) are enabled as usual.
-# --first-control-plane skips the check, for a machine that is the control
-# plane without a move (the first install ever).
+# Standby (ADR-047 review H4, N-M2, M-B): whenever the control-only jobs
+# (the bots, ticks, dashboard and chores) are installed — role control, or
+# no role set (every job) — they are installed but NOT enabled or started
+# until this machine holds the control plane by its move records (`nucleus
+# deploy move live`, read through tools/deploy/control-state.sh: an import
+# finished here, an export reopened, or the genesis record of the first
+# control plane, and no fence). A reboot, a user-manager restart or an
+# update window's restart then starts none of them; `nucleus deploy move
+# import --start` enables them. The jobs of both roles (backup, vault sync,
+# the update supervisor) are enabled as usual. The machine that runs the
+# control plane and never moved it records that once with `nucleus deploy
+# move init --first-control-plane`.
 #
 # The script never stops a control plane: in standby, a control-only unit
 # that is enabled or running makes it refuse (exit 1) before any change, and
@@ -41,7 +43,6 @@
 #   ./tools/systemd/install.sh <filter>        # only jobs whose name contains <filter>
 #   ./tools/systemd/install.sh --no-start      # install and enable, start nothing now
 #   ./tools/systemd/install.sh --uninstall     # stop, disable and remove every Nucleus unit
-#   ./tools/systemd/install.sh --first-control-plane   # role control without a move
 #
 # Environment: SYSTEMCTL (default systemctl), LOGINCTL (default loginctl),
 # XDG_CONFIG_HOME (default ~/.config), NUCLEUS_BIN (default
@@ -76,11 +77,10 @@ if [ -z "${NUCLEUS_TZ:-}" ]; then
   NUCLEUS_TZ="${NUCLEUS_TZ:-UTC}"
 fi
 
-DRY_RUN=0 START=1 UNINSTALL=0 FILTER="" FIRST_CONTROL=0
+DRY_RUN=0 START=1 UNINSTALL=0 FILTER=""
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
-    --first-control-plane) FIRST_CONTROL=1 ;;
     --no-start) START=0 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -186,10 +186,11 @@ refuse() {
   exit 1
 }
 
-# Standby: role control, and this machine does not hold the control plane
-# by its move records. A state that cannot be read changes nothing.
+# Standby: control-only units are to be installed (role control, or no
+# role: every job, review M-B), and this machine does not hold the control
+# plane by its move records. A state that cannot be read changes nothing.
 STANDBY=0
-if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
+if [ "$ROLE" != node ]; then
   control_state "$NUCLEUS_BIN" "$WORKSPACE_ROOT" >/dev/null
   case "$CONTROL_STATE" in
     live) ;;
@@ -197,10 +198,10 @@ if [ "$ROLE" = control ] && [ "$FIRST_CONTROL" = 0 ]; then
       STANDBY=1
       busy_units="$(running_control_units)"
       if [ -n "$busy_units" ]; then
-        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_units is enabled or running. If this is the control plane and it never moved, run again with --first-control-plane; if it is a standby machine, stop it by hand (systemctl --user disable --now <unit>)"
+        refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_units is enabled or running. If this is the control plane and it never moved, record that once (nucleus deploy move init --first-control-plane) and run again; if it is a standby machine, stop it by hand (systemctl --user disable --now <unit>)"
       fi
       ;;
-    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end; --first-control-plane only for a control plane that never moved" ;;
+    *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end" ;;
   esac
 elif [ "$ROLE" = node ] && [ "$UNINSTALL" = 0 ]; then
   # Removing control units from the live control plane would stop it.

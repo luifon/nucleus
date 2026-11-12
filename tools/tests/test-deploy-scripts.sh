@@ -196,10 +196,10 @@ done
 FAKE_LIVE=3 run tools/systemd/check.sh
 assert_contains "$OUT" "WARN  nucleus-discord — installed, not enabled"
 assert_not_contains "$OUT" "FAIL  nucleus-discord"
-# --first-control-plane enables them (a control plane without a move).
-: > "$L/systemctl.log"
+# There is no flag that skips the state any more (review M-A: the first
+# control plane has a genesis record and reads live).
 FAKE_LIVE=3 run tools/systemd/install.sh --first-control-plane
-assert_contains "$(logf systemctl)" "--user enable nucleus-discord.service"
+assert_eq "$RC" 2
 # After the import (live) they are enabled.
 : > "$L/systemctl.log"
 FAKE_LIVE=0 run tools/systemd/install.sh
@@ -412,7 +412,7 @@ assert_contains "$OUT" "would refuse: this machine does not hold the control pla
 FAKE_LIVE=3 run tools/systemd/install.sh
 assert_eq "$RC" 1
 assert_contains "$OUT" "is enabled or running"
-assert_contains "$OUT" "--first-control-plane"
+assert_contains "$OUT" "nucleus deploy move init --first-control-plane"
 assert_not_contains "$(logf systemctl)" "disable"
 assert_not_contains "$(logf systemctl)" "enable"
 changes() { grep -v -- '--user show ' "$L/systemctl.log" 2>/dev/null; }
@@ -503,5 +503,41 @@ assert_contains "$(cat "$plist")" "<string>t0ken</string>"
 assert_not_contains "$(cat "$plist")" "__CF_API_TOKEN__"
 assert_eq "$(stat -c %a "$plist" 2>/dev/null || stat -f %Lp "$plist")" 600
 assert_not_contains "$(logf argv)" "t0ken"
+
+# ── review round 3 ─────────────────────────────────────────────────────────
+test_case "systemd install with NUCLEUS_MACHINE_ROLE unset reads the live state: standby enables no control unit (review M-B)"
+new_box
+: > "$R/.env"
+FAKE_LIVE=3 run tools/systemd/install.sh
+assert_eq "$RC" 0
+assert_contains "$(logf nucleus)" "deploy move live"
+assert_contains "$OUT" "standby nucleus-discord"
+for u in nucleus-whatsapp nucleus-discord nucleus-dashboard; do
+  assert_not_contains "$(logf systemctl)" "enable $u.service"
+  assert_not_contains "$(logf systemctl)" "restart $u.service"
+done
+assert_not_contains "$(logf systemctl)" "enable nucleus-reminders-tick.timer"
+assert_contains "$(logf systemctl)" "--user enable nucleus-backup.timer"
+# Unknown: nothing changes; live: the control units are enabled.
+: > "$L/systemctl.log"
+FAKE_LIVE=1 run tools/systemd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "cannot tell"
+assert_not_contains "$(logf systemctl)" "enable"
+FAKE_LIVE=0 run tools/systemd/install.sh
+assert_eq "$RC" 0
+assert_contains "$(logf systemctl)" "--user enable nucleus-discord.service"
+
+test_case "launchd install with NUCLEUS_MACHINE_ROLE unset reads the live state: standby loads no control job (review M-B)"
+new_box
+: > "$R/.env"
+FAKE_LIVE=3 run tools/launchd/install.sh discord
+assert_eq "$RC" 0
+assert_contains "$(logf nucleus)" "deploy move live"
+assert_contains "$(logf launchctl)" "disable gui/$(id -u)/dev.nucleus.discord"
+assert_not_contains "$(logf launchctl)" "bootstrap"
+FAKE_LIVE=1 run tools/launchd/install.sh discord
+assert_eq "$RC" 1
+assert_contains "$OUT" "cannot tell"
 
 finish
