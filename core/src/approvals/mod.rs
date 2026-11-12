@@ -3,8 +3,9 @@
 //! ADR-003 has two levels for a tool call: allowed and denied. This module is
 //! the third: an action in ADR-040's scope (sending email, bulk mail moves and
 //! deletes, calendar invites to others, form submissions on configured sites,
-//! `git push` outside the work pipeline, and the deletes ADR-041 escalates)
-//! is held until the operator answers.
+//! `git push` outside the work pipeline, the deletes ADR-041 escalates, and
+//! a reminder command a session sets, ADR-041 M7) is held until the
+//! operator answers.
 //!
 //! **Flow.** The `PreToolUse` hook ([`hook`]) recognises an action and
 //! resolves it ([`resolve`]) into an [`identity::ActionIdentity`]: the tool
@@ -52,7 +53,7 @@ pub mod shell;
 pub mod store;
 pub mod totp;
 
-pub use identity::{ActionIdentity, ActionKind, PayloadPart};
+pub use identity::{ActionIdentity, ActionKind, PayloadPart, ReminderCommand};
 pub use store::{Outcome, Request};
 
 use crate::config::ApprovalsConfig;

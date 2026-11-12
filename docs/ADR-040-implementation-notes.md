@@ -420,6 +420,22 @@ notes: reasons}` and the manifest hash over the sorted lines, so a grant is
 used only when the command, the working folder, the session and the dry-run
 list all match (ADR-040 §2 "One request record").
 
+## Reminder commands (ADR-041 fix round M7)
+
+A seventh kind, `reminder_command`, holds a condition or fallback command a
+session sets on a reminder. The reminders CLI files it in process
+(`reminders::commands::set` → `hook::submit_local`); no tool call is held,
+the reminder is stored at once and only its command waits. The identity is
+`approvals::ReminderCommand::identity` (reminder id, kind and command as
+the tool input). `what` names the reminder and the kind, never the command;
+the WhatsApp notice adds the fenced command after its line
+(`route::reminder_command_block`). A grant is carried out by Nucleus: the
+next reminders tick lists usable grants of the kind
+(`store::usable_grants`), uses each once (`store::use_grant`, bound to its
+action hash) and records the command in `memory/reminder-commands.db`. The
+decision message for this kind tells the session to run nothing. Details:
+`docs/ADR-041-implementation-notes.md`, "Reminder commands".
+
 ## Install (not done by this build)
 
 Nothing was installed on any machine. To enable:

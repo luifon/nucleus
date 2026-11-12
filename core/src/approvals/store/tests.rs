@@ -343,3 +343,33 @@ async fn notifications_retry_then_give_up() {
     assert!(due_notifications(&pool).await.unwrap().is_empty());
     assert_eq!(get(&pool, 1).await.unwrap().unwrap().notify, "failed");
 }
+
+/// ADR-041 M7: grants Nucleus code carries out itself (a reminder command)
+/// are listed only while usable and used once, bound to their hash.
+#[tokio::test]
+async fn usable_grants_are_used_once_bound_to_their_hash_and_time() {
+    let (_d, pool, ep) = fixture().await;
+    let rc = |c: &str| crate::approvals::ReminderCommand { reminder: 3, kind: "condition".into(), command: c.into() }.identity("/w", "s", "main", None);
+    let a = rc("true");
+    let b = rc("false");
+    submit(&pool, &ep, &cfg(), &attempt(&a, None, Route::Background)).await.unwrap();
+    submit(&pool, &ep, &cfg(), &attempt(&b, None, Route::Background)).await.unwrap();
+    assert!(usable_grants(&pool, &ep, ActionKind::ReminderCommand).await.unwrap().is_empty(), "pending is not a grant");
+    decide(&pool, &ep, &cfg(), 1, &decision(true, None)).await.unwrap().unwrap();
+    decide(&pool, &ep, &cfg(), 2, &decision(true, None)).await.unwrap().unwrap();
+    // Another kind's grant is not listed.
+    let push = identity(ActionKind::GitPush, "git push");
+    submit(&pool, &ep, &cfg(), &attempt(&push, None, Route::Background)).await.unwrap();
+    decide(&pool, &ep, &cfg(), 3, &decision(true, None)).await.unwrap().unwrap();
+    let ids: Vec<i64> = usable_grants(&pool, &ep, ActionKind::ReminderCommand).await.unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![1, 2]);
+
+    assert!(!use_grant(&pool, &ep, 1, &action_hash(&b), "x").await.unwrap(), "another action's hash");
+    assert!(use_grant(&pool, &ep, 1, &action_hash(&a), "recorded").await.unwrap());
+    assert!(!use_grant(&pool, &ep, 1, &action_hash(&a), "recorded").await.unwrap(), "once");
+    assert_eq!(get(&pool, 1).await.unwrap().unwrap().state, "used");
+
+    set(&pool, 2, "grant_expires_at", "2020-01-01T00:00:00.000Z").await;
+    assert!(!use_grant(&pool, &ep, 2, &action_hash(&b), "x").await.unwrap(), "past its time");
+    assert!(usable_grants(&pool, &ep, ActionKind::ReminderCommand).await.unwrap().is_empty());
+}

@@ -99,13 +99,37 @@ enum Cmd {
         #[arg(long = "fallback-cmd", requires = "system_prompt")]
         fallback_cmd: Option<String>,
     },
-    /// Record the condition and fallback commands reminder ID holds now as
-    /// the operator's, so the tick runs them (ADR-041 M7). Only from a
-    /// terminal with no Claude session in its process tree. Prints what it
-    /// recorded.
+    /// Record the condition and fallback commands reminder ID holds now so
+    /// the tick runs them (ADR-041 M7). From the operator's terminal (no
+    /// Claude session in its process tree) they are recorded at once; from
+    /// a session each unrecorded one files an approval request (ADR-040).
+    /// With --all-existing (terminal only): list every unrecorded command of
+    /// every active or paused reminder, ask for confirmation, record them.
+    #[command(group(clap::ArgGroup::new("target").required(true).args(["id", "all_existing"])))]
     Authorize {
         #[arg(value_name = "ID")]
+        id: Option<i64>,
+        #[arg(long = "all-existing")]
+        all_existing: bool,
+    },
+    /// Set the condition watcher command of reminder ID (empty string
+    /// clears it). From a session the new command waits for the operator's
+    /// approval before the tick runs it (ADR-041 M7).
+    SetCondition {
+        #[arg(value_name = "ID")]
         id: i64,
+        #[arg(value_name = "COMMAND")]
+        command: String,
+    },
+    /// Set the fallback command of skill-fire reminder ID (empty string
+    /// clears it). From a session the new command waits for the operator's
+    /// approval before the tick runs it (ADR-041 M7).
+    #[command(name = "set-fallback-cmd")]
+    SetFallback {
+        #[arg(value_name = "ID")]
+        id: i64,
+        #[arg(value_name = "COMMAND")]
+        command: String,
     },
     /// Set (or clear with empty string) the title on an existing reminder.
     SetTitle {
@@ -194,7 +218,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             )
             .await
         }
-        Cmd::Authorize { id } => authorize(&workspace_root, id).await,
+        Cmd::Authorize { id: Some(id), .. } => authorize(&settings, &workspace_root, id).await,
+        Cmd::Authorize { id: None, .. } => authorize_all_existing(&workspace_root).await,
+        Cmd::SetCondition { id, command } => {
+            set_command(&settings, &workspace_root, id, commands::Kind::Condition, &command).await
+        }
+        Cmd::SetFallback { id, command } => {
+            set_command(&settings, &workspace_root, id, commands::Kind::Fallback, &command).await
+        }
         Cmd::SetTitle { id, title } => set_title(&workspace_root, id, &title).await,
         Cmd::List { include_fired, include_cancelled } => {
             list(&workspace_root, include_fired, include_cancelled).await
@@ -231,12 +262,13 @@ async fn add(
     condition_timeout: Option<u64>,
     fallback_cmd: Option<&str>,
 ) -> Result<()> {
-    // ADR-041 M7: a command the tick runs outside the sandbox is accepted
-    // only from the operator's terminal, before anything is written.
-    if condition.is_some() || fallback_cmd.is_some() {
-        let caller = nucleus_core::caller::detect(workspace_root).await?;
-        commands::require_terminal(&caller, "--condition and --fallback-cmd")?;
-    }
+    // ADR-041 M7: who sets a command decides whether it is recorded at once
+    // (the operator's terminal) or waits for his approval.
+    let setter = if condition.is_some() || fallback_cmd.is_some() {
+        Some(commands::Setter::detect(workspace_root).await?)
+    } else {
+        None
+    };
     // ADR-024: validate the watcher args before touching the DB.
     let condition = match (condition, condition_mode) {
         (None, _) => None,
@@ -326,11 +358,27 @@ async fn add(
         fallback_cmd,
     )
     .await?;
-    // ADR-041 M7: record the commands as the operator's; a reminder whose
-    // commands could not be recorded is cancelled, not left to fail.
-    if let Err(e) = record_commands(workspace_root, id, condition.map(|(c, _)| c), fallback_cmd).await {
-        let _ = store::cancel(&pool, id).await;
-        return Err(e.context(format!("reminder #{id} was cancelled: its commands could not be recorded")));
+    // ADR-041 M7: record the commands (the operator's terminal) or file
+    // their approval requests. A reminder whose commands could be neither
+    // recorded nor requested because of an error is cancelled, not left
+    // with a command nobody was asked about.
+    let mut reports = Vec::new();
+    if let Some(setter) = &setter {
+        let env = commands::ApprovalsEnv { cfg: &settings.approvals, public_url: settings.public_urls.nucleus.as_deref() };
+        let wanted = [(commands::Kind::Condition, condition.map(|(c, _)| c)), (commands::Kind::Fallback, fallback_cmd)];
+        for (kind, cmd) in wanted {
+            let Some(cmd) = cmd else { continue };
+            match commands::set(workspace_root, &env, setter, id, kind, cmd).await {
+                Ok(s) => reports.push(commands::report(id, kind, cmd, &s)),
+                Err(e) => {
+                    let _ = store::cancel(&pool, id).await;
+                    return Err(e.context(format!(
+                        "reminder #{id} was cancelled: its {} command could be neither recorded nor sent for approval",
+                        kind.as_str()
+                    )));
+                }
+            }
+        }
     }
     let local = next_fire_at.with_timezone(&Local);
     let kind = if system_prompt_stored.is_some() { "skill-fire" } else { "body" };
@@ -344,45 +392,112 @@ async fn add(
         payload_len = system_prompt_stored.as_deref().map(str::len).unwrap_or(body_stored.len()),
         "reminder scheduled"
     );
-    // Print id on stdout so callers can capture it.
+    // Print id on stdout so callers can capture it; what happened to the
+    // commands goes to stderr.
     println!("{}", id);
+    for r in reports {
+        eprintln!("{r}");
+    }
     Ok(())
 }
 
-/// Record a reminder's commands in the protected store (ADR-041 M7).
-async fn record_commands(workspace_root: &Path, id: i64, condition: Option<&str>, fallback: Option<&str>) -> Result<()> {
-    if condition.is_none() && fallback.is_none() {
-        return Ok(());
-    }
-    let pool = commands::open(workspace_root).await?;
-    if let Some(c) = condition {
-        commands::record(&pool, id, commands::Kind::Condition, c).await?;
-    }
-    if let Some(f) = fallback {
-        commands::record(&pool, id, commands::Kind::Fallback, f).await?;
-    }
-    pool.close().await;
-    Ok(())
-}
-
-/// `reminders authorize <id>` (ADR-041 M7): record the commands reminder
-/// `id` holds now, from the operator's terminal only.
-async fn authorize(workspace_root: &Path, id: i64) -> Result<()> {
-    let caller = nucleus_core::caller::detect(workspace_root).await?;
-    commands::require_terminal(&caller, "reminders authorize")?;
+/// `reminders authorize <id>` (ADR-041 M7): for each command reminder `id`
+/// holds that is not recorded, record it (the operator's terminal) or file
+/// its approval request (a session).
+async fn authorize(settings: &Settings, workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
     let r = store::get(&pool, id).await?.ok_or_else(|| anyhow!("no reminder #{id}"))?;
     if r.condition_cmd.is_none() && r.fallback_cmd.is_none() {
         println!("reminder #{id} has no condition or fallback command; nothing to record");
         return Ok(());
     }
-    record_commands(workspace_root, id, r.condition_cmd.as_deref(), r.fallback_cmd.as_deref()).await?;
-    if let Some(c) = &r.condition_cmd {
-        println!("recorded the condition of #{id}: {c}");
+    let setter = commands::Setter::detect(workspace_root).await?;
+    let env = commands::ApprovalsEnv { cfg: &settings.approvals, public_url: settings.public_urls.nucleus.as_deref() };
+    let cmds = commands::open(workspace_root).await?;
+    for kind in [commands::Kind::Condition, commands::Kind::Fallback] {
+        let Some(c) = kind.of(&r) else { continue };
+        if commands::is_recorded(&cmds, id, kind, c).await? {
+            println!("reminder #{id}: the {} command is already recorded", kind.as_str());
+            continue;
+        }
+        let s = commands::set(workspace_root, &env, &setter, id, kind, c).await?;
+        println!("{}", commands::report(id, kind, c, &s));
     }
-    if let Some(f) = &r.fallback_cmd {
-        println!("recorded the fallback of #{id}: {f}");
+    cmds.close().await;
+    Ok(())
+}
+
+/// `reminders authorize --all-existing` (ADR-041 M7), the one-time step at
+/// install: from the operator's terminal only, list every command that is
+/// not recorded, ask on the terminal, record the listed ones.
+async fn authorize_all_existing(workspace_root: &Path) -> Result<()> {
+    let caller = nucleus_core::caller::detect(workspace_root).await?;
+    if !caller.is_human_terminal() {
+        bail!(
+            "reminders authorize --all-existing: only the operator's terminal (no Claude session in the process tree) may \
+             record every existing command at once (ADR-041 M7); a session uses `reminders authorize <id>`, which asks \
+             the operator"
+        );
     }
+    let pool = open_pool(workspace_root).await?;
+    let cmds = commands::open(workspace_root).await?;
+    let items = commands::unrecorded(&pool, &cmds).await?;
+    if items.is_empty() {
+        println!("every command of an active or paused reminder is recorded; nothing to do");
+        return Ok(());
+    }
+    print!("{}", commands::listing(&items));
+    if !confirm_on_tty(&format!("\nRecord these {} command(s) as yours? Type yes to record: ", items.len()))? {
+        println!("nothing recorded");
+        return Ok(());
+    }
+    for line in commands::all_existing(&pool, &cmds, &items).await? {
+        println!("{line}");
+    }
+    cmds.close().await;
+    Ok(())
+}
+
+/// Ask `question` on the controlling terminal; `true` only for `yes`.
+fn confirm_on_tty(question: &str) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").context("opening /dev/tty for the confirmation")?;
+    tty.write_all(question.as_bytes())?;
+    tty.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty).read_line(&mut line)?;
+    Ok(line.trim() == "yes")
+}
+
+/// `reminders set-condition|set-fallback-cmd <id> <command>` (ADR-041 M7):
+/// change a reminder's command; the new one is recorded (the operator's
+/// terminal) or waits for his approval (a session). An empty command
+/// clears it.
+async fn set_command(settings: &Settings, workspace_root: &Path, id: i64, kind: commands::Kind, command: &str) -> Result<()> {
+    let pool = open_pool(workspace_root).await?;
+    let r = store::get(&pool, id).await?.ok_or_else(|| anyhow!("no reminder #{id}"))?;
+    if r.status == "cancelled" {
+        bail!("reminder #{id} is cancelled");
+    }
+    let cmd = Some(command).filter(|c| !c.trim().is_empty());
+    let updated = match kind {
+        commands::Kind::Condition => store::set_condition_cmd(&pool, id, cmd).await?,
+        commands::Kind::Fallback => store::set_fallback_cmd(&pool, id, cmd).await?,
+    };
+    if updated == 0 {
+        bail!("reminder #{id} has no {} command to set (a fallback needs a --system-prompt reminder)", kind.as_str());
+    }
+    let Some(cmd) = cmd else {
+        let cmds = commands::open(workspace_root).await?;
+        commands::forget(&cmds, id, kind).await?;
+        cmds.close().await;
+        println!("reminder #{id}: the {} command is cleared", kind.as_str());
+        return Ok(());
+    };
+    let setter = commands::Setter::detect(workspace_root).await?;
+    let env = commands::ApprovalsEnv { cfg: &settings.approvals, public_url: settings.public_urls.nucleus.as_deref() };
+    let s = commands::set(workspace_root, &env, &setter, id, kind, cmd).await?;
+    println!("{}", commands::report(id, kind, cmd, &s));
     Ok(())
 }
 
@@ -633,6 +748,18 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
 
     let pool = open_pool(workspace_root).await?;
     let now = Utc::now();
+
+    // ADR-041 M7: record the commands the operator approved since the last
+    // tick, before any condition is evaluated. A failure never stops the
+    // tick (unrecorded commands stay gated).
+    match commands::record_granted(workspace_root, &pool).await {
+        Ok(lines) => {
+            for l in lines {
+                tracing::info!("reminder commands: {l}");
+            }
+        }
+        Err(e) => tracing::warn!(err = %format!("{e:#}"), "recording approved reminder commands failed"),
+    }
 
     let resumed = store::auto_resume_paused(&pool, now).await?;
     if resumed > 0 {
@@ -1752,10 +1879,15 @@ fn reminder_shell(cmd: &str, workspace_root: &Path) -> tokio::process::Command {
 }
 
 /// [`eval_condition`] for reminder `id`, only when the protected store
-/// records `cmd` as its condition (ADR-041 M7); otherwise an error, and the
-/// command does not run.
+/// records `cmd` as its condition (ADR-041 M7). A condition that is not
+/// recorded (it waits for the operator's approval, or was written straight
+/// into `reminders.db`) does not run and counts as false; a store that
+/// cannot be read is an error (a broken watcher).
 async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: u64) -> Result<CondEval> {
-    commands::check_for_run(workspace_root, id, commands::Kind::Condition, cmd).await?;
+    if !commands::is_recorded_at(workspace_root, id, commands::Kind::Condition, cmd).await? {
+        tracing::info!(id, "condition not recorded (waits for the operator's approval); counts as false");
+        return Ok(CondEval { truthy: false, context: None });
+    }
     eval_condition(workspace_root, cmd, timeout_secs).await
 }
 
@@ -1764,11 +1896,17 @@ async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: 
 /// failure alert.
 async fn run_recorded_fallback(workspace_root: &Path, id: i64, cmd: Option<&str>) -> Option<String> {
     let c = cmd?;
-    if let Err(e) = commands::check_for_run(workspace_root, id, commands::Kind::Fallback, c).await {
-        tracing::warn!(id, err = %format!("{e:#}"), "fallback not run");
-        return None;
+    match commands::is_recorded_at(workspace_root, id, commands::Kind::Fallback, c).await {
+        Ok(true) => run_fallback(workspace_root, Some(c)).await,
+        Ok(false) => {
+            tracing::warn!(id, "fallback not run: not recorded (waits for the operator's approval)");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(id, err = %format!("{e:#}"), "fallback not run: the command store cannot be read");
+            None
+        }
     }
-    run_fallback(workspace_root, Some(c)).await
 }
 
 /// Run a condition watcher command (sh -c, hard timeout). Exit 0 = truthy.
@@ -2381,13 +2519,13 @@ mod recorded_command_tests {
     use super::*;
 
     #[tokio::test]
-    async fn an_unrecorded_command_never_runs() {
+    async fn an_unrecorded_command_never_runs_and_a_condition_counts_as_false() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let marker = d.path().join("ran");
         let cmd = format!("touch '{}'", marker.display());
-        let e = run_condition(d.path(), 3, &cmd, 5).await.err().expect("refused").to_string();
-        assert!(e.contains("reminders authorize 3"), "{e}");
+        let gated = run_condition(d.path(), 3, &cmd, 5).await.expect("a gated condition is not a broken watcher");
+        assert!(!gated.truthy, "a gated condition counts as false");
         assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await, None);
         assert!(!marker.exists(), "an unrecorded command ran");
 
@@ -2399,7 +2537,29 @@ mod recorded_command_tests {
         // Recorded as a condition only: not a fallback, not another reminder's.
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await, None);
-        assert!(run_condition(d.path(), 4, &cmd, 5).await.is_err());
+        assert!(!run_condition(d.path(), 4, &cmd, 5).await.unwrap().truthy);
         assert!(!marker.exists());
+    }
+}
+
+/// ADR-041 M7: the command-setting subcommands parse as documented.
+#[cfg(test)]
+mod command_cli_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> std::result::Result<Cmd, clap::Error> {
+        Cli::try_parse_from(std::iter::once("reminders").chain(args.iter().copied())).map(|c| c.command)
+    }
+
+    #[test]
+    fn authorize_set_condition_and_set_fallback_cmd_parse() {
+        Cli::command().debug_assert();
+        assert!(matches!(parse(&["authorize", "3"]), Ok(Cmd::Authorize { id: Some(3), all_existing: false })));
+        assert!(matches!(parse(&["authorize", "--all-existing"]), Ok(Cmd::Authorize { id: None, all_existing: true })));
+        assert!(parse(&["authorize"]).is_err(), "an id or --all-existing is required");
+        assert!(parse(&["authorize", "3", "--all-existing"]).is_err(), "not both");
+        assert!(matches!(parse(&["set-condition", "4", "test -f /tmp/x"]), Ok(Cmd::SetCondition { id: 4, .. })));
+        assert!(matches!(parse(&["set-fallback-cmd", "4", ""]), Ok(Cmd::SetFallback { id: 4, .. })));
     }
 }

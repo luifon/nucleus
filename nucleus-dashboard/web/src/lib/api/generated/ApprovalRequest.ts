@@ -6,7 +6,7 @@
 export type ApprovalRequest = { id: number,
 /**
  * `email_send`, `mail_bulk`, `calendar_invite`, `form_submit`,
- * `git_push` or `delete`.
+ * `git_push`, `delete` or `reminder_command`.
  */
 kind: string,
 /**

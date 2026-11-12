@@ -1054,37 +1054,83 @@ hashes only.
 - The store and its `-wal`, `-shm` and `-journal` files are in every
   profile's deny list and the user fallback
   (`sandbox::REMINDER_COMMANDS_DB_PATH`).
-- `reminders add --condition / --fallback-cmd` and the new `reminders
-  authorize <id>` record commands only for a caller at a terminal with no
-  Claude session in its process tree (`Caller::is_human_terminal`); a
-  session, the operator's own Claude sessions included, is refused before
-  anything is written. A reminder whose commands cannot be recorded is
-  cancelled.
-- A command that is not recorded never runs: a condition counts as a broken
-  watcher (the failure ladder alerts, a one-shot pauses) with an error that
-  names `nucleus reminders authorize <id>`; a fallback falls through to the
-  plain failure alert.
+- Who sets a command decides how it is recorded. A caller at a terminal
+  with no Claude session in its process tree (`Caller::is_human_terminal`)
+  records it at once. Any other caller (a bot, a task worker, a skill fire,
+  the operator's own Claude sessions) stores the reminder and files an
+  ADR-040 request of kind `reminder_command` (`reminders::commands::set`).
+  The paths are `reminders add --condition / --fallback-cmd`, `reminders
+  set-condition <id> <cmd>`, `reminders set-fallback-cmd <id> <cmd>` and
+  `reminders authorize <id>` (asks again for every command of that
+  reminder that is not recorded). The CLI prints the reminder id on stdout
+  and, on stderr, the request number, the exact command (fenced) and that
+  it waits; a session tells the operator and does not retry.
+- The request's identity (`approvals::ReminderCommand::identity`) has the
+  reminder id, the kind and the exact command as its tool input, a payload
+  hash of the command, and the caller's working folder, session, agent and
+  automation; the action hash covers all of it. `what` (the line the
+  ADR-036 interpreter and the confirmation question read) names the
+  reminder and the kind only, never the command text. The WhatsApp notice
+  adds a code-built block after its line: the reminder, the kind and the
+  command fenced (`route::reminder_command_block`). A command over 1 500
+  characters or one that contains a fence is named by length with the
+  dashboard link, never cut. The dashboard shows the command in the
+  request's input and the note.
+- Routing, expiry and binding are ADR-040's: the operator's interactive
+  session is the chat route (`allow #N` in that chat, WhatsApp after 10
+  minutes), every other session the background route (WhatsApp DM and the
+  dashboard at once, 30 minutes); `nucleus approvals allow` in a terminal
+  works for both. Approvals off, or a worker on an ADR-047 node, files
+  nothing; the CLI says that the operator records it with `reminders
+  authorize <id>` in a terminal. A command denied a short while ago is
+  refused, not asked again.
+- A grant is carried out by Nucleus, not by the session: every reminders
+  tick first runs `commands::record_granted`. For each usable grant of the
+  kind (current epoch, grant time not over, row MAC valid;
+  `approvals::store::usable_grants`) whose reminder is not cancelled and
+  still holds exactly the approved command, it marks the grant used
+  (`store::use_grant`, one transaction bound to the action hash) and then
+  records the SHA-256. A grant whose reminder changed is left to expire.
+  The decision message typed into a waiting session says that Nucleus
+  records the command and that the session runs nothing.
+- Any later change of a command (the CLI, or a write straight into
+  `reminders.db`) gives a hash the store does not hold, so the new command
+  needs a new approval.
+- `reminders authorize --all-existing`, from the operator's terminal only,
+  is the one-time step at install for the commands that existed before
+  this store: it lists every unrecorded command of every active or paused
+  reminder (id, state, kind, command fenced), asks `yes` on `/dev/tty`, and
+  records the listed commands, skipping any whose text changed after the
+  listing.
+- A command that is not recorded never runs: a condition counts as false
+  (a cron occurrence is skipped, a one-shot keeps watching), a fallback
+  falls through to the plain failure alert. A command store that cannot be
+  read makes the condition a broken watcher (the failure ladder alerts).
 
-What this breaks, on purpose: bot sessions (WhatsApp, Discord, skill fires)
-can no longer create condition watchers ("ping me when …") or fallback
-commands; they can still create every other reminder. The session tells the
-operator the exact command to run in a terminal. Reminders that already
-have commands stop running them until the operator runs `reminders
-authorize <id>` for each one (no automatic trust of the existing rows: a
-session could have written them). An operator skill that describes adding
-watchers from a session needs a patch suggestion, which this branch does
-not write (`.nucleus/` is the operator's).
+Residuals: the grant is used before the record is written, so a failure to
+write `reminder-commands.db` at that moment loses the grant (the tick logs
+it; `reminders authorize <id>` asks again). A grant is recorded only by a
+tick that runs within the grant time (`grant_minutes`, default 10); with
+the Mac asleep longer, it expires and the command asks again. The row MAC
+protects against a session that writes `approvals.db`; the ADR-040 §7
+residuals (a session that reads the approvals key) apply here too. Fallback
+commands still run outside a sandbox once approved.
 
-Not done here: an ADR-040 approval for a session's reminder command
-(approve on WhatsApp instead of typing it in a terminal), and running
-fallback commands inside a sandbox.
-
-Tests: `reminders::commands::tests::*` (only the recorded command of that
-reminder and kind may run; the store holds no command text; only the
-terminal may record), `recorded_command_tests::an_unrecorded_command_never_runs`
-(a condition and a fallback written only into `reminders.db` do not run;
-once recorded the condition runs; a recorded condition is not a fallback or
-another reminder's), the schema registry tests of the `nucleus` crate.
+Tests: `reminders::commands::tests::*` (the terminal records at once and
+files no request; a bot session files a background request whose notice
+shows the reminder, the kind and the fenced command while `what` carries no
+command text; the operator's own session asks in its chat and the decision
+message tells it to run nothing; a grant records exactly that command once,
+and a later change needs a new request; a grant whose reminder changed or
+was cancelled, a denied request and a forged `granted` row record nothing;
+approvals off and a node session file nothing; `--all-existing` lists only
+unrecorded commands of active or paused reminders and skips one changed
+after the listing), `recorded_command_tests::an_unrecorded_command_never_runs_and_a_condition_counts_as_false`,
+`approvals::store::tests::usable_grants_are_used_once_bound_to_their_hash_and_time`,
+`approvals::route::tests::a_reminder_command_notice_shows_the_exact_command`,
+`approvals::identity::tests::a_reminder_command_identity_round_trips_and_hashes_the_command`,
+the dashboard's `approvals.test.ts`, and the schema registry tests of the
+`nucleus` crate.
 
 ### User fallback and installer (fix round L2, L3, L4)
 

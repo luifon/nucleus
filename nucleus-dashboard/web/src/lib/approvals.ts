@@ -9,6 +9,7 @@ export const KIND_LABEL: Record<ApprovalKind, string> = {
   form_submit: "form submission",
   git_push: "git push",
   delete: "delete",
+  reminder_command: "reminder command",
 };
 
 /** States in which the operator can still answer. */

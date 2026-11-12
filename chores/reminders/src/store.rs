@@ -666,6 +666,45 @@ pub async fn set_title(pool: &SqlitePool, id: i64, title: Option<&str>) -> Resul
     Ok(res.rows_affected())
 }
 
+/// Set or clear (`None`) a reminder's condition command (ADR-024). A new
+/// command starts with no last evaluation; the mode stays (default
+/// `while-true`). Clearing removes the mode and the state too. Returns the
+/// rows updated (0: no such reminder).
+pub async fn set_condition_cmd(pool: &SqlitePool, id: i64, cmd: Option<&str>) -> Result<u64> {
+    let res = match cmd {
+        Some(c) => sqlx::query(
+            "UPDATE reminders SET condition_cmd = ?1, condition_mode = COALESCE(condition_mode, 'while-true'),
+                    condition_state = CASE WHEN condition_cmd IS ?1 THEN condition_state ELSE NULL END,
+                    condition_checked_at = CASE WHEN condition_cmd IS ?1 THEN condition_checked_at ELSE NULL END
+              WHERE id = ?2",
+        )
+        .bind(c)
+        .bind(id)
+        .execute(pool)
+        .await?,
+        None => sqlx::query(
+            "UPDATE reminders SET condition_cmd = NULL, condition_mode = NULL, condition_state = NULL,
+                    condition_checked_at = NULL WHERE id = ?1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?,
+    };
+    Ok(res.rows_affected())
+}
+
+/// Set or clear (`None`) the fallback command of a skill-fire reminder.
+/// Returns the rows updated (0: no such reminder, or a `--body` reminder,
+/// which has no fallback).
+pub async fn set_fallback_cmd(pool: &SqlitePool, id: i64, cmd: Option<&str>) -> Result<u64> {
+    let res = sqlx::query("UPDATE reminders SET fallback_cmd = ?1 WHERE id = ?2 AND (system_prompt IS NOT NULL OR ?1 IS NULL)")
+        .bind(cmd)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// Insert a reminder + its channel rows in a single transaction.
 /// Returns the new reminder id.
 #[allow(clippy::too_many_arguments)]

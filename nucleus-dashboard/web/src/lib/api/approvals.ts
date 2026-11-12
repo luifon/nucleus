@@ -19,7 +19,14 @@ export type { UnlockStatus } from "./generated/UnlockStatus";
 
 /** UI-layer narrowings of the request's text columns. */
 export type ApprovalState = "pending" | "granted" | "used" | "denied" | "expired" | "ended" | "revoked";
-export type ApprovalKind = "email_send" | "mail_bulk" | "calendar_invite" | "form_submit" | "git_push" | "delete";
+export type ApprovalKind =
+  | "email_send"
+  | "mail_bulk"
+  | "calendar_invite"
+  | "form_submit"
+  | "git_push"
+  | "delete"
+  | "reminder_command";
 export type ApprovalRoute = "chat" | "background";
 
 export type ApprovalRequest = Omit<ApprovalRequestWire, "state" | "kind" | "route"> & {

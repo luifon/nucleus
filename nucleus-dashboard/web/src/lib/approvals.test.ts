@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { identityView, isOpen, linkedRequest, timeLeft } from "./approvals";
+import { KIND_LABEL, identityView, isOpen, linkedRequest, timeLeft } from "./approvals";
 
 describe("identityView", () => {
   it("reads the fields the action hash covers", () => {
@@ -21,6 +21,19 @@ describe("identityView", () => {
     const v = identityView(JSON.stringify({ input: { to: ["a@example.invalid"] }, site: "https://x.example.invalid" }));
     expect(v.input).toContain('"to"');
     expect(v.site).toBe("https://x.example.invalid");
+  });
+
+  it("shows a reminder command's exact text and its note (ADR-041 M7)", () => {
+    const v = identityView(
+      JSON.stringify({
+        kind: "reminder_command",
+        input: { command: "test -f /tmp/done", reminder: 12, kind: "condition" },
+        notes: ["reminder #12: the condition command runs with sh -c from the minute tick, outside every sandbox"],
+      }),
+    );
+    expect(v.input).toBe("test -f /tmp/done");
+    expect(v.notes[0]).toContain("reminder #12");
+    expect(KIND_LABEL.reminder_command).toBe("reminder command");
   });
 
   it("never throws on broken JSON", () => {
