@@ -100,7 +100,7 @@ for f in "$UNITS_DIR"/nucleus-*.service; do
   if control_only_file "$f"; then control=1; state_of_machine; fi
   if [ "$ufs" = disabled ]; then
     if [ "$control" = 1 ] && [ "$CONTROL_STATE" = standby ]; then
-      WARN "$u — installed, not enabled (standby until \`nucleus deploy move import --start\`)"
+      WARN "$u — installed, not enabled (standby until \`nucleus deploy move live --move-id <id> --start\`)"
     elif [ "$control" = 1 ] && [ "$CONTROL_STATE" = live ]; then
       FAIL "$u — disabled on the live control plane (fix: systemctl --user enable --now $u.$( [ -f "$UNITS_DIR/$u.timer" ] && echo timer || echo service))"
     else

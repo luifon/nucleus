@@ -36,7 +36,7 @@
 # installed (role control, or no role set), they are written but disabled
 # (`launchctl disable`, not bootstrapped) until this machine holds the
 # control plane by its move records (`nucleus deploy move live`); `nucleus
-# deploy move import --start` enables them. A login or a reboot then loads
+# deploy move live --move-id <id> --start` enables them. A login or a reboot then loads
 # none of them. The machine that runs the control plane and never moved it
 # records that once with `nucleus deploy move init --first-control-plane`
 # (the genesis record), and reads live from then on. The state is read
@@ -276,7 +276,7 @@ if [ "$ROLE" != node ]; then
       if [ -n "$busy_jobs" ]; then
         refuse "this machine does not hold the control plane by its move records ($CONTROL_REASON), but $busy_jobs is loaded. If this is the control plane and it never moved, record that once (nucleus deploy move init --first-control-plane) and run again; on a standby machine boot it out by hand"
       fi
-      echo "standby: this machine does not hold the control plane ($CONTROL_REASON); the control jobs are written but disabled until \`nucleus deploy move import --start\`"
+      echo "standby: this machine does not hold the control plane ($CONTROL_REASON); the control jobs are written but disabled until \`nucleus deploy move live --move-id <id> --start\`"
       ;;
     *) refuse "cannot tell whether this machine holds the control plane ($CONTROL_REASON). Build the binary or wait for the restore or move to end" ;;
   esac

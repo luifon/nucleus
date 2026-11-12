@@ -702,6 +702,23 @@ listed, a copy under a search exclude listed; command authorization. The
 dashboard's web tests were updated for the new count but not run here (no
 `node_modules` in this worktree).
 
+  Review r4 (`r4_*`): only the source's signature makes a target live
+  (forged codes, a reopen while the target is in standby, the key never in
+  the bundle and deleted after signing, the same code for the same receipt;
+  M1); one bundle in two workspaces, the second receipt refused and the
+  first code refused there, a copied machine-id seed and receipt too (M2); a
+  retire before the go-live and a lost code printed again, a confirm stopped
+  before its signature (L1); an interrupted decision leaving no file (L2);
+  the per-machine databases staying put through import and retire (L3); a
+  state changed in standby not going live; every node job of
+  `tools/jobs.toml` admitted on a retired fixture and the generated list in
+  sync (M3); the backup alerting through a fake ntfy server on a retired
+  workspace with the run's own reason kept, and the window alerter routing
+  (M3, in `chores/backup`, `chores/generations`); the engineer hook's notice
+  (L4, `core/src/agents/session_hook.rs`); the hook refusing
+  `memory/moved-out/*/hand-over.key`; per-machine watermarks in
+  `machine_state.db` (`core/src/chore_state.rs`).
+
 ### Open
 
 - Footnote 3 (review of unusual changes) is not built: the history is the
@@ -738,7 +755,10 @@ fakes.
 | Linux service check (also the heartbeat's watcher and `[generations] service_check`) | `tools/systemd/check.sh` |
 | Role filter of the launchd installer | `tools/launchd/install.sh` (`NUCLEUS_MACHINE_ROLE`) |
 | The bot recycle on Linux | `tools/restart-bots.sh` (`systemctl --user restart`) |
-| The control-plane move (export, import, reopen, retire, status, live) | `chores/deploy/src/moving.rs`; `nucleus deploy move …` |
+| The control-plane move (export, import in standby, `hand-over confirm`, `live --move-id`, discard, reopen, retire, status, live) | `chores/deploy/src/moving.rs`; `nucleus deploy move …` |
+| The node allow list generated from the jobs manifest (review r4 M3) | `chores/deploy/src/units.rs` (`gate_command`, `node_jobs_rs`) → `core/src/restore_gate_node_jobs.rs` |
+| Node alerts on a retired machine (review r4 M3) | `core/src/restore_gate.rs` (`alert_channels_here`); `chores/backup/src/lib.rs` (`notify`); `chores/generations/src/deps.rs` (`ChannelAlerter::channels_here`) |
+| Per-machine watermarks (review r4 L3) | `core/src/chore_state.rs` (`MACHINE_DB_PATH`, `MACHINE_KEY_PREFIXES`) |
 | Open-file detection (`/proc/<pid>/fd`, `lsof`) | `chores/deploy/src/holders.rs` |
 | Stopping and starting the control plane's jobs for a move | `chores/deploy/src/services.rs` |
 | The gate's owner check and the move fence (`memory/move-fence.json`); `deploy move` exempt from the early check | `core/src/restore_gate.rs` (`close`, `open`, `acquire_exclusive`, `set_fence`, `clear_fence`, `EXEMPT`) |
@@ -1132,7 +1152,8 @@ differ.
   lists are inverted: `restore_gate::NODE_COMMANDS` (`node`, `vault-sync`,
   `backup`, `vault-search`, `session-search`, `secrets`, `deploy`,
   `approvals`, `delete-guard`, plus the always-exempt commands) and
-  `restore_gate::NODE_DBS` (the per-machine `vault_sync.db`,
+  `restore_gate::NODE_DBS` (r4: `NODE_JOB_COMMANDS` from jobs.toml plus
+  `NODE_TOOL_COMMANDS`; the per-machine `vault_sync.db`,
   `vault_index.db`, `backup_offsite.db`, and `approvals.db` for the hook,
   `chore_state.db` for vault sync's watermark, `session_index.db` for the
   index of this machine's transcripts). Every other command and every other
@@ -1146,6 +1167,118 @@ differ.
 - **Smaller ones.** `export --stop --dry-run` notes that the listed running
   jobs are what `--stop` stops (L-6). The runbook stops
   `nucleus-backup.service` with its timer (L-7).
+
+### Review r4: the signed hand-over (fail closed)
+
+These supersede the r2 and r3 hand-over rules above (the token, the proof
+and the confirmation, `hand-over --move-id`, `confirm --proof`, the
+`.pending` record and `~/.config/nucleus/moves/`). Those are removed, with
+no compatibility path: a bundle of format 3 is refused ("export it again").
+
+r4 found that the r3 confirmation could be computed from the token alone
+(M1: a copied token made both machines live) and that one bundle went live
+on two targets (M2: nothing bound the import to one machine). Both came
+from one cause: the hand-over was safe only while a token stayed secret.
+The design now has no shared secret; the source signs which one target
+goes live.
+
+1. **`export`** (the live source) makes a one-move Ed25519 key pair
+   (`nucleus_core::node::sign`, ring). The private key is written 0600 to
+   `memory/moved-out/<id>/hand-over.key`, in the move's 0700 folder, which
+   the ADR-040 hook refuses to sessions (`seal::MOVED_OUT_DIR`, read and
+   write) and which no bundle carries (`moved-out` is a local directory).
+   The public key goes into the manifest (`hand_over_public_key`, format 4);
+   the move's folder keeps the bundle's `manifest.json` byte for byte.
+2. **`import`** (the target) runs every check, fences itself (`in`),
+   installs the files and stays fenced: **standby**. It writes
+   `memory/moved-in/<id>.manifest` (the bundle's manifest, byte for byte)
+   and `<id>.receipt`, and prints the receipt
+   `nucleus-move-receipt:<move id>:<target id>:<manifest>:<state>`:
+   - the target id is the machine id (`moving::machine_id`): the first 32
+     hex digits of SHA-256 over a random seed recorded once in
+     `memory/machine-id` (machine-local, never moved), the host's own id
+     (`/etc/machine-id`; `gethostuuid` on macOS) and the workspace path, so
+     a seed copied into another workspace or host gives another id;
+   - `<manifest>` is the SHA-256 (32 hex digits) of the bundle's manifest;
+   - `<state>` is the SHA-256 (32 hex digits) of the installed entries read
+     back from disk (path, size, content hash, in path order).
+   An import run again in standby prints the same receipt; a half-done one
+   finishes. No epoch is started and no import record written yet.
+3. **`hand-over confirm --move-id <id> [--receipt …]`** (the source, strict
+   terminal plus a typed code) parses the receipt, checks the move id, that
+   the manifest hash is the hash of the manifest it exported, and that no
+   other receipt was confirmed for the move. It records `handed` with the
+   target id and the receipt's SHA-256 (`decision.json`), which refuses
+   `reopen` from then on, signs
+   `nucleus-move-go-live-v1\n<move id>\n<target id>\n<receipt hash>`,
+   writes the signature to `go-live.sig`, deletes the private key and
+   prints the signature (base64) as the go-live code. It signs at most once
+   per move: the same receipt prints the stored code again (also after
+   `retire`); any other receipt is refused.
+4. **`live --move-id <id> [--code …] [--start]`** (the target, terminal)
+   recomputes its receipt (its own machine id, the stored manifest's hash,
+   the state on disk now), refuses when it differs from the stored one,
+   verifies the code with the stored manifest's public key over its own
+   target id and receipt hash, and only then goes live under the move's
+   gate and the writers lock: a new authorization epoch, the import record
+   `<id>.json`, the stale login copy of a returning machine deleted, the
+   retired marker and the fence removed. Without `--move-id`, `live` stays
+   the read-only state query the scripts use.
+5. **`reopen`** is possible only while no `handed` was recorded; it records
+   `reopened` and deletes the private key, so no target of that export ever
+   goes live. A target left in standby is cleared with **`discard --move-id
+   <id>`** (its installed files go to `memory/moved-aside/<time>-discarded-<id>/`,
+   the fence is lifted; refused once the move went live there).
+
+What it guarantees: a second target, a copied bundle, a copied receipt or
+machine-id seed, or a copied code never goes live. The code names one
+target id and one receipt, and the source signs once per move, after it
+recorded the hand-over. Nothing the operator handles is secret. The CLI
+still keeps `hand-over confirm` to a strict terminal, because recording
+`handed` is the operator's final decision. A clone of the whole host
+(same host id, same path, same files) is the same machine to this check.
+
+Lows:
+
+- **L1 (retire between confirm and fence).** Gone by order: the target
+  installs everything before the source is asked, and the go-live needs
+  only the code. `retire` refuses until the code was signed, and the code
+  stays printable from the receipt after it. A confirm stopped between its
+  record and its signature is finished by running it again (Ed25519 is
+  deterministic, so a second signature is the same code).
+- **L2 (empty `decision.json`).** `decide_once` and the signature are
+  published with `publish_once`: a private temporary file, synced, then
+  hard-linked into place (`link` fails when the name exists). Exactly one
+  writer wins and the file is never seen empty or partial.
+- **L3 (per-machine databases travelled).** `session_index.db` is in
+  `LOCAL_FILES`. The backup's and vault sync's watermarks (keys `backup.`,
+  `vault-sync.`, `chore_state::MACHINE_KEY_PREFIXES`) live in
+  `memory/machine_state.db`, also local and on the node list;
+  `chore_state.db` keeps the control plane's keys and moves. No fallback to
+  the old rows: the first scheduled backup after the upgrade runs once more
+  than needed (losing chore state is cheap, by its own contract).
+- **L4 (engineer hook silent on a node).** Decided: the engineers'
+  knowledge lives with the control plane. The SessionStart hook script
+  prints one line of context on a retired machine instead of nothing
+  (reinstall it with `nucleus engineers install-hook`).
+
+M3 (node jobs on a retired machine):
+
+- **The command allow list is generated from `tools/jobs.toml`.** Each job
+  has a gate command (`gate =`, default the word after `{bin}` or another
+  `nucleus` binary path; a node job without one is refused by the manifest
+  check). `nucleus deploy units write` renders
+  `core/src/restore_gate_node_jobs.rs` (`NODE_JOB_COMMANDS`), which
+  `restore_gate` includes; `units check` and `cargo test -p deploy` fail on
+  drift. The operator's node tools are `NODE_TOOL_COMMANDS`. A test runs
+  every node-role job's command through the gate of a retired fixture.
+- **Alerts.** `restore_gate::alert_channels_here` turns `whatsapp-dm` into
+  `ntfy` on a retired machine. The backup has `[backup] alert_channels`
+  (default `["whatsapp-dm"]`) and sends ntfy alerts once per source (a
+  `backup.ntfy_sent:<source>` watermark); a channel that fails is logged and
+  never replaces the run's own reason. The update window supervisor routes
+  its channels the same way. `nucleus.mac.toml.example` sets both to
+  `["ntfy"]`.
 
 ### The dashboard on the homelab
 

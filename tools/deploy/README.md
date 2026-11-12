@@ -49,8 +49,8 @@ the control plane. A reboot, a restart of the user manager or an update
 window's restart starts none of them, and `tools/systemd/check.sh` reports
 them as WARN "standby" (on the live control plane a disabled control unit is
 a FAIL, and so is a state the script cannot read). The jobs of both roles
-(backup, vault sync, the update supervisor) run as usual. The import's
-`--start` enables the control units (step 2). There is no flag that skips
+(backup, vault sync, the update supervisor) run as usual. `deploy move
+live --start` enables the control units (step 2). There is no flag that skips
 the state: never run `deploy move init` here (step 2).
 
 Every ADR-047 script reads the same state (`nucleus deploy move live`, via
@@ -104,7 +104,8 @@ Mac reads `live`), let the bot finish the row (`deploy move plan` until
 nothing is listed), and run the export again.
 
 On the homelab, stop what already runs there and writes `memory/` (a backup
-already running is its service, not its timer):
+already running is its service, not its timer); `live --start` starts them
+again with the control jobs:
 
 ```bash
 systemctl --user stop nucleus-vault-sync.service nucleus-backup.timer nucleus-backup.service \
@@ -113,48 +114,59 @@ systemctl --user stop nucleus-vault-sync.service nucleus-backup.timer nucleus-ba
 ```
 
 The dry run must list no refusal: clear each one first (a test database of
-the homelab's own needs `--set-aside-existing`). Then the import, with the
-hand-over typed by you in two terminals (`--start` enables and starts every
-control job, and the jobs stopped above):
+the homelab's own needs `--set-aside-existing`). The move then takes three
+commands, each typed in a terminal on its own machine (an `ssh -t` session
+into the homelab is a terminal). Nothing secret travels between them: the
+Mac signs which one machine goes live.
 
 ```bash
-./target/release/nucleus deploy move import --from <dir> --move-id <id> --start [--set-aside-existing]
+# 1. on the homelab: install in standby, print the receipt
+./target/release/nucleus deploy move import --from <dir> --move-id <id> [--set-aside-existing]
+# 2. on the Mac, in a terminal no Claude session runs in: sign the go-live code
+<mac workspace>/target/release/nucleus deploy move --root <mac workspace> hand-over confirm --move-id <id> --receipt <receipt>
+# 3. on the homelab: go live (enter the code; --start enables and starts the control jobs)
+./target/release/nucleus deploy move live --move-id <id> --start
 ```
 
-1. The import checks everything it can without the Mac. Any refusal stops
-   it here, and nothing is recorded on either machine.
-2. It asks for the hand-over token. In a terminal on the Mac (not one in
-   which a Claude session runs), run the command it prints:
-   `<mac workspace>/target/release/nucleus deploy move --root <mac workspace> hand-over --move-id <id>`.
-   It shows a code; type it back, and it shows the token. Enter the token at
-   the import's prompt (not echoed). This step records nothing.
-3. Once the token matches, the import shows a proof and the second command:
-   `… deploy move --root <mac workspace> confirm --move-id <id> --proof <proof>`.
-   Run it on the Mac: it records the hand-over there and prints a
-   confirmation; enter it at the import's prompt. Only then does the homelab
-   fence itself and install.
+1. The import checks everything first (the move sequence, a live control
+   plane here, an update window, the homelab's own state, open files, the
+   move id). Any refusal stops it with nothing changed on either machine.
+   Then it fences the homelab, installs the bundle **in standby** (nothing
+   runs: every Nucleus command but `deploy move` refuses) and prints a
+   receipt: `nucleus-move-receipt:<move id>:<machine id>:<manifest
+   hash>:<state hash>`, and the two commands that follow. The machine id
+   (`memory/machine-id`, made once, never moved) names this workspace on
+   this host. Ctrl-C during the install: run the same import again; run in
+   standby it prints the same receipt again.
+2. `hand-over confirm` on the Mac takes the receipt (as `--receipt`, or
+   pasted at its prompt), shows a code on the terminal that you type back,
+   checks that the receipt names this move and the bundle the Mac exported
+   and that no other machine was confirmed for this move, records `handed`
+   for that machine, signs the go-live code and deletes the move's private
+   key (`memory/moved-out/<id>/hand-over.key`, which never left the Mac). It
+   prints the code. From then on the Mac refuses `reopen` for good. The same
+   receipt prints the same code again (also after `retire`, step 4); any
+   other receipt is refused.
+3. `live --move-id <id>` on the homelab asks for the code (or takes
+   `--code`), verifies it with the public key of the bundle it imported, for
+   its own machine id and the state it holds now, and only then goes live: a
+   new authorization epoch, the import record, the fence lifted. A code for
+   another machine, another move, or a state changed in standby is refused.
 4. `./tools/deploy/setup-signer-user.sh --apply` (the signer's read access to
    the new tasks.db), then `./tools/systemd/check.sh`.
 
-Nothing in this goes over ssh: each step is typed in a terminal on its own
-machine (an `ssh -t` session into the homelab is a terminal). The
-hand-over and the confirm refuse a detached process (no terminal) and a
-terminal on which a Claude process runs, and they read the code from the
-terminal itself, not from stdin. The token lives on the Mac in
-`~/.config/nucleus/moves/<id>.token` (outside the workspace; the ADR-040
-hook refuses reads of it to sessions). These checks are not a sandbox: like
-every ADR-033 check, a session that starts a new terminal of its own (a
-detached tmux server, `script`) could pass them; what the design does
-guarantee is that no copy of the token makes both machines live (below).
-
-The bundle alone cannot be imported: its manifest carries only the hash of
-the token. The Mac decides once (`decision.json`): `confirm` records
-`handed`, `reopen` records `reopened` and deletes the token. A token typed
-or copied before a reopen is worth nothing after it: the import needs the
-Mac's confirm, which a reopened Mac refuses. An import that stopped after
-its fence was set (Ctrl-C during the install) finishes when you run the
-same import again; it does not ask the Mac again, so it works even after
-the Mac retired.
+What this guarantees: no bundle, receipt, copy of a workspace's
+`machine-id` or copied go-live code makes a second machine live. The code
+names one machine and one installed state, and the Mac signs once per move,
+after it recorded the hand-over. Importing the same bundle on a second
+machine (a trial checkout, a rebuilt homelab, a VM) gives a second receipt,
+which `hand-over confirm` refuses. A clone of the whole host with the same
+path is the same machine to this check. `hand-over confirm` refuses a
+detached process (no terminal) and a terminal on which a Claude process
+runs, and reads its typed code from the terminal itself; the ADR-040 hook
+refuses sessions' reads and writes of `memory/moved-out/`. Like every
+ADR-033 check this is not a sandbox, but nothing a session could read there
+makes a machine live except through the operator's confirm.
 
 The import refuses a bundle that is not the newest move for this machine
 (an older bundle, one already imported, one that does not follow the move
@@ -164,26 +176,51 @@ many saved approval rules no longer verify (their MAC is under the Mac's
 approvals key): add them again on the homelab.
 
 Delete the bundle on both machines afterwards (it holds the WhatsApp login).
-Rollback before the confirm (step 3; a refused import never got there): on
-the homelab `nucleus deploy move status` must show no import of the move,
-then on the Mac `nucleus deploy move reopen --move-id <id> --target-checked
-<homelab host> --start` (this destroys the token; delete the bundle). After
-the confirm the Mac refuses `reopen` for good, and the rollback is the
-reverse move: export on the homelab, import on the Mac (with
+
+**Rollback before the confirm** (step 2; a refused import never got there):
+on the homelab, `nucleus deploy move discard --move-id <id> [--dry-run]` if
+it imported in standby (it moves the installed files to
+`memory/moved-aside/<time>-discarded-<id>/` and lifts the fence; the
+homelab's own state set aside by the import stays in
+`memory/moved-aside/<earlier time>/`). On the Mac, `nucleus deploy move
+reopen --move-id <id> --target-checked <homelab host> --start` (this deletes
+the move's private key, so no machine ever goes live with this bundle;
+delete the bundle). `nucleus deploy move status` on the homelab must not
+show the move live. **After the confirm** the Mac refuses `reopen` for
+good, and the rollback is the reverse move: finish step 3 on the homelab,
+then export there and import, confirm and go live on the Mac (with
 `--set-aside-existing` once the Mac was retired, step 4).
 
 An export or import killed half-way (Ctrl-C during the copy) leaves the
 gate of its move closed: `nucleus deploy move status` names it, and
 `nucleus deploy move abort --txn <txn> --dry-run` shows what clearing it
 does. It is refused for 2 minutes after the gate closed (the move may still
-run) and for an import whose fence is still there (run that import again).
-For an export it removes only the gate; if the export stopped before the
-login left the workspace, it moves the login aside first (the hand-over
-refuses while a login is in the workspace of a fenced machine). An export
-that reports "failed half-way and could not be undone" needs `abort --txn
-move-out-<id>` first, then `reopen` (it names both).
+run) and for an import whose fence is still there (run that import or
+`live` again, or `discard` it). For an export it removes only the gate; if
+the export stopped before the login left the workspace, it moves the login
+aside first (`hand-over confirm` refuses while a login is in the workspace
+of a fenced machine). An export that reports "failed half-way and could not
+be undone" needs `abort --txn move-out-<id>` first, then `reopen` (it names
+both). A `hand-over confirm` or `reopen` killed while it records its
+decision leaves no partial `decision.json` (it is published whole): run it
+again. A confirm killed between its record and its signature: run it again
+with the same receipt; `retire` refuses until a code was signed.
 
-### Not in the bundle: copy or recreate before `import --start`
+**Recovery with no command.** One case is left: a homelab lost for good
+after the confirm (a dead disk before step 3, or after it). The Mac refuses
+`reopen` and holds only the stale state it exported. If the homelab went
+live and has a backup, restore it there: it is the control plane again. If
+it was still in standby, a restore helps only on the same host and
+workspace path (the machine id must match the receipt; `nucleus deploy
+move status` shows the receipt and the id, and the code is printed again
+from the receipt). Otherwise bring the Mac back by hand: move
+`memory/moved-out/<id>/whatsapp-auth` back to `messaging/whatsapp/auth`, and
+remove `memory/move-fence.json`, `memory/moved-out/<id>/decision.json` and,
+if `retire` ran, `memory/moved-out/<id>/state/` back into `memory/` and
+`memory/control-plane-elsewhere.json`. Do this only when the homelab will
+never run again.
+
+### Not in the bundle: copy or recreate before `live --start`
 
 - **Tier 2 memory** (`NUCLEUS_TIER2_DIR`, `~/.claude/projects/<cwd>/memory/`):
   every bot session loads it and the distiller writes it. Copy the folder
@@ -197,7 +234,10 @@ move-out-<id>` first, then `reopen` (it names both).
 - **Approval rules** (`memory/approvals.db` moves, but each rule's MAC is
   under the Mac's key): add them again (`nucleus approvals rules add`);
   the import prints how many no longer verify. Seal the homelab's settings
-  with its own key.
+  with its own key. On the Mac, `retire` (step 4) moves the carried
+  `approvals.db` into `memory/moved-out/<id>/state/` too, so the Mac's own
+  sessions start with no saved rules (more asks, never fewer): add the ones
+  they need there again.
 
 ## 3. The dashboard moves off the Mac
 
@@ -213,11 +253,13 @@ the hostname has an AAAA record (remove it first).
 
 The control jobs must be gone from the Mac before its fence is lifted:
 `retire` refuses while the role is not `node` or any control job's plist is
-installed or loaded.
+installed or loaded, and until `hand-over confirm` signed the go-live code.
+It may run before the homelab went live (step 3): the code stays printable
+from the receipt.
 
 ```bash
 # nucleus.toml = nucleus.toml.example with the tables of nucleus.mac.toml.example;
-# .env: NUCLEUS_MACHINE_ROLE=node
+# .env: NUCLEUS_MACHINE_ROLE=node, NUCLEUS_NTFY_URL / _TOPIC / _TOKEN (the node's alerts)
 ./tools/launchd/install.sh --dry-run
 ./tools/launchd/install.sh            # node jobs only; removes the bots, ticks, dashboard, Caddy
                                       # (the node jobs wait at the fence until the retire)
@@ -229,24 +271,43 @@ installed or loaded.
 ./tools/launchd/check.sh
 ```
 
-`retire` (only after the confirm, with no update window open) sets the
-Mac's stale state aside in `memory/moved-out/<id>/state/` (with a login
+`retire` (only after the confirm signed, with no update window open) sets
+the Mac's stale state aside in `memory/moved-out/<id>/state/` (with a login
 state an interrupted export left in the workspace), deletes the stale copy
-of the WhatsApp login and the hand-over token, and writes
+of the WhatsApp login and the move's private key if still there, and writes
 `memory/control-plane-elsewhere.json`. From then on the Mac runs only the
-node's commands (`node`, `vault-sync`, `backup`, `vault-search`,
-`session-search`, `secrets`, `deploy`, `approvals`, `delete-guard`, and
-`generations`, `deploy move` and the other always-exempt ones) and opens
-only the node's databases (`approvals.db`, `vault_sync.db`,
-`vault_index.db`, `backup_offsite.db`, `chore_state.db`,
-`session_index.db`). Every other command and every other database under
+node's jobs (`backup`, `generations`, `node`, `vault-sync`: generated from
+the node role of `tools/jobs.toml` into `core/src/restore_gate_node_jobs.rs`,
+so a node job added there runs here), the operator's node tools
+(`vault-search`, `session-search`, `secrets`, `deploy`, `approvals`,
+`delete-guard`), `deploy move` and the other always-exempt commands, and
+opens only the node's databases (`approvals.db`, `vault_sync.db`,
+`vault_index.db`, `backup_offsite.db`, `machine_state.db`,
+`session_index.db`, `chore_state.db`). `machine_state.db` (the backup's and
+vault sync's watermarks), `session_index.db` and `machine-id` belong to each
+machine and never move. Every other command and every other database under
 `memory/` (`reminders`, `tasks`, `skills suggest`, `usage`, the bots, the
 dashboard, the chores; `reminders.db`, `tasks.db`, `skill_learner.db`,
 `usage.db`, …) is refused with "the control plane runs on <homelab>; run it
 there", and the WhatsApp scripts exit as at a closed gate. A session on the
 Mac that sets a reminder, starts a task or files a skill suggestion
-therefore fails loudly instead of writing a row nothing acts on. The import
-of a later move back to the Mac removes the marker.
+therefore fails loudly instead of writing a row nothing acts on. The
+go-live of a later move back to the Mac removes the marker.
+
+Two things change for what still runs on the Mac:
+
+- **Alerts.** The node's jobs cannot reach the WhatsApp queue (it is on the
+  homelab and refused here). On a retired machine every `whatsapp-dm` alert
+  channel of the backup and of the update window supervisor is sent
+  through ntfy instead, and `nucleus.mac.toml.example` sets
+  `alert_channels = ["ntfy"]` in `[backup]` and `[generations]`. Set the
+  three `NUCLEUS_NTFY_*` values in the Mac's `.env`; without them the alert
+  is only logged (the backup run still fails with its own reason, and
+  `alerts.log` in the generations folder keeps every window alert).
+- **Engineer knowledge (ADR-042).** `engineers` is a control-plane command,
+  refused on the Mac. The SessionStart hook says so in each session instead
+  of printing nothing: run `nucleus engineers install-hook` again on the Mac
+  to install the new script.
 
 The tailnet policy needs the daemon and Syncthing rules
 (`docs/ADR-047-implementation-notes.md`, "Tailnet policy"). Gate: a task

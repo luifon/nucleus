@@ -19,10 +19,10 @@
 # no role set (every job) — they are installed but NOT enabled or started
 # until this machine holds the control plane by its move records (`nucleus
 # deploy move live`, read through tools/deploy/control-state.sh: an import
-# finished here, an export reopened, or the genesis record of the first
+# that went live here, an export reopened, or the genesis record of the first
 # control plane, and no fence). A reboot, a user-manager restart or an
 # update window's restart then starts none of them; `nucleus deploy move
-# import --start` enables them. The jobs of both roles (backup, vault sync,
+# live --move-id <id> --start` enables them. The jobs of both roles (backup, vault sync,
 # the update supervisor) are enabled as usual. The machine that runs the
 # control plane and never moved it records that once with `nucleus deploy
 # move init --first-control-plane`.
@@ -220,7 +220,7 @@ fi
 run mkdir -p "$DEST"
 echo "role: ${ROLE:-(all jobs)}; timezone: $NUCLEUS_TZ; units: $DEST"
 if [ "$STANDBY" = 1 ]; then
-  echo "standby: this machine does not hold the control plane yet (no finished import here, or fenced); the control jobs are installed but not enabled — \`nucleus deploy move import --start\` enables them"
+  echo "standby: this machine does not hold the control plane yet (no import live here: none yet, one in standby, or fenced); the control jobs are installed but not enabled — \`nucleus deploy move live --move-id <id> --start\` enables them"
 fi
 
 # Prune (full runs only): a unit of another role, or whose template is gone.
