@@ -537,6 +537,9 @@ pub enum NotDecided {
     Tampered,
     /// A chat answer for a request of another session or route.
     NotThisChat,
+    /// An "allow" from WhatsApp or a chat for a request only the dashboard
+    /// or the terminal may allow (an engineer's publication, review N2).
+    DashboardOnly,
 }
 
 impl std::fmt::Display for NotDecided {
@@ -547,6 +550,9 @@ impl std::fmt::Display for NotDecided {
             NotDecided::Changed => f.write_str("the request is not the one that was shown"),
             NotDecided::Tampered => f.write_str("the request record does not verify (it was changed outside Nucleus)"),
             NotDecided::NotThisChat => f.write_str("the request was not made by this chat's session"),
+            NotDecided::DashboardOnly => {
+                f.write_str("the request publishes to a repository and can be allowed only on the dashboard or in the terminal")
+            }
         }
     }
 }
@@ -604,6 +610,10 @@ pub async fn decide(
     if d.expected_hash.is_some_and(|h| h != row.action_hash) {
         tx.commit().await?;
         return Ok(Err(NotDecided::Changed));
+    }
+    if d.allow && super::identity::allow_needs_dashboard(&row.tool) && !super::identity::DASHBOARD_ONLY_VIAS.contains(&d.via) {
+        tx.commit().await?;
+        return Ok(Err(NotDecided::DashboardOnly));
     }
     let notify = if d.notify && row.delivery.is_some() { "pending" } else { "none" };
     if d.allow {

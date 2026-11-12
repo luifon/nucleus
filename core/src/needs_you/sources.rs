@@ -701,6 +701,7 @@ mod connected_tests {
             description: None,
             skills: vec![],
             permission: None,
+            workdir: None,
             engineer: None,
         }
     }

@@ -104,6 +104,7 @@ async fn ws() -> Ws {
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), SKILL).unwrap();
     private_git::commit_paths(&private, &["agents", ".claude"], "fixture").unwrap();
+    crate::agents::evidence::ledgers_for_test(&ws).await;
     let pool = crate::skill_learner::open(&ws).await.unwrap();
     crate::agents::trust::record_knowledge(&pool, &ws, "widget", crate::agents::trust::BY_OPERATOR).await.unwrap();
     for item in [3, 5] {
@@ -518,4 +519,27 @@ fn a_reordering_is_not_free() {
     let b = format!("# A\n# B\nx\n{body}");
     // Every moved line, without its line break, removed and added.
     assert!(diff_chars(&a, &b) >= (body.chars().count() - 40) * 2, "{}", diff_chars(&a, &b));
+}
+
+/// Review M3: a session-review suggestion rests on quotes a model chose;
+/// code checks their words, not their meaning, so even with every quote
+/// real and the reviewer accepting it never applies in automatic mode.
+#[tokio::test]
+async fn a_session_review_suggestion_is_never_applied_automatically() {
+    let w = ws().await;
+    auto_on(&w, TargetKind::Knowledge, "widget").await;
+    let ev = vec![NewKnowledgeEvidence {
+        source: KnowledgeSource::Transcript,
+        reference: Some("op-session-1".into()),
+        note: crate::agents::evidence::SUPPORT_NOT_CHECKED.into(),
+        quotes: vec!["prefer the helpers in src/util.rs from now on".into()],
+    }];
+    let id = file_knowledge_as(&w, CHANGED, KnowledgeKind::Change, KnowledgeOrigin::Learner, ev).await;
+    let r = codex(ReviewerResult::Reply(accept_json()));
+    let mut reviewers = Reviewers::new(&r, &r);
+    reviewers.transcript_override = Some(operator_transcript(&w, "Please prefer the helpers in src/util.rs from now on."));
+    let out = try_knowledge(&w.ws, &w.pool, &w.cfg, &w.profile, id, &reviewers).await.unwrap();
+    assert!(matches!(&out, AutoOutcome::Pending(why) if why.contains("support not checked")), "{out:?}");
+    assert_eq!(r.calls(), 0, "no review is spent on it");
+    assert_eq!(knowledge::get(&w.pool, id).await.unwrap().unwrap().status, SuggestionStatus::Pending);
 }

@@ -324,6 +324,82 @@ crate::migrate::Migration {
         );
         ALTER TABLE auto_targets ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
     ),
+},
+// ADR-042 open parts: what each engineer last wrote into its repository
+// (§3.4), how far the learner read each of the operator's sessions in a
+// profile's repository or area folder (§3.8.2), the operator's corrections
+// it found there (§8), and the `sessions` pass of the knowledge reviews
+// (the table is rebuilt for its CHECK constraint; nothing references it).
+crate::migrate::Migration {
+    version: 10,
+    name: "adr042-output-sessions-corrections",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS repo_outputs (
+            profile        TEXT PRIMARY KEY,
+            output         TEXT NOT NULL CHECK (output IN ('draft-pr','local')),
+            knowledge_hash TEXT,
+            target         TEXT,
+            branch         TEXT,
+            pushed_sha     TEXT,
+            pr_url         TEXT,
+            outcome        TEXT NOT NULL,
+            detail         TEXT,
+            updated_at     TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS profile_sessions (
+            session_id TEXT PRIMARY KEY,
+            profile    TEXT NOT NULL,
+            lines      INTEGER NOT NULL,
+            file_size  INTEGER,
+            outcome    TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agent_corrections (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile    TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            quote      TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (profile, session_id, quote)
+        );
+        CREATE TABLE knowledge_reviews_v10 (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile    TEXT NOT NULL,
+            pass       TEXT NOT NULL CHECK (pass IN ('first-draft','size-review','worklog','sessions')),
+            outcome    TEXT NOT NULL,
+            suggestion_id INTEGER,
+            cursor     TEXT,
+            detail     TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        INSERT INTO knowledge_reviews_v10 (id, profile, pass, outcome, suggestion_id, cursor, detail, started_at, finished_at)
+            SELECT id, profile, pass, outcome, suggestion_id, cursor, detail, started_at, finished_at FROM knowledge_reviews;
+        DROP TABLE knowledge_reviews;
+        ALTER TABLE knowledge_reviews_v10 RENAME TO knowledge_reviews;
+        CREATE INDEX IF NOT EXISTS knowledge_reviews_profile ON knowledge_reviews(profile, pass)",
+    ),
+},
+// ADR-042 review fixes (H1, M4): the ADR-040 request a draft-pr
+// publication waits on, and where each accepted knowledge change was
+// learned (so content learned for one repository is never published to
+// another).
+crate::migrate::Migration {
+    version: 11,
+    name: "adr042-publication-approvals-sources",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE repo_outputs ADD COLUMN approval_request INTEGER;
+        CREATE TABLE IF NOT EXISTS knowledge_sources (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile       TEXT NOT NULL,
+            suggestion_id INTEGER NOT NULL,
+            source        TEXT NOT NULL,
+            reference     TEXT,
+            repository    TEXT,
+            recorded_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS knowledge_sources_profile ON knowledge_sources(profile)",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

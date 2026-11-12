@@ -7,6 +7,9 @@
 //!   nucleus engineers show <name>
 //!   nucleus engineers context --hook        # the SessionStart hook (reads the hook input)
 //!   nucleus engineers install-hook --settings <file> [--hooks-dir <dir>]
+//!   nucleus engineers ask <name|owner/repo> --question - <<'EOF' … EOF
+//!   nucleus engineers publish [<name>]     # draft-pr / local output now
+//!   nucleus engineers output               # what each engineer last wrote
 
 use crate::agents::{Registry, pipeline_repos, profiles, repo_key};
 use crate::caller;
@@ -75,6 +78,31 @@ enum Cmd {
         /// `<workspace>/target/release/nucleus`).
         #[arg(long)]
         bin: Option<PathBuf>,
+    },
+    /// Ask an engineer a question: a read-only session with the engineer's
+    /// knowledge, in its checkout, as a background task. The answer is the
+    /// task's result (from the WhatsApp DM session it goes back to the DM).
+    Ask {
+        /// The engineer's name or its repository `owner/name`.
+        engineer: String,
+        /// The question; `-` reads it from stdin.
+        #[arg(long)]
+        question: String,
+        /// operator | model.
+        #[arg(long, default_value = "operator")]
+        requested_by: String,
+    },
+    /// Write each engineer's repository output now (draft-pr: the draft
+    /// pull request; local: CLAUDE.local.md). The work tick does it on its
+    /// own once `[agents] output_check_secs` passed.
+    Publish {
+        /// Only this engineer.
+        name: Option<String>,
+    },
+    /// What each engineer last wrote into its repository.
+    Output {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -194,6 +222,82 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 r.script.display(),
                 if r.settings_changed { format!("added it to {}", file.display()) } else { format!("{} already had it", file.display()) }
             );
+            Ok(())
+        }
+        Cmd::Ask { engineer, question, requested_by } => {
+            let question = if question == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().take(64 * 1024).read_to_string(&mut s)?;
+                s
+            } else {
+                question
+            };
+            let pool = crate::skill_learner::open(&ws).await?;
+            // The checkout and the knowledge come from the registry bytes
+            // whose hash was checked (review M1).
+            let trusted = crate::agents::trust::trusted_profiles(&pool, &ws, &Registry::load_from(ws.join("agents.toml"))?, &repos).await?;
+            let Some(p) = crate::agents::profile_task::find_engineer(&trusted, &engineer) else {
+                let names: Vec<&str> = trusted.iter().filter(|p| p.kind == profiles::ProfileKind::Engineer).map(|p| p.name.as_str()).collect();
+                bail!("there is no engineer `{engineer}` (engineers: {})", if names.is_empty() { "none".into() } else { names.join(", ") });
+            };
+            let t = crate::agents::profile_task::engineer_question(&ws, &pool, &trusted, p, &question).await?;
+            let task = crate::cmd::tasks::start_profile_task(&ws, &settings, t, &requested_by).await?;
+            println!(
+                "asked the engineer {} (task {}). The answer goes to {} when it is ready; check it with: nucleus tasks status {}",
+                p.name,
+                task.short_id(),
+                task.origin,
+                task.short_id()
+            );
+            Ok(())
+        }
+        Cmd::Publish { name } => {
+            let caller = caller::detect(&ws).await?;
+            if !caller.is_human_terminal() {
+                bail!("only the operator at a terminal may publish engineers' output (caller: {:?}, in a Claude session: {})", caller.role, caller.in_session);
+            }
+            if let Some(n) = &name {
+                if registry.profile(n).and_then(|p| p.engineer.as_ref()).is_none() {
+                    bail!("there is no engineer `{n}`");
+                }
+            }
+            let ctx = crate::work::pipeline::Ctx::open(&ws, &settings).await?;
+            // The work tick's lock: one output run at a time (review L6).
+            let Some(_lock) = crate::work::pipeline::try_lock(&ws, "poll")? else {
+                bail!("the work tick is running; try again in a minute");
+            };
+            let pool = crate::skill_learner::open(&ws).await?;
+            let trusted = crate::agents::trust::trusted_profiles(&pool, &ws, &Registry::load_from(ws.join("agents.toml"))?, &repos).await?;
+            let lines = crate::work::engineer_pr::run_all(&ctx, &pool, &trusted, name.as_deref(), true).await;
+            if lines.is_empty() {
+                println!("no engineer has output draft-pr or local");
+            }
+            for l in lines {
+                println!("{l}");
+            }
+            Ok(())
+        }
+        Cmd::Output { json } => {
+            let pool = crate::skill_learner::open(&ws).await?;
+            let states = crate::agents::repo_output::all_states(&pool).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&states)?);
+                return Ok(());
+            }
+            if states.is_empty() {
+                println!("no engineer has written output yet");
+            }
+            for s in states {
+                println!(
+                    "{:<24} {:<8} {:<10} {}{}",
+                    s.profile,
+                    s.output,
+                    s.outcome,
+                    s.pr_url.as_deref().or(s.target.as_deref()).unwrap_or("-"),
+                    s.detail.map(|d| format!(" — {d}")).unwrap_or_default()
+                );
+            }
             Ok(())
         }
         Cmd::Show { name } => {

@@ -690,6 +690,21 @@ pub async fn accept(
     if done.rows_affected() == 0 {
         bail!("knowledge suggestion #{id} was decided by another process meanwhile");
     }
+    // Where this change was learned, marked with its source (review M4).
+    for e in &s.evidence {
+        sqlx::query(
+            "INSERT INTO knowledge_sources (profile, suggestion_id, source, reference, repository, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(&profile.name)
+        .bind(id)
+        .bind(e.source.as_str())
+        .bind(&e.reference)
+        .bind(source_repository(profile, e.source))
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     crate::agents::trust::record(
         pool,
@@ -705,6 +720,58 @@ pub async fn accept(
         super::auto::record_decision(pool, super::auto::TargetKind::Knowledge, &profile.name, true, s.edited).await?;
     }
     Ok(KnowledgeAccepted { id, profile: profile.name.clone(), path: path.to_string_lossy().into_owned(), commit, previous })
+}
+
+/// The repository (or area) a piece of evidence of `profile` was learned
+/// from, at accept time: an engineer's sessions, work log and checkout are
+/// its own repository's (code attributes them by repository keys), an area's
+/// are `area:<name>`; the operator's own text (`manual`) has none.
+pub fn source_repository(profile: &Profile, source: KnowledgeSource) -> Option<String> {
+    if source == KnowledgeSource::Manual {
+        return None;
+    }
+    match &profile.engineer {
+        Some(e) => Some(match (&e.github, &e.root_commit) {
+            (Some(g), _) => g.to_ascii_lowercase(),
+            (None, Some(r)) => format!("root:{r}"),
+            (None, None) => format!("profile:{}", profile.name),
+        }),
+        None => Some(format!("area:{}", profile.name)),
+    }
+}
+
+/// One recorded source of accepted knowledge.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
+pub struct KnowledgeSourceRow {
+    pub suggestion_id: i64,
+    pub source: String,
+    pub reference: Option<String>,
+    pub repository: Option<String>,
+    pub recorded_at: String,
+}
+
+impl KnowledgeSourceRow {
+    /// One code-written line: kind, reference, repository.
+    pub fn describe(&self) -> String {
+        let reference: String = self.reference.as_deref().unwrap_or("-").chars().filter(|c| !c.is_control()).take(80).collect();
+        format!(
+            "suggestion #{}: {} {} ({})",
+            self.suggestion_id,
+            self.source,
+            reference,
+            self.repository.as_deref().unwrap_or("the operator's own text")
+        )
+    }
+}
+
+/// Every recorded source of `profile`'s accepted knowledge, oldest first.
+pub async fn sources(pool: &SqlitePool, profile: &str) -> Result<Vec<KnowledgeSourceRow>> {
+    Ok(sqlx::query_as(
+        "SELECT suggestion_id, source, reference, repository, recorded_at FROM knowledge_sources WHERE profile = ?1 ORDER BY id",
+    )
+    .bind(profile)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// What a retired profile leaves behind (ADR-042 §8, review M3): its
@@ -828,6 +895,7 @@ mod tests {
             description: None,
             skills: vec![],
             permission: None,
+            workdir: None,
             engineer: Some(EngineerRepo { github: Some("acme/widget".into()), root_commit: None, output: RepoOutput::Off, related: vec![], checkout: None }),
         }
     }

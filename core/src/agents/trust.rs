@@ -125,18 +125,41 @@ pub async fn record_knowledge(pool: &SqlitePool, workspace_root: &Path, profile:
 /// Fail unless the private registry is the text code last wrote or the
 /// operator approved (a missing registry passes when none was recorded).
 pub async fn check_registry(pool: &SqlitePool, workspace_root: &Path) -> Result<()> {
+    verified_registry_text(pool, workspace_root).await.map(|_| ())
+}
+
+/// The private registry's text, read once, when it is the text code last
+/// wrote or the operator approved (`None`: there is none and none was
+/// recorded). Callers parse exactly these bytes (review M1): checking one
+/// read and parsing another lets a file swapped in between decide the
+/// profiles.
+pub async fn verified_registry_text(pool: &SqlitePool, workspace_root: &Path) -> Result<Option<String>> {
     let path = super::profiles::registry_path(workspace_root);
     let text = super::profiles::read_regular(&path, 256 * 1024)?;
     let rec = recorded(pool, REGISTRY_KEY).await?;
     match (text, rec) {
-        (None, None) => Ok(()),
-        (Some(t), Some((sha, _))) if sha == sha256_hex(t.as_bytes()) => Ok(()),
+        (None, None) => Ok(None),
+        (Some(t), Some((sha, _))) if sha == sha256_hex(t.as_bytes()) => Ok(Some(t)),
         _ => bail!(
             "{} is not the text Nucleus last wrote or the operator approved; check it and run \
              `nucleus agents trust registry` from a terminal",
             path.display()
         ),
     }
+}
+
+/// Every profile, built from the private registry bytes whose hash was
+/// checked ([`verified_registry_text`]). Every path that lets the registry
+/// decide a repository, a folder or a permission (the engineers' output,
+/// `engineers ask`, `areas run`) loads its profiles here.
+pub async fn trusted_profiles(
+    pool: &SqlitePool,
+    workspace_root: &Path,
+    registry: &crate::agents::Registry,
+    pipeline_repos: &[String],
+) -> Result<Vec<super::profiles::Profile>> {
+    let text = verified_registry_text(pool, workspace_root).await?;
+    super::profiles::load_from_text(workspace_root, registry, pipeline_repos, text.as_deref())
 }
 
 /// Record the private registry as it is now (code after its own write, or

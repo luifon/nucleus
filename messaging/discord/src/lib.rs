@@ -99,7 +99,8 @@ impl Handler {
         Some((false, cleaned))
     }
 
-    async fn process(&self, http: Arc<Http>, job: Job) -> Result<()> {
+    /// One turn. Returns whether code added ADR-044 notes to the reply.
+    async fn process(&self, http: Arc<Http>, job: Job) -> Result<bool> {
         let _typing = job.channel_id.start_typing(&http);
 
         // Persisted session_id for graceful restart — None means first ever
@@ -129,6 +130,7 @@ impl Handler {
         )
         .await?;
 
+        let mut noted = false;
         let reply = if result.reply.trim().is_empty() {
             "(no response)".to_string()
         } else {
@@ -144,6 +146,9 @@ impl Handler {
             )
             .await
         };
+        if reply != result.reply && !result.reply.trim().is_empty() {
+            noted = true;
+        }
         send_chunked(&http, job.channel_id, &reply).await?;
 
         // Diary auto-append.
@@ -161,7 +166,7 @@ impl Handler {
             &summary,
             diary::Tag::Observation,
         );
-        Ok(())
+        Ok(noted)
     }
 }
 
@@ -262,8 +267,18 @@ impl EventHandler for Handler {
             prompt,
         };
         let http = ctx.http.clone();
-        match self.process(http.clone(), job).await {
-            Ok(()) => {}
+        let started = chrono::Utc::now().to_rfc3339();
+        let result = self.process(http.clone(), job).await;
+        // ADR-042 §8: the turn's record for the track record.
+        let (ok, noted) = match &result {
+            Ok(n) => (true, *n),
+            Err(_) => (false, false),
+        };
+        if let Err(e) = nucleus_core::venue_turns::record(&self.pool, &started, ok, noted).await {
+            tracing::warn!(error = ?e, "discord: recording the turn failed");
+        }
+        match result {
+            Ok(_) => {}
             Err(e) => {
                 tracing::error!(error = ?e, "discord: process failed");
                 let err_msg = format!(":warning: handler error:\n```\n{}\n```", e);
@@ -376,11 +391,12 @@ async fn handle_forget(cmd: &CommandInteraction) -> Result<String> {
 }
 
 /// Versioned migrations (ADR-020).
-pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
-    version: 1,
-    name: "baseline-channel-sessions",
-    step: nucleus_core::migrate::Step::Sql(
-        r#"
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
+    nucleus_core::migrate::Migration {
+        version: 1,
+        name: "baseline-channel-sessions",
+        step: nucleus_core::migrate::Step::Sql(
+            r#"
         CREATE TABLE IF NOT EXISTS channel_sessions (
             channel_id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,
@@ -389,8 +405,15 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migr
             turns INTEGER NOT NULL DEFAULT 0
         )
         "#,
-    ),
-}];
+        ),
+    },
+    // ADR-042 §8: one row per turn, for the agents' track record.
+    nucleus_core::migrate::Migration {
+        version: 2,
+        name: "adr042-venue-turns",
+        step: nucleus_core::migrate::Step::Sql(nucleus_core::venue_turns::TABLE_SQL),
+    },
+];
 
 /// This database and its migrations (ADR-043).
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };

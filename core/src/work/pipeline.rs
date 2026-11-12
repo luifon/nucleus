@@ -78,6 +78,8 @@ pub struct Ctx {
     /// `[approvals]` (ADR-040): open approval requests join the list of
     /// pending decisions the operator's DM messages are read with.
     pub approvals: crate::config::ApprovalsConfig,
+    /// `[agents]` (ADR-042): the limits of the engineers' repository output.
+    pub agents: crate::config::AgentsConfig,
 }
 
 impl Ctx {
@@ -112,6 +114,7 @@ impl Ctx {
             interpreter: Arc::new(decide::SessionInterpreter { workspace_root: ws.to_path_buf(), claude: settings.claude.clone() }),
             public_url: settings.public_urls.nucleus.clone(),
             approvals: settings.approvals.clone(),
+            agents: settings.agents.clone(),
         })
     }
 }
@@ -219,6 +222,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = admit_events(ctx, &mut r).await {
             r.errors.push(format!("admitting events: {e:#}"));
         }
+        if let Err(e) = poll_reverts(ctx, &mut r).await {
+            r.errors.push(format!("looking for reverted pull requests: {e:#}"));
+        }
+        engineer_outputs(ctx, force_poll, &mut r).await;
     }
     if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
         if let Err(e) = ingest_whatsapp(ctx).await {
@@ -1598,7 +1605,13 @@ async fn approval_pending(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::Appr
     pool.close().await;
     Ok(rows
         .into_iter()
-        .map(|r| decide::ApprovalPending { request: r.id, agent: r.agent, what: r.what, action_hash: r.action_hash })
+        .map(|r| decide::ApprovalPending {
+            request: r.id,
+            dashboard_only: crate::approvals::identity::allow_needs_dashboard(&r.tool),
+            agent: r.agent,
+            what: r.what,
+            action_hash: r.action_hash,
+        })
         .collect())
 }
 
@@ -1646,6 +1659,16 @@ async fn approval_decided(
         store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} is not open"))).await?;
         return Ok(Outcome::Refused { answer: body });
     };
+    // A publication is allowed only where its diff is shown (review N2):
+    // a WhatsApp "allow" is refused with the dashboard link, before any
+    // confirmation question.
+    if allow && a.dashboard_only {
+        let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+        let body = fill(&a_texts.dashboard_only, &[("n", &request.to_string()), ("link", &link)]);
+        answer(ctx, origin, &body, msg_ref, false).await?;
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} can be allowed only on the dashboard"))).await?;
+        return Ok(Outcome::Refused { answer: body });
+    }
     // Named only when the number cannot also be an item's (review M4); and
     // "several wait" counts the items and the requests together, so a bare
     // "approve" meant for a plan is never run as an approval unconfirmed.
@@ -1722,6 +1745,13 @@ async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, has
                 tracing::warn!(request, err = %format!("{e:#}"), "approvals: typing the decision now failed; the tick retries");
             }
             Outcome::Approval { request, allow, answer: body }
+        }
+        Err(ast::NotDecided::DashboardOnly) => {
+            let link = crate::approvals::route::request_link(ctx.public_url.as_deref(), request);
+            let body = fill(&t.dashboard_only, &[("n", &n), ("link", &link)]);
+            answer(ctx, origin, &body, msg_ref, false).await?;
+            store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&ast::NotDecided::DashboardOnly.to_string())).await?;
+            Outcome::Refused { answer: body }
         }
         Err(why) => {
             let body = fill(&t.not_open, &[("n", &n)]);
@@ -2494,9 +2524,24 @@ fn agent_profiles(ctx: &Ctx) -> Result<Vec<crate::agents::profiles::Profile>> {
     crate::agents::profiles::load(&ctx.ws, &registry, &repos)
 }
 
-/// The engineer of the item's repository.
-fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
-    let profiles = agent_profiles(ctx).context("loading the agent profiles (ADR-042)")?;
+/// [`agent_profiles`] from the private registry bytes whose hash was
+/// checked (review M1): what decides where an engineer writes.
+pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Result<Vec<crate::agents::profiles::Profile>> {
+    let path = ctx.ws.join("agents.toml");
+    let registry =
+        if path.exists() { crate::agents::Registry::load_from(&path)? } else { crate::agents::Registry::default() };
+    let repos: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
+    crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
+}
+
+/// The engineer of the item's repository, from the registry bytes whose
+/// hash was checked (review L5), like every other path the registry
+/// decides.
+async fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
+    let pool = crate::skill_learner::open(&ctx.ws).await?;
+    let profiles = trusted_agent_profiles(ctx, &pool).await;
+    pool.close().await;
+    let profiles = profiles.context("loading the agent profiles (ADR-042)")?;
     Ok(crate::agents::profiles::engineer_for_repo(&profiles, &item.repo).cloned())
 }
 
@@ -2508,7 +2553,7 @@ fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profile
 /// another repository) fails the step: knowledge that code cannot vouch
 /// for never reaches a worker.
 async fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
-    let Some(p) = item_engineer(ctx, item)? else { return Ok(None) };
+    let Some(p) = item_engineer(ctx, item).await? else { return Ok(None) };
     let pool = crate::skill_learner::open(&ctx.ws).await?;
     let k = crate::agents::trust::trusted_knowledge(&ctx.ws, Some(&pool), &p).await;
     pool.close().await;
@@ -2532,7 +2577,7 @@ async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
     if store::meta(&ctx.db, &key).await?.is_some() {
         return Ok(());
     }
-    let Some(profile) = item_engineer(ctx, item)? else {
+    let Some(profile) = item_engineer(ctx, item).await? else {
         store::set_meta(&ctx.db, &key, "no-engineer").await?;
         return Ok(());
     };
@@ -3291,6 +3336,100 @@ async fn step_in_review(ctx: &Ctx, item: &Item) -> Result<()> {
         note(ctx, item.id, &fill_vars(text, &vars), None).await?;
     }
     Ok(())
+}
+
+/// Merged items of the last [`NOT_MERGED_WATCH_DAYS`] days: once per poll
+/// interval each, look for a merged pull request that reverts the item's
+/// pull request ([`github::find_revert`]) and record it in the item's meta
+/// (`revert:<id>`, the reverting pull request's URL). The agents' track
+/// record counts these (ADR-042 §8). A failed read is retried later; it
+/// never changes the item.
+async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
+    let interval = ctx.cfg.github.poll_interval_secs.max(30) as i64;
+    let watched = store::merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?;
+    store::prune_revert_polls(&ctx.db, &watched).await?;
+    for id in watched {
+        let key = format!("revertpoll:{id}");
+        if let Some(t) = store::meta(&ctx.db, &key).await? {
+            if chrono::DateTime::parse_from_rfc3339(&t)
+                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < interval)
+            {
+                continue;
+            }
+        }
+        store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
+        let item = store::item(&ctx.db, id).await?;
+        let (Some(url), Some(branch)) = (item.pr_url.as_deref(), item.branch.as_deref()) else { continue };
+        let Ok(number) = pr_number(url).parse::<u64>() else { continue };
+        match github::find_revert(&*ctx.gh, &item.repo, number, branch).await {
+            Ok(Some(revert)) => {
+                store::set_meta(&ctx.db, &format!("revert:{id}"), &revert).await?;
+                tracing::info!(item = id, revert, "work: the merged pull request was reverted");
+                r.steps.push(format!("#{id}: reverted by {revert}"));
+            }
+            Ok(None) => {}
+            Err(e) => r.errors.push(format!("#{id} revert lookup: {e:#}")),
+        }
+    }
+    Ok(())
+}
+
+/// The engineers' repository output (ADR-042 §3.4), at most once per
+/// `[agents] output_check_secs` (every tick with `--force`): each engineer
+/// whose accepted knowledge changed gets its draft pull request or its
+/// `CLAUDE.local.md` ([`super::engineer_pr::run_all`]).
+async fn engineer_outputs(ctx: &Ctx, force: bool, r: &mut TickReport) {
+    let key = "engineer-output:last";
+    // An approval the operator just granted is used before it expires.
+    let granted = match crate::skill_learner::open_read_only(&ctx.ws).await {
+        Ok(Some(pool)) => {
+            let g = super::engineer_pr::granted_waiting(&ctx.ws, &pool).await;
+            pool.close().await;
+            g
+        }
+        _ => false,
+    };
+    if !force && !granted {
+        if let Ok(Some(t)) = store::meta(&ctx.db, key).await {
+            if chrono::DateTime::parse_from_rfc3339(&t)
+                .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < ctx.agents.output_check_secs as i64)
+            {
+                return;
+            }
+        }
+    }
+    let _ = store::set_meta(&ctx.db, key, &crate::timestamp::now()).await;
+    // A cheap look first: most workspaces have no engineer with output.
+    match agent_profiles(ctx) {
+        Ok(p) if !p.iter().any(|p| p.engineer.as_ref().is_some_and(|e| e.output != crate::agents::profiles::RepoOutput::Off)) => {
+            return;
+        }
+        _ => {}
+    }
+    let pool = match crate::skill_learner::open(&ctx.ws).await {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            return;
+        }
+    };
+    // The profiles used are parsed from the registry bytes that were checked.
+    let profiles = match trusted_agent_profiles(ctx, &pool).await {
+        Ok(p) => p,
+        Err(e) => {
+            r.errors.push(format!("engineers' output: {e:#}"));
+            pool.close().await;
+            return;
+        }
+    };
+    for line in super::engineer_pr::run_all(ctx, &pool, &profiles, None, false).await {
+        if line.contains(": failed (") || line.contains(": blocked (") {
+            r.errors.push(format!("engineer output {line}"));
+        } else if !line.ends_with(": unchanged") {
+            r.steps.push(format!("engineer output {line}"));
+        }
+    }
+    pool.close().await;
 }
 
 /// How long the review poll keeps reading a pull request closed without a

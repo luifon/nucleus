@@ -97,7 +97,12 @@ async fn the_page_lists_profiles_with_their_track_record() {
     assert_eq!(widget["profile"]["kind"], "engineer");
     assert_eq!(widget["pending_knowledge"], id);
     assert_eq!(widget["track"]["knowledge_limit"], 12_000);
-    assert!(widget["track"]["not_counted"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("reverted")));
+    // Reverted pull requests have a source now (ADR-042 §8); without
+    // work.db the item counters, reverts included, are named as not counted.
+    let not_counted = widget["track"]["not_counted"].as_array().unwrap();
+    assert!(!not_counted.iter().any(|n| n.as_str().unwrap().contains("reverted")));
+    assert!(not_counted.iter().any(|n| n.as_str().unwrap().contains("work.db")), "{not_counted:?}");
+    assert!(widget["track"]["reverted_prs"].is_null());
 }
 
 #[tokio::test]

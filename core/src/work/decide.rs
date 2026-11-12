@@ -81,6 +81,8 @@ pub struct ApprovalPending {
     /// [`crate::approvals::ActionIdentity::what`].
     pub what: String,
     pub action_hash: String,
+    /// Allowed only on the dashboard or in the terminal (review N2).
+    pub dashboard_only: bool,
 }
 
 /// The line the interpreter reads for one open approval request.

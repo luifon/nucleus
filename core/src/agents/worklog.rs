@@ -185,6 +185,7 @@ pub(crate) mod tests_support {
             description: None,
             skills: vec![],
             permission: None,
+            workdir: None,
             engineer: Some(EngineerRepo { github: Some("acme/widget".into()), root_commit: None, output: RepoOutput::Off, related: vec![], checkout: None }),
         }
     }

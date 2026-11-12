@@ -1144,6 +1144,21 @@ pub async fn not_merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i6
         .await?)
 }
 
+/// Items merged in the last `days` days that have no recorded revert yet
+/// (the review poll looks for a merged pull request that reverts them).
+pub async fn merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Ok(sqlx::query_scalar(
+        "SELECT i.id FROM items i
+          WHERE i.stage = 'merged' AND i.closed_at > ?1 AND i.pr_url IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'revert:' || i.id)
+          ORDER BY i.id",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Items that reached `merged` or `not_merged` in the last `days` days and
 /// have no ADR-042 work-log entry for that result yet.
 pub async fn work_log_pending_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
@@ -2115,6 +2130,18 @@ pub async fn cache_collaborator(pool: &SqlitePool, repo: &str, login: &str, trus
 
 pub async fn meta(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT value FROM meta WHERE key = ?1").bind(key).fetch_optional(pool).await?)
+}
+
+/// Remove every `revertpoll:<id>` row of an item the revert poll no longer
+/// watches (`watched`): its poll time is not needed again (review L8).
+pub async fn prune_revert_polls(pool: &SqlitePool, watched: &[i64]) -> Result<u64> {
+    let keep: Vec<String> = watched.iter().map(|i| format!("'revertpoll:{i}'")).collect();
+    let sql = if keep.is_empty() {
+        "DELETE FROM meta WHERE key LIKE 'revertpoll:%'".to_string()
+    } else {
+        format!("DELETE FROM meta WHERE key LIKE 'revertpoll:%' AND key NOT IN ({})", keep.join(","))
+    };
+    Ok(sqlx::query(&sql).execute(pool).await?.rows_affected())
 }
 
 pub async fn set_meta(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {

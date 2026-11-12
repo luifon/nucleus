@@ -467,7 +467,10 @@ No pass writes a skill. The operator decides them with
 dashboard; accept writes into `.nucleus/.claude/skills/` with
 `flavor: learned` + `created_by: agent`, after the SKILL.md contract check
 (the `# Failure modes` requirement below is enforced mechanically), and
-moves retired skills to `.archive/` (never deletes). The only change the
+moves retired skills to `.archive/` (never deletes). The same nightly run
+reviews the operator's own sessions in repositories that have an engineer
+and in area agents' folders and files **knowledge suggestions** for that
+profile (ADR-042), decided with `nucleus agents knowledge …`. The only change the
 learner makes without the operator is the archive of agent-created,
 unpinned skills idle past `archive_after_days`. `nucleus skill-gap-learner
 backlog` lists sessions whose completed turns wait too long for review.

@@ -75,3 +75,10 @@ export function linkedRequest(param: string | null, list: Pick<ApprovalRequest, 
   const n = Number(param.replace(/^#/, ""));
   return Number.isInteger(n) && list.some((r) => r.id === n) ? n : null;
 }
+
+/** The request's notes as preformatted text, one note per line (review N2):
+ * a diff in the notes keeps its line breaks, indentation and blank lines,
+ * and a note's text can never pass for a separator between notes. */
+export function notesText(notes: string[]): string {
+  return notes.join("\n");
+}

@@ -699,6 +699,24 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         tracing::info!("learn: {line}");
         run.lines.push(line);
     }
+    // ADR-042 §3.8.2: the operator's own sessions in the repositories that
+    // have an engineer and in the area agents' folders.
+    if let Some(root) = nucleus_core::agents::repo_sessions::projects_root() {
+        let lines = nucleus_core::agents::knowledge_review::run_session_reviews(
+            workspace_root,
+            &pool,
+            &settings.agents,
+            &registry.profiles,
+            &root,
+            &nucleus_core::agents::knowledge_review::excluded_session_dirs(workspace_root, &settings.work.clones_dir, &settings.agents),
+            &model,
+        )
+        .await;
+        for line in lines {
+            tracing::info!("learn: {line}");
+            run.lines.push(line);
+        }
+    }
 
     // ADR-042 §8: this month's track-record review items (once a month:
     // a month that has them is left as it is).

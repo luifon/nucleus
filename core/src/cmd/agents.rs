@@ -289,6 +289,14 @@ async fn knowledge_cmd(e: &Env, cmd: KnowledgeCmd) -> Result<()> {
             let p = profile(e, &s.profile)?;
             let a = knowledge::accept(&pool, &e.ws, limit, p, id, &draft_hash, knowledge::DecidedBy::Operator).await?;
             println!("accepted #{id}: wrote {}{}", a.path, a.commit.map(|c| format!(" (commit {c})")).unwrap_or_default());
+            if let Some(eng) = p.engineer.as_ref().filter(|e| e.output == crate::agents::profiles::RepoOutput::DraftPr) {
+                println!(
+                    "`{}` has output draft-pr: this text will be proposed in {} as a draft pull request, which may be public. \
+                     Nothing is pushed before you approve the request (ADR-040) that shows the exact files and diff.",
+                    p.name,
+                    eng.github.as_deref().unwrap_or("its repository")
+                );
+            }
             Ok(())
         }
         KnowledgeCmd::Reject { id, reason } => {

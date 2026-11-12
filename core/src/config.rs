@@ -1393,6 +1393,22 @@ pub struct AgentsConfig {
     pub codex_bin: String,
     /// The second review is stopped after this many seconds.
     pub reviewer_timeout_secs: u64,
+    /// Most sessions of the operator in other repositories (and area
+    /// folders) the nightly learner reviews per run (ADR-042 §3.8.2).
+    pub session_reviews_per_night: u32,
+    /// A session is reviewed only when its transcript has not changed for
+    /// this many minutes (its turns are complete).
+    pub session_review_idle_mins: u32,
+    /// Most characters of one session part a review reads (the newest part
+    /// when the new text is longer).
+    pub session_review_max_chars: usize,
+    /// How often the work tick checks whether an engineer's repository
+    /// output (§3.4) is out of date, in seconds.
+    pub output_check_secs: u64,
+    /// Folders whose Claude Code sessions the nightly review never reads
+    /// (`~/` is expanded): sessions other automation drives through the
+    /// interactive CLI there are not the operator's typing.
+    pub session_review_exclude_dirs: Vec<String>,
 }
 
 impl Default for AgentsConfig {
@@ -1406,6 +1422,11 @@ impl Default for AgentsConfig {
             claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
             reviewer_timeout_secs: 600,
+            session_reviews_per_night: 10,
+            session_review_idle_mins: 30,
+            session_review_max_chars: 40_000,
+            output_check_secs: 3_600,
+            session_review_exclude_dirs: Vec::new(),
         }
     }
 }
@@ -2042,6 +2063,12 @@ pub struct ApprovalTexts {
     pub chat_block_header: String,
     /// The chat session's instruction for approval answers (`{handled}`).
     pub chat_block_instruction: String,
+    /// A new request that only the dashboard or the terminal may allow (an
+    /// engineer's publication, ADR-042 §3.4): `{n}`, `{agent}`, `{what}`,
+    /// `{minutes}`, `{link}`.
+    pub notice_dashboard_only: String,
+    /// The answer to a WhatsApp "allow" of such a request (`{n}`, `{link}`).
+    pub dashboard_only: String,
 }
 
 impl Default for ApprovalTexts {
@@ -2073,6 +2100,14 @@ impl Default for ApprovalTexts {
                                      (allow, deny, ok send it, don't push, ...), do not decide or answer it yourself: \
                                      run `./target/release/nucleus work interpret-latest` and follow its output. \
                                      When it says the message was handled, end your turn with exactly: {handled}"
+                .into(),
+            notice_dashboard_only: "🔐 Approval #{n}: {agent} wants to {what}. Allow it on the dashboard, where the \
+                                    repository, its visibility and the full diff are shown, within {minutes} minutes \
+                                    (\"deny #{n}\" works here too). {link}"
+                .into(),
+            dashboard_only: "Request #{n} publishes to a repository, so it can be allowed only on the dashboard (or in \
+                             the terminal), where the repository, its visibility and the full diff are shown; nothing \
+                             was done. {link}"
                 .into(),
         }
     }

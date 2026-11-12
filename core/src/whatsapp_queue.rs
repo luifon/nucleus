@@ -736,6 +736,29 @@ pub fn task_result_chat(chat: &str, operator_lids: &[String]) -> Result<String> 
     }
 }
 
+/// Whether `chat` is the operator's own WhatsApp identity (ADR-036, the
+/// rule of `isOperatorId` in messaging/whatsapp/src/work.ts): the digits of
+/// the first `WHATSAPP_ALLOWED_DM_JIDS` entry, or an `@lid` chat in
+/// `operator_lids` ([`accepted_operator_lids`]). The other allowlist
+/// entries are contacts, never the operator.
+pub fn is_operator_chat(chat: &str, operator_lids: &[String]) -> bool {
+    is_operator_chat_in(chat, allowed_dm_digits().first().map(String::as_str), operator_lids)
+}
+
+pub fn is_operator_chat_in(chat: &str, operator_phone: Option<&str>, operator_lids: &[String]) -> bool {
+    if chat.contains("@g.us") {
+        return false;
+    }
+    let digits = normalize_digits(chat);
+    if digits.len() < 8 {
+        return false;
+    }
+    if operator_phone.is_some_and(|p| !p.is_empty() && p == digits) {
+        return true;
+    }
+    chat.trim().ends_with("@lid") && operator_lids.iter().any(|l| *l == digits)
+}
+
 fn canonical_dm_chat_in(chat: &str, allowed: &[String], operator_lids: &[String]) -> Result<String> {
     if chat.contains("@g.us") {
         anyhow::bail!("{chat:?} is a group, not a WhatsApp DM chat");

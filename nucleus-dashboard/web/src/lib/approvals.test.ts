@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { identityView, isOpen, linkedRequest, timeLeft } from "./approvals";
+import { identityView, isOpen, linkedRequest, notesText, timeLeft } from "./approvals";
 
 describe("identityView", () => {
   it("reads the fields the action hash covers", () => {
@@ -45,5 +45,15 @@ describe("helpers", () => {
     expect(linkedRequest("#3", [{ id: 3 }])).toBe(3);
     expect(linkedRequest("4", [{ id: 3 }])).toBeNull();
     expect(linkedRequest(null, [{ id: 3 }])).toBeNull();
+  });
+});
+
+describe("notesText", () => {
+  it("keeps every note on its own line, with the diff's layout", () => {
+    const notes = ["Files (1):", "- write CLAUDE.md", "+line one", "+  indented; - remove CLAUDE.md;", "+", "+last"];
+    const t = notesText(notes);
+    expect(t.split("\n")).toEqual(notes);
+    expect(t).not.toContain("; +");
+    expect(t).toContain("\n+  indented; - remove CLAUDE.md;\n");
   });
 });

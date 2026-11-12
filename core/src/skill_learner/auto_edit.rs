@@ -43,7 +43,7 @@
 //! revert commands.
 
 use super::auto::{self, TargetKind};
-use super::knowledge::{self, KnowledgeKind};
+use super::knowledge::{self, KnowledgeKind, KnowledgeOrigin};
 use super::suggestions::{self, SuggestionKind, SuggestionStatus};
 use crate::agents::{private_git, profiles::{self, Profile}};
 use crate::config::AgentsConfig;
@@ -553,6 +553,11 @@ pub async fn try_knowledge(
     }
     if s.kind == KnowledgeKind::First {
         return Ok(AutoOutcome::Pending("a first knowledge file always waits for the operator".into()));
+    }
+    // The session review's claims rest on quotes a model chose; code checks
+    // their words, not their meaning (review M3, N1), so they always wait.
+    if s.origin == KnowledgeOrigin::Learner {
+        return pending(pool, k, id, "code", format!("a session-review suggestion always waits for the operator ({})", crate::agents::evidence::SUPPORT_NOT_CHECKED_SHORT)).await;
     }
     let generation = match gate(pool, cfg, k, &profile.name).await? {
         Ok(g) => g,

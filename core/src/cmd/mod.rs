@@ -9,6 +9,7 @@ pub mod actions;
 pub mod agents;
 mod agents_more;
 pub mod engineers;
+pub mod areas;
 pub mod broker;
 pub mod events;
 pub mod node;
