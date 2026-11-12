@@ -764,7 +764,7 @@ fakes.
 | The gate's owner check and the move fence (`memory/move-fence.json`); `deploy move` exempt from the early check | `core/src/restore_gate.rs` (`close`, `open`, `acquire_exclusive`, `set_fence`, `clear_fence`, `EXEMPT`) |
 | The WhatsApp bot and scripts refuse to start, and every database open is refused, while the gate or the fence is closed | `messaging/whatsapp/src/restore_gate.ts` (`openGatedDb`) |
 | Control units in standby before the import | `tools/systemd/install.sh`, `tools/launchd/install.sh` (`nucleus deploy move live`); `tools/systemd/check.sh`; generations' `restart()` |
-| Caddy on Linux (system unit, render, `--apply`); a node's Caddy without the dashboard | `tools/caddy/caddy.service.example`, `tools/caddy/install.sh` |
+| The dashboard's site in the homelab's existing Caddy (`conf.d/nucleus.caddy`, render, `--apply` with validate, reload and roll-back); a node's Caddy without the dashboard | `tools/caddy/install.sh` |
 | The DNS record that moves the dashboard | `tools/caddy/dns-point.sh` |
 | The Mac's tunnel route removal; the homelab's tunnel base | `tools/cloudflared/remove-route.sh`, `tools/cloudflared/homelab.yaml.example` |
 | The machines' final `nucleus.toml` sections | `tools/deploy/nucleus.homelab.toml.example`, `tools/deploy/nucleus.mac.toml.example` |
@@ -826,7 +826,7 @@ A control plane that never moved records itself once with `nucleus deploy
 move init --first-control-plane` (review r3 M-A). `tools/systemd/check.sh`
 checks the installed units (a resident job active; a timer active and its
 last run not failed), the system units the control plane needs
-(`tailscaled.service`, `nucleus-caddy.service`, plus
+(`tailscaled.service`, `caddy.service`, plus
 `NUCLEUS_SYSTEM_UNITS`), Syncthing when vault sync is set up, and linger.
 
 ### The move (`nucleus deploy move`)
@@ -1276,16 +1276,35 @@ status machine id.
 ### The dashboard on the homelab
 
 ADR-011 is unchanged: the dashboard has no public route. It moves with the
-control plane by three steps: the homelab's Caddy serves the hostname on the
-homelab's tailnet address (`tools/caddy/install.sh` on Linux renders the
-Caddyfile and `nucleus-caddy.service`, a system unit with a dynamic user,
-`CAP_NET_BIND_SERVICE` only and the token in a root-only environment file;
-`--apply` installs it with sudo); `tools/caddy/dns-point.sh --to <homelab
-address>` points the DNS record there (dry run by default; refuses an
-address outside 100.64.0.0/10; prints the rollback); on the Mac with
+control plane by three steps. First, the homelab's **existing** system
+Caddy (`caddy.service`, which already binds the tailnet address on
+`:80`/`:443`, serves every `/etc/caddy/conf.d/*.caddy` file and has the
+Cloudflare token in its own environment file) gets one more site file:
+`tools/caddy/install.sh` on Linux with role `control` renders
+`nucleus.caddy` (its own `(nucleus_tailnet)` snippet with the tailnet
+`bind` and DNS-01 `tls`, the dashboard proxied to `127.0.0.1:8092`, the
+extra tailnet services, and the logins site only when
+`NUCLEUS_LOGINS_DASHBOARD_SOCKET` says the logins dashboard runs there), and
+`--apply` as root installs it (root 0644), runs `caddy validate` on the whole
+configuration and reloads through the admin API; a failed validation or
+reload puts the previous file back and changes nothing else. There is no
+Nucleus Caddy unit on Linux: a second Caddy would have contended for the
+same `:443` (the earlier `nucleus-caddy.service` was dropped for that
+reason). The reload uses the custom binary's `caddy reload`, not
+`systemctl reload caddy`, because a packaged unit's `ExecReload` may run a
+`caddy` without the cloudflare module, which cannot read the
+configuration. Second, `tools/caddy/dns-point.sh --to <homelab address>`
+points the DNS record there (dry run by default; refuses an address outside
+100.64.0.0/10; prints the rollback). Third, on the Mac with
 `NUCLEUS_MACHINE_ROLE=node`, `tools/caddy/install.sh` leaves the dashboard
 out and exits 3 when nothing else is served, and `tools/launchd/install.sh`
-then boots out and deletes the Mac's Caddy daemon. `remove-route.sh` removes
+then boots out and deletes the Mac's Caddy daemon.
+
+No cloudflared route is added for the dashboard. The homelab's tunnel
+delivers its public hostnames to the same system Caddy on `127.0.0.1:8480`;
+that listener must never get a dashboard site, and the installer refuses
+(render and `--apply`) while any other `conf.d` file names the dashboard's
+host. `remove-route.sh` removes
 the dashboard's rule from a cloudflared config if one is left (backup copy,
 `ingress validate`, restore on failure). The homelab's tunnel starts from
 `homelab.yaml.example`, which has no Nucleus route; `install.sh --homelab`

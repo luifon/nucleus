@@ -227,12 +227,12 @@ assert_eq "$OUT" ""
 test_case "systemd check: a stopped bot and a failed tick fail; --alert fires with the evidence"
 echo failed > "$S/nucleus-whatsapp.service.ActiveState"
 echo exit-code > "$S/nucleus-work-tick.service.Result"
-echo inactive > "$S/nucleus-caddy.service.ActiveState"
+echo inactive > "$S/caddy.service.ActiveState"
 run tools/systemd/check.sh --since 123
 assert_eq "$RC" 1
 assert_contains "$OUT" "FAIL  nucleus-whatsapp — failed"
 assert_contains "$OUT" "FAIL  nucleus-work-tick — last run failed"
-assert_contains "$OUT" "FAIL  nucleus-caddy.service — inactive"
+assert_contains "$OUT" "FAIL  caddy.service — inactive"
 run tools/systemd/check.sh --alert
 assert_eq "$RC" 0
 assert_matches "$OUT" '^\{"context":"homelab services: .*nucleus-whatsapp.*\}$'
@@ -292,24 +292,26 @@ run tools/caddy/install.sh
 assert_eq "$RC" 3
 [ -f "$R/tools/caddy/Caddyfile" ] && fail_test "a Caddyfile was written"
 
-test_case "caddy on the Linux control plane: Caddyfile on the tailnet address, unit, no token in the workspace"
+test_case "caddy on the Linux control plane: a site file for the system Caddy, no unit, no token"
 printf 'NUCLEUS_MACHINE_ROLE=control\nNUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
-EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20 NUCLEUS_FAKE_OS=Linux" run tools/caddy/install.sh
+EXTRA_ENV="NUCLEUS_TAILNET_IP=100.64.0.20 NUCLEUS_FAKE_OS=Linux NUCLEUS_CADDY_CONF_D=$BOX/conf.d" run tools/caddy/install.sh
 assert_eq "$RC" 0
-assert_contains "$(cat "$R/tools/caddy/Caddyfile")" "bind 100.64.0.20"
-assert_contains "$(cat "$R/tools/caddy/Caddyfile")" "nucleus.example.com {"
-assert_not_contains "$(cat "$R/tools/caddy/Caddyfile" "$R/tools/caddy/nucleus-caddy.service")" "t0ken"
+assert_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "bind 100.64.0.20"
+assert_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "nucleus.example.com {"
+assert_not_contains "$(cat "$R/tools/caddy/nucleus.caddy")" "t0ken"
+[ -e "$R/tools/caddy/nucleus-caddy.service" ] && fail_test "a separate Caddy unit was rendered"
 [ -e "$R/tools/caddy/caddy.env" ] && fail_test "review L8: the token was written into the workspace"
 assert_not_contains "$OUT" "t0ken"
-assert_contains "$OUT" "sudo systemctl enable nucleus-caddy.service"
+assert_contains "$OUT" "--apply"
 assert_eq "$(logf sudo)" "" "nothing ran with sudo without --apply"
+assert_eq "$(logf systemctl)" "" "no unit was touched"
 
-test_case "caddy --dry-run lists the deletion and changes nothing (review L6)"
+test_case "caddy --dry-run on a Linux node lists the deletion of the rendered site file and changes nothing (review L6)"
 printf 'NUCLEUS_MACHINE_ROLE=node\nNUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"
 run tools/caddy/install.sh --dry-run
 assert_eq "$RC" 3
-assert_contains "$OUT" "would delete $R/tools/caddy/Caddyfile"
-[ -f "$R/tools/caddy/Caddyfile" ] || fail_test "the dry run deleted the Caddyfile"
+assert_contains "$OUT" "would delete $R/tools/caddy/nucleus.caddy"
+[ -f "$R/tools/caddy/nucleus.caddy" ] || fail_test "the dry run deleted the site file"
 
 test_case "dns-point refuses a public address and makes no change in a dry run"
 printf 'NUCLEUS_PUBLIC_URL=https://nucleus.example.com\nCF_API_TOKEN=t0ken\n' > "$R/.env"

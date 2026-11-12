@@ -13,7 +13,7 @@
 #     state the script cannot read (review N-M3). A control-only unit that is
 #     enabled or running on a standby machine is a FAIL (two control planes);
 #   - the system units the control plane depends on (default:
-#     tailscaled.service nucleus-caddy.service; plus NUCLEUS_SYSTEM_UNITS
+#     tailscaled.service caddy.service; plus NUCLEUS_SYSTEM_UNITS
 #     from .env), and syncthing.service as a user unit when vault sync is
 #     set up (NUCLEUS_SYNCTHING_API_KEY in .env): each must be active;
 #   - linger for this user.
@@ -137,7 +137,7 @@ done
 [ "$found" = 1 ] || WARN "no Nucleus user unit installed in $UNITS_DIR (tools/systemd/install.sh)"
 
 # --- what the control plane depends on -------------------------------------
-for u in tailscaled.service nucleus-caddy.service ${NUCLEUS_SYSTEM_UNITS:-}; do
+for u in tailscaled.service caddy.service ${NUCLEUS_SYSTEM_UNITS:-}; do
   load="$(prop system "$u" LoadState)"
   if [ "$load" = not-found ] || [ -z "$load" ]; then
     WARN "$u — not installed"
