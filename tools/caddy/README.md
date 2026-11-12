@@ -1,5 +1,9 @@
 # Caddy — private TLS for the dashboard at its real hostname (ADR-011)
 
+The setup below is the Mac's (a Caddy of Nucleus's own, as a LaunchDaemon).
+On the homelab the dashboard joins the existing system Caddy instead: see
+"The homelab" at the end.
+
 Tailscale Serve can only issue certs for the ugly `*.ts.net` name. To reach
 the dashboard at `$NUCLEUS_PUBLIC_URL`'s hostname **privately** (tailnet-only,
 no login), Caddy terminates TLS for that hostname using a Let's Encrypt cert
@@ -23,6 +27,7 @@ Why this shape:
 |-------------------------------|-----------------------------------|
 | `Caddyfile.example`           | `Caddyfile`                       |
 | `caddy.plist.example`         | `<prefix>.caddy.plist`            |
+| (Linux, built by `install.sh`) | `nucleus.caddy` (for `/etc/caddy/conf.d/`) |
 
 The Caddy binary is a custom build that includes the `caddy-dns/cloudflare`
 module (the stock/brew build does not). Fetch it from
@@ -53,11 +58,33 @@ Logs: `memory/caddy.log`.
 ## The homelab (ADR-047 final state)
 
 In the final layout the homelab serves the dashboard and the Mac does not.
+The homelab runs **no Caddy of Nucleus's own**: its system Caddy
+(`caddy.service`, the custom build with `caddy-dns/cloudflare` at
+`/usr/local/bin/caddy`, admin API on `localhost:2019`, the token in its own
+`EnvironmentFile`) already binds the tailnet address on `:80`/`:443` and
+serves every `/etc/caddy/conf.d/*.caddy` file that `/etc/caddy/Caddyfile`
+imports. A second Caddy would fight it for `:443`, so `install.sh` on Linux
+renders one more site file for that directory instead, `nucleus.caddy`:
+
+- its own snippet, `(nucleus_tailnet)`: `bind <tailnet address>` and
+  `tls { dns cloudflare {env.CF_API_TOKEN} resolvers 1.1.1.1 }`, the same
+  shape as the existing tailnet group (a snippet name is global across the
+  imported files, so it cannot reuse that group's name);
+- the dashboard site, `reverse_proxy 127.0.0.1:8092` (the same upstream as
+  `Caddyfile.example`; `NUCLEUS_DASHBOARD_PORT` overrides it);
+- the `NUCLEUS_EXTRA_TAILNET_SERVICES` sites;
+- the logins site (ADR-045) only when `NUCLEUS_LOGINS_PUBLIC_URL` **and**
+  `NUCLEUS_LOGINS_DASHBOARD_SOCKET` are set: the socket says the logins
+  dashboard runs on this machine. The system Caddy runs as the `caddy`
+  user, so deploy the logins dashboard with `--proxy-uids <caddy's uid>`.
+- no `http://` block: plain HTTP on the tailnet address belongs to the
+  existing tailnet group's redirect, and a second one would collide.
 
 ```bash
-# On the homelab (Linux): render; then install the system unit with sudo.
-./tools/caddy/install.sh            # Caddyfile, nucleus-caddy.service (the token is never written here)
-./tools/caddy/install.sh --apply    # install to /etc/nucleus-caddy and start
+# On the homelab, as the worker user: render into tools/caddy/nucleus.caddy.
+./tools/caddy/install.sh
+./tools/caddy/install.sh --dry-run        # the file it would write or replace (conf.d is world-readable)
+sudo ./tools/caddy/install.sh --apply     # install, validate, reload
 curl -sI --resolve <host>:443:<homelab tailnet IP> https://<host>/   # before the DNS moves
 
 # Move the record (dry run first; prints the rollback):
@@ -65,10 +92,33 @@ curl -sI --resolve <host>:443:<homelab tailnet IP> https://<host>/   # before th
 ./tools/caddy/dns-point.sh --to <homelab tailnet IP> --apply
 ```
 
-`caddy.service.example` runs Caddy as a dynamic user with only
-`CAP_NET_BIND_SERVICE`; the token is in `/etc/nucleus-caddy/caddy.env`
-(root, 0600), never in the unit. The binary is the same custom build with
-`caddy-dns/cloudflare`, at `/usr/local/bin/caddy`.
+`--apply` (root only) writes `/etc/caddy/conf.d/nucleus.caddy` root:root
+0644 (staged as a hidden `.nucleus.caddy.new`, which the `*.caddy` import
+never reads, then renamed), runs `caddy validate --config
+/etc/caddy/Caddyfile --adapter caddyfile` on the whole configuration (with
+the service's token file loaded and a throwaway data folder), and reloads
+through the admin API (`caddy reload` with the custom binary). A failed
+validation or reload puts the previous `nucleus.caddy` back, or removes the
+new one, and changes nothing else; a failed reload leaves the running
+configuration as it was. The same content again writes and reloads
+nothing. It refuses when the Caddyfile does not import `conf.d/*.caddy`,
+and (render and apply alike) when another site file in `conf.d` names the
+dashboard's host. The token never passes through the script on Linux.
+
+Why not `systemctl reload caddy`: the packaged unit's `ExecReload` runs the
+distribution's `caddy` binary, which has no cloudflare module and fails to
+read a configuration with `dns cloudflare`. The admin API through the
+custom binary works whatever the unit says.
+
+**The dashboard stays tailnet-only (ADR-011).** No cloudflared route is
+added for it. The homelab's tunnel delivers its public hostnames to the same
+system Caddy on `127.0.0.1:8480` (plain HTTP, TLS ends at Cloudflare); that
+listener must never get a dashboard site, and the installer refuses while
+any other `conf.d` file names the dashboard's host.
+
+Rollback: `sudo rm /etc/caddy/conf.d/nucleus.caddy && sudo
+/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --adapter
+caddyfile`, and `dns-point.sh` back to the Mac's address.
 
 On the Mac with `NUCLEUS_MACHINE_ROLE=node`, `install.sh` leaves the
 dashboard block out; with no `NUCLEUS_EXTRA_TAILNET_SERVICES` it exits 3 and

@@ -47,5 +47,6 @@ have a template here (`[generations] service_check = ["tools/systemd/check.sh",
 | `backup-offsite.toml.example` | That job's configuration (`/etc/nucleus-backup/offsite.toml`, root-owned). |
 
 Other system units of the final layout live with their tools:
-`tools/caddy/caddy.service.example` (the dashboard's Caddy on the homelab)
-and `tools/deploy/nucleus-signer.service.example` (the signer broker).
+`tools/deploy/nucleus-signer.service.example` (the signer broker). The
+dashboard's Caddy on the homelab is the machine's existing `caddy.service`
+with one site file from `tools/caddy/install.sh`, not a unit of Nucleus's.

@@ -85,7 +85,9 @@ point.
 Repo artifacts: `tools/caddy/` (`Caddyfile.example`, `caddy.plist.example`,
 `install.sh`, `README.md`). Generated `Caddyfile` + real plist + cert store
 (`tools/caddy/data/`) are gitignored; the cert store and the token-bearing
-plist never touch git.
+plist never touch git. On the Linux control plane the same script renders
+the gitignored `tools/caddy/nucleus.caddy` for the system Caddy instead (see
+"On the Linux control plane" below).
 
 ## Migration steps (as executed)
 
@@ -133,6 +135,25 @@ direct SSH:
 - **Does not touch `$NUCLEUS_CONTAINERS_PUBLIC_URL`** — separate project,
   still public via the tunnel; its perimeter is that project's call.
 - **Does not gate SSH / launchctl / system admin** differently. Unchanged.
+
+## On the Linux control plane (ADR-047)
+
+After the ADR-047 move the homelab serves the dashboard with the same
+perimeter: the hostname's DNS-only record points at the homelab's tailnet
+address, the site binds only that address, and the certificate comes
+through DNS-01. The homelab has a system Caddy already (`caddy.service`,
+holding the tailnet address on `:80`/`:443`, importing
+`/etc/caddy/conf.d/*.caddy`), so Nucleus adds no Caddy of its own there:
+`tools/caddy/install.sh` renders one site file, `conf.d/nucleus.caddy`, and
+`--apply` installs it, validates the whole configuration and reloads,
+putting the previous file back on any failure (`tools/caddy/README.md`).
+
+The rule that the dashboard has no public route holds there too. No
+cloudflared route is added; the homelab's tunnel ends at the same Caddy on
+`127.0.0.1:8480`, and that listener never gets a dashboard site (the
+installer refuses while another site file names the dashboard's host).
+Rollback on the homelab: remove `conf.d/nucleus.caddy` and reload, then
+point the record back with `tools/caddy/dns-point.sh`.
 
 ## Operational notes
 

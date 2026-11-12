@@ -34,7 +34,9 @@ sudo loginctl enable-linger "$USER"
 install -m 600 /dev/stdin ~/.config/nucleus/restic-password   # the repository password
 ./target/release/nucleus backup run && ./target/release/nucleus backup restore …   # a restore test
 
-./tools/caddy/install.sh && ./tools/caddy/install.sh --apply
+./tools/caddy/install.sh                       # renders tools/caddy/nucleus.caddy
+./tools/caddy/install.sh --dry-run             # what it writes or replaces in /etc/caddy/conf.d
+sudo ./tools/caddy/install.sh --apply          # install, validate, reload the system Caddy
 curl -sI --resolve <host>:443:<homelab> https://<host>/
 
 ./tools/systemd/install.sh --dry-run
@@ -60,6 +62,14 @@ control job is enabled, running or loaded, and with an unknown state
 (binary not built, a restore or move holding the gate) they change nothing.
 `tools/restart-bots.sh` starts no control job on a standby machine and
 skips a disabled one on the live machine.
+
+The dashboard joins the homelab's existing system Caddy (`caddy.service`),
+which already holds the tailnet address on `:80`/`:443`: there is no
+Nucleus Caddy service on Linux. `install.sh` writes one site file,
+`/etc/caddy/conf.d/nucleus.caddy` (root, 0644), bound to the tailnet
+address with the DNS-01 certificate, validates the whole configuration and
+reloads through Caddy's admin API; a failed validation or reload puts the
+previous file back. Details in `tools/caddy/README.md`.
 
 Gate before the move: `./tools/systemd/check.sh` passes for what runs
 (Caddy, Tailscale, Syncthing, the signer, vault-sync), the heartbeat's
@@ -275,6 +285,13 @@ be wiped, never started:
 
 It accepts only an address of a device in this tailnet and refuses while
 the hostname has an AAAA record (remove it first).
+
+The dashboard stays tailnet-only (ADR-011): no cloudflared route is added
+for it on either machine. The homelab's existing tunnel delivers its public
+hostnames to the system Caddy on `127.0.0.1:8480`; that listener must never
+get a dashboard site (the Caddy installer refuses while another `conf.d`
+file names the dashboard's host). The record above is DNS-only and points
+at the tailnet address, never at the tunnel.
 
 ## 4. The Mac
 

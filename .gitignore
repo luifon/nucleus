@@ -43,7 +43,7 @@ tools/caddy/*.plist
 !tools/caddy/*.plist.example
 tools/caddy/data/
 tools/caddy/caddy.env
-tools/caddy/nucleus-caddy.service
+tools/caddy/nucleus.caddy
 
 __pycache__/
 *.pyc
