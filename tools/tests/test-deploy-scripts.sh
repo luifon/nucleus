@@ -3,7 +3,8 @@
 # check.sh, the role filter of tools/launchd/install.sh, tools/restart-bots.sh,
 # tools/caddy/install.sh
 # and dns-point.sh, tools/cloudflared/remove-route.sh,
-# tools/deploy/setup-signer-user.sh and tools/syncthing/setup.sh.
+# tools/deploy/setup-signer-user.sh, install-node-binary.sh and
+# tools/syncthing/setup.sh.
 #
 # Every script runs from a copy of the repository in a temporary directory,
 # with a fake HOME and fakes for systemctl, loginctl, launchctl, curl, sudo,
@@ -35,6 +36,15 @@ new_box() {
 # $FAKE_STATE/<unit>.<P> (default: ActiveState=active, Result=success,
 # LoadState=loaded).
 echo "systemctl $*" >> "$FAKE_LOG/systemctl.log"
+# $FAKE_BUS_DIR set: a --user call reaches the user manager only with
+# XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS pointing there (as after
+# `su - <user>`, where both are unset, the real one cannot connect).
+if [ "$1" = --user ] && [ -n "${FAKE_BUS_DIR:-}" ]; then
+  if [ "${XDG_RUNTIME_DIR:-}" != "$FAKE_BUS_DIR" ] || [ "${DBUS_SESSION_BUS_ADDRESS:-}" != "unix:path=$FAKE_BUS_DIR/bus" ]; then
+    echo "Failed to connect to bus: No medium found" >&2
+    exit 1
+  fi
+fi
 args=("$@"); [ "${args[0]}" = --user ] && args=("${args[@]:1}")
 if [ "${args[0]}" = show ]; then
   unit="${args[1]}" prop="${args[3]}"
@@ -120,7 +130,7 @@ run() {
   OUT="$(env -i HOME="$H" PATH="$B:/usr/bin:/bin" TMPDIR="$BOX" \
     FAKE_LOG="$L" FAKE_STATE="$S" FAKE_VAULT="$H/vault" FAKE_LINGER="${FAKE_LINGER:-yes}" \
     FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" FAKE_DISABLED="${FAKE_DISABLED:-}" \
-    NUCLEUS_BIN="$B/nucleus" \
+    NUCLEUS_BIN="$B/nucleus" NUCLEUS_USER_RUNTIME_BASE="$BOX/run-user" FAKE_BUS_DIR="${FAKE_BUS_DIR:-}" \
     XDG_CONFIG_HOME="$H/.config" NUCLEUS_TZ=Etc/UTC ${EXTRA_ENV:-} \
     bash "$script" "$@" 2>&1)"
   RC=$?
@@ -139,8 +149,11 @@ assert_eq "$(ls "$H/$UNITS/nucleus-reminders-tick.timer" 2>/dev/null)" "$H/$UNIT
 [ -f "$H/$UNITS/nucleus-whatsapp.service" ] || fail_test "whatsapp unit missing"
 [ -f "$H/$UNITS/nucleus-node.service" ] && fail_test "the node daemon is a node job"
 assert_contains "$(cat "$H/$UNITS/nucleus-distiller.timer")" "OnCalendar=*-*-* 04:00:00 Etc/UTC"
-assert_contains "$(cat "$H/$UNITS/nucleus-discord.service")" "ExecStart=$H/Development/nucleus/target/release/nucleus discord"
+assert_contains "$(cat "$H/$UNITS/nucleus-discord.service")" "ExecStart=$R/target/release/nucleus discord"
+assert_contains "$(cat "$H/$UNITS/nucleus-vault-sync.service")" "StandardOutput=append:$R/memory/"
 assert_not_contains "$(cat "$H/$UNITS"/*)" "__USER_HOME__"
+assert_not_contains "$(cat "$H/$UNITS"/*)" "__WORKSPACE_ROOT__"
+assert_not_contains "$(cat "$H/$UNITS"/*)" "Development/nucleus"
 assert_contains "$(logf systemctl)" "--user enable nucleus-reminders-tick.timer"
 assert_contains "$(logf systemctl)" "--user restart nucleus-discord.service"
 assert_not_contains "$(logf systemctl)" "enable nucleus-reminders-tick.service"
@@ -211,6 +224,71 @@ assert_eq "$RC" 2
 FAKE_LIVE=0 run tools/systemd/install.sh
 assert_contains "$(logf systemctl)" "--user enable nucleus-discord.service"
 
+test_case "systemd install from a checkout outside the home: every path is that checkout"
+new_box
+mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+run tools/systemd/install.sh
+assert_eq "$RC" 0
+assert_contains "$OUT" "workspace: $R;"
+assert_contains "$(cat "$H/$UNITS/nucleus-vault-sync.service")" "WorkingDirectory=$R"
+assert_contains "$(cat "$H/$UNITS/nucleus-generations-supervisor.service")" "root=\\\"$R\\\""
+assert_contains "$(cat "$H/$UNITS/nucleus-whatsapp.service")" "Environment=NUCLEUS_WORKSPACE_ROOT=$R"
+# Only PATH and the claude binary live under the home.
+assert_eq "$(grep -h "$H/" "$H/$UNITS"/* | grep -v -e '^Environment=PATH=' -e '^Environment=NUCLEUS_CLAUDE_BIN=')" ""
+assert_not_contains "$(cat "$H/$UNITS"/*)" "__WORKSPACE_ROOT__"
+
+test_case "systemd install refuses an .env whose NUCLEUS_WORKSPACE_ROOT is another checkout"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\nNUCLEUS_WORKSPACE_ROOT=%s\n' "$H/Development/nucleus" > "$R/.env"
+run tools/systemd/install.sh
+assert_eq "$RC" 2
+assert_contains "$OUT" "NUCLEUS_WORKSPACE_ROOT=$H/Development/nucleus, but this script runs from the checkout $R"
+[ -e "$H/$UNITS" ] && fail_test "units written"
+printf 'NUCLEUS_MACHINE_ROLE=control\nNUCLEUS_WORKSPACE_ROOT=%s\n' "$R" > "$R/.env"
+run tools/systemd/install.sh
+assert_eq "$RC" 0
+
+test_case "systemd install from \`su - <user>\`: finds the user bus in /run/user/<uid>"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+bus="$BOX/run-user/$(id -u)"; mkdir -p "$bus"; : > "$bus/bus"
+FAKE_BUS_DIR="$bus" run tools/systemd/install.sh
+assert_eq "$RC" 0
+assert_contains "$(logf systemctl)" "--user enable nucleus-reminders-tick.timer"
+FAKE_BUS_DIR="$bus" run tools/systemd/check.sh
+assert_eq "$RC" 0
+assert_contains "$OUT" "PASS  nucleus-whatsapp — running"
+
+test_case "systemd install without a user bus stops before changing anything; check reports one FAIL"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "cannot reach the user's systemd manager (no user bus"
+assert_contains "$OUT" "nothing changed"
+assert_not_contains "$OUT" "installed nucleus-"
+[ -e "$H/$UNITS" ] && fail_test "units written without a user bus"
+assert_not_contains "$(logf systemctl)" "enable"
+FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --dry-run
+assert_eq "$RC" 1
+FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/install.sh --uninstall
+assert_eq "$RC" 1
+# check.sh, with units installed earlier (copied in by hand here).
+mkdir -p "$H/$UNITS"
+cp "$R/tools/systemd/nucleus-discord.service.example" "$H/$UNITS/nucleus-discord.service"
+cp "$R/tools/systemd/nucleus-backup.service.example" "$H/$UNITS/nucleus-backup.service"
+cp "$R/tools/systemd/nucleus-backup.timer.example" "$H/$UNITS/nucleus-backup.timer"
+FAKE_BUS_DIR="$BOX/run-user/$(id -u)" FAKE_LIVE=3 run tools/systemd/check.sh
+assert_eq "$RC" 1
+assert_contains "$OUT" "FAIL  cannot read the user units (no user bus"
+assert_eq "$(printf '%s\n' "$OUT" | grep -c 'FAIL')" 1
+assert_not_contains "$OUT" "two control planes"
+assert_not_contains "$OUT" "nucleus-discord"
+FAKE_BUS_DIR="$BOX/run-user/$(id -u)" run tools/systemd/check.sh --alert
+assert_eq "$RC" 0
+assert_contains "$OUT" "cannot read the user units"
+
 # ── systemd check ──────────────────────────────────────────────────────────
 test_case "systemd check: everything up passes; --alert stays silent and exits 1"
 new_box
@@ -258,7 +336,26 @@ assert_eq "$RC" 0
 [ -f "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist" ] || fail_test "vault-sync not installed"
 [ -f "$H/Library/LaunchAgents/dev.nucleus.vault-check.plist" ] && fail_test "vault-check is a control job"
 assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "__USER_HOME__"
+assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "__WORKSPACE_ROOT__"
+assert_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "<string>$R/memory/"
 unset FAKE_LIVE
+
+test_case "launchd install from ~/Development/nucleus: the plists are the old __USER_HOME__ rendering"
+new_box
+mkdir -p "$H/Development"; mv "$R" "$H/Development/nucleus"; R="$H/Development/nucleus"
+run tools/launchd/install.sh vault-sync
+assert_eq "$RC" 0
+want="$(sed -e "s|__WORKSPACE_ROOT__|__USER_HOME__/Development/nucleus|g" "$R/tools/launchd/vault-sync.plist.example" \
+  | sed -e "s|__USER_HOME__|$H|g" -e "s|__LAUNCHD_PREFIX__|dev.nucleus|g" -e "s|__TZ__|Etc/UTC|g")"
+assert_eq "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "$want"
+
+test_case "launchd install from a checkout at another path"
+new_box
+mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
+run tools/launchd/install.sh vault-sync
+assert_eq "$RC" 0
+assert_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "<string>$R/memory/"
+assert_not_contains "$(cat "$H/Library/LaunchAgents/dev.nucleus.vault-sync.plist")" "Development/nucleus"
 
 test_case "launchd install, role control before the import: control jobs written but disabled (review H4)"
 new_box
@@ -396,6 +493,61 @@ assert_contains "$OUT" "(only: NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_
 assert_not_contains "$OUT" "useradd"
 assert_eq "$(logf sudo)" "" "nothing ran"
 
+test_case "signer setup as root for a workspace user without sudo: no sudo in the plan, keygen through runuser"
+new_box
+me="$(id -un)"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true
+assert_eq "$RC" 2 "root without --workspace-user is refused"
+assert_contains "$OUT" "--workspace-user <name>"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user root
+assert_eq "$RC" 2
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user no-such-user-x9
+assert_eq "$RC" 2
+mv "$R" "$BOX/srv-nucleus"; R="$BOX/srv-nucleus"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user "$me" --workspace-root "$R"
+assert_eq "$RC" 0
+assert_contains "$OUT" "dry run: nothing changed"
+assert_contains "$OUT" "run as:           root"
+assert_contains "$OUT" "workspace user:   $me (uid $(id -u))"
+assert_contains "$OUT" "+ install -o root -g root -m 0755 /bin/true /usr/local/lib/nucleus-signer/nucleus"
+assert_contains "$OUT" "+ setfacl -m u:nucleus-signer:r $R/memory/tasks.db"
+assert_contains "$OUT" "+ install -o root -g nucleus-signer -m 0640 /dev/stdin /etc/nucleus-signer/.env"
+assert_contains "$OUT" "runuser -u nucleus-signer -- sh -c"
+assert_contains "$OUT" "  systemctl enable --now nucleus-signer.service"
+assert_contains "$OUT" "signer_tasks_db = \"$R/memory/tasks.db\""
+assert_contains "$OUT" "signer_client_uid = $(id -u)"
+assert_not_contains "$OUT" "sudo"
+# As the workspace user, --workspace-user may name only that user.
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user root
+assert_eq "$RC" 2
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary /bin/true --workspace-user "$me"
+assert_eq "$RC" 0
+assert_contains "$OUT" "+ sudo install -o root -g root -m 0755 /bin/true"
+assert_contains "$OUT" "sudo -u nucleus-signer sh -c"
+
+test_case "node binary install: sudo as the workspace user, direct as root with --workspace-user"
+new_box
+me="$(id -un)"; grp="$(id -gn)"
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\n' "$R" > "$R/.env"; : > "$R/nucleus.toml"
+run tools/deploy/install-node-binary.sh --binary /bin/true
+assert_eq "$RC" 0
+assert_contains "$OUT" "+ sudo install -o root -g $grp -m 0640 $R/.env /etc/nucleus-node/.env"
+EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary /bin/true
+assert_eq "$RC" 2 "root without --workspace-user is refused"
+assert_contains "$OUT" "--workspace-user <name>"
+EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary /bin/true --workspace-user "$me" --workspace-root "$R"
+assert_eq "$RC" 0
+assert_contains "$OUT" "dry run"
+assert_contains "$OUT" "+ install -o root -g $grp -m 0640 $R/.env /etc/nucleus-node/.env"
+assert_not_contains "$OUT" "sudo"
+# --apply as root runs each step directly (a fake install here).
+printf '#!/usr/bin/env bash\necho "install $*" >> "$FAKE_LOG/install.log"\n' > "$B/install"; chmod +x "$B/install"
+EXTRA_ENV="NUCLEUS_FAKE_UID=0" run tools/deploy/install-node-binary.sh --binary /bin/true --workspace-user "$me" --workspace-root "$R" --apply
+assert_eq "$RC" 0
+assert_contains "$(logf install)" "install -o root -g root -m 0755 /bin/true /usr/local/lib/nucleus-node/nucleus"
+assert_contains "$(logf install)" "install -o root -g $grp -m 0640 $R/nucleus.toml /etc/nucleus-node/nucleus.toml"
+assert_eq "$(logf sudo)" ""
+
 # ── syncthing ──────────────────────────────────────────────────────────────
 ST_ARGS=(--tailnet-ip 100.64.0.20 --peer-name mac --peer-ip 100.64.0.10 --peer-id AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA)
 test_case "syncthing setup: dry run sends nothing; refuses a non-tailnet address"
@@ -441,7 +593,7 @@ assert_contains "$OUT" "is enabled or running"
 assert_contains "$OUT" "nucleus deploy move init --first-control-plane"
 assert_not_contains "$(logf systemctl)" "disable"
 assert_not_contains "$(logf systemctl)" "enable"
-changes() { grep -v -- '--user show ' "$L/systemctl.log" 2>/dev/null; }
+changes() { grep -v -e '--user show ' -e '--user show-environment' "$L/systemctl.log" 2>/dev/null; }
 assert_eq "$(changes)" ""
 FAKE_LIVE=1 run tools/systemd/install.sh
 assert_eq "$RC" 1
