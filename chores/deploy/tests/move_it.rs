@@ -10,37 +10,6 @@ use std::time::Duration;
 
 fn key() {
     nucleus_core::approvals::seal::use_key_for_tests(b"deploy move test key, never used outside tests");
-    moving::use_token_dir_for_tests(&tokens());
-}
-
-/// Where this test process keeps the hand-over tokens (outside every
-/// workspace, as `~/.config/nucleus/moves` is).
-fn tokens() -> PathBuf {
-    std::env::temp_dir().join(format!("nucleus-move-tokens-{}", std::process::id()))
-}
-
-/// The operator's two steps on the source, done in-process.
-struct FromSource;
-
-impl moving::HandOver for FromSource {
-    fn token(&self, m: &moving::BundleManifest) -> anyhow::Result<String> {
-        moving::hand_over_token(Path::new(&m.source_root), &m.move_id)
-    }
-    fn confirm(&self, m: &moving::BundleManifest, proof: &str) -> anyhow::Result<String> {
-        moving::confirm_hand_over(Path::new(&m.source_root), &m.move_id, proof)
-    }
-}
-
-/// A token held by hand (copied, or made up), confirmed by the source.
-struct Held(String);
-
-impl moving::HandOver for Held {
-    fn token(&self, _m: &moving::BundleManifest) -> anyhow::Result<String> {
-        Ok(self.0.clone())
-    }
-    fn confirm(&self, m: &moving::BundleManifest, proof: &str) -> anyhow::Result<String> {
-        moving::confirm_hand_over(Path::new(&m.source_root), &m.move_id, proof)
-    }
 }
 
 fn eo(dry_run: bool) -> ExportOptions {
@@ -48,15 +17,31 @@ fn eo(dry_run: bool) -> ExportOptions {
 }
 
 fn io(dry_run: bool, set_aside_existing: bool) -> ImportOptions {
-    ImportOptions { dry_run, set_aside_existing, writer_timeout: Duration::from_secs(2), move_id: None, hand_over: None, hook: None }
+    ImportOptions { dry_run, set_aside_existing, writer_timeout: Duration::from_secs(2), move_id: None, hook: None }
 }
 
-/// The import options with the bundle's move id confirmed and the source's
-/// hand-over (its token, and its confirm once the checks passed), as the
-/// operator types them.
+/// The import options with the bundle's move id confirmed, as the operator
+/// types them.
 fn io_for(bundle: &Path, set_aside_existing: bool) -> ImportOptions {
     let m = moving::read_manifest(bundle).unwrap();
-    ImportOptions { move_id: Some(m.move_id), hand_over: Some(Box::new(FromSource)), ..io(false, set_aside_existing) }
+    ImportOptions { move_id: Some(m.move_id), ..io(false, set_aside_existing) }
+}
+
+/// The import in standby: its receipt.
+fn standby(root: &Path, bundle: &Path, set_aside: bool) -> (moving::BundleManifest, moving::Receipt, Option<PathBuf>) {
+    match moving::import(root, bundle, &io_for(bundle, set_aside)).unwrap() {
+        ImportOutcome::Standby { manifest, receipt, set_aside, .. } => (manifest, receipt, set_aside),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The source's `hand-over confirm` for a receipt: the go-live code.
+fn confirm(m: &moving::BundleManifest, r: &moving::Receipt) -> String {
+    moving::hand_over_confirm(Path::new(&m.source_root), &m.move_id, &r.text()).unwrap().code
+}
+
+fn go_live(root: &Path, move_id: &str, code: &str) -> anyhow::Result<moving::LiveOutcome> {
+    moving::go_live(root, move_id, code, Duration::from_secs(2))
 }
 
 fn node() -> moving::RetireChecks {
@@ -131,11 +116,13 @@ fn export(root: &Path, bundle: &Path) -> moving::BundleManifest {
     }
 }
 
+/// The whole move on the target: the import in standby, the source's
+/// confirm of its receipt, and the go-live with the code.
 fn import(root: &Path, bundle: &Path, set_aside: bool) -> (moving::BundleManifest, Option<PathBuf>) {
-    match moving::import(root, bundle, &io_for(bundle, set_aside)).unwrap() {
-        ImportOutcome::Done { manifest, set_aside, .. } => (manifest, set_aside),
-        other => panic!("{other:?}"),
-    }
+    let (m, r, aside) = standby(root, bundle, set_aside);
+    let code = confirm(&m, &r);
+    go_live(root, &m.move_id, &code).unwrap();
+    (m, aside)
 }
 
 #[test]
@@ -762,10 +749,11 @@ fn the_import_reports_unverified_rules_and_keeps_the_signer_acl() {
     let with_acl = acl.is_ok_and(|s| s.success());
     let bundle = t.path().join("b");
     export(&src, &bundle);
-    let notes = match moving::import(&dst, &bundle, &io_for(&bundle, true)).unwrap() {
-        ImportOutcome::Done { notes, .. } => notes,
+    let (notes, m, r) = match moving::import(&dst, &bundle, &io_for(&bundle, true)).unwrap() {
+        ImportOutcome::Standby { notes, manifest, receipt, .. } => (notes, manifest, receipt),
         other => panic!("{other:?}"),
     };
+    go_live(&dst, &m.move_id, &confirm(&m, &r)).unwrap();
     assert!(notes.iter().any(|n| n.contains("1 of 1 saved approval rule")), "{notes:?}");
     if with_acl {
         let out = std::process::Command::new("getfacl").arg("-p").arg(dst.join("memory/tasks.db")).output().unwrap();
@@ -783,10 +771,10 @@ fn set_window_open(root: &Path, dir: &Path) {
     std::fs::write(dir.join("window.json"), r#"{"status":"open"}"#).unwrap();
 }
 
-/// Review N-H1 (scenario S1): after a reopen, the bundle of that export can
-/// never be imported: the token is gone and the source refuses the hand-over.
-/// Once the source recorded the hand-over (the import's confirm), a reopen
-/// is refused.
+/// Review N-H1 (scenario S1), r4 M1: after a reopen, no target of that
+/// export ever goes live: the private key is gone and the source refuses the
+/// confirm; the target's standby import is discarded. Once the source
+/// signed, a reopen is refused.
 #[test]
 fn r2_a_reopened_exports_bundle_is_never_imported() {
     key();
@@ -796,41 +784,37 @@ fn r2_a_reopened_exports_bundle_is_never_imported() {
     let a = t.path().join("a");
     let ma = export(&mac, &a);
     assert!(!a.join("data").join(format!("memory/moved-out/{}", ma.move_id)).exists());
-    let token_file = moving::token_path(&ma.move_id).unwrap();
-    assert!(!std::fs::read_to_string(a.join("manifest.json")).unwrap().contains(std::fs::read_to_string(&token_file).unwrap().trim()), "the token is not in the bundle");
+    let key_file = mac.join(moving::MOVED_OUT).join(&ma.move_id).join(moving::KEY_FILE);
+    assert!(key_file.exists());
+    // The target imports in standby, then the Mac reopens instead.
+    let (_, r, _) = standby(&homelab, &a, false);
+    assert!(!moving::live(&homelab).unwrap(), "standby");
     moving::reopen(&mac, &ma.move_id, "homelab", false).unwrap();
-    assert!(!token_file.exists(), "the token is destroyed");
-    // Later, on the homelab, from shell history: the import is refused.
-    let e = format!("{:#}", moving::hand_over_token(&mac, &ma.move_id).unwrap_err());
+    assert!(!key_file.exists(), "the private key is destroyed");
+    let e = format!("{:#}", moving::hand_over_confirm(&mac, &ma.move_id, &r.text()).unwrap_err());
     assert!(e.contains("not fenced") || e.contains("reopened"), "{e}");
-    let e = format!("{:#}", moving::import(&homelab, &a, &io_for(&a, false)).unwrap_err());
-    assert!(e.contains("not fenced"), "{e}");
-    let no_hand_over = ImportOptions { move_id: Some(ma.move_id.clone()), ..io(false, false) };
-    let e = format!("{:#}", moving::import(&homelab, &a, &no_hand_over).unwrap_err());
-    assert!(e.contains("hand-over"), "{e}");
-    let bogus = ImportOptions { hand_over: Some(Box::new(Held("00".repeat(32)))), ..io_for(&a, false) };
-    assert!(format!("{:#}", moving::import(&homelab, &a, &bogus).unwrap_err()).contains("does not belong"));
-    assert!(!homelab.join(moving::AUTH_DIR).exists(), "the homelab holds no login");
-    assert!(!homelab.join("memory/whatsapp.db").exists());
+    assert!(format!("{:#}", go_live(&homelab, &ma.move_id, "AAAA").unwrap_err()).contains("does not belong"));
     assert!(!moving::live(&homelab).unwrap());
     assert!(moving::live(&mac).unwrap(), "the reopened Mac is the one control plane");
+    // The target's standby is cleared.
+    assert!(!moving::discard(&homelab, &ma.move_id, true, Duration::from_secs(1)).unwrap().is_empty());
+    moving::discard(&homelab, &ma.move_id, false, Duration::from_secs(1)).unwrap();
+    assert!(nucleus_core::restore_gate::fence(&homelab).is_none());
+    assert!(!homelab.join(moving::AUTH_DIR).join("creds.json").exists() && !homelab.join("memory/whatsapp.db").exists());
+    assert!(!moving::live(&homelab).unwrap());
 
-    // The other order: the import confirmed (the source recorded `handed`),
-    // then a reopen is refused.
+    // The other order: the source signed, then a reopen is refused.
     let b = t.path().join("b");
     let mb = export(&mac, &b);
-    let token = moving::hand_over_token(&mac, &mb.move_id).unwrap();
-    assert_eq!(moving::hand_over_token(&mac, &mb.move_id).unwrap(), token, "step 1 can be asked again");
-    assert!(moving::confirm_hand_over(&mac, &mb.move_id, "0000-1111").is_err(), "a wrong proof records nothing");
+    let (_, rb, _) = standby(&homelab, &b, false);
+    assert!(moving::hand_over_confirm(&mac, &mb.move_id, "nucleus-move-receipt:x").is_err(), "a garbled receipt records nothing");
     assert!(moving::decision(&mac, &mb.move_id).unwrap().is_none());
-    let ack = moving::confirm_hand_over(&mac, &mb.move_id, &moving::import_proof(&token, &mb.move_id)).unwrap();
-    assert_eq!(ack, moving::handed_ack(&token, &mb.move_id));
+    let code = confirm(&mb, &rb);
     let e = format!("{:#}", moving::reopen(&mac, &mb.move_id, "homelab", false).unwrap_err());
     assert!(e.contains("handed over") && e.contains("reverse move"), "{e}");
     assert!(nucleus_core::restore_gate::fence(&mac).is_some(), "still fenced");
     assert!(moving::status(&mac).unwrap().contains("handed at"));
-    // The confirmed import runs; the rollback is the reverse move.
-    import(&homelab, &b, false);
+    go_live(&homelab, &mb.move_id, &code).unwrap();
     assert!(moving::live(&homelab).unwrap());
     assert!(!moving::live(&mac).unwrap());
 }
@@ -1087,8 +1071,9 @@ fn r3_only_the_live_control_plane_exports_and_a_live_one_never_imports() {
     assert!(e.contains("nothing of a control plane"), "{e}");
 }
 
-/// Review M-C (scenario T1): an import refused by its own checks asks the
-/// source for nothing and records nothing there; the plain reopen stays.
+/// Review M-C (scenario T1): an import refused by its own checks records
+/// nothing on the source; a receipt that does not match the export is
+/// refused there too, and the plain reopen stays.
 #[test]
 fn r3_a_refused_import_leaves_the_plain_reopen() {
     key();
@@ -1104,64 +1089,115 @@ fn r3_a_refused_import_leaves_the_plain_reopen() {
     // The operator forgets --set-aside-existing.
     let e = format!("{:#}", moving::import(&homelab, &a, &io_for(&a, false)).unwrap_err());
     assert!(e.contains("--set-aside-existing"), "{e}");
-    assert!(moving::decision(&mac, &ma.move_id).unwrap().is_none(), "the source recorded nothing");
+    assert!(nucleus_core::restore_gate::fence(&homelab).is_none(), "nothing changed on the target");
     // A mistyped move id: the same.
     let typo = ImportOptions { move_id: Some("typo".into()), ..io_for(&a, true) };
     assert!(moving::import(&homelab, &a, &typo).is_err());
     assert!(moving::decision(&mac, &ma.move_id).unwrap().is_none());
-    // A mistyped confirmation: nothing installed, and the source's record
-    // lets the same import run again.
-    struct BadAck;
-    impl moving::HandOver for BadAck {
-        fn token(&self, m: &moving::BundleManifest) -> anyhow::Result<String> {
-            moving::hand_over_token(Path::new(&m.source_root), &m.move_id)
-        }
-        fn confirm(&self, _m: &moving::BundleManifest, _proof: &str) -> anyhow::Result<String> {
-            Ok("0000".into())
-        }
-    }
-    let bad = ImportOptions { hand_over: Some(Box::new(BadAck)), ..io_for(&a, true) };
-    assert!(format!("{:#}", moving::import(&homelab, &a, &bad).unwrap_err()).contains("does not match"));
-    assert!(!homelab.join("memory/whatsapp.db").exists());
+    // A receipt for a changed bundle (another manifest) or another move.
+    let (_, r, _) = standby(&homelab, &a, true);
+    let other = moving::Receipt { manifest: "0".repeat(32), ..r.clone() };
+    assert!(format!("{:#}", moving::hand_over_confirm(&mac, &ma.move_id, &other.text()).unwrap_err()).contains("another bundle"));
+    assert!(moving::hand_over_confirm(&mac, "20991231T000000Z-00000000", &r.text()).is_err());
+    assert!(moving::decision(&mac, &ma.move_id).unwrap().is_none(), "the source recorded nothing");
     // The plain rollback still works.
     moving::reopen(&mac, &ma.move_id, "homelab", false).unwrap();
     assert!(moving::live(&mac).unwrap());
     assert!(!moving::live(&homelab).unwrap());
 }
 
-/// Review L-1 (scenario T2): the token lives outside the workspace, and a
-/// copy of it taken before a reopen never makes both machines live: the
-/// import needs the source's confirm, which a reopened source refuses.
+/// Review r4 M1 (scenarios S1, S1b): nothing in the bundle, the receipt or
+/// the workspace of the target makes a machine live. Only the source's
+/// signature does, and the source signs only after it recorded `handed`. A
+/// forged code (a key of one's own, an earlier code, garbage) is refused,
+/// the private key is never in the bundle and is deleted once it signed.
 #[test]
-fn r3_a_copied_token_never_makes_both_machines_live() {
+fn r4_m1_only_the_sources_signature_makes_a_target_live() {
     key();
     let t = tempfile::tempdir().unwrap();
     let mac = source(t.path());
     let homelab = target(t.path());
     let a = t.path().join("a");
     let ma = export(&mac, &a);
-    let token_file = moving::token_path(&ma.move_id).unwrap();
-    assert!(token_file.starts_with(tokens()), "{}", token_file.display());
-    let mut in_ws = Vec::new();
-    for d in [&mac, &homelab] {
-        for e in walk(d) {
-            if e.extension().is_some_and(|x| x == "token") {
-                in_ws.push(e);
-            }
-        }
+    let key_file = mac.join(moving::MOVED_OUT).join(&ma.move_id).join(moving::KEY_FILE);
+    assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+    let key_bytes = std::fs::read(&key_file).unwrap();
+    for f in walk(&a) {
+        assert!(f.file_name().unwrap() != moving::KEY_FILE, "no key file in the bundle: {}", f.display());
+        let bytes = std::fs::read(&f).unwrap();
+        assert!(!bytes.windows(key_bytes.len()).any(|w| w == key_bytes.as_slice()), "the private key is not in {}", f.display());
     }
-    assert!(in_ws.is_empty(), "no token in a workspace: {in_ws:?}");
-    assert_eq!(std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777, 0o600);
-    // A copy taken while the Mac is fenced, then a plain reopen.
-    let copied = std::fs::read_to_string(&token_file).unwrap();
+    let (m, r, _) = standby(&homelab, &a, false);
+    assert!(!moving::live(&homelab).unwrap(), "an import alone stays in standby");
+    assert!(moving::status(&homelab).unwrap().contains(&r.text()), "status shows the receipt");
+    // S1: a code made without the source: one's own key, garbage, a code of
+    // another message.
+    let forged_key = nucleus_core::node::sign::Signer::from_pkcs8(&nucleus_core::node::sign::Signer::generate().unwrap()).unwrap();
+    let forged = forged_key.sign(&moving::go_live_message(&m.move_id, &r.target_id, &r.hash()));
+    for bad in [forged.as_str(), "", "AAAA", &moving::sha256_hex("x")] {
+        let e = format!("{:#}", go_live(&homelab, &m.move_id, bad).unwrap_err());
+        assert!(e.contains("does not belong"), "{e}");
+    }
+    // S1b: the source reopens while the target is in standby; the target
+    // never goes live, whatever it holds.
     moving::reopen(&mac, &ma.move_id, "homelab", false).unwrap();
-    let held = ImportOptions { hand_over: Some(Box::new(Held(copied.clone()))), ..io_for(&a, false) };
-    let e = format!("{:#}", moving::import(&homelab, &a, &held).unwrap_err());
-    assert!(e.contains("not fenced") || e.contains("reopened"), "{e}");
-    assert!(!homelab.join(moving::AUTH_DIR).exists() && !homelab.join("memory/whatsapp.db").exists());
-    assert!(!moving::live(&homelab).unwrap());
-    assert!(moving::live(&mac).unwrap());
-    assert!(moving::confirm_hand_over(&mac, &ma.move_id, &moving::import_proof(&copied, &ma.move_id)).is_err());
+    assert!(moving::hand_over_confirm(&mac, &ma.move_id, &r.text()).is_err());
+    assert!(moving::live(&mac).unwrap() && !moving::live(&homelab).unwrap());
+    moving::discard(&homelab, &ma.move_id, false, Duration::from_secs(1)).unwrap();
+
+    // The real hand-over: one signature, the key deleted after it.
+    let b = t.path().join("b");
+    let mb = export(&mac, &b);
+    let key_b = mac.join(moving::MOVED_OUT).join(&mb.move_id).join(moving::KEY_FILE);
+    let (_, rb, _) = standby(&homelab, &b, true);
+    let code = confirm(&mb, &rb);
+    assert!(!key_b.exists(), "the private key is deleted once it signed");
+    // The same receipt prints the same code again (signed once).
+    let again = moving::hand_over_confirm(&mac, &mb.move_id, &rb.text()).unwrap();
+    assert!(again.again && again.code == code);
+    // A code for the earlier move does not fit this one.
+    assert!(go_live(&homelab, &mb.move_id, &forged).is_err());
+    go_live(&homelab, &mb.move_id, &code).unwrap();
+    assert!(moving::live(&homelab).unwrap() && !moving::live(&mac).unwrap());
+    assert!(moving::reopen(&mac, &mb.move_id, "homelab", false).is_err());
+}
+
+/// Review r4 M2 (scenario S2): one bundle imported into two workspaces (a
+/// second checkout, a rebuilt machine, a VM). Each has its own machine id,
+/// so its own receipt; the source signs the first and refuses the second,
+/// and the first one's code does not make the second live.
+#[test]
+fn r4_m2_one_bundle_on_two_targets_only_one_goes_live() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let one = target(&t.path().join("one"));
+    let two = target(&t.path().join("two"));
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    let (_, r1, _) = standby(&one, &a, false);
+    let (_, r2, _) = standby(&two, &a, false);
+    assert_ne!(r1.target_id, r2.target_id, "each workspace has its own machine id");
+    assert_ne!(r1.text(), r2.text());
+    let code = confirm(&ma, &r1);
+    let e = format!("{:#}", moving::hand_over_confirm(&mac, &ma.move_id, &r2.text()).unwrap_err());
+    assert!(e.contains("another target"), "{e}");
+    assert!(format!("{:#}", go_live(&two, &ma.move_id, &code).unwrap_err()).contains("does not belong"));
+    // A copy of the first target's machine id seed and receipt into the
+    // second does not make it the first: the id also names the workspace.
+    std::fs::copy(one.join(moving::MACHINE_ID_PATH), two.join(moving::MACHINE_ID_PATH)).unwrap();
+    let receipt = |root: &Path| root.join(moving::MOVED_IN).join(format!("{}.receipt", ma.move_id));
+    std::fs::copy(receipt(&one), receipt(&two)).unwrap();
+    assert_ne!(moving::machine_id(&two).unwrap(), r1.target_id);
+    assert!(go_live(&two, &ma.move_id, &code).is_err());
+    go_live(&one, &ma.move_id, &code).unwrap();
+    assert!(moving::live(&one).unwrap());
+    assert!(!moving::live(&two).unwrap());
+    assert!(!moving::live(&mac).unwrap());
+    // The second one is discarded; a second import of the same bundle into
+    // it never reaches live.
+    moving::discard(&two, &ma.move_id, false, Duration::from_secs(1)).unwrap();
+    assert!(!moving::live(&two).unwrap());
 }
 
 fn walk(d: &Path) -> Vec<PathBuf> {
@@ -1179,11 +1215,12 @@ fn walk(d: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Review L-4 (scenario T5): an import that stopped after its fence was set
-/// finishes when run again without a hand-over, even after the source
-/// retired (its token is gone).
+/// Review L-4, r4 L1 (scenario S3): every step after the source signed
+/// finishes without it. An import stopped after its fence is finished by
+/// running it again; the source may retire before the target went live; a
+/// lost code is printed again from the receipt, also after the retire.
 #[test]
-fn r3_a_confirmed_import_resumes_after_the_source_retired() {
+fn r4_l1_a_retire_before_the_go_live_strands_nothing() {
     key();
     let t = tempfile::tempdir().unwrap();
     let mac = source(t.path());
@@ -1199,24 +1236,123 @@ fn r3_a_confirmed_import_resumes_after_the_source_retired() {
     let opts = ImportOptions { hook: Some(stop_after_fence), ..io_for(&a, false) };
     assert!(format!("{:#}", moving::import(&homelab, &a, &opts).unwrap_err()).contains("stays fenced"));
     assert_eq!(nucleus_core::restore_gate::fence(&homelab).unwrap().direction, "in");
-    // The Mac retires meanwhile (the hand-over was recorded).
+    // Retire is refused before the source signed: nothing confirmed yet.
+    assert!(moving::retire(&mac, &ma.move_id, &node()).is_err());
+    // The same import finishes it, in standby; its receipt again.
+    let (_, r, _) = standby(&homelab, &a, false);
+    match moving::import(&homelab, &a, &io_for(&a, false)).unwrap() {
+        ImportOutcome::Standby { receipt, again, .. } => assert!(again && receipt == r),
+        other => panic!("{other:?}"),
+    }
+    let _lost = confirm(&ma, &r);
+    // The Mac retires before the target went live.
     moving::retire(&mac, &ma.move_id, &node()).unwrap();
-    assert!(moving::hand_over_token(&mac, &ma.move_id).is_err());
-    // The same import, with no hand-over at all, finishes.
-    let again = ImportOptions { move_id: Some(ma.move_id.clone()), ..io(false, false) };
-    moving::import(&homelab, &a, &again).unwrap();
+    // The code was lost: the same receipt prints it again on the retired Mac.
+    let code = moving::hand_over_confirm(&mac, &ma.move_id, &r.text()).unwrap();
+    assert!(code.again);
+    go_live(&homelab, &ma.move_id, &code.code).unwrap();
     assert!(moving::live(&homelab).unwrap());
     assert!(homelab.join(moving::AUTH_DIR).join("creds.json").exists());
-    // A different bundle claiming the same move does not resume that way.
+    // Retire is refused until a code was signed: a confirm stopped between
+    // its record and its signature is finished by running it again.
     let mac2 = source(&t.path().join("m2"));
+    let h2 = target(&t.path().join("h2"));
     let b = t.path().join("b");
     let mb = export(&mac2, &b);
-    let h2 = target(&t.path().join("h2"));
-    let opts = ImportOptions { hook: Some(stop_after_fence), ..io_for(&b, false) };
-    assert!(moving::import(&h2, &b, &opts).is_err());
-    std::fs::write(b.join("manifest.json"), std::fs::read_to_string(b.join("manifest.json")).unwrap().replace("\"homelab\"", "\"homelab2\"")).unwrap();
-    let e = format!("{:#}", moving::import(&h2, &b, &ImportOptions { move_id: Some(mb.move_id.clone()), ..io(false, false) }).unwrap_err());
-    assert!(e.contains("hand-over"), "a changed manifest needs the hand-over again: {e}");
+    let (_, rb, _) = standby(&h2, &b, false);
+    moving::fail_at_for_tests(Some("sig_before_publish"));
+    assert!(moving::hand_over_confirm(&mac2, &mb.move_id, &rb.text()).is_err());
+    moving::fail_at_for_tests(None);
+    assert_eq!(moving::decision(&mac2, &mb.move_id).unwrap().unwrap().decision, "handed");
+    let e = format!("{:#}", moving::retire(&mac2, &mb.move_id, &node()).unwrap_err());
+    assert!(e.contains("no go-live code was signed"), "{e}");
+    let code = confirm(&mb, &rb);
+    moving::retire(&mac2, &mb.move_id, &node()).unwrap();
+    go_live(&h2, &mb.move_id, &code).unwrap();
+}
+
+/// Review r4 L2: a `hand-over confirm` (or `reopen`) killed while it writes
+/// its decision leaves no partial `decision.json`: the next run decides.
+#[test]
+fn r4_l2_an_interrupted_decision_leaves_no_empty_file() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    let (_, r, _) = standby(&homelab, &a, false);
+    let file = mac.join(moving::MOVED_OUT).join(&ma.move_id).join(moving::DECISION_FILE);
+    moving::fail_at_for_tests(Some("decision_before_publish"));
+    assert!(moving::hand_over_confirm(&mac, &ma.move_id, &r.text()).is_err());
+    assert!(moving::reopen(&mac, &ma.move_id, "homelab", false).is_err());
+    moving::fail_at_for_tests(None);
+    assert!(!file.exists(), "no decision file, empty or partial");
+    assert!(moving::decision(&mac, &ma.move_id).unwrap().is_none());
+    let leftovers: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // Both commands still work afterwards.
+    assert!(moving::status(&mac).unwrap().contains("not handed over"));
+    let code = confirm(&ma, &r);
+    assert!(!std::fs::read_to_string(&file).unwrap().trim().is_empty());
+    go_live(&homelab, &ma.move_id, &code).unwrap();
+}
+
+/// Review r4 L3: the per-machine databases never move: the backup's and
+/// vault sync's watermarks (`machine_state.db`) and the session index stay
+/// on each machine, and the Mac keeps its own through the retire.
+#[test]
+fn r4_l3_per_machine_databases_stay_on_their_machine() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    for (root, tag) in [(&mac, "mac"), (&homelab, "homelab")] {
+        for db in ["machine_state.db", "session_index.db"] {
+            let c = Connection::open(root.join("memory").join(db)).unwrap();
+            c.execute_batch(&format!("CREATE TABLE who (name TEXT); INSERT INTO who VALUES ('{tag}');")).unwrap();
+        }
+    }
+    let a = t.path().join("a");
+    let m = export(&mac, &a);
+    assert!(!m.entries.iter().any(|e| e.path.contains("machine_state") || e.path.contains("session_index")), "{:?}", m.entries);
+    let (_, aside) = import(&homelab, &a, false);
+    assert!(aside.is_none(), "the homelab's own per-machine databases are not state to set aside");
+    moving::retire(&mac, &m.move_id, &node()).unwrap();
+    for (root, tag) in [(&mac, "mac"), (&homelab, "homelab")] {
+        for db in ["machine_state.db", "session_index.db"] {
+            let c = Connection::open(root.join("memory").join(db)).unwrap();
+            let who: String = c.query_row("SELECT name FROM who", [], |r| r.get(0)).unwrap();
+            assert_eq!(who, tag, "{db} on {tag}");
+        }
+    }
+    let root = std::fs::canonicalize(&mac).unwrap();
+    for db in ["machine_state.db", "session_index.db"] {
+        assert!(nucleus_core::restore_gate::admit_db(&root.join("memory").join(db)).is_ok(), "{db} opens on the node");
+    }
+    nucleus_core::restore_gate::release_shared(&root);
+    // The machine id is per machine too.
+    assert_ne!(moving::machine_id(&mac).unwrap(), moving::machine_id(&homelab).unwrap());
+}
+
+/// Review r4: a state changed while the import waits in standby does not go
+/// live with the code signed for the receipt.
+#[test]
+fn r4_a_changed_standby_state_does_not_go_live() {
+    key();
+    let t = tempfile::tempdir().unwrap();
+    let mac = source(t.path());
+    let homelab = target(t.path());
+    let a = t.path().join("a");
+    let ma = export(&mac, &a);
+    let (_, r, _) = standby(&homelab, &a, false);
+    let code = confirm(&ma, &r);
+    std::fs::write(homelab.join("memory/diaries/whatsapp/2026-11-11.md"), "changed").unwrap();
+    let e = format!("{:#}", go_live(&homelab, &ma.move_id, &code).unwrap_err());
+    assert!(e.contains("changed since its import"), "{e}");
+    assert!(!moving::live(&homelab).unwrap());
+    std::fs::write(homelab.join("memory/diaries/whatsapp/2026-11-11.md"), "a diary").unwrap();
+    go_live(&homelab, &ma.move_id, &code).unwrap();
 }
 
 /// Review L-2 (scenario T4): an export interrupted after its fence and
@@ -1242,7 +1378,8 @@ fn r3_a_login_left_in_the_workspace_is_never_handed_over() {
     // With the gate open again (as after an abort that did not move it):
     // the hand-over refuses while the login is in the workspace.
     nucleus_core::restore_gate::open(&root, &txn).unwrap();
-    let e = format!("{:#}", moving::hand_over_token(&mac, &ma.move_id).unwrap_err());
+    let (_, r, _) = standby(&homelab, &a, false);
+    let e = format!("{:#}", moving::hand_over_confirm(&mac, &ma.move_id, &r.text()).unwrap_err());
     assert!(e.contains("is not empty"), "{e}");
     let old = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
     nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { txn: txn.clone(), since: old, reason: "killed".into() }).unwrap();
@@ -1250,7 +1387,7 @@ fn r3_a_login_left_in_the_workspace_is_never_handed_over() {
     assert!(changes.iter().any(|c| c.contains("whatsapp-auth")), "{changes:?}");
     moving::abort(&mac, &txn, false, Duration::from_secs(1)).unwrap();
     assert!(!root.join(moving::AUTH_DIR).exists() && aside.join("creds.json").exists());
-    import(&homelab, &a, false);
+    go_live(&homelab, &ma.move_id, &confirm(&ma, &r)).unwrap();
     // A login that shows up in the workspace afterwards goes with retire.
     std::fs::create_dir_all(root.join(moving::AUTH_DIR)).unwrap();
     std::fs::write(root.join(moving::AUTH_DIR).join("creds.json"), "stale").unwrap();
@@ -1398,4 +1535,38 @@ fn database_names(repo: &Path) -> std::collections::BTreeSet<String> {
         }
     }
     out
+}
+
+/// Review r4 M3: the retired node's command allow list is generated from
+/// `tools/jobs.toml` (`core/src/restore_gate_node_jobs.rs`), so every job of
+/// the node role runs there, and the generated file matches the manifest.
+#[test]
+fn r4_m3_every_node_job_runs_on_a_retired_node() {
+    use nucleus_core::restore_gate;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let m = deploy::units::Manifest::load(&repo).unwrap();
+    let node_jobs: Vec<&deploy::units::Job> = m.job.iter().filter(|j| j.roles.iter().any(|r| r == "node")).collect();
+    for want in ["backup", "generations-supervisor", "vault-sync", "node"] {
+        assert!(node_jobs.iter().any(|j| j.name == want), "{want} is a node job");
+    }
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("ws");
+    std::fs::create_dir_all(root.join("memory")).unwrap();
+    restore_gate::set_elsewhere(&root, &restore_gate::Elsewhere { move_id: "m1".into(), peer: "homelab".into(), since: "now".into() }).unwrap();
+    for j in &node_jobs {
+        let c = j.gate_command().unwrap_or_else(|| panic!("{}: no gate command", j.name));
+        assert!(restore_gate::check(&c, &[root.clone()]).is_ok(), "node job {} (`{c}`) is refused on a retired node", j.name);
+    }
+    let want: Vec<String> = m.node_job_commands();
+    assert_eq!(restore_gate::NODE_JOB_COMMANDS.iter().map(|s| s.to_string()).collect::<Vec<_>>(), want, "regenerate: nucleus deploy units write");
+    let drift = deploy::units::check(&repo, &m).unwrap();
+    assert!(!drift.iter().any(|d| d.to_string().contains(deploy::units::NODE_JOBS_RS)), "{drift:?}");
+    // A control-only job is not on the list.
+    for j in m.job.iter().filter(|j| !j.roles.iter().any(|r| r == "node")) {
+        if let Some(c) = j.gate_command() {
+            if !restore_gate::NODE_TOOL_COMMANDS.contains(&c.as_str()) && !restore_gate::EXEMPT.contains(&c.as_str()) {
+                assert!(restore_gate::check(&c, &[root.clone()]).is_err(), "control job {} (`{c}`) runs on a retired node", j.name);
+            }
+        }
+    }
 }

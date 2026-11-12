@@ -244,7 +244,8 @@ snapshot_host = "nucleus"
 retry_minutes = 60                   # after a failed scheduled run
 ssh_connect_timeout_secs = 20
 restic_bin = "restic"
-notify = true                        # WhatsApp DM alert on a scheduled failure
+notify = true                        # alert on a scheduled failure
+alert_channels = ["whatsapp-dm"]     # and/or "ntfy"; a retired node (ADR-047) sends whatsapp-dm through ntfy
 # Off-site copy (ADR-039 amendment). The upload itself is configured on the
 # homelab in a root-owned file (tools/systemd/backup-offsite.toml.example);
 # here only where its status file is read from. "ssh:/path" reads it on the

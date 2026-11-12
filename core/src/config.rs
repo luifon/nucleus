@@ -1105,10 +1105,16 @@ pub struct BackupConfig {
     /// The restic executable (looked up in `PATH` when not absolute).
     #[serde(default = "default_backup_restic_bin")]
     pub restic_bin: String,
-    /// Enqueue a WhatsApp alert to the operator's DM when a scheduled run
-    /// fails.
+    /// Alert the operator when a scheduled run fails (and once when it
+    /// works again), on `alert_channels`.
     #[serde(default = "default_true_bool")]
     pub notify: bool,
+    /// Where the backup's alerts go: `whatsapp-dm` and/or `ntfy` (ADR-037).
+    /// Default `["whatsapp-dm"]`. On a machine the control plane moved away
+    /// from (an ADR-047 node) the WhatsApp queue is not reachable, and
+    /// `whatsapp-dm` is sent through `ntfy` (review r4 M3).
+    #[serde(default = "default_alert_channels")]
+    pub alert_channels: Vec<String>,
     /// Where the off-site job's status file is (ADR-039 amendment): an
     /// absolute path on this machine, or `ssh:/absolute/path` on the
     /// homelab (the host of `NUCLEUS_BACKUP_REPOSITORY`). Unset: no
@@ -1153,6 +1159,7 @@ impl Default for BackupConfig {
             ssh_connect_timeout_secs: default_backup_ssh_timeout(),
             restic_bin: default_backup_restic_bin(),
             notify: true,
+            alert_channels: default_alert_channels(),
             offsite_status: None,
             offsite_overdue_hours: default_offsite_overdue_hours(),
             password_file: None,

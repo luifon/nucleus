@@ -25,6 +25,8 @@ const MAC_PATH: &str = "__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bi
 const LINUX_PATH: &str = "__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin";
 
 pub const ROLES: &[&str] = &["control", "node"];
+/// The generated node allow list of the restore gate (review r4 M3).
+pub const NODE_JOBS_RS: &str = "core/src/restore_gate_node_jobs.rs";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +81,12 @@ pub struct Job {
     /// (review L11: the bots' daily recycle).
     #[serde(default = "yes")]
     pub persistent: bool,
+    /// The `nucleus` command the job runs, as the restore gate names it
+    /// (`restore_gate::check`). Default: the word after `{bin}` in
+    /// `command`. Needed for a node job that starts the binary another way
+    /// (review r4 M3: the node allow list is generated from these).
+    #[serde(default)]
+    pub gate: Option<String>,
 }
 
 fn yes() -> bool {
@@ -113,6 +121,20 @@ impl Job {
     /// itself when it already starts with `nucleus-`.
     pub fn unit(&self) -> String {
         if self.name.starts_with("nucleus-") { self.name.clone() } else { format!("nucleus-{}", self.name) }
+    }
+
+    /// The command the restore gate sees when this job runs: `gate`, or
+    /// the word after `{bin}` (or after another path to a `nucleus` binary).
+    pub fn gate_command(&self) -> Option<String> {
+        if let Some(g) = &self.gate {
+            return Some(g.clone());
+        }
+        match self.command.as_deref() {
+            // `{bin}`, or another copy of the binary (the node daemon's
+            // root-owned one).
+            Some([bin, cmd, ..]) if bin == "{bin}" || Path::new(bin).file_name().is_some_and(|n| n == "nucleus") => Some(cmd.clone()),
+            _ => None,
+        }
     }
 
     fn workdir(&self) -> String {
@@ -211,6 +233,14 @@ impl Manifest {
                 }
             }
             j.schedule()?;
+            if let Some(g) = &j.gate {
+                if g.is_empty() || !g.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                    bail!("job {}: gate is a command name (lower-case letters and `-`)", j.name);
+                }
+            }
+            if j.roles.iter().any(|r| r == "node") && j.gate_command().is_none() {
+                bail!("job {}: a node job names the nucleus command it runs (`gate = \"<command>\"`), for the retired node's allow list", j.name);
+            }
             for l in j.header_lines() {
                 if l.contains("--") {
                     bail!("job {}: notes and description may not contain `--` (an XML comment)", j.name);
@@ -224,9 +254,27 @@ impl Manifest {
         self.job.iter().find(|j| j.name == name)
     }
 
+    /// The restore-gate commands of the node role's jobs, sorted.
+    pub fn node_job_commands(&self) -> Vec<String> {
+        let set: std::collections::BTreeSet<String> =
+            self.job.iter().filter(|j| j.roles.iter().any(|r| r == "node")).filter_map(Job::gate_command).collect();
+        set.into_iter().collect()
+    }
+
+    /// `core/src/restore_gate_node_jobs.rs`: the node allow list's jobs part
+    /// (review r4 M3), so a node job of `tools/jobs.toml` always runs on a
+    /// retired machine.
+    pub fn node_jobs_rs(&self) -> String {
+        let list = self.node_job_commands().iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+        format!(
+            "// {GENERATED}\n\n/// The restore-gate command of every job whose roles include `node` in\n/// `tools/jobs.toml`: each runs on a retired machine (ADR-047 review r4 M3).\npub const NODE_JOB_COMMANDS: &[&str] = &[{list}];\n"
+        )
+    }
+
     /// Every generated template: path relative to the workspace root → text.
     pub fn render_all(&self) -> Result<BTreeMap<PathBuf, String>> {
         let mut out = BTreeMap::new();
+        out.insert(PathBuf::from(NODE_JOBS_RS), self.node_jobs_rs());
         for j in &self.job {
             if j.launchd {
                 out.insert(PathBuf::from(format!("tools/launchd/{}.plist.example", j.name)), plist(j)?);
@@ -536,6 +584,7 @@ log = "tick.log"
 name = "bot"
 description = "A bot"
 roles = ["control", "node"]
+gate = "bot"
 shell = "cd {root}/x && exec npm start"
 claude = true
 keep_alive = true
@@ -547,6 +596,7 @@ log = "bot.log"
 name = "daily"
 description = "Daily"
 roles = ["node"]
+gate = "daily"
 command = ["/bin/sh", "-c", "a=\"$HOME\"; echo 100%"]
 calendar = [{ hour = 4, minute = 30 }, { minute = 15 }]
 log = "daily.log"
@@ -602,6 +652,11 @@ log = "daily.log"
         assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60\nnotes = \"a -- b\""), "XML comment");
         assert!(bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60\nbogus = 1"), "unknown key");
         assert!(!bad("roles = [\"control\"]\ncommand = [\"a\"]\ninterval = 60"));
+        // Review r4 M3: a node job names its gate command.
+        assert!(bad("roles = [\"node\"]\nshell = \"a\"\ninterval = 60"), "a node job without a gate");
+        assert!(bad("roles = [\"node\"]\ncommand = [\"{bin}\", \"x\"]\ninterval = 60\ngate = \"Bad Name\""), "a bad gate");
+        assert!(!bad("roles = [\"node\"]\nshell = \"a\"\ninterval = 60\ngate = \"a\""));
+        assert!(!bad("roles = [\"node\"]\ncommand = [\"/opt/x/nucleus\", \"node\"]\ninterval = 60"));
     }
 
     #[test]

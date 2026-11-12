@@ -97,31 +97,43 @@ enum MoveCmd {
         /// Move this machine's own databases and login state aside instead of refusing.
         #[arg(long)]
         set_aside_existing: bool,
-        /// Enable and start the control plane's jobs after the import.
-        #[arg(long)]
-        start: bool,
         /// The bundle's move id, as the dry run prints it (confirms the bundle).
-        /// The import then asks, on this terminal, for the source's hand-over
-        /// token and, once every check passed, for its confirmation.
+        /// The import installs the state in standby and prints a receipt for
+        /// the source's `hand-over confirm`.
         #[arg(long)]
         move_id: Option<String>,
     },
-    /// On the source, in a terminal, step 1: show the move's hand-over token
-    /// for the target's import, after you typed the code shown. Records
-    /// nothing. Refused after a reopen.
+    /// On the source: sign the go-live code for one target's receipt.
     HandOver {
-        #[arg(long)]
-        move_id: String,
+        #[command(subcommand)]
+        cmd: HandOverCmd,
     },
-    /// On the source, in a terminal, step 2: the target's import passed its
-    /// checks and shows a proof. Records the hand-over (from then on `reopen`
-    /// is refused; the rollback is the reverse move) and prints the
-    /// confirmation the import asks for.
-    Confirm {
+    /// Without --move-id: whether this machine holds the control plane, as
+    /// every script reads it: exit 0 and `live`, exit 3 and `standby`
+    /// (fenced, retired, in standby, or no import yet), anything else is
+    /// unknown (the scripts change nothing). With --move-id (the target of a
+    /// move, in a terminal): go live with the source's go-live code.
+    Live {
+        /// The move imported here in standby.
+        #[arg(long)]
+        move_id: Option<String>,
+        /// The go-live code `hand-over confirm` printed on the source (asked
+        /// on the terminal when not given).
+        #[arg(long)]
+        code: Option<String>,
+        /// Enable and start the control plane's jobs once live.
+        #[arg(long)]
+        start: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Clear an import in standby that never goes live here (the source
+    /// reopened, or confirmed another target).
+    Discard {
         #[arg(long)]
         move_id: String,
         #[arg(long)]
-        proof: String,
+        dry_run: bool,
     },
     /// Clear the gate of a move whose export or import was killed half-way.
     Abort {
@@ -158,10 +170,21 @@ enum MoveCmd {
     },
     /// Whether this machine is fenced, and the moves it took part in.
     Status,
-    /// Whether this machine holds the control plane, as every script reads
-    /// it: exit 0 and `live`, exit 3 and `standby` (fenced, retired, or no
-    /// import yet), anything else is unknown (the scripts change nothing).
-    Live,
+}
+
+#[derive(Subcommand)]
+enum HandOverCmd {
+    /// In a terminal on the source, once the target's import printed its
+    /// receipt: record the hand-over to that one target (from then on
+    /// `reopen` is refused; the rollback is the reverse move), sign the
+    /// go-live code and print it. The same receipt prints the same code again.
+    Confirm {
+        #[arg(long)]
+        move_id: String,
+        /// The receipt the import printed (asked on the terminal when not given).
+        #[arg(long)]
+        receipt: Option<String>,
+    },
 }
 
 fn workspace_root(given: Option<PathBuf>) -> PathBuf {
@@ -191,7 +214,9 @@ fn authorize(origin: &Origin, strict: bool, cmd: &Cmd) -> Result<()> {
             | Cmd::Move {
                 cmd: MoveCmd::Plan
                     | MoveCmd::Status
-                    | MoveCmd::Live
+                    | MoveCmd::Live { move_id: None, .. }
+                    | MoveCmd::Live { dry_run: true, .. }
+                    | MoveCmd::Discard { dry_run: true, .. }
                     | MoveCmd::Export { dry_run: true, .. }
                     | MoveCmd::Import { dry_run: true, .. }
                     | MoveCmd::Reopen { dry_run: true, .. }
@@ -200,12 +225,14 @@ fn authorize(origin: &Origin, strict: bool, cmd: &Cmd) -> Result<()> {
                     | MoveCmd::Init { dry_run: true, .. }
             }
     );
-    // Review L-1: the token and the hand-over decision are the operator's,
-    // typed in a terminal. A detached process (setsid, ssh without a
+    // The hand-over decision is the operator's, typed in a terminal (it
+    // fences the source for good). A detached process (setsid, ssh without a
     // terminal) is refused, and so is a process on a terminal where a
     // `claude` process runs (a session's command that forked away from it
     // keeps that terminal). The CLI then asks for a code shown on /dev/tty.
-    if matches!(cmd, Cmd::Move { cmd: MoveCmd::HandOver { .. } | MoveCmd::Confirm { .. } }) {
+    // Nothing it handles is secret (review r4 M1): the go-live code makes
+    // only the one target of the receipt live.
+    if matches!(cmd, Cmd::Move { cmd: MoveCmd::HandOver { .. } }) {
         return match origin {
             Origin::Unknown(r) => bail!("nucleus deploy cannot identify its caller: {r}"),
             Origin::Terminal if strict => Ok(()),
@@ -305,34 +332,6 @@ fn require_typed_code(tty: &mut Tty, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// The import's side of the hand-over, asked on its terminal.
-struct TtyHandOver;
-
-impl moving::HandOver for TtyHandOver {
-    fn token(&self, m: &moving::BundleManifest) -> Result<String> {
-        let mut t = Tty::open()?;
-        t.say(&format!(
-            "The import needs the hand-over of move {id}. In a terminal on {host} (its own terminal, or ssh -t), run:\n  {step}\n\
-             type the code it shows there; it then shows the token. Enter that token here (it is not echoed).\n",
-            id = m.move_id,
-            host = m.source_host,
-            step = moving::hand_over_step(m)
-        ))?;
-        t.ask("hand-over token: ", false)
-    }
-
-    fn confirm(&self, m: &moving::BundleManifest, proof: &str) -> Result<String> {
-        let mut t = Tty::open()?;
-        t.say(&format!(
-            "Every check passed here. In the terminal on {host}, run:\n  {step}\n\
-             It records the hand-over there (from then on only the reverse move undoes the move). Enter the confirmation it prints.\n",
-            host = m.source_host,
-            step = moving::confirm_step(m, proof)
-        ))?;
-        t.ask("confirmation: ", true)
-    }
-}
-
 const WRITER_TIMEOUT: Duration = Duration::from_secs(30);
 /// `deploy move live`: exit status for standby, and for a state that cannot
 /// be decided (any other status, a missing binary included, is unknown too).
@@ -404,7 +403,46 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             print!("{}", moving::status(root)?);
             Ok(())
         }
-        MoveCmd::Live => match moving::live_state(root) {
+        MoveCmd::Live { move_id: Some(id), code, start, dry_run } => {
+            if dry_run {
+                println!("live of move {id} would:");
+                for c in moving::go_live_changes(&std::fs::canonicalize(root)?, &id) {
+                    println!("  - {c}");
+                }
+                println!("dry run: nothing changed");
+                return Ok(());
+            }
+            let code = match code {
+                Some(c) => c,
+                None => Tty::open()?.ask(&format!("go-live code of move {id} (from `hand-over confirm` on the source): "), true)?,
+            };
+            let out = moving::go_live(root, &id, &code, WRITER_TIMEOUT)?;
+            println!("move {id} is live here; authorization epoch {}", out.epoch);
+            for n in out.notes {
+                println!("note: {n}");
+            }
+            if start {
+                let m = units::Manifest::load(root)?;
+                let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
+                services::for_this_machine(&m).start(&jobs)?;
+                println!("enabled and started: {}", jobs.join(", "));
+            } else {
+                println!("next: enable and start the control plane's jobs (this command's --start, or the install script, which enables them now that this machine is live)");
+            }
+            Ok(())
+        }
+        MoveCmd::Discard { move_id, dry_run } => {
+            let changes = moving::discard(root, &move_id, dry_run, WRITER_TIMEOUT)?;
+            println!("{} the import of move {move_id}:", if dry_run { "discard would clear" } else { "discarded" });
+            for c in changes {
+                println!("  - {c}");
+            }
+            if dry_run {
+                println!("dry run: nothing changed");
+            }
+            Ok(())
+        }
+        MoveCmd::Live { move_id: None, .. } => match moving::live_state(root) {
             moving::LiveState::Live(w) => {
                 println!("live: {w}");
                 Ok(())
@@ -438,21 +476,25 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             println!("recorded {}: this machine holds the control plane (`nucleus deploy move live` says live)", p.display());
             Ok(())
         }
-        MoveCmd::HandOver { move_id } => {
-            // The checks first: a refused hand-over asks for nothing.
-            let token = moving::hand_over_token(root, &move_id)?;
+        MoveCmd::HandOver { cmd: HandOverCmd::Confirm { move_id, receipt } } => {
             let mut tty = Tty::open()?;
-            require_typed_code(&mut tty, &format!("hand-over of move {move_id}"))?;
-            tty.say(&format!(
-                "hand-over token of move {move_id} (enter it in the import on the target; it records nothing here, \
-                 and after a reopen here it is worth nothing):\n{token}\n"
-            ))?;
-            Ok(())
-        }
-        MoveCmd::Confirm { move_id, proof } => {
-            let ack = moving::confirm_hand_over(root, &move_id, &proof)?;
-            println!("confirmation: {ack}");
-            println!("move {move_id} is handed over: `reopen` is refused here from now on; the rollback is the reverse move");
+            let receipt = match receipt {
+                Some(r) => r,
+                None => tty.ask(&format!("receipt of the import of move {move_id} (paste or type it as the target printed it): "), true)?,
+            };
+            let r = moving::Receipt::parse(&receipt)?;
+            // The decision is final: typed by the operator, on this terminal.
+            require_typed_code(
+                &mut tty,
+                &format!("hand over move {move_id} to machine {} (from then on only the reverse move undoes it)", r.target_id),
+            )?;
+            let g = moving::hand_over_confirm(root, &move_id, &receipt)?;
+            println!("go-live code of move {move_id} for machine {}{}:", g.target_id, if g.again { " (signed before)" } else { "" });
+            println!("{}", g.code);
+            println!(
+                "move {move_id} is handed over: `reopen` is refused here from now on and no other target is confirmed; the rollback is the reverse move.\n\
+                 on the target: ./target/release/nucleus deploy move live --move-id {move_id} --start (enter the code above)"
+            );
             Ok(())
         }
         MoveCmd::Abort { txn, dry_run } => {
@@ -501,12 +543,11 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                         "exported move {id} (sequence {seq}, {n} entries) for {target} to {b}\n\
                          this machine is fenced ({fence}): Nucleus commands refuse to run here, and the WhatsApp login state is in {out}/{id}/whatsapp-auth\n\
                          next: copy the bundle to {target} (e.g. rsync -a over the tailnet), then there:\n  \
-                         ./target/release/nucleus deploy move import --from <bundle> --dry-run\n  {cmd} --start\n\
-                         the import asks for this machine's hand-over, typed in a terminal here: `{step}` shows the token, and once the import's \
-                         checks passed `… confirm --move-id {id} --proof <proof>` records the hand-over\n\
+                         ./target/release/nucleus deploy move import --from <bundle> --dry-run\n  {cmd}\n\
+                         the import installs the state in standby and prints a receipt; in a terminal here, \
+                         `./target/release/nucleus deploy move hand-over confirm --move-id {id}` takes it and prints the go-live code for that target\n\
                          rollback before the confirm: ./target/release/nucleus deploy move reopen --move-id {id} --target-checked {target} --start",
                         cmd = moving::import_command(&manifest, Path::new("<bundle>")),
-                        step = moving::hand_over_step(&manifest),
                         id = manifest.move_id,
                         seq = manifest.seq,
                         n = manifest.entries.len(),
@@ -519,9 +560,8 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             }
             Ok(())
         }
-        MoveCmd::Import { from, dry_run, set_aside_existing, start, move_id } => {
-            let hand_over: Option<Box<dyn moving::HandOver>> = if dry_run { None } else { Some(Box::new(TtyHandOver)) };
-            let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT, move_id, hand_over, hook: None };
+        MoveCmd::Import { from, dry_run, set_aside_existing, move_id } => {
+            let opts = moving::ImportOptions { dry_run, set_aside_existing, writer_timeout: WRITER_TIMEOUT, move_id, hook: None };
             match moving::import(root, &from, &opts)? {
                 moving::ImportOutcome::DryRun { manifest, existing, refusals, changes } => {
                     println!(
@@ -543,10 +583,8 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                     }
                     if refusals.is_empty() {
                         println!(
-                            "the import can run: {} [--start]\n  it asks for the hand-over token (`{}` in a terminal on {}) and, once its checks passed, for the confirmation",
-                            moving::import_command(&manifest, &from),
-                            moving::hand_over_step(&manifest),
-                            manifest.source_host
+                            "the import can run: {}\n  it installs in standby and prints a receipt; the source signs the go-live code for it",
+                            moving::import_command(&manifest, &from)
                         );
                     } else {
                         println!("refused:");
@@ -556,22 +594,25 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                     }
                     println!("dry run: nothing changed");
                 }
-                moving::ImportOutcome::Done { manifest, set_aside, epoch, notes } => {
-                    println!("imported move {} ({} entries); authorization epoch {epoch}", manifest.move_id, manifest.entries.len());
+                moving::ImportOutcome::Standby { manifest, receipt, set_aside, notes, again } => {
+                    if again {
+                        println!("move {} is already imported here in standby; its receipt again:", manifest.move_id);
+                    } else {
+                        println!("imported move {} ({} entries) in standby: this machine stays fenced until it goes live", manifest.move_id, manifest.entries.len());
+                    }
                     if let Some(a) = set_aside {
                         println!("this machine's earlier state is in {}", a.display());
                     }
                     for n in notes {
                         println!("note: {n}");
                     }
-                    if start {
-                        let m = units::Manifest::load(root)?;
-                        let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
-                        services::for_this_machine(&m).start(&jobs)?;
-                        println!("enabled and started: {}", jobs.join(", "));
-                    } else {
-                        println!("next: enable and start the control plane's jobs (this import's --start, or the install script, which enables them now that the import is recorded)");
-                    }
+                    println!("receipt: {}", receipt.text());
+                    println!(
+                        "next, in a terminal on {} (not one a Claude session runs in):\n  {}\nit prints the go-live code; then here:\n  {}",
+                        manifest.source_host,
+                        moving::confirm_step(&manifest, &receipt),
+                        moving::live_step(&manifest.move_id)
+                    );
                 }
             }
             Ok(())
@@ -604,7 +645,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             let to = moving::retire(root, &move_id, &checks)?;
             println!(
                 "move {move_id} retired here: the stale state is in {}, the stale login copy is deleted, the fence is lifted; this machine runs as a node now. \
-                 A rollback is the reverse move, imported here with --set-aside-existing",
+                 `hand-over confirm` with the target's receipt still prints its go-live code. A rollback is the reverse move, imported here with --set-aside-existing",
                 to.display()
             );
             Ok(())
@@ -619,7 +660,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
                 println!("dry run: nothing changed");
                 return Ok(());
             }
-            println!("move {move_id} undone here: the WhatsApp login state is back, the hand-over token is destroyed (the bundle can never be imported) and the fence is lifted; delete the bundle");
+            println!("move {move_id} undone here: the WhatsApp login state is back, the move's private key is destroyed (no target of this move ever goes live) and the fence is lifted; delete the bundle, and `deploy move discard --move-id {move_id}` on a target that imported it");
             if start {
                 let m = units::Manifest::load(root)?;
                 let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
@@ -671,11 +712,19 @@ mod tests {
         assert!(authorize(&nucleus, false, &cmd(&["move", "reopen", "--move-id", "a", "--target-checked", "h"])).is_err());
         assert!(authorize(&nucleus, false, &cmd(&["move", "retire", "--move-id", "a"])).is_err());
         assert!(authorize(&Origin::Terminal, false, &cmd(&["move", "import", "--from", "/x"])).is_ok());
+        // Review r4 M1: the query stays open to everyone; going live and a
+        // discard are the operator's terminal.
+        assert!(authorize(&nucleus, false, &cmd(&["move", "live", "--dry-run", "--move-id", "a"])).is_ok());
+        assert!(authorize(&op, false, &cmd(&["move", "live", "--move-id", "a", "--code", "c"])).is_err());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "live", "--move-id", "a"])).is_err());
+        assert!(authorize(&Origin::Terminal, false, &cmd(&["move", "live", "--move-id", "a"])).is_ok());
+        assert!(authorize(&op, false, &cmd(&["move", "discard", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "discard", "--move-id", "a", "--dry-run"])).is_ok());
         assert!(authorize(&Origin::Detached, false, &cmd(&["move", "export", "--to", "/x"])).is_err());
         assert!(authorize(&Origin::Unknown("x".into()), false, &cmd(&["units", "check"])).is_err());
         // Review L-1: the hand-over and its confirm only in a terminal with
         // no claude process on it; never detached (setsid, ssh without -t).
-        for step in [&["move", "hand-over", "--move-id", "a"][..], &["move", "confirm", "--move-id", "a", "--proof", "p"][..]] {
+        for step in [&["move", "hand-over", "confirm", "--move-id", "a"][..], &["move", "hand-over", "confirm", "--move-id", "a", "--receipt", "r"][..]] {
             assert!(authorize(&Origin::Detached, false, &cmd(step)).is_err(), "{step:?}");
             assert!(authorize(&Origin::Detached, true, &cmd(step)).is_err(), "{step:?}");
             assert!(authorize(&Origin::Terminal, true, &cmd(step)).is_ok(), "{step:?}");
@@ -686,9 +735,12 @@ mod tests {
         assert!(authorize(&op, false, &cmd(&["move", "init", "--first-control-plane"])).is_err());
         assert!(authorize(&Origin::Terminal, false, &cmd(&["move", "init", "--first-control-plane"])).is_ok());
         assert!(authorize(&nucleus, false, &cmd(&["move", "init", "--dry-run"])).is_ok());
-        assert!(authorize(&op, false, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
-        assert!(authorize(&nucleus, false, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
-        assert!(authorize(&Origin::Unknown("x".into()), false, &cmd(&["move", "hand-over", "--move-id", "a"])).is_err());
+        assert!(authorize(&op, false, &cmd(&["move", "hand-over", "confirm", "--move-id", "a"])).is_err());
+        assert!(authorize(&nucleus, false, &cmd(&["move", "hand-over", "confirm", "--move-id", "a"])).is_err());
+        assert!(authorize(&Origin::Unknown("x".into()), false, &cmd(&["move", "hand-over", "confirm", "--move-id", "a"])).is_err());
+        // The old token path is gone.
+        assert!(Cli::try_parse_from(["deploy", "move", "confirm", "--move-id", "a", "--proof", "p"]).is_err());
+        assert!(Cli::try_parse_from(["deploy", "move", "hand-over", "--move-id", "a"]).is_err());
         assert!(authorize(&op, false, &cmd(&["move", "abort", "--txn", "move-out-a"])).is_err());
         assert!(authorize(&op, false, &cmd(&["move", "abort", "--txn", "move-out-a", "--dry-run"])).is_ok());
     }

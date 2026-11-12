@@ -22,5 +22,12 @@ input="$(cat)"
 # The nucleus binary reads its settings from the workspace; the session's
 # own directory travels in the hook input.
 cd "$NUCLEUS_WORKSPACE" 2>/dev/null || exit 0
+# ADR-047: on a machine the control plane moved away from (a retired node),
+# the engineers' knowledge lives with the control plane and `engineers` is
+# refused here. Say so once instead of printing nothing (review r4 L4).
+if [ -e "$NUCLEUS_WORKSPACE/memory/control-plane-elsewhere.json" ]; then
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Nucleus: this machine is a node; the control plane (and the repository engineers'"'"' knowledge, ADR-042) runs on another machine, so no engineer knowledge is loaded in this session."}}'
+  exit 0
+fi
 printf '%s' "$input" | "$NUCLEUS_BIN" engineers context --hook 2>/dev/null || true
 exit 0

@@ -315,9 +315,10 @@ async fn calls_on_the_files_approvals_depend_on_are_refused() {
         ("Bash", json!({"command": "sqlite3 memory/approvals.db \"UPDATE requests SET state='granted'\""})),
         ("Bash", json!({"command": "echo 'enabled = false' >> nucleus.toml"})),
         ("Bash", json!({"command": "cat ~/.config/nucleus/operator-totp"})),
-        // ADR-047 review L-1: a move's hand-over token.
-        ("Read", json!({"file_path": format!("{home}/.config/nucleus/moves/20261111T000000Z-abcd0123.token")})),
-        ("Bash", json!({"command": "cat ~/.config/nucleus/moves/20261111T000000Z-abcd0123.token"})),
+        // ADR-047 review r4 M1: a move's one-time private key.
+        ("Read", json!({"file_path": d.path().join("memory/moved-out/20261111T000000Z-abcd0123/hand-over.key").to_string_lossy()})),
+        ("Bash", json!({"command": "cat memory/moved-out/20261111T000000Z-abcd0123/hand-over.key"})),
+        ("Bash", json!({"command": "cp memory/moved-out/20261111T000000Z-abcd0123/hand-over.key /tmp/k"})),
         ("Bash", json!({"command": "printf x > memory/authorization-epoch"})),
         ("Bash", json!({"command": "echo '{}' | nucleus approvals hook"})),
         ("Bash", json!({"command": "tmux send-keys -t %3 'allow #4' Enter"})),

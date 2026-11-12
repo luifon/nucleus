@@ -8,6 +8,8 @@
 # 100.64.0.20 the homelab).
 #
 # .env on this machine:   NUCLEUS_MACHINE_ROLE=node
+#                         NUCLEUS_NTFY_URL, NUCLEUS_NTFY_TOPIC, NUCLEUS_NTFY_TOKEN
+#                           (the node's alerts: the WhatsApp queue is on the homelab)
 #                         NUCLEUS_BACKUP_REPOSITORY=sftp:<homelab>:/<backup disk>/<mac repository>
 #                         NUCLEUS_BACKUP_HDD_UUID=<the HDD's filesystem UUID>
 #                         NUCLEUS_SYNCTHING_API_KEY=<from tools/syncthing/setup.sh>
@@ -85,7 +87,12 @@ paths = [
 ]
 # The off-site status file is on the homelab.
 offsite_status = "ssh:/var/lib/nucleus-backup-offsite/status.json"
+# A node cannot reach the WhatsApp queue (it moved to the homelab): the
+# backup's alerts go to the phone through ntfy (NUCLEUS_NTFY_* in .env).
+alert_channels = ["ntfy"]
 
 [generations]
 service_check = ["tools/launchd/check.sh", "--since", "{since}"]
 restart_services = true
+# Update window alerts: through ntfy, as the backup's (see [backup]).
+alert_channels = ["ntfy"]

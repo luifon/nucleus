@@ -48,56 +48,64 @@
 //! `--set-aside-existing`, which moves them to `memory/moved-aside/<time>/`),
 //! any writer or open file, and an open update window; fences itself
 //! (`in`), installs the files through renames (mode 0600, the ACL of a
-//! replaced database kept), verifies them, starts a new authorization epoch
-//! (ADR-043 §4), records the import, lifts its fence and optionally enables
-//! and starts the control plane's jobs.
+//! replaced database kept) and verifies them. It stays fenced: the state is
+//! installed in **standby**, and the import prints a receipt.
 //!
 //! **Who holds the control plane.** Only a live control plane exports
-//! ([`live_state`]: its latest move record is an import, or an export it
-//! reopened), and an import never runs on a live control plane (review
-//! M-A). The machine that runs the control plane before any move says so
-//! once with `nucleus deploy move init --first-control-plane`, which writes
-//! the genesis record (`memory/moved-in/genesis.json`).
+//! ([`live_state`]: its latest move record is an import that went live, or an
+//! export it reopened), and an import never runs on a live control plane
+//! (review M-A). The machine that runs the control plane before any move
+//! says so once with `nucleus deploy move init --first-control-plane`, which
+//! writes the genesis record (`memory/moved-in/genesis.json`).
 //!
-//! **The hand-over (reviews N-H1, M-C, L-1).** A bundle alone cannot be
-//! imported. The export draws a random hand-over token, keeps it only on the
-//! source, outside the workspace (`~/.config/nucleus/moves/<id>.token`, which
-//! the ADR-040 hook refuses to sessions), and puts its SHA-256 in the
-//! manifest. Two steps, each typed by the operator in a terminal:
-//! 1. `hand-over` on the source shows a code on the terminal (`/dev/tty`),
-//!    and after the operator typed it back, the token. It records nothing.
-//! 2. The import on the target asks for the token, runs every check, and
-//!    only when all pass shows a proof (derived from the token). `confirm
-//!    --proof` on the source checks the proof, records the decision `handed`
-//!    and shows the confirmation the import asks for next. Only then does the
-//!    target fence itself and install.
+//! **The hand-over (review r4 M1, M2).** Nothing secret travels: the source
+//! signs which one target goes live.
+//! 1. `export` (the live source) makes a one-move Ed25519 key pair. The
+//!    private key stays on the source (`memory/moved-out/<id>/hand-over.key`,
+//!    0600, in the move's folder, which the ADR-040 hook refuses to sessions;
+//!    the bundle never carries it). The public key and the move id go into
+//!    the bundle's manifest.
+//! 2. `import` (the target) runs every check, installs the state in standby
+//!    and prints a receipt ([`Receipt`]): the move id, this machine's id
+//!    (`memory/machine-id`, recorded once, never moved), the SHA-256 of the
+//!    bundle's manifest and of the state it installed.
+//! 3. `hand-over confirm` (the source) takes the receipt, checks the move id
+//!    and the manifest hash against its export and that no target was
+//!    confirmed for this move before, records `handed` (with that target),
+//!    which fences it for good for this move, signs (move id, target id,
+//!    receipt hash), deletes the private key and prints the signature: the
+//!    go-live code. It signs at most once per move; the same receipt prints
+//!    the same code again.
+//! 4. `live --move-id` (the target) verifies the code with the public key of
+//!    the manifest it imported, for its own machine id and its own receipt
+//!    (the state it holds now), and only then goes live: a new authorization
+//!    epoch, the import record, the fence lifted.
 //!
-//! The source decides once, atomically (`decision.json`, created with
-//! `O_EXCL`): `confirm` records `handed`; `reopen` records `reopened` and
-//! deletes the token. So a refused import records nothing (the plain reopen
-//! stays possible), a reopened export's bundle can never be imported (even
-//! with a copied token: the confirm is refused), and once `handed` is
-//! recorded the source never runs the control plane again except through a
-//! reverse move. An import that stopped after its fence was set finishes
-//! when run again, without a new hand-over (review L-4).
+//! A second target, a copied bundle or a copied go-live code never goes
+//! live: the code names one target and one installed state, and the source
+//! signs once. A target in standby that will never go live (the source
+//! reopened) is cleared with `discard`.
 //!
-//! **Rollback.** Before `confirm`: `reopen` on the source (naming the target
-//! the export recorded) brings the login state back, destroys the hand-over
-//! token and lifts the fence. After it: the same move in reverse, `export` on
-//! the target and `import` on the source.
+//! The source decides once, atomically (`decision.json`, published with a
+//! hard link so it is never seen half-written, review r4 L2): `hand-over
+//! confirm` records `handed`; `reopen` records `reopened` and deletes the
+//! private key. So `reopen` is possible only while no confirm was recorded;
+//! after it the rollback is the reverse move.
 //!
 //! **retire** (source, once the target runs): the source stays a machine of
 //! its own (the Mac becomes a node), so its node jobs must be able to start.
-//! Refused unless the hand-over happened, this machine's role is `node`, no
-//! control job is installed or loaded here and no update window is open.
-//! `retire` moves every file the bundle carried (the stale databases and
-//! files, and a login state an interrupted export left in the workspace) to
-//! `memory/moved-out/<id>/state/`, deletes the stale copy of the
-//! login state and the token, writes the retired marker
+//! Refused unless the source signed the go-live code, this machine's role is
+//! `node`, no control job is installed or loaded here and no update window
+//! is open. `retire` moves every file the bundle carried (the stale
+//! databases and files, and a login state an interrupted export left in the
+//! workspace) to `memory/moved-out/<id>/state/`, deletes the stale copy of
+//! the login state, writes the retired marker
 //! (`memory/control-plane-elsewhere.json`: the control-plane commands and
 //! databases are refused here from now on, review N-M4) and lifts the fence.
-//! A rollback after it is the reverse move with `--set-aside-existing`; its
-//! import removes the marker.
+//! The go-live code stays printable (`hand-over confirm` with the same
+//! receipt), so a retire before the target went live strands nothing (review
+//! r4 L1). A rollback after it is the reverse move with
+//! `--set-aside-existing`; its go-live removes the marker.
 
 use crate::holders;
 use anyhow::{Context, Result, bail};
@@ -112,20 +120,26 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// 2: the manifest carries the move's sequence number, its parent move and
-/// the target the operator named (review H2, M2). 3: and the SHA-256 of the
-/// hand-over token, which stays on the source (review N-H1).
-pub const FORMAT: u32 = 3;
-/// Where the source keeps the hand-over token of each export, relative to
-/// `$HOME` (review L-1): outside the workspace, under the folder whose
-/// secrets the ADR-040 hook refuses to sessions (`<move id>.token`).
-pub const TOKEN_DIR: &str = nucleus_core::approvals::seal::MOVE_TOKENS_DIR;
+/// the target the operator named (review H2, M2). 4: and the public key of
+/// the move's one-time Ed25519 key pair, whose private key stays on the
+/// source (review r4 M1; 3 carried a token hash and is refused).
+pub const FORMAT: u32 = 4;
 /// The move id of the genesis record (`memory/moved-in/genesis.json`): the
 /// machine that ran the control plane before any move (review M-A).
 pub const GENESIS: &str = "genesis";
-/// `memory/moved-in/<id>.pending`: the SHA-256 of the manifest of an import
-/// whose hand-over was confirmed, written before its fence (review L-4: the
-/// same import resumes without a new hand-over).
-const PENDING_EXT: &str = "pending";
+/// The move's private key, in `memory/moved-out/<id>/` on the source until
+/// it signed the go-live code (PKCS#8, 0600).
+pub const KEY_FILE: &str = "hand-over.key";
+/// The go-live code the source signed, in `memory/moved-out/<id>/`.
+pub const SIG_FILE: &str = "go-live.sig";
+/// The seed of this workspace's machine id (review r4 M2): random,
+/// recorded the first time it takes part in a move, never moved.
+pub const MACHINE_ID_PATH: &str = "memory/machine-id";
+/// `memory/moved-in/<id>.manifest`: the manifest of an import in standby,
+/// byte for byte (its public key verifies the go-live code).
+const MANIFEST_EXT: &str = "manifest";
+/// `memory/moved-in/<id>.receipt`: the receipt of an import in standby.
+const RECEIPT_EXT: &str = "receipt";
 /// The source's one decision about an export: handed over or reopened.
 pub const DECISION_FILE: &str = "decision.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -151,9 +165,12 @@ pub const LOCAL_DIRS: &[&str] = &["writers.d", "node", "vault_sync", "compaction
 /// epoch is sealed with this machine's approvals key; the target starts its
 /// own epoch. Per-machine databases (review M6): the vault sync ledger
 /// (each machine's own conflicts; the primary's resolver writes it), the
-/// vault search index (derived from this machine's copy of the vault) and
-/// the off-site backup observations (this machine's backup job).
+/// vault search index (derived from this machine's copy of the vault), the
+/// off-site backup observations (this machine's backup job), the backup's
+/// and vault sync's watermarks (`machine_state.db`) and the index of this
+/// machine's own session transcripts (review r4 L3).
 pub const LOCAL_FILES: &[&str] = &[
+    "machine-id",
     "writers.lock",
     "restore-in-progress.json",
     "move-fence.json",
@@ -163,6 +180,10 @@ pub const LOCAL_FILES: &[&str] = &[
     "vault_sync.db",
     "vault_index.db",
     "backup_offsite.db",
+    // Review r4 L3: this machine's job watermarks and the index of its own
+    // transcripts.
+    "machine_state.db",
+    "session_index.db",
     "control-plane-elsewhere.json",
 ];
 
@@ -208,10 +229,10 @@ pub struct BundleManifest {
     /// The source's workspace root, for the printed hand-over command.
     #[serde(default)]
     pub source_root: String,
-    /// SHA-256 (hex) of the hand-over token; the token itself never leaves
-    /// the source except through `hand-over` (review N-H1).
+    /// The move's Ed25519 public key (base64): it verifies the go-live code
+    /// the source signs for one target (review r4 M1).
     #[serde(default)]
-    pub hand_over_sha256: String,
+    pub hand_over_public_key: String,
     pub entries: Vec<Entry>,
 }
 
@@ -276,82 +297,181 @@ pub fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-static TOKEN_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Keep the hand-over tokens in `dir` instead of `$HOME/.config/nucleus/moves`
-/// (test processes). The first call wins.
-pub fn use_token_dir_for_tests(dir: &Path) {
-    let _ = TOKEN_DIR_OVERRIDE.set(dir.to_path_buf());
-}
-
-fn token_dir() -> Result<PathBuf> {
-    if let Some(d) = TOKEN_DIR_OVERRIDE.get() {
-        return Ok(d.clone());
-    }
-    match std::env::var_os("HOME") {
-        Some(h) if !h.is_empty() => Ok(PathBuf::from(h).join(TOKEN_DIR)),
-        _ => bail!("HOME is not set; the hand-over token lives under ~/{TOKEN_DIR}"),
-    }
-}
-
 /// A move id as the export makes it (`<time>-<hex>`): letters, digits, `-`.
 fn valid_move_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// The hand-over token file of `move_id` on this machine.
-pub fn token_path(move_id: &str) -> Result<PathBuf> {
-    if !valid_move_id(move_id) {
-        bail!("`{move_id}` is not a move id");
-    }
-    Ok(token_dir()?.join(format!("{move_id}.token")))
+thread_local! {
+    static FAULT_AT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-fn read_token(move_id: &str) -> Result<Option<String>> {
-    let p = token_path(move_id)?;
-    match std::fs::read_to_string(&p) {
-        Ok(t) => Ok(Some(t.trim().to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
-    }
+/// Tests only: make this thread's next pass through the named point fail
+/// (`decision_before_publish`, `sig_before_publish`), as a kill there would.
+pub fn fail_at_for_tests(point: Option<&str>) {
+    FAULT_AT.with(|f| *f.borrow_mut() = point.map(str::to_string));
 }
 
-fn delete_token(move_id: &str) -> Result<bool> {
-    let p = token_path(move_id)?;
-    match std::fs::remove_file(&p) {
-        Ok(()) => {
-            if let Some(d) = p.parent() {
-                sync_dir(d)?;
-            }
-            Ok(true)
+fn fault(point: &str) -> Result<()> {
+    if FAULT_AT.with(|f| f.borrow().as_deref() == Some(point)) {
+        bail!("stopped at {point} (test)");
+    }
+    Ok(())
+}
+
+/// Publish `bytes` at `path` unless a file is there (review r4 L2): write a
+/// private temporary file, sync it, then hard-link it into place, which
+/// fails when `path` exists. Of two concurrent callers exactly one wins, and
+/// `path` is never seen empty or half-written. True when this call created
+/// it.
+fn publish_once(path: &Path, bytes: &[u8], point: &str) -> Result<bool> {
+    let dir = path.parent().context("no parent")?;
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        random_hex(4)?
+    ));
+    let r = (|| -> Result<bool> {
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode_0600().open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("deleting {}", p.display())),
+        fault(point)?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                sync_dir(dir)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
+/// This workspace's machine id (review r4 M2): 32 hex characters derived
+/// from a random seed recorded once in `memory/machine-id` (machine-local,
+/// never moved), the host's own id (`/etc/machine-id` on Linux, the host
+/// UUID on macOS) and the workspace's path. A copy of the seed into another
+/// workspace or onto another host gives another id, so it cannot stand in
+/// for the target a go-live code was signed for. (A clone of the whole host
+/// and path is the same machine to this check.)
+pub fn machine_id(root: &Path) -> Result<String> {
+    let p = root.join(MACHINE_ID_PATH);
+    let valid = |t: &str| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit());
+    let seed = match std::fs::read_to_string(&p) {
+        Ok(t) if valid(t.trim()) => t.trim().to_string(),
+        Ok(t) => bail!("{} holds `{}`, not a machine id seed; fix or remove it", p.display(), t.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            publish_once(&p, random_hex(16)?.as_bytes(), "machine_id")?;
+            let t = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            if !valid(t.trim()) {
+                bail!("{} is not a machine id seed", p.display());
+            }
+            t.trim().to_string()
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
+    };
+    let where_ = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Ok(sha256_hex(&format!("nucleus-machine-id-v1\n{seed}\n{}\n{}", host_id(), where_.display()))[..32].to_string())
+}
+
+/// The host's own id, or "" where none can be read.
+fn host_id() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let mut uuid = [0u8; 16];
+        let wait = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+        // SAFETY: gethostuuid writes 16 bytes into uuid.
+        if unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &wait) } == 0 {
+            return uuid.iter().map(|b| format!("{b:02x}")).collect();
+        }
+        String::new()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for f in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(t) = std::fs::read_to_string(f) {
+                if !t.trim().is_empty() {
+                    return t.trim().to_string();
+                }
+            }
+        }
+        String::new()
     }
 }
 
-/// A short code derived from the token: what the target shows (`proof`)
-/// and what the source answers (`ack`). Only a holder of the token makes
-/// either.
-fn token_tag(token: &str, what: &str, move_id: &str) -> String {
-    sha256_hex(&format!("nucleus-move\n{what}\n{move_id}\n{}", token.trim()))[..20].to_string()
+/// What the target's import prints once the state is installed in standby
+/// (review r4 M1, M2): the source signs its hash for this one target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub move_id: String,
+    /// The target's [`machine_id`].
+    pub target_id: String,
+    /// SHA-256 of the bundle's `manifest.json` (32 hex characters).
+    pub manifest: String,
+    /// SHA-256 of the state the import installed (32 hex characters).
+    pub state: String,
 }
 
-/// The proof the import shows once its checks passed (review M-C).
-pub fn import_proof(token: &str, move_id: &str) -> String {
-    token_tag(token, "import-checked", move_id)
+const RECEIPT_TAG: &str = "nucleus-move-receipt";
+
+impl Receipt {
+    /// One line, typed or pasted on the source.
+    pub fn text(&self) -> String {
+        format!("{RECEIPT_TAG}:{}:{}:{}:{}", self.move_id, self.target_id, self.manifest, self.state)
+    }
+
+    /// A receipt as the operator typed or pasted it (white space ignored).
+    pub fn parse(text: &str) -> Result<Receipt> {
+        let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let parts: Vec<&str> = t.split(':').collect();
+        let hex = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_hexdigit());
+        match parts.as_slice() {
+            [tag, id, target, manifest, state]
+                if *tag == RECEIPT_TAG && valid_move_id(id) && hex(target, 32) && hex(manifest, 32) && hex(state, 32) =>
+            {
+                Ok(Receipt {
+                    move_id: id.to_string(),
+                    target_id: target.to_ascii_lowercase(),
+                    manifest: manifest.to_ascii_lowercase(),
+                    state: state.to_ascii_lowercase(),
+                })
+            }
+            _ => bail!("this is not a move receipt (`{RECEIPT_TAG}:<move id>:<target>:<manifest>:<state>`, as the import printed it)"),
+        }
+    }
+
+    /// The hash the source signs.
+    pub fn hash(&self) -> String {
+        sha256_hex(&self.text())
+    }
 }
 
-/// The source's answer to a valid proof, after it recorded `handed`.
-pub fn handed_ack(token: &str, move_id: &str) -> String {
-    token_tag(token, "handed", move_id)
+/// What the go-live code signs: one move, one target, one receipt.
+pub fn go_live_message(move_id: &str, target_id: &str, receipt_hash: &str) -> String {
+    format!("nucleus-move-go-live-v1\n{move_id}\n{target_id}\n{receipt_hash}")
 }
 
-/// A typed code, compared without case, spaces or dashes.
-fn same_code(typed: &str, want: &str) -> bool {
-    let norm = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>();
-    let (a, b) = (norm(typed), norm(want));
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// The first 32 hex characters of the SHA-256 of a file.
+fn short_sha_file(p: &Path) -> Result<String> {
+    Ok(sha256_file(p)?.1[..32].to_string())
+}
+
+/// SHA-256 (32 hex characters) of the state `m` installed under `root`, read
+/// back from disk: every entry's path, size and content hash, in order.
+pub fn state_hash(root: &Path, m: &BundleManifest) -> Result<String> {
+    let mut entries: Vec<&Entry> = m.entries.iter().collect();
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut h = Sha256::new();
+    for e in entries {
+        let (bytes, sha) = sha256_file(&root.join(&e.path))?;
+        h.update(format!("{}\n{bytes}\n{sha}\n", e.path).as_bytes());
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string())
 }
 
 /// Whether the WhatsApp login state is in the workspace (a non-empty
@@ -721,8 +841,9 @@ fn next_seq(root: &Path) -> Result<(u64, Option<String>)> {
 /// (`nucleus deploy move live`, review N-M1–N-M3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveState {
-    /// Its latest move record is an import, or an export that was reopened
-    /// (a reopen restores the state before the export), and nothing fences it.
+    /// Its latest move record is an import that went live, or an export that
+    /// was reopened (a reopen restores the state before the export), and
+    /// nothing fences it.
     Live(String),
     /// Fenced by a move, retired, or no move recorded here (a target before
     /// its import; a control plane that never moved says so once with
@@ -744,6 +865,10 @@ pub fn live_state(root: &Path) -> LiveState {
     if let Some(f) = restore_gate::fence(&root) {
         return match f.direction.as_str() {
             "out" => LiveState::Standby(format!("fenced: the control plane moved out to {} (move {})", f.peer, f.move_id)),
+            "in" if root.join(MOVED_IN).join(format!("{}.{RECEIPT_EXT}", f.move_id)).exists() => LiveState::Standby(format!(
+                "imported move {} in standby: it goes live with `nucleus deploy move live --move-id {}` and the source's go-live code",
+                f.move_id, f.move_id
+            )),
             "in" => LiveState::Standby(format!("fenced: the import of move {} did not finish", f.move_id)),
             _ => LiveState::Unknown(f.reason),
         };
@@ -849,7 +974,10 @@ fn gate_refusals(root: &Path) -> Vec<String> {
                 "the control plane already moved out of this machine (move {}, since {}); nothing to export",
                 f.move_id, f.since
             ),
-            "in" => format!("an import of move {} did not finish here (since {}); run the same import again", f.move_id, f.since),
+            "in" => format!(
+                "an import of move {} is in standby or did not finish here (since {}); finish it (`deploy move live`) or `deploy move discard` it",
+                f.move_id, f.since
+            ),
             _ => format!("this machine is fenced ({})", f.reason),
         });
     }
@@ -965,7 +1093,7 @@ pub fn export_changes(root: &Path, bundle: &Path) -> Vec<String> {
         format!("create {} (0700) with a copy of every database, file and the login state", bundle.display()),
         format!("write {} (the fence: every Nucleus command but `deploy move` refuses here)", restore_gate::FENCE_PATH),
         format!("move {AUTH_DIR} to {MOVED_OUT}/<id>/whatsapp-auth (the WhatsApp login leaves this machine's workspace)"),
-        format!("write {MOVED_OUT}/<id>/manifest.json and move.json"),
+        format!("write {MOVED_OUT}/<id>/manifest.json, move.json and {KEY_FILE} (the move's private key, 0600; never in the bundle)"),
         format!(
             "on a failure: delete {} and {MOVED_OUT}/<id> again, move the login state back, remove the fence",
             bundle.display()
@@ -1023,16 +1151,19 @@ pub fn export(root: &Path, bundle: &Path, opts: &ExportOptions) -> Result<Export
     if !late.is_empty() {
         return Err(undo_copy(&root, anyhow::anyhow!("{}", late.join("; "))));
     }
-    let token = match random_hex(32) {
-        Ok(t) => t,
+    // Review r4 M1: the move's one-time key pair. The private key stays here.
+    let key = match nucleus_core::node::sign::Signer::generate()
+        .and_then(|k| nucleus_core::node::sign::Signer::from_pkcs8(&k).map(|s| (k, s.public_key_b64())))
+    {
+        Ok(k) => k,
         Err(e) => return Err(undo_copy(&root, e)),
     };
-    let meta = Meta { id: id.clone(), seq, parent: parent_move, target: opts.target.trim().to_string(), token };
+    let meta = Meta { id: id.clone(), seq, parent: parent_move, target: opts.target.trim().to_string(), key: key.0, public_key: key.1 };
     let manifest = match copy_out(&root, bundle, &meta, opts.hook) {
         Ok(m) => m,
         Err(e) => return Err(undo_copy(&root, e)),
     };
-    match fence_out(&root, bundle, &manifest, &meta.token, opts.hook) {
+    match fence_out(&root, bundle, &manifest, &meta.key, opts.hook) {
         Ok(()) => {}
         Err(FenceError::Undone(e)) => return Err(undo_copy(&root, e)),
         Err(FenceError::Stuck(e)) => {
@@ -1060,8 +1191,10 @@ struct Meta {
     seq: u64,
     parent: Option<String>,
     target: String,
-    /// The hand-over token: only its hash goes into the bundle.
-    token: String,
+    /// The private key (PKCS#8): stays on this machine.
+    key: Vec<u8>,
+    /// Its public key (base64): goes into the manifest.
+    public_key: String,
 }
 
 /// `PRAGMA data_version` of a connection held across the copy: it changes
@@ -1155,7 +1288,7 @@ fn copy_out(root: &Path, bundle: &Path, meta: &Meta, hook: Hook) -> Result<Bundl
         source_host: hostname(),
         target: meta.target.clone(),
         source_root: root.display().to_string(),
-        hand_over_sha256: sha256_hex(&meta.token),
+        hand_over_public_key: meta.public_key.clone(),
         entries,
     };
     verify_bundle(bundle, &manifest)?;
@@ -1173,7 +1306,7 @@ enum FenceError {
 /// Fence the source (review M3): the records first, then the fence, then
 /// the login state leaves the workspace. Any failure is undone in reverse
 /// order before the gate opens.
-fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, token: &str, hook: Hook) -> std::result::Result<(), FenceError> {
+fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, key: &[u8], hook: Hook) -> std::result::Result<(), FenceError> {
     let aside = root.join(MOVED_OUT).join(&m.move_id);
     let auth = root.join(AUTH_DIR);
     let auth_aside = aside.join("whatsapp-auth");
@@ -1182,22 +1315,21 @@ fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, token: &str, hook: 
         std::fs::create_dir(&aside).with_context(|| format!("creating {}", aside.display()))?;
         std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o700))?;
         {
-            // Review L-1: outside the workspace, 0600 in a 0700 folder.
-            let tp = token_path(&m.move_id)?;
-            let td = tp.parent().context("no token folder")?;
-            std::fs::create_dir_all(td).with_context(|| format!("creating {}", td.display()))?;
-            std::fs::set_permissions(td, std::fs::Permissions::from_mode(0o700))?;
+            // Review r4 M1: the private key, 0600 in the move's 0700 folder
+            // (refused to sessions by the ADR-040 hook, never in a bundle).
+            let kp = aside.join(KEY_FILE);
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode_0600()
-                .open(&tp)
-                .with_context(|| format!("creating {}", tp.display()))?;
-            f.write_all(token.as_bytes())?;
+                .open(&kp)
+                .with_context(|| format!("creating {}", kp.display()))?;
+            f.write_all(key)?;
             f.sync_all()?;
-            sync_dir(td)?;
         }
-        write_json(&aside.join(MANIFEST_FILE), m)?;
+        // The bundle's manifest byte for byte: `hand-over confirm` compares
+        // its hash with the receipt's.
+        copy_private(&bundle.join(MANIFEST_FILE), &aside.join(MANIFEST_FILE))?;
         write_json(
             &aside.join("move.json"),
             &MoveRecord {
@@ -1232,7 +1364,6 @@ fn fence_out(root: &Path, bundle: &Path, m: &BundleManifest, token: &str, hook: 
     let undo_records = || {
         let _ = restore_gate::clear_fence(root, &m.move_id);
         let _ = std::fs::remove_dir_all(&aside);
-        let _ = delete_token(&m.move_id);
     };
     if let Err(e) = records() {
         undo_records();
@@ -1268,8 +1399,8 @@ pub fn verify_bundle(bundle: &Path, m: &BundleManifest) -> Result<()> {
     if m.format != FORMAT {
         bail!("bundle format {} is not {FORMAT}; export it again with this version", m.format);
     }
-    if m.hand_over_sha256.len() != 64 {
-        bail!("the bundle carries no hand-over hash; export it again with this version");
+    if !public_key_ok(&m.hand_over_public_key) {
+        bail!("the bundle carries no hand-over public key; export it again with this version");
     }
     let mut seen = std::collections::BTreeSet::new();
     for e in &m.entries {
@@ -1298,6 +1429,11 @@ pub fn verify_bundle(bundle: &Path, m: &BundleManifest) -> Result<()> {
     Ok(())
 }
 
+fn public_key_ok(b64: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(b64.trim()).is_ok_and(|k| k.len() == 32)
+}
+
 pub fn read_manifest(bundle: &Path) -> Result<BundleManifest> {
     let p = bundle.join(MANIFEST_FILE);
     let text = std::fs::read_to_string(&p).with_context(|| format!("reading {} (an export that did not finish has none)", p.display()))?;
@@ -1305,17 +1441,6 @@ pub fn read_manifest(bundle: &Path) -> Result<BundleManifest> {
 }
 
 // ── import ─────────────────────────────────────────────────────────────────
-
-/// The operator's two hand-over steps on the source, as the import asks for
-/// them (review M-C): the CLI asks on the terminal, tests call the source's
-/// functions directly.
-pub trait HandOver {
-    /// The token `nucleus deploy move hand-over` showed on the source.
-    fn token(&self, m: &BundleManifest) -> Result<String>;
-    /// Show `proof` (the import's checks passed); return the confirmation
-    /// `nucleus deploy move confirm --proof <proof>` printed on the source.
-    fn confirm(&self, m: &BundleManifest, proof: &str) -> Result<String>;
-}
 
 pub struct ImportOptions {
     pub dry_run: bool,
@@ -1326,20 +1451,19 @@ pub struct ImportOptions {
     /// The move id the operator confirms (printed by the dry run); the
     /// import itself refuses without it (review H2).
     pub move_id: Option<String>,
-    /// The source's hand-over (review N-H1, M-C): the token, and the
-    /// confirmation once the checks passed. The import refuses without it,
-    /// except when it resumes after its fence was set (review L-4).
-    pub hand_over: Option<Box<dyn HandOver>>,
-    /// Tests only: called at `before_lock` (after the checks and the
-    /// hand-over, before the writers lock) and at `after_fence` (the fence
-    /// is set, nothing installed yet) with the workspace root.
+    /// Tests only: called at `before_lock` (after the checks, before the
+    /// writers lock) and at `after_fence` (the fence is set, nothing
+    /// installed yet) with the workspace root.
     pub hook: Option<fn(&str, &Path) -> Result<()>>,
 }
 
 #[derive(Debug)]
 pub enum ImportOutcome {
     DryRun { manifest: BundleManifest, existing: Vec<String>, refusals: Vec<String>, changes: Vec<String> },
-    Done { manifest: BundleManifest, set_aside: Option<PathBuf>, epoch: u64, notes: Vec<String> },
+    /// Installed in standby (review r4 M1): the receipt goes to the source's
+    /// `hand-over confirm`, whose go-live code `live --move-id` takes here.
+    /// `again`: the import was already in standby, nothing changed.
+    Standby { manifest: BundleManifest, receipt: Receipt, set_aside: Option<PathBuf>, notes: Vec<String>, again: bool },
 }
 
 /// What on the target an import would replace: its SQLite databases under
@@ -1361,7 +1485,7 @@ fn existing_state(root: &Path, m: &BundleManifest) -> Result<Vec<String>> {
 
 /// Whether `m` is a bundle this machine may take now (review H2). Returns
 /// (returning, resuming): a machine fenced by the move this bundle follows,
-/// or an import of this same move that did not finish.
+/// or an import of this same move that did not finish or is in standby.
 fn sequence_refusals(root: &Path, m: &BundleManifest, refusals: &mut Vec<String>) -> Result<(bool, bool)> {
     let id = &m.move_id;
     if m.seq == 0 {
@@ -1427,20 +1551,20 @@ fn sequence_refusals(root: &Path, m: &BundleManifest, refusals: &mut Vec<String>
     Ok((returning, false))
 }
 
-/// The source's binary, as the hand-over steps name it.
+/// The source's binary, as the printed steps name it.
 pub fn source_bin(m: &BundleManifest) -> String {
     let root = if m.source_root.is_empty() { "<workspace>".to_string() } else { m.source_root.clone() };
     format!("{root}/target/release/nucleus deploy move --root {root}")
 }
 
-/// The source's step 1: show the token (in a terminal there).
-pub fn hand_over_step(m: &BundleManifest) -> String {
-    format!("{} hand-over --move-id {}", source_bin(m), m.move_id)
+/// The source's step: sign the go-live code for this receipt.
+pub fn confirm_step(m: &BundleManifest, r: &Receipt) -> String {
+    format!("{} hand-over confirm --move-id {} --receipt {}", source_bin(m), m.move_id, r.text())
 }
 
-/// The source's step 2: record `handed` for a proof, print the confirmation.
-pub fn confirm_step(m: &BundleManifest, proof: &str) -> String {
-    format!("{} confirm --move-id {} --proof {proof}", source_bin(m), m.move_id)
+/// The target's last step, with the code the source printed.
+pub fn live_step(move_id: &str) -> String {
+    format!("./target/release/nucleus deploy move live --move-id {move_id} --start")
 }
 
 /// The import command, as the target's operator runs it.
@@ -1448,27 +1572,37 @@ pub fn import_command(m: &BundleManifest, bundle: &Path) -> String {
     format!("./target/release/nucleus deploy move import --from {} --move-id {}", bundle.display(), m.move_id)
 }
 
-fn pending_path(root: &Path, move_id: &str) -> PathBuf {
-    root.join(MOVED_IN).join(format!("{move_id}.{PENDING_EXT}"))
+fn standby_manifest_path(root: &Path, move_id: &str) -> PathBuf {
+    root.join(MOVED_IN).join(format!("{move_id}.{MANIFEST_EXT}"))
 }
 
-fn manifest_file_sha(bundle: &Path) -> Result<String> {
-    Ok(sha256_file(&bundle.join(MANIFEST_FILE))?.1)
+fn receipt_path(root: &Path, move_id: &str) -> PathBuf {
+    root.join(MOVED_IN).join(format!("{move_id}.{RECEIPT_EXT}"))
 }
 
-/// The confirmed import of this bundle that set its fence here and stopped
-/// (review L-4): its pending record names this manifest.
-fn confirmed_before(root: &Path, bundle: &Path, move_id: &str) -> bool {
-    match (std::fs::read_to_string(pending_path(root, move_id)), manifest_file_sha(bundle)) {
-        (Ok(p), Ok(sha)) => p.trim() == sha,
-        _ => false,
+/// The receipt of the import of `move_id` that is in standby here, as it
+/// holds now: this machine's id, the imported manifest and the state on
+/// disk. Errors when the import is not in standby here.
+fn standby_receipt(root: &Path, move_id: &str) -> Result<(BundleManifest, Receipt)> {
+    let mp = standby_manifest_path(root, move_id);
+    let text = std::fs::read_to_string(&mp).with_context(|| format!("move {move_id} is not imported in standby here (no {})", mp.display()))?;
+    let m: BundleManifest = serde_json::from_str(&text).with_context(|| format!("parsing {}", mp.display()))?;
+    if m.move_id != move_id {
+        bail!("{} names move {}", mp.display(), m.move_id);
     }
+    let r = Receipt { move_id: move_id.to_string(), target_id: machine_id(root)?, manifest: short_sha_file(&mp)?, state: state_hash(root, &m)? };
+    Ok((m, r))
 }
 
-/// The export this machine is fenced out by, whose stale login copy a
-/// returning import deletes (review N-L7).
-fn stale_export(root: &Path, m: &BundleManifest) -> Option<String> {
-    restore_gate::fence(root).filter(|f| f.direction == "out" && f.move_id != m.move_id && f.move_id != "unknown").map(|f| f.move_id)
+/// The stale login copy of the export that fenced this machine out, which a
+/// returning move deletes once it goes live (review N-L7).
+fn stale_export(root: &Path, move_id: &str) -> Option<String> {
+    let recs = records(root).ok()?;
+    recs.iter()
+        .rev()
+        .find(|r| r.direction == "out" && r.reopened_at.is_none() && r.move_id != move_id)
+        .map(|r| r.move_id.clone())
+        .filter(|x| root.join(MOVED_OUT).join(x).join("whatsapp-auth").exists())
 }
 
 /// What an import changes, for the dry run (ADR-041).
@@ -1478,17 +1612,19 @@ fn import_changes(m: &BundleManifest, existing: &[String], stale: Option<&str>) 
         c.push(format!("move this machine's own {} to {MOVED_ASIDE}/<time>/ (nothing is deleted)", existing.join(", ")));
     }
     c.push(format!(
-        "install {} file(s) from the bundle (databases, files under memory/, the login state in {AUTH_DIR})",
+        "install {} file(s) from the bundle (databases, files under memory/, the login state in {AUTH_DIR}) in standby: this machine stays fenced",
         m.entries.len()
     ));
     c.push("delete the -wal, -shm and -journal files of each database the bundle replaces (after the set-aside above)".into());
-    c.push("start a new authorization epoch; write memory/moved-in/<id>.json; lift the fence".into());
+    c.push(format!("write {MOVED_IN}/<id>.{MANIFEST_EXT} and <id>.{RECEIPT_EXT}; print the receipt for the source's `hand-over confirm`"));
+    c.push(format!(
+        "later, `deploy move live --move-id <id>` with the source's go-live code: start a new authorization epoch, write {MOVED_IN}/<id>.json, \
+         remove {} if present, lift the fence",
+        restore_gate::ELSEWHERE_PATH
+    ));
     if let Some(x) = stale {
-        c.push(format!(
-            "DELETE {MOVED_OUT}/{x}/whatsapp-auth and ~/{TOKEN_DIR}/{x}.token (the stale login copy and token of the export that fenced this machine)"
-        ));
+        c.push(format!("DELETE {MOVED_OUT}/{x}/whatsapp-auth at the go-live (the stale login copy of the export that fenced this machine)"));
     }
-    c.push(format!("remove {} if present (this machine holds the control plane again)", restore_gate::ELSEWHERE_PATH));
     c
 }
 
@@ -1499,6 +1635,27 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
     let id = manifest.move_id.clone();
     let mut refusals = Vec::new();
     let (returning, resuming) = sequence_refusals(&root, &manifest, &mut refusals)?;
+    // Already installed in standby: the receipt again (it was lost), as long
+    // as the bundle is the one installed and nothing changed since.
+    if resuming && receipt_path(&root, &id).exists() {
+        let (m, r) = standby_receipt(&root, &id)?;
+        if r.manifest != short_sha_file(&bundle.join(MANIFEST_FILE))? {
+            bail!("move {id} is in standby here from another bundle (its manifest differs); `deploy move discard --move-id {id}` first");
+        }
+        let stored = std::fs::read_to_string(receipt_path(&root, &id))?;
+        if stored.trim() != r.text() {
+            bail!("the state installed in standby for move {id} changed since the import; `deploy move discard --move-id {id}` and import again");
+        }
+        if opts.dry_run {
+            return Ok(ImportOutcome::DryRun {
+                manifest: m,
+                existing: Vec::new(),
+                refusals: Vec::new(),
+                changes: vec!["nothing: the import is in standby here already; it prints its receipt again".into()],
+            });
+        }
+        return Ok(ImportOutcome::Standby { manifest: m, receipt: r, set_aside: None, notes: Vec::new(), again: true });
+    }
     // Review M-A: an import never replaces a live control plane, with or
     // without --set-aside-existing (the reverse move's target is fenced or
     // retired, so it reads standby).
@@ -1517,7 +1674,7 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         ));
     }
     refusals.extend(busy(&root)?.into_iter().map(|b| format!("{b}; stop the jobs here first")));
-    let stale = stale_export(&root, &manifest);
+    let stale = stale_export(&root, &id);
     if opts.dry_run {
         let changes = import_changes(&manifest, &existing, stale.as_deref());
         return Ok(ImportOutcome::DryRun { manifest, existing, refusals, changes });
@@ -1528,34 +1685,10 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
             manifest.source_host, manifest.created_at, manifest.seq
         ));
     }
-    // Review M-C: every refusal comes before the hand-over, so a refused
-    // import asks the source for nothing and records nothing there.
     if !refusals.is_empty() {
         bail!("the import cannot run now:\n{}", refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
     }
-    // An import that set its fence after the source confirmed resumes
-    // without a new hand-over (review L-4: the source may have retired).
-    let confirmed = resuming && confirmed_before(&root, bundle, &id);
-    if !confirmed {
-        let Some(h) = opts.hand_over.as_ref() else {
-            bail!(
-                "the import needs the source's hand-over (the bundle alone is not enough): in a terminal on {}, run `{}`",
-                manifest.source_host,
-                hand_over_step(&manifest)
-            );
-        };
-        let token = h.token(&manifest)?;
-        if sha256_hex(token.trim()) != manifest.hand_over_sha256 {
-            bail!("the hand-over token does not belong to move {id} (from another move, or garbled); nothing changed");
-        }
-        let ack = h.confirm(&manifest, &import_proof(&token, &id))?;
-        if !same_code(&ack, &handed_ack(&token, &id)) {
-            bail!(
-                "the confirmation does not match: the source did not record the hand-over of move {id} (it refused, or the code was mistyped); \
-                 nothing changed here. Run the import again"
-            );
-        }
-    }
+    let target_id = machine_id(&root)?;
 
     if let Some(h) = opts.hook {
         h("before_lock", &root)?;
@@ -1590,18 +1723,6 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         if !again.is_empty() || state != (returning, resuming) {
             bail!("the move state of this machine changed while the import waited: {}", again.join("; "));
         }
-        // The record that lets this import resume without a hand-over,
-        // before the fence that makes it resume.
-        let pending = pending_path(&root, &id);
-        std::fs::create_dir_all(root.join(MOVED_IN))?;
-        let tmp = pending.with_extension(format!("{PENDING_EXT}.tmp"));
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode_0600().open(&tmp)?;
-            f.write_all(manifest_file_sha(bundle)?.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &pending).with_context(|| format!("writing {}", pending.display()))?;
-        sync_dir(&root.join(MOVED_IN))?;
         restore_gate::set_fence(
             &root,
             &Fence {
@@ -1610,47 +1731,51 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
                 seq: manifest.seq,
                 peer: manifest.source_host.clone(),
                 since: now(),
-                reason: format!("the control plane is moving in (ADR-047 move {id}); run the same import again if it was interrupted"),
+                reason: format!(
+                    "the control plane is moving in (ADR-047 move {id}): in standby until `nucleus deploy move live --move-id {id}` \
+                     with the source's go-live code; run the same import again if it was interrupted"
+                ),
             },
         )?;
         if let Some(h) = opts.hook {
             h("after_fence", &root)?;
         }
-        install(&root, bundle, &manifest, &existing)
+        let (aside, notes) = install(&root, bundle, &manifest, &existing)?;
+        // The imported manifest, byte for byte, then the receipt: the
+        // receipt's presence is what marks the standby.
+        std::fs::create_dir_all(root.join(MOVED_IN))?;
+        let mp = standby_manifest_path(&root, &id);
+        let _ = std::fs::remove_file(&mp);
+        copy_private(&bundle.join(MANIFEST_FILE), &mp)?;
+        let receipt = Receipt { move_id: id.clone(), target_id: target_id.clone(), manifest: short_sha_file(&mp)?, state: state_hash(&root, &manifest)? };
+        let rp = receipt_path(&root, &id);
+        let tmp = rp.with_extension(format!("{RECEIPT_EXT}.tmp"));
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode_0600().open(&tmp)?;
+            f.write_all(receipt.text().as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &rp).with_context(|| format!("writing {}", rp.display()))?;
+        sync_dir(&root.join(MOVED_IN))?;
+        Ok((aside, notes, receipt))
     })();
-    let (set_aside, epoch, notes) = match result {
+    let (set_aside, notes, receipt) = match result {
         Ok(r) => r,
         Err(e) => {
             restore_gate::release_exclusive(&root);
             if restore_gate::fence(&root).is_none_or(|f| f.move_id != id) {
                 // Nothing was installed: the fence was not set.
                 let _ = restore_gate::open_if_own(&root, &txn);
-                return Err(e.context("the import did not start; nothing changed (run it again: the source's confirmation still holds)"));
+                return Err(e.context("the import did not start; nothing changed (run it again)"));
             }
             return Err(e.context("the import did not finish; this machine stays fenced, run the same import again"));
         }
     };
-    let mut notes = notes;
-    if let Some(x) = &stale {
-        let dir = root.join(MOVED_OUT).join(x);
-        match std::fs::remove_dir_all(dir.join("whatsapp-auth")) {
-            Ok(()) => notes.push(format!("deleted {MOVED_OUT}/{x}/whatsapp-auth (stale)")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => notes.push(format!("could not delete {}: {e}", dir.join("whatsapp-auth").display())),
-        }
-        match delete_token(x) {
-            Ok(true) => notes.push(format!("deleted the hand-over token of move {x} (stale)")),
-            Ok(false) => {}
-            Err(e) => notes.push(format!("could not delete the hand-over token of move {x}: {e:#}")),
-        }
-    }
-    let cleared = restore_gate::clear_elsewhere(&root)
-        .and_then(|()| restore_gate::clear_fence(&root, &id))
-        .and_then(|()| restore_gate::open(&root, &txn));
+    // The transient gate opens; the fence keeps this machine in standby.
+    let opened = restore_gate::open(&root, &txn);
     restore_gate::release_exclusive(&root);
-    cleared.context("the import installed everything, but lifting its fence failed; `nucleus deploy move abort --txn` names the next step")?;
-    let _ = std::fs::remove_file(pending_path(&root, &id));
-    Ok(ImportOutcome::Done { manifest, set_aside, epoch, notes })
+    opened.context("the import installed everything in standby, but its transient gate could not be removed; `nucleus deploy move abort --txn` names the next step")?;
+    Ok(ImportOutcome::Standby { manifest, receipt, set_aside, notes, again: false })
 }
 
 fn set_aside(root: &Path, existing: &[String]) -> Result<Option<PathBuf>> {
@@ -1752,7 +1877,7 @@ fn unverified_rules(db: &Path) -> Result<(usize, usize)> {
     Ok((bad, rules.len()))
 }
 
-fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) -> Result<(Option<PathBuf>, u64, Vec<String>)> {
+fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) -> Result<(Option<PathBuf>, Vec<String>)> {
     let mut notes = Vec::new();
     let acls: Vec<(String, Vec<u8>)> = m
         .entries
@@ -1812,24 +1937,7 @@ fn install(root: &Path, bundle: &Path, m: &BundleManifest, existing: &[String]) 
             Err(e) => notes.push(format!("the saved approval rules could not be checked: {e:#}")),
         }
     }
-    let epoch = nucleus_core::authz_epoch::bump(root, &format!("the control plane moved in (ADR-047 move {})", m.move_id))
-        .context("starting a new authorization epoch")?;
-    write_json(
-        &root.join(MOVED_IN).join(format!("{}.json", m.move_id)),
-        &MoveRecord {
-            move_id: m.move_id.clone(),
-            direction: "in".into(),
-            at: now(),
-            other: m.source_host.clone(),
-            entries: m.entries.len(),
-            seq: m.seq,
-            parent: m.parent.clone(),
-            peer: m.source_host.clone(),
-            reopened_at: None,
-            set_aside: aside.as_ref().map(|p| p.display().to_string()),
-        },
-    )?;
-    Ok((aside, epoch, notes))
+    Ok((aside, notes))
 }
 
 // ── reopen (rollback before the target ran) ────────────────────────────────
@@ -1848,11 +1956,16 @@ fn fenced_out_by(root: &Path, move_id: &str) -> Result<Fence> {
 /// The source's one decision about an export (review N-H1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Decision {
-    /// `handed` (the target's import confirmed it, review M-C) or
-    /// `reopened`. (`reopened-after-hand-over` in records of an earlier
-    /// version.)
+    /// `handed` (`hand-over confirm` for one target's receipt, review r4 M1)
+    /// or `reopened`.
     pub decision: String,
     pub at: String,
+    /// `handed`: the target's machine id, from its receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// `handed`: the SHA-256 of the receipt the source signs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
 }
 
 pub fn decision(root: &Path, move_id: &str) -> Result<Option<Decision>> {
@@ -1864,83 +1977,147 @@ pub fn decision(root: &Path, move_id: &str) -> Result<Option<Decision>> {
     }
 }
 
-/// Record `d` as the decision of `move_id` if there is none yet (`O_EXCL`:
-/// of a concurrent hand-over and reopen, exactly one wins). Returns the
-/// decision that holds afterwards.
-fn decide_once(root: &Path, move_id: &str, d: &str) -> Result<Decision> {
-    let dir = root.join(MOVED_OUT).join(move_id);
-    let p = dir.join(DECISION_FILE);
-    let want = Decision { decision: d.into(), at: now() };
-    match std::fs::OpenOptions::new().write(true).create_new(true).mode_0600().open(&p) {
-        Ok(mut f) => {
-            f.write_all(serde_json::to_string_pretty(&want)?.as_bytes())?;
-            f.sync_all()?;
-            sync_dir(&dir)?;
-            Ok(want)
+/// Record `want` as the decision of `move_id` if there is none yet. Of a
+/// concurrent confirm and reopen exactly one wins, and an interrupted write
+/// never leaves a partial `decision.json` behind (review r4 L2:
+/// [`publish_once`]). Returns the decision that holds afterwards.
+fn decide_once(root: &Path, move_id: &str, want: Decision) -> Result<Decision> {
+    let p = root.join(MOVED_OUT).join(move_id).join(DECISION_FILE);
+    if publish_once(&p, serde_json::to_string_pretty(&want)?.as_bytes(), "decision_before_publish")? {
+        return Ok(want);
+    }
+    decision(root, move_id)?.with_context(|| format!("{} vanished", p.display()))
+}
+
+/// What `hand-over confirm` gives the operator.
+#[derive(Debug, Clone)]
+pub struct GoLive {
+    /// The go-live code (the Ed25519 signature, base64).
+    pub code: String,
+    pub target_id: String,
+    /// The code was signed before (the same receipt again).
+    pub again: bool,
+}
+
+fn key_path(root: &Path, move_id: &str) -> PathBuf {
+    root.join(MOVED_OUT).join(move_id).join(KEY_FILE)
+}
+
+fn sig_path(root: &Path, move_id: &str) -> PathBuf {
+    root.join(MOVED_OUT).join(move_id).join(SIG_FILE)
+}
+
+fn delete_key(root: &Path, move_id: &str) -> Result<bool> {
+    let p = key_path(root, move_id);
+    match std::fs::remove_file(&p) {
+        Ok(()) => {
+            sync_dir(p.parent().unwrap_or(root))?;
+            Ok(true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            decision(root, move_id)?.with_context(|| format!("{} is empty", p.display()))
-        }
-        Err(e) => Err(e).with_context(|| format!("creating {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("deleting {}", p.display())),
     }
 }
 
-/// The checks both hand-over steps share: this machine is fenced out by the
-/// export of `move_id`, its decision is not a reopen, the login state left
-/// the workspace (review L-2), and the token is here.
-fn hand_over_checks(root: &Path, move_id: &str) -> Result<String> {
-    fenced_out_by(root, move_id)?;
-    if let Some(d) = decision(root, move_id)? {
-        if d.decision != "handed" {
-            bail!("move {move_id} was {} here at {}; its bundle is never imported. Delete it", d.decision, d.at);
-        }
+/// The source's step (review r4 M1, M2, L1): the target's import installed
+/// the state in standby and printed `receipt`. Checks the move id and that
+/// the receipt names the bundle this machine exported, records `handed` for
+/// that one target (once: from then on `reopen` is refused and no other
+/// target is confirmed for this move), signs (move id, target id, receipt
+/// hash), deletes the private key and returns the signature: the go-live
+/// code. The same receipt again returns the same code (also after a
+/// `retire`); any other receipt is refused.
+pub fn hand_over_confirm(root: &Path, move_id: &str, receipt: &str) -> Result<GoLive> {
+    let root = canonical_root(root)?;
+    let r = Receipt::parse(receipt)?;
+    if r.move_id != move_id {
+        bail!("the receipt is for move {}, not {move_id}; nothing was recorded", r.move_id);
     }
-    if auth_present(root) {
+    let dir = root.join(MOVED_OUT).join(move_id);
+    // Fenced out by this export, or retired by it (to print the code again).
+    let retired_by_it = restore_gate::elsewhere(&root).is_some_and(|e| e.move_id == move_id);
+    let fenced = match fenced_out_by(&root, move_id) {
+        Ok(_) => true,
+        Err(e) if !retired_by_it => return Err(e),
+        Err(_) => false,
+    };
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let manifest: BundleManifest = serde_json::from_str(
+        &std::fs::read_to_string(&manifest_path).with_context(|| format!("reading {}", manifest_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    if short_sha_file(&manifest_path)? != r.manifest {
+        bail!("the receipt names another bundle than the one this machine exported for move {move_id} (a changed or foreign manifest); nothing was recorded");
+    }
+    let receipt_sha = r.hash();
+    let d = match decision(&root, move_id)? {
+        Some(d) if d.decision == "handed" => d,
+        Some(d) => bail!("move {move_id} was {} here at {}; its bundle never goes live", d.decision, d.at),
+        None => {
+            if !fenced {
+                bail!("move {move_id} was never confirmed here");
+            }
+            if auth_present(&root) {
+                bail!(
+                    "{AUTH_DIR} is not empty here although move {move_id} fenced this machine (an export interrupted before the login left); \
+                     `nucleus deploy move abort --txn move-out-{move_id}` puts it aside, or `reopen` brings the move back"
+                );
+            }
+            if !key_path(&root, move_id).exists() {
+                bail!("move {move_id} has no private key here ({}): exported by an older version, or reopened; it never goes live", key_path(&root, move_id).display());
+            }
+            decide_once(
+                &root,
+                move_id,
+                Decision { decision: "handed".into(), at: now(), target_id: Some(r.target_id.clone()), receipt_sha256: Some(receipt_sha.clone()) },
+            )?
+        }
+    };
+    if d.decision != "handed" {
+        bail!("move {move_id} was {} here at {}; its bundle never goes live", d.decision, d.at);
+    }
+    if d.receipt_sha256.as_deref() != Some(receipt_sha.as_str()) {
         bail!(
-            "{AUTH_DIR} is not empty here although move {move_id} fenced this machine (an export interrupted before the login left); \
-             `nucleus deploy move abort --txn move-out-{move_id}` puts it aside, or `reopen` brings the move back"
+            "move {move_id} was confirmed at {} for another target (machine {}); a move goes live on one target only. \
+             Discard the import on this target (`nucleus deploy move discard --move-id {move_id}` there)",
+            d.at,
+            d.target_id.as_deref().unwrap_or("unknown")
         );
     }
-    read_token(move_id)?.filter(|t| !t.is_empty()).with_context(|| {
-        format!("move {move_id} has no hand-over token here (reopened, retired, or exported by an older version); it cannot be imported")
-    })
-}
-
-/// Step 1 on the source (review N-H1, M-C): the token of `move_id`, for the
-/// operator to give the target's import. Records nothing: the import asks
-/// for it before its checks, and a refused import changes nothing here.
-/// Refused unless this machine is still fenced out by that export and it was
-/// not reopened. The CLI shows it only on the terminal, after the operator
-/// typed a code shown there (review L-1).
-pub fn hand_over_token(root: &Path, move_id: &str) -> Result<String> {
-    let root = canonical_root(root)?;
-    hand_over_checks(&root, move_id)
-}
-
-/// Step 2 on the source (review M-C): the target's import passed every
-/// check and shows `proof`. Records the decision `handed` (once; from then
-/// on `reopen` is refused and the rollback is the reverse move) and returns
-/// the confirmation the import asks for. Again for the same move (an import
-/// that stopped before its fence) it answers again; after a reopen it is
-/// refused, whatever token the target holds.
-pub fn confirm_hand_over(root: &Path, move_id: &str, proof: &str) -> Result<String> {
-    let root = canonical_root(root)?;
-    let token = hand_over_checks(&root, move_id)?;
-    if !same_code(proof, &import_proof(&token, move_id)) {
-        bail!("the proof does not belong to move {move_id} (mistyped, or from another move); nothing was recorded");
+    let message = go_live_message(move_id, &r.target_id, &receipt_sha);
+    let sp = sig_path(&root, move_id);
+    if let Ok(code) = std::fs::read_to_string(&sp) {
+        let code = code.trim().to_string();
+        if !nucleus_core::node::sign::verify(&manifest.hand_over_public_key, &message, &code) {
+            bail!("{} does not verify for this receipt; it was changed by hand", sp.display());
+        }
+        delete_key(&root, move_id)?;
+        return Ok(GoLive { code, target_id: r.target_id, again: true });
     }
-    let d = decide_once(&root, move_id, "handed")?;
-    if d.decision != "handed" {
-        bail!("move {move_id} was {} here at {}; its bundle is never imported", d.decision, d.at);
+    let kp = key_path(&root, move_id);
+    let signer = nucleus_core::node::sign::Signer::load(&kp)
+        .with_context(|| format!("move {move_id}: the private key is gone ({}), and no go-live code was signed", kp.display()))?;
+    if signer.public_key_b64() != manifest.hand_over_public_key {
+        bail!("{} is not the key of move {move_id}", kp.display());
     }
-    Ok(handed_ack(&token, move_id))
+    let code = signer.sign(&message);
+    if !publish_once(&sp, code.as_bytes(), "sig_before_publish")? {
+        // Another confirm of the same receipt signed first: Ed25519 is
+        // deterministic, so it is the same code.
+        let stored = std::fs::read_to_string(&sp)?;
+        if stored.trim() != code {
+            bail!("{} holds another code", sp.display());
+        }
+    }
+    delete_key(&root, move_id)?;
+    Ok(GoLive { code, target_id: r.target_id, again: false })
 }
 
 /// What `reopen` changes, for its dry run.
 pub fn reopen_changes(move_id: &str) -> Vec<String> {
     vec![
-        format!("record the decision `reopened` in {MOVED_OUT}/{move_id}/{DECISION_FILE} (a later hand-over or confirm of this move is refused)"),
-        format!("DELETE ~/{TOKEN_DIR}/{move_id}.token (the bundle of this move can never be imported)"),
+        format!("record the decision `reopened` in {MOVED_OUT}/{move_id}/{DECISION_FILE} (a later `hand-over confirm` of this move is refused)"),
+        format!("DELETE {MOVED_OUT}/{move_id}/{KEY_FILE} (no go-live code can ever be signed for this move: its bundle never goes live)"),
         format!("move {MOVED_OUT}/{move_id}/whatsapp-auth back to {AUTH_DIR}"),
         format!("record the reopen in {MOVED_OUT}/{move_id}/move.json"),
         format!("remove {} (the fence)", restore_gate::FENCE_PATH),
@@ -1948,10 +2125,11 @@ pub fn reopen_changes(move_id: &str) -> Vec<String> {
 }
 
 /// Undo an export on the source: the login state comes back and the fence
-/// is lifted. Only before the target's import confirmed the hand-over
-/// (review N-H1, L-1): once `handed` is recorded the target may run the
-/// control plane, and the only way back is the reverse move. The operator
-/// names the target, which must be the one the export recorded.
+/// is lifted. Only while no `hand-over confirm` was recorded (review r4 M1):
+/// once `handed` is recorded the target may go live, and the only way back is
+/// the reverse move. The private key is deleted, so no target of this move
+/// ever goes live. The operator names the target, which must be the one the
+/// export recorded.
 pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -> Result<Vec<String>> {
     let root = canonical_root(root)?;
     let f = fenced_out_by(&root, move_id)?;
@@ -1972,7 +2150,7 @@ pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -
     }
     let handed = |at: &str| -> anyhow::Error {
         anyhow::anyhow!(
-            "move {move_id} was handed over to {} at {at} (its import there confirmed it): this machine is not reopened. \
+            "move {move_id} was handed over to {} at {at} (`hand-over confirm` signed its go-live code): this machine is not reopened. \
              The rollback is the reverse move (export there, import here)",
             f.peer
         )
@@ -1984,11 +2162,11 @@ pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -
         return Ok(reopen_changes(move_id));
     }
     let dir = root.join(MOVED_OUT).join(move_id);
-    let d = decide_once(&root, move_id, "reopened")?;
+    let d = decide_once(&root, move_id, Decision { decision: "reopened".into(), at: now(), target_id: None, receipt_sha256: None })?;
     if d.decision == "handed" {
         return Err(handed(&d.at));
     }
-    delete_token(move_id).context("deleting the hand-over token")?;
+    delete_key(&root, move_id).context("deleting the move's private key")?;
     let aside = dir.join("whatsapp-auth");
     let auth = root.join(AUTH_DIR);
     if aside.exists() {
@@ -2010,6 +2188,201 @@ pub fn reopen(root: &Path, move_id: &str, target_checked: &str, dry_run: bool) -
     Ok(Vec::new())
 }
 
+// ── go live (the target, with the source's code) ──────────────────────────
+
+#[derive(Debug)]
+pub struct LiveOutcome {
+    pub epoch: u64,
+    pub notes: Vec<String>,
+}
+
+/// What `live --move-id` changes, for its dry run.
+pub fn go_live_changes(root: &Path, move_id: &str) -> Vec<String> {
+    let mut c = vec![
+        format!("verify the go-live code with the public key of {MOVED_IN}/{move_id}.{MANIFEST_EXT}, for this machine's id and the state installed now"),
+        "start a new authorization epoch (ADR-043 §4)".into(),
+        format!("write {MOVED_IN}/{move_id}.json (this machine holds the control plane from then on)"),
+    ];
+    if let Some(x) = stale_export(root, move_id) {
+        c.push(format!("DELETE {MOVED_OUT}/{x}/whatsapp-auth (the stale login copy of the export that fenced this machine)"));
+    }
+    c.push(format!("remove {} if present", restore_gate::ELSEWHERE_PATH));
+    c.push(format!("remove {} (the fence)", restore_gate::FENCE_PATH));
+    c
+}
+
+/// The target's last step (review r4 M1, M2): the import of `move_id` is in
+/// standby here; `code` is the go-live code the source's `hand-over confirm`
+/// printed for this machine's receipt. Verified with the public key of the
+/// manifest this machine imported, over this machine's own id and the
+/// receipt of the state it holds now; only then this machine goes live.
+pub fn go_live(root: &Path, move_id: &str, code: &str, writer_timeout: Duration) -> Result<LiveOutcome> {
+    let root = canonical_root(root)?;
+    match restore_gate::fence(&root) {
+        Some(f) if f.direction == "in" && f.move_id == move_id => {}
+        Some(f) => bail!("this machine is fenced by {}, not by the import of move {move_id}", f.txn()),
+        None => bail!("this machine is not fenced by an import of move {move_id} (`nucleus deploy move status`)"),
+    }
+    let txn = format!("{GATE_IN}{move_id}");
+    if let Some(g) = restore_gate::gate_file(&root).filter(|g| g.txn != txn) {
+        bail!("the restore gate is closed by {} ({}); wait for it to end", g.txn, g.reason);
+    }
+    if !receipt_path(&root, move_id).exists() {
+        bail!("the import of move {move_id} did not finish here: run the same import again (it prints the receipt)");
+    }
+    let (manifest, r) = standby_receipt(&root, move_id)?;
+    let stored = std::fs::read_to_string(receipt_path(&root, move_id))?;
+    if stored.trim() != r.text() {
+        bail!(
+            "the state of move {move_id} changed since its import printed the receipt (or this is another machine): it does not go live. \
+             `nucleus deploy move discard --move-id {move_id}` and import again"
+        );
+    }
+    let message = go_live_message(move_id, &r.target_id, &r.hash());
+    if !nucleus_core::node::sign::verify(&manifest.hand_over_public_key, &message, code) {
+        bail!(
+            "the go-live code does not belong to this machine's import of move {move_id} (another target's, another move's, or mistyped); \
+             nothing changed. The source prints it with `hand-over confirm` and this machine's receipt"
+        );
+    }
+    let mut refusals = generations_busy(&root);
+    refusals.extend(busy(&root)?);
+    if !refusals.is_empty() {
+        bail!("this machine cannot go live now:\n{}", refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
+    }
+    let gate = Gate { txn: txn.clone(), since: now(), reason: format!("the control plane goes live here (ADR-047 move {move_id})") };
+    if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, writer_timeout) {
+        restore_gate::release_exclusive(&root);
+        return Err(e.context("taking the writers lock"));
+    }
+    let stale = stale_export(&root, move_id);
+    let r = (|| -> Result<LiveOutcome> {
+        let mut notes = Vec::new();
+        let epoch = nucleus_core::authz_epoch::bump(&root, &format!("the control plane moved in (ADR-047 move {move_id})"))
+            .context("starting a new authorization epoch")?;
+        write_json(
+            &root.join(MOVED_IN).join(format!("{move_id}.json")),
+            &MoveRecord {
+                move_id: move_id.to_string(),
+                direction: "in".into(),
+                at: now(),
+                other: manifest.source_host.clone(),
+                entries: manifest.entries.len(),
+                seq: manifest.seq,
+                parent: manifest.parent.clone(),
+                peer: manifest.source_host.clone(),
+                reopened_at: None,
+                set_aside: None,
+            },
+        )?;
+        if let Some(x) = &stale {
+            let dir = root.join(MOVED_OUT).join(x);
+            match std::fs::remove_dir_all(dir.join("whatsapp-auth")) {
+                Ok(()) => notes.push(format!("deleted {MOVED_OUT}/{x}/whatsapp-auth (stale)")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => notes.push(format!("could not delete {}: {e}", dir.join("whatsapp-auth").display())),
+            }
+        }
+        restore_gate::clear_elsewhere(&root)?;
+        restore_gate::clear_fence(&root, move_id)?;
+        restore_gate::open(&root, &txn)?;
+        Ok(LiveOutcome { epoch, notes })
+    })();
+    restore_gate::release_exclusive(&root);
+    r.context("going live failed half-way; run the same `deploy move live` again")
+}
+
+/// What `discard` changes, for its dry run.
+pub fn discard_changes(move_id: &str) -> Vec<String> {
+    vec![
+        format!("move every file the import of move {move_id} installed (and the login state) to {MOVED_ASIDE}/<time>-discarded-{move_id}/"),
+        format!("move {MOVED_IN}/{move_id}.{MANIFEST_EXT} and .{RECEIPT_EXT} there too (this import never goes live)"),
+        format!("remove {} (the fence); this machine reads standby as before the import", restore_gate::FENCE_PATH),
+        format!("this machine's own state set aside by the import stays in {MOVED_ASIDE}/<earlier time>/"),
+    ]
+}
+
+/// Clear an import of `move_id` that never went live here (the source
+/// reopened, or confirmed another target): its files go to
+/// `memory/moved-aside/<time>-discarded-<id>/` and the fence is lifted. A
+/// machine fenced by its own export before the import (a returning move)
+/// was not live then either: it reads standby afterwards.
+pub fn discard(root: &Path, move_id: &str, dry_run: bool, writer_timeout: Duration) -> Result<Vec<String>> {
+    let root = canonical_root(root)?;
+    match restore_gate::fence(&root) {
+        Some(f) if f.direction == "in" && f.move_id == move_id => {}
+        Some(f) => bail!("this machine is fenced by {}, not by an import of move {move_id}", f.txn()),
+        None => bail!("this machine has no import of move {move_id} to discard (it is not fenced by one)"),
+    }
+    if root.join(MOVED_IN).join(format!("{move_id}.json")).exists() {
+        bail!("move {move_id} went live here; the way back is a move, not a discard");
+    }
+    let txn = format!("{GATE_IN}{move_id}");
+    if let Some(g) = restore_gate::gate_file(&root).filter(|g| g.txn != txn) {
+        bail!("the restore gate is closed by {} ({}); wait for it to end", g.txn, g.reason);
+    }
+    if dry_run {
+        return Ok(discard_changes(move_id));
+    }
+    let busy = busy(&root)?;
+    if !busy.is_empty() {
+        bail!("{}", busy.join("; "));
+    }
+    let gate = Gate { txn: txn.clone(), since: now(), reason: format!("discarding the import of ADR-047 move {move_id}") };
+    if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, writer_timeout) {
+        restore_gate::release_exclusive(&root);
+        return Err(e.context("taking the writers lock"));
+    }
+    let r = (|| -> Result<Vec<String>> {
+        let dir = root.join(MOVED_ASIDE).join(format!("{}-discarded-{move_id}", chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut moved = Vec::new();
+        let mp = standby_manifest_path(&root, move_id);
+        let entries: Vec<String> = match std::fs::read_to_string(&mp).ok().and_then(|t| serde_json::from_str::<BundleManifest>(&t).ok()) {
+            Some(m) => m.entries.iter().filter(|e| e.kind != Kind::Auth).map(|e| e.path.clone()).collect(),
+            None => Vec::new(),
+        };
+        let mut paths = entries;
+        if auth_present(&root) {
+            paths.push(AUTH_DIR.to_string());
+        }
+        for rel in paths {
+            let from = root.join(&rel);
+            let to = dir.join(&rel);
+            if let Some(p) = to.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut f = from.as_os_str().to_owned();
+                f.push(suffix);
+                let mut t = to.as_os_str().to_owned();
+                t.push(suffix);
+                match std::fs::rename(&f, &t) {
+                    Ok(()) => {
+                        if suffix.is_empty() {
+                            moved.push(rel.clone());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).with_context(|| format!("moving {rel} aside")),
+                }
+            }
+        }
+        for p in [mp, receipt_path(&root, move_id)] {
+            if p.exists() {
+                std::fs::rename(&p, dir.join(p.file_name().unwrap_or_default()))?;
+            }
+        }
+        sync_dir(&root.join(MOVED_IN)).ok();
+        restore_gate::clear_fence(&root, move_id)?;
+        restore_gate::open_if_own(&root, &txn)?;
+        Ok(vec![format!("moved {} file(s) to {}", moved.len(), dir.display())])
+    })();
+    restore_gate::release_exclusive(&root);
+    r
+}
+
 // ── an interrupted move (review N-L1) ──────────────────────────────────────
 
 /// How old a move's gate must be before `abort` takes it: past the export's
@@ -2021,10 +2394,11 @@ pub const ABORT_MIN_AGE: Duration = Duration::from_secs(120);
 /// it ends, so `abort` takes that lock first: refused while the move runs.
 /// - `move-out-<id>` with this move's fence: the export fenced the machine;
 ///   only its transient gate is left. Without the fence: the export never
-///   fenced, so its records (and token) are removed and nothing else changed.
+///   fenced, so its records (and private key) are removed and nothing else
+///   changed.
 /// - `move-in-<id>` with this move's `in` fence: refused (run the same
-///   import again); without it: nothing or everything was installed, and
-///   only the gate is left.
+///   import or `live` again, or `discard`); without it: nothing was
+///   installed, or the go-live finished, and only the gate is left.
 pub fn abort(root: &Path, txn: &str, dry_run: bool, lock_timeout: Duration) -> Result<Vec<String>> {
     let root = canonical_root(root)?;
     let g = restore_gate::gate_file(&root).context("the restore gate is open; nothing to abort")?;
@@ -2077,16 +2451,16 @@ pub fn abort(root: &Path, txn: &str, dry_run: bool, lock_timeout: Duration) -> R
                     .ok()
                     .and_then(|t| serde_json::from_str::<MoveRecord>(&t).ok())
                     .map(|r| r.other);
-                changes.push(format!("DELETE {MOVED_OUT}/{id} and ~/{TOKEN_DIR}/{id}.token (the records and token of an export that never fenced)"));
+                changes.push(format!("DELETE {MOVED_OUT}/{id} (the records and private key of an export that never fenced)"));
                 if let Some(b) = bundle {
-                    changes.push(format!("then delete the bundle at {b} yourself (it can never be imported: its token is gone)"));
+                    changes.push(format!("then delete the bundle at {b} yourself (it never goes live: its key is gone)"));
                 }
             } else {
                 changes.push(format!("the export of move {id} stopped before it fenced; nothing of it is left here but its gate"));
             }
         }
     } else if fence.as_ref().is_some_and(|f| f.direction == "in" && f.move_id == id) {
-        bail!("the import of move {id} did not finish: run the same import again");
+        bail!("the import of move {id} is fenced here: run the same import again (or `deploy move live`), or `deploy move discard --move-id {id}`");
     } else {
         changes.push(format!("the import of move {id} left only its gate ({})", if root.join(MOVED_IN).join(format!("{id}.json")).exists() { "it is recorded as imported" } else { "nothing was installed" }));
     }
@@ -2109,7 +2483,6 @@ pub fn abort(root: &Path, txn: &str, dry_run: bool, lock_timeout: Duration) -> R
             if dir.exists() {
                 std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
             }
-            delete_token(&id)?;
         }
         restore_gate::open(&root, txn)
     })();
@@ -2151,7 +2524,10 @@ pub fn retire_changes(root: &Path, move_id: &str) -> Result<Vec<String>> {
             "move {AUTH_DIR} (a login state an interrupted export left in the workspace) to {MOVED_OUT}/{move_id}/state/{AUTH_DIR}"
         ));
     }
-    c.push(format!("DELETE ~/{TOKEN_DIR}/{move_id}.token if present"));
+    if key_path(root, move_id).exists() {
+        c.push(format!("DELETE {MOVED_OUT}/{move_id}/{KEY_FILE} (the move's private key)"));
+    }
+    c.push(format!("keep {MOVED_OUT}/{move_id}/{SIG_FILE}: `hand-over confirm` with the target's receipt prints the go-live code again"));
     c.push(format!(
         "write {} (the control-plane commands and databases are refused here from now on)",
         restore_gate::ELSEWHERE_PATH
@@ -2169,10 +2545,13 @@ pub fn retire_refusals(root: &Path, move_id: &str, checks: &RetireChecks) -> Res
         return Ok(r);
     }
     match decision(&root, move_id)? {
-        Some(d) if d.decision == "handed" => {}
+        Some(d) if d.decision == "handed" && sig_path(&root, move_id).exists() => {}
+        Some(d) if d.decision == "handed" => r.push(format!(
+            "move {move_id} was confirmed but no go-live code was signed (interrupted): run `hand-over confirm` with the target's receipt again first"
+        )),
         Some(d) => r.push(format!("move {move_id} was {} here; there is nothing to retire", d.decision)),
         None => r.push(format!(
-            "move {move_id} was never handed over (no import on the target asked for it); the target does not run it"
+            "move {move_id} was never handed over (no `hand-over confirm` signed a go-live code); the target does not run it"
         )),
     }
     if checks.role.as_deref() != Some("node") {
@@ -2196,7 +2575,8 @@ pub fn retire_refusals(root: &Path, move_id: &str, checks: &RetireChecks) -> Res
 
 /// After the target runs: move the stale state the bundle carried out of
 /// the way on the source, delete the stale copy of the login state (review
-/// L5) and lift the fence, so the source can run as a node. Refused while
+/// L5) and lift the fence, so the source can run as a node. Only once the
+/// go-live code was signed; it stays printable afterwards (review r4 L1). Refused while
 /// this machine's role is not `node` or any control job is installed or
 /// loaded here (review H3). Returns the folder the state went to.
 pub fn retire(root: &Path, move_id: &str, checks: &RetireChecks) -> Result<PathBuf> {
@@ -2247,7 +2627,7 @@ pub fn retire(root: &Path, move_id: &str, checks: &RetireChecks) -> Result<PathB
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("deleting {}", auth_copy.display())),
     }
-    delete_token(move_id).context("deleting the hand-over token")?;
+    delete_key(&root, move_id).context("deleting the move's private key")?;
     let rec_path = dir.join("move.json");
     let text = std::fs::read_to_string(&rec_path).with_context(|| format!("reading {}", rec_path.display()))?;
     let mut rec = serde_json::from_str::<MoveRecord>(&text).with_context(|| format!("parsing {}", rec_path.display()))?;
@@ -2269,9 +2649,15 @@ pub fn status(root: &Path) -> Result<String> {
             "fenced: the control plane moved out to {} (move {}, sequence {}, since {})\n",
             f.peer, f.move_id, f.seq, f.since
         )),
-        (Some(f), _) if f.direction == "in" => {
-            s.push_str(&format!("fenced: the import of move {} did not finish (since {}); run it again\n", f.move_id, f.since))
-        }
+        (Some(f), _) if f.direction == "in" => match std::fs::read_to_string(receipt_path(&root, &f.move_id)) {
+            Ok(r) => s.push_str(&format!(
+                "standby: move {} is imported here and waits for the source's go-live code (since {})\nreceipt: {}\n",
+                f.move_id,
+                f.since,
+                r.trim()
+            )),
+            Err(_) => s.push_str(&format!("fenced: the import of move {} did not finish (since {}); run it again\n", f.move_id, f.since)),
+        },
         (Some(f), _) => s.push_str(&format!("fenced: {} ({})\n", f.txn(), f.reason)),
         (None, Some(g)) => s.push_str(&format!("the restore gate is closed by {} ({})\n", g.txn, g.reason)),
         (None, None) => {}
@@ -2284,6 +2670,9 @@ pub fn status(root: &Path) -> Result<String> {
     }
     if let Some(e) = restore_gate::elsewhere(&root) {
         s.push_str(&format!("retired: the control plane runs on {} (move {}); the control-plane commands are refused here\n", e.peer, e.move_id));
+    }
+    if let Ok(t) = std::fs::read_to_string(root.join(MACHINE_ID_PATH)) {
+        s.push_str(&format!("machine id: {}\n", t.trim()));
     }
     s.push_str(&match live_state(&root) {
         LiveState::Live(w) => format!("live: this machine holds the control plane ({w})\n"),
@@ -2300,7 +2689,12 @@ pub fn status(root: &Path) -> Result<String> {
             rec.entries,
             if rec.peer.is_empty() { rec.other.clone() } else { rec.peer.clone() },
             match (rec.direction.as_str(), decision(&root, &rec.move_id).ok().flatten()) {
-                ("out", Some(d)) => format!(", {} at {}", d.decision, d.at),
+                ("out", Some(d)) => format!(
+                    ", {} at {}{}",
+                    d.decision,
+                    d.at,
+                    d.target_id.map(|t| format!(" for machine {t}")).unwrap_or_default()
+                ),
                 ("out", None) => ", not handed over".to_string(),
                 _ => String::new(),
             } + &rec.reopened_at.map(|r| format!(", reopened at {r}")).unwrap_or_default(),

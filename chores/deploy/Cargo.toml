@@ -22,6 +22,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 libc = "0.2"
 sha2 = "0.10"
+# The move's public key in the manifest (review r4 M1).
+base64 = "0.22"
 # Same version as chores/backup: one libsqlite3-sys in the workspace.
 rusqlite = { version = "0.32", features = ["backup"] }
 

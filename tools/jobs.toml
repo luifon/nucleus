@@ -40,7 +40,13 @@
 # template for that platform), systemd_service (extra [Service] lines),
 # persistent (systemd calendar timers: run a slot missed while the machine
 # was off once at boot; default true), notes (comment text in both
-# templates).
+# templates), gate (the nucleus command the job runs, as the restore gate
+# names it; default the word after {bin} or another path to a nucleus
+# binary; a node job needs one).
+#
+# The node role's gate commands are also generated into
+# core/src/restore_gate_node_jobs.rs: a retired control plane (a node, ADR-047)
+# runs exactly these jobs plus the operator's node tools.
 
 [[job]]
 name = "discord"
@@ -220,6 +226,7 @@ supervisor exits at once (supervisor.lock); with no open window and no
 transaction the supervisor exits 0. Before the first install there is no
 location file and the job exits 0. KillMode=process: when the job ends,
 systemd does not kill a supervisor the install started."""
+gate = "generations"
 command = ["/bin/sh", "-c", "root=\"{root}\"; loc=\"$root/memory/generations-location\"; [ -f \"$loc\" ] || exit 0; dir=\"$(cat \"$loc\")\"; sup=\"$dir/supervisor/nucleus\"; [ -x \"$sup\" ] || exit 0; exec \"$sup\" generations supervise --root \"$root\" --dir \"$dir\""]
 interval = 60
 run_at_load = true
