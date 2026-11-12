@@ -778,7 +778,7 @@ fn deny_except(dir: &Path, keep: &dyn Fn(&std::ffi::OsStr) -> bool, allowed: &[P
             continue;
         }
         let p = dir.join(&name);
-        if allowed.iter().any(|a| *a == p) {
+        if allowed.contains(&p) {
             continue;
         }
         if allowed.iter().any(|a| a.starts_with(&p)) {

@@ -148,6 +148,7 @@ pub const LOCAL_STORAGE: &str = r#"/*nucleus:local_storage*/(() => {
 /// - any other attribute holds it;
 /// - the rendered text of the document, or the text of a shadow root,
 ///   holds it.
+///
 /// Field values and `value` attributes are emptied; the rest cannot be.
 ///
 /// Mode `start` (before the first frame): every non-empty password field
