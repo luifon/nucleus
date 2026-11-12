@@ -145,7 +145,8 @@ mod tests {
         let mut found = Vec::new();
         for _ in 0..50 {
             found = under(&[t.path().to_path_buf()]).unwrap();
-            if !found.is_empty() {
+            // Until the child's `exec sleep`: before it, it is still `sh`.
+            if found.iter().any(|h| h.command.contains("sleep")) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
