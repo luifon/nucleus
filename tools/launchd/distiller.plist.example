@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control
+  Nucleus daily diary distillation
+
+  ADR-016: consolidated single daily pass (was distiller-hourly +
+  distiller-weekly). One invocation extracts diary candidates, judges them
+  (promote to T2 / merge / archive to vault / drop), and prunes.
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>__LAUNCHD_PREFIX__.distiller</string>
-    <!-- ADR-016: consolidated single daily pass (was distiller-hourly +
-         distiller-weekly). One invocation extracts diary candidates, judges
-         them (promote to T2 / merge / archive to vault / drop), and prunes. -->
     <key>ProgramArguments</key>
     <array>
         <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>
@@ -26,12 +32,9 @@
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
     <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>4</integer>
-        <key>Minute</key>
-        <integer>0</integer>
-    </dict>
+    <array>
+        <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+    </array>
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>

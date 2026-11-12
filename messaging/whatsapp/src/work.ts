@@ -24,6 +24,7 @@
 //      `cleanupLegacyGroups`), then drop their tables.
 
 import { DatabaseSync } from "node:sqlite";
+import { openGatedDb } from "./restore_gate.js";
 import { normalizeSenderId } from "./config.js";
 import { isWorkSource, workSource } from "./target_policy.js";
 import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
@@ -321,7 +322,7 @@ export class WorkStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
+    this.db = openGatedDb(dbPath);
     this.db.exec(`PRAGMA journal_mode = WAL;`);
     this.db.exec(`PRAGMA busy_timeout = 5000;`);
     renameLegacyTables(this.db);

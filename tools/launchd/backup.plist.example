@@ -1,15 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+  nucleus-roles: control node
+  Nucleus daily encrypted backup (ADR-039)
+
+  ADR-039: the daily encrypted backup. The service manager wakes it every 15
+  minutes (at :00, :15, :30, :45); the command itself decides whether the
+  [backup] cron in nucleus.toml (default 05:30) is due, so a missed slot runs
+  at the next wake. On the Mac restic writes to the homelab over SFTP with the
+  password from the login Keychain; on the homelab it writes to the local HDD
+  with the password from [backup] password_file (ADR-047). No claude session.
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>__LAUNCHD_PREFIX__.backup</string>
-    <!-- ADR-039: the daily encrypted backup to the homelab HDD. launchd
-         wakes it every 15 minutes (at :00, :15, :30, :45); the command
-         itself decides whether the [backup] cron in nucleus.toml (default
-         05:30) is due, so a missed slot runs at the next wake. restic comes
-         from Homebrew (PATH); ssh reads ~/.ssh/config; the repository
-         password comes from the login Keychain. No claude session. -->
     <key>ProgramArguments</key>
     <array>
         <string>__USER_HOME__/Development/nucleus/target/release/nucleus</string>

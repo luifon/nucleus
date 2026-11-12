@@ -508,7 +508,7 @@ pub fn run(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request) -> R
     txn::save(l, &t).map_err(not_started)?;
     if quiesced {
         if let Err(e) = prepare(l, cfg, deps, req, &p.actions, &mut t, &mut r) {
-            return match abort_preparing(l, deps, &r) {
+            return match abort_preparing(l, deps, &t.id, &r) {
                 Ok(()) => Err(not_started(e)),
                 Err(undo) => Err(e.context(format!(
                     "undoing the preparation failed ({undo:#}); the journal keeps the jobs to start, and the next recovery starts them"
@@ -613,8 +613,10 @@ fn check_reconciliation(l: &Layout, r: &RollbackTxn) -> Result<()> {
 /// open the gate, release the writers lock, remove the saved copies,
 /// allocate the reserve again, start the listed jobs, remove the journal.
 /// The journal stays when a job cannot be started.
-pub fn abort_preparing(l: &Layout, deps: &Deps, r: &RollbackTxn) -> Result<()> {
-    nucleus_core::restore_gate::open(&l.root)?;
+pub fn abort_preparing(l: &Layout, deps: &Deps, txn: &str, r: &RollbackTxn) -> Result<()> {
+    // Only this rollback's gate: a gate of another transaction, and the
+    // ADR-047 move fence, stay (review H1).
+    nucleus_core::restore_gate::open_if_own(&l.root, txn)?;
     nucleus_core::restore_gate::release_exclusive(&l.root);
     if let Some(d) = &r.replaced_dir {
         let _ = std::fs::remove_dir_all(d);
@@ -680,7 +682,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                     Err(e) => Some(format!("planning again before the binary moves failed: {e:#}")),
                 };
                 if let Some(why) = why {
-                    abort_preparing(l, deps, r).with_context(|| format!("{why}; undoing the preparation failed"))?;
+                    abort_preparing(l, deps, &t.id, r).with_context(|| format!("{why}; undoing the preparation failed"))?;
                     return Err(not_started(anyhow!("{why}; nothing was changed")));
                 }
             }
@@ -782,7 +784,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
         let _ = crate::install::rotate(l, &state, window.as_ref());
 
         if r.quiesced {
-            nucleus_core::restore_gate::open(&l.root)?;
+            nucleus_core::restore_gate::open(&l.root, &t.id)?;
             nucleus_core::restore_gate::release_exclusive(&l.root);
         }
         r.phase = Phase::Restarting;

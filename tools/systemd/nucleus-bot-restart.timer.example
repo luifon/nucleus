@@ -1,0 +1,23 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus daily recycle of the resident bots
+#
+# Daily recycle of the resident bots at 04:00 local. Resident workers
+# accumulate in-process state (wedged handlers, stale session-pool entries,
+# spawn-day date anchor); periodic jobs are excluded by the script since they
+# already spawn fresh per fire. One-shot per fire: never run at load
+# (installing must not bounce every bot mid-day) and never kept alive (the
+# script exits by design).
+#
+# Starts nucleus-bot-restart.service; enable the timer, not the service.
+
+[Unit]
+Description=Start: Nucleus daily recycle of the resident bots
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 __TZ__
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -384,3 +384,25 @@ No test contacts a provider or reads a real repository or password.
   its alert cover the backup's wait.
 - The overdue check needs one observed run; a job that never ran once is not
   reported (the first manual run of the setup covers it).
+
+## ADR-047: the backup on the homelab (2026-11-11)
+
+With the control plane on the homelab (ADR-047 final state), the homelab
+backs itself up with the same `nucleus backup` job:
+
+- `NUCLEUS_BACKUP_REPOSITORY` may be an absolute local path (a repository on
+  the homelab's HDD). The HDD guard runs the same `findmnt` probe through
+  `/bin/sh` instead of `ssh` (`guard::Repo::Local`), so a path on the root
+  filesystem (the HDD not mounted) is refused exactly as over SSH.
+- `[backup] password_file` replaces the login Keychain: an absolute (or
+  `~/`) path to a regular file, not a link, readable by its owner only;
+  restic gets `--password-file`. On a system other than macOS it is
+  required. The SFTP options are passed only for an `sftp:` repository.
+- `offsite_status` is the local status file there (`ssh:` with a local
+  repository is refused: there is no other host to read it from).
+- The Mac keeps its own backup of what only it holds, to its own
+  repository on the homelab over SFTP, with a separate `snapshot_host`
+  (`tools/deploy/nucleus.mac.toml.example`).
+
+The job is generated for both platforms from `tools/jobs.toml` (job
+`backup`, roles control and node).

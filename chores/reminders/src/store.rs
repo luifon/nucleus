@@ -1314,6 +1314,11 @@ struct SeedRow {
     channels: &'static [&'static str],
     /// Opt into daily-session continuity (one claude session per day).
     daily_session: bool,
+    /// ADR-024 condition watcher: (command, mode).
+    condition: Option<(&'static str, &'static str)>,
+    /// Also deliver to ntfy when it is configured on this machine (ADR-037):
+    /// an alert about the WhatsApp bot itself must not depend on it.
+    ntfy_when_configured: bool,
 }
 
 const DEFAULT_SEEDS: &[SeedRow] = &[
@@ -1336,6 +1341,27 @@ const DEFAULT_SEEDS: &[SeedRow] = &[
         one_shot: false,
         channels: &[CHANNEL_WHATSAPP_DM],
         daily_session: true,
+        condition: None,
+        ntfy_when_configured: false,
+    },
+    // ADR-047 (the control plane on the homelab): the heartbeat's
+    // deterministic half for the machine's services. Every 5 minutes
+    // `tools/systemd/check.sh --alert` checks the Nucleus user units, the
+    // system units the control plane needs (Tailscale, Caddy, the signer),
+    // Syncthing and linger; it fires once when something goes down
+    // (`change`), with the failing checks as evidence, and again only after
+    // everything passed in between. On a machine without systemd (the Mac)
+    // the check exits 1 and nothing fires. No claude session.
+    SeedRow {
+        title: "homelab-services",
+        body: "⚠️ A service on the control plane is down (ADR-047). Run tools/systemd/check.sh on the homelab.",
+        system_prompt: None,
+        cron: "*/5 * * * *",
+        one_shot: false,
+        channels: &[CHANNEL_WHATSAPP_DM],
+        daily_session: false,
+        condition: Some(("tools/systemd/check.sh --alert", "change")),
+        ntfy_when_configured: true,
     },
 ];
 
@@ -1356,7 +1382,10 @@ async fn seed_reminders(pool: &SqlitePool, seeds: &[SeedRow]) -> Result<()> {
         }
 
         let next = next_match_utc(seed.cron, Utc::now(), tz)?;
-        let channels: Vec<String> = seed.channels.iter().map(|s| s.to_string()).collect();
+        let mut channels: Vec<String> = seed.channels.iter().map(|s| s.to_string()).collect();
+        if seed.ntfy_when_configured && nucleus_core::ntfy::NtfyConfig::from_env().is_some() {
+            channels.push(CHANNEL_NTFY.to_string());
+        }
         let id = insert_with_channels(
             pool,
             Some(seed.title),
@@ -1367,7 +1396,7 @@ async fn seed_reminders(pool: &SqlitePool, seeds: &[SeedRow]) -> Result<()> {
             &channels,
             "system",
             seed.system_prompt,
-            None,
+            seed.condition,
             None,
             None,
         )
@@ -1484,6 +1513,8 @@ mod seed_tests {
         one_shot: false,
         channels: &[CHANNEL_DISCORD_HOME],
         daily_session: false,
+        condition: None,
+        ntfy_when_configured: false,
     }];
 
     /// Seeding twice inserts one row; the row starts active with a
@@ -1569,7 +1600,7 @@ mod seed_tests {
     /// The default seed set is the ADR-026 heartbeat only, with its
     /// daily-session flag applied.
     #[tokio::test]
-    async fn default_seeds_are_the_heartbeat() {
+    async fn default_seeds_are_the_heartbeat_and_the_homelab_services_watch() {
         let pool = temp_pool("defaults").await;
         seed_default_reminders(&pool).await.unwrap();
         let all: Vec<Reminder> = list_all(&pool, true, true)
@@ -1578,9 +1609,17 @@ mod seed_tests {
             .into_iter()
             .filter(|r| r.created_by == "system")
             .collect();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].title.as_deref(), Some("heartbeat"));
-        assert!(all[0].daily_session);
+        assert_eq!(all.len(), 2);
+        let by = |t: &str| all.iter().find(|r| r.title.as_deref() == Some(t)).unwrap_or_else(|| panic!("no {t}"));
+        assert!(by("heartbeat").daily_session);
+        let svc = by("homelab-services");
+        assert_eq!(svc.condition_cmd.as_deref(), Some("tools/systemd/check.sh --alert"));
+        assert_eq!(svc.condition_mode.as_deref(), Some("change"));
+        assert!(svc.system_prompt.is_none(), "deterministic: no claude session");
+        assert!(!svc.daily_session);
+        // Seeding again adds nothing.
+        seed_default_reminders(&pool).await.unwrap();
+        assert_eq!(list_all(&pool, true, true).await.unwrap().iter().filter(|r| r.created_by == "system").count(), 2);
     }
 }
 

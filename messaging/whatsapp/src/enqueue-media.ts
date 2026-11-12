@@ -29,6 +29,7 @@ import { ChatSessionStore, OutboundQueueStore, type OutboundKind } from "./db.js
 import { DocStore } from "./docstore.js";
 import { makeVaultManifestHook } from "./docstore_vault.js";
 import { enqueueRefusal } from "./target_policy.js";
+import { exitWhileGateClosed } from "./restore_gate.js";
 
 function fail(msg: string): never {
   console.error(JSON.stringify({ error: msg }));
@@ -59,6 +60,8 @@ function main(): void {
   const workspaceRoot =
     process.env.NUCLEUS_WORKSPACE_ROOT ??
     path.resolve(import.meta.dirname, "..", "..", "..");
+  // A fenced or restoring workspace takes no row (ADR-047 review M1).
+  exitWhileGateClosed(workspaceRoot, "enqueue-media");
   const config = loadConfig(workspaceRoot, false);
   const flags = parseArgs(process.argv.slice(2));
   // The target first, whoever the caller is: only the operator's DM or a

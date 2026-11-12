@@ -15,6 +15,7 @@ import {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
+import { exitWhileGateClosed } from "./restore_gate.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import path from "node:path";
 
@@ -27,6 +28,8 @@ async function main() {
   const workspaceRoot =
     process.env.NUCLEUS_WORKSPACE_ROOT ??
     path.resolve(import.meta.dirname, "..", "..", "..");
+  // The login state belongs to the live control plane (ADR-047 review M1).
+  exitWhileGateClosed(workspaceRoot, "list-groups");
 
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);

@@ -255,6 +255,10 @@ async fn redact_db(path: &Path, index: bool, r: &Redactor<'_>, out: &mut Applied
     if !path.exists() {
         return Ok(());
     }
+    // Every write to a database under memory/ is admitted through the gate
+    // (ADR-043), and refused on a retired machine unless it stays there
+    // (ADR-047 review M-D).
+    crate::restore_gate::admit_db(path)?;
     let opts = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&format!("sqlite://{}", path.display()))?
         .busy_timeout(std::time::Duration::from_secs(5));
     let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.with_context(|| format!("opening {}", path.display()))?;

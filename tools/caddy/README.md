@@ -49,3 +49,27 @@ module (the stock/brew build does not). Fetch it from
 
 Certs live in `tools/caddy/data/` (gitignored); Caddy auto-renews them.
 Logs: `memory/caddy.log`.
+
+## The homelab (ADR-047 final state)
+
+In the final layout the homelab serves the dashboard and the Mac does not.
+
+```bash
+# On the homelab (Linux): render; then install the system unit with sudo.
+./tools/caddy/install.sh            # Caddyfile, nucleus-caddy.service (the token is never written here)
+./tools/caddy/install.sh --apply    # install to /etc/nucleus-caddy and start
+curl -sI --resolve <host>:443:<homelab tailnet IP> https://<host>/   # before the DNS moves
+
+# Move the record (dry run first; prints the rollback):
+./tools/caddy/dns-point.sh --to <homelab tailnet IP>
+./tools/caddy/dns-point.sh --to <homelab tailnet IP> --apply
+```
+
+`caddy.service.example` runs Caddy as a dynamic user with only
+`CAP_NET_BIND_SERVICE`; the token is in `/etc/nucleus-caddy/caddy.env`
+(root, 0600), never in the unit. The binary is the same custom build with
+`caddy-dns/cloudflare`, at `/usr/local/bin/caddy`.
+
+On the Mac with `NUCLEUS_MACHINE_ROLE=node`, `install.sh` leaves the
+dashboard block out; with no `NUCLEUS_EXTRA_TAILNET_SERVICES` it exits 3 and
+`tools/launchd/install.sh` removes the Mac's Caddy daemon.

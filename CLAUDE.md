@@ -106,6 +106,14 @@ Use `__USER_HOME__` and let `tools/launchd/install.sh` substitute `$HOME`
 at install time. We've hit this once — the discord bot couldn't find
 `claude` when launchd-spawned despite a working shell. Don't recreate.
 
+The same holds for the systemd user units on Linux (ADR-047). Both sets of
+templates are generated from `tools/jobs.toml`: edit a job there, run
+`./target/release/nucleus deploy units write`, and never edit a
+`tools/launchd/*.plist.example` or generated `tools/systemd/nucleus-*`
+template by hand (`cargo test -p deploy` fails on drift). Each machine's
+`NUCLEUS_MACHINE_ROLE` (`control` / `node`) decides which jobs its install
+script installs.
+
 ## Rule 6 — Outbound messages to shared audiences need explicit user authorization
 
 Both bots can technically send anywhere their accounts are authed for. Before

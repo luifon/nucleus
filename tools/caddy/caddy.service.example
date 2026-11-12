@@ -1,0 +1,49 @@
+# Caddy on a Linux control plane (ADR-047 final state: the homelab serves
+# the dashboard), as a systemd *system* service. The Linux counterpart of
+# caddy.plist.example; same perimeter as ADR-011: Caddy binds only the
+# machine's tailnet address, the certificate comes through the DNS-01
+# challenge, the dashboard is never public.
+#
+# Rendered by tools/caddy/install.sh (no placeholders here: the paths are
+# fixed system paths). `tools/caddy/install.sh --apply` installs, as root:
+#
+#   /etc/nucleus-caddy/Caddyfile   rendered Caddyfile (root:root 0644)
+#   /etc/nucleus-caddy/caddy.env   CF_API_TOKEN=… (root:root 0600; systemd
+#                                  reads it as root before dropping to the
+#                                  caddy user, so the token never sits in a
+#                                  file the workspace user can read)
+#   /usr/local/bin/caddy           the custom build with caddy-dns/cloudflare
+#   /etc/systemd/system/nucleus-caddy.service   this file
+#
+# The service runs as the dynamic user `nucleus-caddy` with only the
+# capability to bind :443; its certificates live in its state directory
+# (/var/lib/nucleus-caddy).
+
+[Unit]
+Description=Caddy for the Nucleus dashboard on the tailnet (ADR-011, ADR-047)
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+
+[Service]
+Type=notify
+DynamicUser=yes
+User=nucleus-caddy
+StateDirectory=nucleus-caddy
+Environment=XDG_DATA_HOME=/var/lib/nucleus-caddy
+Environment=XDG_CONFIG_HOME=/var/lib/nucleus-caddy
+EnvironmentFile=/etc/nucleus-caddy/caddy.env
+ExecStart=/usr/local/bin/caddy run --config /etc/nucleus-caddy/Caddyfile --adapter caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/nucleus-caddy/Caddyfile --adapter caddyfile --force
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,14 +1,28 @@
-# Starts nucleus-generations-supervisor.service every minute and one minute
-# after boot (launchd's StartInterval=60 and RunAtLoad). While a supervisor
-# still runs, the timer does not start a second one. Render and enable steps
-# are in the header of nucleus-generations-supervisor.service.example.
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control node
+# Nucleus update window supervisor (ADR-043)
+#
+# ADR-043 window supervisor. The install starts the supervisor itself; this
+# job starts it again every minute and at load, so an open check window, and
+# an install or rollback that a crash or a reboot interrupted (txn.json), are
+# continued. The generations directory is read from
+# memory/generations-location, which every install writes with the configured
+# [generations] dir, so the job needs neither nucleus.toml nor the default
+# path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
+# binary, never target/release/nucleus (the build under check). A second
+# supervisor exits at once (supervisor.lock); with no open window and no
+# transaction the supervisor exits 0. Before the first install there is no
+# location file and the job exits 0. KillMode=process: when the job ends,
+# systemd does not kill a supervisor the install started.
+#
+# Starts nucleus-generations-supervisor.service; enable the timer, not the service.
 
 [Unit]
-Description=Start the Nucleus update window supervisor every minute (ADR-043)
+Description=Start: Nucleus update window supervisor (ADR-043)
 
 [Timer]
-OnBootSec=1min
-OnUnitActiveSec=1min
+OnBootSec=60s
+OnUnitActiveSec=60s
 AccuracySec=5s
 
 [Install]

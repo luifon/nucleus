@@ -1,33 +1,22 @@
-# ADR-043 window supervisor on a Linux machine, as a systemd *user* service
-# started by nucleus-generations-supervisor.timer.example (the Linux
-# counterpart of tools/launchd/generations-supervisor.plist.example).
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control node
+# Nucleus update window supervisor (ADR-043)
 #
-# The install starts the supervisor itself; this job starts it again every
-# minute and after boot, so an open check window, and an install or rollback
-# that a crash or a reboot interrupted (txn.json), are continued. The
-# generations directory is read from memory/generations-location, which every
-# install writes, so the job needs neither nucleus.toml nor the default path.
-# It runs <dir>/supervisor/nucleus, the copy of the rollback target's binary,
-# never target/release/nucleus (the build under check). A second supervisor
-# exits at once (supervisor.lock); with no open window and no transaction the
-# supervisor exits 0. Before the first install there is no location file and
-# the job exits 0.
+# ADR-043 window supervisor. The install starts the supervisor itself; this
+# job starts it again every minute and at load, so an open check window, and
+# an install or rollback that a crash or a reboot interrupted (txn.json), are
+# continued. The generations directory is read from
+# memory/generations-location, which every install writes with the configured
+# [generations] dir, so the job needs neither nucleus.toml nor the default
+# path. It runs <dir>/supervisor/nucleus, the copy of the rollback target's
+# binary, never target/release/nucleus (the build under check). A second
+# supervisor exits at once (supervisor.lock); with no open window and no
+# transaction the supervisor exits 0. Before the first install there is no
+# location file and the job exits 0. KillMode=process: when the job ends,
+# systemd does not kill a supervisor the install started.
 #
-# The workspace root below is __USER_HOME__/Development/nucleus, as in the
-# launchd template; change both paths when the checkout is elsewhere.
-# Render and enable, as the user that runs the Nucleus jobs:
-#
-#   for f in service timer; do
-#     sed "s|__USER_HOME__|$HOME|g" tools/systemd/nucleus-generations-supervisor.$f.example \
-#       > ~/.config/systemd/user/nucleus-generations-supervisor.$f
-#   done
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now nucleus-generations-supervisor.timer
-#   loginctl enable-linger "$USER"     # run without a login session
-#
-# A restore never stops this job (it is not a writer). KillMode=process: when
-# the job ends, systemd does not kill a supervisor the install started.
-# TimeoutStartSec=infinity: a supervisor runs for the whole check window.
+# Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
+# PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
 
 [Unit]
 Description=Nucleus update window supervisor (ADR-043)
@@ -35,7 +24,8 @@ Description=Nucleus update window supervisor (ADR-043)
 [Service]
 Type=oneshot
 WorkingDirectory=__USER_HOME__/Development/nucleus
-ExecStart=/bin/sh -c 'root="__USER_HOME__/Development/nucleus"; loc="$root/memory/generations-location"; [ -f "$loc" ] || exit 0; dir="$(cat "$loc")"; sup="$dir/supervisor/nucleus"; [ -x "$sup" ] || exit 0; exec "$sup" generations supervise --root "$root" --dir "$dir"'
+ExecStart=/bin/sh -c "root=\"__USER_HOME__/Development/nucleus\"; loc=\"$$root/memory/generations-location\"; [ -f \"$$loc\" ] || exit 0; dir=\"$$(cat \"$$loc\")\"; sup=\"$$dir/supervisor/nucleus\"; [ -x \"$$sup\" ] || exit 0; exec \"$$sup\" generations supervise --root \"$$root\" --dir \"$$dir\""
+Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
 Environment=NUCLEUS_CLAUDE_BIN=__USER_HOME__/.local/bin/claude
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin

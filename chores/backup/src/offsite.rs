@@ -1045,7 +1045,12 @@ pub fn status_location(setting: &str, repository: Option<&str>) -> Result<Status
             bail!("[backup] offsite_status: `ssh:` needs an absolute path");
         }
         let repo = repository.context("[backup] offsite_status uses ssh: but NUCLEUS_BACKUP_REPOSITORY is not set")?;
-        let host = crate::guard::parse_sftp_repo(repo)?.host;
+        let host = match crate::guard::parse_repo(repo)? {
+            crate::guard::Repo::Sftp(r) => r.host,
+            crate::guard::Repo::Local { .. } => {
+                bail!("[backup] offsite_status: the repository is local (this is the homelab); give the status file's absolute path, not ssh:")
+            }
+        };
         return Ok(StatusLocation::Ssh { host, path: path.to_string() });
     }
     let p = PathBuf::from(setting);

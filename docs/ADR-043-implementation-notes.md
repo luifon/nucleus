@@ -277,6 +277,15 @@ lock and the gate apply in every case. The early check in
 `nucleus/src/main.rs` still refuses non-exempt commands at start, for a
 clear message. An unreadable gate file counts as closed.
 
+The gate has an owner (ADR-047 review H1): `close` and `acquire_exclusive`
+refuse a gate another transaction holds, `open(root, txn)` removes only the
+gate its own transaction closed, and the undo path opens it only when it is
+its own (`open_if_own`). `acquire_exclusive` also refuses while the machine
+carries the ADR-047 move fence (`memory/move-fence.json`): a rollback on a
+fenced machine does not start. The fence counts as a closed gate for every
+writer and the early check; only `nucleus deploy move` (the one `deploy`
+subcommand exempt from the early check) sets and lifts it.
+
 **Authorization (§4).** The epoch is incremented before the first database
 changes. Confirmations record the epoch they were asked in (`work.db`
 migration 15; rows that exist at the migration get 0), and

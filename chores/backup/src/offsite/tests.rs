@@ -1191,7 +1191,7 @@ async fn the_report_turns_a_failed_status_into_an_item_and_one_alert() {
     write_status(&state, &st).unwrap();
     let loc = StatusLocation::Local(state.join(STATUS_FILE));
     let cfg = nucleus_core::config::BackupConfig::default();
-    let alerts = crate::Alerts { enabled: true, target: Some("5511999999999@s.whatsapp.net".into()) };
+    let alerts = crate::Alerts { enabled: true, target: Some("5511999999999@s.whatsapp.net".into()), channels: vec!["whatsapp-dm".into()], ntfy: None };
     let now = DateTime::parse_from_rfc3339("2026-11-11T04:00:00Z").unwrap().with_timezone(&Utc);
     assert_eq!(report(&ws, &loc, &cfg, &alerts, now).await.unwrap(), 1);
     assert_eq!(report(&ws, &loc, &cfg, &alerts, now).await.unwrap(), 0, "the same run alerts once");

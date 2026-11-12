@@ -363,11 +363,20 @@ pub struct ChannelAlerter {
     pub channels: Vec<String>,
 }
 
+impl ChannelAlerter {
+    /// The channels an alert uses on this machine: on a retired machine (an
+    /// ADR-047 node) the WhatsApp queue is refused, so `whatsapp-dm` goes
+    /// through ntfy (review r4 M3).
+    pub fn channels_here(&self) -> Vec<String> {
+        nucleus_core::restore_gate::alert_channels_here(&self.root, &self.channels)
+    }
+}
+
 impl Alerter for ChannelAlerter {
     fn alert(&self, key: &str, text: &str) {
         let line = serde_json::json!({ "at": store::now(), "key": key, "text": text });
         let _ = store::append_line(&self.log, &line.to_string());
-        for ch in &self.channels {
+        for ch in &self.channels_here() {
             let res = deliver(&self.root, ch, key, text);
             // `deliver` closed its database; the supervisor, which runs for
             // the whole window, must not keep a restore waiting.
@@ -477,6 +486,25 @@ mod tests {
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    /// ADR-047 review r4 M3: an update window alert on a retired machine (a
+    /// node) never targets the WhatsApp queue, which is refused there.
+    #[test]
+    fn r4_window_alerts_on_a_retired_node_go_through_ntfy() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("ws");
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let a = ChannelAlerter { root: root.clone(), log: t.path().join("alerts.log"), channels: vec!["whatsapp-dm".into()] };
+        assert_eq!(a.channels_here(), vec!["whatsapp-dm".to_string()]);
+        nucleus_core::restore_gate::set_elsewhere(
+            &root,
+            &nucleus_core::restore_gate::Elsewhere { move_id: "m1".into(), peer: "homelab".into(), since: "now".into() },
+        )
+        .unwrap();
+        assert_eq!(a.channels_here(), vec!["ntfy".to_string()]);
+        assert!(deliver(&root, "whatsapp-dm", "k", "t").is_err(), "the queue itself is refused on a node");
+        nucleus_core::restore_gate::release_shared(&root);
     }
 
     #[test]
