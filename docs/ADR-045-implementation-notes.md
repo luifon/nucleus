@@ -559,11 +559,34 @@ runs with `NotBuiltBrowser` and every login fails.
 broker's user with `--remote-debugging-pipe` (the protocol runs over fds 3
 and 4, only the broker holds the other ends; no TCP port), `--headless=new`,
 a fresh `--user-data-dir` from `tempfile` (mode 0700, removed at close), an
-environment of only `HOME` (that directory) and `PATH`, no extensions, sync,
+environment of only `PATH` and the broker's own `HOME`, no extensions, sync,
 background networking, component updates, pings, crash reporter or password
 store. Certificate errors are never ignored outside the tests. The login
-runs in an in-memory browser context (`Target.createBrowserContext`); close
-disposes it, closes the browser, kills the process and removes the profile.
+runs in an in-memory browser context (`Target.createBrowserContext`). Close
+disposes the browser context, sends `Browser.close`, waits up to
+`EXIT_LIMIT` (10 seconds) for the process to exit, kills it only when it is
+still running after that, and removes the profile directory. A context
+dropped without `close` (a panic, the runtime shutting down while a step is
+held) and a failed `CdpContext::open` kill the process at once; they leave
+only the profile directory, which `TempDir` removes.
+
+**Why `HOME` is the broker's own.** With any other `HOME`, macOS finds no
+login keychain and shows a "Keychain Not Found" dialog when Chrome starts.
+`--use-mock-keychain` and `--password-store=basic` keep the browser away
+from the keychain itself. No test or production path starts the browser
+with another `HOME`.
+
+**Why `MacAppCodeSignClone` is disabled.** On macOS Chrome copies its app
+bundle at every start into
+`<user temp>/../X/<bundle id>.code_sign_clone/code_sign_clone.XXXXXX` and
+deletes the copy only on a normal exit, so every killed browser left one
+copy behind. The copy keeps the main executable as a hard link of the
+installed one, so a folder cannot be matched to the process that made it
+and deleted afterwards. The feature is in the only `--disable-features`
+argument: the browser makes no copy, and a killed browser leaves nothing
+behind. The copy only keeps a long-running browser's code signature valid
+across an update of the installed app; a login's browser lives for one
+login. The real-Chrome suite leaves no new clone folder.
 
 **Arming every target before it runs.** Browser-level `Target.setAutoAttach`
 with `waitForDebuggerOnStart` (pages, frames, workers, shared and service
