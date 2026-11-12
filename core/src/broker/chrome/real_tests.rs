@@ -815,3 +815,56 @@ async fn real_browser_live_view_lets_the_operator_type_a_first_letter() {
     live.stop().await;
     ctx.close().await;
 }
+
+/// Every code-sign clone folder of this user's Chrome builds now on disk
+/// (`<user temp>/../X/<bundle id>.code_sign_clone/code_sign_clone.*`); none
+/// off macOS.
+fn clone_dirs() -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: confstr writes at most buf.len() bytes, NUL included.
+        let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+        assert!(n > 0 && n <= buf.len(), "no user temp folder");
+        let t = std::ffi::CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap();
+        let root = std::fs::canonicalize(t).unwrap().parent().unwrap().join("X");
+        for parent in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            if !parent.file_name().to_string_lossy().ends_with(".code_sign_clone") {
+                continue;
+            }
+            for d in std::fs::read_dir(parent.path()).into_iter().flatten().flatten() {
+                if d.file_name().to_string_lossy().starts_with("code_sign_clone.") {
+                    out.insert(d.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A launch and close, and a launch and kill (the context dropped without
+/// a close, as on a panic in the login), leave no code-sign clone folder:
+/// Chrome deletes its own only on a normal exit, so the broker starts it
+/// with the copy turned off. No folder appears while it runs either.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs NUCLEUS_TEST_CHROME; run on the Mac with --ignored"]
+async fn real_browser_leaves_no_code_sign_clone_folder() {
+    use crate::broker::browser::LoginBrowser;
+    let b = ChromeBrowser::for_test(chrome(), Vec::new());
+    for kill in [false, true] {
+        let case = if kill { "a launch and kill" } else { "a launch and close" };
+        let before = clone_dirs();
+        let ctx = b.new_context().await.unwrap();
+        // Chrome makes its copy within about a second of the start.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let running: Vec<_> = clone_dirs().difference(&before).cloned().collect();
+        if kill {
+            drop(ctx);
+        } else {
+            ctx.close().await;
+        }
+        let left: Vec<_> = clone_dirs().difference(&before).cloned().collect();
+        assert!(running.is_empty() && left.is_empty(), "{case}: clone folders while running {running:?}, left {left:?}");
+    }
+}

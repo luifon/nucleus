@@ -254,15 +254,25 @@ struct Found {
     object: String,
 }
 
+/// The process behind a context: the real browser ([`super::ChromeBrowser`]);
+/// the tests' scripted peer has none.
+pub trait BrowserProcess: Send {
+    /// The process has exited.
+    fn exited(&mut self) -> bool;
+    /// Kill the process if it is still there, wait for it, and remove what
+    /// it leaves behind.
+    fn finish(self: Box<Self>);
+}
+
 pub struct CdpContext {
     cdp: Arc<Cdp>,
     guard: Arc<Mutex<Guard>>,
     browser_context: String,
     main_target: String,
     handles: Vec<Found>,
-    /// Called when the context closes (the browser process, the proxy and
-    /// the profile directory of a real browser).
-    on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The browser process, the proxy and the profile directory of a real
+    /// browser, ended when the context closes.
+    process: Mutex<Option<Box<dyn BrowserProcess>>>,
     /// The egress proxy's permitted list, set with the interception's.
     proxy_permitted: Option<Arc<Mutex<Vec<HttpsOrigin>>>>,
 }
@@ -390,7 +400,7 @@ impl CdpContext {
         cdp: Arc<Cdp>,
         mut events: mpsc::UnboundedReceiver<Event>,
         proxy_permitted: Option<Arc<Mutex<Vec<HttpsOrigin>>>>,
-        on_close: Option<Box<dyn FnOnce() + Send>>,
+        process: Option<Box<dyn BrowserProcess>>,
     ) -> Result<Self, BrowserError> {
         let guard = Arc::new(Mutex::new(Guard::default()));
         {
@@ -407,7 +417,7 @@ impl CdpContext {
             browser_context: String::new(),
             main_target: String::new(),
             handles: Vec::new(),
-            on_close: Mutex::new(on_close),
+            process: Mutex::new(process),
             proxy_permitted,
         };
         let r = async {
@@ -777,10 +787,18 @@ impl BrowserContext for CdpContext {
         if !self.browser_context.is_empty() {
             let _ = self.cdp.send("Target.disposeBrowserContext", json!({ "browserContextId": self.browser_context }), None).await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Browser.close", json!({}), None)).await;
-        let f = self.on_close.lock().unwrap().take();
-        if let Some(f) = f {
-            f();
+        let closed = matches!(tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Browser.close", json!({}), None)).await, Ok(Ok(_)));
+        let p = self.process.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut p) = p {
+            // A browser that answered Browser.close exits on its own and so
+            // runs its own cleanup; it is killed only after EXIT_LIMIT.
+            if closed {
+                let deadline = Instant::now() + super::EXIT_LIMIT;
+                while !p.exited() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            p.finish();
         }
     }
 }
@@ -789,9 +807,9 @@ impl BrowserContext for CdpContext {
 /// login) still ends its browser, its proxy and its profile (review L1).
 impl Drop for CdpContext {
     fn drop(&mut self) {
-        let f = self.on_close.get_mut().ok().and_then(Option::take);
-        if let Some(f) = f {
-            f();
+        let p = self.process.get_mut().ok().and_then(Option::take);
+        if let Some(p) = p {
+            p.finish();
         }
     }
 }

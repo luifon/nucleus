@@ -10,8 +10,10 @@
 //! - A fresh profile directory (mode 0700, owned by the broker's user),
 //!   removed when the context closes, and an in-memory browser context
 //!   (`Target.createBrowserContext`) for the login itself, so cookies never
-//!   reach a profile on disk. `HOME` points into that directory and the
-//!   environment is otherwise empty but for `PATH`.
+//!   reach a profile on disk. The environment is empty but for `PATH` and
+//!   the broker's own `HOME` (any other `HOME` makes macOS show a "Keychain
+//!   Not Found" dialog); `--use-mock-keychain` and `--password-store=basic`
+//!   keep the browser away from the keychain.
 //! - Headless, no extensions, no sync, no background networking, no
 //!   component updates, no password store; certificate errors are never
 //!   ignored outside the tests.
@@ -21,8 +23,20 @@
 //!
 //! The context ([`context::CdpContext`]) arms every target before it runs
 //! and fails every request outside the permitted origins before it is
-//! sent. Closing it disposes the browser context, closes the browser, kills
-//! the process if it is still there and removes the profile directory.
+//! sent. Closing it disposes the browser context, closes the browser
+//! (`Browser.close`), waits up to [`EXIT_LIMIT`] for the process to exit,
+//! kills it only if it is still there, and removes the profile directory.
+//!
+//! On macOS, Chrome normally copies its app bundle into a new folder
+//! `<user temp>/../X/<bundle id>.code_sign_clone/code_sign_clone.XXXXXX` at
+//! every start and deletes it only on a normal exit, so every killed
+//! browser left one copy of the app behind. The copy keeps the main
+//! executable as a hard link of the installed one, so the folder cannot be
+//! matched to a process to delete it afterwards. The broker's browser is
+//! started with the feature off (`MacAppCodeSignClone`): it makes no copy,
+//! and a killed browser leaves nothing behind. The copy only keeps a
+//! long-running browser's code signature valid across an update of the
+//! installed app; a login's browser lives for one login.
 //!
 //! The tests drive [`context::CdpContext`] against a scripted protocol peer
 //! ([`fake_cdp`]). The real-browser test ([`real_tests`]) runs only when
@@ -43,6 +57,35 @@ use crate::broker::browser::{BrowserContext, BrowserError, LoginBrowser};
 use async_trait::async_trait;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Longest wait for the browser to exit after `Browser.close` before it is
+/// killed.
+pub const EXIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// A login's browser process and what it uses.
+struct ChromeProcess {
+    child: std::process::Child,
+    proxy: proxy::Proxy,
+    profile: tempfile::TempDir,
+}
+
+impl context::BrowserProcess for ChromeProcess {
+    fn exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn finish(mut self: Box<Self>) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            tracing::info!(pid = self.child.id(), "killing the login browser");
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        let ChromeProcess { proxy, profile, .. } = *self;
+        drop(proxy);
+        drop(profile);
+    }
+}
 
 pub struct ChromeBrowser {
     executable: PathBuf,
@@ -87,7 +130,8 @@ impl ChromeBrowser {
             "--password-store=basic",
             "--use-mock-keychain",
             "--dns-prefetch-disable",
-            "--disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,NetworkPrediction,DialMediaRouteProvider",
+            // MacAppCodeSignClone: no copy of the app per start (see above).
+            "--disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,NetworkPrediction,DialMediaRouteProvider,MacAppCodeSignClone",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--proxy-bypass-list=<-loopback>",
         ]
@@ -147,8 +191,16 @@ impl LoginBrowser for ChromeBrowser {
         let mut cmd = std::process::Command::new(&self.executable);
         cmd.args(self.args(profile.path(), proxy.port))
             .env_clear()
-            .env("HOME", profile.path())
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        // The real HOME: with any other, macOS finds no login keychain and
+        // shows the operator a "Keychain Not Found" dialog on every start.
+        // The profile is the temporary --user-data-dir, and
+        // --use-mock-keychain with --password-store=basic keep the browser
+        // away from the keychain.
+        if let Some(home) = std::env::var_os("HOME") {
+            cmd.env("HOME", home);
+        }
+        cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -169,7 +221,7 @@ impl LoginBrowser for ChromeBrowser {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().map_err(|x| e("starting the browser", x))?;
+        let child = cmd.spawn().map_err(|x| e("starting the browser", x))?;
         drop(cmd_r);
         drop(out_w);
         drop(spawning);
@@ -177,13 +229,8 @@ impl LoginBrowser for ChromeBrowser {
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(out_r).map_err(|x| e("pipe", x))?;
         let (conn, events) = cdp::Cdp::start(reader, writer);
         let permitted = proxy.permitted.clone();
-        let on_close: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(proxy);
-            drop(profile);
-        });
-        let ctx = context::CdpContext::open(conn, events, Some(permitted), Some(on_close)).await?;
+        let process = Box::new(ChromeProcess { child, proxy, profile });
+        let ctx = context::CdpContext::open(conn, events, Some(permitted), Some(process)).await?;
         Ok(Box::new(ctx))
     }
 }
