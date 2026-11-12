@@ -349,7 +349,7 @@ async fn notifications_retry_then_give_up() {
 #[tokio::test]
 async fn usable_grants_are_used_once_bound_to_their_hash_and_time() {
     let (_d, pool, ep) = fixture().await;
-    let rc = |c: &str| crate::approvals::ReminderCommand { reminder: 3, kind: "condition".into(), command: c.into() }.identity("/w", "s", "main", None);
+    let rc = |c: &str| crate::approvals::ReminderCommand { reminder: 3, kind: "condition".into(), command: c.into(), files: Default::default() }.identity("/w", "s", "main", None);
     let a = rc("true");
     let b = rc("false");
     submit(&pool, &ep, &cfg(), &attempt(&a, None, Route::Background)).await.unwrap();

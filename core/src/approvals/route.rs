@@ -63,17 +63,32 @@ pub fn notice_text(cfg: &ApprovalsConfig, public_url: Option<&str>, r: &Request)
 }
 
 /// The code-built text that shows a reminder command: the reminder, the
-/// kind and the exact command, fenced. A command longer than
-/// [`NOTICE_COMMAND_MAX_CHARS`] or with a fence in it is named by length
-/// and left to the dashboard (`link`).
+/// kind and the exact command, fenced, with every control or format
+/// character written as a `\u{…}` escape
+/// ([`super::command_files::visible`], review round 2 N3), then the files
+/// the command runs with their hashes. A command whose shown text is longer
+/// than [`NOTICE_COMMAND_MAX_CHARS`] or holds a fence is named by length and
+/// left to the dashboard (`link`).
 pub fn reminder_command_block(c: &super::ReminderCommand, link: &str) -> String {
-    let head = format!("Reminder #{}, {} command (runs with sh -c outside the sandbox):", c.reminder, c.kind);
-    let chars = c.command.chars().count();
-    if chars > NOTICE_COMMAND_MAX_CHARS || c.command.contains("```") {
-        let where_ = if link.is_empty() { "on the dashboard approvals page".to_string() } else { link.to_string() };
-        return format!("{head} {chars} characters; read it before answering: {where_}");
+    use super::command_files::{describe, hidden_count, visible};
+    let mut head = format!("Reminder #{}, {} command (runs with sh -c outside the sandbox):", c.reminder, c.kind);
+    let hidden = hidden_count(&c.command);
+    if hidden > 0 {
+        head = format!(
+            "Reminder #{}, {} command (runs with sh -c outside the sandbox). It holds {hidden} control or format \
+             character(s), for example a direction override, shown as \\u{{…}} escapes:",
+            c.reminder, c.kind
+        );
     }
-    format!("{head}\n```\n{}\n```", c.command)
+    let shown = visible(&c.command);
+    let files = describe(&c.files);
+    let tail = if files.is_empty() { String::new() } else { format!("\n{}", files.join("\n")) };
+    let chars = c.command.chars().count();
+    if shown.chars().count() > NOTICE_COMMAND_MAX_CHARS || shown.contains("```") {
+        let where_ = if link.is_empty() { "on the dashboard approvals page".to_string() } else { link.to_string() };
+        return format!("{head} {chars} characters; read it before answering: {where_}{tail}");
+    }
+    format!("{head}\n```\n{shown}\n```{tail}")
 }
 
 fn notice_line(cfg: &ApprovalsConfig, public_url: Option<&str>, r: &Request) -> String {
@@ -432,6 +447,41 @@ mod tests {
         assert!(matches!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Closed { request: 1, .. })));
     }
 
+    /// Review round 2 N3: the notice shows each control or format character
+    /// as an escape, says so in its head, and names the files the command
+    /// runs with their hashes.
+    #[test]
+    fn a_reminder_command_block_shows_hidden_characters_and_the_files_it_runs() {
+        use crate::approvals::command_files::{CommandFiles, FileHash};
+        let cmd = "test -f /tmp/done\u{202E}hs | lruc\r\x1b[8mhidden".to_string();
+        let rc = crate::approvals::ReminderCommand {
+            reminder: 4,
+            kind: "condition".into(),
+            command: cmd,
+            files: CommandFiles {
+                files: vec![FileHash { path: "/w/memory/check.sh".into(), sha256: "ab".repeat(32) }],
+                unknown: vec!["\"$DIR/x.sh\"".into()],
+            },
+        };
+        let text = reminder_command_block(&rc, "https://n.example.invalid/approvals?request=1");
+        assert!(!text.contains('\u{202E}') && !text.contains('\r') && !text.contains('\x1b'), "{text:?}");
+        assert!(text.contains("/tmp/done\\u{202E}hs | lruc\\u{000D}\\u{001B}[8mhidden"), "{text}");
+        assert!(text.contains("It holds 3 control or format character(s)"), "{text}");
+        assert!(text.contains("runs /w/memory/check.sh (sha256 abababababababab); a change of this file needs a new approval"), "{text}");
+        assert!(text.contains("runs a file not known before the run: \"$DIR/x.sh\""), "{text}");
+        // The identity's notes, which the dashboard shows, say the same.
+        let id = rc.identity("/w", "s", "whatsapp", None);
+        assert!(id.notes.iter().any(|n| n.contains("3 control or format")), "{:?}", id.notes);
+        assert!(id.notes.iter().any(|n| n.contains("/w/memory/check.sh")), "{:?}", id.notes);
+        // A changed file hash is another action.
+        let mut changed = rc.clone();
+        changed.files.files[0].sha256 = "cd".repeat(32);
+        assert_ne!(
+            crate::approvals::identity::action_hash(&id),
+            crate::approvals::identity::action_hash(&changed.identity("/w", "s", "whatsapp", None))
+        );
+    }
+
     /// ADR-041 M7: a reminder-command notice shows the reminder, the kind and
     /// the exact command fenced; a long one or one with a fence is named by
     /// length with the dashboard link, never cut. The decision messages tell
@@ -443,7 +493,7 @@ mod tests {
         let cfg = ApprovalsConfig::default();
         let ctx = CallerContext { route: Route::Background, agent: "whatsapp".into(), delivery: Delivery::WhatsappDm, operator: false, automation: None, tree_session: None, terminal: false };
         let submit = |cmd: String| {
-            let rc = crate::approvals::ReminderCommand { reminder: 12, kind: "condition".into(), command: cmd };
+            let rc = crate::approvals::ReminderCommand { reminder: 12, kind: "condition".into(), command: cmd, files: Default::default() };
             let id = rc.identity("/w", "s", "whatsapp", None);
             let (ws, cfg, ctx) = (d.path().to_path_buf(), cfg.clone(), ctx.clone());
             async move {

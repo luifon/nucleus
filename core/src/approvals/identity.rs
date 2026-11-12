@@ -148,6 +148,10 @@ pub struct ReminderCommand {
     pub reminder: i64,
     pub kind: String,
     pub command: String,
+    /// The files the command runs, with their SHA-256 when the request was
+    /// made ([`super::command_files`], review round 2 N3). The tick records
+    /// a grant only while every file still has this hash.
+    pub files: super::command_files::CommandFiles,
 }
 
 impl ReminderCommand {
@@ -158,7 +162,13 @@ impl ReminderCommand {
         ActionIdentity {
             kind: ActionKind::ReminderCommand,
             tool: REMINDER_COMMAND_TOOL.into(),
-            input: serde_json::json!({ "command": self.command, "reminder": self.reminder, "kind": self.kind }),
+            input: serde_json::json!({
+                "command": self.command,
+                "reminder": self.reminder,
+                "kind": self.kind,
+                "files": self.files.files,
+                "unknown": self.files.unknown,
+            }),
             destinations: Vec::new(),
             payload: vec![PayloadPart::of("command", self.command.as_bytes())],
             cwd: cwd.to_string(),
@@ -166,10 +176,20 @@ impl ReminderCommand {
             agent: agent.to_string(),
             site: None,
             fields_hash: None,
-            notes: vec![format!(
-                "reminder #{}: the {} command runs with sh -c from the minute tick, outside every sandbox, as the workspace user",
-                self.reminder, self.kind
-            )],
+            notes: {
+                let mut notes = vec![format!(
+                    "reminder #{}: the {} command runs with sh -c from the minute tick, outside every sandbox, as the workspace user",
+                    self.reminder, self.kind
+                )];
+                let hidden = super::command_files::hidden_count(&self.command);
+                if hidden > 0 {
+                    notes.push(format!(
+                        "the command holds {hidden} control or format character(s) (for example a direction override); they are shown as \\u{{…}} escapes"
+                    ));
+                }
+                notes.extend(super::command_files::describe(&self.files));
+                notes
+            },
             automation,
         }
     }
@@ -186,7 +206,17 @@ impl ReminderCommand {
             return None;
         }
         let command = id.input.get("command")?.as_str()?.to_string();
-        Some(ReminderCommand { reminder, kind: kind.to_string(), command })
+        let files = super::command_files::CommandFiles {
+            files: match id.input.get("files") {
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+                None => Vec::new(),
+            },
+            unknown: match id.input.get("unknown") {
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+                None => Vec::new(),
+            },
+        };
+        Some(ReminderCommand { reminder, kind: kind.to_string(), command, files })
     }
 
     /// [`Self::of`] for a stored request's `identity_json`.
@@ -253,7 +283,7 @@ mod tests {
 
     #[test]
     fn a_reminder_command_identity_round_trips_and_hashes_the_command() {
-        let rc = ReminderCommand { reminder: 5, kind: "fallback".into(), command: "cat /tmp/x".into() };
+        let rc = ReminderCommand { reminder: 5, kind: "fallback".into(), command: "cat /tmp/x".into(), files: Default::default() };
         let id = rc.identity("/w", "s", "main", Some("reminder:5".into()));
         assert_eq!(ActionKind::parse("reminder_command"), Some(ActionKind::ReminderCommand));
         assert_eq!(ReminderCommand::of(&id), Some(rc.clone()));

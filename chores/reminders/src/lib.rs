@@ -416,7 +416,7 @@ async fn authorize(settings: &Settings, workspace_root: &Path, id: i64) -> Resul
     let cmds = commands::open(workspace_root).await?;
     for kind in [commands::Kind::Condition, commands::Kind::Fallback] {
         let Some(c) = kind.of(&r) else { continue };
-        if commands::is_recorded(&cmds, id, kind, c).await? {
+        if cmds.is_recorded(id, kind, c).await? {
             println!("reminder #{id}: the {} command is already recorded", kind.as_str());
             continue;
         }
@@ -489,7 +489,7 @@ async fn set_command(settings: &Settings, workspace_root: &Path, id: i64, kind: 
     }
     let Some(cmd) = cmd else {
         let cmds = commands::open(workspace_root).await?;
-        commands::forget(&cmds, id, kind).await?;
+        cmds.forget(id, kind).await?;
         cmds.close().await;
         println!("reminder #{id}: the {} command is cleared", kind.as_str());
         return Ok(());
@@ -656,6 +656,11 @@ async fn cancel(workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
     let cancelled = store::cancel(&pool, id).await?;
     if cancelled {
+        // A cancelled reminder keeps no recorded command: a later change of
+        // its row back to `active` runs nothing (review round 2 N9).
+        commands::forget_all_at(workspace_root, id)
+            .await
+            .with_context(|| format!("reminder #{id} is cancelled, but its recorded commands could not be removed"))?;
         tracing::info!(id = id, "cancelled reminder");
         println!("cancelled #{}", id);
     } else {
@@ -1875,6 +1880,13 @@ fn reminder_shell(cmd: &str, workspace_root: &Path) -> tokio::process::Command {
         .env("NUCLEUS_WORKSPACE_ROOT", workspace_root)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    // The working folder is the workspace root: the files a recorded
+    // command runs are hashed from there (review round 2 N3). A root that
+    // is not a folder has no command store either, so no recorded command
+    // reaches this point with it.
+    if workspace_root.is_dir() {
+        c.current_dir(workspace_root);
+    }
     c
 }
 
@@ -2520,6 +2532,7 @@ mod recorded_command_tests {
 
     #[tokio::test]
     async fn an_unrecorded_command_never_runs_and_a_condition_counts_as_false() {
+        nucleus_core::approvals::seal::use_key_for_tests(b"reminders crate test key");
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
         let marker = d.path().join("ran");
@@ -2530,7 +2543,7 @@ mod recorded_command_tests {
         assert!(!marker.exists(), "an unrecorded command ran");
 
         let pool = commands::open(d.path()).await.unwrap();
-        commands::record(&pool, 3, commands::Kind::Condition, &cmd).await.unwrap();
+        pool.record(3, commands::Kind::Condition, &cmd).await.unwrap();
         pool.close().await;
         assert!(run_condition(d.path(), 3, &cmd, 5).await.unwrap().truthy);
         assert!(marker.exists());
@@ -2539,6 +2552,36 @@ mod recorded_command_tests {
         assert_eq!(run_recorded_fallback(d.path(), 3, Some(&cmd)).await, None);
         assert!(!run_condition(d.path(), 4, &cmd, 5).await.unwrap().truthy);
         assert!(!marker.exists());
+    }
+}
+
+/// Review round 2 N9: cancelling a reminder removes its recorded commands,
+/// so a row set back to `active` in `reminders.db` runs nothing.
+#[cfg(test)]
+mod cancel_forgets_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_reminder_keeps_no_recorded_command() {
+        nucleus_core::approvals::seal::use_key_for_tests(b"reminders crate test key");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool = open_pool(d.path()).await.unwrap();
+        let id = store::insert_with_channels(
+            &pool, Some("t"), "", "*/5 * * * *", false, Utc::now(), &["whatsapp-dm".to_string()], "user",
+            Some("run"), Some(("true", "while-true")), None, Some("echo fallback"),
+        )
+        .await
+        .unwrap();
+        let cmds = commands::open(d.path()).await.unwrap();
+        cmds.record(id, commands::Kind::Condition, "true").await.unwrap();
+        cmds.record(id, commands::Kind::Fallback, "echo fallback").await.unwrap();
+        cancel(d.path(), id).await.unwrap();
+        // A session sets the row back to active.
+        sqlx::query("UPDATE reminders SET status = 'active' WHERE id = ?1").bind(id).execute(&pool).await.unwrap();
+        assert!(!cmds.is_recorded(id, commands::Kind::Condition, "true").await.unwrap());
+        assert!(!cmds.is_recorded(id, commands::Kind::Fallback, "echo fallback").await.unwrap());
+        cmds.close().await;
     }
 }
 

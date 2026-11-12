@@ -19,6 +19,18 @@ export function isOpen(r: Pick<ApprovalRequest, "state">): boolean {
   return OPEN_STATES.includes(r.state);
 }
 
+/** Control characters (except the line feed) and the format, bidirectional
+ *  and other invisible characters the approval notice escapes
+ *  (`core/src/approvals/command_files.rs`, review round 2 N3). */
+const HIDDEN =
+  /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u00AD\u034F\u0600-\u0605\u061C\u06DD\u070F\u0890\u0891\u08E2\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u206F\u2800\u3164\uE000-\uF8FF\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB]|\u{110BD}|\u{110CD}|[\u{13430}-\u{1343F}]|[\u{1BCA0}-\u{1BCA3}]|[\u{1D173}-\u{1D17A}]|[\u{E0000}-\u{E0FFF}]|[\u{F0000}-\u{10FFFF}]/gu;
+
+/** `s` with every hidden character written as `\u{XXXX}`, so the page shows
+ *  one visible sign for each character that runs. */
+export function visible(s: string): string {
+  return s.replace(HIDDEN, (c) => `\\u{${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}}`);
+}
+
 /** What the page shows of the resolved action: the fields the action hash
  *  covers, read from `identity_json`. Unknown or broken JSON gives empty
  *  fields rather than an error. */
@@ -52,11 +64,11 @@ export function identityView(identityJson: string): IdentityView {
       ? ""
       : JSON.stringify(v.input, null, 2);
   return {
-    destinations: strings(v.destinations),
+    destinations: strings(v.destinations).map(visible),
     payload,
-    input,
-    site: typeof v.site === "string" ? v.site : null,
-    notes: strings(v.notes),
+    input: visible(input),
+    site: typeof v.site === "string" ? visible(v.site) : null,
+    notes: strings(v.notes).map(visible),
   };
 }
 

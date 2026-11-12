@@ -1051,9 +1051,58 @@ proves nothing about who wrote it. The tick runs a command only when
 for that reminder and that kind (condition or fallback); the store holds
 hashes only.
 
-- The store and its `-wal`, `-shm` and `-journal` files are in every
-  profile's deny list and the user fallback
-  (`sandbox::REMINDER_COMMANDS_DB_PATH`).
+- The store has the protections of the ADR-040 approvals store (review
+  round 2 N1). They do not depend on the sandbox, which is off for every
+  bot session in the default configuration (`[sandbox] enabled = false`):
+  - The ADR-040 hook refuses every call that writes it, by path and by
+    name (`reminder-commands`, which covers `-wal`, `-shm` and
+    `-journal`): `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and Bash or
+    Monitor commands that name it (`sqlite3`, `python3 -c`, a redirect,
+    `cp`, a `cd` into `memory/` first). Reads by the read-only programs
+    pass; the store holds hashes. With approvals off (`enabled = false`)
+    the hook still refuses writes to this store and reads of the
+    approvals key (`seal::Protected::while_disabled`), because the tick
+    gates every command on this store whether approvals are on or off.
+  - Each record carries an HMAC-SHA256 under the approvals key (domain
+    `nucleus reminder command record v1`) over the authorization epoch's
+    token, the reminder id, the kind, the command's SHA-256, the files the
+    command runs with their hashes, and the time. `Store::is_recorded`
+    counts a row only when its MAC verifies in the current epoch. A row a
+    session inserts (no MAC, a made-up MAC, a MAC copied from another
+    reminder) is not recorded. A restore of database snapshots starts a new
+    epoch (ADR-043 §4), which ends every record; the operator records them
+    again with `reminders authorize --all-existing`. Rows of the first
+    version of the store have no MAC and stop counting at the same step.
+  - The store and its journal files stay in every profile's deny list and
+    the user fallback (`sandbox::REMINDER_COMMANDS_DB_PATH`), which matters
+    when the sandbox is on.
+- What the operator approves is what runs (review round 2 N3). Every text
+  that shows a reminder command to the operator (the WhatsApp notice, the
+  dashboard's input, notes and destinations, the `--all-existing` listing)
+  writes each control character except the line feed, and each format or
+  invisible character (the bidirectional overrides and isolates, zero-width
+  characters; the list of `work::hidden`), as a `\u{XXXX}` escape, and the
+  head line says how many there are. The command also runs the files it
+  names: a program given as a path, the script operand of an interpreter
+  (`sh`, `bash`, `node`, `python3`, `deno run`, `awk -f`, …) and the file
+  of `source` or `.`, read with the bash grammar of the approval hook
+  (`approvals::command_files::files_of`, with `$NUCLEUS_WORKSPACE_ROOT` and
+  `$HOME` put in). Each is listed with its SHA-256, or `absent` when it
+  does not exist yet. The list is part of the request's identity (so the
+  action hash covers it) and of the record's MAC. A grant is recorded only
+  while the files have the approved hashes, and the tick runs a recorded
+  command only while the command names exactly the recorded files with the
+  same hashes: a changed script, or one created after the record, needs a
+  new approval. The tick runs every command with the workspace root as its
+  working folder, so relative paths resolve the same way. Not covered, and
+  said in the notice: a path built while the command runs (another
+  parameter expansion, a command substitution) is shown as "not known";
+  programs found through `PATH` and the files of `/bin`, `/sbin`,
+  `/usr/bin`, `/usr/sbin`, `/usr/libexec` and `/System` are not hashed;
+  files a script itself reads or imports are not listed.
+- Cancelling a reminder (`reminders cancel`) removes both of its records
+  (review round 2 N9), so a session that sets the row back to `active` in
+  `reminders.db` gets no command run.
 - Who sets a command decides how it is recorded. A caller at a terminal
   with no Claude session in its process tree (`Caller::is_human_terminal`)
   records it at once. Any other caller (a bot, a task worker, a skill fire,
@@ -1112,9 +1161,25 @@ write `reminder-commands.db` at that moment loses the grant (the tick logs
 it; `reminders authorize <id>` asks again). A grant is recorded only by a
 tick that runs within the grant time (`grant_minutes`, default 10); with
 the Mac asleep longer, it expires and the command asks again. The row MAC
-protects against a session that writes `approvals.db`; the ADR-040 §7
-residuals (a session that reads the approvals key) apply here too. Fallback
-commands still run outside a sandbox once approved.
+protects against a session that writes `approvals.db`. Fallback commands
+still run outside a sandbox once approved.
+
+Residual of the store protection (review round 2 N1): every session runs as
+the workspace user, who owns `memory/reminder-commands.db` and the approvals
+key, so the operating system does not stop a write. The hook is the layer
+that holds while the sandbox is off, and it sees only the tool calls of a
+Claude session: a process it cannot see (a program started outside Claude
+Code, a background process a session left running, a command that builds
+the file name from pieces the hook cannot read, a process detached into a
+new tmux server with the Nucleus variables removed, which the caller check
+then counts as the operator's terminal, ADR-033) can write the store or read
+the key. A row written without the key does not count, so that process must
+also read the approvals key, which is the ADR-040 §7 residual for
+`approvals.db` itself. With the sandbox on, the deny list adds a kernel
+check for sandboxed commands; the interactive profile's
+`allowUnsandboxedCommands = true` lets a session in bypass-permissions mode
+rerun a refused command outside it, where the hook still refuses calls that
+name the store or the key.
 
 Tests: `reminders::commands::tests::*` (the terminal records at once and
 files no request; a bot session files a background request whose notice

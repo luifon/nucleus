@@ -101,7 +101,7 @@ mod tests {
             (nucleus_core::work::store::SCHEMA.db, nucleus_core::work::store::open(root).await.unwrap()),
             (nucleus_core::vault::sync::conflict::SCHEMA.db, nucleus_core::vault::sync::conflict::open(root).await.unwrap()),
             (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
-            (reminders::commands::SCHEMA.db, reminders::commands::open(root).await.unwrap()),
+            (reminders::commands::SCHEMA.db, reminders::commands::open(root).await.unwrap().pool),
         ];
         for (db, pool) in opened {
             let s = ALL.iter().find(|s| s.db == db).unwrap_or_else(|| panic!("{db} is opened but not registered"));

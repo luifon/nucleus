@@ -433,7 +433,14 @@ the WhatsApp notice adds the fenced command after its line
 next reminders tick lists usable grants of the kind
 (`store::usable_grants`), uses each once (`store::use_grant`, bound to its
 action hash) and records the command in `memory/reminder-commands.db`. The
-decision message for this kind tells the session to run nothing. Details:
+decision message for this kind tells the session to run nothing. The
+identity also lists the files the command runs with their SHA-256
+(`approvals::command_files`), and every text that shows the command writes
+control and format characters as `\u{XXXX}` escapes (review round 2 N3).
+`memory/reminder-commands.db` is protected like `approvals.db`: the hook
+refuses writes to it by path and by name (also with approvals off, together
+with reads of the key), and each record carries a MAC under the approvals
+key bound to the authorization epoch (review round 2 N1). Details:
 `docs/ADR-041-implementation-notes.md`, "Reminder commands".
 
 ## Install (not done by this build)

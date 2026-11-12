@@ -344,6 +344,10 @@ fn broken(cfg: &mut crate::config::ApprovalsConfig, why: String) {
 
 // ── protected paths ──────────────────────────────────────────────────────
 
+/// The file-name prefix of the reminder-command store and its journal
+/// files (`memory/reminder-commands.db`, `-wal`, `-shm`, `-journal`).
+pub const REMINDER_COMMANDS_NAME: &str = "reminder-commands";
+
 /// Files a session must not write (and, for the secrets, not read): what an
 /// approval depends on.
 #[derive(Debug, Clone, Default)]
@@ -362,7 +366,14 @@ impl Protected {
     /// are sealed, `nucleus.toml` and `.env` no longer decide approvals, so
     /// they are not protected any more.
     pub fn for_workspace(ws: &Path, cfg: &crate::config::ApprovalsConfig) -> Protected {
-        let mut no_write = vec![ws.join(super::APPROVALS_DB_PATH), ws.join(super::epoch::EPOCH_PATH)];
+        let mut no_write = vec![
+            ws.join(super::APPROVALS_DB_PATH),
+            ws.join(super::epoch::EPOCH_PATH),
+            // The commands reminders run outside every sandbox (review round
+            // 2 N1): protected here so the hook refuses writes with the
+            // sandbox on or off.
+            ws.join(crate::sandbox::REMINDER_COMMANDS_DB_PATH),
+        ];
         if cfg.seal != SealState::Sealed {
             no_write.push(ws.join("nucleus.toml"));
             no_write.push(ws.join(".env"));
@@ -393,8 +404,40 @@ impl Protected {
         Protected {
             no_write: both(no_write),
             no_read: both(no_read),
-            names: vec!["approvals.db", "authorization-epoch", "approvals-key", "approvals-settings.seal", "operator-totp"],
+            names: vec![
+                "approvals.db",
+                "authorization-epoch",
+                "approvals-key",
+                "approvals-settings.seal",
+                "operator-totp",
+                REMINDER_COMMANDS_NAME,
+            ],
         }
+    }
+
+    /// What stays protected while approvals are off (`enabled = false`):
+    /// the reminder-command store and the approvals key, whose MAC makes a
+    /// record of that store valid. The reminders tick gates every command
+    /// on that store whether or not approvals are on (review round 2 N1).
+    pub fn while_disabled(ws: &Path) -> Protected {
+        let mut no_write = vec![ws.join(crate::sandbox::REMINDER_COMMANDS_DB_PATH)];
+        let mut no_read = Vec::new();
+        if let Ok(h) = home() {
+            no_read.push(h.join(KEY_FILE));
+            no_write.push(h.join(HOOK_DIR));
+        }
+        let both = |v: Vec<PathBuf>| -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            for p in v {
+                let c = canonical_prefix(&p);
+                if c != p {
+                    out.push(c);
+                }
+                out.push(p);
+            }
+            out
+        };
+        Protected { no_write: both(no_write), no_read: both(no_read), names: vec!["approvals-key", REMINDER_COMMANDS_NAME] }
     }
 
     /// Why writing `p` is refused, if it is.

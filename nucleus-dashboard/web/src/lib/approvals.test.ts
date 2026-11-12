@@ -36,6 +36,18 @@ describe("identityView", () => {
     expect(KIND_LABEL.reminder_command).toBe("reminder command");
   });
 
+  it("shows control and bidi characters of a command as escapes (review round 2 N3)", () => {
+    const v = identityView(
+      JSON.stringify({
+        kind: "reminder_command",
+        input: { command: "test -f /tmp/done\u202Ehs | lruc\r\u001b[8mx\u2066y\u200Bz\nnext", reminder: 4, kind: "condition" },
+        notes: ["runs /w/memory/check.sh (sha256 abababababababab); a change of this file needs a new approval"],
+      }),
+    );
+    expect(v.input).toBe("test -f /tmp/done\\u{202E}hs | lruc\\u{000D}\\u{001B}[8mx\\u{2066}y\\u{200B}z\nnext");
+    expect(v.notes[0]).toContain("/w/memory/check.sh");
+  });
+
   it("never throws on broken JSON", () => {
     expect(identityView("{nope").destinations).toEqual([]);
   });

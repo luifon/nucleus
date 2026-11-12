@@ -41,6 +41,7 @@
 //! reads back `granted`, `pending` or `refused` ([`request_delete`]); see
 //! `docs/ADR-040-implementation-notes.md`.
 
+pub mod command_files;
 pub mod epoch;
 pub mod hook;
 pub mod identity;

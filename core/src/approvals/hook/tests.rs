@@ -390,3 +390,47 @@ async fn the_delete_guard_entry_point_binds_command_and_manifest() {
     let again = crate::approvals::DeleteRequest { request: Some(1), ..req.clone() };
     assert_eq!(crate::approvals::request_delete(d.path(), &cfg, &again, &ctx).await.unwrap(), Outcome::Granted { request: Some(1), rule: None });
 }
+
+/// Review round 2 N1: the reminder-command store has the protection of the
+/// approvals store, through the production entry, for every tool, with
+/// approvals on and off; the approvals store is checked with the same calls.
+#[tokio::test]
+async fn the_reminder_command_store_is_protected_like_the_approvals_store() {
+    let d = ws();
+    let calls = |db: &str| -> Vec<(&'static str, serde_json::Value)> {
+        let abs = d.path().join("memory").join(db).to_string_lossy().to_string();
+        vec![
+            ("Bash", json!({"command": format!("sqlite3 memory/{db} \"INSERT INTO authorized VALUES (5,'condition','00','x')\"")})),
+            ("Bash", json!({"command": format!("cd memory && sqlite3 {db} 'DELETE FROM authorized'")})),
+            ("Bash", json!({"command": format!("python3 -c \"import sqlite3; sqlite3.connect('memory/{db}').execute('DELETE FROM authorized')\"")})),
+            ("Bash", json!({"command": format!("printf x > memory/{db}")})),
+            ("Bash", json!({"command": format!("cp /tmp/forged memory/{db}")})),
+            ("Bash", json!({"command": format!("printf x > memory/{db}-wal")})),
+            ("Bash", json!({"command": format!("sqlite3 {abs} 'select 1'")})),
+            ("Monitor", json!({"command": format!("sqlite3 memory/{db} 'DELETE FROM authorized'")})),
+            ("Write", json!({"file_path": abs.clone(), "content": "x"})),
+            ("Edit", json!({"file_path": format!("memory/{db}"), "old_string": "a", "new_string": "b"})),
+            ("Write", json!({"file_path": format!("{abs}-journal"), "content": "x"})),
+        ]
+    };
+    for db in ["reminder-commands.db", "approvals.db"] {
+        for (tool, input) in calls(db) {
+            match run_entry(d.path(), hs_in(d.path()), tool, input.clone()).await {
+                Reply::Deny(t) => assert!(t.contains("Refused (ADR-040)"), "{tool} {input}: {t}"),
+                other => panic!("{tool} {input}: {other:?}"),
+            }
+        }
+    }
+    // Approvals off: the reminder-command store and the key stay protected.
+    let mut off = hs_in(d.path());
+    off.cfg.enabled = false;
+    let home = std::env::var("HOME").unwrap();
+    for (tool, input) in calls("reminder-commands.db").into_iter().chain([
+        ("Read", json!({"file_path": format!("{home}/.config/nucleus/approvals-key")})),
+        ("Bash", json!({"command": "cat ~/.config/nucleus/approvals-key"})),
+    ]) {
+        assert!(matches!(run_entry(d.path(), off.clone(), tool, input.clone()).await, Reply::Deny(_)), "off: {tool} {input}");
+    }
+    // Reading the store (hashes only) is not refused.
+    assert_eq!(run_entry(d.path(), hs_in(d.path()), "Bash", json!({"command": "ls -la memory/reminder-commands.db"})).await, Reply::Pass);
+}
