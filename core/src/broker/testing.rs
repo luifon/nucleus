@@ -20,6 +20,7 @@ pub struct FakeProcs {
     procs: Mutex<HashMap<i32, (i32, Option<PathBuf>)>>,
     reads: AtomicUsize,
     change: Mutex<Option<(i32, usize, PathBuf)>>,
+    uids: Mutex<HashMap<i32, u32>>,
 }
 
 impl FakeProcs {
@@ -29,7 +30,13 @@ impl FakeProcs {
             procs: Mutex::new(rows.iter().map(|(p, pp, e)| (*p, (*pp, Some(PathBuf::from(e))))).collect()),
             reads: AtomicUsize::new(0),
             change: Mutex::new(None),
+            uids: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `pid` runs as `uid` (every other fake process runs as this test's).
+    pub fn set_uid(&self, pid: i32, uid: u32) {
+        self.uids.lock().unwrap().insert(pid, uid);
     }
 
     pub fn hide_exe(&self, pid: i32) {
@@ -42,9 +49,22 @@ impl FakeProcs {
     }
 }
 
+/// This test process's uid: the uid every fake process has unless
+/// [`FakeProcs::set_uid`] says otherwise.
+pub fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
 impl ProcessInfo for FakeProcs {
     fn parent(&self, pid: i32) -> Option<i32> {
         self.procs.lock().unwrap().get(&pid).map(|r| r.0)
+    }
+    fn uid(&self, pid: i32) -> Option<u32> {
+        if !self.procs.lock().unwrap().contains_key(&pid) {
+            return None;
+        }
+        Some(self.uids.lock().unwrap().get(&pid).copied().unwrap_or_else(current_uid))
     }
     fn exe(&self, pid: i32) -> Option<PathBuf> {
         if let Some((p, after, exe)) = self.change.lock().unwrap().clone() {

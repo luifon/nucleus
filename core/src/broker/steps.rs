@@ -30,9 +30,10 @@
 //! (schema of [`super::alert`]). Notices are code-owned texts queued to the
 //! operator's DM through `outbound_queue` (target policy, secret filter),
 //! deduplicated on the step id. The only variable parts are the minutes and
-//! the logins-page link (`NUCLEUS_PUBLIC_URL/logins?step=<id>`; the step id
-//! is random and grants nothing). The URL comes from the workspace's `.env`
-//! file ([`crate::config::public_url_of`]), never from the environment of
+//! the logins-page link (`NUCLEUS_LOGINS_PUBLIC_URL/logins?step=<id>`, else
+//! `NUCLEUS_PUBLIC_URL/…`; the step id is random and grants nothing). The URL
+//! comes from the workspace's `.env` file
+//! ([`crate::config::logins_url_of`]), never from the environment of
 //! the `nucleus broker login` process, which the calling session sets
 //! (review H2). The reference (which site) is never sent.
 //! Every step is also listed in "what needs you" (ADR-046).
@@ -248,7 +249,7 @@ pub enum Announced {
 /// link comes from the workspace's `.env` (review H2). An error means the
 /// operator could not be told at all.
 pub async fn announce(workspace_root: &Path, step: &str, route: Route, chat_after_minutes: u32) -> Result<Announced> {
-    let public_url = crate::config::public_url_of(workspace_root);
+    let public_url = crate::config::logins_url_of(workspace_root);
     let error = match begin(workspace_root, step, route, chat_after_minutes, public_url.as_deref()).await {
         Ok(q) => return Ok(Announced::Recorded(q)),
         Err(e) => format!("{e:#}"),
@@ -430,6 +431,30 @@ mod tests {
         let bodies = queued(ws.path()).await;
         assert!(!bodies[1].contains("http"), "{}", bodies[1]);
         unsafe { std::env::remove_var("NUCLEUS_PUBLIC_URL") };
+    }
+
+    /// The live view is served by the logins dashboard when the workspace's
+    /// `.env` names it (`NUCLEUS_LOGINS_PUBLIC_URL`); the link then uses that
+    /// host, from the file, never from the caller's environment.
+    #[tokio::test]
+    async fn the_link_uses_the_logins_dashboard_when_the_env_file_names_it() {
+        let ws = workspace().await;
+        std::fs::write(
+            ws.path().join(".env"),
+            "NUCLEUS_USER_NAME=x\nNUCLEUS_PUBLIC_URL=https://dash.example.test\nNUCLEUS_LOGINS_PUBLIC_URL=https://logins.example.test/\n",
+        )
+        .unwrap();
+        assert_eq!(crate::config::logins_url_of(ws.path()).as_deref(), Some("https://logins.example.test/"));
+        announce(ws.path(), "l1", Route::Background, 10).await.unwrap();
+        let bodies = queued(ws.path()).await;
+        assert!(bodies[0].ends_with("\nhttps://logins.example.test/logins?step=l1"), "{}", bodies[0]);
+        // An empty value falls back to the workspace dashboard.
+        std::fs::write(
+            ws.path().join(".env"),
+            "NUCLEUS_USER_NAME=x\nNUCLEUS_PUBLIC_URL=https://dash.example.test\nNUCLEUS_LOGINS_PUBLIC_URL=\n",
+        )
+        .unwrap();
+        assert_eq!(crate::config::logins_url_of(ws.path()).as_deref(), Some("https://dash.example.test"));
     }
 
     /// Review M4: a step that cannot be recorded is announced at once on

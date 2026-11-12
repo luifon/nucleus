@@ -1,6 +1,7 @@
 //! `nucleus sandbox` — the Claude Code write sandbox (ADR-041 layer 2).
 //!
 //!   nucleus sandbox settings --profile <p>   # the settings object, as JSON
+//!   nucleus sandbox settings --user-fallback # the user-level fallback, or {}
 //!   nucleus sandbox show [--profile <p>]     # the write lists, for review
 //!   nucleus sandbox collect [--days N]       # violations → allowWrite proposals
 //!   nucleus sandbox doctor                   # can this machine run the sandbox?
@@ -37,8 +38,12 @@ enum Cmd {
     /// false they print {"sandbox":{"enabled":false}}.
     Settings {
         /// interactive, utility, agentic, code or no-bash.
+        #[arg(long, required_unless_present = "user_fallback", conflicts_with = "user_fallback")]
+        profile: Option<String>,
+        /// Print the user-level fallback the installer merges into the user
+        /// settings file (`[sandbox] user_fallback`), or {} when it is off.
         #[arg(long)]
-        profile: String,
+        user_fallback: bool,
         /// Print the profile's full settings even while the switch is off.
         #[arg(long)]
         as_if_enabled: bool,
@@ -122,8 +127,15 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         bail!("the workspace must be an absolute path: {}", ws.display());
     }
     match cli.cmd {
-        Cmd::Settings { profile: p, as_if_enabled } => {
-            let p = profile(&p)?;
+        Cmd::Settings { user_fallback: true, .. } => {
+            let sb = Sandbox::load_for_workspace(&ws)?;
+            match sb.user_fallback_value() {
+                Some(v) => println!("{v}"),
+                None => println!("{{}}"),
+            }
+        }
+        Cmd::Settings { profile: p, as_if_enabled, .. } => {
+            let p = profile(p.as_deref().unwrap_or_default())?;
             // A bot profile follows the spawn rule (an invalid table with the
             // switch off gives the off settings, as in `Settings::load`); the
             // interactive profile and --as-if-enabled need a valid table.

@@ -130,16 +130,17 @@ install_caddy() {
   local rc=0
   "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null || rc=$?
   if [ "$rc" = 3 ]; then
-    # ADR-047: the dashboard moved to the control plane and nothing else is
-    # served here — this machine's route is removed.
+    # ADR-047: a node with no site to serve (the dashboard moved to the
+    # control plane and no logins site is configured here). tools/caddy/
+    # install.sh removed the Caddyfile; the loaded Caddy (KeepAlive) goes too.
     if [ -f "$CADDY_SYS" ]; then
-      echo "removing ${PREFIX}.caddy: the dashboard is served by the control plane (NUCLEUS_MACHINE_ROLE=node) — sudo required"
+      echo "removing ${PREFIX}.caddy: this node serves no Caddy site (NUCLEUS_MACHINE_ROLE=node) — sudo required"
       sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true
       sudo rm -f "$CADDY_SYS"
     fi
     return 0
   elif [ "$rc" != 0 ]; then
-    echo "  caddy config generation failed (is tailscale up?) — perimeter not reloaded"
+    echo "  caddy config generation failed (exit $rc; is tailscale up?) — perimeter not reloaded, the old files are unchanged"
     return 1
   fi
   local plist="$WORKSPACE_ROOT/tools/caddy/${PREFIX}.caddy.plist"

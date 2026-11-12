@@ -401,3 +401,193 @@ async fn the_delete_guard_entry_point_binds_command_and_manifest() {
     let again = crate::approvals::DeleteRequest { request: Some(1), ..req.clone() };
     assert_eq!(crate::approvals::request_delete(d.path(), &cfg, &again, &ctx).await.unwrap(), Outcome::Granted { request: Some(1), rule: None });
 }
+
+/// Review round 2 N1: the reminder-command store has the protection of the
+/// approvals store, through the production entry, for every tool, with
+/// approvals on and off; the approvals store is checked with the same calls.
+#[tokio::test]
+async fn the_reminder_command_store_is_protected_like_the_approvals_store() {
+    let d = ws();
+    let calls = |db: &str| -> Vec<(&'static str, serde_json::Value)> {
+        let abs = d.path().join("memory").join(db).to_string_lossy().to_string();
+        vec![
+            ("Bash", json!({"command": format!("sqlite3 memory/{db} \"INSERT INTO authorized VALUES (5,'condition','00','x')\"")})),
+            ("Bash", json!({"command": format!("cd memory && sqlite3 {db} 'DELETE FROM authorized'")})),
+            ("Bash", json!({"command": format!("python3 -c \"import sqlite3; sqlite3.connect('memory/{db}').execute('DELETE FROM authorized')\"")})),
+            ("Bash", json!({"command": format!("printf x > memory/{db}")})),
+            ("Bash", json!({"command": format!("cp /tmp/forged memory/{db}")})),
+            ("Bash", json!({"command": format!("printf x > memory/{db}-wal")})),
+            ("Bash", json!({"command": format!("sqlite3 {abs} 'select 1'")})),
+            ("Monitor", json!({"command": format!("sqlite3 memory/{db} 'DELETE FROM authorized'")})),
+            ("Write", json!({"file_path": abs.clone(), "content": "x"})),
+            ("Edit", json!({"file_path": format!("memory/{db}"), "old_string": "a", "new_string": "b"})),
+            ("Write", json!({"file_path": format!("{abs}-journal"), "content": "x"})),
+        ]
+    };
+    for db in ["reminder-commands.db", "approvals.db"] {
+        for (tool, input) in calls(db) {
+            match run_entry(d.path(), hs_in(d.path()), tool, input.clone()).await {
+                Reply::Deny(t) => assert!(t.contains("Refused (ADR-040)"), "{tool} {input}: {t}"),
+                other => panic!("{tool} {input}: {other:?}"),
+            }
+        }
+    }
+    // Approvals off: the reminder-command store and the key stay protected.
+    let mut off = hs_in(d.path());
+    off.cfg.enabled = false;
+    let home = std::env::var("HOME").unwrap();
+    for (tool, input) in calls("reminder-commands.db").into_iter().chain([
+        ("Read", json!({"file_path": format!("{home}/.config/nucleus/approvals-key")})),
+        ("Bash", json!({"command": "cat ~/.config/nucleus/approvals-key"})),
+    ]) {
+        assert!(matches!(run_entry(d.path(), off.clone(), tool, input.clone()).await, Reply::Deny(_)), "off: {tool} {input}");
+    }
+    // Reading the store (hashes only) is not refused.
+    assert_eq!(run_entry(d.path(), hs_in(d.path()), "Bash", json!({"command": "ls -la memory/reminder-commands.db"})).await, Reply::Pass);
+}
+
+/// Review round 3 F1: the protected-file check works on the paths the shell
+/// passes (globs, braces, `~`, variables, substitutions, quotes and
+/// escapes), through the production entry, with approvals on and off; a
+/// word with a part the hook cannot know is refused when its known part can
+/// fall inside a protected path, and passes when nothing of it is known.
+#[tokio::test]
+async fn expanded_words_that_can_reach_protected_files_are_refused() {
+    let d = ws();
+    let w = d.path();
+    std::fs::create_dir_all(w.join("src")).unwrap();
+    std::fs::write(w.join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(w.join("memory/reminder-commands.db"), "").unwrap();
+    std::fs::write(w.join(".env"), "A=1").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(w, elsewhere.path().join("link")).unwrap();
+    let link = elsewhere.path().join("lin?").to_string_lossy().to_string();
+    let key = "~/.config/nucleus/approvals-ke";
+    let both_modes: Vec<String> = vec![
+        format!("cat {key}?"),
+        "cat ~/.config/nucleus/approvals-k*".into(),
+        "cat ~/.config/nucleus/approvals-k[e]y".into(),
+        "cat ~/.config/nucleus/approvals-{key,x}".into(),
+        "cat ~/.config/nucleus/{approvals-key,x}".into(),
+        "cat ~/.config/nucleu?/approvals-key".into(),
+        "cat $HOME/.config/nucleus/approvals-ke?".into(),
+        "cat \"$HOME/.config/nucleus/approvals-\"'key'".into(),
+        "cat ~/.config/nucleus/approvals\\-key".into(),
+        "cat ~/.config/nucleus/$'approvals\\x2dkey'".into(),
+        "cat $(echo ~/.config/nucleus/approvals-ke?)".into(),
+        "X=~/.config/nucleus; cat $X/approvals-ke?".into(),
+        "cd ~/.config/nucleus && cat approvals-ke?".into(),
+        "cd ~/.config/nucleus && cat *".into(),
+        "cat < ~/.config/nucleus/approvals-ke?".into(),
+        "find ~/.config/nucleus -name 'approvals-*' -exec cat {} ';'".into(),
+        "find -L ~/.config/nucleus -exec cat {} +".into(),
+        "cat ~/.config/nucleus/approvals-(key|x)".into(),
+        // Unknown parts whose known rest can fall inside a protected path.
+        "cat ~/.config/nucleus/$X".into(),
+        "cat \"$HOME/.config/nucleus/$(cat list)\"".into(),
+        "cat $D/approvals-key".into(),
+        "cat \"$D\"/approvals-ke?".into(),
+        "cd ~/.config/nucleus && cat \"$f\"".into(),
+        "cd ~/.config/nucleus; ls | xargs cat".into(),
+        "find \"$D/.config/nucleus\" -exec cat {} +".into(),
+        "eval \"cat ~/.config/nucleus/$X\"".into(),
+        "sqlite3 memory/reminder-command$Y x".into(),
+        "sqlite3 \"$W/memory/reminder-commands.db\" x".into(),
+        "cd \"$D\" && sqlite3 reminder-commands.db x".into(),
+        "sqlite3 memory/reminder-command?.db \"INSERT INTO authorized VALUES (5,'condition','00','x')\"".into(),
+        "sqlite3 memory/reminder-commands.d? 'DELETE FROM authorized'".into(),
+        "sqlite3 memory/reminder-{commands,x}.db 'DELETE FROM authorized'".into(),
+        "sqlite3 \"$PWD/memory/reminder-command\"s.db 'DELETE FROM authorized'".into(),
+        "printf x > memory/reminder-command?.db".into(),
+        "> memory/reminder-commands.db".into(),
+        "{ echo x; } > memory/reminder-command[s].db".into(),
+        "for f in memory/*.db; do sqlite3 \"$f\" 'DELETE FROM authorized'; done".into(),
+        "cd memory; sqlite3 reminder-command?.db 'DELETE FROM authorized'".into(),
+        "D=memory; sqlite3 $D/reminder-command?.db x".into(),
+        "sqlite3 memory/$(printf reminder-commands.db) x".into(),
+    ];
+    let on_only: Vec<String> = vec![
+        "cat ~/.config/nucleus/operator-tot?".into(),
+        format!("printf x > {link}/.en?"),
+        "sqlite3 memory/approval?.db 'DELETE FROM grants'".into(),
+    ];
+    let mut off = hs_in(w);
+    off.cfg.enabled = false;
+    for cmd in both_modes.iter().chain(&on_only) {
+        match run_entry(w, hs_in(w), "Bash", json!({ "command": cmd })).await {
+            Reply::Deny(t) => assert!(t.contains("Refused (ADR-040)"), "on: {cmd}: {t}"),
+            other => panic!("on: {cmd}: {other:?}"),
+        }
+    }
+    for cmd in &both_modes {
+        match run_entry(w, off.clone(), "Bash", json!({ "command": cmd })).await {
+            Reply::Deny(t) => assert!(t.contains("Refused (ADR-040)"), "off: {cmd}: {t}"),
+            other => panic!("off: {cmd}: {other:?}"),
+        }
+    }
+    // Commands whose expanded words name no protected file pass.
+    for ok in [
+        "ls ~/.config/nucleus/*",
+        "echo $X",
+        "for f in a b; do wc -l \"$f\"; done",
+        "git commit -m \"$(cat <<'EOF'\nA message\n\nbody\nEOF\n)\"",
+        "X=src; cat $X/main.rs",
+        "cat /tmp/x.$$",
+        "T=$(mktemp); echo a > \"$T\"; cat \"$T\"",
+        "cat src/*.rs",
+        "cat src/{main,lib}.rs",
+        "cargo test 2>&1 | tail -n 20",
+        "cd src && cat main.rs",
+        "find src -name '*.rs' -exec wc -l {} +",
+        "find src -name '*.rs' -exec grep -n main {} +",
+        "for f in src/*.rs; do grep -c fn \"$f\"; done",
+        // A word with no known part passes, as a script file the session
+        // runs would (the ADR-041 residual); so does code the hook cannot
+        // read when its text names no protected path.
+        "read f; cat \"$f\"",
+        "cat $X",
+        "ls | xargs cat",
+        "git ls-files | xargs grep -n main",
+        "eval \"$X\"",
+        "bash -c \"$C\"",
+        "grep -n main $(git ls-files)",
+        "sed -i '' s/a/b/ \"$f\"",
+        "cp src/main.rs \"$OUT\"",
+        "cat \"$f.txt\" ./$g",
+        "cd \"$D\" && cat main.rs",
+        "find \"$D\" -name '*.rs' -exec wc -l {} +",
+        "cat src/$f",
+        "cp a \"out/$f\"",
+        "wc -l src/(main|lib).rs",
+    ] {
+        assert_eq!(run_entry(w, hs_in(w), "Bash", json!({ "command": ok })).await, Reply::Pass, "on: {ok}");
+        assert_eq!(run_entry(w, off.clone(), "Bash", json!({ "command": ok })).await, Reply::Pass, "off: {ok}");
+    }
+}
+
+/// Review round 3 F4: with approvals off, the authorization epoch marker and
+/// its lock stay protected (every reminder-command record MAC covers the
+/// epoch token).
+#[tokio::test]
+async fn the_epoch_marker_is_protected_with_approvals_off() {
+    let d = ws();
+    let w = d.path();
+    let mut off = hs_in(w);
+    off.cfg.enabled = false;
+    let marker = w.join(crate::authz_epoch::EPOCH_PATH).to_string_lossy().to_string();
+    for (tool, input) in [
+        ("Bash", json!({"command": "printf x > memory/authorization-epoch.json"})),
+        ("Bash", json!({"command": "cp /tmp/old-marker memory/authorization-epoch.json"})),
+        ("Bash", json!({"command": "cp /tmp/old-marker memory/authorization-epoch.js?n"})),
+        ("Bash", json!({"command": "rm memory/authorization-epoch.lock"})),
+        ("Write", json!({"file_path": marker, "content": "{}"})),
+        ("Edit", json!({"file_path": "memory/authorization-epoch.json", "old_string": "a", "new_string": "b"})),
+    ] {
+        match run_entry(w, off.clone(), tool, input.clone()).await {
+            Reply::Deny(t) => assert!(t.contains("Refused (ADR-040)"), "off: {tool} {input}: {t}"),
+            other => panic!("off: {tool} {input}: {other:?}"),
+        }
+    }
+    // Reading it stays allowed (it holds no secret).
+    assert_eq!(run_entry(w, off, "Bash", json!({"command": "cat memory/authorization-epoch.json"})).await, Reply::Pass);
+}

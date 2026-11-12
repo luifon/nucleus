@@ -101,9 +101,42 @@ Which layer covers each file until the ADR-041 write sandbox is rolled out:
 | `…/.claude/settings*.json` | refuses writes | its own guarded files | `denyWrite` |
 | `~/.config/git/hooks` (the global `core.hooksPath`) | refuses writes and `git config … core.hooksPath` | `protected` | `denyWrite` |
 
-The hook's refusal reads the words of a command: a path built at run time
-(a variable, a script, inline code) is the sandbox's case. Hooks run outside
-the sandbox and keep their access to the key, the store and the secret.
+The hook's refusal reads a Bash or Monitor command the way the shell will
+(review round 3 F1, `approvals::expand`): every argument and every
+redirection target (any descriptor, `&>`, `>&file`, a command with only
+redirections, the redirections of a group or loop) after quote and escape
+removal, ANSI-C quotes, brace expansion, `~` and `~user`, the variables the
+command text itself sets before the word (assignments, `export`, `for`
+loops, with the values of every branch and loop pass), `$HOME`, `$PWD`,
+`$USER`, `$TMPDIR`, `$NUCLEUS_WORKSPACE_ROOT` and `$CLAUDE_PROJECT_DIR` from
+the hook's environment, and command substitutions whose output is fixed
+(`cat` of a here-document, `echo`, `printf`, `pwd`, `basename`, `dirname`;
+`mktemp` and `date` as a name pattern). Relative words are resolved against
+every folder the command may have changed to (`cd`, `pushd`, `CDPATH`). A
+glob is matched against every protected path whether the file exists or
+not, and expanded against the file system with symbolic links followed. A
+word with a part only known when the command runs (another variable, a
+substitution, the input of `xargs`) is refused only when its known part can
+place it in a protected path: a literal or glob part that matches across a
+`/` of a protected path (`~/.config/nucleus/$X`, `$D/approvals-key`,
+`memory/reminder-command$Y`), or a folder the command changed to that holds
+a protected file (`cd ~/.config/nucleus && cat "$f"`); a word with no known
+part (`"$f"`, `$(git ls-files)`, xargs input) passes, as a script file does
+(ADR-041 notes, "Residual of the key"). A command that does not parse as
+bash and code the hook cannot read (`eval "$X"`, `sh -c "$C"`, an
+unreadable script) are refused only when the command text names a protected
+file or folder. Programs that never open their
+operands (`echo`, `printf`, `test`, `ls`, `stat`, `cd`, …) have only their
+redirections checked; a `find -exec` with `{}` is refused when a protected
+path is inside a folder find searches. The same check runs with approvals
+off for the files that stay protected then (`Protected::while_disabled`:
+the reminder-command store, the epoch marker and its lock, the key). Not
+read: a value a shell profile gives one of the environment variables above,
+zsh options that change globbing set by a profile, and paths a program
+builds itself (inline interpreter code, a script file, a program that reads
+file names from its input or from an option such as `tar -C`); those are
+the sandbox's case. Hooks run outside the sandbox and keep their access to
+the key, the store and the secret.
 These are sandbox settings to add during the ADR-041 §3 rollout; this build
 does not change any settings file.
 
@@ -560,6 +593,29 @@ over `{kind: delete, tool: Bash, input: {command}, cwd, session_id, agent,
 notes: reasons}` and the manifest hash over the sorted lines, so a grant is
 used only when the command, the working folder, the session and the dry-run
 list all match (ADR-040 §2 "One request record").
+
+## Reminder commands (ADR-041 fix round M7)
+
+A seventh kind, `reminder_command`, holds a condition or fallback command a
+session sets on a reminder. The reminders CLI files it in process
+(`reminders::commands::set` → `hook::submit_local`); no tool call is held,
+the reminder is stored at once and only its command waits. The identity is
+`approvals::ReminderCommand::identity` (reminder id, kind and command as
+the tool input). `what` names the reminder and the kind, never the command;
+the WhatsApp notice adds the fenced command after its line
+(`route::reminder_command_block`). A grant is carried out by Nucleus: the
+next reminders tick lists usable grants of the kind
+(`store::usable_grants`), uses each once (`store::use_grant`, bound to its
+action hash) and records the command in `memory/reminder-commands.db`. The
+decision message for this kind tells the session to run nothing. The
+identity also lists the files the command runs with their SHA-256
+(`approvals::command_files`), and every text that shows the command writes
+control and format characters as `\u{XXXX}` escapes (review round 2 N3).
+`memory/reminder-commands.db` is protected like `approvals.db`: the hook
+refuses writes to it by path and by name (also with approvals off, together
+with reads of the key), and each record carries a MAC under the approvals
+key bound to the authorization epoch (review round 2 N1). Details:
+`docs/ADR-041-implementation-notes.md`, "Reminder commands".
 
 ## Install (not done by this build)
 

@@ -434,7 +434,8 @@ impl Broker {
         // A first look; hold_step checks again under the steps lock.
         let hold = self.open_steps().len() < MAX_STEPS;
         let result = super::login::login_or_hold(self.browser.as_ref(), r, &item, hold).await;
-        drop(item);
+        // The item stays until a held page's live view has emptied every
+        // field that holds its password (review M3); it is zeroed on drop.
         match result {
             Ok(Outcome::Done(state)) => Ok(Response {
                 storage_state: Some(state),
@@ -443,7 +444,8 @@ impl Broker {
             }),
             Ok(Outcome::Held(ctx)) => {
                 let f = LoginFailure::NeedsOperator;
-                let step = self.hold_step(r, ctx).await;
+                let step = self.hold_step(r, ctx, &item.password).await;
+                drop(item);
                 Ok(Response { step, ..Response::refuse(f.code(), f.to_string()) })
             }
             Err(f) => {
@@ -476,7 +478,7 @@ impl Broker {
     /// Keep a login's page open at the operator's step: start its live
     /// view and a task that watches for the end of the step. Returns the
     /// step id, or `None` when the page cannot be shown (it is closed).
-    async fn hold_step(&self, r: &LoginRef, mut ctx: Box<dyn BrowserContext>) -> Option<String> {
+    async fn hold_step(&self, r: &LoginRef, mut ctx: Box<dyn BrowserContext>, password: &super::secret::Secret) -> Option<String> {
         // The page the step is held on: the step ends only when the page
         // moves away from it (review L2).
         let held = match ctx.current_url().await {
@@ -487,7 +489,7 @@ impl Broker {
                 return None;
             }
         };
-        let live = match ctx.live_view().await {
+        let live = match ctx.live_view(password).await {
             Ok(l) => l,
             Err(e) => {
                 tracing::warn!(target: "nucleus::broker", reference = %r.reference, error = %redact_for_log(&e.0), "live view unavailable");
@@ -532,7 +534,7 @@ impl Broker {
         tracing::info!(target: "nucleus::broker::audit", reference = %r.reference, step = %id, "login waits at the operator's step");
         let (store, inner, steps, r, step_id) = (self.store.clone(), self.inner.clone(), self.steps.clone(), r.clone(), id.clone());
         tokio::spawn(async move {
-            let outcome = watch_step(ctx.as_mut(), &r, &held, &store, &inner, &cancel, &ended, now + t.lifetime, t.poll).await;
+            let outcome = watch_step(ctx.as_mut(), live.as_ref(), &r, &held, &store, &inner, &cancel, &ended, now + t.lifetime, t.poll).await;
             ended.store(true, Ordering::SeqCst);
             live.stop().await;
             ctx.close().await;
@@ -660,6 +662,7 @@ impl Broker {
 #[allow(clippy::too_many_arguments)]
 async fn watch_step(
     ctx: &mut dyn BrowserContext,
+    live: &dyn LiveView,
     r: &LoginRef,
     held: &url::Url,
     store: &Arc<dyn SecretStore>,
@@ -685,6 +688,12 @@ async fn watch_step(
         }
         if Instant::now() >= deadline {
             return Err(("operator_step_expired".into(), "the operator step did not end in time".into()));
+        }
+        // Review H2: the page showed the password after the live view
+        // started; the live view stopped, and the step ends with it.
+        if let Some(reason) = live.failure() {
+            ended.store(true, Ordering::SeqCst);
+            return Err(("password_shown".into(), reason));
         }
         let checked = step_check(ctx, r, held).await;
         if !matches!(checked, Ok(StepCheck::Waiting)) {

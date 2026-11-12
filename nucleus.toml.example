@@ -670,8 +670,8 @@ git_bin = "git"
 # `nucleus sandbox show`). While `enabled` is false that is
 # {"sandbox":{"enabled":false}}. The operator's interactive sessions get the
 # `interactive` profile through tools/claude-wrapper.zsh after
-# tools/sandbox/install-sandbox-settings.sh has run; no write list goes into
-# the user settings file. Entries are absolute paths or `~/` paths; only a
+# tools/sandbox/install-sandbox-settings.sh has run; no allowWrite list goes
+# into the user settings file. Entries are absolute paths or `~/` paths; only a
 # trailing `/**` wildcard is allowed.
 [sandbox]
 enabled = false
@@ -693,6 +693,16 @@ toolchain_write = ["~/.cargo", "~/.rustup", "~/.npm", "~/Library/Caches/Mozilla.
 npm_prefix = ""
 # Extra denyWrite entries for every profile.
 extra_deny = []
+# The user-level fallback: the installer puts sandbox.enabled = true, the
+# denyWrite list every profile has and no allowWrite into the user settings
+# file, so a Claude Code session that no launcher gives --settings (a deep
+# link, the desktop app, an IDE extension, bash) runs sandboxed to its
+# working folder and the temp folder. false: the installer removes it.
+user_fallback = true
+# Entries of the workspace root that agentic sessions may write besides
+# memory/ and .nucleus/ (names, no path). Every other entry (the source
+# folders, target/, .git, generations/) is denied to them.
+agentic_workspace_write = []
 
 [sandbox.extra_write]
 interactive = []

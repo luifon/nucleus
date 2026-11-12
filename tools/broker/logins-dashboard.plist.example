@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ADR-045 logins dashboard: the dashboard of its own OS user, as a
+  LaunchDaemon (root-owned plist in /Library/LaunchDaemons, run as
+  __DASHBOARD_USER__). Rendered by tools/broker/deploy-logins-dashboard.sh;
+  never a LaunchAgent of the workspace user, which could edit it. It serves
+  only the logins page and the broker routes, only on the proxy socket that
+  the tailnet proxy (root) connects to.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>__LAUNCHD_PREFIX__.nucleus-logins-dashboard</string>
+    <key>UserName</key>
+    <string>__DASHBOARD_USER__</string>
+    <key>GroupName</key>
+    <string>__DASHBOARD_GROUP__</string>
+    <key>InitGroups</key>
+    <true/>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__BINARY__</string>
+        <string>dashboard</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__CONFIG_DIR__</string>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__STATE_DIR__</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>NUCLEUS_LOG</key>
+        <string>info</string>
+        <key>NUCLEUS_WORKSPACE_ROOT</key>
+        <string>__CONFIG_DIR__</string>
+        <key>NUCLEUS_USER_NAME</key>
+        <string>logins-dashboard</string>
+        <key>NUCLEUS_TIER2_DIR</key>
+        <string>__STATE_DIR__/tier2</string>
+        <key>NUCLEUS_DASHBOARD_PROXY_SOCKET</key>
+        <string>__STATE_DIR__/run/proxy.sock</string>
+        <key>NUCLEUS_DASHBOARD_PROXY_UIDS</key>
+        <string>__PROXY_UIDS__</string>
+        <key>NUCLEUS_DASHBOARD_WEB_DIST</key>
+        <string>__WEB_DIST__</string>
+        <key>NUCLEUS_BROKER_SOCKET</key>
+        <string>__BROKER_SOCKET__</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/dashboard.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/dashboard.log</string>
+</dict>
+</plist>

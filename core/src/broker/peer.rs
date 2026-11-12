@@ -121,6 +121,8 @@ impl Chain {
 pub trait ProcessInfo: Send + Sync {
     fn parent(&self, pid: i32) -> Option<i32>;
     fn exe(&self, pid: i32) -> Option<PathBuf>;
+    /// The effective uid of `pid` (review L7).
+    fn uid(&self, pid: i32) -> Option<u32>;
 }
 
 const MAX_DEPTH: usize = 256;
@@ -163,36 +165,63 @@ pub fn read_chain(info: &dyn ProcessInfo, pid: i32) -> Chain {
     }
 }
 
+/// [`read_chain`] for a socket peer: the process table must also give
+/// `pid` the peer's uid (`getpeereid`) in both reads, so a pid that a
+/// process of another user took over between the connection and the reads
+/// is refused (review L7). A pid reused by a process of the same user is
+/// still detected only as a changed chain.
+pub fn read_chain_as(info: &dyn ProcessInfo, pid: i32, uid: u32) -> Chain {
+    let before = info.uid(pid);
+    let c = read_chain(info, pid);
+    let after = info.uid(pid);
+    if before == Some(uid) && after == Some(uid) {
+        c
+    } else {
+        Chain { complete: false, ..c }
+    }
+}
+
 /// The kernel.
 pub struct SystemProcessInfo;
+
+/// proc_bsdshortinfo (sys/proc_info.h), readable for every process.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct ShortInfo {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    comm: [u8; 16],
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu: u32,
+}
+
+#[cfg(target_os = "macos")]
+fn short_info(pid: i32) -> Option<ShortInfo> {
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut s = ShortInfo::default();
+    let size = std::mem::size_of::<ShortInfo>() as libc::c_int;
+    // SAFETY: the buffer is a ShortInfo of the size passed.
+    let n = unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &mut s as *mut _ as *mut libc::c_void, size) };
+    (n == size && s.pid as i32 == pid).then_some(s)
+}
 
 #[cfg(target_os = "macos")]
 impl ProcessInfo for SystemProcessInfo {
     fn parent(&self, pid: i32) -> Option<i32> {
-        // proc_bsdshortinfo (sys/proc_info.h), readable for every process.
-        #[repr(C)]
-        #[derive(Default)]
-        struct ShortInfo {
-            pid: u32,
-            ppid: u32,
-            pgid: u32,
-            status: u32,
-            comm: [u8; 16],
-            flags: u32,
-            uid: u32,
-            gid: u32,
-            ruid: u32,
-            rgid: u32,
-            svuid: u32,
-            svgid: u32,
-            rfu: u32,
-        }
-        const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
-        let mut s = ShortInfo::default();
-        let size = std::mem::size_of::<ShortInfo>() as libc::c_int;
-        // SAFETY: the buffer is a ShortInfo of the size passed.
-        let n = unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &mut s as *mut _ as *mut libc::c_void, size) };
-        (n == size && s.pid as i32 == pid).then_some(s.ppid as i32)
+        short_info(pid).map(|s| s.ppid as i32)
+    }
+
+    fn uid(&self, pid: i32) -> Option<u32> {
+        short_info(pid).map(|s| s.uid)
     }
 
     fn exe(&self, pid: i32) -> Option<PathBuf> {
@@ -221,6 +250,13 @@ impl ProcessInfo for SystemProcessInfo {
     fn exe(&self, pid: i32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
+
+    /// The effective uid: the second field of `Uid:` in
+    /// `/proc/<pid>/status`.
+    fn uid(&self, pid: i32) -> Option<u32> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -229,6 +265,9 @@ impl ProcessInfo for SystemProcessInfo {
         None
     }
     fn exe(&self, _: i32) -> Option<PathBuf> {
+        None
+    }
+    fn uid(&self, _: i32) -> Option<u32> {
         None
     }
 }
@@ -280,6 +319,11 @@ mod tests {
         let procs = FakeProcs::new(&[(10, 1, "/usr/sbin/cron"), (40, 10, "/x")]);
         procs.change_exe_after_reads(40, 1, "/y");
         assert!(!read_chain(&procs, 40).complete, "pid reused between reads");
+        // Review L7: the pid belongs to another uid than the socket's peer.
+        let procs = FakeProcs::new(&[(40, 30, "/usr/bin/x"), (30, 1, "/sbin/launchd")]);
+        assert!(read_chain_as(&procs, 40, crate::broker::testing::current_uid()).complete);
+        procs.set_uid(40, 4242);
+        assert!(!read_chain_as(&procs, 40, crate::broker::testing::current_uid()).complete);
     }
 
     #[test]
@@ -292,5 +336,58 @@ mod tests {
             std::env::current_exe().ok().and_then(|p| p.canonicalize().ok())
         );
         assert!(!c.ancestors.is_empty());
+    }
+
+    /// The macOS peer path against a scratch socket: another process (`nc`,
+    /// a child of this test) connects, and the server side reads its uid
+    /// (`getpeereid`), its pid (`LOCAL_PEERPID`) and its chain
+    /// (`proc_pidinfo`, `proc_pidpath`) as the broker does. A pid that has
+    /// exited reads as an incomplete chain (refused).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_peer_of_another_process_on_a_scratch_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut child = std::process::Command::new("/usr/bin/nc")
+            .arg("-U")
+            .arg(&sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+        let cred = stream.peer_cred().unwrap();
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(cred.uid(), unsafe { libc::getuid() });
+        let pid = cred.pid().expect("LOCAL_PEERPID gives the peer's pid");
+        assert_eq!(pid, child.id() as i32);
+        let chain = tokio::task::spawn_blocking(move || read_chain(&SystemProcessInfo, pid)).await.unwrap();
+        assert!(chain.complete, "{chain:?}");
+        assert_eq!(chain.caller.exe.as_deref(), Some(std::path::Path::new("/usr/bin/nc")));
+        let me = std::process::id() as i32;
+        assert_eq!(chain.ancestors.first().map(|p| p.pid), Some(me), "{chain:?}");
+        let test_exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(chain.ancestors[0].exe.as_ref().and_then(|p| p.canonicalize().ok()).as_ref(), Some(&test_exe));
+        // Every ancestor's executable is readable up to launchd.
+        assert!(chain.ancestors.iter().all(|p| p.exe.is_some()), "{chain:?}");
+        // The test binary's directory as a session directory: the ancestry
+        // check names this test process.
+        let dirs = SessionExecutables::new(&[test_exe.parent().unwrap().to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(chain.session_ancestor(&dirs), Some(format!("process {me} is an agent session")));
+        // Review L7: the process table gives the peer pid the socket's
+        // uid; another uid is refused.
+        let uid = cred.uid();
+        assert!(read_chain_as(&SystemProcessInfo, pid, uid).complete);
+        assert!(!read_chain_as(&SystemProcessInfo, pid, uid.wrapping_add(1)).complete);
+        drop(stream);
+        drop(child.stdin.take());
+        let _ = child.kill();
+        child.wait().unwrap();
+        let gone = read_chain(&SystemProcessInfo, pid);
+        assert!(!gone.complete && gone.caller.exe.is_none(), "{gone:?}");
+        assert!(!read_chain_as(&SystemProcessInfo, pid, uid).complete);
+        assert!(gone.session_ancestor(&SessionExecutables::default()).is_some(), "an exited peer fails closed");
     }
 }

@@ -305,8 +305,13 @@ gated one-shots keep watching every tick ("fire as soon as X" — e.g.
 appears). `--condition-mode change` fires only on a false→true
 transition (a persistently-true condition alerts once, not every
 match). Truthy stdout of the form `{"context":"..."}` is appended to
-the fire payload as evidence. Use this instead of scheduling a
-skill-fire that spawns a session just to discover there's nothing to
+the fire payload as evidence. A `--condition` or `--fallback-cmd` runs
+later outside the sandbox (ADR-041 M7): a watcher created from a session
+waits for the operator's approval of its command (an ADR-040 request that
+shows the exact command; until then the condition counts as false), so tell
+him the request number and do not retry. From his terminal it runs at once. The approval
+covers the script files the command runs (their SHA-256): a changed script
+waits for a new approval. Use this instead of scheduling a skill-fire that spawns a session just to discover there's nothing to
 do — the check costs a subprocess, the session only spawns on change.
 A broken watcher (timeout/spawn failure) is recorded as a failure;
 one-shots auto-pause on it, fix the script and `reminders resume`.

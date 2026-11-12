@@ -179,6 +179,13 @@ Before any login moves:
 4. Obsidian credential notes stay out of vault sync (ADR-047) and out of
    vault search (ADR-035).
 
+Keys that are public by design are classified by what they are, not by
+their shape. A Supabase API key is a JWT whose role claim says which key it
+is: the `anon` key is pre-marked not a secret, the `service_role` key needs
+a decision. A Google browser key (Maps JavaScript API, Firebase web
+configuration) is shown for review, because only its HTTP referrer
+restriction, which the key does not show, makes it safe in a web page.
+
 ### 6. Login steps that need the operator
 
 Some logins need the operator: 2FA, a CAPTCHA, "approve on phone".

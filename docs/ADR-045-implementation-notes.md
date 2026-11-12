@@ -155,6 +155,84 @@ UUID or a long number after a secret label stays a decision (many API
 tokens are UUIDs); this deviates from the review's A2 on purpose. The scan
 prints the count of groups per auto reason.
 
+### Keys that are public by design
+
+`credential_scan::public_keys` classifies two provider shapes by what the
+key is. Nothing of a value or a claim reaches the report, the marks file,
+`show` or the output: the check returns a fixed kind.
+
+- **Supabase API keys** (`supabase_key`, on every value; recorded in
+  `ValueFacts::public`). The JWT payload is decoded in memory (base64url,
+  at most 8 KiB, zeroed after) and read for `iss` and `role`; other claims
+  are checked only for presence (`serde::de::IgnoredAny`, never copied).
+  Role `anon` → tier `auto`, reason `supabase-anon`, whatever other reasons
+  the group has (a `.env` credential value, a credential note, a label):
+  the key is in every web client of the project and grants only what
+  row-level security allows. Only an API key can be `anon` (fix round M3):
+  the issuer must be `supabase` with a `ref` claim, or `supabase-demo` (the
+  self-hosted defaults, which have no `ref`), and none of the session
+  claims `sub`, `session_id`, `email`, `phone`, `aud`, `amr`, `aal`,
+  `is_anonymous`, `user_metadata`, `app_metadata` may be present. The
+  project's auth URL (`https://<ref>.supabase.co/auth/v1`) issues users'
+  access tokens, and a custom access-token hook can give such a token the
+  role `anon`; it is a bearer secret for that user's rows, so that issuer
+  never makes a key `anon`. Role `service_role` → reason
+  `supabase-service-role` added, confidence `high`, with any of the three
+  issuers (the conservative direction). Other roles and issuers stay as
+  before (provider shape, `high`). The role claim is read without the
+  signature check: it is in the signed part, so a token whose role was
+  changed no longer verifies. Duplicate claims fail the parse (not
+  classified).
+- **Google browser keys** (`google_browser_context`, on each
+  `credential-google` finding; recorded in `Finding::browser_key`). Only
+  evidence a server key cannot have counts (fix round M1, M2):
+  - `maps-js`: the key is the `key=` parameter of a
+    `maps.googleapis.com/maps/api/js` URL on the same line, or its label is
+    a client-side Maps name: a bundler's public prefix (`NEXT_PUBLIC_`,
+    `VITE_`, `REACT_APP_`, `EXPO_PUBLIC_`) and a name ending in
+    `MAPS_API_KEY`, or `googleMapsApiKey`. A label with `server`,
+    `backend`, `geocod`, `places`, `routes`, `secret`, `private` or
+    `admin` never counts (Google documents separate, IP-restricted server
+    keys for the Maps web services; those are secrets).
+  - `firebase-web`: the key is the `apiKey` property of an object (inside
+    the same braces, up to 2000 bytes each side; braces inside quoted
+    strings and `//` or `/* */` comments do not count, review round 2 N8)
+    that also has an `authDomain` on `firebaseapp.com` or `web.app`; or
+    it is a
+    `*FIREBASE_API_KEY=` line in a block of adjacent `*FIREBASE_*=` lines
+    (up to 12 each side) that holds a `*FIREBASE_AUTH_DOMAIN=` on those
+    domains. A `GEMINI_API_KEY=` line under a Firebase block, an `apiKey`
+    in another object, and `FIREBASE_ADMIN_API_KEY` are not browser keys.
+  A group gets `review = "google-browser-key:<context>"` only when every
+  finding of the group has a browser context: one occurrence never changes
+  the reasons of the other copies. Such a group drops `provider-shape` and
+  `random-labeled`, and drops `env-credential` only when the `.env` name
+  itself names a browser key (`browser_key_env_name`: a public Maps name,
+  or a name ending in `FIREBASE_API_KEY` without a server word). Tier
+  `review`, never `not_secret`, because the HTTP referrer restriction that
+  makes the key safe is set in the Google Cloud console and the key does
+  not show it. A credential note or an older `.env` value keeps the group a
+  decision. The marks line says `# google-browser-key:<context> (public in
+  web pages; check its HTTP referrer restriction)`; the scan prints the
+  count per review reason.
+- Every other provider shape is unchanged.
+
+Tests: `public_keys::tests::*` (roles and issuers, look-alike hosts, a
+session token, malformed tokens, each browser context and the contexts that
+are not one; fix round: `user_tokens_with_the_anon_role_are_not_anon_keys`,
+`server_keys_near_browser_key_words_are_not_browser_keys`),
+`scan::tests::public_by_design_keys_are_classified_by_what_they_are`
+(synthetic tokens through a full scan: `anon` as a `.env` value and in a
+vault note is `auto`, `service_role` is a high decision, a session token
+stays a provider shape, the Maps and Firebase keys are `review`, a bare key
+stays a decision, and the report, the marks file and `show` hold no value,
+no token part and no claim) and
+`scan::tests::one_browser_context_does_not_change_the_other_copies` (a key
+in a Firebase configuration and alone elsewhere stays a decision; a key in
+a Firebase configuration whose `.env` name is `GEMINI_API_KEY` keeps
+`env-credential`; one whose `.env` name is
+`NEXT_PUBLIC_FIREBASE_API_KEY` is `review`).
+
 ### What the report holds
 
 - The stores read (id, kind, path), the vault path, the `not_scanned` list
@@ -477,11 +555,34 @@ runs with `NotBuiltBrowser` and every login fails.
 broker's user with `--remote-debugging-pipe` (the protocol runs over fds 3
 and 4, only the broker holds the other ends; no TCP port), `--headless=new`,
 a fresh `--user-data-dir` from `tempfile` (mode 0700, removed at close), an
-environment of only `HOME` (that directory) and `PATH`, no extensions, sync,
+environment of only `PATH` and the broker's own `HOME`, no extensions, sync,
 background networking, component updates, pings, crash reporter or password
 store. Certificate errors are never ignored outside the tests. The login
-runs in an in-memory browser context (`Target.createBrowserContext`); close
-disposes it, closes the browser, kills the process and removes the profile.
+runs in an in-memory browser context (`Target.createBrowserContext`). Close
+disposes the browser context, sends `Browser.close`, waits up to
+`EXIT_LIMIT` (10 seconds) for the process to exit, kills it only when it is
+still running after that, and removes the profile directory. A context
+dropped without `close` (a panic, the runtime shutting down while a step is
+held) and a failed `CdpContext::open` kill the process at once; they leave
+only the profile directory, which `TempDir` removes.
+
+**Why `HOME` is the broker's own.** With any other `HOME`, macOS finds no
+login keychain and shows a "Keychain Not Found" dialog when Chrome starts.
+`--use-mock-keychain` and `--password-store=basic` keep the browser away
+from the keychain itself. No test or production path starts the browser
+with another `HOME`.
+
+**Why `MacAppCodeSignClone` is disabled.** On macOS Chrome copies its app
+bundle at every start into
+`<user temp>/../X/<bundle id>.code_sign_clone/code_sign_clone.XXXXXX` and
+deletes the copy only on a normal exit, so every killed browser left one
+copy behind. The copy keeps the main executable as a hard link of the
+installed one, so a folder cannot be matched to the process that made it
+and deleted afterwards. The feature is in the only `--disable-features`
+argument: the browser makes no copy, and a killed browser leaves nothing
+behind. The copy only keeps a long-running browser's code signature valid
+across an update of the installed app; a login's browser lives for one
+login. The real-Chrome suite leaves no new clone folder.
 
 **Arming every target before it runs.** Browser-level `Target.setAutoAttach`
 with `waitForDebuggerOnStart` (pages, frames, workers, shared and service
@@ -783,9 +884,9 @@ ancestry without an agent stay as further layers.
 **How to switch.**
 
 - *Live view and lock from the dashboard user* (unlock still in a
-  terminal): create the dashboard's OS user, add `[dashboard]` with its
-  uid, run that dashboard as described under "OS user setup", and restart
-  the broker (it reads the allowlist at start).
+  terminal): deploy the logins dashboard (`tools/broker/deploy-logins-dashboard.sh`,
+  "Logins dashboard deployment" below), add the `[dashboard]` section it
+  prints, and restart the broker (it reads the allowlist at start).
 - *Unlock from that dashboard as well*: add `unlock = true` to
   `[dashboard]`. Only that dashboard (its own OS user, its own protected
   page directory, hardened, reached from another device) then shows the
@@ -952,14 +1053,91 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
   once.
 - The request restriction and the egress proxy of Part 4 stay on while the
   operator acts: a click that leads to another origin is blocked.
-- **No filled password in a frame** (review M3). Before the screencast
-  starts, `live_view` empties every password field of every frame
-  (`scripts::CLEAR_PASSWORDS`, in the isolated world, with `input` and
-  `change` events so a framework forgets its copy) and counts the ones
-  still filled. A frame that cannot be checked, or a page that puts the
-  password back, refuses the live view: the login answers `needs_operator`
-  without a step and the page closes. A "show password" toggle then shows
-  an empty field.
+- **No filled password in a frame** (review M3, fix round H1, H2, L5,
+  L6). The password must never be readable in a frame for the whole life
+  of the live view:
+  - **Where it looks.** `scripts::CLEAR_PASSWORDS` runs in the broker's
+    isolated world of every frame (`Runtime.callFunctionOn`), which the
+    page's scripts cannot reach. It walks the frame's composed tree: the
+    document, every open shadow root found while walking, and every closed
+    shadow root, which a script cannot reach: the broker finds those with
+    `DOM.getDocument` (`depth: -1`, `pierce: true`) per session, resolves
+    them into that frame's isolated world (`DOM.resolveNode`) and passes
+    them as arguments. Each frame (same-origin, `srcdoc`, out-of-process)
+    is checked on its own session; a frame or closed root that cannot be
+    reached is an error and fails closed.
+  - **What counts as shown** (compared without letter case): an `input` or
+    `textarea` value, or a field's `value` attribute, that holds the
+    password, or a text field's value that is a prefix of it (a
+    `maxlength` field keeps a prefix). A prefix counts from 1 character
+    (review round 2 N7: with 4, a page that fills the field one character
+    at a time showed the first 3 in frames, and the number of frames before
+    the stop told the length), except for a value the operator typed (the
+    last trusted `input` event, which only the browser makes, left it),
+    which counts from 4 characters so his own typing of a name that starts
+    like the password does not end the view; a textarea's default text;
+    any other attribute
+    that holds it; the document's rendered text (`innerText`) or a shadow
+    root's text. Field values and `value` attributes are emptied (the
+    attribute too, so `form.reset()` brings back nothing); attributes and
+    text cannot be emptied.
+  - **Start.** Before the screencast, mode `start` also empties every
+    non-empty password field and fires `input` and `change` so a framework
+    forgets its copy, then installs a guard in each frame: a mutation
+    observer and `input`/`change`/`reset` listeners on every root, a pass
+    at the start of every rendered frame (`requestAnimationFrame`), and a
+    pass after the page's own animation-frame callbacks and layout, before
+    the paint (review round 2 N4). For the last one the guard creates a new
+    `ResizeObserver` of the root element in each frame's animation-frame
+    callback; the browser delivers its first observation in that frame's
+    resize step, which runs after every animation-frame callback. A second
+    pass that still finds the password (a field the page fills again at
+    once, or text) refuses the live view: the login answers
+    `needs_operator` without a step and the page closes.
+  - **For the life of the live view.** Every sighting by the guard after
+    the start is emptied where it can be and counted. Before
+    `CdpLiveView::frame` returns a screencast frame, the broker runs mode
+    `check` in every frame (installing the guard in a new frame or
+    document), and every 250 ms between frames (a guard that emptied a
+    field before the paint produces no new frame). The frame was taken
+    before the check; a page that showed the password in a field when it
+    was taken either still shows it, or the guard's pass before that paint
+    counted it, including a value written in the page's own animation-frame
+    callback and removed in the next task (the review's `r2-raf` page sent
+    806 frames with the password before this pass existed; now none). Any count above 0, or a check
+    that fails twice, stops the live view: the kept frame is dropped, the
+    screencast stops, no frame or input is accepted after it, and the step
+    ends with `password_shown` (`LiveView::failure`, read by the step's
+    watch task). A framework that renders the password again from its own
+    state, a late autofill and a re-render after the operator's click all
+    end the live view; the operator typing the item's password into the
+    live view ends it too.
+  - **Where the password is kept.** The live view keeps a zeroizing copy
+    of the item's password for these checks and wipes it when the live
+    view stops or fails (a lock ends the step and stops it at once). This
+    replaces "nothing is kept while the step waits" for the live view only:
+    the checks need the value, and refetching the item from the store for
+    every frame would put the store on the frame path. The page's guard
+    holds it in the isolated world of the broker's own browser, which
+    already received it for the fill. The value reaches the browser only
+    in zeroed message bytes (`Cdp::send_secret` with `SECRET_SLOT`; the
+    fill uses it too, review L5).
+  - **Not covered.** A page that sets out to show the password can still
+    do so; the guard limits what an ordinary page shows. A field value
+    written after the guard's last pass before the paint is in that frame,
+    and the broker's check after the frame does not see it once removed:
+    a page does this with its own `ResizeObserver` created after the
+    guard's in the same frame, and it can repeat it in every frame, so the
+    password can be in every frame, not one. The same class: a password
+    drawn into a canvas or an image, put into a stylesheet's `content`
+    (a `<style>` element or CSSOM `insertRule`), or written in reverse
+    order with `unicode-bidi: bidi-override` (the DOM text does not hold
+    the password, the painted text does) is not read. A page that does
+    any of this already holds the password (the broker filled it), so it
+    can also send it anywhere; the live view is not a defense against such
+    a page.
+  The Mac check of the first round found that the first version selected
+  fields by `type="password"` only (`real_browser_live_view_empties_a_shown_password`).
 - **The step ends at once for frames and input** (review M4). Each step has
   an `ended` flag, set by a lock (before it answers), by the watch task as
   soon as `step_check` returns anything but "waiting" (before the state is
@@ -1024,12 +1202,24 @@ tick runs the check, and a failed unlock from the dashboard runs it at once.
 | Page helpers | `web/src/lib/liveView.test.ts` (pointer mapping with letterbox, keys, modifiers, paste, batches) |
 | Real Chrome | `chrome::real_tests::real_browser_live_view_finishes_a_second_step` (`#[ignore]`, fails without `NUCLEUS_TEST_CHROME`) |
 
+| Real Chrome, M3 | `chrome::real_tests::real_browser_live_view_empties_a_shown_password` (the server writes the password back into the code page's field and a script switches it to `type="text"`: the live view empties it, the code is posted with an empty password field), `real_browser_refuses_a_live_view_whose_text_shows_the_password` (`#[ignore]`, run on the Mac) |
+| Real Chrome, H1, H2 (fix round) | `real_browser_live_view_empties_shadow_root_fields` (password and shown fields in an open and a closed shadow root: all four empty, the live view stays up), `real_browser_refuses_a_live_view_whose_shadow_text_shows_the_password`, `real_browser_live_view_stops_on_a_rerender_that_shows_the_password` (the page renders the password from its state on the operator's click: no frame after it, input refused, `failure` set), `real_browser_live_view_survives_a_form_reset` (the server wrote the password into the `value` attribute; the click resets the form: the field stays empty), `real_browser_live_view_stops_on_a_late_autofill` (the field is filled 4 s after the load without events: the live view stops). All five fail with the first-round script. |
+| H2 (fake) | `live_tests::the_live_view_stops_when_the_page_shows_the_password_again` (the page writes the password back on the operator's input: no frame shows it, the screencast stops, input answers `step_ended`, the step ends with `password_shown`); fails without the check before each frame |
+| L5 | `chrome::cdp::tests::a_secret_is_written_only_into_the_message_bytes` |
+| macOS peer path | `peer::tests::macos_peer_of_another_process_on_a_scratch_socket` (`nc` connects to a scratch socket; the server side reads its uid with `getpeereid`, its pid with `LOCAL_PEERPID`, and its chain with `proc_pidinfo`/`proc_pidpath` up to launchd, the test process as its parent; an exited peer reads as an incomplete chain) |
+
+Run on this Mac (macOS, Chrome stable) on 2026-11-11: the real-Chrome
+tests (13 after the fix round), the macOS peer test, `socket_round_trip_with_peer_credentials`, the
+dashboard's `the_proxy_socket_reports_its_peer_uid` and the cleanup's
+`lsof` check (`open_store_files_and_agent_processes_are_found`) pass. The
+broker has no `lsof` path any more (the loopback resolver that used it was
+removed in the Part 7 review); its macOS peer path is the one tested above.
+
 Not tested here: the page against a real broker, the dashboard started as
 its own OS user behind a real Caddy (the proxy check and the Unix-socket
-wiring are tested with synthetic peers), the page-directory check at start
-and `harden()` in the dashboard, the `CLEAR_PASSWORDS` JavaScript itself
-(the fake applies its effect; real Chrome runs it on the Mac), and the
-real-Chrome test (run on the Mac). The MAX_STEPS race (L1) has no test.
+wiring are tested with synthetic peers; the deployment scripts are in
+"Logins dashboard deployment"), the page-directory check at start and
+`harden()` in the dashboard. The MAX_STEPS race (L1) has no test.
 
 ## "What needs you" items (ADR-046, integration 2026-11-11)
 
@@ -1111,27 +1301,11 @@ sudo install -o root -g wheel -m 0755 target/release/nucleus /usr/local/libexec/
 - The broker runs as a `LaunchDaemon` with `UserName` `_nucleus-broker`,
   `--socket-mode 660`, and the Rule 5 environment (`PATH`).
 - The live view, the dashboard lock and the optional dashboard unlock
-  (Part 7) need a **fifth** OS user, the logins dashboard (for example
-  `_nucleus-dashboard`, created like `_nucleus-broker` and added to
-  `_nucleus-broker-clients`), and `[dashboard]` with its uid. That
-  dashboard runs as a `LaunchDaemon` (root-owned plist, `UserName` the
-  dashboard user; a systemd unit with `User=` on Linux), not as a
-  LaunchAgent of the workspace user, which could edit it. It runs the
-  root-owned copy (`/usr/local/libexec/nucleus/nucleus dashboard`) with
-  `NUCLEUS_DASHBOARD_PROXY_SOCKET` (for example
-  `/var/run/nucleus-dashboard/proxy.sock`, in a directory of that user),
-  `NUCLEUS_DASHBOARD_WEB_DIST` pointing to a root-owned copy of `web/dist`
-  (`sudo install -d -o root -g wheel -m 0755 …` and copy the built files),
-  its own workspace settings, and its own ADR-040 §6 TOTP secret in its own
-  home (the workspace user can read the workspace dashboard's secret, ADR-040
-  §7, so that cookie is not a separate layer there). It still listens on a
-  loopback TCP port of its own (its settings' `[ports] nucleus_dashboard`),
-  but the broker routes are served only on the socket. The tailnet proxy gives it its own site, for example
-  `reverse_proxy unix//var/run/nucleus-dashboard/proxy.sock`, without
-  `trusted_proxies` (so the proxy writes `X-Forwarded-For` itself). The
-  workspace user's dashboard (`tools/launchd/nucleus-dashboard.plist.example`,
-  `target/release/nucleus`) stays as it is and never becomes a broker
-  dashboard (review L4).
+  (Part 7) need a **fifth** OS user, the logins dashboard, and `[dashboard]`
+  with its uid. `tools/broker/deploy-logins-dashboard.sh` deploys it ("Logins
+  dashboard deployment" below). The workspace user's dashboard
+  (`tools/launchd/nucleus-dashboard.plist.example`, `target/release/nucleus`)
+  stays as it is and never becomes a broker dashboard (review L4).
 - A value consumer is a root-owned copy too (ADR-028 §2), run by a
   `LaunchDaemon` as its `consumer_uid` (`UserName`, or root). The workspace
   user cannot start or inject into it. Sign it with the hardened runtime
@@ -1145,6 +1319,198 @@ Linux (homelab): the same with `groupadd`/`useradd --system --shell
 `/proc/<pid>/exe` of other users' processes. Without that capability every
 chain reads as incomplete and `unlock`, `lock` and `value` are refused. The
 operator unlocks from an SSH session of the operator's own account.
+
+## Logins dashboard deployment
+
+The dashboard of its own OS user (Part 7) is deployed by
+`tools/broker/deploy-logins-dashboard.sh` with the templates next to it
+(`tools/broker/README.md`). The script is a dry run unless `--apply` (which
+needs root); `--render DIR` writes the rendered files only. It never edits
+the broker's allowlist or the proxy's configuration: it prints both.
+
+**Logins mode of the dashboard.** With `NUCLEUS_DASHBOARD_PROXY_SOCKET`
+set, `nucleus dashboard` runs `run_logins` and nothing else:
+
+- it hardens itself (`broker::harden`), requires
+  `NUCLEUS_DASHBOARD_WEB_DIST` (no default) and refuses to start unless that
+  directory, every file in it and every directory above it belong to root or
+  to its own user and are not writable by group or others;
+- it reads only `[approvals]` from `$NUCLEUS_WORKSPACE_ROOT/nucleus.toml`,
+  strictly (`config::load_approvals_strict`: an unreadable or invalid file is
+  an error, the seal overlay applies), and refuses to start unless
+  `[approvals.dashboard] confirmation = "totp"`. The full settings (Discord,
+  Claude, the vault, …) are not loaded and need not exist;
+- it mounts only `/api/health`, `/broker/api/*` and the page
+  (`logins_router`): no chat session, work interpreter, skills, vault or
+  database surface;
+- it listens only on the proxy socket (mode 0600), not on a TCP port;
+- a failed unlock opens no item and queues no alert from this process, and a
+  code lockout queues no notice: this user cannot write the workspace's
+  databases. The workspace's minute tick reads the broker's
+  `failed_in_episode` and opens the item and the alert within a minute.
+
+`nucleus approvals totp-setup` and `totp-unlock` read only `[approvals]`
+too (`NUCLEUS_WORKSPACE_ROOT`, strict read), so they run for the logins
+dashboard's configuration. The step link (`nucleus broker login`'s text for
+the session and the WhatsApp notice of the step) uses
+`NUCLEUS_LOGINS_PUBLIC_URL` when it is set, else `NUCLEUS_PUBLIC_URL`, both
+read from the workspace's `.env` (`config::logins_url_of`), never from the
+environment of the calling process (review H2).
+
+**What the script does** (steps `check user dirs web config totp daemon
+caddy allowlist`, and `uninstall` when named):
+
+| Step | macOS | Linux |
+|---|---|---|
+| check (read-only) | the root-owned binary and every directory above it; the built page; the parent of the page copy; the broker clients group; the user is not root or the caller | same |
+| user (skipped when it exists) | `dscl` group and user (`--uid`, `--gid` required and checked free), shell `/usr/bin/false`, hidden, home = the state folder, added to `_nucleus-broker-clients` | `groupadd --system`, `useradd --system` with the clients group, `nologin` |
+| dirs | `/etc/nucleus-logins-dashboard` root 0755; `/var/db/nucleus-logins-dashboard` and its `run/`, `totp/`, `tier2/` owned by the user, 0700 | state under `/var/lib/…` |
+| web | a root-owned copy of `nucleus-dashboard/web/dist` at `/usr/local/share/nucleus/logins-dashboard-web` (copied beside it, then renamed into place) | same |
+| config | `nucleus.toml` from `logins-dashboard.toml.example`: `confirmation = "totp"`, the secret at `<state>/totp/operator-totp`, `secure_cookie = true`; root 0644 | same |
+| totp (skipped when the secret exists) | `nucleus approvals totp-setup` as the user, in the configuration folder; prints the URI for a new authenticator entry | same |
+| daemon | `logins-dashboard.plist.example` → `/Library/LaunchDaemons/<prefix>.nucleus-logins-dashboard.plist` (root 0644, `UserName`, `InitGroups`, umask 077, `KeepAlive`), `plutil -lint`, `launchctl bootstrap system` | `logins-dashboard.service.example` → `/etc/systemd/system/` (`User=`, `SupplementaryGroups=` the clients group, `LimitCORE=0`, `NoNewPrivileges`), `systemctl enable --now` |
+| caddy (printed) | the site: `reverse_proxy unix/<state>/run/proxy.sock`, no `trusted_proxies`; `tools/caddy/install.sh` writes it when `NUCLEUS_LOGINS_PUBLIC_URL` is set | the socket path from `NUCLEUS_LOGINS_DASHBOARD_SOCKET` |
+| allowlist (printed) | `[dashboard] uid`, `executable`, `# unlock = true` | same |
+
+**Ownership and deletes** (fix round M6, L1; the ADR-041 delete rule).
+Every folder the script creates (the configuration folder, the state
+folder, the page copy) gets a marker file,
+`.deployed-by-nucleus-logins-dashboard`, and every path it installs (the
+configuration folder, the page copy, the daemon file) is recorded in a
+root-owned manifest at a fixed path (`--manifest`, default
+`/var/db/nucleus-logins-dashboard.deployed` on macOS,
+`/var/lib/nucleus-logins-dashboard.deployed` on Linux). The script:
+
+- never deletes, replaces, re-owns or changes the mode of an existing
+  folder without the marker: `--state-dir /var/db` or `--config-dir
+  /etc/nucleus-broker` is refused by the check step, before any change;
+  an existing marked folder must still have its owner and mode;
+- never overwrites a daemon file that is not this dashboard's;
+- lists every delete and overwrite first, in the dry run and before it
+  runs: the path, its entry count and its first 20 entries (`find -maxdepth
+  2`);
+- `uninstall` removes only the paths the manifest names, each still
+  holding its marker (the daemon file must name the dashboard), then the
+  manifest; the `--config-dir` and `--web-dist` options do not decide what
+  it removes; without a manifest it removes nothing;
+- refuses an existing `--user` that it did not create: the user it creates
+  has the full name "Nucleus logins dashboard" (macOS `RealName`, Linux
+  GECOS), and any other existing user (`nobody`, `_www`) is refused, since
+  every process of a shared user could read the TOTP secret and open the
+  socket;
+- never follows a symbolic link or changes the owner of a path the
+  dashboard user controls (review round 2 N2). The state folder belongs to
+  that user, who can replace `run`, `totp` or `tier2` with a link, and
+  `install -d -o USER` on a link changes the owner and mode of its target,
+  so a compromised dashboard could have had root give it
+  `/Library/LaunchDaemons`. Now each of the three is checked without
+  following links (`stat` without `-L`): a link, a non-folder, another
+  owner or a mode other than 0700 is a problem and nothing is changed; an
+  existing correct one is kept; a missing one is created by the user
+  itself (`sudo -u USER mkdir -m 0700`), so the kernel allows only what
+  that user may do and `mkdir` does not follow a link that appears after
+  the check. A new state folder is created root-owned, gets its marker,
+  and only then is given to the user (`chown -h`). The check step requires
+  every existing folder above the state folder and the log folder to be
+  root's and not writable by others. On macOS launchd opens the daemon's
+  log, so the log is no longer in the state folder: it is
+  `--log-dir/dashboard.log` (default `/var/log/nucleus-logins-dashboard`),
+  a root-owned marked folder recorded in the manifest, with the log file
+  created empty for the user; the user cannot replace the file with a link
+  in a folder it cannot write.
+
+**A node keeps the logins site** (ADR-047). After the move the Mac is a
+node, and a node's Caddy is removed unless a site still needs it. Browser
+logins are a Mac capability, so `tools/caddy/install.sh` counts the logins
+dashboard as such a site. It reads `NUCLEUS_MACHINE_ROLE` from `.env` or
+the environment (the ADR-047 branch's names): `control` or empty serves the
+dashboard site (`SERVE_DASHBOARD=1`); `node` does not (`SERVE_DASHBOARD=0`)
+and then needs no `NUCLEUS_PUBLIC_URL`; any other value exits 2. On a node:
+
+- with `NUCLEUS_LOGINS_PUBLIC_URL` set, the Caddyfile starts with a comment
+  line and holds only the logins site (and the
+  `NUCLEUS_EXTRA_TAILNET_SERVICES` sites); the script exits 0;
+- with neither the logins URL nor extra services, it writes no Caddyfile,
+  deletes an existing one (its content listed first) and exits 3, which
+  `tools/launchd/install.sh` on the ADR-047 branch reads as "remove this
+  machine's Caddy". On this branch `tools/launchd/install.sh` prints the
+  `launchctl bootout` and `rm` commands for the Caddy LaunchDaemon on exit
+  3 instead of reporting a failed generation (review round 2 N6).
+
+Review round 2 N6 made the script follow the ADR-041 rules for writes and
+deletes: `--dry-run` prints the Caddyfile it would write (or the one it
+would delete, with its content) and names the plist it would write (its
+content holds the Cloudflare token and is not printed), and changes
+nothing. Every check runs before a file is built (a relative socket path, a
+logins host equal to the dashboard host or to an extra service's host,
+which Caddy refuses as two sites for one host); both files are built as
+`.new` and moved into place only after the whole run succeeded, so a failed
+run leaves the old Caddyfile with its logins site. A URL that is set but has
+no host (`https://`) exits 2 instead of counting as "no site", which would
+have deleted the Caddyfile. The role comes from the environment or `.env`:
+`.env` is sourced after the environment, so an empty value there used to
+replace `node`; now the non-empty one is used, and two different non-empty
+values exit 2. `NUCLEUS_MACHINE_ROLE` is in `.env.example`.
+
+Tests: `tools/tests/test-caddy-install.sh` (5 cases, the installer copied
+into a scratch workspace with a stand-in `tailscale`: control with both
+sites; node with the logins URL; node with extra services only; node with
+nothing to serve (listed, deleted, exit 3); another role value refused).
+The four role cases fail with the first-round script. Review round 2 adds
+six (11 in all): the dry run of a delete and of a write changes nothing and
+lists both; a failed run keeps the old Caddyfile; a URL without a host, and
+a logins host equal to the dashboard host, are refused with no change; an
+empty role in `.env` does not replace the environment's, and two different
+roles are refused.
+
+**The proxy's user** (fix round L8). The socket is mode 0600 in the state
+folder (the dashboard user, 0700), so only root can connect to it as the
+proxy; `--proxy-uids` names the uids the dashboard accepts and does not
+open the folder. Caddy runs as root from its LaunchDaemon on macOS. On
+Linux the distribution's package runs Caddy as `caddy`, which cannot
+connect: run that proxy as root there.
+
+The socket is in the state folder, not under `/var/run`, which macOS clears
+at boot and a non-root job cannot recreate. The daemon's environment sets
+`HOME` to the state folder, `NUCLEUS_WORKSPACE_ROOT` to the configuration
+folder, `NUCLEUS_DASHBOARD_PROXY_UIDS` (`--proxy-uids`, default `0`) and
+`NUCLEUS_BROKER_SOCKET`. With `--apply` the check step runs first and any
+problem stops the script before a change. Every value that reaches a command
+or a file is checked first (names, absolute paths without spaces, quotes or
+`..`, numeric ids, the label prefix).
+
+**Verified on this Mac (nothing installed):** the dry run and `--render`
+(also under `/bin/bash` 3.2), `plutil -lint` of the rendered plist, and the
+logins mode itself: the debug binary started as the operator's own user
+with a scratch configuration (`[approvals]` only), a scratch page and a
+scratch socket served `/api/health`, the page and `/broker/api/state`,
+answered `no such API route` for `/chat/api/…`, listened on no TCP port,
+created the socket with mode 0600, and refused `POST /broker/api/lock` with
+`not_through_proxy` (the peer uid was not the proxy's).
+
+**Not verified:** a real `--apply` (user creation, the LaunchDaemon, Caddy
+on the socket, the broker accepting the uid), and the `totp` step through
+`sudo` (`approvals totp-setup` requires a terminal origin; this was not run
+from a session).
+
+Tests: `nucleus-dashboard` `logins_tests::the_logins_dashboard_serves_only_its_routes`
+(fix round: also `POST /broker/api/lock` without `ProxyPeer` connection
+information answers 403 `not_through_proxy`),
+`config::approvals_strict_tests::*` (the strict read; the template reads as
+`totp`), `tools/tests/test-deploy-logins-dashboard.sh` (10 cases: render on
+both platforms with no placeholder left and the plist linted, the dry run
+prints the plan and creates nothing, one step, `--apply` needs root, unsafe
+values refused (a path with a space now passed as one argument); fix round:
+existing folders without the marker are refused and not re-owned, a marked
+page copy is listed with its entries before it is replaced, uninstall
+removes only what the manifest names and refuses an unmarked path in it,
+an existing shared user is refused). The four new cases fail with the
+first-round script. Review round 2 N2 adds four cases (14 in all): a link,
+a wrong mode and a file in the state folder are refused with no change
+planned there and the link target unchanged; existing user folders are
+kept and missing ones are made by the user; a new state folder is root's
+until its marker is written; the check step refuses a parent that is not
+root's.
 
 ## Residuals
 
@@ -1165,8 +1531,12 @@ operator unlocks from an SSH session of the operator's own account.
   and the operator confirmation cookie") overstated the old design and no
   longer applies.
 - The site's own page may keep the filled password in its script state and
-  show it again after the broker emptied the field; the step is then still
-  shown. Such a page already has the password (see the last residual).
+  show it again after the broker emptied the field; the live view then
+  stops and the step ends (fix round H2). A value written in the page's own
+  animation-frame callback is found by the pass before the paint (review
+  round 2 N4); a page that writes after that pass, or draws the password
+  in a canvas, a stylesheet or reversed text, is not detected (see Part 7,
+  "Not covered").
 
 - The value verb no longer has the same-user residual of ADR-028 §2 and
   ADR-045 Consequences: no process of the workspace user can receive a
@@ -1174,7 +1544,11 @@ operator unlocks from an SSH session of the operator's own account.
   root, the consumer user and the broker user, which are outside the threat
   model of a session.
 - The broker identifies the caller by the pid of the socket's peer
-  credentials; the chain is read twice to detect a reused pid. A process
+  credentials; the chain is read twice to detect a reused pid, and the
+  process table must give that pid the socket's peer uid in both reads
+  (fix round L7, `peer::read_chain_as`). A pid reused by a process of the
+  same user before the first read is still detected only as a changed
+  chain; the audit token (`LOCAL_PEERTOKEN`, pid version) is not read. A process
   that passes its connected socket to another process of the same uid and
   exits is within that uid's rights, so this matters only inside the
   consumer user and the operator's account.
@@ -1296,6 +1670,6 @@ operator's OS user, live view only from a dashboard of its own OS user
 | L1 MAX_STEPS race | count and insert under one lock | — |
 | L2 "done" without moving on | the held URL must change too; a logo or "cancel" click is **not** covered | covered indirectly (`input_stops_when_the_page_leaves_the_held_login_page`: a field-less moment on the held page does not end it) |
 | L3 browser saves the master password | text field drawn as dots | — (browser) |
-| L4 plist template | documented: the workspace dashboard's template stays; the logins dashboard is a separate LaunchDaemon (no template yet) | — |
+| L4 plist template | the workspace dashboard's template stays; the logins dashboard is a separate LaunchDaemon with its own template (`tools/broker/logins-dashboard.plist.example`, deployed by `tools/broker/deploy-logins-dashboard.sh`) | `tools/tests/test-deploy-logins-dashboard.sh` |
 | L5 coordinates before the first frame | bounded by the live viewport | — |
 | Tests that did not test their claim | the session-peer test replaced by tests of the production proxy check and the real socket wiring; the dashboard positive caller is now a separate uid; lock and navigation checked for immediate refusal | as above |

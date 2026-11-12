@@ -35,7 +35,7 @@
 //! every frame, those in other processes included, and reported with the
 //! URL of every frame from the top frame to theirs.
 
-use super::cdp::{Cdp, Event};
+use super::cdp::{Cdp, Event, SECRET_SLOT};
 use super::scripts;
 use crate::broker::browser::{BrowserContext, BrowserError, Field, FieldHandle, Submitted};
 use crate::broker::origin::{HttpsOrigin, permitted};
@@ -59,6 +59,8 @@ const WORLD: &str = "nucleus-broker";
 /// The login page's viewport while the live view shows it (CSS pixels).
 pub const LIVE_WIDTH: u32 = 1280;
 pub const LIVE_HEIGHT: u32 = 800;
+/// How often the live view checks the page between frames (review H2).
+const LIVE_CHECK: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct Guard {
@@ -252,21 +254,142 @@ struct Found {
     object: String,
 }
 
+/// The process behind a context: the real browser ([`super::ChromeBrowser`]);
+/// the tests' scripted peer has none.
+pub trait BrowserProcess: Send {
+    /// The process has exited.
+    fn exited(&mut self) -> bool;
+    /// Kill the process if it is still there, wait for it, and remove what
+    /// it leaves behind.
+    fn finish(self: Box<Self>);
+}
+
 pub struct CdpContext {
     cdp: Arc<Cdp>,
     guard: Arc<Mutex<Guard>>,
     browser_context: String,
     main_target: String,
     handles: Vec<Found>,
-    /// Called when the context closes (the browser process, the proxy and
-    /// the profile directory of a real browser).
-    on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The browser process, the proxy and the profile directory of a real
+    /// browser, ended when the context closes.
+    process: Mutex<Option<Box<dyn BrowserProcess>>>,
     /// The egress proxy's permitted list, set with the interception's.
     proxy_permitted: Option<Arc<Mutex<Vec<HttpsOrigin>>>>,
 }
 
 fn err(e: impl std::fmt::Display) -> BrowserError {
     BrowserError(e.to_string())
+}
+
+/// Every frame: id → (url, parent id, session that owns it).
+type Frames = BTreeMap<String, (String, Option<String>, String)>;
+
+async fn frames_of(cdp: &Cdp, guard: &Mutex<Guard>) -> Result<Frames, BrowserError> {
+    fn walk(node: &Value, session: &str, out: &mut Frames) {
+        let f = &node["frame"];
+        if let Some(id) = f["id"].as_str() {
+            let parent = f["parentId"].as_str().map(str::to_string).or_else(|| out.get(id).and_then(|e| e.1.clone()));
+            out.insert(id.to_string(), (f["url"].as_str().unwrap_or_default().to_string(), parent, session.to_string()));
+        }
+        for c in node["childFrames"].as_array().into_iter().flatten() {
+            walk(c, session, out);
+        }
+    }
+    let main = guard.lock().unwrap().main_session().ok_or_else(|| err("the login page is gone"))?;
+    let mut out = BTreeMap::new();
+    let tree = cdp.send("Page.getFrameTree", json!({}), Some(&main)).await.map_err(err)?;
+    walk(&tree["frameTree"], &main, &mut out);
+    let children: Vec<String> = {
+        let g = guard.lock().unwrap();
+        g.sessions.iter().filter(|(s, (_, ty))| ty == "iframe" && g.ready.contains(s)).map(|(s, _)| s.clone()).collect()
+    };
+    for s in children {
+        // A frame in another process: its own tree overrides the entry
+        // its parent process reported (URL), and keeps that parent.
+        if let Ok(tree) = cdp.send("Page.getFrameTree", json!({}), Some(&s)).await {
+            walk(&tree["frameTree"], &s, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+async fn world_of(cdp: &Cdp, session: &str, frame: &str) -> Result<i64, BrowserError> {
+    let r = cdp
+        .send("Page.createIsolatedWorld", json!({ "frameId": frame, "worldName": WORLD, "grantUniveralAccess": false }), Some(session))
+        .await
+        .map_err(err)?;
+    r["executionContextId"].as_i64().ok_or_else(|| err("no isolated world"))
+}
+
+/// The closed shadow roots in the documents `session` owns, by frame id
+/// (review H1: a script cannot reach them; the DOM domain can, with
+/// `pierce`). `top` is the session's own frame. User-agent shadow roots
+/// (the inside of an `input`) are left out: the field's value covers them.
+async fn closed_roots(cdp: &Cdp, session: &str, top: &str) -> Result<HashMap<String, Vec<i64>>, BrowserError> {
+    let doc = cdp.send("DOM.getDocument", json!({ "depth": -1, "pierce": true }), Some(session)).await.map_err(err)?;
+    let mut out: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut stack: Vec<(&Value, String)> = vec![(&doc["root"], top.to_string())];
+    while let Some((n, frame)) = stack.pop() {
+        if n["shadowRootType"] == "closed" {
+            let id = n["backendNodeId"].as_i64().ok_or_else(|| err("a closed shadow root without a node id"))?;
+            out.entry(frame.clone()).or_default().push(id);
+        }
+        for c in n["children"].as_array().into_iter().flatten().chain(n["shadowRoots"].as_array().into_iter().flatten()) {
+            stack.push((c, frame.clone()));
+        }
+        if n["contentDocument"].is_object() {
+            let inner = n["frameId"].as_str().ok_or_else(|| err("a frame document without a frame id"))?;
+            stack.push((&n["contentDocument"], inner.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// Run the live view's guard ([`scripts::CLEAR_PASSWORDS`]) in every frame
+/// with `mode` (`start` or `check`); returns the sum of what the frames
+/// report (above 0: the password showed). A frame or a closed shadow root
+/// that cannot be reached is an error: the caller fails closed.
+async fn guard_frames(cdp: &Cdp, guard: &Mutex<Guard>, secret: &str, mode: &str) -> Result<i64, BrowserError> {
+    const GROUP: &str = "nucleus-live-guard";
+    let frames = frames_of(cdp, guard).await?;
+    let mut roots: HashMap<String, Vec<i64>> = HashMap::new();
+    let sessions: std::collections::BTreeSet<&String> = frames.values().map(|(_, _, s)| s).collect();
+    for session in sessions {
+        let top = guard.lock().unwrap().sessions.get(session).map(|(t, _)| t.clone()).ok_or_else(|| err("a frame's session is gone"))?;
+        for (frame, ids) in closed_roots(cdp, session, &top).await? {
+            if !frames.contains_key(&frame) {
+                return Err(err("a closed shadow root in a frame the broker does not know"));
+            }
+            roots.entry(frame).or_default().extend(ids);
+        }
+    }
+    let mut total = 0i64;
+    for (id, (_, _, session)) in &frames {
+        let ctx = world_of(cdp, session, id).await?;
+        let mut args = vec![json!({ "value": SECRET_SLOT }), json!({ "value": mode })];
+        for backend in roots.get(id).into_iter().flatten() {
+            let r = cdp
+                .send("DOM.resolveNode", json!({ "backendNodeId": backend, "executionContextId": ctx, "objectGroup": GROUP }), Some(session))
+                .await
+                .map_err(err)?;
+            let obj = r["object"]["objectId"].as_str().ok_or_else(|| err("a closed shadow root could not be resolved"))?;
+            args.push(json!({ "objectId": obj }));
+        }
+        let r = cdp
+            .send_secret(
+                "Runtime.callFunctionOn",
+                json!({ "functionDeclaration": scripts::CLEAR_PASSWORDS, "executionContextId": ctx, "arguments": args, "returnByValue": true }),
+                Some(session),
+                secret,
+            )
+            .await;
+        let _ = cdp.send("Runtime.releaseObjectGroup", json!({ "objectGroup": GROUP }), Some(session)).await;
+        match r.ok().filter(|r| r.get("exceptionDetails").is_none()).and_then(|r| r["result"]["value"].as_i64()) {
+            Some(n) => total += n,
+            None => return Err(err("the password fields could not be checked")),
+        }
+    }
+    Ok(total)
 }
 
 impl CdpContext {
@@ -277,7 +400,7 @@ impl CdpContext {
         cdp: Arc<Cdp>,
         mut events: mpsc::UnboundedReceiver<Event>,
         proxy_permitted: Option<Arc<Mutex<Vec<HttpsOrigin>>>>,
-        on_close: Option<Box<dyn FnOnce() + Send>>,
+        process: Option<Box<dyn BrowserProcess>>,
     ) -> Result<Self, BrowserError> {
         let guard = Arc::new(Mutex::new(Guard::default()));
         {
@@ -294,7 +417,7 @@ impl CdpContext {
             browser_context: String::new(),
             main_target: String::new(),
             handles: Vec::new(),
-            on_close: Mutex::new(on_close),
+            process: Mutex::new(process),
             proxy_permitted,
         };
         let r = async {
@@ -380,37 +503,12 @@ impl CdpContext {
     }
 
     /// Every frame: id → (url, parent id, session that owns it).
-    async fn frames(&self) -> Result<BTreeMap<String, (String, Option<String>, String)>, BrowserError> {
-        fn walk(node: &Value, session: &str, out: &mut BTreeMap<String, (String, Option<String>, String)>) {
-            let f = &node["frame"];
-            if let Some(id) = f["id"].as_str() {
-                let parent = f["parentId"].as_str().map(str::to_string).or_else(|| out.get(id).and_then(|e| e.1.clone()));
-                out.insert(id.to_string(), (f["url"].as_str().unwrap_or_default().to_string(), parent, session.to_string()));
-            }
-            for c in node["childFrames"].as_array().into_iter().flatten() {
-                walk(c, session, out);
-            }
-        }
-        let main = self.main_session()?;
-        let mut out = BTreeMap::new();
-        let tree = self.cdp.send("Page.getFrameTree", json!({}), Some(&main)).await.map_err(err)?;
-        walk(&tree["frameTree"], &main, &mut out);
-        let children: Vec<String> = {
-            let g = self.guard.lock().unwrap();
-            g.sessions.iter().filter(|(s, (_, ty))| ty == "iframe" && g.ready.contains(s)).map(|(s, _)| s.clone()).collect()
-        };
-        for s in children {
-            // A frame in another process: its own tree overrides the entry
-            // its parent process reported (URL), and keeps that parent.
-            if let Ok(tree) = self.cdp.send("Page.getFrameTree", json!({}), Some(&s)).await {
-                walk(&tree["frameTree"], &s, &mut out);
-            }
-        }
-        Ok(out)
+    async fn frames(&self) -> Result<Frames, BrowserError> {
+        frames_of(&self.cdp, &self.guard).await
     }
 
     /// The URLs from the top frame to `frame`.
-    fn chain(frames: &BTreeMap<String, (String, Option<String>, String)>, frame: &str) -> Vec<Url> {
+    fn chain(frames: &Frames, frame: &str) -> Vec<Url> {
         let mut out = Vec::new();
         let mut cur = Some(frame.to_string());
         let mut seen = 0;
@@ -429,25 +527,27 @@ impl CdpContext {
     }
 
     async fn world(&self, session: &str, frame: &str) -> Result<i64, BrowserError> {
-        let r = self
-            .cdp
-            .send("Page.createIsolatedWorld", json!({ "frameId": frame, "worldName": WORLD, "grantUniveralAccess": false }), Some(session))
-            .await
-            .map_err(err)?;
-        r["executionContextId"].as_i64().ok_or_else(|| err("no isolated world"))
+        world_of(&self.cdp, session, frame).await
     }
 
     async fn call(&self, h: &FieldHandle, function: &str, args: Value) -> Result<Value, BrowserError> {
+        self.call_with(h, function, args, None).await
+    }
+
+    /// [`Self::call`] with `args` holding [`SECRET_SLOT`] once, replaced by
+    /// `secret` only in the message bytes.
+    async fn call_secret(&self, h: &FieldHandle, function: &str, args: Value, secret: &str) -> Result<Value, BrowserError> {
+        self.call_with(h, function, args, Some(secret)).await
+    }
+
+    async fn call_with(&self, h: &FieldHandle, function: &str, args: Value, secret: Option<&str>) -> Result<Value, BrowserError> {
         let f = h.id.parse::<usize>().ok().and_then(|i| self.handles.get(i)).ok_or_else(|| err("unknown field handle"))?;
-        let r = self
-            .cdp
-            .send(
-                "Runtime.callFunctionOn",
-                json!({ "objectId": f.object, "functionDeclaration": function, "arguments": args, "returnByValue": true, "awaitPromise": false }),
-                Some(&f.session),
-            )
-            .await
-            .map_err(err)?;
+        let params = json!({ "objectId": f.object, "functionDeclaration": function, "arguments": args, "returnByValue": true, "awaitPromise": false });
+        let r = match secret {
+            Some(v) => self.cdp.send_secret("Runtime.callFunctionOn", params, Some(&f.session), v).await,
+            None => self.cdp.send("Runtime.callFunctionOn", params, Some(&f.session)).await,
+        }
+        .map_err(err)?;
         if r.get("exceptionDetails").is_some() {
             return Err(err("a broker function threw in the page"));
         }
@@ -531,9 +631,8 @@ impl BrowserContext for CdpContext {
 
     async fn fill(&mut self, h: &FieldHandle, value: &Secret) -> Result<(), BrowserError> {
         let origins: Vec<String> = self.permitted_list().iter().map(|o| o.serialize()).collect();
-        let mut arg = zeroize::Zeroizing::new(value.expose().to_string());
-        let r = self.call(h, scripts::FILL, json!([ { "value": arg.as_str() }, { "value": origins } ])).await;
-        zeroize::Zeroize::zeroize(&mut *arg);
+        // Review L5: the value reaches only the zeroed message bytes.
+        let r = self.call_secret(h, scripts::FILL, json!([ { "value": SECRET_SLOT }, { "value": origins } ]), value.expose()).await;
         match r?.as_str() {
             Some("ok") => Ok(()),
             Some("origin") => Err(err("the field's frame is not on a permitted origin")),
@@ -621,23 +720,18 @@ impl BrowserContext for CdpContext {
         Ok(StorageState { cookies, origins })
     }
 
-    async fn live_view(&mut self) -> Result<Arc<dyn crate::broker::browser::LiveView>, BrowserError> {
+    async fn live_view(&mut self, password: &Secret) -> Result<Arc<dyn crate::broker::browser::LiveView>, BrowserError> {
         let main = self.main_session()?;
-        // Review M3: no frame may show the store's password. Every password
-        // field of every frame is emptied first; a frame that cannot be
-        // checked, or a field the page fills again, refuses the live view.
-        let mut still_filled = 0i64;
-        for (id, (_, _, session)) in self.frames().await? {
-            let ctx = self.world(&session, &id).await?;
-            let r = self
-                .cdp
-                .send("Runtime.evaluate", json!({ "expression": scripts::CLEAR_PASSWORDS, "contextId": ctx, "returnByValue": true }), Some(&session))
-                .await
-                .map_err(err)?;
-            still_filled += r["result"]["value"].as_i64().ok_or_else(|| err("the password fields could not be checked"))?;
-        }
-        if still_filled > 0 {
-            return Err(err("a password field stays filled on the held page; the live view would show it"));
+        // Review M3, H1, H2: no frame may show the store's password. Every
+        // frame's guard empties what shows it (fields of any type, in the
+        // document and in every shadow root, and their `value`
+        // attributes) and stays installed; a frame that cannot be checked,
+        // a field the page fills again at once, or text that shows the
+        // password refuses the live view. Every frame sent later is checked
+        // again first ([`CdpLiveView::frame`]).
+        let still_shown = guard_frames(&self.cdp, &self.guard, password.expose(), "start").await?;
+        if still_shown > 0 {
+            return Err(err("the held page still shows the password (a field it fills again, or its text); the live view would show it"));
         }
         let held = self.current_url().await?;
         self.cdp
@@ -657,17 +751,54 @@ impl BrowserContext for CdpContext {
             .await
             .map_err(err)?;
         let frames = self.guard.lock().unwrap().frames.clone();
-        Ok(Arc::new(CdpLiveView { cdp: self.cdp.clone(), guard: self.guard.clone(), frames, held }))
+        let live = Arc::new(CdpLiveView {
+            cdp: self.cdp.clone(),
+            guard: self.guard.clone(),
+            frames,
+            held,
+            password: Mutex::new(Some(zeroize::Zeroizing::new(password.expose().to_string()))),
+            failure: Mutex::new(None),
+            checking: tokio::sync::Mutex::new(()),
+        });
+        // Review H2: a sighting ends the live view even when the page draws
+        // no new frame (the guard emptied the field before the paint).
+        let weak = Arc::downgrade(&live);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LIVE_CHECK).await;
+                let Some(live) = weak.upgrade() else { return };
+                if !live.running() {
+                    return;
+                }
+                let _one = live.checking.lock().await;
+                if !live.running() {
+                    return;
+                }
+                if let Err(reason) = live.check().await {
+                    live.fail(reason).await;
+                    return;
+                }
+            }
+        });
+        Ok(live)
     }
 
     async fn close(self: Box<Self>) {
         if !self.browser_context.is_empty() {
             let _ = self.cdp.send("Target.disposeBrowserContext", json!({ "browserContextId": self.browser_context }), None).await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Browser.close", json!({}), None)).await;
-        let f = self.on_close.lock().unwrap().take();
-        if let Some(f) = f {
-            f();
+        let closed = matches!(tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Browser.close", json!({}), None)).await, Ok(Ok(_)));
+        let p = self.process.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut p) = p {
+            // A browser that answered Browser.close exits on its own and so
+            // runs its own cleanup; it is killed only after EXIT_LIMIT.
+            if closed {
+                let deadline = Instant::now() + super::EXIT_LIMIT;
+                while !p.exited() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            p.finish();
         }
     }
 }
@@ -676,9 +807,9 @@ impl BrowserContext for CdpContext {
 /// login) still ends its browser, its proxy and its profile (review L1).
 impl Drop for CdpContext {
     fn drop(&mut self) {
-        let f = self.on_close.get_mut().ok().and_then(Option::take);
-        if let Some(f) = f {
-            f();
+        let p = self.process.get_mut().ok().and_then(Option::take);
+        if let Some(p) = p {
+            p.finish();
         }
     }
 }
@@ -692,6 +823,15 @@ pub struct CdpLiveView {
     frames: Arc<tokio::sync::Notify>,
     /// The page the step was held on.
     held: Url,
+    /// The item's password for the check before each frame (review H2);
+    /// wiped when the live view stops or fails. Never sent anywhere but to
+    /// the broker's isolated world of this context's own page.
+    password: Mutex<Option<zeroize::Zeroizing<String>>>,
+    /// Why the live view ended early: the page showed the password, or it
+    /// could not be checked. No frame or input after it.
+    failure: Mutex<Option<String>>,
+    /// One check at a time.
+    checking: tokio::sync::Mutex<()>,
 }
 
 /// The same document path: origin and path, without query or fragment (a
@@ -702,9 +842,52 @@ fn same_path(a: &Url, b: &Url) -> bool {
 
 impl CdpLiveView {
     /// The top frame's last URL (committed or requested) is still the held
-    /// page's path.
+    /// page's path, and the live view did not fail.
     fn on_held(&self) -> bool {
-        self.guard.lock().unwrap().nav.last().is_some_and(|u| same_path(u, &self.held))
+        self.failure.lock().unwrap().is_none() && self.guard.lock().unwrap().nav.last().is_some_and(|u| same_path(u, &self.held))
+    }
+
+    /// Not stopped and not failed.
+    fn running(&self) -> bool {
+        self.failure.lock().unwrap().is_none() && self.password.lock().unwrap().is_some()
+    }
+
+    /// Check every frame of the page before a screencast frame is sent
+    /// (review H2): nothing shows the password now, and the guard saw it
+    /// nowhere since the live view started. A frame tree that changed
+    /// during the check is checked once more; any other error fails.
+    async fn check(&self) -> Result<(), String> {
+        let password = self.password.lock().unwrap().clone().ok_or_else(|| "the live view ended".to_string())?;
+        let mut r = guard_frames(&self.cdp, &self.guard, password.as_str(), "check").await;
+        if r.is_err() {
+            r = guard_frames(&self.cdp, &self.guard, password.as_str(), "check").await;
+        }
+        match r {
+            Ok(0) => Ok(()),
+            Ok(_) => Err("the page showed the password; the live view stopped".into()),
+            Err(e) => Err(format!("the page could not be checked for the password ({}); the live view stopped", e.0)),
+        }
+    }
+
+    /// End the live view for good: no more frames or input, the frame kept
+    /// is dropped, the screencast stops, the password is wiped.
+    async fn fail(&self, reason: String) {
+        {
+            let mut f = self.failure.lock().unwrap();
+            if f.is_none() {
+                *f = Some(reason);
+            }
+        }
+        self.password.lock().unwrap().take();
+        let main = {
+            let mut g = self.guard.lock().unwrap();
+            g.frame = None;
+            g.main_session()
+        };
+        self.frames.notify_waiters();
+        if let Some(main) = main {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Page.stopScreencast", json!({}), Some(&main))).await;
+        }
     }
 }
 
@@ -799,8 +982,25 @@ impl crate::broker::browser::LiveView for CdpLiveView {
             let notified = self.frames.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(f) = self.guard.lock().unwrap().frame.as_ref().filter(|f| f.seq > after) {
-                return Some(f.clone());
+            if self.failure.lock().unwrap().is_some() {
+                return None;
+            }
+            let newest = self.guard.lock().unwrap().frame.as_ref().filter(|f| f.seq > after).cloned();
+            if let Some(f) = newest {
+                // Review H2: the frame was taken before this check; a page
+                // that showed the password when it was taken still shows
+                // it, or its guard counted the sighting.
+                let _one = self.checking.lock().await;
+                if self.failure.lock().unwrap().is_some() {
+                    return None;
+                }
+                return match self.check().await {
+                    Ok(()) => Some(f),
+                    Err(reason) => {
+                        self.fail(reason).await;
+                        None
+                    }
+                };
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return None;
@@ -811,7 +1011,8 @@ impl crate::broker::browser::LiveView for CdpLiveView {
     async fn input(&self, events: &[crate::broker::protocol::InputEvent]) -> Result<(), BrowserError> {
         use crate::broker::protocol::InputEvent;
         // One check per batch: a batch that starts on the held page is
-        // sent whole (its Enter may navigate); the next one is refused.
+        // sent whole (its Enter may navigate); the next one is refused. A
+        // failed live view takes no input.
         if !self.on_held() {
             return Err(err("the page moved on from the login step"));
         }
@@ -842,7 +1043,12 @@ impl crate::broker::browser::LiveView for CdpLiveView {
         self.on_held()
     }
 
+    fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap().clone()
+    }
+
     async fn stop(&self) {
+        self.password.lock().unwrap().take();
         let main = self.guard.lock().unwrap().main_session();
         if let Some(main) = main {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.send("Page.stopScreencast", json!({}), Some(&main))).await;

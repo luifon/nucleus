@@ -11,6 +11,7 @@
 
 use super::detect::{self, Detector, Hit, TextClass};
 use super::fingerprint::Key;
+use super::public_keys::PublicKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -289,6 +290,9 @@ pub struct ValueFacts {
     pub random: bool,
     /// No whitespace, not random, letters (and `_`, `-`, `.`) only (A4).
     pub word_like: bool,
+    /// A key whose kind its own content shows ([`super::public_keys`]):
+    /// a Supabase `anon` or `service_role` API key.
+    pub public: Option<PublicKind>,
     pub first: &'static str,
     pub last: &'static str,
 }
@@ -358,6 +362,7 @@ pub fn value_facts(v: &str) -> ValueFacts {
             && !random
             && v.chars().any(char::is_alphabetic)
             && v.chars().all(|c| c.is_alphabetic() || matches!(c, '_' | '-' | '.')),
+        public: super::public_keys::supabase_key(v),
         first: char_class(v.chars().next()),
         last: char_class(v.chars().next_back()),
     }
@@ -380,6 +385,10 @@ pub struct Finding {
     /// including code and code review. A `label: value` match there is not
     /// enough for tier `decision`.
     pub session_text: bool,
+    /// A Google key whose surrounding text shows a browser key
+    /// ([`super::public_keys::google_browser_context`]): `maps-js` or
+    /// `firebase-web`.
+    pub browser_key: Option<&'static str>,
     pub session: Option<String>,
     pub timestamp: Option<String>,
 }
@@ -619,6 +628,11 @@ pub async fn scan(sources: &Sources, env: &EnvValues, key: &Key) -> Result<ScanR
                 facts,
                 in_credential_note: base.in_credential_note(),
                 session_text,
+                browser_key: if h.kinds.contains(&"credential-google") {
+                    super::public_keys::google_browser_context(text, &h.range)
+                } else {
+                    None
+                },
                 session: base.session(),
                 timestamp: base.timestamp(),
             });
@@ -1158,6 +1172,11 @@ pub struct Group {
     pub confidence: Option<String>,
     /// Why it is pre-marked `not_secret` (tier `auto`).
     pub auto: Option<String>,
+    /// Why a provider shape is not a decision on its own: a Google browser
+    /// key (`google-browser-key:maps-js`, `google-browser-key:firebase-web`)
+    /// whose HTTP referrer restriction the operator checks.
+    #[serde(default)]
+    pub review: Option<String>,
     /// `email`, `jid` or `phone` (tier `pii`).
     pub pii: Option<String>,
     /// Classes of the first and last characters.
@@ -1197,6 +1216,10 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
             let mut locations: Vec<Location> = Vec::new();
             let mut labeled_random = false;
             let mut any_labeled_random = false;
+            let mut browser_key: Option<&'static str> = None;
+            // Review M1: every occurrence must show browser context; one
+            // occurrence never changes the reasons of the other copies.
+            let mut every_browser = true;
             for f in &fs {
                 kinds.extend(f.kinds.iter().copied());
                 *by_source.entry(f.location.source().to_string()).or_insert(0) += 1;
@@ -1218,6 +1241,10 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
                 let labeled = f.kinds.iter().any(|k| *k == detect::KIND_LABELED || *k == detect::KIND_CREDENTIAL_LABELED);
                 labeled_random |= labeled && f.facts.random && !f.session_text;
                 any_labeled_random |= labeled && f.facts.random;
+                match f.browser_key {
+                    Some(b) => browser_key = browser_key.or(Some(b)),
+                    None => every_browser = false,
+                }
                 if let Some(s) = &f.session {
                     sessions.insert(s.clone());
                 }
@@ -1282,7 +1309,36 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
             if decision == ["random-labeled"] && strong.is_some() {
                 decision.clear();
             }
+            // Keys public by design (ADR-045 §5). The Supabase role decides
+            // wherever the value was found: an `anon` key is not a secret
+            // even in a `.env` file or a credential note, a `service_role`
+            // key is a decision of high confidence. A Google key whose every
+            // occurrence shows browser context drops the reasons its shape
+            // and label give; its `.env` reason only when the `.env` name
+            // itself names a browser key (review M1); a credential note or
+            // an older `.env` value still decides.
+            let public = facts.public;
+            let mut review = None;
+            match public {
+                Some(PublicKind::SupabaseAnon) => decision.clear(),
+                Some(PublicKind::SupabaseServiceRole) => decision.push(PublicKind::SupabaseServiceRole.reason().to_string()),
+                None => {
+                    if let (true, Some(ctx)) = (every_browser, browser_key) {
+                        let browser_env = env_name.as_deref().is_some_and(super::public_keys::browser_key_env_name);
+                        decision.retain(|d| match d.as_str() {
+                            "provider-shape" | "random-labeled" => false,
+                            "env-credential" => !browser_env,
+                            _ => true,
+                        });
+                        review = Some(format!("google-browser-key:{ctx}"));
+                    }
+                }
+            }
             let auto: Option<String> = if !decision.is_empty() {
+                None
+            } else if public == Some(PublicKind::SupabaseAnon) {
+                Some(PublicKind::SupabaseAnon.reason().to_string())
+            } else if review.is_some() {
                 None
             } else if strong.is_some() {
                 strong
@@ -1325,6 +1381,7 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
                 decision,
                 confidence,
                 auto,
+                review,
                 pii,
                 shape: format!("first {}, last {}", facts.first, facts.last),
                 first_seen: times.first().map(|t| t.to_string()),
@@ -1358,11 +1415,11 @@ pub fn group(r: &ScanResult, env: &EnvValues) -> Vec<Group> {
 }
 
 /// The confidence of a decision group from its reasons: `high` for a
-/// provider shape or a `.env` value, `medium` for a credential note or an
+/// provider shape, a `.env` value or a Supabase `service_role` key, `medium` for a credential note or an
 /// older value of a `.env` variable, `low` for a random labeled value alone.
 pub fn confidence_of(decision: &[String]) -> Option<&'static str> {
     let has = |r: &str| decision.iter().any(|d| d == r);
-    if has("provider-shape") || has("env-credential") {
+    if has("provider-shape") || has("env-credential") || has("supabase-service-role") {
         Some("high")
     } else if has("credential-note") || has("env-older-value") {
         Some("medium")
@@ -1494,7 +1551,14 @@ pub fn marks_template(report: &Report) -> String {
                 }
                 s.push_str(&format!("{} = \"unmarked\"  # {c}: {}; {}\n", g.id, g.decision.join("+"), describe(g)))
             }
-            Tier::Review => s.push_str(&format!("{} = \"unmarked\"  # {}\n", g.id, describe(g))),
+            Tier::Review => match &g.review {
+                Some(r) => s.push_str(&format!(
+                    "{} = \"unmarked\"  # {r} (public in web pages; check its HTTP referrer restriction); {}\n",
+                    g.id,
+                    describe(g)
+                )),
+                None => s.push_str(&format!("{} = \"unmarked\"  # {}\n", g.id, describe(g))),
+            },
         }
     }
     s
@@ -1647,6 +1711,156 @@ pub(crate) mod tests {
 
     fn by_value<'a>(rep: &'a Report, key: &Key, v: &str) -> &'a Group {
         rep.groups.iter().find(|g| g.fingerprint == key.fingerprint(v)).unwrap_or_else(|| panic!("no group for a value; {:#?}", rep.groups))
+    }
+
+    /// Keys public by design: a Supabase `anon` key is `not_secret` even
+    /// as a `.env` credential value and in a vault note, a `service_role`
+    /// key is a high-confidence decision, a Google key in a Maps JavaScript
+    /// URL or a Firebase web configuration is tier `review`, and the same
+    /// shape without that context stays a decision. Synthetic tokens only.
+    #[tokio::test]
+    async fn public_by_design_keys_are_classified_by_what_they_are() {
+        use super::super::public_keys::tests::{google_key, jwt};
+        let dir = tempfile::tempdir().unwrap();
+        let sources = fixture(dir.path()).await;
+        let anon = jwt(
+            r#"{"iss":"supabase","ref":"abcdefghijklmnopqrst","role":"anon","iat":1700000000,"exp":2000000000}"#,
+        );
+        let service = jwt(
+            r#"{"iss":"supabase","ref":"abcdefghijklmnopqrst","role":"service_role","iat":1700000000,"exp":2000000000}"#,
+        );
+        let user = jwt(
+            r#"{"iss":"https://abcdefghijklmnopqrst.supabase.co/auth/v1","role":"authenticated","sub":"u1"}"#,
+        );
+        let (maps, firebase, bare) = (google_key('m'), google_key('f'), google_key('b'));
+        let vault = dir.path().join("vault/3-Projects/App");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(
+            vault.join("keys.md"),
+            format!("# App keys\n\n- anon key: {anon}\n- service role key: {service}\n- session: {user}\n"),
+        )
+        .unwrap();
+        let tr =
+            dir.path()
+                .join("home/.claude/projects")
+                .join(crate::claude_session::project_dir_name(
+                    &dir.path().join("ws"),
+                ));
+        let text = format!(
+            "<script src=\"https://maps.googleapis.com/maps/api/js?key={maps}&callback=init\"></script>\n\
+             const firebaseConfig = {{ apiKey: \"{firebase}\", authDomain: \"demo-app.firebaseapp.com\" }};\n\
+             and this one: {bare}\n"
+        );
+        let row = serde_json::json!({"type": "assistant", "timestamp": "2026-11-04T10:00:00Z", "message": {"content": [{"type": "text", "text": text}]}});
+        std::fs::write(tr.join("s3.jsonl"), jsonl(&[row])).unwrap();
+        let key = Key::from_bytes([1; 32]);
+        let env = EnvValues::from_text(
+            &format!("{}NEXT_PUBLIC_SUPABASE_ANON_KEY={anon}\n", env_text()),
+            &key,
+        );
+        let r = scan(&sources, &env, &key).await.unwrap();
+        let rep = report("20261111T000000Z", &key, &sources, &env, &r);
+
+        let g = by_value(&rep, &key, &anon);
+        assert_eq!(
+            (g.tier, g.auto.as_deref(), g.decision.len()),
+            (Tier::Auto, Some("supabase-anon"), 0),
+            "{g:#?}"
+        );
+        assert_eq!(g.env_name.as_deref(), Some("NEXT_PUBLIC_SUPABASE_ANON_KEY"));
+        let g = by_value(&rep, &key, &service);
+        assert_eq!(
+            (g.tier, g.confidence.as_deref()),
+            (Tier::Decision, Some("high")),
+            "{g:#?}"
+        );
+        assert!(
+            g.decision.contains(&"supabase-service-role".to_string()),
+            "{g:#?}"
+        );
+        let g = by_value(&rep, &key, &user);
+        assert_eq!(
+            (g.tier, g.confidence.as_deref()),
+            (Tier::Decision, Some("high"))
+        );
+        assert!(!g.decision.iter().any(|d| d.starts_with("supabase")));
+        let g = by_value(&rep, &key, &maps);
+        assert_eq!(
+            (g.tier, g.review.as_deref()),
+            (Tier::Review, Some("google-browser-key:maps-js")),
+            "{g:#?}"
+        );
+        let g = by_value(&rep, &key, &firebase);
+        assert_eq!(
+            (g.tier, g.review.as_deref()),
+            (Tier::Review, Some("google-browser-key:firebase-web")),
+            "{g:#?}"
+        );
+        let g = by_value(&rep, &key, &bare);
+        assert_eq!(
+            (g.tier, g.confidence.as_deref(), g.review.as_deref()),
+            (Tier::Decision, Some("high"), None)
+        );
+        assert_eq!(rep.auto_counts.get("supabase-anon"), Some(&1));
+
+        // The report, the marks file and `show` hold none of the values and
+        // no claim of a token.
+        let marks = marks_template(&rep);
+        let json = serde_json::to_string(&rep).unwrap();
+        let shown: String = rep
+            .groups
+            .iter()
+            .map(crate::cmd::secrets::show_text)
+            .collect();
+        for out in [&marks, &json, &shown] {
+            for v in [&anon, &service, &user, &maps, &firebase, &bare] {
+                assert!(!out.contains(v.as_str()));
+                // No segment of a token either (header, payload, signature).
+                for part in v.split('.') {
+                    assert!(
+                        part.len() < 12 || !out.contains(part),
+                        "a token part leaked"
+                    );
+                }
+            }
+            assert!(!out.contains("abcdefghijklmnopqrst"), "a claim leaked");
+        }
+        assert!(
+            marks.contains("= \"not_secret\"  # auto: supabase-anon"),
+            "{marks}"
+        );
+        assert!(marks.contains("# google-browser-key:maps-js (public in web pages; check its HTTP referrer restriction)"), "{marks}");
+    }
+
+    /// Review M1: a Google key is a browser key only when every copy shows
+    /// it, and keeps its `.env` reason unless the `.env` name itself names
+    /// a browser key. Synthetic keys only.
+    #[tokio::test]
+    async fn one_browser_context_does_not_change_the_other_copies() {
+        use super::super::public_keys::tests::google_key;
+        let dir = tempfile::tempdir().unwrap();
+        let sources = fixture(dir.path()).await;
+        let (mixed, env_server, env_public) = (google_key('x'), google_key('y'), google_key('z'));
+        let tr = dir.path().join("home/.claude/projects").join(crate::claude_session::project_dir_name(&dir.path().join("ws")));
+        let config = |k: &str| format!("const firebaseConfig = {{ apiKey: \"{k}\", authDomain: \"demo-app.firebaseapp.com\" }};\n");
+        let text = format!("{}and the same key alone: {mixed}\n{}{}", config(&mixed), config(&env_server), config(&env_public));
+        let row = serde_json::json!({"type": "assistant", "timestamp": "2026-11-04T10:00:00Z", "message": {"content": [{"type": "text", "text": text}]}});
+        std::fs::write(tr.join("s4.jsonl"), jsonl(&[row])).unwrap();
+        let key = Key::from_bytes([1; 32]);
+        let env = EnvValues::from_text(
+            &format!("{}GEMINI_API_KEY={env_server}\nNEXT_PUBLIC_FIREBASE_API_KEY={env_public}\n", env_text()),
+            &key,
+        );
+        let r = scan(&sources, &env, &key).await.unwrap();
+        let rep = report("20261111T000000Z", &key, &sources, &env, &r);
+        let g = by_value(&rep, &key, &mixed);
+        assert_eq!((g.tier, g.review.as_deref()), (Tier::Decision, None), "{g:#?}");
+        assert!(g.decision.contains(&"provider-shape".to_string()), "{g:#?}");
+        let g = by_value(&rep, &key, &env_server);
+        assert_eq!(g.tier, Tier::Decision, "{g:#?}");
+        assert!(g.decision.contains(&"env-credential".to_string()), "{g:#?}");
+        let g = by_value(&rep, &key, &env_public);
+        assert_eq!((g.tier, g.review.as_deref()), (Tier::Review, Some("google-browser-key:firebase-web")), "{g:#?}");
     }
 
     #[tokio::test]

@@ -29,7 +29,11 @@
 //! Groups are ordered by tier (needs a decision, other, personal
 //! information, auto-classified as not a secret), decision groups by
 //! confidence, and named after their `.env` variable and label where known.
-//! A label-only match in a session transcript or index is not a decision. `nucleus secrets cleanup`
+//! A label-only match in a session transcript or index is not a decision.
+//! Keys that are public by design ([`public_keys`]) are classified by what
+//! they are: a Supabase `anon` key is pre-marked `not_secret`, a Supabase
+//! `service_role` key is a decision of high confidence, a Google browser key
+//! (Maps JavaScript API, Firebase web configuration) is tier `review`. `nucleus secrets cleanup`
 //! ([`cleanup`]) reads the operator's marks (important, unimportant or
 //! not_secret for every group) and writes a dry-run plan: the transcript
 //! lines, index rows and database cells that the cleanup would redact, and
@@ -40,6 +44,7 @@
 pub mod cleanup;
 pub mod detect;
 pub mod fingerprint;
+pub mod public_keys;
 pub mod redact;
 pub mod scan;
 

@@ -679,7 +679,7 @@ session constructor picks one:
 | Write profile | Sessions | `allowWrite` | Extra `denyWrite` |
 |---|---|---|---|
 | `interactive` | the operator's sessions (`claude` function) | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, the build folders, the `npm_prefix` folders, `extra_write.interactive` | — |
-| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/`, the vault, Tier-2 memory, `extra_write.agentic` | — |
+| `agentic` | `one_shot_agentic`, `one_shot_mcp`, `interactive_pool` (Discord, dashboard chat), the WhatsApp sessions, `WorkerProfile::Agentic` | Nucleus `memory/`, `.nucleus/agents` and `.nucleus/.git`, the vault, Tier-2 memory, `extra_write.agentic` | every entry of the workspace root except `memory/`, `.nucleus/` and `agentic_workspace_write`; the names tools load (`AGENTIC_DENIED_ROOT_NAMES`) whether or not they exist; the other entries of a folder on the way to an `allowWrite` path; every entry of `.nucleus/` except `agents` and `.git`, and `.nucleus/.claude` |
 | `utility` | `one_shot_utility` | `extra_write.utility` only | the Nucleus state trees |
 | `code` | `WorkerProfile::Code` (the issue pipeline's implementation worker, working folder = its clone) | the build folders, `extra_write.code` | the Nucleus state trees |
 | `no-bash` | `one_shot_no_tools`, `WorkerProfile::ReadOnly` | nothing (these sessions have no Bash) | the Nucleus state trees |
@@ -693,9 +693,10 @@ stop them writing vault notes, `.nucleus/` or `memory/` databases (review
 R2). A `denyWrite` entry takes precedence. The `code` worker's clone is under
 `[work] clones_dir` (`~/nucleus-work` by default), outside these trees; a
 `clones_dir` inside one of them makes the worker's own writes fail, which is
-visible, not a widening. The `agentic` profile keeps the working folder (the
-workspace) writable: its sessions write `memory/`, which is inside it, and a
-deny of the workspace would also deny `memory/`.
+visible, not a widening. The `agentic` profile cannot deny the working folder (the workspace): its
+sessions write `memory/`, which is inside it, and a deny of the workspace
+would also deny `memory/`. It denies the other entries of the workspace
+root instead (see "Agentic working-folder writes").
 
 The build folders are `toolchain_write` (`~/.cargo`, `~/.rustup`, `~/.npm`
 and sccache's cache: `~/Library/Caches/Mozilla.sccache` on macOS,
@@ -793,10 +794,8 @@ The `claude` function (ADR-032's wrapper, extended):
 Sessions the function does not reach run without the interactive sandbox.
 `nucleus sandbox doctor` reports this ("not covered", a warning) whenever the
 interactive file is installed, and reports a missing `~/.zshenv` line as a
-failure. A user-level `sandbox.enabled: true` (no lists) would sandbox those
-sessions to their working folder and the temp folder as a fallback; it is not
-installed by this change, because it also lacks the denies of this module and
-needs an operator decision.
+failure. Those sessions get the user-level fallback (open question 6,
+decided: see "User-level fallback" below).
 
 The doctor also checks, without changing anything:
 
@@ -897,6 +896,388 @@ The steps of stage 1, none of them run:
    entries into `[sandbox.extra_write] interactive`, and run the installer
    again (`doctor` warns while the file is out of date).
 
+### User-level fallback (open question 6, decided)
+
+Decision: the safer option, a fallback in the user settings file, on by
+default (`[sandbox] user_fallback = true`; `false` makes the installer
+remove it).
+
+`Sandbox::user_fallback_value` (`nucleus sandbox settings --user-fallback`,
+`{}` when off) renders:
+
+```json
+{"sandbox":{"enabled":true,"failIfUnavailable":true,
+  "allowUnsandboxedCommands":<interactive_allow_unsandboxed_commands>,
+  "filesystem":{"denyWrite":[<the deny list every profile has>]}}}
+```
+
+- No `allowWrite`: an array in the user file is merged into every session
+  and would widen the narrow profiles (review R1).
+- The `denyWrite` list is `deny_entries`, which every profile already has,
+  so merged into a session it denies nothing that session could write
+  (`q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none`
+  compares every profile's answers with and without it in the merge model).
+- The scalars are below every `--settings`: the bots (also `{"enabled":
+  false}` while the switch is off) and the `claude` function keep their own
+  values. `allowUnsandboxedCommands` follows the interactive value, so an
+  uncovered session behaves like an interactive one without the lists.
+- A session started without `--settings` then runs sandboxed: its working
+  folder and the temp folder are writable, the protected files are denied,
+  and the network is confined (Claude Code's default with the sandbox on).
+  Writes to `~/.cargo` or other build folders fail there; such work belongs
+  in a session started through the `claude` function.
+- Limits: a repository's own `.claude/settings.json` is above the user file
+  and can turn the fallback off for sessions in that repository; a deny
+  list rendered at install time goes out of date when the configuration
+  changes (only the uncovered sessions are affected; the doctor warns).
+
+The installer (`install-sandbox-settings.sh`) strips its owned keys as
+before and then merges the fallback (`. * $fallback`), refusing output that
+is not `{}` or exactly the form above (`allowWrite`, another key, an empty
+list or `failIfUnavailable: false` are refused and nothing changes). A
+missing user file is created for it (`replace-file --expect-absent`, mode
+0600). `--uninstall` removes it with the other owned keys. Removed list
+entries are named, except the ones the fallback puts back.
+
+The doctor: the fallback in `settings.json` as rendered now is `ok` ("user
+fallback"), a different one is a warning, a missing one is a warning when the
+interactive file is installed; an `allowWrite` list, a `denyWrite` list in
+`settings.local.json`, or any list with the fallback off still fail. With
+the fallback installed, "not covered" is information instead of a warning.
+
+Tests: `q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none`,
+`q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file`, and
+three installer cases (merge into an existing file with earlier lists, a
+created file and its uninstall, refused fallback outputs) plus the built
+binary case, which now checks the created user file and `user_fallback =
+false`.
+
+### Agentic working-folder writes (open question 7, decided; fix round M4, M5, M7)
+
+Decision: the safer option that keeps the working folder. An `agentic`
+session's working folder stays the workspace. Claude Code makes the working
+folder and every `--add-dir` folder writable whatever the lists say, and a
+`denyWrite` entry takes precedence over every allow; a deny of the
+workspace would therefore also deny `memory/`, which these sessions write.
+The writable part is an explicit list, and everything else that exists is
+denied (`Sandbox::agentic_workspace_denies`):
+
+- `allowWrite`: `memory/`, `.nucleus/agents` and `.nucleus/.git` (its
+  `hooks` and `config` are in every profile's deny list), the vault,
+  Tier-2 memory and `extra_write.agentic`.
+- Denied: every entry of the workspace root except `memory/`, `.nucleus/`
+  and the names in `[sandbox] agentic_workspace_write` (default empty).
+- Denied whether or not they exist (review M4), so a session cannot create
+  them: the names in the workspace root that tools load or run when present
+  (`AGENTIC_DENIED_ROOT_NAMES`): `CLAUDE.md`, `CLAUDE.local.md`, `.claude`,
+  `.mcp.json`, `.cargo`, `rust-toolchain`, `rust-toolchain.toml`,
+  `Cargo.toml`, `Cargo.lock`, `build.rs`, `target`, `.envrc`, `.direnv`,
+  `.env.local`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pnpmfile.cjs`,
+  `package.json`, `.tool-versions`, `mise.toml`, `.mise.toml`,
+  `.python-version`, `.nvmrc`, `.node-version`, `.git`, `.gitmodules`,
+  `.gitattributes`, `.gitignore`, `.pre-commit-config.yaml`, `Makefile`,
+  `justfile`, `flake.nix`, `shell.nix`, `.vscode`, `.idea`, and the
+  instructions and configuration of other agents the operator uses
+  (review round 2 N5): `.cursor` (Cursor starts the MCP servers of
+  `.cursor/mcp.json` as commands), `.cursorrules`, `AGENTS.md`,
+  `AGENTS.override.md` and `.codex` (Codex), `.windsurf`,
+  `.windsurfrules`, `GEMINI.md`, `.gemini`. The
+  configuration refuses these names, `memory` and `.nucleus` in
+  `agentic_workspace_write`, and an `extra_write.agentic` entry inside one
+  of them or equal to the workspace.
+- An `allowWrite` path inside the workspace exempts only itself (review
+  M5): for `ws/a/b`, every other entry of `ws/a` is denied, and so on down
+  the path. Before, the whole top-level entry stayed writable (all of
+  `chores/` for `chores/out`; all of `target/`, the installed binary
+  included, for `target/agent-tmp`, which is now refused).
+- `.nucleus/` (review M7): every entry except `agents` and `.git` is
+  denied, and `.nucleus/.claude` (the private skills and settings, whose
+  scripts sessions and reminder fallbacks run) whether or not it exists.
+  Skill changes come from the operator's own sessions (`interactive`
+  profile) and from Nucleus code outside the sandbox (the skill-suggestion
+  accept, the learner's automatic edits, the `last_used` hook).
+- The folders are read at each render, which is each spawn
+  (`build_claude_args`, `nucleus sandbox settings` for WhatsApp).
+
+What remains writable that the list does not name: Claude Code's lists
+cannot deny a name that is not known at the spawn without denying the
+folder that holds it. A new entry with another name can be created in the
+workspace root, in `.nucleus/`, and in a folder on the way to an
+`allowWrite` path; an entry created after the spawn under a known folder is
+covered by that folder's deny. No tool loads such a name. Claude Code
+2.1.322 turns a `denyWrite` glob into a Seatbelt regex that matches the
+path and everything below it (read from the binary), so `ws/*` would deny
+`memory/` too; on Linux only a trailing `/**` works. On Linux, whether
+bubblewrap enforces a deny for a path that does not exist was not checked
+(this Mac has no bubblewrap); if it does not, the names above can be
+created there.
+
+Other limits, unchanged:
+
+- A root that cannot be read denies the whole workspace (and so `memory/`):
+  the session's writes fail where they would otherwise reach the source. A
+  workspace that does not exist adds nothing.
+- A command that writes a denied place (`git` with a write to `.git`, a
+  build into `target/`) fails in an agentic session; `agentic_workspace_write`
+  names other entries to keep writable.
+- The sandbox limits Bash commands only. The Edit and Write tools follow
+  permission rules, so this does not stop an agentic session's own Edit of
+  a source file.
+
+Moving those sessions to another working folder (the option the open
+question named) was not taken: Claude Code loads `CLAUDE.md`, the project
+skills and the project settings from the working folder, stores the
+transcripts under a project folder named after it (the session index, the
+skill-gap learner, the usage accounting and the credential scan read the
+workspace's), and the skills and CLAUDE.md run `./target/release/nucleus`
+relative to it.
+
+Tests: `q7_agentic_sessions_cannot_write_the_workspace_source` (deny list,
+merge-model answers for source, `target/`, `.git`, `memory/`,
+`.nucleus/agents`, a configured name, an `allowWrite` path inside the
+workspace, the vault, the root residual; other profiles unchanged; invalid
+names refused), `q7_an_unreadable_workspace_is_denied_whole`,
+`m4_names_tools_load_are_denied_whether_or_not_they_exist` (none of the
+loaded names exists and none can be written; the private skills, other
+`.nucleus/` entries and the reminder-command store are denied, `agents/`
+and `memory/reminders.db` are not; denied names cannot be configured
+writable), `m5_an_allowed_path_exempts_only_itself` (fails with the
+previous rule: all of `chores/` was writable).
+
+### Reminder commands (fix round M7)
+
+A reminder's condition watcher and fallback command run with `sh -c` from
+the minute tick, outside every sandbox, as the workspace user.
+`memory/reminders.db` stays writable for agentic sessions: they add, pause
+and cancel reminders through the CLI, and the sandbox cannot tell the CLI
+from `sqlite3` in the same process tree. A command stored there therefore
+proves nothing about who wrote it. The tick runs a command only when
+`memory/reminder-commands.db` (`reminders::commands`) records its SHA-256
+for that reminder and that kind (condition or fallback); the store holds
+hashes only.
+
+- The store has the protections of the ADR-040 approvals store (review
+  round 2 N1). They do not depend on the sandbox, which is off for every
+  bot session in the default configuration (`[sandbox] enabled = false`):
+  - The ADR-040 hook refuses every call that writes it, by path and by
+    name (`reminder-commands`, which covers `-wal`, `-shm` and
+    `-journal`): `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and Bash or
+    Monitor commands that name it (`sqlite3`, `python3 -c`, a redirect,
+    `cp`, a `cd` into `memory/` first). Reads by the read-only programs
+    pass; the store holds hashes. With approvals off (`enabled = false`)
+    the hook still refuses writes to this store and reads of the
+    approvals key (`seal::Protected::while_disabled`), because the tick
+    gates every command on this store whether approvals are on or off.
+  - Each record carries an HMAC-SHA256 under the approvals key (domain
+    `nucleus reminder command record v1`) over the authorization epoch's
+    token, the reminder id, the kind, the command's SHA-256, the files the
+    command runs with their hashes, and the time. `Store::is_recorded`
+    counts a row only when its MAC verifies in the current epoch. A row a
+    session inserts (no MAC, a made-up MAC, a MAC copied from another
+    reminder) is not recorded. A restore of database snapshots starts a new
+    epoch (ADR-043 §4), which ends every record; the operator records them
+    again with `reminders authorize --all-existing`. Rows of the first
+    version of the store have no MAC and stop counting at the same step.
+  - The store and its journal files stay in every profile's deny list and
+    the user fallback (`sandbox::REMINDER_COMMANDS_DB_PATH`), which matters
+    when the sandbox is on.
+- What the operator approves is what runs (review round 2 N3). Every text
+  that shows a reminder command to the operator (the WhatsApp notice, the
+  dashboard's input, notes and destinations, the `--all-existing` listing)
+  writes each control character except the line feed, and each format or
+  invisible character (the bidirectional overrides and isolates, zero-width
+  characters; the list of `work::hidden`), as a `\u{XXXX}` escape, and the
+  head line says how many there are. The command also runs the files it
+  names: a program given as a path, the script operand of an interpreter
+  (`sh`, `bash`, `node`, `python3`, `deno run`, `awk -f`, …) and the file
+  of `source` or `.`, read with the bash grammar of the approval hook
+  (`approvals::command_files::files_of`, with `$NUCLEUS_WORKSPACE_ROOT` and
+  `$HOME` put in). Each is listed with its SHA-256, or `absent` when it
+  does not exist yet. The list is part of the request's identity (so the
+  action hash covers it) and of the record's MAC. A grant is recorded only
+  while the files have the approved hashes, and the tick runs a recorded
+  command only while the command names exactly the recorded files with the
+  same hashes: a changed script, or one created after the record, needs a
+  new approval. The tick runs every command with the workspace root as its
+  working folder, so relative paths resolve the same way. Not covered, and
+  said in the notice: a path built while the command runs (another
+  parameter expansion, a command substitution) is shown as "not known";
+  programs found through `PATH` and the files of `/bin`, `/sbin`,
+  `/usr/bin`, `/usr/sbin`, `/usr/libexec` and `/System` are not hashed;
+  files a script itself reads or imports are not listed.
+- Review round 3 F2: the script operand is found with a table of each
+  interpreter's options (`python3 -X utf8`, `-W`; `node -r`, `--require`,
+  `--import`, `--loader`, `--env-file`; `perl -I`, `-M`, `-i.bak`;
+  `ruby -I`, `-r`, `-C`; `php -f`, `-c`; a shell's `-o`, `-O`, `-s`,
+  `--rcfile`; `awk -f`; clusters such as `-uB`). An option value that names
+  a file (`node -r ./pre.js`, `bash --rcfile f`) is hashed too; a module
+  name (`node -r mod`, `perl -Mmod`, `ruby -r json`, `python3 -m pkg`) is
+  "not known". A shell or interpreter that reads its program from standard
+  input runs the redirected file (`bash < f`, `sh -s < f`), which is hashed;
+  from a pipe it is "not known". An option not in the table, a runner whose
+  files are named elsewhere (`make`, `npx`, `npm`, `pnpm`, `yarn`, `uv`,
+  `cargo`, `go`, …), and an assignment of a variable that makes a program
+  load code (`BASH_ENV`, `ENV`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PERL5OPT`,
+  `PYTHONPATH`, `LD_PRELOAD`, …) add a "not known" entry. Whenever there is
+  one, the notice and the listing show the line "files run by this command:
+  not known" before the entries.
+- Cancelling a reminder removes both of its records (review round 2 N9),
+  on every path that cancels: `reminders cancel`, the dashboard's cancel,
+  and the cancel after a failed `add` (`commands::cancel_with_commands`,
+  review round 3 F3). The records are removed first, so a session that sets
+  the row back to `active` in `reminders.db` gets no command run.
+- Who sets a command decides how it is recorded. A caller at a terminal
+  with no Claude session in its process tree (`Caller::is_human_terminal`)
+  records it at once. Any other caller (a bot, a task worker, a skill fire,
+  the operator's own Claude sessions) stores the reminder and files an
+  ADR-040 request of kind `reminder_command` (`reminders::commands::set`).
+  The paths are `reminders add --condition / --fallback-cmd`, `reminders
+  set-condition <id> <cmd>`, `reminders set-fallback-cmd <id> <cmd>` and
+  `reminders authorize <id>` (asks again for every command of that
+  reminder that is not recorded). The CLI prints the reminder id on stdout
+  and, on stderr, the request number, the exact command (fenced) and that
+  it waits; a session tells the operator and does not retry.
+- The request's identity (`approvals::ReminderCommand::identity`) has the
+  reminder id, the kind and the exact command as its tool input, a payload
+  hash of the command, and the caller's working folder, session, agent and
+  automation; the action hash covers all of it. `what` (the line the
+  ADR-036 interpreter and the confirmation question read) names the
+  reminder and the kind only, never the command text. The WhatsApp notice
+  adds a code-built block after its line: the reminder, the kind and the
+  command fenced (`route::reminder_command_block`). A command over 1 500
+  characters or one that contains a fence is named by length with the
+  dashboard link, never cut. The dashboard shows the command in the
+  request's input and the note.
+- Routing, expiry and binding are ADR-040's: the operator's interactive
+  session is the chat route (`allow #N` in that chat, WhatsApp after 10
+  minutes), every other session the background route (WhatsApp DM and the
+  dashboard at once, 30 minutes); `nucleus approvals allow` in a terminal
+  works for both. Approvals off, or a worker on an ADR-047 node, files
+  nothing; the CLI says that the operator records it with `reminders
+  authorize <id>` in a terminal. A command denied a short while ago is
+  refused, not asked again.
+- A grant is carried out by Nucleus, not by the session: every reminders
+  tick first runs `commands::record_granted`. For each usable grant of the
+  kind (current epoch, grant time not over, row MAC valid;
+  `approvals::store::usable_grants`) whose reminder is not cancelled and
+  still holds exactly the approved command, it marks the grant used
+  (`store::use_grant`, one transaction bound to the action hash) and then
+  records the SHA-256. A grant whose reminder changed is left to expire.
+  The decision message typed into a waiting session says that Nucleus
+  records the command and that the session runs nothing.
+- Any later change of a command (the CLI, or a write straight into
+  `reminders.db`) gives a hash the store does not hold, so the new command
+  needs a new approval.
+- `reminders authorize --all-existing`, from the operator's terminal only,
+  is the one-time step at install for the commands that existed before
+  this store: it lists every unrecorded command of every active or paused
+  reminder (id, state, kind, command fenced), asks `yes` on `/dev/tty`, and
+  records the listed commands, skipping any whose text changed after the
+  listing.
+- A command that is not recorded never runs: a condition counts as false
+  (a cron occurrence is skipped, a one-shot keeps watching), a fallback
+  falls through to the plain failure alert. A command store that cannot be
+  read makes the condition a broken watcher (the failure ladder alerts).
+
+Residuals: the grant is used before the record is written, so a failure to
+write `reminder-commands.db` at that moment loses the grant (the tick logs
+it; `reminders authorize <id>` asks again). A grant is recorded only by a
+tick that runs within the grant time (`grant_minutes`, default 10); with
+the Mac asleep longer, it expires and the command asks again. The row MAC
+protects against a session that writes `approvals.db`. Fallback commands
+still run outside a sandbox once approved.
+
+Residual of the store protection (review round 2 N1): every session runs as
+the workspace user, who owns `memory/reminder-commands.db` and the approvals
+key, so the operating system does not stop a write. The hook is the layer
+that holds while the sandbox is off, and it sees only the tool calls of a
+Claude session: a process it cannot see (a program started outside Claude
+Code, a background process a session left running, a command that builds
+the file name from pieces the hook cannot read, a process detached into a
+new tmux server with the Nucleus variables removed, which the caller check
+then counts as the operator's terminal, ADR-033) can write the store or read
+the key. A row written without the key does not count, so that process must
+also read the approvals key, which is the ADR-040 §7 residual for
+`approvals.db` itself. With the sandbox on, the deny list adds a kernel
+check for sandboxed commands; the interactive profile's
+`allowUnsandboxedCommands = true` lets a session in bypass-permissions mode
+rerun a refused command outside it, where the hook still refuses calls that
+name the store or the key.
+
+Residual of the key (review round 3): the hook and the row MAC protect the
+store and the approvals key only against commands the hook can read. Since
+round 3 that includes globs, braces, `~`, quotes, escapes and the variables
+and substitutions the hook can resolve. A path word with a part the hook
+cannot resolve is refused only when its known part can place it in a
+protected path; `cat "$f"`, `xargs cat` and `eval "$X"` pass, because a
+script file gives the same access. A session may still write a script file and run it
+(§1.6 lets script files pass). That script runs as the same OS user as the
+session, opens files by names the hook never sees, and can read the key,
+then compute a valid MAC for a forged row. With the sandbox on, every
+profile's `denyWrite` holds `~/.config/nucleus`, `memory/approvals.db`,
+`memory/reminder-commands.db` and the epoch marker, so a sandboxed script
+cannot write the forged row; the sandbox does not deny reads, so it can
+still read the key. With the sandbox off (the default for bot sessions),
+nothing stops the script. This round does not close that.
+
+Reminder commands and their files at run time (review round 3 F5): the
+tick checks the files a recorded command runs (`commands::files_unchanged`)
+directly before it starts the command and again after the command ends. A
+file changed before the start: the command does not run (a condition counts
+as false, a fallback falls through to the alert). A file changed while the
+command ran: its result is not used (a condition is a broken watcher, so a
+one-shot pauses and a cron reminder alerts; a fallback's output is dropped)
+and the next tick does not run it until the operator approves it again.
+The command runs the original files, not a private copy: a copy would move
+the script away from the files it loads next to it (relative imports,
+`$(dirname "$0")`). Not covered: a process that replaces a script after the
+check, before the interpreter opens it, and puts the approved bytes back
+before the command ends.
+
+Tests: `reminders::commands::tests::*` (the terminal records at once and
+files no request; a bot session files a background request whose notice
+shows the reminder, the kind and the fenced command while `what` carries no
+command text; the operator's own session asks in its chat and the decision
+message tells it to run nothing; a grant records exactly that command once,
+and a later change needs a new request; a grant whose reminder changed or
+was cancelled, a denied request and a forged `granted` row record nothing;
+approvals off and a node session file nothing; `--all-existing` lists only
+unrecorded commands of active or paused reminders and skips one changed
+after the listing), `recorded_command_tests::an_unrecorded_command_never_runs_and_a_condition_counts_as_false`,
+`approvals::store::tests::usable_grants_are_used_once_bound_to_their_hash_and_time`,
+`approvals::route::tests::a_reminder_command_notice_shows_the_exact_command`,
+`approvals::identity::tests::a_reminder_command_identity_round_trips_and_hashes_the_command`,
+the dashboard's `approvals.test.ts`, and the schema registry tests of the
+`nucleus` crate.
+
+### User fallback and installer (fix round L2, L3, L4)
+
+- The fallback renders `allowUnsandboxedCommands: false` whatever the
+  interactive value is (L4). The sessions it reaches are the least known
+  ones (Orca workers, deep links, other launchers), often in
+  bypass-permissions mode, where `dangerouslyDisableSandbox` would rerun a
+  refused command unsandboxed without a prompt. The installer refuses a
+  fallback with `true`.
+- The doctor accepts the fallback only when the user file's `sandbox`
+  object holds nothing but the fallback's keys; any other key
+  (`network.allowAllUnixSockets`, `network.allowUnixSockets`,
+  `enableWeakerNestedSandbox`, …) is named in a warning, and the "user
+  fallback" check warns. A missing fallback is reported whether or not the
+  interactive file is installed (L2).
+- The installer names every changed scalar with its old value
+  (`changed in <file>: sandbox.enabled false -> true`), and keeps the first
+  backup: a later run that changes the file backs up to
+  `<file>.sandbox-installer.<UTC time>.bak` (L3).
+
+Tests: `q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none`
+(false whatever the interactive value),
+`q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file`
+(an extra network or nested-sandbox key; no interactive file and no
+fallback), `tools/tests/test-install-sandbox-settings.sh` (17 cases with a
+debug binary built from this branch: the changed scalars are named, the
+first backup survives a second changing run, a fallback with `true` is
+refused).
+
 ### Collect helper
 
 `nucleus sandbox collect [--days N] [--profile P] [--projects-dir D]
@@ -996,11 +1377,11 @@ Claude Code enforces them.
    with the vault. Not denied without an operator decision.
 5. The remote worker posture digest (ADR-047, `tasks::worker_posture`) does
    not include the sandbox profile or the switch.
-6. A user-level `sandbox.enabled: true` fallback for launchers the `claude`
-   function does not reach (see "Launchers").
-7. `agentic` sessions can write the whole workspace (their working folder),
-   source files included; narrowing that needs a working folder other than
-   the workspace for those sessions.
+6. Decided: the user-level fallback is installed (see "User-level
+   fallback").
+7. Decided: `agentic` sessions keep the workspace as their working folder
+   and their profile denies every workspace entry except `memory/`,
+   `.nucleus/` and configured names (see "Agentic working-folder writes").
 
 ### Verification done
 

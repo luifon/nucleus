@@ -572,3 +572,51 @@ async fn the_live_view_never_shows_the_filled_password() {
     assert!(r.step.is_none(), "a page that keeps the password filled is not shown");
     assert!(chrome.log().closed && chrome.log().screencast_started == 0);
 }
+
+/// Review H2: the page keeps the password in its own state and writes it
+/// back into its shown field on the render that the operator's first input
+/// causes. No frame taken after that is sent: the check before each frame
+/// finds the password, the live view stops, takes no more input, and the
+/// step ends with `password_shown`.
+#[tokio::test]
+async fn the_live_view_stops_when_the_page_shows_the_password_again() {
+    const SPA: &str = "https://login.example.com/spa";
+    const SPA_POST: &str = "https://login.example.com/spa/step";
+    let chrome = FakeChrome::default()
+        .page(SPA, FPage { fields: vec![("username", SPA.into()), ("password", SPA.into())], action: Some(SPA_POST.into()), ..Default::default() })
+        .page(
+            SPA_POST,
+            FPage {
+                fields: vec![("password", SPA_POST.into()), ("otp", SPA_POST.into())],
+                keeps_filled: true,
+                shows_password: true,
+                refills_on_input: true,
+                ..Default::default()
+            },
+        );
+    let allow = Allowlist::parse(&format!(
+        "client_uids = [{CLIENT}]\noperator_uid = {OPERATOR}\n[[login]]\nreference = \"two-factor\"\nitem = \"item-site\"\norigins = [\"https://login.example.com\"]\nlogin_url = \"{SPA}\"\n[dashboard]\nuid = {DASH}\nexecutable = \"{}\"\n",
+        root_owned_exe().display()
+    ))
+    .unwrap();
+    let store = Arc::new(FakeStore::new(MASTER, "mac").item("item-site", &["mac"], &[("username", USER), ("password", PASS)]));
+    let b = Arc::new(Broker::new(Arc::new(store), Arc::new(chrome.clone()), allow, vec![0, BROKER_UID]).with_step_timing(timing()));
+    let step = stopped_at_the_code(&b).await;
+    let f = b.handle(&dashboard(), frame_req(&step, 0)).await.frame.expect("a first frame");
+    assert!(!decode(&f).contains(PASS));
+    assert!(b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "mouse", "action": "down", "x": 9.0, "y": 9.0}]))).await.ok);
+    // The page re-rendered with the password: no frame shows it.
+    for _ in 0..3 {
+        let r = b.handle(&dashboard(), frame_req(&step, f.seq)).await;
+        if let Some(f) = &r.frame {
+            assert!(!decode(f).contains(PASS), "a frame showed the password: {}", decode(f));
+        }
+    }
+    assert!(chrome.log().screencast_stopped >= 1, "the screencast was not stopped");
+    let r = b.handle(&dashboard(), input_req(&step, serde_json::json!([{"kind": "text", "text": "1"}]))).await;
+    assert_eq!(r.error.as_deref(), Some("step_ended"), "{r:?}");
+    let r = b.handle(&session(std::path::Path::new("/usr/local/bin/nucleus")), req(serde_json::json!({"verb": "login_continue", "step": step}))).await;
+    assert_eq!(r.error.as_deref(), Some("password_shown"), "{r:?}");
+    no_secret(&r);
+    assert!(chrome.log().closed);
+}

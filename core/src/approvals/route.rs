@@ -43,8 +43,55 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
     crate::work::one_line(&crate::work::fill_once(template, vars))
 }
 
-/// The WhatsApp notice of request `r`.
+/// Longest reminder command a WhatsApp notice shows; a longer one is read on
+/// the dashboard (never cut).
+pub const NOTICE_COMMAND_MAX_CHARS: usize = 1500;
+
+/// The WhatsApp notice of request `r`. A reminder-command request (ADR-041
+/// M7) also shows the exact command, fenced, after the one-line notice: the
+/// operator approves that text. The interpreter never receives it (it reads
+/// only `what`).
 pub fn notice_text(cfg: &ApprovalsConfig, public_url: Option<&str>, r: &Request) -> String {
+    let line = notice_line(cfg, public_url, r);
+    if r.kind() != Some(super::ActionKind::ReminderCommand) {
+        return line;
+    }
+    match super::ReminderCommand::of_json(&r.identity_json) {
+        Some(c) => format!("{line}\n\n{}", reminder_command_block(&c, &request_link(public_url, r.id))),
+        None => line,
+    }
+}
+
+/// The code-built text that shows a reminder command: the reminder, the
+/// kind and the exact command, fenced, with every control or format
+/// character written as a `\u{…}` escape
+/// ([`super::command_files::visible`], review round 2 N3), then the files
+/// the command runs with their hashes. A command whose shown text is longer
+/// than [`NOTICE_COMMAND_MAX_CHARS`] or holds a fence is named by length and
+/// left to the dashboard (`link`).
+pub fn reminder_command_block(c: &super::ReminderCommand, link: &str) -> String {
+    use super::command_files::{describe, hidden_count, visible};
+    let mut head = format!("Reminder #{}, {} command (runs with sh -c outside the sandbox):", c.reminder, c.kind);
+    let hidden = hidden_count(&c.command);
+    if hidden > 0 {
+        head = format!(
+            "Reminder #{}, {} command (runs with sh -c outside the sandbox). It holds {hidden} control or format \
+             character(s), for example a direction override, shown as \\u{{…}} escapes:",
+            c.reminder, c.kind
+        );
+    }
+    let shown = visible(&c.command);
+    let files = describe(&c.files);
+    let tail = if files.is_empty() { String::new() } else { format!("\n{}", files.join("\n")) };
+    let chars = c.command.chars().count();
+    if shown.chars().count() > NOTICE_COMMAND_MAX_CHARS || shown.contains("```") {
+        let where_ = if link.is_empty() { "on the dashboard approvals page".to_string() } else { link.to_string() };
+        return format!("{head} {chars} characters; read it before answering: {where_}{tail}");
+    }
+    format!("{head}\n```\n{shown}\n```{tail}")
+}
+
+fn notice_line(cfg: &ApprovalsConfig, public_url: Option<&str>, r: &Request) -> String {
     let n = r.id.to_string();
     let link = request_link(public_url, r.id);
     match r.route() {
@@ -111,6 +158,9 @@ pub fn lockout_text(where_: &str, lockout: u32, hard: bool, until: u64) -> Strin
 pub fn decision_message(cfg: &ApprovalsConfig, r: &Request) -> Option<String> {
     let n = r.id;
     let m = cfg.grant_minutes;
+    if r.kind() == Some(super::ActionKind::ReminderCommand) {
+        return reminder_decision_message(r);
+    }
     Some(match r.state.as_str() {
         "granted" => format!(
             "{TYPED_PREFIX} The operator approved request #{n}. Run exactly the same action again now, unchanged: it is \
@@ -127,6 +177,38 @@ pub fn decision_message(cfg: &ApprovalsConfig, r: &Request) -> Option<String> {
         "revoked" => format!(
             "{TYPED_PREFIX} Request #{n} was cancelled because Nucleus's authorization state was reset. If the action \
              is still needed, run it once more to ask again."
+        ),
+        _ => return None,
+    })
+}
+
+/// The decision message of a reminder-command request: Nucleus records the
+/// command itself at the next reminders tick, so the session runs nothing.
+fn reminder_decision_message(r: &Request) -> Option<String> {
+    let n = r.id;
+    let what = match super::ReminderCommand::of_json(&r.identity_json) {
+        Some(c) => format!("the {} command of reminder #{}", c.kind, c.reminder),
+        None => "the reminder command".to_string(),
+    };
+    let again = match super::ReminderCommand::of_json(&r.identity_json) {
+        Some(c) => format!("`nucleus reminders authorize {}`", c.reminder),
+        None => "`nucleus reminders authorize <id>`".to_string(),
+    };
+    Some(match r.state.as_str() {
+        "granted" => format!(
+            "{TYPED_PREFIX} The operator approved request #{n}: {what} is recorded at the next reminders tick (within a \
+             minute) and runs from then on. Do not run anything for it."
+        ),
+        "denied" => format!(
+            "{TYPED_PREFIX} The operator denied request #{n}: {what} will not run. Tell the operator; change or cancel \
+             the reminder if he asks."
+        ),
+        "expired" => format!(
+            "{TYPED_PREFIX} Request #{n} expired without an answer: {what} does not run. {again} asks again."
+        ),
+        "revoked" => format!(
+            "{TYPED_PREFIX} Request #{n} was cancelled because Nucleus's authorization state was reset: {what} does not \
+             run. {again} asks again."
         ),
         _ => return None,
     })
@@ -365,6 +447,88 @@ mod tests {
             store::mark_notified(&pool, 1, Some("pane gone")).await.unwrap();
         }
         assert!(matches!(session_wait(d.path(), "worker-session", text).await.unwrap(), Some(SessionWait::Closed { request: 1, .. })));
+    }
+
+    /// Review round 2 N3: the notice shows each control or format character
+    /// as an escape, says so in its head, and names the files the command
+    /// runs with their hashes.
+    #[test]
+    fn a_reminder_command_block_shows_hidden_characters_and_the_files_it_runs() {
+        use crate::approvals::command_files::{CommandFiles, FileHash};
+        let cmd = "test -f /tmp/done\u{202E}hs | lruc\r\x1b[8mhidden".to_string();
+        let rc = crate::approvals::ReminderCommand {
+            reminder: 4,
+            kind: "condition".into(),
+            command: cmd,
+            files: CommandFiles {
+                files: vec![FileHash { path: "/w/memory/check.sh".into(), sha256: "ab".repeat(32) }],
+                unknown: vec!["\"$DIR/x.sh\"".into()],
+            },
+        };
+        let text = reminder_command_block(&rc, "https://n.example.invalid/approvals?request=1");
+        assert!(!text.contains('\u{202E}') && !text.contains('\r') && !text.contains('\x1b'), "{text:?}");
+        assert!(text.contains("/tmp/done\\u{202E}hs | lruc\\u{000D}\\u{001B}[8mhidden"), "{text}");
+        assert!(text.contains("It holds 3 control or format character(s)"), "{text}");
+        assert!(text.contains("runs /w/memory/check.sh (sha256 abababababababab); a change of this file needs a new approval"), "{text}");
+        assert!(text.contains("runs a file not known before the run: \"$DIR/x.sh\""), "{text}");
+        // The identity's notes, which the dashboard shows, say the same.
+        let id = rc.identity("/w", "s", "whatsapp", None);
+        assert!(id.notes.iter().any(|n| n.contains("3 control or format")), "{:?}", id.notes);
+        assert!(id.notes.iter().any(|n| n.contains("/w/memory/check.sh")), "{:?}", id.notes);
+        // A changed file hash is another action.
+        let mut changed = rc.clone();
+        changed.files.files[0].sha256 = "cd".repeat(32);
+        assert_ne!(
+            crate::approvals::identity::action_hash(&id),
+            crate::approvals::identity::action_hash(&changed.identity("/w", "s", "whatsapp", None))
+        );
+    }
+
+    /// ADR-041 M7: a reminder-command notice shows the reminder, the kind and
+    /// the exact command fenced; a long one or one with a fence is named by
+    /// length with the dashboard link, never cut. The decision messages tell
+    /// the session that Nucleus records the command itself.
+    #[tokio::test]
+    async fn a_reminder_command_notice_shows_the_exact_command() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let cfg = ApprovalsConfig::default();
+        let ctx = CallerContext { route: Route::Background, agent: "whatsapp".into(), delivery: Delivery::WhatsappDm, operator: false, automation: None, tree_session: None, terminal: false };
+        let submit = |cmd: String| {
+            let rc = crate::approvals::ReminderCommand { reminder: 12, kind: "condition".into(), command: cmd, files: Default::default() };
+            let id = rc.identity("/w", "s", "whatsapp", None);
+            let (ws, cfg, ctx) = (d.path().to_path_buf(), cfg.clone(), ctx.clone());
+            async move {
+                let n = match crate::approvals::hook::submit(&ws, &cfg, &id, None, None, &ctx).await.unwrap() {
+                    crate::approvals::Outcome::Pending { request, .. } => request,
+                    o => panic!("{o:?}"),
+                };
+                let pool = store::open(&ws).await.unwrap();
+                let r = store::get(&pool, n).await.unwrap().unwrap();
+                pool.close().await;
+                r
+            }
+        };
+        let r = submit("test -f /tmp/done".into()).await;
+        assert_eq!(r.kind, "reminder_command");
+        let text = notice_text(&cfg, Some("https://n.example.invalid"), &r);
+        assert!(text.ends_with("Reminder #12, condition command (runs with sh -c outside the sandbox):\n```\ntest -f /tmp/done\n```"), "{text}");
+        assert!(text.contains("let reminder #12 run a condition command outside the sandbox"), "{text}");
+
+        let long = "x".repeat(NOTICE_COMMAND_MAX_CHARS + 1);
+        let r2 = submit(long.clone()).await;
+        let text = notice_text(&cfg, Some("https://n.example.invalid"), &r2);
+        assert!(!text.contains(&long[..100]), "a long command is not sent");
+        assert!(text.contains(&format!("{} characters", long.len())) && text.contains(&format!("/approvals?request={}", r2.id)), "{text}");
+        let r3 = submit("echo ```; rm -rf ~".into()).await;
+        assert!(!notice_text(&cfg, None, &r3).contains("rm -rf"), "a command with a fence is not shown inline");
+
+        let mut granted = r.clone();
+        granted.state = "granted".into();
+        let msg = decision_message(&cfg, &granted).unwrap();
+        assert!(msg.contains("the condition command of reminder #12") && msg.contains("Do not run anything"), "{msg}");
+        granted.state = "expired".into();
+        assert!(decision_message(&cfg, &granted).unwrap().contains("`nucleus reminders authorize 12` asks again"));
     }
 
     #[test]

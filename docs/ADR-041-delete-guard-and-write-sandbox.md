@@ -124,6 +124,15 @@ paths in `sandbox.filesystem.allowWrite`.
   vault, the cargo home folder, the npm global folder, `.nucleus/`, and
   Nucleus `memory/`. Bot sessions need a list per `SessionProfile`
   (ADR-020).
+- Sessions that no launcher gives its own sandbox settings (a deep link,
+  the desktop app, an IDE extension, a session started from bash) get a
+  user-level fallback: the sandbox on, the working folder and the temp
+  folder writable, and the deny list every profile has. The fallback holds
+  no `allowWrite` list, so it widens no session.
+- Agentic bot sessions start in the workspace, which Claude Code makes
+  writable. Their profile denies every entry of the workspace root except
+  `memory/`, `.nucleus/` and configured names, so their commands cannot
+  change the source, the build output or the git repository.
 
 ### 3. Sandbox rollout
 

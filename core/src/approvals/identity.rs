@@ -21,6 +21,11 @@ pub enum ActionKind {
     FormSubmit,
     GitPush,
     Delete,
+    /// A shell command a reminder runs later from the minute tick, outside
+    /// every sandbox: a condition watcher or a fallback (ADR-041 M7). A
+    /// grant records the command in `memory/reminder-commands.db`; the
+    /// tick then runs exactly that command.
+    ReminderCommand,
 }
 
 impl ActionKind {
@@ -32,6 +37,7 @@ impl ActionKind {
             ActionKind::FormSubmit => "form_submit",
             ActionKind::GitPush => "git_push",
             ActionKind::Delete => "delete",
+            ActionKind::ReminderCommand => "reminder_command",
         }
     }
 
@@ -43,6 +49,7 @@ impl ActionKind {
             ActionKind::FormSubmit,
             ActionKind::GitPush,
             ActionKind::Delete,
+            ActionKind::ReminderCommand,
         ]
         .into_iter()
         .find(|k| k.as_str() == s)
@@ -134,6 +141,10 @@ impl ActionIdentity {
             }
             ActionKind::GitPush => "run git push".to_string(),
             ActionKind::Delete => "delete files outside its working folder".to_string(),
+            ActionKind::ReminderCommand => match ReminderCommand::of(self) {
+                Some(c) => format!("let reminder #{} run a {} command outside the sandbox", c.reminder, c.kind),
+                None => "let a reminder run a command outside the sandbox".to_string(),
+            },
         }
     }
 }
@@ -152,6 +163,94 @@ pub fn allow_needs_dashboard(tool: &str) -> bool {
 
 /// Where such a request may be allowed (`Decision::via`).
 pub const DASHBOARD_ONLY_VIAS: &[&str] = &["dashboard", "terminal"];
+
+/// The tool name of a reminder-command request.
+pub const REMINDER_COMMAND_TOOL: &str = "nucleus reminders";
+
+/// What a reminder-command request approves (ADR-041 M7): reminder
+/// `reminder` may run exactly `command` as its `kind` command (`condition`
+/// or `fallback`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderCommand {
+    pub reminder: i64,
+    pub kind: String,
+    pub command: String,
+    /// The files the command runs, with their SHA-256 when the request was
+    /// made ([`super::command_files`], review round 2 N3). The tick records
+    /// a grant only while every file still has this hash.
+    pub files: super::command_files::CommandFiles,
+}
+
+impl ReminderCommand {
+    /// The identity of the request: the reminder, the kind and the command
+    /// text are the tool input, so the dashboard shows the command and the
+    /// action hash covers it with the caller's context.
+    pub fn identity(&self, cwd: &str, session_id: &str, agent: &str, automation: Option<String>) -> ActionIdentity {
+        ActionIdentity {
+            kind: ActionKind::ReminderCommand,
+            tool: REMINDER_COMMAND_TOOL.into(),
+            input: serde_json::json!({
+                "command": self.command,
+                "reminder": self.reminder,
+                "kind": self.kind,
+                "files": self.files.files,
+                "unknown": self.files.unknown,
+            }),
+            destinations: Vec::new(),
+            payload: vec![PayloadPart::of("command", self.command.as_bytes())],
+            cwd: cwd.to_string(),
+            session_id: session_id.to_string(),
+            agent: agent.to_string(),
+            site: None,
+            fields_hash: None,
+            notes: {
+                let mut notes = vec![format!(
+                    "reminder #{}: the {} command runs with sh -c from the minute tick, outside every sandbox, as the workspace user",
+                    self.reminder, self.kind
+                )];
+                let hidden = super::command_files::hidden_count(&self.command);
+                if hidden > 0 {
+                    notes.push(format!(
+                        "the command holds {hidden} control or format character(s) (for example a direction override); they are shown as \\u{{…}} escapes"
+                    ));
+                }
+                notes.extend(super::command_files::describe(&self.files));
+                notes
+            },
+            automation,
+        }
+    }
+
+    /// The reminder command an identity approves; `None` for another kind
+    /// or a malformed input.
+    pub fn of(id: &ActionIdentity) -> Option<ReminderCommand> {
+        if id.kind != ActionKind::ReminderCommand || id.tool != REMINDER_COMMAND_TOOL {
+            return None;
+        }
+        let reminder = id.input.get("reminder")?.as_i64()?;
+        let kind = id.input.get("kind")?.as_str()?;
+        if !matches!(kind, "condition" | "fallback") {
+            return None;
+        }
+        let command = id.input.get("command")?.as_str()?.to_string();
+        let files = super::command_files::CommandFiles {
+            files: match id.input.get("files") {
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+                None => Vec::new(),
+            },
+            unknown: match id.input.get("unknown") {
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+                None => Vec::new(),
+            },
+        };
+        Some(ReminderCommand { reminder, kind: kind.to_string(), command, files })
+    }
+
+    /// [`Self::of`] for a stored request's `identity_json`.
+    pub fn of_json(identity_json: &str) -> Option<ReminderCommand> {
+        Self::of(&serde_json::from_str::<ActionIdentity>(identity_json).ok()?)
+    }
+}
 
 /// The action hash (ADR-040 §2).
 pub fn action_hash(id: &ActionIdentity) -> String {
@@ -207,6 +306,23 @@ mod tests {
             notes: vec![],
             automation: None,
         }
+    }
+
+    #[test]
+    fn a_reminder_command_identity_round_trips_and_hashes_the_command() {
+        let rc = ReminderCommand { reminder: 5, kind: "fallback".into(), command: "cat /tmp/x".into(), files: Default::default() };
+        let id = rc.identity("/w", "s", "main", Some("reminder:5".into()));
+        assert_eq!(ActionKind::parse("reminder_command"), Some(ActionKind::ReminderCommand));
+        assert_eq!(ReminderCommand::of(&id), Some(rc.clone()));
+        assert_eq!(ReminderCommand::of_json(&id.canonical_json()), Some(rc.clone()));
+        assert_eq!(id.what(), "let reminder #5 run a fallback command outside the sandbox");
+        let other = ReminderCommand { command: "cat /tmp/y".into(), ..rc.clone() }.identity("/w", "s", "main", Some("reminder:5".into()));
+        assert_ne!(action_hash(&id), action_hash(&other), "the command is in the hash");
+        let other = ReminderCommand { kind: "condition".into(), ..rc.clone() }.identity("/w", "s", "main", Some("reminder:5".into()));
+        assert_ne!(action_hash(&id), action_hash(&other), "the kind is in the hash");
+        let mut bad = id.clone();
+        bad.input["kind"] = serde_json::json!("other");
+        assert_eq!(ReminderCommand::of(&bad), None);
     }
 
     #[test]

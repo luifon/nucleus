@@ -125,7 +125,7 @@ pub struct Request {
     #[ts(type = "number")]
     pub id: i64,
     /// `email_send`, `mail_bulk`, `calendar_invite`, `form_submit`,
-    /// `git_push` or `delete`.
+    /// `git_push`, `delete` or `reminder_command`.
     pub kind: String,
     /// `pending`, `granted`, `used`, `denied`, `expired`, `ended` or
     /// `revoked`.
@@ -733,6 +733,68 @@ pub async fn claim_prepush(
     }
     tx.commit().await?;
     Ok(None)
+}
+
+/// Grants of `kind` that are usable now (current epoch, grant time not
+/// over, MAC valid), oldest first. For actions that Nucleus code carries
+/// out itself after the grant instead of a session's retry (a reminder
+/// command, ADR-041 M7): the caller does the action and then
+/// [`use_grant`]s the row.
+pub async fn usable_grants(pool: &SqlitePool, epoch: &str, kind: ActionKind) -> Result<Vec<Request>> {
+    let at = now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    housekeep(&mut tx, epoch, &at).await?;
+    let rows: Vec<Request> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM requests WHERE kind = ?1 AND state = 'granted' AND epoch = ?2 AND grant_expires_at > ?3 ORDER BY id"
+    ))
+    .bind(kind.as_str())
+    .bind(epoch)
+    .bind(&at)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut out = Vec::new();
+    for r in rows {
+        if request_valid(&r)? {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// Mark grant `n` used, once: only while it is still granted, in this
+/// epoch, within its time, with a valid MAC and the action hash
+/// `expected_hash`. `false` when any of these fails (nothing changes).
+pub async fn use_grant(pool: &SqlitePool, epoch: &str, n: i64, expected_hash: &str, detail: &str) -> Result<bool> {
+    let at = now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    housekeep(&mut tx, epoch, &at).await?;
+    let Some(row) = get_tx(&mut tx, n).await? else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let usable = row.state == "granted"
+        && row.epoch == epoch
+        && row.action_hash == expected_hash
+        && row.grant_expires_at.as_deref().is_some_and(|g| g > at.as_str())
+        && request_valid(&row)?;
+    if !usable {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let done = sqlx::query("UPDATE requests SET state = 'used', used_at = ?2, closed_at = ?2 WHERE id = ?1 AND state = 'granted'")
+        .bind(n)
+        .bind(&at)
+        .execute(&mut *tx)
+        .await?;
+    if done.rows_affected() != 1 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    reseal(&mut tx, n).await?;
+    event(&mut tx, Some(n), "used", detail).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Run [`housekeep`] on its own (the tick).

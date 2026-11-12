@@ -820,6 +820,32 @@ pub fn load_approvals(workspace_root: &Path) -> ApprovalsConfig {
     cfg
 }
 
+/// `[approvals]` from `<workspace_root>/nucleus.toml`, read on its own and
+/// strictly: a missing file or table gives the defaults, a file that cannot
+/// be read or parsed is an error (where [`load_approvals`] falls back to the
+/// defaults). The seal overlay is applied. The ADR-045 logins dashboard and
+/// the TOTP commands use it: the logins dashboard's nucleus.toml holds only
+/// `[approvals]`, so the full settings do not load there.
+pub fn load_approvals_strict(workspace_root: &Path) -> Result<ApprovalsConfig> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        approvals: Option<ApprovalsConfig>,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut cfg = toml::from_str::<Partial>(&text)
+        .with_context(|| format!("reading [approvals] of {}", path.display()))?
+        .approvals
+        .unwrap_or_default();
+    crate::approvals::seal::overlay(&mut cfg);
+    Ok(cfg)
+}
+
 /// `[generations]` from `<workspace_root>/nucleus.toml`, read on its own:
 /// the install, the window supervisor and `nucleus rollback` need it
 /// without the rest of the settings (a window supervisor must work while
@@ -2851,6 +2877,14 @@ pub fn public_url_of(workspace_root: &Path) -> Option<String> {
     env_file_value(&workspace_root.join(".env"), "NUCLEUS_PUBLIC_URL")
 }
 
+/// The URL of the dashboard that serves the live login view (ADR-045 §6):
+/// `NUCLEUS_LOGINS_PUBLIC_URL` when the logins dashboard runs as its own OS
+/// user, else `NUCLEUS_PUBLIC_URL`. Read from the workspace's `.env` for the
+/// same reason as [`public_url_of`].
+pub fn logins_url_of(workspace_root: &Path) -> Option<String> {
+    env_file_value(&workspace_root.join(".env"), "NUCLEUS_LOGINS_PUBLIC_URL").or_else(|| public_url_of(workspace_root))
+}
+
 /// The last value of `key` in the dotenv file at `path`; empty is none.
 fn env_file_value(path: &Path, key: &str) -> Option<String> {
     let iter = dotenvy::from_path_iter(path).ok()?;
@@ -3502,5 +3536,45 @@ mod generations_config_tests {
         }
         let ok = load_generations(root_with("[generations]\ncheck_window = \"45s\"\ncheck_interval = \"5s\"").path()).unwrap();
         assert_eq!(ok.window().unwrap().as_secs(), 45);
+    }
+}
+
+#[cfg(test)]
+mod approvals_strict_tests {
+    use super::*;
+
+    /// The logins dashboard's nucleus.toml holds `[approvals]` only: read
+    /// strictly, a missing file gives the defaults and an invalid one is an
+    /// error (never the defaults, which would hide a typo).
+    #[test]
+    fn approvals_are_read_alone_and_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        assert_eq!(load_approvals_strict(ws).unwrap().dashboard.confirmation, "none");
+        std::fs::write(
+            ws.join("nucleus.toml"),
+            "[approvals.dashboard]\nconfirmation = \"totp\"\ntotp_secret_file = \"/var/db/x/totp/operator-totp\"\nsecure_cookie = true\n",
+        )
+        .unwrap();
+        let cfg = load_approvals_strict(ws).unwrap();
+        assert_eq!(cfg.dashboard.confirmation, "totp");
+        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/x/totp/operator-totp");
+        assert!(cfg.dashboard.secure_cookie);
+        std::fs::write(ws.join("nucleus.toml"), "[approvals.dashboard]\nconfirmation = 1\n").unwrap();
+        assert!(load_approvals_strict(ws).is_err());
+        std::fs::write(ws.join("nucleus.toml"), "not toml [").unwrap();
+        assert!(load_approvals_strict(ws).is_err());
+        assert_eq!(load_approvals(ws).dashboard.confirmation, "none", "the lenient read falls back");
+    }
+
+    /// The rendered template of the logins dashboard is such a file.
+    #[test]
+    fn the_logins_dashboard_template_reads_as_totp() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = include_str!("../../tools/broker/logins-dashboard.toml.example").replace("__STATE_DIR__", "/var/db/nucleus-logins-dashboard");
+        std::fs::write(dir.path().join("nucleus.toml"), text).unwrap();
+        let cfg = load_approvals_strict(dir.path()).unwrap();
+        assert_eq!(cfg.dashboard.confirmation, "totp");
+        assert_eq!(cfg.dashboard.totp_secret_file, "/var/db/nucleus-logins-dashboard/totp/operator-totp");
     }
 }

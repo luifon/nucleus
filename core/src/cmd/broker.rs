@@ -166,10 +166,12 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     None => std::env::var_os("NUCLEUS_WORKSPACE_ROOT")
                         .and_then(|r| crate::config::resolve_workspace_root(std::path::Path::new(&r), None).ok()),
                 };
-                // The link comes from the workspace's `.env`, never from this
-                // process's environment, which the calling session sets
-                // (review H2).
-                let public_url = ws.as_deref().and_then(crate::config::public_url_of);
+                // The live view is served by the logins dashboard (its own
+                // OS user, `NUCLEUS_LOGINS_PUBLIC_URL`); without it, the
+                // workspace dashboard's logins page. The link comes from the
+                // workspace's `.env`, never from this process's environment,
+                // which the calling session sets (review H2).
+                let public_url = ws.as_deref().and_then(crate::config::logins_url_of);
                 let minutes = settings.as_ref().map(|s| s.approvals.chat_whatsapp_after_minutes).unwrap_or(10);
                 let route = match &ws {
                     Some(ws) => match crate::approvals::hook::CallerContext::detect(ws).await {

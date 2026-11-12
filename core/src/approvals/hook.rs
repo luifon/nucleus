@@ -28,6 +28,7 @@
 
 use super::identity::{ActionIdentity, PayloadPart};
 use super::resolve::{self, Resolution};
+use super::expand;
 use super::seal::Protected;
 use super::shell::{self, Arg};
 use super::store::{self, NewAttempt, Outcome};
@@ -303,7 +304,12 @@ where
         }
     };
     if !hs.cfg.enabled {
-        return Reply::Pass;
+        // The reminder-command store and the key that signs it stay
+        // protected (review round 2 N1).
+        return match protected_refusal(tool, tool_input, &Protected::while_disabled(&ws), &cwd) {
+            Some(why) => Reply::Deny(why),
+            None => Reply::Pass,
+        };
     }
     if let Some(why) = protected_refusal(tool, tool_input, &Protected::for_workspace(&ws, &hs.cfg), &cwd) {
         return Reply::Deny(why);
@@ -348,11 +354,31 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
     if lower.contains("approvals-hook") || lower.contains("approvals-pre-push") {
         return refuse("the command runs the approval hook itself".into());
     }
-    let Ok(a) = shell::analyze_in(command, cwd) else {
-        return p.names.iter().find(|n| lower.contains(*n)).and_then(|n| refuse(format!("the command names {n}")));
+    // Review round 3 F1: the files a command uses are the words the shell
+    // passes, after brace, tilde, variable and glob expansion. A part the
+    // hook cannot know counts only when the known rest can fall inside a
+    // protected path; code the hook cannot read (`eval "$X"`, a command that
+    // does not parse as bash) counts only when its text names one. A script
+    // file the session runs reads what it wants (the ADR-041 residual), so
+    // refusing such code would add little.
+    let a = match shell::analyze_in(command, cwd) {
+        Ok(a) => a,
+        Err(e) => {
+            return mentions_protected(&lower, p).and_then(|m| {
+                refuse(format!(
+                    "the hook cannot read this command as shell ({e}) and it names {m}. Write it in plain bash syntax"
+                ))
+            })
+        }
     };
+    if let Some(o) = a.opaque.first() {
+        if let Some(m) = mentions_protected(&lower, p) {
+            return refuse(cannot_analyse(&format!("{o}, in a command that names {m}")));
+        }
+    }
     for c in &a.commands {
         let argv = shell::unwrap_command(&c.argv);
+        let off = c.argv.len() - argv.len();
         let prog = argv.first().and_then(Arg::lit).map(shell::program_name).unwrap_or_default();
         let words: Vec<&str> = argv.iter().filter_map(Arg::lit).collect();
         if prog == "nucleus" && words.contains(&"approvals") && words.iter().any(|w| *w == "hook" || *w == "pre-push") {
@@ -382,30 +408,54 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
         }
         let read_only = READ_ONLY.contains(&prog.as_str())
             || (prog == "git" && words.get(1).is_some_and(|s| matches!(*s, "diff" | "log" | "show" | "status" | "blame")));
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for w in argv.iter().skip(1).filter_map(Arg::lit) {
-            let v = w.strip_prefix('@').unwrap_or(w);
-            let v = v.split_once('=').map(|(_, x)| x).filter(|x| !x.is_empty()).unwrap_or(v);
-            if !v.is_empty() && !v.starts_with('-') {
-                paths.push(if Path::new(v).is_absolute() { PathBuf::from(v) } else { cwd.join(v) });
+        let no_open = !argv.is_empty() && argv[0].lit().is_some() && NO_OPEN.contains(&prog.as_str());
+        let check = |w: &expand::Word, write: bool| -> Option<String> {
+            match expand::reach(w, &c.cwds, cwd, p, write) {
+                expand::Reach::No => None,
+                expand::Reach::Hit(why) => refuse(why),
+                expand::Reach::Unknown(why) => refuse(cannot_analyse(&why)),
             }
-        }
-        if let Stdin::File(f) = &c.stdin {
-            paths.push(cwd.join(f));
-        }
-        for path in &paths {
-            if let Some(why) = p.read_hit(path) {
-                return refuse(why);
+        };
+        for (i, alts) in c.words.iter().enumerate() {
+            // The program names (wrapper and command) are not data files.
+            if i == 0 || i == off || (i > off && no_open) {
+                continue;
             }
-            if !read_only {
-                if let Some(why) = p.write_hit(path) {
-                    return refuse(why);
+            if c.find_roots.is_some() && c.argv.get(i).is_some_and(|x| x.raw().contains("{}")) {
+                let roots = c.find_roots.as_deref().unwrap_or_default();
+                for write in [false, true] {
+                    if write && read_only {
+                        continue;
+                    }
+                    match expand::reach_under(roots, &c.cwds, cwd, p, write) {
+                        expand::Reach::No => {}
+                        expand::Reach::Hit(why) => return refuse(why),
+                        expand::Reach::Unknown(why) => return refuse(cannot_analyse(&why)),
+                    }
+                }
+                continue;
+            }
+            for w in alts {
+                for part in path_parts(w) {
+                    if let Some(r) = check(&part, false) {
+                        return Some(r);
+                    }
+                    if !read_only {
+                        if let Some(r) = check(&part, true) {
+                            return Some(r);
+                        }
+                    }
                 }
             }
         }
-        for w in c.writes.iter().filter_map(Arg::lit) {
-            if let Some(why) = p.write_hit(&cwd.join(w)) {
-                return refuse(why);
+        for w in c.reads.iter().flatten() {
+            if let Some(r) = check(w, false) {
+                return Some(r);
+            }
+        }
+        for w in c.write_words.iter().flatten() {
+            if let Some(r) = check(w, true) {
+                return Some(r);
             }
         }
     }
@@ -422,7 +472,96 @@ pub fn protected_refusal(tool: &str, input: &serde_json::Value, p: &Protected, c
     None
 }
 
-use super::shell::Stdin;
+/// Programs that never open the files their operands name: their operands
+/// are not checked (their redirections are).
+const NO_OPEN: &[&str] = &[
+    "echo", "printf", "true", "false", ":", "test", "[", "basename", "dirname", "expr", "sleep", "seq", "export", "local",
+    "declare", "typeset", "readonly", "unset", "set", "shift", "exit", "return", "kill", "wait", "type", "which", "hash",
+    "let", "read", "cd", "pushd", "popd", "ls", "stat", "du", "realpath", "readlink",
+];
+
+/// The refusal text for a command whose files the hook cannot tell.
+fn cannot_analyse(why: &str) -> String {
+    format!(
+        "the hook cannot tell which files this command uses ({why}), and they could be files the approvals depend on. \
+         Write each file name out in the command (no variable, command substitution or command output in a path, no \
+         code the hook cannot read)"
+    )
+}
+
+/// A protected path or file name in the command text (lowercase), for
+/// code the hook cannot read: the protected file names, and each protected
+/// path as written from the home folder (`.config/nucleus/…`, also its
+/// folder) or, in the workspace, by its own name.
+fn mentions_protected(lower: &str, p: &Protected) -> Option<String> {
+    if let Some(n) = p.names.iter().find(|n| lower.contains(*n)) {
+        return Some((*n).to_string());
+    }
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(PathBuf::from);
+    let bounded = |needle: &str| {
+        lower.match_indices(needle).any(|(i, _)| {
+            let after = lower[i + needle.len()..].chars().next();
+            !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+    };
+    for e in p.no_read.iter().chain(p.no_write.iter()) {
+        let mut needles: Vec<String> = Vec::new();
+        if let Some(rel) = home.as_ref().and_then(|h| e.strip_prefix(h).ok()) {
+            needles.push(rel.to_string_lossy().to_ascii_lowercase());
+            if let Some(dir) = rel.parent().filter(|d| d.components().count() >= 2) {
+                needles.push(dir.to_string_lossy().to_ascii_lowercase());
+            }
+        } else if let Some(name) = e.file_name() {
+            needles.push(name.to_string_lossy().to_ascii_lowercase());
+        }
+        if let Some(n) = needles.iter().find(|n| !n.is_empty() && bounded(n)) {
+            return Some(n.clone());
+        }
+    }
+    None
+}
+
+/// The parts of one argument that can be a path: the word; after `=` the
+/// value (`--file=PATH`, `if=PATH`, with `~` there too); after a leading
+/// `@` the rest (`curl -d @PATH`); an option's attached value (`-oPATH`)
+/// when it is not plain text.
+fn path_parts(w: &expand::Word) -> Vec<expand::Word> {
+    use expand::Tok;
+    let mut w = w.as_slice();
+    if matches!(w.first(), Some(Tok::Ch('@', _))) {
+        w = &w[1..];
+    }
+    if w.is_empty() {
+        return Vec::new();
+    }
+    let eq = w.iter().position(|t| matches!(t, Tok::Ch('=', _)));
+    let value: Option<&[Tok]> = eq.map(|i| &w[i + 1..]).filter(|v| !v.is_empty());
+    let mut out: Vec<expand::Word> = Vec::new();
+    let push_value = |v: &[Tok], out: &mut Vec<expand::Word>| {
+        out.push(v.to_vec());
+        if matches!(v.first(), Some(Tok::Ch('~', _))) {
+            if let Ok(h) = std::env::var("HOME") {
+                let mut x: expand::Word = h.chars().map(|c| Tok::Ch(c, false)).collect();
+                x.extend(v[1..].iter().cloned());
+                out.push(x);
+            }
+        }
+    };
+    let plain = !w.iter().any(|t| matches!(t, Tok::Any | Tok::Wild | Tok::Ch('*' | '?' | '[', true)));
+    if matches!(w.first(), Some(Tok::Ch('-', _))) {
+        match value {
+            Some(v) => push_value(v, &mut out),
+            None if !plain && w.len() > 2 => out.push(w[2..].to_vec()),
+            None => {}
+        }
+        return out;
+    }
+    match value {
+        Some(v) => push_value(v, &mut out),
+        None => out.push(w.to_vec()),
+    }
+    out
+}
 
 /// The PreToolUse hook for one call that [`resolve::candidate`] accepted.
 pub async fn pre_tool_use(workspace_root: &Path, hs: &HookSettings, input: &HookInput, ctx: &CallerContext) -> Reply {

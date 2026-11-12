@@ -64,8 +64,10 @@ fn each_profile_gets_its_own_allow_list() {
         assert!(i.contains(&e), "{e} in {i:?}");
     }
 
+    // Review M7: the explicit list of the private tree, not all of it.
     let a = sb.lists(WriteProfile::Agentic).allow_write;
-    assert_eq!(a, nucleus_state.to_vec(), "agentic: Nucleus state only");
+    let agentic = [s(&f.ws.join("memory")), s(&f.ws.join(".nucleus/agents")), s(&f.ws.join(".nucleus/.git")), s(&f.vault), s(&f.tier2)];
+    assert_eq!(a, agentic.to_vec(), "agentic: the explicit Nucleus state list only");
 
     let c = sb.lists(WriteProfile::Code).allow_write;
     assert!(c.contains(&"~/.cargo".to_string()) && c.contains(&"~/.cache/code-only".to_string()), "{c:?}");
@@ -522,6 +524,7 @@ fn the_example_table_parses_and_is_off() {
         (d.fail_if_unavailable, d.allow_unsandboxed_commands, d.interactive_allow_unsandboxed_commands));
     assert_eq!(e.sandbox.extra_write, ExtraWrite::default());
     assert!(e.sandbox.npm_prefix.is_empty());
+    assert_eq!((e.sandbox.user_fallback, e.sandbox.agentic_workspace_write.len()), (d.user_fallback, 0));
 }
 
 // ── review fixes (ADR-041 layer-2 review R1–R9) ────────────────────────────
@@ -810,4 +813,275 @@ fn r3_the_spawn_answer_reads_every_spelling_and_refuses_bad_tables() {
     assert_eq!(Sandbox::load_for_spawn(&ws).unwrap().settings_json(WriteProfile::Agentic), OFF_SETTINGS);
     write("[sandbox]\nenabled = true\nallow_unsandboxed_commands = true\n");
     assert!(Sandbox::load_for_spawn(&ws).is_err());
+}
+
+// ── ADR-041 open questions 6 and 7 ─────────────────────────────────────────
+
+#[test]
+fn q7_agentic_sessions_cannot_write_the_workspace_source() {
+    let f = fixture();
+    for d in ["core/src", "target/release", ".git/hooks", "memory", ".nucleus", "news", "chores/out", "generations"] {
+        std::fs::create_dir_all(f.ws.join(d)).unwrap();
+    }
+    std::fs::write(f.ws.join("Cargo.toml"), "").unwrap();
+    let mut cfg = SandboxConfig { enabled: true, agentic_workspace_write: vec!["news".into()], ..Default::default() };
+    cfg.extra_write.agentic = vec![s(&f.ws.join("chores/out"))];
+    let sb = sandbox(&f, cfg);
+    let d = sb.lists(WriteProfile::Agentic).deny_write;
+    for e in ["core", "target", ".git", "generations", "Cargo.toml"] {
+        assert!(d.contains(&s(&f.ws.join(e))), "{e} in {d:?}");
+    }
+    for e in ["memory", ".nucleus", "news"] {
+        assert!(!d.contains(&s(&f.ws.join(e))), "{e} must stay writable: {d:?}");
+    }
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
+    let add = [f.vault.clone(), f.ws.join(".nucleus")];
+    let w = |t: PathBuf| may_write(&eff, &f.ws, &add, &f.home, &t);
+    assert!(!w(f.ws.join("core/src/lib.rs")));
+    assert!(!w(f.ws.join("target/release/nucleus")));
+    assert!(!w(f.ws.join(".git/HEAD")));
+    assert!(!w(f.ws.join("Cargo.toml")));
+    assert!(w(f.ws.join("memory/tasks.db")));
+    assert!(w(f.ws.join(".nucleus/agents/registry.toml")));
+    assert!(w(f.ws.join("news/today.json")));
+    assert!(w(f.ws.join("chores/out/a.txt")));
+    assert!(w(f.vault.join("note.md")));
+    // The residual: a new file with a name no tool loads, in the workspace
+    // root itself.
+    assert!(w(f.ws.join("new-file.txt")));
+    // The other profiles are unchanged: the interactive profile can write
+    // the source, the narrow ones are denied the whole workspace already.
+    assert!(!sb.lists(WriteProfile::Interactive).deny_write.contains(&s(&f.ws.join("core"))));
+    assert!(sb.lists(WriteProfile::Utility).deny_write.contains(&s(&f.ws)));
+    // A name with a path or a wildcard is refused.
+    for bad in ["a/b", "..", ".", "", "x*"] {
+        let cfg = SandboxConfig { agentic_workspace_write: vec![bad.into()], ..Default::default() };
+        assert!(Sandbox::new(cfg, paths(&f)).is_err(), "{bad:?} accepted");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn m4_names_tools_load_are_denied_whether_or_not_they_exist() {
+    let f = fixture();
+    for d in ["memory", ".nucleus/.claude/skills/x", ".nucleus/agents", ".nucleus/secrets", "core"] {
+        std::fs::create_dir_all(f.ws.join(d)).unwrap();
+    }
+    let sb = sandbox(&f, SandboxConfig { enabled: true, ..Default::default() });
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
+    let add = [f.vault.clone(), f.ws.join(".nucleus")];
+    let w = |t: PathBuf| may_write(&eff, &f.ws, &add, &f.home, &t);
+    // Review M4: none of these exist, and none can be created.
+    for n in ["CLAUDE.local.md", ".cargo/config.toml", "rust-toolchain.toml", ".envrc", ".npmrc", ".mcp.json", ".claude/settings.json", ".gitattributes", "mise.toml"] {
+        assert!(!f.ws.join(n).exists());
+        assert!(!w(f.ws.join(n)), "{n} is writable");
+    }
+    // Review round 2 N5: other agents' instruction and configuration names.
+    for n in [".cursor/mcp.json", ".cursorrules", "AGENTS.md", "AGENTS.override.md", ".codex/config.toml", ".windsurf/rules.md", ".windsurfrules", "GEMINI.md", ".gemini/settings.json"] {
+        assert!(!f.ws.join(n).exists());
+        assert!(!w(f.ws.join(n)), "{n} is writable");
+    }
+    // A name no tool loads can still be created in the root (the residual).
+    assert!(w(f.ws.join("notes.txt")));
+    // Review M7: the private skills (existing or new) and the other entries
+    // of `.nucleus/` are denied; its agents folder is not.
+    assert!(!w(f.ws.join(".nucleus/.claude/skills/x/run.sh")));
+    assert!(!w(f.ws.join(".nucleus/secrets/x")));
+    assert!(w(f.ws.join(".nucleus/agents/a/worklog.md")));
+    // Review M7: the reminder-command store, for every profile.
+    for p in WriteProfile::ALL {
+        let d = sb.lists(p).deny_write;
+        assert!(d.contains(&s(&f.ws.join(REMINDER_COMMANDS_DB_PATH))), "{p:?}");
+        assert!(d.contains(&s(&f.ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-wal")))), "{p:?}");
+    }
+    assert!(!w(f.ws.join(REMINDER_COMMANDS_DB_PATH)));
+    assert!(w(f.ws.join("memory/reminders.db")));
+    let fallback = sb.user_fallback_value().unwrap();
+    assert!(fallback.to_string().contains(&s(&f.ws.join(REMINDER_COMMANDS_DB_PATH))));
+    // A denied name cannot be kept writable.
+    for name in [".cargo", "target", "CLAUDE.md", "memory", ".nucleus"] {
+        let cfg = SandboxConfig { agentic_workspace_write: vec![name.into()], ..Default::default() };
+        assert!(Sandbox::new(cfg, paths(&f)).is_err(), "{name:?} accepted");
+    }
+}
+
+/// Review M5: an `allowWrite` path inside a source folder exempts only
+/// that path; the folder's other entries (the source, `target/release`)
+/// stay denied.
+#[test]
+fn m5_an_allowed_path_exempts_only_itself() {
+    let f = fixture();
+    for d in ["memory", "chores/reminders/src", "chores/out/keep", "tools/x"] {
+        std::fs::create_dir_all(f.ws.join(d)).unwrap();
+    }
+    std::fs::write(f.ws.join("chores/Cargo.toml"), "").unwrap();
+    let mut cfg = SandboxConfig { enabled: true, ..Default::default() };
+    cfg.extra_write.agentic = vec![s(&f.ws.join("chores/out"))];
+    let sb = sandbox(&f, cfg);
+    let eff = merged_sandbox(&serde_json::json!({}), &sb.settings_value(WriteProfile::Agentic));
+    let w = |t: PathBuf| may_write(&eff, &f.ws, &[f.ws.join(".nucleus")], &f.home, &t);
+    assert!(w(f.ws.join("chores/out/keep/a.txt")));
+    assert!(!w(f.ws.join("chores/reminders/src/lib.rs")), "the rest of chores/ became writable");
+    assert!(!w(f.ws.join("chores/Cargo.toml")));
+    assert!(!w(f.ws.join("tools/x/y")));
+    // An entry inside a name that stays denied is refused.
+    for bad in ["target/agent-tmp", ".cargo/x", ""] {
+        let mut cfg = SandboxConfig::default();
+        cfg.extra_write.agentic = vec![s(&f.ws.join(bad))];
+        assert!(Sandbox::new(cfg, paths(&f)).is_err(), "{bad:?} accepted");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn q7_an_unreadable_workspace_is_denied_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.join("core")).unwrap();
+    std::fs::set_permissions(&f.ws, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let readable = std::fs::read_dir(&f.ws).is_ok();
+    let d = sandbox(&f, SandboxConfig::default()).lists(WriteProfile::Agentic).deny_write;
+    std::fs::set_permissions(&f.ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // running as root: the permission does not stop the read
+    }
+    assert!(d.contains(&s(&f.ws)), "{d:?}");
+    // A workspace that does not exist adds nothing.
+    let mut p = paths(&f);
+    p.workspace_root = f.home.join("absent");
+    let d = Sandbox::new(SandboxConfig::default(), p).unwrap().lists(WriteProfile::Agentic).deny_write;
+    assert!(!d.iter().any(|e| e == &s(&f.home.join("absent"))), "{d:?}");
+}
+
+#[test]
+fn q6_the_user_fallback_sandboxes_uncovered_sessions_and_widens_none() {
+    let f = fixture();
+    std::fs::create_dir_all(f.ws.join("core")).unwrap();
+    let mut cfg = SandboxConfig { enabled: true, ..Default::default() };
+    cfg.extra_write.interactive = vec!["~/Documents/private".into()];
+    let sb = sandbox(&f, cfg);
+    let fb = sb.user_fallback_value().expect("on by default");
+    // Review L4: false whatever the interactive value is.
+    assert_eq!(fb["sandbox"]["allowUnsandboxedCommands"], serde_json::json!(false));
+    let open = sandbox(&f, SandboxConfig { interactive_allow_unsandboxed_commands: true, ..Default::default() });
+    assert_eq!(open.user_fallback_value().unwrap()["sandbox"]["allowUnsandboxedCommands"], serde_json::json!(false));
+    let o = fb["sandbox"].as_object().unwrap();
+    let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"]);
+    assert_eq!(o["filesystem"].as_object().unwrap().keys().collect::<Vec<_>>(), ["denyWrite"], "no allowWrite in the user file");
+    assert_eq!((o["enabled"].as_bool(), o["failIfUnavailable"].as_bool()), (Some(true), Some(true)));
+    // Its deny list is the one every profile has.
+    let deny: Vec<String> = o["filesystem"]["denyWrite"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    for p in WriteProfile::ALL {
+        let d = sb.lists(p).deny_write;
+        assert!(deny.iter().all(|e| d.contains(e)), "{}: the fallback denies something the profile allows", p.as_str());
+    }
+
+    // A session started without --settings: its working folder and nothing
+    // else, the protected files denied.
+    let project = f.home.join("Development/other");
+    let eff = merged_sandbox(&fb, &serde_json::json!({}));
+    assert!(may_write(&eff, &project, &[], &f.home, &project.join("src/a.rs")));
+    assert!(!may_write(&eff, &project, &[], &f.home, &f.home.join(".cargo/registry/x")));
+    assert!(!may_write(&eff, &project, &[], &f.home, &f.ws.join("memory/tasks.db")));
+    assert!(!may_write(&eff, &f.ws, &[], &f.home, &f.ws.join("nucleus.toml")));
+    assert!(!may_write(&eff, &f.home, &[], &f.home, &f.home.join(".config/nucleus/x")));
+
+    // Every --settings keeps its own effect: the same answers with the
+    // fallback in the user file as without it.
+    let clone = f.home.join("nucleus-work/item-1");
+    let targets = [
+        clone.join("src/main.rs"),
+        f.home.join(".cargo/registry/x"),
+        f.ws.join("memory/tasks.db"),
+        f.ws.join("core/src/lib.rs"),
+        f.vault.join("note.md"),
+        f.home.join("Documents/private/a.txt"),
+        f.home.join(".config/nucleus/x"),
+    ];
+    for (p, cwd) in [
+        (WriteProfile::Code, &clone),
+        (WriteProfile::Agentic, &f.ws),
+        (WriteProfile::Utility, &f.ws),
+        (WriteProfile::Interactive, &f.ws),
+    ] {
+        let cli = sb.settings_value(p);
+        let with = merged_sandbox(&fb, &cli);
+        let without = merged_sandbox(&serde_json::json!({}), &cli);
+        assert_eq!(with["enabled"], without["enabled"]);
+        assert_eq!(with["allowUnsandboxedCommands"], without["allowUnsandboxedCommands"], "{}", p.as_str());
+        for t in &targets {
+            assert_eq!(may_write(&with, cwd, &[], &f.home, t), may_write(&without, cwd, &[], &f.home, t), "{}: {}", p.as_str(), t.display());
+        }
+    }
+    // A Nucleus session while the switch is off stays off.
+    let off = sandbox(&f, SandboxConfig::default()).settings_value(WriteProfile::Agentic);
+    assert_eq!(merged_sandbox(&fb, &off)["enabled"], false);
+    // Off by configuration, or without paths: nothing to install.
+    assert!(sandbox(&f, SandboxConfig { user_fallback: false, ..Default::default() }).user_fallback_value().is_none());
+    assert!(Sandbox::default().user_fallback_value().is_none());
+}
+
+#[test]
+fn q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file() {
+    let f = fixture();
+    let sb = sandbox(&f, SandboxConfig::default());
+    let fb = sb.user_fallback_value().unwrap();
+    let base = || {
+        let mut sys = FakeSystem { os: "macos", run_ok: true, ..Default::default() };
+        sys.files.insert(PathBuf::from("/usr/bin/sandbox-exec"), String::new());
+        sys.files.insert(f.home.join(INTERACTIVE_SETTINGS_FILE), sb.settings_json(WriteProfile::Interactive));
+        sys.files.insert(f.home.join(".zshenv"), "source /x/tools/claude-wrapper.zsh\n".into());
+        sys
+    };
+    let user = f.home.join(".claude/settings.json");
+    // Installed as rendered: passes, the uncovered launchers are information.
+    let mut sys = base();
+    let mut v = fb.clone();
+    v["hooks"] = serde_json::json!({ "PreToolUse": [] });
+    sys.files.insert(user.clone(), v.to_string());
+    let checks = doctor::run(&sys, Some(&sb));
+    assert_eq!(status_of(&checks, "user fallback"), Some(Status::Ok), "{checks:?}");
+    assert_eq!(status_of(&checks, "not covered"), Some(Status::Info));
+    assert!(doctor::passed(&checks), "{checks:?}");
+    // Not installed: a warning.
+    let mut sys = base();
+    sys.files.insert(user.clone(), "{}".into());
+    let checks = doctor::run(&sys, Some(&sb));
+    assert_eq!(status_of(&checks, "user fallback"), Some(Status::Warn));
+    assert_eq!(status_of(&checks, "not covered"), Some(Status::Warn));
+    // A different deny list: a warning; an allowWrite list: a failure.
+    let mut stale = fb.clone();
+    stale["sandbox"]["filesystem"]["denyWrite"] = serde_json::json!(["/old"]);
+    sys.files.insert(user.clone(), stale.to_string());
+    let checks = doctor::run(&sys, Some(&sb));
+    assert!(checks.iter().any(|c| c.name == "user settings" && c.status == Status::Warn && c.detail.contains("differs")), "{checks:?}");
+    assert_eq!(status_of(&checks, "user fallback"), Some(Status::Warn));
+    let mut wide = fb.clone();
+    wide["sandbox"]["filesystem"]["allowWrite"] = serde_json::json!(["~/x"]);
+    sys.files.insert(user.clone(), wide.to_string());
+    assert!(!doctor::passed(&doctor::run(&sys, Some(&sb))));
+    // Review L2: another sandbox key next to the fallback is named, and the
+    // fallback no longer counts as installed.
+    for (key, val) in [("network", serde_json::json!({ "allowAllUnixSockets": true })), ("enableWeakerNestedSandbox", serde_json::json!(true))] {
+        let mut weak = fb.clone();
+        weak["sandbox"][key] = val;
+        sys.files.insert(user.clone(), weak.to_string());
+        let checks = doctor::run(&sys, Some(&sb));
+        assert_eq!(status_of(&checks, "user fallback"), Some(Status::Warn), "{key}: {checks:?}");
+        assert!(checks.iter().any(|c| c.name == "user settings" && c.status == Status::Warn && c.detail.contains(&format!("sandbox.{key}"))), "{key}: {checks:?}");
+    }
+    // Review L2: without the interactive file, a missing fallback is still
+    // reported.
+    let mut sys2 = FakeSystem { os: "macos", run_ok: true, ..Default::default() };
+    sys2.files.insert(PathBuf::from("/usr/bin/sandbox-exec"), String::new());
+    sys2.files.insert(user.clone(), "{}".into());
+    assert_eq!(status_of(&doctor::run(&sys2, Some(&sb)), "user fallback"), Some(Status::Warn));
+    // With the fallback off, a deny list in the user file is still refused.
+    let off = sandbox(&f, SandboxConfig { user_fallback: false, ..Default::default() });
+    sys.files.insert(user, fb.to_string());
+    let checks = doctor::run(&sys, Some(&off));
+    assert!(!doctor::passed(&checks));
+    assert_eq!(status_of(&checks, "user fallback"), None);
 }
