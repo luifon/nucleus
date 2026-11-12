@@ -104,7 +104,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // (The retired /cron surface's upcoming + fire-history views were folded
     // in here; its launchd list is superseded by /agents. ADR-016.)
     if let Some(pool) = reminders_pool.clone() {
-        let state = Arc::new(handlers::reminders::RemindersState { pool });
+        let state = Arc::new(handlers::reminders::RemindersState { pool, workspace_root: workspace_root.clone() });
         app = app.nest("/reminders/api", handlers::reminders::router(state));
     }
 

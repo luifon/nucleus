@@ -371,7 +371,9 @@ async fn add(
             match commands::set(workspace_root, &env, setter, id, kind, cmd).await {
                 Ok(s) => reports.push(commands::report(id, kind, cmd, &s)),
                 Err(e) => {
-                    let _ = store::cancel(&pool, id).await;
+                    // Also removes a command of the other kind recorded
+                    // just before (review round 3 F3).
+                    let _ = commands::cancel_with_commands(workspace_root, &pool, id).await;
                     return Err(e.context(format!(
                         "reminder #{id} was cancelled: its {} command could be neither recorded nor sent for approval",
                         kind.as_str()
@@ -654,13 +656,10 @@ async fn set_title(workspace_root: &Path, id: i64, title: &str) -> Result<()> {
 
 async fn cancel(workspace_root: &Path, id: i64) -> Result<()> {
     let pool = open_pool(workspace_root).await?;
-    let cancelled = store::cancel(&pool, id).await?;
+    // A cancelled reminder keeps no recorded command: a later change of its
+    // row back to `active` runs nothing (review round 2 N9).
+    let cancelled = commands::cancel_with_commands(workspace_root, &pool, id).await?;
     if cancelled {
-        // A cancelled reminder keeps no recorded command: a later change of
-        // its row back to `active` runs nothing (review round 2 N9).
-        commands::forget_all_at(workspace_root, id)
-            .await
-            .with_context(|| format!("reminder #{id} is cancelled, but its recorded commands could not be removed"))?;
         tracing::info!(id = id, "cancelled reminder");
         println!("cancelled #{}", id);
     } else {
@@ -1896,11 +1895,11 @@ fn reminder_shell(cmd: &str, workspace_root: &Path) -> tokio::process::Command {
 /// into `reminders.db`) does not run and counts as false; a store that
 /// cannot be read is an error (a broken watcher).
 async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: u64) -> Result<CondEval> {
-    if !commands::is_recorded_at(workspace_root, id, commands::Kind::Condition, cmd).await? {
+    let Some(files) = commands::recorded_files_at(workspace_root, id, commands::Kind::Condition, cmd).await? else {
         tracing::info!(id, "condition not recorded (waits for the operator's approval); counts as false");
         return Ok(CondEval { truthy: false, context: None });
-    }
-    eval_condition(workspace_root, cmd, timeout_secs).await
+    };
+    eval_condition_checked(workspace_root, cmd, timeout_secs, Some(&files)).await
 }
 
 /// [`run_fallback`] for reminder `id`, only when the protected store
@@ -1908,9 +1907,9 @@ async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: 
 /// failure alert.
 async fn run_recorded_fallback(workspace_root: &Path, id: i64, cmd: Option<&str>) -> Option<String> {
     let c = cmd?;
-    match commands::is_recorded_at(workspace_root, id, commands::Kind::Fallback, c).await {
-        Ok(true) => run_fallback(workspace_root, Some(c)).await,
-        Ok(false) => {
+    match commands::recorded_files_at(workspace_root, id, commands::Kind::Fallback, c).await {
+        Ok(Some(files)) => run_fallback_checked(workspace_root, Some(c), Some(&files)).await,
+        Ok(None) => {
             tracing::warn!(id, "fallback not run: not recorded (waits for the operator's approval)");
             None
         }
@@ -1924,7 +1923,26 @@ async fn run_recorded_fallback(workspace_root: &Path, id: i64, cmd: Option<&str>
 /// Run a condition watcher command (sh -c, hard timeout). Exit 0 = truthy.
 /// Spawn failure, timeout, and a broken watch are all Err — distinct from a
 /// false condition, which is a silent non-zero exit.
+#[cfg(test)]
 async fn eval_condition(workspace_root: &Path, cmd: &str, timeout_secs: u64) -> Result<CondEval> {
+    eval_condition_checked(workspace_root, cmd, timeout_secs, None).await
+}
+
+/// [`eval_condition`] that checks the recorded `files` directly before the
+/// spawn (a changed file: not run, false) and after the run (a changed
+/// file: the result is not used, a broken watcher). Review round 3 F5.
+async fn eval_condition_checked(
+    workspace_root: &Path,
+    cmd: &str,
+    timeout_secs: u64,
+    files: Option<&commands::CommandFiles>,
+) -> Result<CondEval> {
+    if let Some(f) = files {
+        if !commands::files_unchanged(workspace_root, cmd, f) {
+            tracing::warn!("condition not run: a file it runs changed after its record was checked");
+            return Ok(CondEval { truthy: false, context: None });
+        }
+    }
     let out = tokio::time::timeout(
         Duration::from_secs(timeout_secs),
         reminder_shell(cmd, workspace_root).output(),
@@ -1932,6 +1950,11 @@ async fn eval_condition(workspace_root: &Path, cmd: &str, timeout_secs: u64) -> 
     .await
     .map_err(|_| anyhow!("timed out after {timeout_secs}s"))?
     .context("spawn failed")?;
+    if let Some(f) = files {
+        if !commands::files_unchanged(workspace_root, cmd, f) {
+            bail!("a file the command runs changed while it ran; its result is not used and it needs a new approval");
+        }
+    }
     let truthy = out.status.success();
     if !truthy {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2004,9 +2027,21 @@ const FALLBACK_TIMEOUT_SECS: u64 = 90;
 /// `None` when there is no command, it fails, times out, or prints nothing —
 /// in every one of those cases the caller falls back to the plain failure
 /// alert, so a broken fallback can never silence the alert it replaces.
+#[cfg(test)]
 async fn run_fallback(workspace_root: &Path, cmd: Option<&str>) -> Option<String> {
+    run_fallback_checked(workspace_root, cmd, None).await
+}
+
+/// [`run_fallback`] that checks the recorded `files` directly before the
+/// spawn and after the run; a changed file gives `None` (review round 3 F5).
+async fn run_fallback_checked(workspace_root: &Path, cmd: Option<&str>, files: Option<&commands::CommandFiles>) -> Option<String> {
     let cmd = cmd?;
     if cmd.trim().is_empty() {
+        return None;
+    }
+    let changed = || files.is_some_and(|f| !commands::files_unchanged(workspace_root, cmd, f));
+    if changed() {
+        tracing::warn!("fallback not run: a file it runs changed after its record was checked");
         return None;
     }
     let out = tokio::time::timeout(
@@ -2033,6 +2068,10 @@ async fn run_fallback(workspace_root: &Path, cmd: Option<&str>) -> Option<String
             return None;
         }
     };
+    if changed() {
+        tracing::warn!("fallback output not used: a file it runs changed while it ran");
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() { None } else { Some(text) }
 }
@@ -2604,5 +2643,40 @@ mod command_cli_tests {
         assert!(parse(&["authorize", "3", "--all-existing"]).is_err(), "not both");
         assert!(matches!(parse(&["set-condition", "4", "test -f /tmp/x"]), Ok(Cmd::SetCondition { id: 4, .. })));
         assert!(matches!(parse(&["set-fallback-cmd", "4", ""]), Ok(Cmd::SetFallback { id: 4, .. })));
+    }
+}
+
+/// Review round 3 F5: the tick checks the files of a recorded command
+/// directly before the run and after it; a file that changed while the
+/// command ran makes its result unused.
+#[cfg(test)]
+mod changed_while_running_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_script_that_changes_during_the_run_gives_no_result() {
+        nucleus_core::approvals::seal::use_key_for_tests(b"reminders crate test key");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        // The approved script; while it runs, another process (here the
+        // script itself) replaces it with other code.
+        let script = "printf 'echo {\\\"context\\\":\\\"other\\\"}\\n' > memory/check.sh\necho other-output\n";
+        std::fs::write(d.path().join("memory/check.sh"), script).unwrap();
+        let cmd = "sh memory/check.sh";
+        let store = commands::open(d.path()).await.unwrap();
+        store.record(5, commands::Kind::Condition, cmd).await.unwrap();
+        store.record(5, commands::Kind::Fallback, cmd).await.unwrap();
+        store.close().await;
+        let r = run_condition(d.path(), 5, cmd, 5).await;
+        assert!(r.is_err(), "a condition whose script changed while it ran counts as broken: {:?}", r.map(|e| e.truthy));
+        // Restore the approved bytes for the fallback run.
+        std::fs::write(d.path().join("memory/check.sh"), script).unwrap();
+        assert_eq!(run_recorded_fallback(d.path(), 5, Some(cmd)).await, None, "fallback output after a change is not used");
+        // Unchanged: the script runs and its result counts.
+        std::fs::write(d.path().join("memory/check.sh"), "echo ok\n").unwrap();
+        let store = commands::open(d.path()).await.unwrap();
+        store.record(6, commands::Kind::Fallback, cmd).await.unwrap();
+        store.close().await;
+        assert_eq!(run_recorded_fallback(d.path(), 6, Some(cmd)).await.as_deref(), Some("ok"));
     }
 }

@@ -1105,9 +1105,27 @@ hashes only.
   programs found through `PATH` and the files of `/bin`, `/sbin`,
   `/usr/bin`, `/usr/sbin`, `/usr/libexec` and `/System` are not hashed;
   files a script itself reads or imports are not listed.
-- Cancelling a reminder (`reminders cancel`) removes both of its records
-  (review round 2 N9), so a session that sets the row back to `active` in
-  `reminders.db` gets no command run.
+- Review round 3 F2: the script operand is found with a table of each
+  interpreter's options (`python3 -X utf8`, `-W`; `node -r`, `--require`,
+  `--import`, `--loader`, `--env-file`; `perl -I`, `-M`, `-i.bak`;
+  `ruby -I`, `-r`, `-C`; `php -f`, `-c`; a shell's `-o`, `-O`, `-s`,
+  `--rcfile`; `awk -f`; clusters such as `-uB`). An option value that names
+  a file (`node -r ./pre.js`, `bash --rcfile f`) is hashed too; a module
+  name (`node -r mod`, `perl -Mmod`, `ruby -r json`, `python3 -m pkg`) is
+  "not known". A shell or interpreter that reads its program from standard
+  input runs the redirected file (`bash < f`, `sh -s < f`), which is hashed;
+  from a pipe it is "not known". An option not in the table, a runner whose
+  files are named elsewhere (`make`, `npx`, `npm`, `pnpm`, `yarn`, `uv`,
+  `cargo`, `go`, …), and an assignment of a variable that makes a program
+  load code (`BASH_ENV`, `ENV`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PERL5OPT`,
+  `PYTHONPATH`, `LD_PRELOAD`, …) add a "not known" entry. Whenever there is
+  one, the notice and the listing show the line "files run by this command:
+  not known" before the entries.
+- Cancelling a reminder removes both of its records (review round 2 N9),
+  on every path that cancels: `reminders cancel`, the dashboard's cancel,
+  and the cancel after a failed `add` (`commands::cancel_with_commands`,
+  review round 3 F3). The records are removed first, so a session that sets
+  the row back to `active` in `reminders.db` gets no command run.
 - Who sets a command decides how it is recorded. A caller at a terminal
   with no Claude session in its process tree (`Caller::is_human_terminal`)
   records it at once. Any other caller (a bot, a task worker, a skill fire,
@@ -1185,6 +1203,34 @@ check for sandboxed commands; the interactive profile's
 `allowUnsandboxedCommands = true` lets a session in bypass-permissions mode
 rerun a refused command outside it, where the hook still refuses calls that
 name the store or the key.
+
+Residual of the key (review round 3): the hook and the row MAC protect the
+store and the approvals key only against commands the hook can read. Since
+round 3 that includes globs, braces, `~`, quotes, escapes and the variables
+and substitutions the hook can resolve, and a command with any other value
+in a path is refused. A session may still write a script file and run it
+(§1.6 lets script files pass). That script runs as the same OS user as the
+session, opens files by names the hook never sees, and can read the key,
+then compute a valid MAC for a forged row. With the sandbox on, every
+profile's `denyWrite` holds `~/.config/nucleus`, `memory/approvals.db`,
+`memory/reminder-commands.db` and the epoch marker, so a sandboxed script
+cannot write the forged row; the sandbox does not deny reads, so it can
+still read the key. With the sandbox off (the default for bot sessions),
+nothing stops the script. This round does not close that.
+
+Reminder commands and their files at run time (review round 3 F5): the
+tick checks the files a recorded command runs (`commands::files_unchanged`)
+directly before it starts the command and again after the command ends. A
+file changed before the start: the command does not run (a condition counts
+as false, a fallback falls through to the alert). A file changed while the
+command ran: its result is not used (a condition is a broken watcher, so a
+one-shot pauses and a cron reminder alerts; a fallback's output is dropped)
+and the next tick does not run it until the operator approves it again.
+The command runs the original files, not a private copy: a copy would move
+the script away from the files it loads next to it (relative imports,
+`$(dirname "$0")`). Not covered: a process that replaces a script after the
+check, before the interpreter opens it, and puts the approved bytes back
+before the command ends.
 
 Tests: `reminders::commands::tests::*` (the terminal records at once and
 files no request; a bot session files a background request whose notice

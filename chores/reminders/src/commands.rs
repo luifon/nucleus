@@ -217,6 +217,22 @@ pub async fn is_recorded_at(workspace_root: &Path, id: i64, kind: Kind, cmd: &st
     ok
 }
 
+/// For the tick: the files `cmd` runs as recorded for reminder `id`, when
+/// the store records `cmd` as its `kind` command (`None` otherwise). The
+/// tick compares them again directly before the run and after it (review
+/// round 3 F5, [`files_unchanged`]).
+pub async fn recorded_files_at(workspace_root: &Path, id: i64, kind: Kind, cmd: &str) -> Result<Option<CommandFiles>> {
+    let store = open(workspace_root).await?;
+    let ok = store.is_recorded(id, kind, cmd).await;
+    store.close().await;
+    Ok(ok?.then(|| files_of(workspace_root, cmd)))
+}
+
+/// Whether the files `cmd` runs still have the hashes in `files`.
+pub fn files_unchanged(workspace_root: &Path, cmd: &str, files: &CommandFiles) -> bool {
+    files_of(workspace_root, cmd) == *files
+}
+
 /// Forget both commands of reminder `id` (it was cancelled, review round 2
 /// N9): a session that sets the row back to `active` in `reminders.db`
 /// gets no command run.
@@ -229,6 +245,18 @@ pub async fn forget_all_at(workspace_root: &Path, id: i64) -> Result<()> {
     .await;
     store.close().await;
     r
+}
+
+/// Cancel reminder `id` and remove both of its recorded commands, for every
+/// path that cancels (the CLI, the dashboard, a failed `add`; review round 3
+/// F3). The records go first: when the cancel then fails, the reminder is
+/// still active but none of its commands runs. Returns whether a reminder
+/// was cancelled.
+pub async fn cancel_with_commands(workspace_root: &Path, pool: &sqlx::SqlitePool, id: i64) -> Result<bool> {
+    forget_all_at(workspace_root, id)
+        .await
+        .with_context(|| format!("the recorded commands of reminder #{id} could not be removed; it was not cancelled"))?;
+    crate::store::cancel(pool, id).await
 }
 
 /// Who sets a command, detected once per CLI call.
