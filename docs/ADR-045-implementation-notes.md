@@ -1362,13 +1362,35 @@ and then needs no `NUCLEUS_PUBLIC_URL`; any other value exits 2. On a node:
 - with neither the logins URL nor extra services, it writes no Caddyfile,
   deletes an existing one (its content listed first) and exits 3, which
   `tools/launchd/install.sh` on the ADR-047 branch reads as "remove this
-  machine's Caddy".
+  machine's Caddy". On this branch `tools/launchd/install.sh` prints the
+  `launchctl bootout` and `rm` commands for the Caddy LaunchDaemon on exit
+  3 instead of reporting a failed generation (review round 2 N6).
+
+Review round 2 N6 made the script follow the ADR-041 rules for writes and
+deletes: `--dry-run` prints the Caddyfile it would write (or the one it
+would delete, with its content) and names the plist it would write (its
+content holds the Cloudflare token and is not printed), and changes
+nothing. Every check runs before a file is built (a relative socket path, a
+logins host equal to the dashboard host or to an extra service's host,
+which Caddy refuses as two sites for one host); both files are built as
+`.new` and moved into place only after the whole run succeeded, so a failed
+run leaves the old Caddyfile with its logins site. A URL that is set but has
+no host (`https://`) exits 2 instead of counting as "no site", which would
+have deleted the Caddyfile. The role comes from the environment or `.env`:
+`.env` is sourced after the environment, so an empty value there used to
+replace `node`; now the non-empty one is used, and two different non-empty
+values exit 2. `NUCLEUS_MACHINE_ROLE` is in `.env.example`.
 
 Tests: `tools/tests/test-caddy-install.sh` (5 cases, the installer copied
 into a scratch workspace with a stand-in `tailscale`: control with both
 sites; node with the logins URL; node with extra services only; node with
 nothing to serve (listed, deleted, exit 3); another role value refused).
-The four role cases fail with the first-round script.
+The four role cases fail with the first-round script. Review round 2 adds
+six (11 in all): the dry run of a delete and of a write changes nothing and
+lists both; a failed run keeps the old Caddyfile; a URL without a host, and
+a logins host equal to the dashboard host, are refused with no change; an
+empty role in `.env` does not replace the environment's, and two different
+roles are refused.
 
 **The proxy's user** (fix round L8). The socket is mode 0600 in the state
 folder (the dashboard user, 0700), so only root can connect to it as the

@@ -3,19 +3,28 @@
 # substituting values from .env and the live tailnet IP. See ADR-011.
 #
 # Usage:
-#   ./tools/caddy/install.sh
+#   ./tools/caddy/install.sh            # write the files (and delete, see below)
+#   ./tools/caddy/install.sh --dry-run  # list every write and delete, change nothing
+#
+# Every file is built as <name>.new and moved into place only when the whole
+# run succeeded: a run that fails leaves the old Caddyfile and plist as they
+# were.
 #
 # Requires in .env (or the environment):
 #   NUCLEUS_PUBLIC_URL   — e.g. https://nucleus.<yourdomain> (not on a node)
 #   CF_API_TOKEN         — Cloudflare token with Zone:DNS:Edit on the zone
 # Optional:
-#   NUCLEUS_MACHINE_ROLE — control (default when empty) or node (ADR-047).
-#     A node serves no dashboard site; its Caddy stays only for the sites it
-#     still serves: NUCLEUS_EXTRA_TAILNET_SERVICES and the logins dashboard
-#     (NUCLEUS_LOGINS_PUBLIC_URL; browser logins are a Mac capability). A
-#     node with neither gets no Caddyfile: an existing one is deleted and
-#     the script exits 3, which tools/launchd/install.sh reads as "remove
-#     this machine's Caddy". Any other role value exits 2.
+#   NUCLEUS_MACHINE_ROLE — control (default when empty) or node (ADR-047), from
+#     the environment or .env; set in both with different values, the script
+#     exits 2. A node serves no dashboard site; its Caddy stays only for the
+#     sites it still serves: NUCLEUS_EXTRA_TAILNET_SERVICES and the logins
+#     dashboard (NUCLEUS_LOGINS_PUBLIC_URL; browser logins are a Mac
+#     capability). A node with neither gets no Caddyfile: an existing one is
+#     deleted (--dry-run only lists it) and the script exits 3, which
+#     tools/launchd/install.sh reads as "remove this machine's Caddy". Any
+#     other role value exits 2. A URL without a host, or a logins host equal
+#     to the dashboard host or an extra service's host, exits 2 and changes
+#     nothing.
 #   NUCLEUS_LAUNCHD_PREFIX (default dev.nucleus)
 #   NUCLEUS_EXTRA_TAILNET_SERVICES — extra host=port services to front on the
 #     tailnet, same perimeter as nucleus (comma/space/newline separated)
@@ -33,40 +42,75 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+dry_run=0
+case "${1:-}" in
+  "") ;;
+  --dry-run) dry_run=1 ;;
+  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+
+# The role may come from the environment or from .env (review round 2 N6:
+# .env was sourced last, so an empty value there replaced `node` from the
+# environment). A value set in both must agree.
+env_role="${NUCLEUS_MACHINE_ROLE:-}"
 if [ -f "$WORKSPACE_ROOT/.env" ]; then
   set -a
   # shellcheck disable=SC1091
   source "$WORKSPACE_ROOT/.env"
   set +a
 fi
+file_role="${NUCLEUS_MACHINE_ROLE:-}"
+if [ -n "$env_role" ] && [ -n "$file_role" ] && [ "$env_role" != "$file_role" ]; then
+  echo "NUCLEUS_MACHINE_ROLE is '$env_role' in the environment and '$file_role' in .env; set one" >&2
+  exit 2
+fi
+ROLE="${env_role:-$file_role}"
 
 host_from_url() { echo "${1:-}" | sed -E 's#^[a-z]+://##; s#/.*$##'; }
+# A URL that is set must have a host: `https://` alone is refused, never
+# read as "no site" (review round 2 N6).
+url_host() {
+  local name="$1" value="$2" host
+  [ -n "$value" ] || return 0
+  host="$(host_from_url "$value")"
+  if [ -z "$host" ]; then
+    echo "$name is set but has no host: '$value'" >&2
+    return 1
+  fi
+  printf '%s' "$host"
+}
 
 # ADR-047: the machine's role. A node serves no dashboard site.
-case "${NUCLEUS_MACHINE_ROLE:-}" in
+case "$ROLE" in
   ""|control) SERVE_DASHBOARD=1 ;;
   node) SERVE_DASHBOARD=0 ;;
-  *) echo "NUCLEUS_MACHINE_ROLE must be control or node, not '${NUCLEUS_MACHINE_ROLE}'" >&2; exit 2 ;;
+  *) echo "NUCLEUS_MACHINE_ROLE must be control or node, not '$ROLE'" >&2; exit 2 ;;
 esac
 
 # The logins dashboard (ADR-045) is a site of its own: browser logins are a
 # Mac capability, so a node that is the Mac keeps it.
-LOGINS_HOSTNAME="$(host_from_url "${NUCLEUS_LOGINS_PUBLIC_URL:-}")"
+LOGINS_HOSTNAME="$(url_host NUCLEUS_LOGINS_PUBLIC_URL "${NUCLEUS_LOGINS_PUBLIC_URL:-}")" || exit 2
+NUCLEUS_HOSTNAME="$(url_host NUCLEUS_PUBLIC_URL "${NUCLEUS_PUBLIC_URL:-}")" || exit 2
+
+CADDYFILE="$SCRIPT_DIR/Caddyfile"
 
 # A node with nothing to serve: no Caddyfile; an existing one is deleted
 # (listed first) and exit 3 tells tools/launchd/install.sh to remove this
-# machine's Caddy.
+# machine's Caddy. --dry-run lists it and deletes nothing.
 if [ "$SERVE_DASHBOARD" -eq 0 ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ] && [ -z "$LOGINS_HOSTNAME" ]; then
-  if [ -e "$SCRIPT_DIR/Caddyfile" ]; then
-    echo "deleting $SCRIPT_DIR/Caddyfile (this node serves no site):"
-    sed 's/^/  /' "$SCRIPT_DIR/Caddyfile"
-    rm -f "$SCRIPT_DIR/Caddyfile"
+  if [ -e "$CADDYFILE" ]; then
+    if [ "$dry_run" -eq 1 ]; then
+      echo "would delete $CADDYFILE (this node serves no site):"
+    else
+      echo "deleting $CADDYFILE (this node serves no site):"
+    fi
+    sed 's/^/  /' "$CADDYFILE"
+    [ "$dry_run" -eq 1 ] || rm -f "$CADDYFILE"
   fi
   echo "role node with no site to serve: no Caddyfile (exit 3: remove this machine's Caddy)"
   exit 3
 fi
 
-NUCLEUS_HOSTNAME="$(host_from_url "${NUCLEUS_PUBLIC_URL:-}")"
 TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 
@@ -76,16 +120,42 @@ fi
 : "${TAILNET_IP:?could not read tailnet IP — is 'tailscale up' done?}"
 : "${CF_API_TOKEN:?CF_API_TOKEN not set (Cloudflare token, Zone:DNS:Edit)}"
 
+# Every check before any file is built: a failed run changes nothing.
+LOGINS_SOCKET="${NUCLEUS_LOGINS_DASHBOARD_SOCKET:-/var/db/nucleus-logins-dashboard/run/proxy.sock}"
+if [ -n "$LOGINS_HOSTNAME" ]; then
+  case "$LOGINS_SOCKET" in
+    /*) ;;
+    *) echo "NUCLEUS_LOGINS_DASHBOARD_SOCKET must be an absolute path" >&2; exit 1 ;;
+  esac
+  if [ "$SERVE_DASHBOARD" -eq 1 ] && [ "$LOGINS_HOSTNAME" = "$NUCLEUS_HOSTNAME" ]; then
+    echo "NUCLEUS_LOGINS_PUBLIC_URL and NUCLEUS_PUBLIC_URL name the same host ($LOGINS_HOSTNAME); Caddy refuses two sites for one host" >&2
+    exit 2
+  fi
+fi
+extra="${NUCLEUS_EXTRA_TAILNET_SERVICES:-}"
+for entry in ${extra//,/ }; do
+  host="${entry%%=*}"
+  [ -n "$host" ] || continue
+  if [ "$host" = "$LOGINS_HOSTNAME" ] || { [ "$SERVE_DASHBOARD" -eq 1 ] && [ "$host" = "$NUCLEUS_HOSTNAME" ]; }; then
+    echo "NUCLEUS_EXTRA_TAILNET_SERVICES names $host, which another site already uses" >&2
+    exit 2
+  fi
+done
+
+NEW_CADDYFILE="$CADDYFILE.new"
+PLIST="$SCRIPT_DIR/$PREFIX.caddy.plist"
+NEW_PLIST="$PLIST.new"
+cleanup() { rm -f "$NEW_CADDYFILE" "$NEW_PLIST"; }
+trap cleanup EXIT
+
 # Caddyfile (no secrets — token stays in the plist env).
 if [ "$SERVE_DASHBOARD" -eq 1 ]; then
   sed \
     -e "s|__NUCLEUS_HOSTNAME__|$NUCLEUS_HOSTNAME|g" \
     -e "s|__TAILNET_IP__|$TAILNET_IP|g" \
-    "$SCRIPT_DIR/Caddyfile.example" > "$SCRIPT_DIR/Caddyfile"
-  echo "wrote $SCRIPT_DIR/Caddyfile (host=$NUCLEUS_HOSTNAME, bind=$TAILNET_IP)"
+    "$SCRIPT_DIR/Caddyfile.example" > "$NEW_CADDYFILE"
 else
-  echo "# Caddy on an ADR-047 node: no dashboard site, only the sites below (generated by tools/caddy/install.sh)." > "$SCRIPT_DIR/Caddyfile"
-  echo "wrote $SCRIPT_DIR/Caddyfile (role node: no dashboard site, bind=$TAILNET_IP)"
+  echo "# Caddy on an ADR-047 node: no dashboard site, only the sites below (generated by tools/caddy/install.sh)." > "$NEW_CADDYFILE"
 fi
 
 # Optional extra tailnet-fronted services, listed in .env as host=port pairs
@@ -93,7 +163,6 @@ fi
 # the same tailnet-only perimeter as nucleus. The specific service — its
 # hostname and port — stays in the gitignored .env, never in this committed
 # template.
-extra="${NUCLEUS_EXTRA_TAILNET_SERVICES:-}"
 for entry in ${extra//,/ }; do
   host="${entry%%=*}"
   port="${entry##*=}"
@@ -101,7 +170,7 @@ for entry in ${extra//,/ }; do
     echo "skipping malformed NUCLEUS_EXTRA_TAILNET_SERVICES entry '$entry' (want host=port)" >&2
     continue
   fi
-  cat >> "$SCRIPT_DIR/Caddyfile" <<BLOCK
+  cat >> "$NEW_CADDYFILE" <<BLOCK
 
 $host {
 	bind $TAILNET_IP
@@ -120,12 +189,7 @@ done
 # Unix socket. No trusted_proxies, so Caddy writes X-Forwarded-For itself;
 # the dashboard reads the client from it and accepts only another device.
 if [ -n "$LOGINS_HOSTNAME" ]; then
-  LOGINS_SOCKET="${NUCLEUS_LOGINS_DASHBOARD_SOCKET:-/var/db/nucleus-logins-dashboard/run/proxy.sock}"
-  case "$LOGINS_SOCKET" in
-    /*) ;;
-    *) echo "NUCLEUS_LOGINS_DASHBOARD_SOCKET must be an absolute path" >&2; exit 1 ;;
-  esac
-  cat >> "$SCRIPT_DIR/Caddyfile" <<BLOCK
+  cat >> "$NEW_CADDYFILE" <<BLOCK
 
 $LOGINS_HOSTNAME {
 	bind $TAILNET_IP
@@ -141,19 +205,39 @@ fi
 
 # LaunchDaemon plist (carries the token in its EnvironmentVariables; lands in
 # a gitignored file + /Library/LaunchDaemons, never the repo).
-plist_dest="$SCRIPT_DIR/$PREFIX.caddy.plist"
-sed \
-  -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
-  -e "s|__USER_HOME__|$HOME|g" \
-  -e "s|__CF_API_TOKEN__|$CF_API_TOKEN|g" \
-  "$SCRIPT_DIR/caddy.plist.example" > "$plist_dest"
-chmod 600 "$plist_dest"
-echo "wrote $plist_dest (chmod 600 — contains the CF token)"
+(
+  umask 077
+  sed \
+    -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
+    -e "s|__USER_HOME__|$HOME|g" \
+    -e "s|__CF_API_TOKEN__|$CF_API_TOKEN|g" \
+    "$SCRIPT_DIR/caddy.plist.example" > "$NEW_PLIST"
+)
+chmod 600 "$NEW_PLIST"
+
+if [ "$dry_run" -eq 1 ]; then
+  if [ -e "$CADDYFILE" ]; then echo "would replace $CADDYFILE with:"; else echo "would write $CADDYFILE:"; fi
+  sed 's/^/  /' "$NEW_CADDYFILE"
+  if [ -e "$PLIST" ]; then verb=replace; else verb=write; fi
+  echo "would $verb $PLIST (chmod 600; it holds the CF token, so its content is not shown)"
+  echo "dry run: nothing was written or deleted"
+  exit 0
+fi
+
+# Every part is built: move both into place.
+mv -f "$NEW_CADDYFILE" "$CADDYFILE"
+mv -f "$NEW_PLIST" "$PLIST"
+if [ "$SERVE_DASHBOARD" -eq 1 ]; then
+  echo "wrote $CADDYFILE (host=$NUCLEUS_HOSTNAME, bind=$TAILNET_IP)"
+else
+  echo "wrote $CADDYFILE (role node: no dashboard site, bind=$TAILNET_IP)"
+fi
+echo "wrote $PLIST (chmod 600 — contains the CF token)"
 
 cat <<EOF
 
 next (needs sudo — Caddy binds :443):
-  sudo cp $plist_dest /Library/LaunchDaemons/$PREFIX.caddy.plist
+  sudo cp $PLIST /Library/LaunchDaemons/$PREFIX.caddy.plist
   sudo chown root:wheel /Library/LaunchDaemons/$PREFIX.caddy.plist
   sudo launchctl bootstrap system /Library/LaunchDaemons/$PREFIX.caddy.plist
   # tail: tail -f $WORKSPACE_ROOT/memory/caddy.log

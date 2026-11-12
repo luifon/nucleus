@@ -87,8 +87,18 @@ install_caddy() {
   fi
   echo "installing caddy perimeter (root LaunchDaemon on :443 — sudo required)"
   # Re-render Caddyfile + plist from current .env + live tailnet IP.
-  if ! "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null; then
-    echo "  caddy config generation failed (is tailscale up?) — perimeter not reloaded"
+  local rc=0
+  "$WORKSPACE_ROOT/tools/caddy/install.sh" >/dev/null || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    # An ADR-047 node with no site to serve: the Caddyfile was deleted and
+    # the loaded Caddy (KeepAlive) must go too. Printed, not run, until the
+    # ADR-047 branch's node handling is merged (review round 2 N6).
+    echo "  this node serves no Caddy site; tools/caddy/Caddyfile was removed. Remove the loaded Caddy with:"
+    echo "    sudo launchctl bootout system $CADDY_SYS && sudo rm $CADDY_SYS"
+    return 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "  caddy config generation failed (exit $rc; is tailscale up?) — perimeter not reloaded, the old files are unchanged"
     return 1
   fi
   local plist="$WORKSPACE_ROOT/tools/caddy/${PREFIX}.caddy.plist"
