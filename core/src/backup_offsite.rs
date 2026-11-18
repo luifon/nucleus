@@ -31,6 +31,10 @@ use std::path::Path;
 
 pub const DB_PATH: &str = "memory/backup_offsite.db";
 
+/// The off-site job's root-owned configuration file (`nucleus backup
+/// offsite run --config`, default). Also read by `nucleus instance check`.
+pub const DEFAULT_CONFIG: &str = "/etc/nucleus-backup/offsite.toml";
+
 /// The status file's format version.
 pub const STATUS_VERSION: u32 = 1;
 

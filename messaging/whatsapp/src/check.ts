@@ -8,6 +8,7 @@ import {
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
+import { exitIfTestInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import path from "node:path";
 
@@ -28,6 +29,8 @@ async function main() {
     path.resolve(import.meta.dirname, "..", "..", "..");
   // The login state belongs to the live control plane (ADR-047 review M1).
   exitWhileGateClosed(workspaceRoot, "check");
+  // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
+  exitIfTestInstance(workspaceRoot, "check");
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), log });

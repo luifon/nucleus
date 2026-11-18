@@ -12,6 +12,7 @@ pub mod engineers;
 pub mod areas;
 pub mod broker;
 pub mod events;
+pub mod instance;
 pub mod node;
 pub mod work;
 pub mod secrets;

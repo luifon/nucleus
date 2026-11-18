@@ -226,6 +226,10 @@ export interface Config {
   /** ADR-036: NUCLEUS_PUBLIC_URL, the dashboard's public address, for item
    *  links in issue-pipeline notices; null when unset. */
   publicUrl: string | null;
+  /** ADR-049 §6 step 2: `[instance] test = true` in nucleus.toml. The bot
+   *  opens no WhatsApp connection and writes outbound messages to a file
+   *  (instance.ts). */
+  testInstance: boolean;
 }
 
 export type { Config as default };
@@ -300,6 +304,8 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     link: linkConfig(parsed.whatsapp?.link ?? {}),
     nucleusBin: findNucleusBin(workspaceRoot),
     publicUrl: process.env.NUCLEUS_PUBLIC_URL?.trim() || null,
+    // A value that is not `false` counts, as in instance.ts markedTestText.
+    testInstance: parsed.instance?.test !== undefined && parsed.instance?.test !== false,
   };
 }
 

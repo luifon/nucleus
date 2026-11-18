@@ -19,6 +19,7 @@ import {
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
+import { exitIfTestInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
 import { SentMessageStore } from "./sent_store.js";
@@ -61,6 +62,8 @@ async function main() {
   refuseUnlessAllowed("send", "send", config.dbPath);
 
   exitWhileGateClosed(workspaceRoot, "send");
+  // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
+  exitIfTestInstance(workspaceRoot, "send");
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), maxAgeMs: config.link.waVersionMaxAgeMs, log });

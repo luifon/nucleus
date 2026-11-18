@@ -1574,6 +1574,11 @@ pub(crate) fn build_claude_args(
     opts: &SpawnOptions,
     model_override: Option<&str>,
 ) -> Vec<String> {
+    // ADR-049 §6 step 2: in a test instance every session starts without
+    // the Claude account's connector tools. Added here, where the arguments
+    // of every session are built, so no caller can leave it out.
+    let disallowed_tools =
+        crate::instance::session_deny_rules(&opts.disallowed_tools, &opts.workspace_root, opts.state_root.as_deref());
     let mut args: Vec<String> = if resuming {
         vec!["--resume".into(), session_id.into()]
     } else {
@@ -1603,9 +1608,9 @@ pub(crate) fn build_claude_args(
         // Nothing that grants a tool, a directory or a skill: the denylist
         // is kept (it grants nothing), everything else is left out.
         args.extend(["--tools".into(), String::new(), "--strict-mcp-config".into(), "--disable-slash-commands".into()]);
-        if !opts.disallowed_tools.is_empty() {
+        if !disallowed_tools.is_empty() {
             args.push("--disallowed-tools".into());
-            args.push(opts.disallowed_tools.join(" "));
+            args.push(disallowed_tools.join(" "));
         }
         return args;
     }
@@ -1622,9 +1627,9 @@ pub(crate) fn build_claude_args(
         args.push("--add-dir".into());
         args.push(private.to_string_lossy().into_owned());
     }
-    if !opts.disallowed_tools.is_empty() {
+    if !disallowed_tools.is_empty() {
         args.push("--disallowed-tools".into());
-        args.push(opts.disallowed_tools.join(" "));
+        args.push(disallowed_tools.join(" "));
     }
     if !opts.allowed_tools.is_empty() {
         args.push("--allowed-tools".into());
@@ -3284,6 +3289,41 @@ mod tests {
         let opts = args_test_opts(ws.path(), vec![spelled.clone()]);
         let args = build_claude_args("sid", false, &opts, None);
         assert_eq!(add_dir_values(&args), vec![spelled.to_string_lossy().into_owned()]);
+    }
+
+    fn deny_value(args: &[String]) -> Option<String> {
+        args.windows(2).find(|w| w[0] == "--disallowed-tools").map(|w| w[1].clone())
+    }
+
+    #[test]
+    fn test_instance_sessions_start_without_connector_tools() {
+        // ADR-049 §6 step 2: a working folder marked as a test instance.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
+        let mut opts = args_test_opts(ws.path(), vec![]);
+        opts.disallowed_tools = vec!["WebFetch".into()];
+        for no_tools in [false, true] {
+            opts.no_tools = no_tools;
+            for resuming in [false, true] {
+                let args = build_claude_args("sid", resuming, &opts, None);
+                assert_eq!(deny_value(&args).as_deref(), Some("WebFetch mcp__claude_ai_*"), "no_tools={no_tools} resuming={resuming}");
+            }
+        }
+        // A worktree session whose Nucleus state folder is the test instance.
+        let worktree = tempfile::tempdir().unwrap();
+        let mut opts = args_test_opts(worktree.path(), vec![]);
+        opts.state_root = Some(ws.path().to_path_buf());
+        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)).as_deref(), Some("mcp__claude_ai_*"));
+    }
+
+    #[test]
+    fn sessions_outside_a_test_instance_keep_their_deny_rules() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
+        let mut opts = args_test_opts(ws.path(), vec![]);
+        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)), None);
+        opts.disallowed_tools = vec!["WebFetch".into()];
+        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)).as_deref(), Some("WebFetch"));
     }
 
     #[test]

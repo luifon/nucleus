@@ -34,6 +34,7 @@ Services (run by launchd):
   node <sub>            multi-machine node daemon over the tailnet (serve|keygen|pubkey|caps|check)
   vault-sync <sub>      the vault on every node (run|gate|status|resolve|conflicts|stignore|commit)
   deploy <sub>          job templates from tools/jobs.toml and the control-plane move (units|move)
+  instance check        outward actions of this instance; refuses a wrong test instance (ADR-049)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -106,6 +107,9 @@ async fn main() -> Result<()> {
     // `deploy` subcommand exempt from the gate (review M4).
     let gate_name = if name == "deploy" && deploy_subcommand(&argv[1..]).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
     nucleus_core::restore_gate::check(&gate_name, &nucleus_core::restore_gate::roots_of_this_process())?;
+    // ADR-049 §6 step 2: in a test instance every long-running entry point
+    // starts only when `nucleus instance check` passes.
+    nucleus_core::instance::start_gate(&name, &argv[1..])?;
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
@@ -140,6 +144,7 @@ async fn main() -> Result<()> {
             | "secrets"
             | "sandbox"
             | "deploy"
+            | "instance"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -195,6 +200,7 @@ async fn main() -> Result<()> {
         "broker" => nucleus_core::cmd::broker::run(sub).await,
         "vault-sync" => nucleus_core::cmd::vault_sync::run(sub).await,
         "deploy" => deploy::run(sub).await,
+        "instance" => nucleus_core::cmd::instance::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

@@ -105,7 +105,15 @@ export interface DrainDeps {
   /** The target policy for one row (target_policy.ts); `source` tells
    *  operator-only messages from replies in the writer's chat. */
   resolveTarget: (target: string, source: string, id: number) => string | null | Promise<string | null>;
-  send: (jid: string, content: AnyMessageContent, opts: { messageId: string; quoted?: WAMessage }) => Promise<WAMessage | undefined>;
+  /** Send one message. `row` is the queue row being sent; the WhatsApp
+   *  send ignores it, the test instance's file transport records it
+   *  (file_transport.ts). */
+  send: (
+    jid: string,
+    content: AnyMessageContent,
+    opts: { messageId: string; quoted?: WAMessage },
+    row: OutboundRow,
+  ) => Promise<WAMessage | undefined>;
   newMessageId: () => string;
   rules: () => SecretRules;
   /** The note appended to a redacted message ({count}). */
@@ -268,7 +276,7 @@ export class OutboundDrain {
     const linkLost = () => !this.up || this.epoch !== epoch;
     let promise: Promise<WAMessage | undefined>;
     try {
-      promise = this.d.send(jid, content, quoted ? { messageId: msgId, quoted } : { messageId: msgId });
+      promise = this.d.send(jid, content, quoted ? { messageId: msgId, quoted } : { messageId: msgId }, r);
     } catch (e) {
       promise = Promise.reject(e);
     }

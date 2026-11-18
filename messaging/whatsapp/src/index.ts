@@ -23,6 +23,8 @@ import { loadConfig, normalizeSenderId, type Config } from "./config.js";
 import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction_lock.js";
 import { ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
+import { requireInstanceCheck, startTransport } from "./instance.js";
+import { fileSender, outboundFilePath } from "./file_transport.js";
 import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
@@ -390,6 +392,9 @@ async function main() {
   // control plane moved to another machine.
   exitWhileGateClosed(workspaceRoot, "bot");
   const config = loadConfig(workspaceRoot, discover);
+  // ADR-049 §6 step 2: a test instance starts only when `nucleus instance
+  // check` passes (every outward action off, its paths inside the root).
+  requireInstanceCheck(config.testInstance, config.nucleusBin, workspaceRoot);
   baileysLogger = makeBaileysLogger(path.join(path.dirname(config.dbPath), "whatsapp-baileys.log"));
   supervisor = new ConnectionSupervisor(config.breaker);
   configurePersona(config.personaDisplayName);
@@ -649,10 +654,12 @@ async function main() {
   // The outbound drain outlives connections: it keeps the in-flight state
   // of every send and uses the socket of the current connection.
   const secretRules = new SecretRuleSource(config.workspaceRoot);
+  // ADR-049 §6 step 2: a test instance writes each message to a file.
+  const outboundFile = outboundFilePath(config.workspaceRoot);
   const drain = new OutboundDrain({
     store: outbound,
     resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
-    send: (jid, content, opts) => {
+    send: config.testInstance ? fileSender(outboundFile) : (jid, content, opts) => {
       if (process.env.NUCLEUS_WHATSAPP_FORCE_SEND_FAIL === "1") {
         return Promise.reject(new Error("Connection Closed (synthetic — NUCLEUS_WHATSAPP_FORCE_SEND_FAIL)"));
       }
@@ -689,7 +696,20 @@ async function main() {
   });
 
   const inbound = new InboundGate(turnStore);
-  await connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent });
+  // ADR-049 §6 step 2: a test instance never connects to WhatsApp, so the
+  // start-up cleanup of old groups (run on an open connection) never runs.
+  await startTransport(config.testInstance, {
+    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent }),
+    fileMode: () => {
+      log.warn({ file: outboundFile }, "whatsapp: test instance — no WhatsApp connection; outbound messages are written to the file");
+      // Configured group JIDs apply; group names need the group list of a
+      // connection, so a row addressed to a group by name fails as an
+      // unknown target.
+      groupAllowlist = new GroupAllowlist(config);
+      drain.linkUp();
+      startOutboundDrain(drain);
+    },
+  });
 }
 
 /** Everything the connection and the message handlers use. */
@@ -859,7 +879,7 @@ async function connect(bot: Bot): Promise<void> {
       // ADR-036, "No WhatsApp groups": once per process, leave
       // the per-item groups an earlier version created, then drop their
       // tables. A failed leave is tried again at the next start.
-      if (!legacyGroupCleanupStarted) {
+      if (!legacyGroupCleanupStarted && !config.testInstance) {
         legacyGroupCleanupStarted = true;
         void runLegacyGroupCleanup(bot).catch((e) =>
           log.warn({ err: (e as Error).message }, "whatsapp: the cleanup of old work groups failed"),

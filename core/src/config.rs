@@ -44,6 +44,9 @@ pub struct Settings {
     /// ADR-047 §5 vault sync; off by default, and on only together with
     /// `[nodes] enabled`.
     pub vault_sync: VaultSyncConfig,
+    /// `[instance]`: whether this is a test instance (ADR-049 §6 step 2,
+    /// `crate::instance`). Off by default.
+    pub instance: crate::instance::InstanceConfig,
 }
 
 /// Public-facing URLs for each tunnel-fronted service. All optional —
@@ -2652,6 +2655,8 @@ struct TomlConfig {
     vault_sync: VaultSyncConfig,
     #[serde(default)]
     sandbox: crate::sandbox::SandboxConfig,
+    #[serde(default)]
+    instance: crate::instance::InstanceConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -2807,6 +2812,7 @@ impl Settings {
             ports: toml.ports,
             nodes: toml.nodes,
             vault_sync: toml.vault_sync,
+            instance: toml.instance,
         })
     }
 

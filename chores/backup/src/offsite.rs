@@ -63,7 +63,7 @@ use std::process::Stdio;
 
 pub mod s3;
 
-pub const DEFAULT_CONFIG: &str = "/etc/nucleus-backup/offsite.toml";
+pub const DEFAULT_CONFIG: &str = nucleus_core::backup_offsite::DEFAULT_CONFIG;
 /// systemd's `StateDirectory=nucleus-backup-offsite`.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/nucleus-backup-offsite";
 pub const STATUS_FILE: &str = "status.json";

@@ -2,6 +2,18 @@
 # anything that uniquely identifies a user, channel, account, or path lives
 # in `.env` (gitignored). See `.env.example`.
 
+# A test instance (ADR-049 §6 step 2): a second, complete instance on another
+# machine with a copy of the live databases, which must act on nothing real.
+# With `test = true`: the WhatsApp bot opens no connection and writes each
+# outbound message to memory/whatsapp-outbound.jsonl; every session starts
+# with the Claude account's connector tools disallowed; and every
+# long-running entry point (bot, dashboard, ticks, node daemon) refuses to
+# start unless `nucleus instance check` passes (every outward action off,
+# NUCLEUS_TIER2_DIR and [obsidian] vault_path inside NUCLEUS_WORKSPACE_ROOT).
+# Leave it out (or false) on the live instance.
+# [instance]
+# test = true
+
 [claude]
 binary = "claude"
 # auto = per-call classifier (recommended). Other choices:

@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
+import { sessionDenyRules } from "./instance.js";
 
 const execAsync = promisify(exec);
 
@@ -564,19 +565,14 @@ export function addDirsWithPrivateSkills(
   return dirs;
 }
 
-/** Create one tmux window running claude, dismiss the trust prompt, wait for
- *  the TUI, and check for a fatal model-unavailable banner. Returns the
- *  window target, or null if the model is unavailable (window killed so the
- *  caller can retry with the fallback). Throws on hard spawn failure
- *  (window killed). `modelOverride` passes --model; undefined uses the
- *  configured/default model. */
-async function launchWindow(
+/** The `claude` arguments of a session: every spawn and resume builds them
+ *  here. Throws when the sandbox settings cannot be produced. */
+export function buildClaudeArgs(
   opts: SpawnOptions,
   sessionId: string,
   resuming: boolean,
-  windowName: string,
   modelOverride: string | undefined,
-): Promise<string | null> {
+): string[] {
   const args: string[] = resuming
     ? ["--resume", sessionId]
     : ["--session-id", sessionId];
@@ -591,12 +587,33 @@ async function launchWindow(
   for (const d of addDirsWithPrivateSkills(opts.workspaceRoot, opts.addDirs)) {
     args.push("--add-dir", d);
   }
-  if (opts.disallowedTools?.length) {
-    args.push("--disallowed-tools", opts.disallowedTools.join(" "));
+  // ADR-049 §6 step 2: in a test instance every session starts without the
+  // Claude login's connector tools. Added here, where every session's
+  // arguments are built, so no caller can leave it out.
+  const disallowed = sessionDenyRules(opts.disallowedTools, opts.workspaceRoot);
+  if (disallowed.length) {
+    args.push("--disallowed-tools", disallowed.join(" "));
   }
   if (opts.allowedTools?.length) {
     args.push("--allowed-tools", opts.allowedTools.join(" "));
   }
+  return args;
+}
+
+/** Create one tmux window running claude, dismiss the trust prompt, wait for
+ *  the TUI, and check for a fatal model-unavailable banner. Returns the
+ *  window target, or null if the model is unavailable (window killed so the
+ *  caller can retry with the fallback). Throws on hard spawn failure
+ *  (window killed). `modelOverride` passes --model; undefined uses the
+ *  configured/default model. */
+async function launchWindow(
+  opts: SpawnOptions,
+  sessionId: string,
+  resuming: boolean,
+  windowName: string,
+  modelOverride: string | undefined,
+): Promise<string | null> {
+  const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
 
   const env: Record<string, string> = { ...(opts.env ?? {}) };
   if (opts.agentLabel && env.NUCLEUS_AGENT === undefined) env.NUCLEUS_AGENT = opts.agentLabel;

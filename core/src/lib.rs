@@ -37,6 +37,7 @@ pub mod db;
 pub mod diary;
 pub mod discord_sdk;
 pub mod health;
+pub mod instance;
 pub mod work;
 pub mod memory;
 pub mod migrate;
