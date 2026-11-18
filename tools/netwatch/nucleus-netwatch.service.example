@@ -1,0 +1,48 @@
+# Homelab network watchdog, as a systemd *system* service.
+# Installed by tools/netwatch/install.sh to
+# /etc/systemd/system/nucleus-netwatch.service. It needs nothing else from
+# this repository: it runs from a root-owned copy of the script and reads
+# only its own root-owned configuration.
+#
+# It runs as root, so NetworkManager authorizes its nmcli calls without a
+# polkit rule and no other user needs sudo; the capability bounding set
+# keeps only CAP_NET_RAW (binding the probes to a device). The log directory
+# is root:<reader group> 2750, so members of that group read the events
+# and cannot write them.
+
+[Unit]
+Description=Homelab network watchdog
+Wants=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/nucleus-netwatch/netwatch.py --config /etc/nucleus-netwatch/netwatch.toml
+Restart=always
+RestartSec=10
+UMask=0027
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/log/nucleus-netwatch
+# /var/lib/nucleus-netwatch: the last good connection, kept across restarts.
+StateDirectory=nucleus-netwatch
+StateDirectoryMode=0750
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
