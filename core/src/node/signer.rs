@@ -52,6 +52,11 @@ pub struct SignRequest {
     /// The task the request is for (the worker's own task).
     #[serde(default)]
     pub task_id: Option<String>,
+    /// The client is a test instance (ADR-049 §6 step 2): the request is
+    /// signed with the test canonical string. The broker refuses a request
+    /// whose statement differs from its own instance's.
+    #[serde(default)]
+    pub test_instance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -89,7 +94,8 @@ impl RequestSigner for LocalKey {
 fn sign_now(key: &Signer, req: &SignRequest) -> Signed {
     let ts = chrono::Utc::now().timestamp();
     let nonce = sign::nonce();
-    let canonical = sign::canonical(&req.target, &req.caller, &req.method, &req.path, ts, &nonce, req.body.as_bytes());
+    let canonical =
+        sign::canonical_for(req.test_instance, &req.target, &req.caller, &req.method, &req.path, ts, &nonce, req.body.as_bytes());
     Signed { ts, signature: key.sign(&canonical), nonce }
 }
 
@@ -286,6 +292,8 @@ pub struct BrokerPolicy {
     /// The configured peers; the only targets signed for.
     pub peers: Vec<String>,
     pub ledger: Arc<dyn TaskLedger>,
+    /// This broker's instance is a test instance (ADR-049 §6 step 2).
+    pub test_instance: bool,
 }
 
 impl BrokerPolicy {
@@ -297,6 +305,14 @@ impl BrokerPolicy {
         let Some(pid) = pid.filter(|p| *p > 0) else { bail!("the requesting process is unknown") };
         if req.caller != self.caller {
             bail!("caller {:?} is not this control plane", req.caller);
+        }
+        if req.test_instance != self.test_instance {
+            bail!(
+                "the request states test instance = {}, this broker's instance is {}; a test instance and a live \
+                 instance never sign for each other (ADR-049)",
+                req.test_instance,
+                self.test_instance
+            );
         }
         if !self.peers.iter().any(|p| p == &req.target) {
             bail!("{:?} is not a configured peer", req.target);
@@ -434,6 +450,7 @@ pub(crate) mod tests {
             path: path.into(),
             body: body.into(),
             task_id: task.map(str::to_string),
+            test_instance: false,
         }
     }
 
@@ -521,7 +538,7 @@ pub(crate) mod tests {
     async fn the_broker_checks_uid_caller_and_target() {
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(77))]))));
-        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger };
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false };
         let caps = req("GET", "/v1/capabilities", "", None);
         assert!(p.handle(&key, 501, Some(1), &caps).await.is_ok());
         assert!(p.handle(&key, 502, Some(1), &caps).await.is_err());
@@ -536,6 +553,32 @@ pub(crate) mod tests {
         assert!(sign::verify(&key.public_key_b64(), &c, &s.signature));
     }
 
+    #[tokio::test]
+    async fn test_instance_broker_signs_only_test_requests() {
+        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::new())));
+        let live = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false };
+        let test = BrokerPolicy { test_instance: true, ..live_clone(&live) };
+        let caps = req("GET", "/v1/capabilities", "", None);
+        let caps_test = SignRequest { test_instance: true, ..caps.clone() };
+        // Live broker: refuses a test request; test broker: refuses a live one
+        // (an older client sends no field: live).
+        assert!(live.handle(&key, 501, Some(1), &caps_test).await.is_err());
+        assert!(test.handle(&key, 501, Some(1), &caps).await.is_err());
+        // Test with test: signed over the test canonical string.
+        let s = test.handle(&key, 501, Some(1), &caps_test).await.unwrap();
+        let c = sign::canonical_for(true, "homelab", "mac", "GET", "/v1/capabilities", s.ts, &s.nonce, b"");
+        assert!(sign::verify(&key.public_key_b64(), &c, &s.signature));
+        let live_c = sign::canonical("homelab", "mac", "GET", "/v1/capabilities", s.ts, &s.nonce, b"");
+        assert!(!sign::verify(&key.public_key_b64(), &live_c, &s.signature));
+        let old: SignRequest = serde_json::from_str(r#"{"target":"homelab","caller":"mac","method":"GET","path":"/v1/capabilities"}"#).unwrap();
+        assert!(!old.test_instance);
+    }
+
+    fn live_clone(p: &BrokerPolicy) -> BrokerPolicy {
+        BrokerPolicy { client_uid: p.client_uid, caller: p.caller.clone(), peers: p.peers.clone(), ledger: p.ledger.clone(), test_instance: p.test_instance }
+    }
+
     /// The socket round trip, with the real peer credentials of this test
     /// process (same uid, so the client's other-uid check is off here; it is
     /// tested by [`check_broker_uid`] below).
@@ -546,7 +589,7 @@ pub(crate) mod tests {
         let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
         let me = std::process::id() as i64;
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(me))]))));
-        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger });
+        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false });
         let l = bind(&path).unwrap();
         tokio::spawn(serve(l, key.clone(), policy));
         let b = Broker { socket: path.clone(), require_other_uid: false };

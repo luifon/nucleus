@@ -11,6 +11,13 @@
 //! answers are read up to [`MAX_RESPONSE_BYTES`], a started session's id
 //! and window are checked before they are stored, and a node's claim to
 //! hold the control plane's databases or a current vault is ignored.
+//!
+//! ADR-049 §6 step 2: a test instance works only with test nodes and a live
+//! instance only with live nodes. Every request states this instance's mode
+//! (header and signature, [`super::sign`]), and before the first request
+//! that is not a capability or health read, the client reads the node's
+//! capability report and refuses a node of the other kind; a report without
+//! the field (an older build) counts as a live node.
 
 use super::capabilities::{Capabilities, Health};
 use super::identity::IdentityProvider;
@@ -46,6 +53,11 @@ pub struct NodeClient {
     /// Refuse a peer URL that is not a tailnet address. Only tests turn it
     /// off, to reach a daemon on 127.0.0.1.
     require_tailnet: bool,
+    /// This instance is a test instance (`[instance] test`).
+    test_instance: bool,
+    /// Set once the node's report showed the same instance kind; shared by
+    /// the clones of [`Self::for_task`].
+    same_instance: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl std::fmt::Debug for NodeClient {
@@ -66,7 +78,37 @@ impl NodeClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building the node HTTP client")?;
-        Ok(Self { peer, caller, signer, task: None, identity, http, require_tailnet: true })
+        Ok(Self {
+            peer,
+            caller,
+            signer,
+            task: None,
+            identity,
+            http,
+            require_tailnet: true,
+            test_instance: false,
+            same_instance: Arc::new(tokio::sync::OnceCell::new()),
+        })
+    }
+
+    /// A client of an instance that is (`true`) or is not a test instance.
+    pub fn with_instance(mut self, test_instance: bool) -> Self {
+        self.test_instance = test_instance;
+        self.same_instance = Arc::new(tokio::sync::OnceCell::new());
+        self
+    }
+
+    /// ADR-049 §6 step 2: the node's report must state the same instance
+    /// kind as this one. Read once per client.
+    async fn require_same_instance(&self) -> Result<()> {
+        self.same_instance
+            .get_or_try_init(|| async {
+                // Boxed: `capabilities` goes through `call`, which calls this.
+                let caps = Box::pin(self.capabilities()).await?;
+                check_same_instance(&self.peer.name, self.test_instance, &caps)
+            })
+            .await
+            .map(|_| ())
     }
 
     /// A client for the session requests of one task.
@@ -129,6 +171,9 @@ impl NodeClient {
     ) -> Result<Option<T>> {
         let addr = self.addr()?;
         self.verify_peer(addr).await?;
+        if path != "/v1/capabilities" && path != "/v1/health" {
+            self.require_same_instance().await?;
+        }
         let bytes = match &body {
             Some(b) => serde_json::to_vec(b)?,
             None => Vec::new(),
@@ -142,6 +187,7 @@ impl NodeClient {
                 path: path.to_string(),
                 body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
                 task_id: self.task.clone(),
+                test_instance: self.test_instance,
             })
             .await
             .with_context(|| format!("signing a request to node {}", self.peer.name))?;
@@ -154,6 +200,9 @@ impl NodeClient {
             .header(sign::HEADER_TIMESTAMP, signed.ts.to_string())
             .header(sign::HEADER_NONCE, &signed.nonce)
             .header(sign::HEADER_SIGNATURE, &signed.signature);
+        if self.test_instance {
+            req = req.header(sign::HEADER_INSTANCE, sign::INSTANCE_TEST);
+        }
         if body.is_some() {
             req = req.header("content-type", "application/json").body(bytes);
         }
@@ -282,6 +331,20 @@ impl NodeClient {
     }
 }
 
+/// ADR-049 §6 step 2: a node's report must state the instance kind of this
+/// instance (`own_test`). Pure.
+pub fn check_same_instance(node: &str, own_test: bool, caps: &Capabilities) -> Result<()> {
+    if caps.test_instance == own_test {
+        return Ok(());
+    }
+    let kind = |t: bool| if t { "a test instance" } else { "not a test instance" };
+    bail!(
+        "node {node} is {} and this instance is {}; a test instance and a live instance never work together (ADR-049)",
+        kind(caps.test_instance),
+        kind(own_test)
+    )
+}
+
 /// What a node says it started must look like a session before it is
 /// stored in tasks.db or put into a URL: a UUID and a tmux window id.
 pub fn check_spawned(node: &str, s: &Spawned) -> Result<()> {
@@ -320,7 +383,7 @@ pub fn clients(settings: &crate::config::Settings) -> Result<Vec<NodeClient>> {
     let identity: Arc<dyn IdentityProvider> = Arc::from(super::identity::from_config(cfg)?);
     cfg.peers
         .iter()
-        .map(|p| NodeClient::new(p.clone(), cfg.name.clone(), signer.clone(), identity.clone()))
+        .map(|p| NodeClient::new(p.clone(), cfg.name.clone(), signer.clone(), identity.clone()).map(|c| c.with_instance(cfg.test_instance)))
         .collect()
 }
 
@@ -406,6 +469,90 @@ pub(crate) mod tests {
             .spawn_worker(&SpawnWorker { task_id: task, profile: "code".into(), workdir: Some("/etc".into()), posture: FAKE_POSTURE.into() })
             .await
             .is_err());
+    }
+
+    fn spawn_req() -> SpawnWorker {
+        SpawnWorker { task_id: "0123456789abcdef0123456789abcdef".into(), profile: "code".into(), workdir: None, posture: FAKE_POSTURE.into() }
+    }
+
+    /// ADR-049 §6 step 2: a control plane and a node of different instance
+    /// kinds refuse each other in both directions; two test instances work.
+    #[tokio::test]
+    async fn test_instance_control_and_live_node_refuse_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node_of(dir.path(), &signer, 2, false);
+        let addr = start(state).await;
+        let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac").with_instance(true);
+        // The live node refuses the test control plane's every request …
+        assert!(c.capabilities().await.is_err());
+        assert!(c.health().await.is_err());
+        let e = c.spawn_worker(&spawn_req()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("401"), "{e:#}");
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn live_control_and_test_node_refuse_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node_of(dir.path(), &signer, 2, true);
+        let addr = start(state).await;
+        // A live control plane (or an older build: neither sends the header).
+        let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        assert!(c.capabilities().await.is_err());
+        assert!(c.spawn_worker(&spawn_req()).await.is_err());
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_control_and_test_node_work_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node_of(dir.path(), &signer, 2, true);
+        let addr = start(state).await;
+        let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac").with_instance(true);
+        assert!(c.capabilities().await.unwrap().test_instance);
+        let s = c.spawn_worker(&spawn_req()).await.unwrap();
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        c.close(&s.session_id).await.unwrap();
+    }
+
+    /// The control side's own check of the node's report: a node of the
+    /// other kind, or one whose report lacks the field (an older build: a
+    /// live node), is refused by a test control plane; a live control plane
+    /// refuses a test node.
+    #[test]
+    fn the_report_must_state_the_same_instance_kind() {
+        let mut caps: Capabilities = serde_json::from_str(
+            r#"{"node":"homelab","os":"linux","arch":"x86_64","cpus":4,"ram_total_mb":1,"ram_available_mb":1,
+                "load_1m":0.0,"toolchains":[],"repos":[],"logins":[],"mac_apps":[],"max_sessions":1,
+                "active_sessions":0,"version":"0"}"#,
+        )
+        .unwrap();
+        assert!(!caps.test_instance, "missing field: not a test instance");
+        assert!(check_same_instance("homelab", true, &caps).is_err(), "test control, older node");
+        assert!(check_same_instance("homelab", false, &caps).is_ok(), "live with live");
+        caps.test_instance = true;
+        assert!(check_same_instance("homelab", true, &caps).is_ok(), "test with test");
+        assert!(check_same_instance("homelab", false, &caps).is_err(), "live control, test node");
+    }
+
+    #[test]
+    fn the_daemon_reads_the_callers_statement() {
+        use crate::node::server::check_instance;
+        use crate::node::sign::{Refusal, HEADER_INSTANCE};
+        let none = axum::http::HeaderMap::new();
+        let mut test = axum::http::HeaderMap::new();
+        test.insert(HEADER_INSTANCE, "test".parse().unwrap());
+        let mut other = axum::http::HeaderMap::new();
+        other.insert(HEADER_INSTANCE, "yes".parse().unwrap());
+        assert_eq!(check_instance(false, &none), Ok(()));
+        assert_eq!(check_instance(true, &test), Ok(()));
+        assert_eq!(check_instance(true, &none), Err(Refusal::InstanceMismatch), "missing header at a test node");
+        assert_eq!(check_instance(false, &test), Err(Refusal::InstanceMismatch));
+        assert_eq!(check_instance(true, &other), Err(Refusal::InstanceMismatch));
+        assert_eq!(check_instance(false, &other), Err(Refusal::InstanceMismatch));
     }
 
     #[tokio::test]

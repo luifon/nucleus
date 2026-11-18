@@ -20,6 +20,14 @@
 //! <hex sha256 of the body>
 //! ```
 //!
+//! A request from a test instance (`[instance] test`, ADR-049 §6 step 2)
+//! carries [`HEADER_INSTANCE`] = [`INSTANCE_TEST`], and its canonical string
+//! starts with `nucleus-node-v1-test` instead ([`canonical_for`]). A daemon
+//! accepts a request only when the caller's statement equals its own mode,
+//! so a test instance and a live instance never accept each other's
+//! requests; a daemon of an older build checks the `nucleus-node-v1` string
+//! and so refuses a test caller's signature.
+//!
 //! The daemon refuses a timestamp outside `[nodes] clock_skew_secs`, a
 //! timestamp from before the daemon started (no skew allowance backwards:
 //! the nonce cache starts empty, so a request signed before a restart could
@@ -38,14 +46,38 @@ pub const HEADER_CALLER: &str = "x-nucleus-caller";
 pub const HEADER_TIMESTAMP: &str = "x-nucleus-timestamp";
 pub const HEADER_NONCE: &str = "x-nucleus-nonce";
 pub const HEADER_SIGNATURE: &str = "x-nucleus-signature";
+/// The caller's statement that it is a test instance (ADR-049 §6 step 2).
+pub const HEADER_INSTANCE: &str = "x-nucleus-instance";
+/// The value of [`HEADER_INSTANCE`] a test instance sends. No other value is
+/// accepted; a live instance sends no header.
+pub const INSTANCE_TEST: &str = "test";
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// The string a request's signature covers.
+/// The string a live instance's request signature covers.
 pub fn canonical(target: &str, caller: &str, method: &str, path: &str, ts: i64, nonce: &str, body: &[u8]) -> String {
+    canonical_for(false, target, caller, method, path, ts, nonce, body)
+}
+
+/// The string a request's signature covers; `test`: the caller is a test
+/// instance.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_for(test: bool, target: &str, caller: &str, method: &str, path: &str, ts: i64, nonce: &str, body: &[u8]) -> String {
     let digest = Sha256::digest(body);
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("nucleus-node-v1\n{target}\n{caller}\n{}\n{path}\n{ts}\n{nonce}\n{hex}", method.to_ascii_uppercase())
+    let version = if test { "nucleus-node-v1-test" } else { "nucleus-node-v1" };
+    format!("{version}\n{target}\n{caller}\n{}\n{path}\n{ts}\n{nonce}\n{hex}", method.to_ascii_uppercase())
+}
+
+/// The caller's statement from its headers: `Some(true)` for a test
+/// instance, `Some(false)` for no header (a live instance, or an older
+/// build), `None` for any other value.
+pub fn caller_is_test(value: Option<&str>) -> Option<bool> {
+    match value {
+        None => Some(false),
+        Some(v) if v == INSTANCE_TEST => Some(true),
+        Some(_) => None,
+    }
 }
 
 /// A caller's signing key.
@@ -153,11 +185,15 @@ pub enum Refusal {
     BadSignature,
     Stale,
     Replayed,
+    /// The caller is a test instance and this daemon is not, or the other
+    /// way round (ADR-049 §6 step 2).
+    InstanceMismatch,
 }
 
 /// Check one request's signature fields. Pure apart from the nonce cache.
 #[allow(clippy::too_many_arguments)]
 pub fn check(
+    test_instance: bool,
     public_key_b64: &str,
     target: &str,
     caller: &str,
@@ -181,7 +217,7 @@ pub fn check(
     if (now - ts).abs() > skew || ts < not_before {
         return Err(Refusal::Stale);
     }
-    if !verify(public_key_b64, &canonical(target, caller, method, path, ts, nonce, body), signature) {
+    if !verify(public_key_b64, &canonical_for(test_instance, target, caller, method, path, ts, nonce, body), signature) {
         return Err(Refusal::BadSignature);
     }
     if !nonces.check_and_insert(caller, nonce, ts, now) {
@@ -204,7 +240,7 @@ mod tests {
         let sig = s.sign(&c);
         let mut n = NonceCache::new(60);
         let go = |n: &mut NonceCache, target: &str, sig: &str, ts: i64, now: i64, body: &[u8], nonce: &str| {
-            check(&pk, target, "mac", "POST", "/v1/sessions", ts, nonce, body, sig, now, 0, 60, n)
+            check(false, &pk, target, "mac", "POST", "/v1/sessions", ts, nonce, body, sig, now, 0, 60, n)
         };
         let nonce = "00112233445566778899aabbccddeeff";
         assert_eq!(go(&mut n, "homelab", &sig, 1000, 1010, body, nonce), Ok(()));
@@ -220,19 +256,19 @@ mod tests {
         assert_eq!(go(&mut n, "homelab", &sig, 1000, 1010, body, "short"), Err(Refusal::MissingHeader(HEADER_NONCE)));
         // A request signed before the daemon started (beyond the skew) is refused.
         assert_eq!(
-            check(&pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1000, 2000, 60, &mut n),
+            check(false, &pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1000, 2000, 60, &mut n),
             Err(Refusal::Stale)
         );
         // Review L1: a request captured at T and replayed after a restart at
         // T+5 (inside the skew, with an empty nonce cache) is refused too.
         let mut fresh = NonceCache::new(60);
         assert_eq!(
-            check(&pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1006, 1005, 60, &mut fresh),
+            check(false, &pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1006, 1005, 60, &mut fresh),
             Err(Refusal::Stale)
         );
         // Signed at the restart second itself: accepted.
         assert_eq!(
-            check(&pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1001, 1000, 60, &mut fresh),
+            check(false, &pk, "homelab", "mac", "POST", "/v1/sessions", 1000, nonce, body, &sig, 1001, 1000, 60, &mut fresh),
             Ok(())
         );
     }

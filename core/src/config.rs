@@ -2273,6 +2273,12 @@ pub struct NodesConfig {
     /// The nodes this machine places tasks on (the control plane's list).
     #[serde(default)]
     pub peers: Vec<NodePeer>,
+    /// This instance is a test instance (`[instance] test`, ADR-049 §6
+    /// step 2), copied here by [`Settings::load`]. A test instance works
+    /// only with test peers, and a live instance only with live peers, in
+    /// both directions (`crate::node`).
+    #[serde(skip)]
+    pub test_instance: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -2810,7 +2816,7 @@ impl Settings {
             agents: toml.agents,
             needs_you: toml.needs_you,
             ports: toml.ports,
-            nodes: toml.nodes,
+            nodes: crate::config::NodesConfig { test_instance: toml.instance.test, ..toml.nodes },
             vault_sync: toml.vault_sync,
             instance: toml.instance,
         })

@@ -139,6 +139,12 @@ pub enum State {
     Off,
     /// Written to a local file instead (WhatsApp in a test instance).
     File,
+    /// Allowed in a test instance: the backup repository is a local folder
+    /// inside the workspace root.
+    Scratch,
+    /// Allowed in a test instance: nodes work only with other test
+    /// instances (`crate::node::sign`, `crate::node::client`).
+    TestPeersOnly,
     On,
 }
 
@@ -147,6 +153,8 @@ impl State {
         match self {
             State::Off => "off",
             State::File => "file",
+            State::Scratch => "scratch",
+            State::TestPeersOnly => "test peers only",
             State::On => "ON",
         }
     }
@@ -190,7 +198,7 @@ impl Report {
         s.push_str("\nOutward actions:\n");
         let w = self.actions.iter().map(|a| a.name.len()).max().unwrap_or(0);
         for a in &self.actions {
-            s.push_str(&format!("  {:<w$}  {:<4}  {}\n", a.name, a.state.label(), a.detail, w = w));
+            s.push_str(&format!("  {:<w$}  {:<15}  {}\n", a.name, a.state.label(), a.detail, w = w));
         }
         s.push_str("\nPaths:\n");
         let w = self.paths.iter().map(|p| p.name.len()).max().unwrap_or(0);
@@ -232,7 +240,8 @@ pub struct Inputs {
     pub engineer_draft_prs: std::result::Result<usize, String>,
     pub nodes_enabled: bool,
     pub vault_sync_enabled: bool,
-    pub backup_repository: bool,
+    /// `NUCLEUS_BACKUP_REPOSITORY`.
+    pub backup_repository: Option<String>,
     pub backup_hdd_uuid: bool,
     /// The off-site copy's root-owned configuration exists on this machine.
     pub offsite_config_present: bool,
@@ -258,7 +267,7 @@ impl Default for Inputs {
             engineer_draft_prs: Ok(0),
             nodes_enabled: false,
             vault_sync_enabled: false,
-            backup_repository: false,
+            backup_repository: None,
             backup_hdd_uuid: false,
             offsite_config_present: false,
             dns_token: false,
@@ -322,23 +331,38 @@ pub fn report(i: &Inputs) -> Report {
     actions.push(Action { name: "Engineer pull requests", state: eng_state, detail: eng_detail });
     actions.push(Action {
         name: "Nodes",
-        state: on_off(i.nodes_enabled),
-        detail: format!("[nodes] enabled = {}", i.nodes_enabled),
+        state: match (i.test, i.nodes_enabled) {
+            (_, false) => State::Off,
+            (true, true) => State::TestPeersOnly,
+            (false, true) => State::On,
+        },
+        detail: if i.test && i.nodes_enabled {
+            "[nodes] enabled = true; requests go to and are accepted from test instances only".into()
+        } else {
+            format!("[nodes] enabled = {}", i.nodes_enabled)
+        },
     });
     actions.push(Action {
         name: "Vault sync",
         state: on_off(i.vault_sync_enabled),
         detail: format!("[vault_sync] enabled = {}", i.vault_sync_enabled),
     });
-    let backup_on = i.backup_repository || i.backup_hdd_uuid;
+    let backup_state = match i.backup_repository.as_deref() {
+        // The job needs the repository; the HDD UUID alone runs nothing.
+        None => State::Off,
+        Some(r) if i.test && scratch_repository(&i.workspace_root, r) => State::Scratch,
+        Some(_) => State::On,
+    };
     actions.push(Action {
         name: "Backup",
-        state: on_off(backup_on),
-        detail: format!(
-            "NUCLEUS_BACKUP_REPOSITORY {}, NUCLEUS_BACKUP_HDD_UUID {}",
-            set(i.backup_repository),
-            set(i.backup_hdd_uuid)
-        ),
+        state: backup_state,
+        detail: match (i.test, i.backup_repository.as_deref()) {
+            (_, None) => format!("NUCLEUS_BACKUP_REPOSITORY unset, NUCLEUS_BACKUP_HDD_UUID {}", set(i.backup_hdd_uuid)),
+            (true, Some(r)) => format!(
+                "NUCLEUS_BACKUP_REPOSITORY = {r}; a test instance allows only a local folder inside the workspace root"
+            ),
+            (false, Some(_)) => "NUCLEUS_BACKUP_REPOSITORY set".into(),
+        },
     });
     actions.push(Action {
         name: "Off-site copy",
@@ -381,6 +405,14 @@ pub fn report(i: &Inputs) -> Report {
         detail: format!("[obsidian] vault_path = {}; must be inside the workspace root", i.vault_dir.display()),
     });
     Report { test: i.test, actions, paths }
+}
+
+/// A backup repository a test instance may use: an absolute local path (no
+/// `sftp:` or other remote form, no `..`) strictly inside the workspace
+/// root.
+pub fn scratch_repository(workspace_root: &Path, repository: &str) -> bool {
+    let r = repository.trim();
+    r.starts_with('/') && !r.split('/').any(|c| c == "..") && inside(workspace_root, Path::new(r))
 }
 
 fn set(b: bool) -> &'static str {
@@ -469,7 +501,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         engineer_draft_prs: engineer_draft_prs(&root, settings),
         nodes_enabled: settings.nodes.enabled,
         vault_sync_enabled: settings.vault_sync.enabled,
-        backup_repository: settings.backup.repository.is_some(),
+        backup_repository: settings.backup.repository.clone(),
         backup_hdd_uuid: settings.backup.hdd_uuid.is_some(),
         offsite_config_present: Path::new(crate::backup_offsite::DEFAULT_CONFIG).exists(),
         dns_token: env_set("CF_API_TOKEN") || env_file_value(&root.join(".env"), "CF_API_TOKEN").is_some(),
@@ -525,6 +557,11 @@ pub fn is_entry_point(command: &str, args: &[OsString]) -> bool {
     }
 }
 
+/// `node serve`: started in its configuration folder, not in the workspace.
+pub fn runs_from_its_own_folder(command: &str, args: &[OsString]) -> bool {
+    command == "node" && positionals(args).0.as_deref() == Some("serve")
+}
+
 /// Entry points a test instance never runs, whatever the check says: the
 /// mail sweep works only through the connector tools, and the off-site copy
 /// reads a root-owned configuration that no instance setting changes.
@@ -550,10 +587,18 @@ pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
     if let Some(why) = refused_in_test(command, args) {
         bail!("`nucleus {command}` does not run in a test instance ([instance] test = true): {why}");
     }
-    let report = match check() {
-        Ok(r) => r,
+    let settings = match crate::config::Settings::load() {
+        Ok(s) => s,
         Err(e) => bail!("`nucleus {command}` does not start: this is a test instance and its settings cannot be checked: {e:#}"),
     };
+    let mut inputs = inputs_from(&settings);
+    if runs_from_its_own_folder(command, args) {
+        // The node daemon runs from its root-owned configuration folder,
+        // whose `.env` names the workspace (ADR-047): the working-folder
+        // rule does not apply to it.
+        inputs.current_dir = Some(inputs.workspace_root.clone());
+    }
+    let report = report(&inputs);
     if !report.test {
         // A folder of this process is marked, but the settings this process
         // loads are not: a mix of two workspaces.
@@ -607,10 +652,9 @@ mod tests {
             ("Work pipeline (GitHub)", Box::new(|i| i.work_repos = 1)),
             ("Engineer pull requests", Box::new(|i| i.engineer_draft_prs = Ok(1))),
             ("Engineer pull requests", Box::new(|i| i.engineer_draft_prs = Err("broken".into()))),
-            ("Nodes", Box::new(|i| i.nodes_enabled = true)),
             ("Vault sync", Box::new(|i| i.vault_sync_enabled = true)),
-            ("Backup", Box::new(|i| i.backup_repository = true)),
-            ("Backup", Box::new(|i| i.backup_hdd_uuid = true)),
+            ("Backup", Box::new(|i| i.backup_repository = Some("sftp:backup-host:/srv/backups/r".into()))),
+            ("Backup", Box::new(|i| i.backup_repository = Some("/elsewhere/restic".into()))),
             ("DNS update script", Box::new(|i| i.dns_token = true)),
         ];
         for (name, set_on) in cases {
@@ -623,6 +667,49 @@ mod tests {
             i.test = false;
             assert!(report(&i).passes(), "{name}: not a test instance");
         }
+    }
+
+    #[test]
+    fn instance_backup_scratch_repository_inside_the_root_is_allowed() {
+        let d = root();
+        let other = root();
+        let mut i = passing(d.path());
+        let state = |i: &Inputs| report(i).actions.iter().find(|a| a.name == "Backup").unwrap().state;
+        i.backup_repository = Some(d.path().join("scratch/restic").to_string_lossy().into_owned());
+        assert_eq!(state(&i), State::Scratch);
+        assert!(report(&i).passes());
+        // Remote, outside the root, leaving the root with `..`, relative.
+        for r in [
+            "sftp:backup-host:/srv/backups/r".to_string(),
+            other.path().join("restic").to_string_lossy().into_owned(),
+            d.path().join("scratch/../../restic").to_string_lossy().into_owned(),
+            "scratch/restic".to_string(),
+            d.path().to_string_lossy().into_owned(),
+        ] {
+            i.backup_repository = Some(r.clone());
+            assert_eq!(state(&i), State::On, "{r}");
+            assert!(!report(&i).passes(), "{r}");
+        }
+        // The HDD UUID alone runs nothing.
+        i.backup_repository = None;
+        i.backup_hdd_uuid = true;
+        assert_eq!(state(&i), State::Off);
+        // Outside a test instance any repository is ON (and only printed).
+        i.test = false;
+        i.backup_repository = Some(d.path().join("scratch/restic").to_string_lossy().into_owned());
+        assert_eq!(state(&i), State::On);
+    }
+
+    #[test]
+    fn instance_nodes_are_test_peers_only_in_a_test_instance() {
+        let d = root();
+        let mut i = passing(d.path());
+        i.nodes_enabled = true;
+        let r = report(&i);
+        assert_eq!(r.actions.iter().find(|a| a.name == "Nodes").unwrap().state, State::TestPeersOnly);
+        assert!(r.passes(), "{}", r.render());
+        i.test = false;
+        assert_eq!(report(&i).actions.iter().find(|a| a.name == "Nodes").unwrap().state, State::On);
     }
 
     #[test]
@@ -744,5 +831,7 @@ mod tests {
         assert!(refused_in_test("gmail-metabolism", &a(&[])).is_some());
         assert!(refused_in_test("backup", &a(&["offsite", "run"])).is_some());
         assert!(refused_in_test("backup", &a(&["run"])).is_none());
+        assert!(runs_from_its_own_folder("node", &a(&["serve"])));
+        assert!(!runs_from_its_own_folder("dashboard", &a(&[])));
     }
 }

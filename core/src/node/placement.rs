@@ -236,6 +236,7 @@ mod tests {
             version: "0".into(),
             control_plane: false,
             vault: false,
+            test_instance: false,
         }
     }
 

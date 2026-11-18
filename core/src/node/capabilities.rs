@@ -37,6 +37,11 @@ pub struct Capabilities {
     /// for its own report until the §5 sync gate exists.
     #[serde(default)]
     pub vault: bool,
+    /// This machine's instance is a test instance (ADR-049 §6 step 2). A
+    /// control plane places only on nodes of its own kind; a report without
+    /// the field (an older build) is a live instance's.
+    #[serde(default)]
+    pub test_instance: bool,
 }
 
 impl Capabilities {
@@ -176,6 +181,7 @@ pub fn detect(cfg: &NodesConfig, active: u32) -> Capabilities {
         version: env!("CARGO_PKG_VERSION").to_string(),
         control_plane: false,
         vault: false,
+        test_instance: cfg.test_instance,
     }
 }
 

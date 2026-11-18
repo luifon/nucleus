@@ -127,6 +127,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 caller: cfg.name.clone(),
                 peers: cfg.peers.iter().map(|p| p.name.clone()).collect(),
                 ledger: Arc::new(signer::SqliteLedger { path: crate::config::expand_home(db) }),
+                test_instance: cfg.test_instance,
             });
             let path = crate::config::expand_home(socket);
             let listener = signer::bind(&path)?;

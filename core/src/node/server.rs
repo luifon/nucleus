@@ -802,7 +802,23 @@ pub async fn pre_authenticate<'a>(
     if !who.matches(&entry.expected()) {
         return Err(Refusal::WrongPeer);
     }
+    check_instance(state.cfg.test_instance, headers)?;
     Ok(entry)
+}
+
+/// ADR-049 §6 step 2: the caller's statement ([`sign::HEADER_INSTANCE`];
+/// none from a live instance or an older build) must equal this daemon's
+/// mode. A test daemon refuses a live control plane and a live daemon a
+/// test one, on every route.
+pub fn check_instance(own_test: bool, headers: &HeaderMap) -> std::result::Result<(), Refusal> {
+    let value = match headers.get(sign::HEADER_INSTANCE) {
+        None => None,
+        Some(v) => Some(v.to_str().map_err(|_| Refusal::InstanceMismatch)?),
+    };
+    match sign::caller_is_test(value) {
+        Some(t) if t == own_test => Ok(()),
+        _ => Err(Refusal::InstanceMismatch),
+    }
 }
 
 async fn whois_cached(state: &NodeState, peer: SocketAddr) -> Result<Option<super::identity::PeerIdentity>> {
@@ -848,6 +864,7 @@ fn check_signature(
     let now = chrono::Utc::now().timestamp();
     let mut nonces = state.nonces.lock().unwrap();
     sign::check(
+        state.cfg.test_instance,
         &entry.public_key,
         &state.cfg.name,
         &entry.name,
@@ -1635,7 +1652,13 @@ pub(crate) mod tests {
     /// A node named `homelab` that accepts the caller `mac` from
     /// 127.0.0.1 (as the fake tailnet identity `mac.example-tailnet.ts.net`).
     pub fn test_node(dir: &Path, signer: &Signer, max_sessions: u32) -> (Arc<NodeState>, Arc<FakeHost>) {
+        test_node_of(dir, signer, max_sessions, false)
+    }
+
+    /// [`test_node`] of a test instance (`test_instance`) or a live one.
+    pub fn test_node_of(dir: &Path, signer: &Signer, max_sessions: u32, test_instance: bool) -> (Arc<NodeState>, Arc<FakeHost>) {
         let mut cfg = NodesConfig::default();
+        cfg.test_instance = test_instance;
         cfg.enabled = true;
         cfg.name = "homelab".into();
         cfg.max_sessions = max_sessions;

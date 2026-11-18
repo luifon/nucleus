@@ -1785,6 +1785,14 @@ async fn place_with(
     let reports = futures::future::join_all(clients.iter().map(|c| c.capabilities())).await;
     for (c, r) in clients.iter().zip(reports) {
         match r {
+            // ADR-049 §6 step 2: only a node of this instance's kind (test or
+            // live) is a candidate.
+            Ok(caps) if crate::node::client::check_same_instance(c.node(), cfg.test_instance, &caps).is_err() => {
+                let e = crate::node::client::check_same_instance(c.node(), cfg.test_instance, &caps).unwrap_err();
+                tracing::warn!(node = c.node(), err = %format!("{e:#}"), "tasks: node of the other instance kind is not used");
+                add_event(pool, &task.id, "placement", &format!("{e:#}")).await?;
+                unreachable.push(c.node().to_string());
+            }
             Ok(caps) => candidates.push(caps),
             Err(e) => {
                 tracing::warn!(node = c.node(), err = %format!("{e:#}"), "tasks: node did not answer");

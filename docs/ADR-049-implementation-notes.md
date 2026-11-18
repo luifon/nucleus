@@ -43,7 +43,29 @@ session its working folder and its Nucleus state folder.
 | The WhatsApp bot runs `nucleus instance check` at start and exits (78) when it fails or the binary is not built. | `messaging/whatsapp/src/instance.ts` `requireInstanceCheck`, called in `index.ts` `main` |
 | The Tier-2 memory folder: refused when `NUCLEUS_TIER2_DIR` is unset, or is not strictly inside `NUCLEUS_WORKSPACE_ROOT` (after links are resolved as far as the path exists, and after `..`). | `core/src/instance.rs` `report` (path rule "Tier-2 memory"), `inside` |
 | The vault: refused when `[obsidian] vault_path` is not strictly inside `NUCLEUS_WORKSPACE_ROOT`. | `core/src/instance.rs` `report` (path rule "Vault"), `inside` |
-| The workspace root: refused when `NUCLEUS_WORKSPACE_ROOT` is not the folder the command runs in, so a test instance cannot read the settings of one folder and the databases of another. The node daemon runs from its own settings folder, so this rule also refuses it in a test instance, where nodes are off anyway. | `core/src/instance.rs` `report` (path rule "Workspace root") |
+| The workspace root: refused when `NUCLEUS_WORKSPACE_ROOT` is not the folder the command runs in, so a test instance cannot read the settings of one folder and the databases of another. `node serve` is exempt: it runs from its root-owned configuration folder, whose `.env` names the workspace (ADR-047). | `core/src/instance.rs` `report` (path rule "Workspace root"), `start_gate`, `runs_from_its_own_folder` |
+| Backup: in a test instance a repository is allowed ("scratch") only when it is an absolute local path, without `..`, strictly inside `NUCLEUS_WORKSPACE_ROOT`. An `sftp:` repository, a path outside the root and a relative path are ON. The off-site copy stays refused. | `core/src/instance.rs` `report` (row "Backup"), `scratch_repository` |
+| Nodes: a test instance may have `[nodes] enabled` ("test peers only"). A test instance and a live instance never work together, in either direction: see the next section. | `core/src/instance.rs` `report` (row "Nodes") |
+
+### Nodes in a test instance
+
+`[instance] test` is copied into `NodesConfig::test_instance` by
+`Settings::load` (`core/src/config.rs`), so every node component reads the
+same value.
+
+| Rule | File and function |
+|---|---|
+| The daemon states its kind in its capability report (`test_instance`, default false, so a report from an older build counts as a live instance). | `core/src/node/capabilities.rs` `Capabilities::test_instance`, `detect` |
+| Every request states the caller's kind: a test instance sends `x-nucleus-instance: test`, and its signature covers the string `nucleus-node-v1-test` instead of `nucleus-node-v1`. | `core/src/node/sign.rs` `canonical_for`, `HEADER_INSTANCE`; `core/src/node/client.rs` `NodeClient::call` |
+| The daemon refuses every request (all routes, before the body is read) whose statement differs from its own kind, and checks the signature over its own kind's string. A daemon of an older build checks `nucleus-node-v1` and so refuses a test caller's signature; a request without the header (a live instance or an older build) is refused by a test daemon. | `core/src/node/server.rs` `pre_authenticate` → `check_instance`, `check_signature` |
+| The signer broker signs only requests whose statement equals its own instance's kind. | `core/src/node/signer.rs` `BrokerPolicy::handle` |
+| Placement uses only nodes whose report states the control plane's kind; another node is recorded as not usable. | `core/src/tasks.rs` `place_with` (calls `client::check_same_instance`) |
+| Before the first request that is not a capability or health read, the client reads the node's report and refuses a node of the other kind (or a report without the field, from a test instance). Every session request of a task (start, type, ask, transcript, approvals, close) goes through it. | `core/src/node/client.rs` `require_same_instance`, `check_same_instance` |
+| `nucleus node signer` and `nucleus node serve` take the kind from the settings they load. | `core/src/cmd/node.rs` `run` |
+
+The capability and health reads themselves are sent before the client knows
+the node's kind. They carry the caller's statement, so a daemon of the other
+kind refuses them; they change nothing on the node.
 
 The deny rule is `mcp__claude_ai_*`. Claude Code names the tools of the
 connectors it fetches itself `mcp__claude_ai_<server>__<tool>` ("Configure
@@ -68,9 +90,9 @@ login, including a connector added later; a server-level name such as
 | ntfy | `NUCLEUS_NTFY_URL`, `_TOPIC`, `_TOKEN` all set | must not be |
 | Work pipeline (GitHub) | `[work] enabled = true` or any `[[work.repos]]` | must be neither |
 | Engineer pull requests | an engineer with `output = "draft-pr"`, or the agent registry cannot be read | must be none |
-| Nodes | `[nodes] enabled = true` | must be false |
+| Nodes | `[nodes] enabled = true` | `test peers only` (allowed) |
 | Vault sync | `[vault_sync] enabled = true` | must be false |
-| Backup | `NUCLEUS_BACKUP_REPOSITORY` or `NUCLEUS_BACKUP_HDD_UUID` set | must be unset |
+| Backup | `NUCLEUS_BACKUP_REPOSITORY` set (the HDD UUID alone runs nothing) | `scratch` (allowed) for a local path inside the workspace root; ON for any other repository |
 | Off-site copy | its root-owned configuration exists on this machine | `off` (`backup offsite run` refused) |
 | DNS update script | `CF_API_TOKEN` set in the environment or the workspace `.env` | must be unset |
 
@@ -113,11 +135,19 @@ login, including a connector added later; a server-level name such as
   number) and to group JIDs are written to the file.
 - **Media files.** The line records the staged file's path; the drain
   deletes the staged file after it marks the row sent, as after a real send.
+- **The node's kind is read once per client.** A node that changes its kind
+  after the client read its report is still refused, by the node itself
+  (the statement check on every request); an older build cannot change its
+  kind.
+- **Vault sync to peers.** Syncthing is not the node daemon; `[vault_sync]
+  enabled` stays refused in a test instance.
 
-### §6 step 2 checks that conflict with the switch
+### §6 step 2 checks that use nodes and backups
 
-ADR-049 §6 step 2 lists "the node daemon gives a task to the Mac and gets the
-result" and "a backup and a restore into a scratch folder work". The check
-refuses `[nodes] enabled` and any backup repository in a test instance. Those
-two checks need the switch changed (a scratch backup target allowed, nodes
-allowed) before they can run on the test instance.
+"A backup and a restore into a scratch folder work" needs
+`NUCLEUS_BACKUP_REPOSITORY` set to a local folder inside the test
+instance's workspace root (and `NUCLEUS_BACKUP_HDD_UUID` of the disk that
+holds it, as the job requires). "The node daemon gives a task to the Mac and
+gets the result" needs a node daemon on the Mac that is itself a test
+instance (its own configuration folder and workspace with `[instance] test =
+true`); the Mac's live node daemon refuses the test control plane.
