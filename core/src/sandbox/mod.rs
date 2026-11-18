@@ -493,7 +493,11 @@ impl Sandbox {
             if e.is_empty() || e == "." || e == ".." || e.contains(['/', '\\', '*', '?', '[']) {
                 bail!("[sandbox] agentic_workspace_write: {e:?} must be the name of one entry of the workspace root, without a path or wildcard");
             }
-            if AGENTIC_DENIED_ROOT_NAMES.contains(&e.as_str()) || e == "memory" || e == crate::skills::PRIVATE_DIR {
+            if AGENTIC_DENIED_ROOT_NAMES.contains(&e.as_str())
+                || e == "memory"
+                || e == crate::skills::PRIVATE_DIR
+                || e == crate::instance::CLAUDE_CONFIG_DIR_NAME
+            {
                 bail!("[sandbox] agentic_workspace_write: {e:?} is a name tools load or run, or Nucleus state; it stays denied to agentic sessions");
             }
         }
@@ -502,7 +506,11 @@ impl Sandbox {
         let ws = &paths.workspace_root;
         for e in c.extra_write.for_profile(WriteProfile::Agentic) {
             let p = expand_entry(e, &paths.home);
-            if let Some(n) = AGENTIC_DENIED_ROOT_NAMES.iter().find(|n| p.starts_with(ws.join(n))) {
+            if let Some(n) = AGENTIC_DENIED_ROOT_NAMES
+                .iter()
+                .chain(std::iter::once(&crate::instance::CLAUDE_CONFIG_DIR_NAME))
+                .find(|n| p.starts_with(ws.join(n)))
+            {
                 bail!("[sandbox] extra_write.agentic: {e:?} is inside {n:?}, which stays denied to agentic sessions");
             }
             if p == *ws {
@@ -637,6 +645,12 @@ impl Sandbox {
             return vec![ws.clone()];
         }
         out.extend(AGENTIC_DENIED_ROOT_NAMES.iter().map(|n| ws.join(n)));
+        // ADR-049 package 2 fix round, P2-09: a test instance's own Claude
+        // folder (CLAUDE_CONFIG_DIR of its sessions), whether or not it
+        // exists yet: settings, hooks, login and trust state.
+        if crate::instance::marked_test(ws) {
+            out.push(ws.join(crate::instance::CLAUDE_CONFIG_DIR_NAME));
+        }
         if private.is_dir() && deny_except(&private, &|n| AGENTIC_PRIVATE_WRITE.iter().any(|k| std::ffi::OsStr::new(k) == n), &allowed, &mut out).is_err() {
             out.push(private.clone());
         }
@@ -689,6 +703,15 @@ impl Sandbox {
         // ADR-040's own list for the effective settings: the TOTP secret and
         // its sidecars wherever `totp_secret_file` points.
         deny.extend(paths.protected.iter().cloned());
+        // ADR-049 package 2 fix round, P2-09: a test instance's own Claude
+        // folder holds its sessions' settings, hooks, login and trust state;
+        // no profile may change them (named whether or not they exist).
+        if crate::instance::marked_test(ws) {
+            let c = ws.join(crate::instance::CLAUDE_CONFIG_DIR_NAME);
+            for n in ["settings.json", "settings.local.json", "hooks", ".credentials.json", ".claude.json", "sandbox-interactive.json", "delete-guard.toml"] {
+                deny.push(c.join(n));
+            }
+        }
         // The hooks and configuration of every git repository a profile can
         // write into: the operator's git commands run them unsandboxed.
         let mut repos = vec![ws.clone(), crate::skills::private_dir(ws)];

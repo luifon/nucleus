@@ -21,11 +21,50 @@ enum Cmd {
     /// Print every outward action with its state; exit 1 in a test instance
     /// when one is ON or a path rule is refused.
     Check,
+    /// Print the machine-wide names of this workspace's instance as
+    /// `KEY=value` lines (for the install scripts; ADR-049 package 2). A
+    /// test instance whose prefix is missing or invalid, or whose names
+    /// already exist on the machine without its install marker, is refused
+    /// (exit 2).
+    Names {
+        /// The workspace (default NUCLEUS_WORKSPACE_ROOT, else the current folder).
+        #[arg(long)]
+        workspace_root: Option<std::path::PathBuf>,
+        /// linux or macos (default: this system).
+        #[arg(long)]
+        os: Option<String>,
+        /// Read the machine under this folder instead of / (tests).
+        #[arg(long, default_value = "/")]
+        sysroot: std::path::PathBuf,
+        /// The home folder whose user units and agents are checked (default $HOME).
+        #[arg(long)]
+        home: Option<std::path::PathBuf>,
+    },
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     match cli.cmd {
+        Cmd::Names { workspace_root, os, sysroot, home } => {
+            let root = workspace_root
+                .or_else(|| std::env::var_os("NUCLEUS_WORKSPACE_ROOT").map(Into::into))
+                .unwrap_or(std::env::current_dir()?);
+            let os = match os.as_deref() {
+                None => crate::instance_names::Os::this(),
+                Some(s) => crate::instance_names::Os::parse(s).ok_or_else(|| anyhow::anyhow!("--os must be linux or macos"))?,
+            };
+            let home = home.or_else(|| std::env::var_os("HOME").map(Into::into)).unwrap_or_default();
+            match names_lines(&root, os, &sysroot, &home) {
+                Ok(lines) => {
+                    print!("{lines}");
+                    Ok(())
+                }
+                Err(why) => {
+                    eprintln!("nucleus instance names: {why}");
+                    std::process::exit(2);
+                }
+            }
+        }
         Cmd::Check => {
             let report = crate::instance::check()?;
             print!("{}", report.render());
@@ -35,4 +74,34 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The `instance names` answer for `root`: the live names, or a test
+/// instance's names after the prefix rule and the machine check.
+pub fn names_lines(
+    root: &std::path::Path,
+    os: crate::instance_names::Os,
+    sysroot: &std::path::Path,
+    home: &std::path::Path,
+) -> std::result::Result<String, String> {
+    use crate::instance_names as n;
+    let test = crate::instance::marked_test(root);
+    let prefix = crate::instance::instance_prefix(root).filter(|p| p != n::DEFAULT_PREFIX);
+    if test {
+        if let Some(why) = n::test_prefix_problem(prefix.as_deref()) {
+            return Err(format!("{} is a test instance: {why}", root.display()));
+        }
+        let names = n::names_for(prefix.as_deref(), os);
+        let found = n::machine_collisions(&names, &n::RealMachine { root: sysroot.to_path_buf() }, home);
+        if !found.is_empty() {
+            return Err(format!("these names exist and are not this instance's: {}", found.join("; ")));
+        }
+        return Ok(names.shell_lines("test"));
+    }
+    if let Some(p) = prefix.as_deref() {
+        if let Some(why) = n::pattern_problem(p) {
+            return Err(why);
+        }
+    }
+    Ok(n::names_for(prefix.as_deref(), os).shell_lines("live"))
 }

@@ -71,12 +71,13 @@ interactive="$HOME/.config/nucleus/sandbox/interactive.json"
 workspace=""
 binary=""
 uninstall=0
+settings_set=""
 
 die() { echo "install-sandbox-settings: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; shift 2 ;;
+    --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; settings_set=1; shift 2 ;;
     --workspace) [ $# -ge 2 ] || die "--workspace needs a folder"; workspace="$2"; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
@@ -97,6 +98,18 @@ if [ -z "$workspace" ]; then
   fi
 fi
 case "$workspace" in /*) ;; *) die "--workspace must be an absolute path: $workspace" ;; esac
+# ADR-049 package 2 fix round, P2-04: a test instance's settings go only
+# into its own Claude folder; the interactive settings of the OS user's
+# shell wrapper are not written for it.
+# shellcheck source=tools/deploy/instance-names.sh
+. "$repo/tools/deploy/instance-names.sh"
+instance_claude_home "$workspace" "$repo" || die "the workspace's instance is refused (see above); nothing changed"
+if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
+  [ -n "$settings_set" ] || settings="$INSTANCE_CLAUDE_HOME/settings.json"
+  interactive="$INSTANCE_CLAUDE_HOME/sandbox-interactive.json"
+  mkdir -p "$INSTANCE_CLAUDE_HOME"
+  path_inside "$settings" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the sandbox settings only into $INSTANCE_CLAUDE_HOME; $settings is outside it (or a symbolic link); nothing changed"
+fi
 [ -n "$binary" ] || binary="$workspace/target/release/nucleus"
 [ -x "$binary" ] || die "$binary is missing or not executable; build nucleus first"
 

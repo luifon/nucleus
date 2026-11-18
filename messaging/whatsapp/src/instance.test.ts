@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { OutboundDrain } from "./outbound_drain.js";
 import { buildRules } from "./secret_filter.js";
-import { buildClaudeArgs, sessionConfigEnv, transcriptPathFor } from "./claude_session.js";
+import { buildClaudeArgs, launchEnv, sessionConfigEnv, transcriptPathFor } from "./claude_session.js";
 import { loadConfig } from "./config.js";
 import { botTransport, fileSender, outboundFilePath, type FileLine } from "./file_transport.js";
 import {
@@ -306,4 +306,18 @@ test("package 2, change 5: a test instance's session gets its own CLAUDE_CONFIG_
   marked(live, false);
   assert.deepEqual(sessionConfigEnv(live), {});
   assert.ok(transcriptPathFor(live, "sid").startsWith(path.join(os.homedir(), ".claude", "projects") + path.sep));
+});
+
+test("package 2 fix round, P2-10: the launch environment carries the config folder in a test instance only", () => {
+  const root = tmp("nucleus-instance-");
+  marked(root, true);
+  const env = launchEnv({ workspaceRoot: root, tmuxSession: "t", env: { CLAUDE_CONFIG_DIR: "/elsewhere" }, agentLabel: "whatsapp" });
+  assert.equal(env.CLAUDE_CONFIG_DIR, path.join(root, "claude-config"));
+  const live = tmp("nucleus-instance-");
+  marked(live, false);
+  assert.deepEqual(launchEnv({ workspaceRoot: live, tmuxSession: "t", env: { CLAUDE_CONFIG_DIR: "/home/u/.claude-work" }, agentLabel: "whatsapp" }), {
+    CLAUDE_CONFIG_DIR: "/home/u/.claude-work",
+    NUCLEUS_AGENT: "whatsapp",
+    NUCLEUS_SESSION: "agent",
+  });
 });

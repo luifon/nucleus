@@ -260,10 +260,19 @@ fn exit_code(code: Option<i32>) -> Result<()> {
 
 fn expand_context(settings: &Settings, ws: &Path) -> Result<ExpandContext> {
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
+    // ADR-049 package 2 fix round, P2-05: a test instance's Claude entries
+    // (`{claude_project}`, `~/.claude/...`) are its own folder's, never the
+    // OS user's; the live instance's are `~/.claude` as before.
+    let claude_home = if settings.instance.test {
+        ws.join(nucleus_core::instance::CLAUDE_CONFIG_DIR_NAME)
+    } else {
+        home.join(".claude")
+    };
     Ok(ExpandContext {
-        claude_project: home
-            .join(".claude/projects")
+        claude_project: claude_home
+            .join("projects")
             .join(nucleus_core::claude_session::project_dir_name(ws)),
+        claude_home,
         home,
         workspace: ws.to_path_buf(),
         vault: settings.obsidian.vault_dir(),
@@ -1042,6 +1051,7 @@ mod tests {
             vault: tmp.join("home/Documents/Vault"),
             claude_project: tmp.join("home/.claude/projects/-ws"),
             launchd_prefix: "dev.nucleus".into(),
+            claude_home: tmp.join("home/.claude"),
         }
     }
 

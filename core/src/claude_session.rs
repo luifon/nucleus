@@ -471,27 +471,7 @@ impl Session {
         model_override: Option<&str>,
     ) -> Result<Option<String>> {
         let claude_args = build_claude_args(session_id, resuming, opts, model_override);
-        // Every session knows which registry agent it runs as; the operator
-        // CLIs attribute its sends and scope its task access by it
-        // (crate::agent_msg::ENV_AGENT, crate::caller).
-        let mut env = opts.env.clone();
-        if let Some(agent) = &opts.agent_label {
-            if !env.iter().any(|(k, _)| k == crate::agent_msg::ENV_AGENT) {
-                env.push((crate::agent_msg::ENV_AGENT.to_string(), agent.clone()));
-            }
-        }
-        // Every Nucleus session is marked in its `claude` start environment,
-        // which its tool commands cannot change (crate::proc_tree).
-        if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
-            env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
-        }
-        // ADR-049 package 2: a test instance's sessions use their own Claude
-        // Code configuration folder inside the workspace root (settings,
-        // hooks, login, transcripts, skills, CLAUDE.md, .claude.json).
-        env.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
-        if let Some(dir) = session_config_dir(opts)? {
-            env.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned()));
-        }
+        let env = session_env(opts)?;
         let inner = format!(
             "cd {} && {}{} {}",
             shell_quote(&opts.workspace_root.to_string_lossy()),
@@ -1679,6 +1659,33 @@ pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> Pa
     // `~/.claude/projects`, or a test instance's own configuration folder
     // (ADR-049 package 2, crate::instance::claude_home).
     crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
+}
+
+/// The start environment of a session's `claude` process.
+pub(crate) fn session_env(opts: &SpawnOptions) -> Result<Vec<(String, String)>> {
+    // Every session knows which registry agent it runs as; the operator
+    // CLIs attribute its sends and scope its task access by it
+    // (crate::agent_msg::ENV_AGENT, crate::caller).
+    let mut env = opts.env.clone();
+    if let Some(agent) = &opts.agent_label {
+        if !env.iter().any(|(k, _)| k == crate::agent_msg::ENV_AGENT) {
+            env.push((crate::agent_msg::ENV_AGENT.to_string(), agent.clone()));
+        }
+    }
+    // Every Nucleus session is marked in its `claude` start environment,
+    // which its tool commands cannot change (crate::proc_tree).
+    if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
+        env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
+    }
+    // ADR-049 package 2: a test instance's sessions use their own Claude
+    // Code configuration folder inside the workspace root (settings, hooks,
+    // login, transcripts, skills, CLAUDE.md, .claude.json), whatever the
+    // caller passed. A live session's environment is not touched (P2-07).
+    if let Some(dir) = session_config_dir(opts)? {
+        env.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
+        env.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned()));
+    }
+    Ok(env)
 }
 
 /// The `CLAUDE_CONFIG_DIR` of a session (a test instance only), created
@@ -3382,6 +3389,115 @@ mod tests {
         assert_eq!(session_config_dir(&opts).unwrap(), None);
         let home = std::env::var("HOME").unwrap_or_default();
         assert!(transcript_path_for(live.path(), "sid").starts_with(std::path::Path::new(&home).join(".claude/projects")));
+    }
+
+    /// P2-07: the arguments and the environment of a live session as the
+    /// commit before package 2 built them (copied from 05214ff9, where the
+    /// deny list of a live session was the configured one).
+    fn previous_live_args(session_id: &str, resuming: bool, opts: &SpawnOptions, model_override: Option<&str>) -> Vec<String> {
+        let disallowed_tools = opts.disallowed_tools.clone();
+        let mut args: Vec<String> =
+            if resuming { vec!["--resume".into(), session_id.into()] } else { vec!["--session-id".into(), session_id.into()] };
+        if let Some(model) = model_override {
+            args.push("--model".into());
+            args.push(model.into());
+        }
+        if let Some(mode) = opts.permission_mode {
+            args.push("--permission-mode".into());
+            args.push(mode.as_arg().into());
+        }
+        if let Some(ref prompt) = opts.append_system_prompt {
+            args.push("--append-system-prompt".into());
+            args.push(prompt.clone());
+        }
+        if let Some(spec) = &opts.sandbox {
+            args.push("--settings".into());
+            args.push(spec.settings_arg());
+        }
+        if opts.no_tools {
+            args.extend(["--tools".into(), String::new(), "--strict-mcp-config".into(), "--disable-slash-commands".into()]);
+            if !disallowed_tools.is_empty() {
+                args.push("--disallowed-tools".into());
+                args.push(disallowed_tools.join(" "));
+            }
+            return args;
+        }
+        for dir in &opts.add_dirs {
+            args.push("--add-dir".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        if let Some(private) = private_add_dir(opts) {
+            args.push("--add-dir".into());
+            args.push(private.to_string_lossy().into_owned());
+        }
+        if !disallowed_tools.is_empty() {
+            args.push("--disallowed-tools".into());
+            args.push(disallowed_tools.join(" "));
+        }
+        if !opts.allowed_tools.is_empty() {
+            args.push("--allowed-tools".into());
+            args.push(opts.allowed_tools.join(" "));
+        }
+        args
+    }
+
+    fn previous_live_env(opts: &SpawnOptions) -> Vec<(String, String)> {
+        let mut env = opts.env.clone();
+        if let Some(agent) = &opts.agent_label {
+            if !env.iter().any(|(k, _)| k == crate::agent_msg::ENV_AGENT) {
+                env.push((crate::agent_msg::ENV_AGENT.to_string(), agent.clone()));
+            }
+        }
+        if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
+            env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
+        }
+        env
+    }
+
+    #[test]
+    fn live_session_arguments_and_environment_are_unchanged() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
+        std::fs::create_dir_all(crate::skills::private_dir(ws.path())).unwrap();
+        let base = args_test_opts(ws.path(), vec![ws.path().join("extra")]);
+        let mut cases = vec![base.clone()];
+        let mut o = base.clone();
+        o.disallowed_tools = vec!["Bash(rm *)".into(), "Skill(x)".into()];
+        o.allowed_tools = vec!["mcp__playwright__browser_navigate".into(), "Bash(nucleus tasks:*)".into()];
+        o.permission_mode = Some(PermissionMode::Auto);
+        o.append_system_prompt = Some("persona".into());
+        o.agent_label = Some("whatsapp".into());
+        o.env = vec![("CLAUDE_CONFIG_DIR".into(), "/home/u/.claude-work".into()), ("NUCLEUS_TASK_SCOPE".into(), "s".into())];
+        cases.push(o.clone());
+        let mut n = o.clone();
+        n.no_tools = true;
+        cases.push(n);
+        let mut st = o.clone();
+        st.state_root = Some(ws.path().to_path_buf());
+        st.env.push((crate::proc_tree::ENV_SESSION.into(), "chat".into()));
+        cases.push(st);
+        for (i, c) in cases.iter().enumerate() {
+            for resuming in [false, true] {
+                for model in [None, Some("claude-x")] {
+                    assert_eq!(build_claude_args("sid", resuming, c, model), previous_live_args("sid", resuming, c, model), "case {i}");
+                }
+            }
+            assert_eq!(session_env(c).unwrap(), previous_live_env(c), "case {i}");
+        }
+        assert!(session_env(&cases[1]).unwrap().contains(&("CLAUDE_CONFIG_DIR".into(), "/home/u/.claude-work".into())));
+    }
+
+    /// P2-10: the environment the launcher starts `claude` with carries the
+    /// test instance's folder, replacing a caller's value.
+    #[test]
+    fn test_instance_launch_environment_carries_its_config_folder() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
+        let mut opts = args_test_opts(ws.path(), vec![]);
+        opts.env = vec![("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into())];
+        let env = session_env(&opts).unwrap();
+        let dirs: Vec<&String> = env.iter().filter(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v).collect();
+        assert_eq!(dirs, vec![&ws.path().join("claude-config").to_string_lossy().into_owned()]);
     }
 
     #[test]

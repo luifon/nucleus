@@ -61,14 +61,15 @@ approvals_program=""
 protect=()
 allow=()
 uninstall=0
+settings_set="" config_set="" dest_set=""
 
 die() { echo "install-delete-guard: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; shift 2 ;;
-    --config) [ $# -ge 2 ] || die "--config needs a file"; config="$2"; shift 2 ;;
-    --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; shift 2 ;;
+    --settings) [ $# -ge 2 ] || die "--settings needs a file"; settings="$2"; settings_set=1; shift 2 ;;
+    --config) [ $# -ge 2 ] || die "--config needs a file"; config="$2"; config_set=1; shift 2 ;;
+    --dest) [ $# -ge 2 ] || die "--dest needs a folder"; dest="$2"; dest_set=1; shift 2 ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a file"; binary="$2"; shift 2 ;;
     --nucleus-root) [ $# -ge 2 ] || die "--nucleus-root needs a folder"; nucleus_root="$2"; shift 2 ;;
     --approvals-program) [ $# -ge 2 ] || die "--approvals-program needs a file"; approvals_program="$2"; shift 2 ;;
@@ -104,6 +105,21 @@ if [ -z "$nucleus_root" ]; then
   fi
 fi
 allow=("$nucleus_root/memory" "${allow[@]+"${allow[@]}"}")
+
+# ADR-049 package 2 fix round, P2-04: a test instance's guard goes only into
+# its own Claude folder, never into ~/.claude or the shared hook folder.
+# shellcheck source=tools/deploy/instance-names.sh
+. "$repo/tools/deploy/instance-names.sh"
+instance_claude_home "$nucleus_root" "$repo" || die "the workspace's instance is refused (see above); nothing changed"
+if [ -n "$INSTANCE_CLAUDE_HOME" ]; then
+  [ -n "$settings_set" ] || settings="$INSTANCE_CLAUDE_HOME/settings.json"
+  [ -n "$config_set" ] || config="$INSTANCE_CLAUDE_HOME/delete-guard.toml"
+  [ -n "$dest_set" ] || dest="$INSTANCE_CLAUDE_HOME/hooks"
+  mkdir -p "$INSTANCE_CLAUDE_HOME"
+  for p in "$settings" "$config" "$dest"; do
+    path_inside "$p" "$INSTANCE_CLAUDE_HOME" || die "a test instance installs the guard only into $INSTANCE_CLAUDE_HOME; $p is outside it (or a symbolic link); nothing changed"
+  done
+fi
 
 # SHA-256 of standard input: shasum (macOS, Perl on Linux) or GNU sha256sum.
 sum256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; }

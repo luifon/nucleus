@@ -81,7 +81,7 @@ PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
 # (tools/deploy/instance-names.sh); the default prefix changes nothing.
 # shellcheck source=tools/deploy/instance-names.sh
 . "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
-instance_names "$WORKSPACE_ROOT"
+instance_names "$WORKSPACE_ROOT" macos || { echo "error: the instance's names (see above); nothing changed" >&2; exit 2; }
 ROLE="${NUCLEUS_MACHINE_ROLE:-}"
 case "$ROLE" in
   ""|control|node) ;;
@@ -192,6 +192,12 @@ prune_orphans() {
     base="$(basename "$plist" .plist)"          # e.g. dev.nucleus.distiller-hourly
     service="${base#"${PREFIX}".}"              # e.g. distiller-hourly
     [ "$service" = "caddy" ] && continue
+    # A non-default prefix touches only its own marked plists, never one
+    # whose name merely starts with the prefix (dev.nucleus.* for `dev`).
+    if [ -z "$INSTANCE_DEFAULT" ]; then
+      case "$service" in *.*) continue ;; esac
+      installed_for_this_instance "$plist" || continue
+    fi
     if [ ! -f "$SCRIPT_DIR/$service.plist.example" ]; then
       echo "pruning orphan $base (no template — removed service)"
     elif ! for_this_role "$SCRIPT_DIR/$service.plist.example"; then
@@ -212,12 +218,19 @@ prune_orphans() {
 }
 
 uninstall() {
-  for plist in "$DEST"/${PREFIX}.*.plist; do
+  for plist in "$DEST"/"${PREFIX}".*.plist; do
     [ -f "$plist" ] || continue
+    if [ -z "$INSTANCE_DEFAULT" ]; then
+      case "$(basename "$plist" .plist)" in "${PREFIX}".*.*) continue ;; esac
+      installed_for_this_instance "$plist" || continue
+    fi
     echo "booting out $(basename "$plist")"
     launchctl bootout "$DOMAIN" "$plist" 2>/dev/null || true
     rm "$plist"
   done
+  # The Caddy perimeter and the newsyslog policy belong to the live
+  # instance; a test instance never removes them (P2-03).
+  [ -n "$INSTANCE_DEFAULT" ] || return 0
   if [ -f "$CADDY_SYS" ]; then
     echo "booting out ${PREFIX}.caddy (sudo)"
     sudo launchctl bootout system "$CADDY_SYS" 2>/dev/null || true
@@ -331,7 +344,7 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     -e "s|__USER_HOME__|$HOME|g" \
     -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
     -e "s|__TZ__|$NUCLEUS_TZ|g" \
-    "$template" | rename_node_paths > "$dest"
+    "$template" | render_instance_job plist > "$dest"
   if [ "$hold" = 1 ]; then
     # Written, disabled, not loaded (review H4); checked above not to be
     # loaded (N-M2), so nothing running is booted out here.
@@ -359,10 +372,10 @@ done
 
 if [ "$DRY_RUN" = 1 ]; then
   # ADR-041: what the sudo steps would change, listed before they run (review L6).
-  if [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; then
+  if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; }; then
     echo "would install the log-rotation policy $NEWSYSLOG_SYS (sudo, overwrites it when its content differs)"
   fi
-  if { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; } && caddy_configured; then
+  if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; } && caddy_configured; then
     if [ "$ROLE" = node ] && [ -z "${NUCLEUS_EXTRA_TAILNET_SERVICES:-}" ]; then
       [ -f "$CADDY_SYS" ] && echo "would remove $CADDY_SYS (sudo launchctl bootout + rm: the dashboard is served by the control plane)"
       [ -f "$WORKSPACE_ROOT/tools/caddy/Caddyfile" ] && echo "would delete $WORKSPACE_ROOT/tools/caddy/Caddyfile"
@@ -375,11 +388,11 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 # Log rotation (ADR-020) — when no filter, or when the filter matches.
-if [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; then
+if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "newsyslog" == *"$FILTER"* ]]; }; then
   install_newsyslog || echo "warning: newsyslog policy not installed — see above"
 fi
 
 # Caddy perimeter (ADR-011) — when no filter, or when the filter matches "caddy".
-if [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; then
+if [ -n "$INSTANCE_DEFAULT" ] && { [ -z "$FILTER" ] || [[ "caddy" == *"$FILTER"* ]]; }; then
   install_caddy || echo "warning: caddy perimeter not (re)installed — see above"
 fi

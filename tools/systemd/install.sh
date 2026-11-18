@@ -126,7 +126,7 @@ roles_of() { sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1; }
 # (tools/deploy/instance-names.sh); the default prefix changes nothing.
 # shellcheck source=tools/deploy/instance-names.sh
 . "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
-instance_names "$WORKSPACE_ROOT"
+instance_names "$WORKSPACE_ROOT" linux || { echo "error: the instance's names (see above); nothing changed" >&2; exit 2; }
 unit_of_template() { local n="$1"; echo "$UNIT_PREFIX-${n#nucleus-}"; }
 template_of_unit() { local u="$1"; echo "nucleus-${u#"$UNIT_PREFIX"-}"; }
 
@@ -158,7 +158,7 @@ wanted() {
 }
 
 render() {  # <template> <dest>
-  sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" | rename_node_paths > "$2"
+  sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" | render_instance_job systemd > "$2"
 }
 
 remove_unit() {  # <unit name without suffix>
@@ -174,6 +174,8 @@ installed() {
   for f in "$DEST"/"$UNIT_PREFIX"-*.service; do
     [ -f "$f" ] || continue
     is_generated "$f" || continue
+    # A non-default prefix touches only its own marked units (P2-03).
+    installed_for_this_instance "$f" || continue
     basename "$f" .service
   done
 }

@@ -62,6 +62,7 @@ APPLY=0
 BINARY=""
 USER_NAME=""
 WS_USER_ARG=""
+PRINT_MANIFEST=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -70,6 +71,7 @@ while [ $# -gt 0 ]; do
     --workspace-user) WS_USER_ARG="${2:?}"; shift ;;
     --binary) BINARY="${2:?}"; shift ;;
     --user) USER_NAME="${2:?}"; shift ;;
+    --print-manifest) PRINT_MANIFEST=1 ;;
     -h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -102,34 +104,47 @@ if [ -z "$WS_HOME" ] && command -v dscl >/dev/null 2>&1; then
 fi
 if [ -z "$WS_HOME" ] && [ "$WS_USER" = "$(id -un)" ]; then WS_HOME="$HOME"; fi
 
-# ADR-049: every machine-wide name comes from the instance prefix
-# (NUCLEUS_LAUNCHD_PREFIX, tools/deploy/instance-names.sh). The default
-# prefix gives the names below unchanged; another prefix replaces
-# `nucleus-signer` with `<prefix>-signer` and `dev.nucleus.signer` with
-# `<prefix>.signer`, in this script and in the rendered unit.
+# ADR-049: every machine-wide name comes from one place, the Rust code
+# behind `nucleus instance names` (tools/deploy/instance-names.sh). The live
+# instance gets the names below as before; a test instance gets its own, and
+# is refused when its prefix is missing or invalid or its names already exist
+# on the machine without its install marker (package 2 fix round, P2-01/03).
 # shellcheck source=tools/deploy/instance-names.sh
 . "$SCRIPT_DIR/instance-names.sh"
-instance_names "$ROOT"
 case "$OS" in
-  Linux)
-    USER_NAME="${USER_NAME:-$(echo nucleus-signer | sed "s|^nucleus|$UNIT_PREFIX|")}"
-    LIBDIR="$(echo /usr/local/lib/nucleus-signer | rename_signer_names)"
-    ETC="$(echo /etc/nucleus-signer | rename_signer_names)"
-    STATE="$(echo /var/lib/nucleus-signer | rename_signer_names)"
-    SOCKET="$(echo /run/nucleus-signer/signer.sock | rename_signer_names)"
-    ;;
-  Darwin)
-    USER_NAME="${USER_NAME:-_$(echo "$UNIT_PREFIX" | tr -d -)signer}"
-    LIBDIR="$(echo /usr/local/lib/nucleus-signer | rename_signer_names)"
-    ETC="$(echo /usr/local/etc/nucleus-signer | rename_signer_names)"
-    STATE="$(echo /var/db/nucleus-signer | rename_signer_names)"
-    # Not inside STATE (0700): the workspace user must reach the socket.
-    SOCKET="$(echo /var/db/nucleus-signer-run/signer.sock | rename_signer_names)"
-    ;;
+  Linux) NAMES_OS=linux ;;
+  Darwin) NAMES_OS=macos ;;
   *) echo "unsupported system: $OS" >&2; exit 2 ;;
 esac
-KEY="$STATE/node-key.pk8"
+instance_names "$ROOT" "$NAMES_OS" || { echo "refused: the signer's names (see above)" >&2; exit 2; }
+if [ -z "$INSTANCE_DEFAULT" ] && [ -n "$USER_NAME" ] && [ "$USER_NAME" != "$SIGNER_USER" ]; then
+  echo "refused: --user $USER_NAME; the prefix $INSTANCE_PREFIX's signer user is $SIGNER_USER" >&2; exit 2
+fi
+USER_NAME="${USER_NAME:-$SIGNER_USER}"
+LIBDIR="$SIGNER_LIB"
+ETC="$SIGNER_ETC"
+STATE="$SIGNER_STATE"
+# Not inside STATE (0700) on macOS: the workspace user must reach the socket.
+SOCKET="$SIGNER_SOCKET"
+KEY="$SIGNER_KEY"
 TASKS_DB="$ROOT/memory/tasks.db"
+
+# The service manifest (systemd unit or LaunchDaemon plist) as installed.
+# Rendered by this script, never by a shell program built from the names:
+# sed with fixed patterns and values that `instance names` checked (letters,
+# digits, `.`, `-`, `_`, `/`). A non-default prefix gets its names and the
+# install marker line.
+render_manifest() {
+  local tmpl
+  if [ "$NAMES_OS" = linux ]; then tmpl="$SCRIPT_DIR/nucleus-signer.service.example"; else tmpl="$SCRIPT_DIR/signer.plist.example"; fi
+  if [ -n "$INSTANCE_DEFAULT" ]; then
+    sed -e "s|__SIGNER_USER__|$USER_NAME|g" "$tmpl"
+    return
+  fi
+  sed -e "s|dev\.nucleus\.signer|$SIGNER_LABEL|g" -e "s|nucleus-signer|$NAME_BASE-signer|g" -e "s|__SIGNER_USER__|$USER_NAME|g" "$tmpl"
+  if [ "$NAMES_OS" = linux ]; then echo "# nucleus-instance: $INSTANCE_PREFIX"; else echo "<!-- nucleus-instance: $INSTANCE_PREFIX -->"; fi
+}
+if [ "$PRINT_MANIFEST" = 1 ]; then render_manifest; exit 0; fi
 
 if [ "$WS_USER" = "$USER_NAME" ]; then
   echo "run this as the workspace user, not as $USER_NAME" >&2; exit 2
@@ -162,6 +177,19 @@ install_signer_env() {  # <group>
   if [ "$APPLY" = 1 ]; then signer_env | ${SUDO:+sudo} install -o root -g "$1" -m 0640 /dev/stdin "$ETC/.env"; fi
 }
 
+# P2-02: every destination, before any root step: no symbolic link on the
+# way, no folder or file of another owner adopted, and (non-default prefix)
+# an existing folder must carry this prefix's marker. P2-08: no signer of
+# the other kind for this workspace user.
+SIGNER_UID="$(id -u "$USER_NAME" 2>/dev/null || echo 0)"
+for d in "$LIBDIR" "$ETC"; do check_dest "$d" dir || exit 2; done
+check_dest "$STATE" dir "$SIGNER_UID" || exit 2
+# The socket's folder: systemd's RuntimeDirectory (Linux) or created by this
+# script (macOS); owned by the signer user, no marker.
+check_dest "$(dirname "$SOCKET")" runtime "$SIGNER_UID" || exit 2
+for f in "$LIBDIR/nucleus" "$ETC/nucleus.toml" "$ETC/.env" "$SIGNER_UNIT"; do check_dest "$f" file || exit 2; done
+check_other_kind_signer "$WS_UID" "$NAMES_OS" || exit 2
+
 echo "signer broker setup ($OS) — $( [ "$APPLY" = 1 ] && echo APPLY || echo 'dry run: nothing is changed' )"
 echo "  signer user:      $USER_NAME"
 echo "  workspace user:   $WS_USER (uid $WS_UID)"
@@ -174,6 +202,19 @@ echo "  socket:           $SOCKET"
 echo
 
 [ -x "$BINARY" ] || { [ "$APPLY" = 1 ] && { echo "$BINARY is missing; build it first" >&2; exit 1; }; echo "note: $BINARY does not exist yet"; }
+
+# A non-default prefix's install marker in every folder this script creates
+# (instance_names::MARKER_FILE), so a later run, and the machine check of
+# `instance names`, know them as this prefix's.
+TMPFILES=()
+trap 'rm -f "${TMPFILES[@]+"${TMPFILES[@]}"}"' EXIT
+write_markers() {  # <owner> <group>
+  local m d
+  m="$(mktemp)"; TMPFILES+=("$m"); printf '%s\n' "$INSTANCE_PREFIX" > "$m"; chmod 0644 "$m"
+  for d in "$LIBDIR" "$ETC" "$STATE"; do
+    root_step install -o "$1" -g "$2" -m 0644 "$m" "$d/$INSTANCE_MARKER"
+  done
+}
 
 # The ACL steps give the signer user what it needs to open tasks.db read-only:
 # search (x) on each directory down to memory/, read on the database files.
@@ -205,13 +246,15 @@ if [ "$OS" = Linux ]; then
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step setfacl -m "u:$USER_NAME:r" "$f"; fi
   done
-  UNIT="$(echo nucleus-signer | sed "s|^nucleus|$UNIT_PREFIX|").service"
+  UNIT="$(basename "$SIGNER_UNIT")"
   if [ -n "$INSTANCE_DEFAULT" ]; then
     root_step install -o root -g root -m 0644 "$SCRIPT_DIR/nucleus-signer.service.example" "/etc/systemd/system/$UNIT"
+    root_step sed -i "s|__SIGNER_USER__|$USER_NAME|g" "/etc/systemd/system/$UNIT"
   else
-    root_step sh -c "sed -e 's|nucleus-signer|$NAME_BASE-signer|g' '$SCRIPT_DIR/nucleus-signer.service.example' > '/etc/systemd/system/$UNIT' && chmod 0644 '/etc/systemd/system/$UNIT'"
+    write_markers root root
+    MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
+    root_step install -o root -g root -m 0644 "$MANIFEST" "$SIGNER_UNIT"
   fi
-  root_step sed -i "s|__SIGNER_USER__|$USER_NAME|g" "/etc/systemd/system/$UNIT"
   root_step systemctl daemon-reload
   if [ -n "$SUDO" ]; then
     KEYGEN="sudo -u $USER_NAME sh -c 'cd $ETC && exec $LIBDIR/nucleus node keygen'"
@@ -249,13 +292,15 @@ else
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chmod +a "user:$USER_NAME allow read" "$f"; fi
   done
-  LABEL="$(echo dev.nucleus.signer | rename_signer_names)"
+  LABEL="$SIGNER_LABEL"
   if [ -n "$INSTANCE_DEFAULT" ]; then
     root_step sh -c "sed 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist"
+    root_step chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
   else
-    root_step sh -c "sed -e 's|dev\.nucleus\.signer|$LABEL|g' -e 's|nucleus-signer|$NAME_BASE-signer|g' -e 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/$LABEL.plist"
+    write_markers root wheel
+    MANIFEST="$(mktemp)"; TMPFILES+=("$MANIFEST"); render_manifest > "$MANIFEST"
+    root_step install -o root -g wheel -m 0644 "$MANIFEST" "$SIGNER_UNIT"
   fi
-  root_step chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
   KEYGEN="sudo -u $USER_NAME sh -c 'cd $ETC && exec $LIBDIR/nucleus node keygen'"
   START="${SUDO:+sudo }launchctl bootstrap system /Library/LaunchDaemons/$LABEL.plist"
 fi

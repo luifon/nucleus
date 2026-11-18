@@ -19,6 +19,10 @@ pub struct ExpandContext {
     pub vault: PathBuf,
     pub claude_project: PathBuf,
     pub launchd_prefix: String,
+    /// The Claude Code folder `~/.claude` entries are read from: `~/.claude`
+    /// for the live instance, a test instance's own `<root>/claude-config`
+    /// (ADR-049 package 2 fix round, P2-05).
+    pub claude_home: PathBuf,
 }
 
 /// The configured paths after expansion.
@@ -62,7 +66,10 @@ pub fn expand_entry(entry: &str, ctx: &ExpandContext) -> Result<PathBuf> {
         bail!("[backup] paths has an empty entry");
     }
     let entry = entry.replace("{launchd_prefix}", &ctx.launchd_prefix);
-    let (base, rest): (&Path, &str) = if let Some(rest) = entry.strip_prefix("~/") {
+    let claude = entry.strip_prefix("~/.claude/").or(if entry == "~/.claude" { Some("") } else { None });
+    let (base, rest): (&Path, &str) = if let Some(rest) = claude {
+        (&ctx.claude_home, rest)
+    } else if let Some(rest) = entry.strip_prefix("~/") {
         (&ctx.home, rest)
     } else if let Some(rest) = placeholder(&entry, "{claude_project}") {
         (&ctx.claude_project, rest)
@@ -275,6 +282,7 @@ mod tests {
             vault: tmp.join("home/Documents/Vault"),
             claude_project: tmp.join("home/.claude/projects/-ws"),
             launchd_prefix: "dev.nucleus".into(),
+            claude_home: tmp.join("home/.claude"),
         }
     }
 
@@ -412,4 +420,21 @@ mod tests {
         let out = exclude_file(&ex, &[PathBuf::from("/w/a$b.db")]).unwrap();
         assert!(out.starts_with("x$$y\n/w/a$$b.db\n/w/a$$b.db-wal\n"), "{out}");
     }
+
+    /// P2-05: a test instance reads its own Claude folder for `~/.claude`
+    /// entries and `{claude_project}`; other `~/` entries are unchanged.
+    #[test]
+    fn test_instance_claude_entries_come_from_its_own_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = ctx(d.path());
+        assert_eq!(expand_entry("~/.claude/settings.json", &c).unwrap(), d.path().join("home/.claude/settings.json"));
+        c.claude_home = d.path().join("ws/claude-config");
+        c.claude_project = d.path().join("ws/claude-config/projects/-ws");
+        assert_eq!(expand_entry("~/.claude/settings.json", &c).unwrap(), d.path().join("ws/claude-config/settings.json"));
+        assert_eq!(expand_entry("~/.claude/skills", &c).unwrap(), d.path().join("ws/claude-config/skills"));
+        assert_eq!(expand_entry("~/.claude", &c).unwrap(), d.path().join("ws/claude-config"));
+        assert_eq!(expand_entry("{claude_project}", &c).unwrap(), d.path().join("ws/claude-config/projects/-ws"));
+        assert_eq!(expand_entry("~/.cloudflared", &c).unwrap(), d.path().join("home/.cloudflared"));
+    }
+
 }

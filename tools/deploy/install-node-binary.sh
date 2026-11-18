@@ -56,14 +56,21 @@ else
   WS_USER="$(id -un)"
   SUDO=sudo
 fi
-# ADR-049: the paths come from the instance prefix (instance-names.sh):
-# /usr/local/lib/nucleus-node and /etc/nucleus-node for the live instance.
+# ADR-049: the paths come from one place, `nucleus instance names`
+# (instance-names.sh): /usr/local/lib/nucleus-node and /etc/nucleus-node for
+# the live instance; a test instance's own, or a refusal.
 # shellcheck source=tools/deploy/instance-names.sh
 . "$SCRIPT_DIR/instance-names.sh"
-instance_names "$ROOT"
-LIBDIR="$(echo /usr/local/lib/nucleus-node | rename_node_paths)"
-ETC="$(echo /etc/nucleus-node | rename_node_paths)"
+case "${NUCLEUS_FAKE_OS:-$(uname -s)}" in Darwin) NAMES_OS=macos ;; *) NAMES_OS=linux ;; esac
+instance_names "$ROOT" "$NAMES_OS" || { echo "refused: the node's install names (see above)" >&2; exit 2; }
+LIBDIR="$NODE_LIB"
+ETC="$NODE_ETC"
 GROUP="$(id -gn "$WS_USER")"
+# P2-02: no symbolic link, no foreign owner, a non-default prefix's folder
+# carries its marker. P2-08: no signer of the other kind for this user.
+for d in "$LIBDIR" "$ETC"; do check_dest "$d" dir || exit 2; done
+for f in "$LIBDIR/nucleus" "$ETC/nucleus.toml" "$ETC/.env"; do check_dest "$f" file || exit 2; done
+check_other_kind_signer "$(id -u "$WS_USER")" "$NAMES_OS" || exit 2
 ROOTGRP=root
 [ "$(uname -s)" = Darwin ] && ROOTGRP=wheel
 
@@ -82,5 +89,10 @@ root_step install -o root -g "$ROOTGRP" -m 0755 "$BINARY" "$LIBDIR/nucleus"
 root_step install -d -o root -g "$ROOTGRP" -m 0755 "$ETC"
 root_step install -o root -g "$GROUP" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
 root_step install -o root -g "$GROUP" -m 0640 "$ROOT/.env" "$ETC/.env"
-echo "then, as $WS_USER: restart the node job (systemctl --user restart $UNIT_PREFIX-node.service, or ./tools/launchd/install.sh node)"
+if [ -z "$INSTANCE_DEFAULT" ]; then
+  marker="$(mktemp)"; trap 'rm -f "$marker"' EXIT; printf '%s\n' "$INSTANCE_PREFIX" > "$marker"; chmod 0644 "$marker"
+  root_step install -o root -g "$ROOTGRP" -m 0644 "$marker" "$LIBDIR/$INSTANCE_MARKER"
+  root_step install -o root -g "$ROOTGRP" -m 0644 "$marker" "$ETC/$INSTANCE_MARKER"
+fi
+echo "then, as $WS_USER: restart the node job (systemctl --user restart $NODE_USER_UNIT, or ./tools/launchd/install.sh node)"
 [ "$APPLY" = 1 ] || echo "dry run: nothing changed"

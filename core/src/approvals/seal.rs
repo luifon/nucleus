@@ -516,9 +516,13 @@ impl Protected {
     }
 }
 
-/// `…/.claude/settings*.json`.
+/// `…/.claude/settings*.json`, or the same file in a test instance's own
+/// Claude folder `…/claude-config/` (ADR-049 package 2 fix round, P2-09).
 pub fn is_claude_settings(p: &Path) -> bool {
-    let parent_is_claude = p.parent().and_then(Path::file_name).is_some_and(|n| n == ".claude");
+    let parent_is_claude = p
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == ".claude" || n == crate::instance::CLAUDE_CONFIG_DIR_NAME);
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
     parent_is_claude && name.is_some_and(|n| n.starts_with("settings") && n.ends_with(".json"))
 }

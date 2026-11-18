@@ -458,3 +458,149 @@ Not changed, and why:
 Every new test fails without its change: the Rust ones in one build with
 the changes reverted, the TypeScript ones with each change reverted, the
 shell ones against the previous scripts.
+
+## Package 2, fix round
+
+The review of fc99cb68 found ten problems; each was confirmed against the
+code. Every high finding has a test that fails without its fix: the shell
+tests were run against a checkout of fc99cb68 (each fix-round test failed
+there), the Rust tests in one build with the fixes reverted (each failed).
+
+### The one prefix rule (P2-01, P2-03)
+
+`core/src/instance_names.rs` is the only place that derives a machine-wide
+name from `NUCLEUS_LAUNCHD_PREFIX` and decides whether a test prefix is
+acceptable. The Rust gate calls it (`instance::prefix_problem`, the exact
+configuration folder of `node serve`, `node signer` and `node keygen`, and
+the exact signer socket and key, checked also with `[nodes] enabled =
+false`), and every install script calls it through
+`nucleus instance names --workspace-root <root> --os <linux|macos>`
+(`tools/deploy/instance-names.sh`), which prints the 16 names as
+`KEY=value` lines or refuses (exit 2).
+
+- Pattern for any non-default prefix: `^[a-z][a-z0-9]*([.-][a-z0-9]+)*$`,
+  at most 24 characters (so `<prefix>-signer` fits a Linux user name).
+- A test prefix must also not be missing, `dev.nucleus`, a part or an
+  extension of it (`dev`, `dev.nucleus.x`), equal to it ignoring case, start
+  with `nucleus`, or give a derived name (user, folder, socket, unit, label)
+  equal to the live one ignoring case and, for account names, the dropped
+  separators (`n.uc.leus` → `_nucleussigner`).
+- On the machine (`machine_collisions`): a derived folder, unit file, plist
+  or account that already exists must carry this prefix's install marker
+  (`.nucleus-instance` in a folder, a `nucleus-instance: <prefix>` line in a
+  unit or plist, the marker in the signer's state folder for the account);
+  a link or a foreign one is refused, never adopted.
+- A test instance with a missing or invalid prefix is refused; nothing
+  falls back to the live names. Only when the binary gives no answer, the
+  workspace's `nucleus.toml` cannot mark a test instance and the prefix is
+  the default, do the scripts use the live names without it (a live checkout
+  that was not rebuilt).
+- No script builds a shell program from a name: the signer manifest is
+  rendered by the script (`render_manifest`, sed with fixed patterns and
+  checked values) and installed from a temporary file; every use is quoted.
+- Pruning and uninstalling (`tools/launchd/install.sh`, `tools/systemd/install.sh`)
+  touch, for a non-default prefix, only units and plists whose name is
+  `<prefix>.<job>` and that carry this prefix's marker line. A test instance
+  never installs or removes the Caddy perimeter or the newsyslog policy.
+- The live instance's names and every default-prefix output are unchanged
+  (the golden comparisons pass unchanged).
+
+Tests: `instance_names::tests` (3), `package2_signer_runs_from_its_test_configuration_folder`,
+`instance_test_needs_its_own_prefix`; shell "P2-01: …", "P2-03: …".
+
+### Root destinations (P2-02)
+
+`tools/deploy/install-node-binary.sh` and `tools/deploy/setup-signer-user.sh`
+check every destination before any root step (`check_dest` in
+`tools/deploy/instance-names.sh`): no component below the top-level system
+folder may be a symbolic link, an existing folder or file must be owned by
+root (or the signer user for its state folder), and for a non-default prefix
+an existing folder must carry the marker. The ownership and marker rules
+are the ones of `tools/broker/deploy-logins-dashboard.sh` (its `owner_of`
+helper and its owned-folder marker), reused as the same functions. The
+checks run before the steps; shell steps cannot be made atomic against a
+change between the check and `install`, which the root-owned system folders
+(writable only by root) exclude. The scripts accept a scratch system root
+for the tests (`NUCLEUS_FAKE_SYSROOT`; the printed steps keep the real
+paths). Test: shell "P2-02: …".
+
+### Settings installers (P2-04)
+
+`tools/hooks/install-approvals-hook.sh`, `tools/hooks/install-delete-guard.sh`
+and `tools/sandbox/install-sandbox-settings.sh` ask `instance_claude_home`
+whether the workspace is a test instance. In a test instance the settings,
+hooks, guard configuration and sandbox files default to
+`<root>/claude-config/…` and any destination outside that folder (or a
+symbolic link) is refused; a script run from a checkout of the other kind
+than the workspace it resolves is refused. A live workspace keeps every
+default. Test: shell "P2-04: …"; the installers' own suites pass (9, 13, 17).
+
+### Readers of the Claude tree and private skills (P2-05, P2-06)
+
+- Backup: `ExpandContext::claude_home`; in a test instance `~/.claude/…`
+  entries and `{claude_project}` come from `<root>/claude-config`. Other `~/`
+  entries are not the Claude tree and are unchanged. Test:
+  `test_instance_claude_entries_come_from_its_own_folder`.
+- `tools/check-secrets.sh`: in a test instance it reads the skill names of
+  `<root>/claude-config/skills` and `<root>/.nucleus/.claude/skills`, never
+  `~/.claude/skills` or a main checkout's. Test: shell "P2-05: …".
+- `tools/stamp-skill-last-used.py`: when the worktree or its main checkout
+  is a test instance (`marked_test`, fail closed), the private-skill
+  candidate is the worktree's own `.nucleus`; a live worktree keeps the main
+  checkout's. Test: shell "P2-06: …".
+
+### Live session environment (P2-07)
+
+`claude_session::session_env` (used by the launcher) removes and replaces a
+caller's `CLAUDE_CONFIG_DIR` only in the test branch. Test:
+`live_session_arguments_and_environment_are_unchanged` compares the live
+argument and environment vectors with copies of the code before package 2
+for representative options (deny and allow lists, an MCP allow entry,
+no-tools, a state root, a caller's `CLAUDE_CONFIG_DIR`).
+
+### Signers of both kinds under one OS user (P2-08)
+
+No peer-process attribution is attempted. The signer setup and the node
+binary install refuse to install when a signer of the other kind (the live
+default names, or a folder with another prefix's marker) is installed
+whose configuration names the same workspace uid, or cannot be read
+(`check_other_kind_signer`); the message says to use a separate OS user or
+to remove the other instance first. Test: shell "P2-08: …".
+
+The limit, stated plainly: under one OS user, a process can state the
+other kind to a signer of that kind and obtain a signature for the two
+read-only diagnostic routes (`GET /v1/capabilities`, `GET /v1/health`).
+The session-changing routes keep their own checks (the task's worker pid,
+host and session). Running the test instance as its own OS user removes it.
+
+### Sandbox protection of the instance's Claude folder (P2-09)
+
+In a test instance every profile's `denyWrite` names
+`<root>/claude-config/settings.json`, `settings.local.json`, `hooks`,
+`.credentials.json`, `.claude.json` and the installers' files there,
+whether or not they exist; an agentic session gets the whole folder denied
+before it exists; `agentic_workspace_write` and an agentic `extra_write`
+cannot name it; the approval hook's settings detector
+(`approvals::seal::is_claude_settings`) recognizes `claude-config/settings*.json`.
+A live workspace's lists are unchanged. Test:
+`test_instance_claude_folder_is_protected`.
+
+### Coverage (P2-10)
+
+The launch environment is tested through the function the launcher uses
+(`session_env`, TypeScript `launchEnv`):
+`test_instance_launch_environment_carries_its_config_folder` and
+"package 2 fix round, P2-10". The default signer manifests are rendered by
+the script (`--print-manifest`) and compared with the recorded
+`tools/tests/golden/signer.service` and `signer.plist` (shell "P2-10: …").
+
+### Notes from the runs
+
+- The shell deploy tests need a built binary for `instance names`
+  (`NUCLEUS_TEST_REAL_BIN`).
+- `approvals::hook::tests::expanded_words_that_can_reach_protected_files_are_refused`
+  fails on this machine because its temp folder holds more than 20 000
+  entries (a limit of the hook's glob reader); it passes with a clean
+  `TMPDIR` and is not affected by these changes.
+- `deploy` `the_reverse_move_rolls_back_with_the_targets_new_state` failed
+  once under load and passed alone and in two further full runs.

@@ -1,0 +1,411 @@
+//! The machine-wide names of an instance, and the one rule for a test
+//! instance's prefix (ADR-049 §6 step 2, package 2 fix round, P2-01/P2-03).
+//!
+//! Every install script asks this code, through `nucleus instance names`,
+//! for the names it creates (`tools/deploy/instance-names.sh`); the gate
+//! (`crate::instance`) uses the same functions. Nothing else derives a name
+//! from the prefix.
+//!
+//! The prefix is `NUCLEUS_LAUNCHD_PREFIX`. Unset or `dev.nucleus` is the live
+//! instance, whose names are exactly the ones every script used before this
+//! module existed. Any other prefix must match [`PREFIX_PATTERN`]; a test
+//! instance's prefix must also not be the default, a prefix or an extension
+//! of it, or give any derived name that equals (ignoring case and the
+//! separators an account name drops) a name of the live instance. On the
+//! machine, a derived name that already exists must carry this prefix's
+//! install marker ([`MARKER_FILE`], or the line [`marker_line`] in a unit or
+//! plist); anything else is refused, never adopted.
+
+use std::path::{Path, PathBuf};
+
+/// The live instance's prefix.
+pub const DEFAULT_PREFIX: &str = "dev.nucleus";
+
+/// The pattern every non-default prefix must match, as text for the notes
+/// and messages: a lower-case letter, then lower-case letters and digits,
+/// in groups joined by single `.` or `-`, at most [`PREFIX_MAX`] characters.
+pub const PREFIX_PATTERN: &str = "^[a-z][a-z0-9]*([.-][a-z0-9]+)*$";
+
+/// The longest prefix: `<prefix>-signer` must fit a Linux user name (32)
+/// and `_<prefix>signer` a macOS short name.
+pub const PREFIX_MAX: usize = 24;
+
+/// The file an install script writes into every folder it creates for a
+/// non-default prefix; its content is the prefix.
+pub const MARKER_FILE: &str = ".nucleus-instance";
+
+/// The line a rendered unit or plist of a non-default prefix carries.
+pub fn marker_line(prefix: &str) -> String {
+    format!("nucleus-instance: {prefix}")
+}
+
+/// The operating system whose names are derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Macos,
+}
+
+impl Os {
+    pub fn parse(s: &str) -> Option<Os> {
+        match s.to_ascii_lowercase().as_str() {
+            "linux" => Some(Os::Linux),
+            "macos" | "darwin" => Some(Os::Macos),
+            _ => None,
+        }
+    }
+
+    pub fn this() -> Os {
+        if cfg!(target_os = "macos") { Os::Macos } else { Os::Linux }
+    }
+}
+
+/// Every machine-wide name an instance's install scripts create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Names {
+    pub prefix: String,
+    /// `nucleus` for the default prefix, else the prefix.
+    pub name_base: String,
+    /// `nucleus` for the default prefix, else the prefix with `.` as `-`.
+    pub unit_prefix: String,
+    pub node_lib: String,
+    pub node_etc: String,
+    pub node_user_unit: String,
+    pub node_label: String,
+    pub signer_user: String,
+    pub signer_lib: String,
+    pub signer_etc: String,
+    pub signer_state: String,
+    pub signer_socket: String,
+    pub signer_key: String,
+    /// The systemd system unit (Linux) or the LaunchDaemon plist path (macOS).
+    pub signer_unit: String,
+    pub signer_label: String,
+}
+
+impl Names {
+    /// `KEY=value` lines for the scripts. Every value comes from a prefix
+    /// that matched [`PREFIX_PATTERN`] or from fixed text, so it holds only
+    /// letters, digits, `.`, `-`, `_` and `/`.
+    pub fn shell_lines(&self, kind: &str) -> String {
+        let rows = [
+            ("KIND", kind),
+            ("PREFIX", &self.prefix),
+            ("NAME_BASE", &self.name_base),
+            ("UNIT_PREFIX", &self.unit_prefix),
+            ("NODE_LIB", &self.node_lib),
+            ("NODE_ETC", &self.node_etc),
+            ("NODE_USER_UNIT", &self.node_user_unit),
+            ("NODE_LABEL", &self.node_label),
+            ("SIGNER_USER", &self.signer_user),
+            ("SIGNER_LIB", &self.signer_lib),
+            ("SIGNER_ETC", &self.signer_etc),
+            ("SIGNER_STATE", &self.signer_state),
+            ("SIGNER_SOCKET", &self.signer_socket),
+            ("SIGNER_KEY", &self.signer_key),
+            ("SIGNER_UNIT", &self.signer_unit),
+            ("SIGNER_LABEL", &self.signer_label),
+        ];
+        rows.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+    }
+
+    /// Every name the machine check looks at, with its kind.
+    fn all(&self) -> Vec<(&'static str, &str)> {
+        vec![
+            ("user", &self.signer_user),
+            ("folder", &self.node_lib),
+            ("folder", &self.node_etc),
+            ("folder", &self.signer_lib),
+            ("folder", &self.signer_etc),
+            ("folder", &self.signer_state),
+            ("socket", &self.signer_socket),
+            ("file", &self.signer_unit),
+            ("label", &self.signer_label),
+            ("label", &self.node_label),
+            ("unit", &self.node_user_unit),
+        ]
+    }
+}
+
+fn is_default(prefix: Option<&str>) -> bool {
+    prefix.is_none_or(|p| p == DEFAULT_PREFIX)
+}
+
+/// The names of `prefix` on `os`. The default prefix (or none) gives the
+/// live names, unchanged from before. Call [`pattern_problem`] first for
+/// any other prefix.
+pub fn names_for(prefix: Option<&str>, os: Os) -> Names {
+    let default = is_default(prefix);
+    let prefix = prefix.unwrap_or(DEFAULT_PREFIX).to_string();
+    let base = if default { "nucleus".to_string() } else { prefix.clone() };
+    let unit = if default { "nucleus".to_string() } else { prefix.replace('.', "-") };
+    let signer = format!("{base}-signer");
+    let node = format!("{base}-node");
+    let (signer_user, signer_etc, signer_state, signer_socket, signer_unit) = match os {
+        Os::Linux => (
+            format!("{unit}-signer"),
+            format!("/etc/{signer}"),
+            format!("/var/lib/{signer}"),
+            format!("/run/{signer}/signer.sock"),
+            format!("/etc/systemd/system/{unit}-signer.service"),
+        ),
+        Os::Macos => (
+            format!("_{}signer", unit.replace('-', "")),
+            format!("/usr/local/etc/{signer}"),
+            format!("/var/db/{signer}"),
+            format!("/var/db/{signer}-run/signer.sock"),
+            format!("/Library/LaunchDaemons/{prefix}.signer.plist"),
+        ),
+    };
+    Names {
+        name_base: base,
+        unit_prefix: unit.clone(),
+        node_lib: format!("/usr/local/lib/{node}"),
+        node_etc: format!("/etc/{node}"),
+        node_user_unit: format!("{unit}-node.service"),
+        node_label: format!("{prefix}.node"),
+        signer_lib: format!("/usr/local/lib/{signer}"),
+        signer_key: format!("{signer_state}/node-key.pk8"),
+        signer_user,
+        signer_etc,
+        signer_state,
+        signer_socket,
+        signer_unit,
+        signer_label: format!("{prefix}.signer"),
+        prefix,
+    }
+}
+
+/// Why a non-default `prefix` cannot be used at all (any instance): it
+/// does not match [`PREFIX_PATTERN`] or is longer than [`PREFIX_MAX`].
+pub fn pattern_problem(prefix: &str) -> Option<String> {
+    let bytes = prefix.as_bytes();
+    let ok_chars = !bytes.is_empty()
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.' || *b == b'-')
+        && !bytes.windows(2).any(|w| matches!(w[0], b'.' | b'-') && matches!(w[1], b'.' | b'-'))
+        && !matches!(bytes[bytes.len() - 1], b'.' | b'-');
+    if !ok_chars {
+        return Some(format!(
+            "NUCLEUS_LAUNCHD_PREFIX = {prefix:?} does not match {PREFIX_PATTERN} (a lower-case letter, then lower-case \
+             letters and digits in groups joined by one `.` or `-`)"
+        ));
+    }
+    if prefix.len() > PREFIX_MAX {
+        return Some(format!("NUCLEUS_LAUNCHD_PREFIX = {prefix} is longer than {PREFIX_MAX} characters"));
+    }
+    None
+}
+
+/// Why `prefix` cannot be a test instance's prefix, or None: missing, the
+/// default, a prefix or an extension of the default, equal to it ignoring
+/// case, failing the pattern, or giving a derived name that is one of the
+/// live instance's names (ignoring case and, for account names, the
+/// separators the derivation drops) on either system.
+pub fn test_prefix_problem(prefix: Option<&str>) -> Option<String> {
+    let Some(p) = prefix.filter(|p| !p.is_empty()) else {
+        return Some("NUCLEUS_LAUNCHD_PREFIX is not set; a test instance needs its own prefix for machine-wide names".into());
+    };
+    let low = p.to_ascii_lowercase();
+    if low == DEFAULT_PREFIX || DEFAULT_PREFIX.starts_with(&low) || low.starts_with(DEFAULT_PREFIX) || low.starts_with("nucleus") {
+        return Some(format!(
+            "NUCLEUS_LAUNCHD_PREFIX = {p} is the live prefix, a part of it or an extension of it ({DEFAULT_PREFIX}, \
+             nucleus-…); a test instance needs its own prefix"
+        ));
+    }
+    if let Some(why) = pattern_problem(p) {
+        return Some(why);
+    }
+    let squash = |s: &str| s.to_ascii_lowercase().replace(['.', '-', '_'], "");
+    for os in [Os::Linux, Os::Macos] {
+        let live = names_for(None, os);
+        let ours = names_for(Some(p), os);
+        let live_all = live.all();
+        for ((kind, a), (_, b)) in ours.all().into_iter().zip(live_all) {
+            if a.eq_ignore_ascii_case(b) || (kind == "user" && squash(a) == squash(b)) {
+                return Some(format!("NUCLEUS_LAUNCHD_PREFIX = {p} gives the {kind} name {a}, which is the live instance's ({b})"));
+            }
+        }
+    }
+    None
+}
+
+/// What the machine check reads. The real one reads the file system under
+/// a root (`/`, or a scratch folder in tests) and the account database.
+pub trait Machine {
+    /// Whether an account (user or group) exists.
+    fn account_exists(&self, name: &str) -> bool;
+    /// `path` under the root, for file-system reads.
+    fn path(&self, path: &str) -> PathBuf;
+}
+
+/// The real machine under `root` (`/` outside tests).
+pub struct RealMachine {
+    pub root: PathBuf,
+}
+
+impl Machine for RealMachine {
+    fn account_exists(&self, name: &str) -> bool {
+        let Ok(c) = std::ffi::CString::new(name) else { return false };
+        // SAFETY: getpwnam and getgrnam read the account database; the
+        // returned pointers are only compared with null.
+        unsafe { !libc::getpwnam(c.as_ptr()).is_null() || !libc::getgrnam(c.as_ptr()).is_null() }
+    }
+    fn path(&self, path: &str) -> PathBuf {
+        self.root.join(path.trim_start_matches('/'))
+    }
+}
+
+fn dir_marker_is(dir: &Path, prefix: &str) -> bool {
+    let m = dir.join(MARKER_FILE);
+    std::fs::symlink_metadata(&m).is_ok_and(|md| md.is_file())
+        && std::fs::read_to_string(&m).is_ok_and(|t| t.trim() == prefix)
+}
+
+fn file_marker_is(file: &Path, prefix: &str) -> bool {
+    std::fs::symlink_metadata(file).is_ok_and(|md| md.is_file())
+        && std::fs::read_to_string(file).is_ok_and(|t| t.lines().any(|l| l.contains(&marker_line(prefix))))
+}
+
+/// The derived names of a test `prefix` that already exist on `machine`
+/// without this prefix's install marker (or as a link). An existing account
+/// counts as this prefix's when the signer's state folder carries the
+/// marker (the script creates both in one run).
+pub fn machine_collisions(names: &Names, machine: &dyn Machine, user_home: &Path) -> Vec<String> {
+    let p = &names.prefix;
+    let mut out = Vec::new();
+    let check_dir = |d: &str, out: &mut Vec<String>| {
+        let path = machine.path(d);
+        match std::fs::symlink_metadata(&path) {
+            Err(_) => {}
+            Ok(md) if md.file_type().is_symlink() => out.push(format!("{} is a symbolic link", path.display())),
+            Ok(md) if !md.is_dir() => out.push(format!("{} exists and is not a folder", path.display())),
+            Ok(_) if !dir_marker_is(&path, p) => {
+                out.push(format!("{} exists and was not created for the prefix {p} (no {MARKER_FILE})", path.display()))
+            }
+            Ok(_) => {}
+        }
+    };
+    for d in [&names.node_lib, &names.node_etc, &names.signer_lib, &names.signer_etc, &names.signer_state] {
+        check_dir(d, &mut out);
+    }
+    if let Some(sock_dir) = Path::new(&names.signer_socket).parent() {
+        // The socket's folder (Linux: systemd's RuntimeDirectory, created at start).
+        let path = machine.path(&sock_dir.to_string_lossy());
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            out.push(format!("{} is a symbolic link", path.display()));
+        }
+    }
+    let check_file = |f: PathBuf, out: &mut Vec<String>| match std::fs::symlink_metadata(&f) {
+        Err(_) => {}
+        Ok(md) if md.file_type().is_symlink() => out.push(format!("{} is a symbolic link", f.display())),
+        Ok(_) if !file_marker_is(&f, p) => out.push(format!("{} exists and was not installed for the prefix {p}", f.display())),
+        Ok(_) => {}
+    };
+    check_file(machine.path(&names.signer_unit), &mut out);
+    check_file(user_home.join(".config/systemd/user").join(&names.node_user_unit), &mut out);
+    check_file(user_home.join("Library/LaunchAgents").join(format!("{}.plist", names.node_label)), &mut out);
+    if machine.account_exists(&names.signer_user) && !dir_marker_is(&machine.path(&names.signer_state), p) {
+        out.push(format!("the account {} exists and was not created for the prefix {p}", names.signer_user));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_names_are_the_live_names() {
+        let l = names_for(None, Os::Linux);
+        assert_eq!(l, names_for(Some(DEFAULT_PREFIX), Os::Linux));
+        assert_eq!(
+            (l.node_lib.as_str(), l.node_etc.as_str(), l.signer_user.as_str(), l.signer_socket.as_str()),
+            ("/usr/local/lib/nucleus-node", "/etc/nucleus-node", "nucleus-signer", "/run/nucleus-signer/signer.sock")
+        );
+        assert_eq!(l.signer_key, "/var/lib/nucleus-signer/node-key.pk8");
+        assert_eq!(l.signer_unit, "/etc/systemd/system/nucleus-signer.service");
+        let m = names_for(None, Os::Macos);
+        assert_eq!(m.signer_user, "_nucleussigner");
+        assert_eq!(m.signer_socket, "/var/db/nucleus-signer-run/signer.sock");
+        assert_eq!(m.signer_unit, "/Library/LaunchDaemons/dev.nucleus.signer.plist");
+        assert_eq!(m.signer_label, "dev.nucleus.signer");
+    }
+
+    #[test]
+    fn test_prefixes_are_refused_when_unsafe_or_overlapping_the_live_names() {
+        for bad in [
+            None,
+            Some(""),
+            Some(DEFAULT_PREFIX),
+            Some("dev"),
+            Some("dev.nuc"),
+            Some("dev.nucleus.x"),
+            Some("DEV.NUCLEUS"),
+            Some("Test.copy"),
+            Some("nucleus-test"),
+            Some("n.uc.leus"),
+            Some("../escape"),
+            Some("-x"),
+            Some("test';id;#"),
+            Some("a b"),
+            Some("a|b"),
+            Some("a..b"),
+            Some("a-"),
+            Some("1abc"),
+            Some("abcdefghijklmnopqrstuvwxyz"),
+        ] {
+            assert!(test_prefix_problem(bad).is_some(), "{bad:?} must be refused");
+        }
+        for good in ["test.copy", "t1", "homelab-test", "a.b-c"] {
+            assert_eq!(test_prefix_problem(Some(good)), None, "{good}");
+        }
+    }
+
+    struct Fake {
+        root: PathBuf,
+        accounts: Vec<String>,
+    }
+    impl Machine for Fake {
+        fn account_exists(&self, n: &str) -> bool {
+            self.accounts.iter().any(|a| a == n)
+        }
+        fn path(&self, p: &str) -> PathBuf {
+            self.root.join(p.trim_start_matches('/'))
+        }
+    }
+
+    #[test]
+    fn existing_names_without_this_prefix_marker_are_collisions() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let names = names_for(Some("test.copy"), Os::Linux);
+        let mut f = Fake { root: d.path().join("sys"), accounts: vec![] };
+        assert!(machine_collisions(&names, &f, &home).is_empty(), "a clean machine");
+        // A folder created by someone else, a link, an account of another install.
+        let etc = f.path(&names.node_etc);
+        std::fs::create_dir_all(&etc).unwrap();
+        assert_eq!(machine_collisions(&names, &f, &home).len(), 1);
+        std::fs::write(etc.join(MARKER_FILE), "test.copy\n").unwrap();
+        assert!(machine_collisions(&names, &f, &home).is_empty(), "this prefix's folder");
+        std::fs::write(etc.join(MARKER_FILE), "other\n").unwrap();
+        assert_eq!(machine_collisions(&names, &f, &home).len(), 1, "another prefix's marker");
+        std::fs::remove_dir_all(&etc).unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(etc.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &etc).unwrap();
+        assert!(machine_collisions(&names, &f, &home)[0].contains("symbolic link"));
+        std::fs::remove_file(&etc).unwrap();
+        f.accounts.push("test-copy-signer".into());
+        assert!(machine_collisions(&names, &f, &home)[0].contains("account"));
+        // A unit file that is not ours.
+        f.accounts.clear();
+        let unit = f.path(&names.signer_unit);
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "[Unit]\n").unwrap();
+        assert_eq!(machine_collisions(&names, &f, &home).len(), 1);
+        std::fs::write(&unit, format!("# {}\n", marker_line("test.copy"))).unwrap();
+        assert!(machine_collisions(&names, &f, &home).is_empty());
+    }
+}

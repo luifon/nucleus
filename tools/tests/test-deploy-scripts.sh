@@ -101,6 +101,12 @@ EOF
 # `deploy move live` answers as the real one: $FAKE_LIVE 0 = live, 3 =
 # standby, anything else = an error with that exit status (unknown).
 echo "nucleus $*" >> "$FAKE_LOG/nucleus.log"
+# The instance's names come from the real code (core/src/instance_names.rs):
+# NUCLEUS_TEST_REAL_BIN is a built nucleus binary (ADR-049 package 2).
+if [ "$1 $2" = "instance names" ]; then
+  [ -x "${NUCLEUS_TEST_REAL_BIN:-}" ] || { echo "the deploy tests need NUCLEUS_TEST_REAL_BIN (a built nucleus)" >&2; exit 2; }
+  exec "$NUCLEUS_TEST_REAL_BIN" "$@"
+fi
 if [ "$1 $2 $3" = "deploy move live" ]; then
   case "${FAKE_LIVE:-0}" in
     0) echo "live: imported move m1"; exit 0 ;;
@@ -131,6 +137,7 @@ run() {
     FAKE_LOG="$L" FAKE_STATE="$S" FAKE_VAULT="$H/vault" FAKE_LINGER="${FAKE_LINGER:-yes}" \
     FAKE_LIVE="${FAKE_LIVE:-0}" FAKE_AAAA="${FAKE_AAAA:-}" FAKE_LOADED="${FAKE_LOADED:-}" FAKE_DISABLED="${FAKE_DISABLED:-}" \
     NUCLEUS_BIN="$B/nucleus" NUCLEUS_USER_RUNTIME_BASE="$BOX/run-user" FAKE_BUS_DIR="${FAKE_BUS_DIR:-}" \
+    NUCLEUS_TEST_REAL_BIN="${NUCLEUS_TEST_REAL_BIN:-}" NUCLEUS_FAKE_SYSROOT="$BOX/sys" \
     XDG_CONFIG_HOME="$H/.config" NUCLEUS_TZ=Etc/UTC ${EXTRA_ENV:-} \
     bash "$script" "$@" 2>&1)"
   RC=$?
@@ -864,7 +871,9 @@ rendered="$(sed -e 's|nucleus-signer|test.copy-signer|g' "$R/tools/deploy/nucleu
 assert_contains "$rendered" "RuntimeDirectory=test.copy-signer"
 assert_contains "$rendered" "ReadWritePaths=/run/test.copy-signer"
 assert_contains "$rendered" "ExecStart=/usr/local/lib/test.copy-signer/nucleus node signer"
-assert_contains "$OUT" "s|nucleus-signer|test.copy-signer|g"
+# No shell program built from the names (P2-01): the manifest is rendered by
+# the script itself.
+assert_not_contains "$OUT" "sh -c sed"
 
 test_case "skill-use hook: a session with CLAUDE_CONFIG_DIR stamps the skill in that folder, not in ~/.claude (ADR-049 package 2)"
 new_box
@@ -878,5 +887,151 @@ assert_contains "$(cat "$BOX/claude-config/skills/probe/SKILL.md")" "last_used:"
 assert_not_contains "$(cat "$H/.claude/skills/probe/SKILL.md")" "last_used:"
 printf '%s' "$payload" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$BOX" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
 assert_contains "$(cat "$H/.claude/skills/probe/SKILL.md")" "last_used:"
+
+# ── package 2 fix round ────────────────────────────────────────────────────
+mark_test() { printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; }
+
+test_case "P2-01: a test instance's install refuses a missing, default or unsafe prefix before any root step"
+new_box
+mark_test
+mkdir -p "$R/memory"
+for pfx in "" dev.nucleus dev DEV.NUCLEUS n.uc.leus "../escape" "test';id;#" "a b" "-x"; do
+  printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=%s\n' "$R" "$pfx" > "$R/.env"
+  EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+  assert_eq "$RC" 2 "signer, prefix [$pfx]"
+  assert_not_contains "$OUT" "+ sudo"
+  run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+  assert_eq "$RC" 2 "node binary, prefix [$pfx]"
+  assert_not_contains "$OUT" "+ sudo"
+  run tools/systemd/install.sh --dry-run
+  [ "$RC" != 0 ] || fail_test "systemd, prefix [$pfx] was accepted"
+done
+[ -e "$BOX/sys" ] && [ -n "$(find "$BOX/sys" -mindepth 1 2>/dev/null)" ] && fail_test "something was written under the system root"
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 0
+assert_contains "$OUT" "signer user:      test-copy-signer"
+
+test_case "P2-02: the root installers refuse a destination that is a symbolic link or a folder of another install"
+new_box
+mark_test
+mkdir -p "$R/memory" "$BOX/outside" "$BOX/sys/usr/local/lib" "$BOX/sys/etc"
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"
+ln -s "$BOX/outside" "$BOX/sys/usr/local/lib/test.copy-node"
+run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+assert_eq "$RC" 2 "a link"
+assert_contains "$OUT" "symbolic link"
+rm "$BOX/sys/usr/local/lib/test.copy-node"
+mkdir "$BOX/sys/usr/local/lib/test.copy-node"
+run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+assert_eq "$RC" 2 "a folder without this prefix's marker"
+printf 'test.copy\n' > "$BOX/sys/usr/local/lib/test.copy-node/.nucleus-instance"
+run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+assert_eq "$RC" 0
+assert_contains "$OUT" "/usr/local/lib/test.copy-node/.nucleus-instance"
+ln -s "$BOX/outside" "$BOX/sys/etc/test.copy-signer"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 2 "signer folder is a link"
+assert_eq "$(ls "$BOX/outside")" ""
+
+test_case "P2-03: another prefix never prunes or uninstalls the live plists or units"
+new_box
+mkdir -p "$H/Library/LaunchAgents" "$H/$UNITS"
+echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.node.plist"
+echo '<plist/>' > "$H/Library/LaunchAgents/dev.nucleus.discord.plist"
+printf 'NUCLEUS_LAUNCHD_PREFIX=dev\n' > "$R/.env"
+run tools/launchd/install.sh --uninstall
+assert_eq "$RC" 0
+[ -f "$H/Library/LaunchAgents/dev.nucleus.node.plist" ] || fail_test "the live node plist was removed"
+[ -f "$H/Library/LaunchAgents/dev.nucleus.discord.plist" ] || fail_test "the live discord plist was removed"
+# A plist of this prefix without its marker is not touched either.
+echo '<plist/>' > "$H/Library/LaunchAgents/dev.node.plist"
+run tools/launchd/install.sh --uninstall
+[ -f "$H/Library/LaunchAgents/dev.node.plist" ] || fail_test "an unmarked plist was removed"
+printf '<plist/>\n<!-- nucleus-instance: dev -->\n' > "$H/Library/LaunchAgents/dev.node.plist"
+run tools/launchd/install.sh --uninstall
+[ -f "$H/Library/LaunchAgents/dev.node.plist" ] && fail_test "this prefix's marked plist was kept"
+# A test instance's prefix that overlaps the live one is refused outright.
+mark_test
+printf 'NUCLEUS_LAUNCHD_PREFIX=dev\n' > "$R/.env"
+run tools/launchd/install.sh --uninstall
+assert_eq "$RC" 2
+
+test_case "P2-04: in a test instance the approval hook goes only into the instance's own Claude folder"
+new_box
+mark_test
+mkdir -p "$R/memory" "$R/tools/hooks"
+cp "$REAL_REPO/tools/hooks/install-approvals-hook.sh" "$REAL_REPO/tools/hooks/approvals-hook.sh" "$REAL_REPO/tools/hooks/approvals-pre-push.sh" "$R/tools/hooks/"
+cp -R "$REAL_REPO/tools/lib" "$R/tools/lib"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+mkdir -p "$H/.claude"; echo '{}' > "$H/.claude/settings.json"
+hook() { env -i HOME="$H" PATH="$B:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" NUCLEUS_BIN="$B/nucleus" NUCLEUS_TEST_REAL_BIN="$NUCLEUS_TEST_REAL_BIN" NUCLEUS_FAKE_SYSROOT="$BOX/sys" FAKE_LOG="$L" bash "$R/tools/hooks/install-approvals-hook.sh" --workspace "$R" "$@" 2>&1; }
+OUT="$(hook)"; RC=$?
+assert_eq "$RC" 0 "$OUT"
+assert_eq "$(cat "$H/.claude/settings.json")" "{}"
+[ -e "$H/.local/share/nucleus/hooks" ] && fail_test "the shared hook folder was written"
+assert_contains "$(cat "$R/claude-config/settings.json")" "approvals-hook.sh"
+[ -x "$R/claude-config/hooks/approvals-hook.sh" ] || fail_test "the hook is not in the instance's folder"
+OUT="$(hook --settings "$H/.claude/settings.json")"; RC=$?
+assert_eq "$RC" 1 "a destination outside the instance's folder"
+assert_eq "$(cat "$H/.claude/settings.json")" "{}"
+
+test_case "P2-05: the secret guard of a test instance reads its own skill trees, not the OS user's"
+new_box
+mark_test
+mkdir -p "$H/.claude/skills/liveprivname" "$R/claude-config/skills/ownprivname"
+printf 'NUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+cp "$REAL_REPO/tools/check-secrets.sh" "$R/tools/check-secrets.sh"
+guard() { (cd "$R" && printf '%s\n' "$1" | env -i HOME="$H" PATH="$B:/usr/bin:/bin" NUCLEUS_BIN="$B/nucleus" NUCLEUS_TEST_REAL_BIN="$NUCLEUS_TEST_REAL_BIN" bash "$R/tools/check-secrets.sh" >/dev/null 2>&1); }
+guard "mentions ownprivname here"; [ "$?" != 0 ] || fail_test "the instance's own private skill name is not blocked"
+guard "mentions liveprivname here"; assert_eq "$?" 0 "the OS user's skill names are not read"
+
+test_case "P2-06: a test worktree never stamps the main checkout's private skills"
+new_box
+main="$BOX/main"; wt="$BOX/wt"
+git init -q "$main" && git -C "$main" commit -q --allow-empty -m init && git -C "$main" worktree add -q "$wt" 2>/dev/null
+for d in "$main" "$wt"; do
+  mkdir -p "$d/.nucleus/.claude/skills/probe"
+  printf -- '---\nname: probe\ndescription: "x"\n---\nbody\n' > "$d/.nucleus/.claude/skills/probe/SKILL.md"
+done
+printf '[instance]\ntest = true\n' > "$wt/nucleus.toml"
+printf '{"tool_name":"Skill","tool_input":{"skill":"probe"}}' | env -i HOME="$H" PATH=/usr/bin:/bin:/opt/homebrew/bin CLAUDE_CONFIG_DIR="$wt/claude-config" CLAUDE_PROJECT_DIR="$wt" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
+assert_not_contains "$(cat "$main/.nucleus/.claude/skills/probe/SKILL.md")" "last_used:"
+assert_contains "$(cat "$wt/.nucleus/.claude/skills/probe/SKILL.md")" "last_used:"
+# A live worktree keeps the main checkout's tree.
+rm "$wt/nucleus.toml"
+printf '{"tool_name":"Skill","tool_input":{"skill":"probe"}}' | env -i HOME="$H" PATH=/usr/bin:/bin:/opt/homebrew/bin CLAUDE_PROJECT_DIR="$wt" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
+assert_contains "$(cat "$main/.nucleus/.claude/skills/probe/SKILL.md")" "last_used:"
+
+test_case "P2-08: one OS user does not get signers of both kinds"
+new_box
+mark_test
+mkdir -p "$R/memory" "$BOX/sys/etc/nucleus-signer"
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"
+printf '[nodes]\nsigner_client_uid = %s\n' "$(id -u)" > "$BOX/sys/etc/nucleus-signer/nucleus.toml"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 2
+assert_contains "$OUT" "use a separate OS user"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+assert_eq "$RC" 2
+printf '[nodes]\nsigner_client_uid = 99999\n' > "$BOX/sys/etc/nucleus-signer/nucleus.toml"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 0 "another user's live signer"
+# The live install refuses when this user's test signer is installed.
+rm -rf "$BOX/sys/etc/nucleus-signer" "$R/nucleus.toml"; : > "$R/.env"
+mkdir -p "$BOX/sys/etc/test.copy-signer"
+printf 'test.copy\n' > "$BOX/sys/etc/test.copy-signer/.nucleus-instance"
+printf '[nodes]\nsigner_client_uid = %s\n' "$(id -u)" > "$BOX/sys/etc/test.copy-signer/nucleus.toml"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 2
+
+test_case "P2-10: the rendered default signer manifests are byte-identical to the recorded templates"
+new_box
+for os in Linux Darwin; do
+  EXTRA_ENV="NUCLEUS_FAKE_OS=$os" run tools/deploy/setup-signer-user.sh --print-manifest --user __SIGNER__
+  assert_eq "$RC" 0
+  case "$os" in Linux) g=signer.service ;; *) g=signer.plist ;; esac
+  [ "$OUT" = "$(cat "$GOLDEN/$g")" ] || fail_test "$os manifest differs from $g: $(diff <(cat "$GOLDEN/$g") <(printf '%s\n' "$OUT") | head -5)"
+done
 
 finish

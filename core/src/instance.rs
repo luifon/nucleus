@@ -175,7 +175,7 @@ pub fn kind_conflict(roots: &Roots) -> Option<String> {
 
 /// The live instance's prefix of machine-wide names (`NUCLEUS_LAUNCHD_PREFIX`
 /// unset). Launchd labels are `<prefix>.<job>`.
-pub const DEFAULT_PREFIX: &str = "dev.nucleus";
+pub const DEFAULT_PREFIX: &str = crate::instance_names::DEFAULT_PREFIX;
 
 /// `NUCLEUS_LAUNCHD_PREFIX`, the one prefix of every machine-wide name of
 /// an instance: from the environment, else from `<root>/.env`.
@@ -191,19 +191,9 @@ pub fn instance_prefix(root: &Path) -> Option<String> {
 /// instance must set its own: not the default, not a name the live
 /// instance's names start with, letters, digits, `.` and `-` only.
 pub fn prefix_problem(prefix: Option<&str>) -> Option<String> {
-    let Some(p) = prefix else {
-        return Some("NUCLEUS_LAUNCHD_PREFIX is not set; a test instance needs its own prefix for machine-wide names".into());
-    };
-    if p.starts_with(DEFAULT_PREFIX) || p.starts_with("nucleus") {
-        return Some(format!(
-            "NUCLEUS_LAUNCHD_PREFIX = {p} starts like the live instance's names ({DEFAULT_PREFIX}, nucleus-…); a test \
-             instance needs its own prefix"
-        ));
-    }
-    if !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || p.starts_with(['.', '-']) {
-        return Some(format!("NUCLEUS_LAUNCHD_PREFIX = {p}: use letters, digits, `.` and `-` only"));
-    }
-    None
+    // The one rule (P2-01, P2-03): crate::instance_names, which the install
+    // scripts reach through `nucleus instance names`.
+    crate::instance_names::test_prefix_problem(prefix)
 }
 
 /// The systemd user unit prefix: `nucleus` for the live instance, the
@@ -546,6 +536,9 @@ pub struct Inputs {
     /// The Claude Code configuration folder of the instance's sessions
     /// (`CLAUDE_CONFIG_DIR`); None for a live instance.
     pub claude_config: Option<PathBuf>,
+    /// The command is `node signer` or `node keygen`: the signer rule
+    /// applies even with `[nodes] enabled = false` (P2-03).
+    pub signer_command: bool,
 }
 
 impl Default for Inputs {
@@ -576,6 +569,7 @@ impl Default for Inputs {
             broker_socket: PathBuf::new(),
             kind_conflict: None,
             claude_config: None,
+            signer_command: false,
         }
     }
 }
@@ -734,16 +728,21 @@ pub fn report(i: &Inputs) -> Report {
             detail: format!("[backup] staging_dir = {}; must be inside the workspace root", i.backup_staging.display()),
         });
     }
-    if i.nodes_enabled {
-        let p = i.prefix.as_deref().filter(|p| !p.is_empty());
-        let own = |v: &str| p.is_some_and(|p| v.contains(p));
+    if i.nodes_enabled || i.signer_command {
+        // P2-03: the exact names the signer setup derives from the prefix,
+        // not a substring.
+        let n = crate::instance_names::names_for(i.prefix.as_deref(), crate::instance_names::Os::this());
+        let socket_ok = i.node_signer_socket.as_deref().is_none_or(|s| s == n.signer_socket);
+        let key_ok = expand_tilde(&i.node_key_file) == Path::new(&n.signer_key);
         paths.push(PathRule {
             name: "Node signer",
-            ok: !i.test || (i.node_signer_socket.as_deref().is_none_or(own) && own(&i.node_key_file)),
+            ok: !i.test || (socket_ok && key_ok),
             detail: format!(
-                "[nodes] signer_socket = {}, key_file = {}; in a test instance both must contain the instance prefix",
+                "[nodes] signer_socket = {}, key_file = {}; in a test instance they must be {} and {}",
                 i.node_signer_socket.as_deref().unwrap_or("unset"),
-                i.node_key_file
+                i.node_key_file,
+                n.signer_socket,
+                n.signer_key
             ),
         });
     }
@@ -838,6 +837,10 @@ pub fn inside(root: &Path, path: &Path) -> bool {
     }
 }
 
+fn expand_tilde(p: &str) -> PathBuf {
+    crate::config::expand_home(p)
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a == b)
 }
@@ -875,6 +878,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         },
         kind_conflict: None,
         claude_config: settings.instance.test.then(|| root.join(CLAUDE_CONFIG_DIR_NAME)),
+        signer_command: false,
         workspace_root: root,
     }
 }
@@ -981,6 +985,17 @@ pub struct Admitted {
 /// command will use and returns the check's inputs; it is called only for
 /// a test instance.
 pub fn gate(command: &str, args: &[OsString], roots: &Roots, load: &dyn Fn() -> Result<Inputs>) -> Result<Admitted> {
+    gate_under(command, args, roots, load, Path::new("/"))
+}
+
+/// [`gate`] with the machine's paths under `sysroot` (tests: a scratch folder).
+pub fn gate_under(
+    command: &str,
+    args: &[OsString],
+    roots: &Roots,
+    load: &dyn Fn() -> Result<Inputs>,
+    sysroot: &Path,
+) -> Result<Admitted> {
     if let Some(why) = kind_conflict(roots) {
         bail!("`nucleus {command}` does not run: {why}");
     }
@@ -1012,20 +1027,27 @@ pub fn gate(command: &str, args: &[OsString], roots: &Roots, load: &dyn Fn() -> 
         );
     }
     if runs_from_its_own_folder(command, args) {
-        // The configuration folder is machine-wide (/etc/<prefix>-node,
-        // /etc/<prefix>-signer, tools/deploy/instance-names.sh): in a test
-        // instance it must carry the instance's own prefix.
+        // The configuration folder is machine-wide: in a test instance it
+        // must be exactly the folder the install scripts derive from the
+        // prefix (P2-03; crate::instance_names), not a folder that merely
+        // contains the prefix's text.
         let folder = roots.starts.first().cloned().unwrap_or_default();
-        let own = inputs.prefix.as_deref().filter(|p| prefix_problem(Some(p)).is_none());
-        if !own.is_some_and(|p| folder.to_string_lossy().contains(p)) {
+        if let Some(why) = prefix_problem(inputs.prefix.as_deref()) {
+            bail!("`nucleus {command}` does not run in this test instance: {why}");
+        }
+        let n = crate::instance_names::names_for(inputs.prefix.as_deref(), crate::instance_names::Os::this());
+        let expected = if runs_as_its_own_user(command, args) { &n.signer_etc } else { &n.node_etc };
+        let expected = sysroot.join(expected.trim_start_matches('/'));
+        if !same_dir(&folder, &expected) {
             bail!(
-                "`nucleus {command}` does not run in this test instance: its configuration folder {} does not carry the \
-                 instance prefix ({}); install it with tools/deploy/install-node-binary.sh or setup-signer-user.sh",
+                "`nucleus {command}` does not run in this test instance: its configuration folder {} is not the \
+                 instance's {} (install it with tools/deploy/install-node-binary.sh or setup-signer-user.sh)",
                 folder.display(),
-                inputs.prefix.as_deref().unwrap_or("unset")
+                expected.display()
             );
         }
         inputs.current_dir = Some(inputs.workspace_root.clone());
+        inputs.signer_command = runs_as_its_own_user(command, args);
     }
     let report = report(&inputs);
     if !report.passes() {
@@ -1069,7 +1091,7 @@ mod tests {
             engineer_draft_prs: Ok(0),
             prefix: Some(PREFIX.into()),
             backup_staging: root.join("staging"),
-            node_key_file: format!("~/.config/{PREFIX}/node-key.pk8"),
+            node_key_file: crate::instance_names::names_for(Some(PREFIX), crate::instance_names::Os::this()).signer_key,
             broker_socket: broker_socket(PREFIX),
             claude_config: Some(root.join(CLAUDE_CONFIG_DIR_NAME)),
             ..Inputs::default()
@@ -1407,22 +1429,23 @@ mod tests {
         // names the live workspace L.
         // Its folder carries the prefix (package 2: /etc/<prefix>-node).
         let (base, l) = (root(), root());
-        let c = base.path().join(format!("{PREFIX}-node"));
-        std::fs::create_dir(&c).unwrap();
+        let n = crate::instance_names::names_for(Some(PREFIX), crate::instance_names::Os::this());
+        let c = base.path().join(n.node_etc.trim_start_matches('/'));
+        std::fs::create_dir_all(&c).unwrap();
         marked(&c, true);
         marked(l.path(), false);
         std::fs::write(c.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
         let args = vec![OsString::from("serve")];
         let roots = roots_for(&args, &c, None, None);
         assert_eq!(roots.resolved, l.path());
-        assert!(gate("node", &args, &roots, &loaded(l.path(), |_| {})).is_err());
+        assert!(gate_under("node", &args, &roots, &loaded(l.path(), |_| {}), base.path()).is_err());
         // With a test workspace the daemon is admitted from its own folder.
         marked(l.path(), true);
         let roots = roots_for(&args, &c, None, None);
-        let admitted = gate("node", &args, &roots, &loaded(l.path(), |i| {
+        let admitted = gate_under("node", &args, &roots, &loaded(l.path(), |i| {
             i.current_dir = Some(PathBuf::from("/etc/elsewhere"));
             i.nodes_enabled = true;
-        }));
+        }), base.path());
         assert!(admitted.is_ok(), "{admitted:?}");
     }
 
@@ -1434,8 +1457,9 @@ mod tests {
     fn package2_signer_runs_from_its_test_configuration_folder() {
         let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
         let base = root();
-        let c = base.path().join(format!("{PREFIX}-signer"));
-        std::fs::create_dir(&c).unwrap();
+        let n = crate::instance_names::names_for(Some(PREFIX), crate::instance_names::Os::this());
+        let c = base.path().join(n.signer_etc.trim_start_matches('/'));
+        std::fs::create_dir_all(&c).unwrap();
         let l = root();
         marked(&c, true);
         marked(l.path(), true);
@@ -1444,7 +1468,7 @@ mod tests {
             let args = a(&[sub]);
             assert!(runs_from_its_own_folder("node", &args) && runs_as_its_own_user("node", &args));
             let roots = roots_for(&args, &c, None, None);
-            let ok = gate("node", &args, &roots, &loaded(l.path(), |i| i.current_dir = Some(PathBuf::from("/elsewhere"))));
+            let ok = gate_under("node", &args, &roots, &loaded(l.path(), |i| i.current_dir = Some(PathBuf::from("/elsewhere"))), base.path());
             assert!(ok.is_ok(), "{sub}: {ok:?}");
         }
         // Without the change the working-folder rule refused it: a command
@@ -1454,16 +1478,34 @@ mod tests {
         // A live workspace is refused.
         marked(l.path(), false);
         let roots = roots_for(&a(&["signer"]), &c, None, None);
-        assert!(gate("node", &a(&["signer"]), &roots, &loaded(l.path(), |_| {})).is_err());
-        // A configuration folder without the prefix (the live /etc/nucleus-signer) is refused.
+        assert!(gate_under("node", &a(&["signer"]), &roots, &loaded(l.path(), |_| {}), base.path()).is_err());
         marked(l.path(), true);
-        let live_named = base.path().join("nucleus-signer");
-        std::fs::create_dir(&live_named).unwrap();
-        marked(&live_named, true);
-        std::fs::write(live_named.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
-        let roots = roots_for(&a(&["signer"]), &live_named, None, None);
-        let e = gate("node", &a(&["signer"]), &roots, &loaded(l.path(), |_| {})).unwrap_err();
-        assert!(format!("{e:#}").contains("does not carry the instance prefix"), "{e:#}");
+        // P2-03: a folder that only contains the prefix's text, and the live
+        // folder, are refused; so is the live socket or key with nodes off.
+        for other in [format!("srv/{PREFIX}-signer-x"), "etc/nucleus-signer".to_string()] {
+            let o = base.path().join(other);
+            std::fs::create_dir_all(&o).unwrap();
+            marked(&o, true);
+            std::fs::write(o.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
+            let roots = roots_for(&a(&["signer"]), &o, None, None);
+            let e = gate_under("node", &a(&["signer"]), &roots, &loaded(l.path(), |_| {}), base.path()).unwrap_err();
+            assert!(format!("{e:#}").contains("is not the instance's"), "{e:#}");
+        }
+        let roots = roots_for(&a(&["signer"]), &c, None, None);
+        let live = crate::instance_names::names_for(None, crate::instance_names::Os::this());
+        let e = gate_under(
+            "node",
+            &a(&["signer"]),
+            &roots,
+            &loaded(l.path(), move |i| {
+                i.nodes_enabled = false;
+                i.node_signer_socket = Some(live.signer_socket.clone());
+                i.node_key_file = live.signer_key.clone();
+            }),
+            base.path(),
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("Node signer"), "{e:#}");
     }
 
     /// Change 5: the sessions' configuration folder is inside the root.

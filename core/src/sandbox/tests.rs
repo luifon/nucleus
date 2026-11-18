@@ -1085,3 +1085,35 @@ fn q6_the_doctor_accepts_the_fallback_and_nothing_else_in_the_user_file() {
     assert!(!doctor::passed(&checks));
     assert_eq!(status_of(&checks, "user fallback"), None);
 }
+
+/// ADR-049 package 2 fix round, P2-09: in a test instance every profile's
+/// denyWrite names the instance's own Claude folder's settings, hooks and
+/// login, and an agentic session gets the whole folder denied even before
+/// it exists; `agentic_workspace_write` cannot name it. A live workspace's
+/// lists do not change.
+#[test]
+fn test_instance_claude_folder_is_protected() {
+    let f = fixture();
+    let live = sandbox(&f, SandboxConfig::default());
+    let live_lists: Vec<_> = [WriteProfile::Interactive, WriteProfile::Agentic].iter().map(|p| live.lists(*p)).collect();
+    std::fs::write(f.ws.join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
+    let sb = sandbox(&f, SandboxConfig::default());
+    let c = f.ws.join("claude-config");
+    assert!(!c.exists());
+    for p in [WriteProfile::Interactive, WriteProfile::Agentic, WriteProfile::Code] {
+        let deny = sb.lists(p).deny_write;
+        for n in ["settings.json", "settings.local.json", "hooks", ".credentials.json", ".claude.json"] {
+            assert!(deny.contains(&s(&c.join(n))), "{p:?}: {n} not in {deny:?}");
+        }
+    }
+    assert!(sb.lists(WriteProfile::Agentic).deny_write.contains(&s(&c)));
+    let mut cfg = SandboxConfig::default();
+    cfg.agentic_workspace_write = vec!["claude-config".into()];
+    assert!(Sandbox::new(cfg, paths(&f)).is_err());
+    assert!(crate::approvals::seal::is_claude_settings(&c.join("settings.json")));
+    // Live: unchanged.
+    std::fs::remove_file(f.ws.join("nucleus.toml")).unwrap();
+    let again: Vec<_> = [WriteProfile::Interactive, WriteProfile::Agentic].iter().map(|p| live.lists(*p)).collect();
+    assert_eq!(live_lists, again);
+    assert!(!live_lists[0].deny_write.iter().any(|d| d.contains("claude-config")));
+}

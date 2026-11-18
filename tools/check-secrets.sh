@@ -94,7 +94,21 @@ if git -C "$WORKSPACE_ROOT" rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1;
   repo_skills="$(git -C "$WORKSPACE_ROOT" ls-tree -r --name-only HEAD -- .claude/skills 2>/dev/null | cut -d/ -f3 | sort -u || true)"
 fi
 PRIVATE_SKILLS=()
-for tree in "$HOME/.claude/skills" "$MAIN_CHECKOUT/.nucleus/.claude/skills"; do
+# ADR-049 package 2 fix round, P2-05: in a test instance (its workspace's
+# nucleus.toml marks it, read through tools/deploy/instance-names.sh) the
+# skill trees are the instance's own: its Claude folder and its workspace's
+# private tree, never the OS user's ~/.claude or a main checkout's.
+GLOBAL_SKILLS="$HOME/.claude/skills"
+PRIVATE_TREE="$MAIN_CHECKOUT/.nucleus/.claude/skills"
+if [ -e "$WORKSPACE_ROOT/nucleus.toml" ] && grep -q instance "$WORKSPACE_ROOT/nucleus.toml" 2>/dev/null; then
+  # shellcheck source=tools/deploy/instance-names.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/deploy/instance-names.sh"
+  if ! instance_names "$WORKSPACE_ROOT" >/dev/null || [ "${INSTANCE_KIND:-}" = test ]; then
+    GLOBAL_SKILLS="$WORKSPACE_ROOT/claude-config/skills"
+    PRIVATE_TREE="$WORKSPACE_ROOT/.nucleus/.claude/skills"
+  fi
+fi
+for tree in "$GLOBAL_SKILLS" "$PRIVATE_TREE"; do
   [ -d "$tree" ] || continue
   for d in "$tree"/*/; do
     [ -d "$d" ] || continue                                        # unmatched glob

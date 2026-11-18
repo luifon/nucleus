@@ -64,10 +64,14 @@ def main() -> int:
     repo = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or ""
     candidates = [os.path.join(config_dir, "skills", bare, "SKILL.md")]
     if repo:
+        # ADR-049 package 2 fix round, P2-06: a test instance's worktree
+        # never stamps another checkout's private skills; it uses its own
+        # .nucleus. A live worktree keeps the main checkout's tree.
+        main = main_checkout(repo)
+        if main != repo and (marked_test(repo) or marked_test(main)):
+            main = repo
         candidates.append(
-            os.path.join(
-                main_checkout(repo), ".nucleus", ".claude", "skills", bare, "SKILL.md"
-            )
+            os.path.join(main, ".nucleus", ".claude", "skills", bare, "SKILL.md")
         )
         candidates.append(os.path.join(repo, ".claude", "skills", bare, "SKILL.md"))
 
@@ -76,6 +80,35 @@ def main() -> int:
         if os.path.isfile(path):
             stamp(path, today)
     return 0
+
+
+def marked_test(root: str) -> bool:
+    """True unless <root>/nucleus.toml is missing, or is TOML whose
+    instance.test is false or absent (core/src/instance.rs marked_test, fail
+    closed). Without a TOML reader (Python before 3.11), any mention of
+    `instance` counts as a test instance."""
+    path = os.path.join(root, "nucleus.toml")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        return b"instance" in raw
+    try:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except Exception:
+        return True
+    inst = doc.get("instance")
+    if inst is None:
+        return False
+    if not isinstance(inst, dict):
+        return True
+    return inst.get("test", False) is not False
 
 
 def main_checkout(repo: str) -> str:

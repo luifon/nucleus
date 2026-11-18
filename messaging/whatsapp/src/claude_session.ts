@@ -604,6 +604,19 @@ export function buildClaudeArgs(
   return args;
 }
 
+/** The start environment of a session's `claude` process (launchWindow). */
+export function launchEnv(opts: SpawnOptions): Record<string, string> {
+  const env: Record<string, string> = { ...(opts.env ?? {}) };
+  if (opts.agentLabel && env.NUCLEUS_AGENT === undefined) env.NUCLEUS_AGENT = opts.agentLabel;
+  // Every Nucleus session is marked in its `claude` start environment,
+  // which its tool commands cannot change (proc_tree.ts).
+  if (env.NUCLEUS_SESSION === undefined) env.NUCLEUS_SESSION = opts.sessionKind ?? "agent";
+  // ADR-049 package 2: a test instance's own Claude folder, replacing a
+  // caller's value; a live session's environment is not touched.
+  Object.assign(env, sessionConfigEnv(opts.workspaceRoot));
+  return env;
+}
+
 /** ADR-049 package 2: `{ CLAUDE_CONFIG_DIR }` for a test instance's session
  *  (the folder created, mode 0700); `{}` for a live one. */
 export function sessionConfigEnv(workspaceRoot: string): Record<string, string> {
@@ -628,12 +641,7 @@ async function launchWindow(
 ): Promise<string | null> {
   const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
 
-  const env: Record<string, string> = { ...(opts.env ?? {}) };
-  if (opts.agentLabel && env.NUCLEUS_AGENT === undefined) env.NUCLEUS_AGENT = opts.agentLabel;
-  // Every Nucleus session is marked in its `claude` start environment,
-  // which its tool commands cannot change (proc_tree.ts).
-  if (env.NUCLEUS_SESSION === undefined) env.NUCLEUS_SESSION = opts.sessionKind ?? "agent";
-  Object.assign(env, sessionConfigEnv(opts.workspaceRoot));
+  const env = launchEnv(opts);
   const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}claude ${args.map(shellQuote).join(" ")}`;
 
   // Target the window by its server-unique id (`@N`), never by
