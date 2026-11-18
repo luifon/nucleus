@@ -485,6 +485,13 @@ impl Session {
         if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
             env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
         }
+        // ADR-049 package 2: a test instance's sessions use their own Claude
+        // Code configuration folder inside the workspace root (settings,
+        // hooks, login, transcripts, skills, CLAUDE.md, .claude.json).
+        env.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
+        if let Some(dir) = session_config_dir(opts)? {
+            env.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned()));
+        }
         let inner = format!(
             "cd {} && {}{} {}",
             shell_quote(&opts.workspace_root.to_string_lossy()),
@@ -1631,9 +1638,14 @@ pub(crate) fn build_claude_args(
         args.push("--disallowed-tools".into());
         args.push(disallowed_tools.join(" "));
     }
-    if !opts.allowed_tools.is_empty() {
+    // ADR-049 package 2: a test instance's allow list holds no MCP tool.
+    let allowed = crate::instance::session_allowed_tools(
+        &opts.allowed_tools,
+        crate::instance::session_instance(&opts.workspace_root, opts.state_root.as_deref()).test,
+    );
+    if !allowed.is_empty() {
         args.push("--allowed-tools".into());
-        args.push(opts.allowed_tools.join(" "));
+        args.push(allowed.join(" "));
     }
     args
 }
@@ -1664,12 +1676,22 @@ pub fn project_dir_name(dir: &Path) -> String {
 
 pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> PathBuf {
     let encoded = project_dir_name(workspace_root);
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home)
-        .join(".claude")
-        .join("projects")
-        .join(encoded)
-        .join(format!("{}.jsonl", session_id))
+    // `~/.claude/projects`, or a test instance's own configuration folder
+    // (ADR-049 package 2, crate::instance::claude_home).
+    crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
+}
+
+/// The `CLAUDE_CONFIG_DIR` of a session (a test instance only), created
+/// with mode 0700. None for a live instance.
+pub(crate) fn session_config_dir(opts: &SpawnOptions) -> Result<Option<PathBuf>> {
+    let Some(dir) = crate::instance::claude_config_dir(&opts.workspace_root, opts.state_root.as_deref()) else {
+        return Ok(None);
+    };
+    if !dir.is_dir() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    }
+    Ok(Some(dir))
 }
 
 /// True when a window with id `target` (`@N`) exists on the tmux server.
@@ -3306,14 +3328,60 @@ mod tests {
             opts.no_tools = no_tools;
             for resuming in [false, true] {
                 let args = build_claude_args("sid", resuming, &opts, None);
-                assert_eq!(deny_value(&args).as_deref(), Some("WebFetch mcp__claude_ai_*"), "no_tools={no_tools} resuming={resuming}");
+                assert_eq!(deny_value(&args).as_deref(), Some("WebFetch mcp__claude_ai_* mcp__*"), "no_tools={no_tools} resuming={resuming}");
             }
         }
         // A worktree session whose Nucleus state folder is the test instance.
         let worktree = tempfile::tempdir().unwrap();
         let mut opts = args_test_opts(worktree.path(), vec![]);
         opts.state_root = Some(ws.path().to_path_buf());
-        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)).as_deref(), Some("mcp__claude_ai_*"));
+        assert_eq!(deny_value(&build_claude_args("sid", false, &opts, None)).as_deref(), Some("mcp__claude_ai_* mcp__*"));
+    }
+
+    /// ADR-049 package 2, change 4: every MCP tool is denied, and a
+    /// profile's allow list cannot name one.
+    #[test]
+    fn test_instance_sessions_deny_every_mcp_tool() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
+        let mut opts = args_test_opts(ws.path(), vec![]);
+        opts.allowed_tools = vec!["mcp__playwright__browser_navigate".into(), "Bash(nucleus tasks:*)".into()];
+        let args = build_claude_args("sid", false, &opts, None);
+        assert!(deny_value(&args).unwrap().split(' ').any(|r| r == "mcp__*"));
+        let allowed = args.windows(2).find(|w| w[0] == "--allowed-tools").map(|w| w[1].clone());
+        assert_eq!(allowed.as_deref(), Some("Bash(nucleus tasks:*)"));
+        // A live instance keeps its allow list.
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
+        let args = build_claude_args("sid", false, &opts, None);
+        let allowed = args.windows(2).find(|w| w[0] == "--allowed-tools").map(|w| w[1].clone());
+        assert_eq!(allowed.as_deref(), Some("mcp__playwright__browser_navigate Bash(nucleus tasks:*)"));
+    }
+
+    /// ADR-049 package 2, change 5: a test instance's session gets its own
+    /// CLAUDE_CONFIG_DIR inside the root, and every transcript reader looks
+    /// there; a live one gets none.
+    #[test]
+    fn test_instance_sessions_use_their_own_claude_config_folder() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("nucleus.toml"), "[instance]\ntest = true\n").unwrap();
+        let opts = args_test_opts(ws.path(), vec![]);
+        let dir = session_config_dir(&opts).unwrap().unwrap();
+        assert_eq!(dir, ws.path().join("claude-config"));
+        assert!(dir.is_dir());
+        let conf = ws.path().join("claude-config/projects");
+        assert!(transcript_path_for(ws.path(), "sid").starts_with(&conf));
+        assert!(crate::session_index::transcripts_dir(ws.path()).starts_with(&conf));
+        let cfg = crate::config::UsageConfig::default();
+        assert_eq!(crate::usage::claude_projects_dir(ws.path(), &cfg), conf);
+        let roots = crate::skills::LibraryRoots::for_workspace(ws.path());
+        assert_eq!(roots.global.as_deref(), Some(ws.path().join("claude-config/skills").as_path()));
+        // Live: no folder, the transcripts under ~/.claude.
+        let live = tempfile::tempdir().unwrap();
+        std::fs::write(live.path().join("nucleus.toml"), "[instance]\ntest = false\n").unwrap();
+        let opts = args_test_opts(live.path(), vec![]);
+        assert_eq!(session_config_dir(&opts).unwrap(), None);
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(transcript_path_for(live.path(), "sid").starts_with(std::path::Path::new(&home).join(".claude/projects")));
     }
 
     #[test]

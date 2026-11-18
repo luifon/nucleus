@@ -15,7 +15,10 @@ for anything that isn't a `Skill` invocation or a skill we can't locate in the
 skill trees below. NEVER blocks or errors out — always exits 0.
 
 Skill trees (ADR-008), every existing match is stamped:
-  - user-global:        $HOME/.claude/skills/<name>/SKILL.md
+  - user-global:        $HOME/.claude/skills/<name>/SKILL.md, or
+                        $CLAUDE_CONFIG_DIR/skills/<name>/SKILL.md when the
+                        session has its own configuration folder (a test
+                        instance, ADR-049 package 2)
   - operator-private:   <main checkout>/.nucleus/.claude/skills/<name>/SKILL.md
                         (gitignored; loaded via --add-dir .nucleus). The main
                         checkout is resolved through git's common dir, because
@@ -57,8 +60,9 @@ def main() -> int:
         return 0  # defensive: never let a weird name escape the skill trees
 
     home = os.environ.get("HOME") or os.path.expanduser("~")
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
     repo = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or ""
-    candidates = [os.path.join(home, ".claude", "skills", bare, "SKILL.md")]
+    candidates = [os.path.join(config_dir, "skills", bare, "SKILL.md")]
     if repo:
         candidates.append(
             os.path.join(

@@ -8,14 +8,14 @@
 import { spawn, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
-import { statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
-import { sessionDenyRules } from "./instance.js";
+import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 
 const execAsync = promisify(exec);
 
@@ -412,7 +412,9 @@ export function projectDirName(dir: string): string {
 
 export function transcriptPathFor(workspaceRoot: string, sessionId: string): string {
   const encoded = projectDirName(workspaceRoot);
-  return path.join(os.homedir(), ".claude", "projects", encoded, `${sessionId}.jsonl`);
+  // ~/.claude, or a test instance's own configuration folder (ADR-049
+  // package 2, instance.ts claudeHome).
+  return path.join(claudeHome(workspaceRoot), "projects", encoded, `${sessionId}.jsonl`);
 }
 
 /** The variables that identify a Nucleus session (core proc_tree::SESSION_VARS). */
@@ -594,10 +596,21 @@ export function buildClaudeArgs(
   if (disallowed.length) {
     args.push("--disallowed-tools", disallowed.join(" "));
   }
-  if (opts.allowedTools?.length) {
-    args.push("--allowed-tools", opts.allowedTools.join(" "));
+  // ADR-049 package 2: a test instance's allow list holds no MCP tool.
+  const allowed = sessionAllowedTools(opts.allowedTools, sessionTestRoot(opts.workspaceRoot) !== null);
+  if (allowed.length) {
+    args.push("--allowed-tools", allowed.join(" "));
   }
   return args;
+}
+
+/** ADR-049 package 2: `{ CLAUDE_CONFIG_DIR }` for a test instance's session
+ *  (the folder created, mode 0700); `{}` for a live one. */
+export function sessionConfigEnv(workspaceRoot: string): Record<string, string> {
+  const dir = claudeConfigDir(workspaceRoot);
+  if (dir === null) return {};
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return { CLAUDE_CONFIG_DIR: dir };
 }
 
 /** Create one tmux window running claude, dismiss the trust prompt, wait for
@@ -620,6 +633,7 @@ async function launchWindow(
   // Every Nucleus session is marked in its `claude` start environment,
   // which its tool commands cannot change (proc_tree.ts).
   if (env.NUCLEUS_SESSION === undefined) env.NUCLEUS_SESSION = opts.sessionKind ?? "agent";
+  Object.assign(env, sessionConfigEnv(opts.workspaceRoot));
   const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}claude ${args.map(shellQuote).join(" ")}`;
 
   // Target the window by its server-unique id (`@N`), never by

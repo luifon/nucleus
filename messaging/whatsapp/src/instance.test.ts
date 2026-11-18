@@ -10,11 +10,12 @@ import { DatabaseSync } from "node:sqlite";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
 import { OutboundDrain } from "./outbound_drain.js";
 import { buildRules } from "./secret_filter.js";
-import { buildClaudeArgs } from "./claude_session.js";
+import { buildClaudeArgs, sessionConfigEnv, transcriptPathFor } from "./claude_session.js";
 import { loadConfig } from "./config.js";
 import { botTransport, fileSender, outboundFilePath, type FileLine } from "./file_transport.js";
 import {
   CONNECTOR_DENY,
+  MCP_DENY,
   DEFAULT_PREFIX,
   markedTest,
   prefixProblem,
@@ -81,8 +82,8 @@ test("F1: the bot's config decides like the marker", () => {
 
 test("test instance: the connector deny rule is added once", () => {
   assert.deepEqual(withConnectorDeny(["WebFetch"], false), ["WebFetch"]);
-  assert.deepEqual(withConnectorDeny(["WebFetch"], true), ["WebFetch", CONNECTOR_DENY]);
-  assert.deepEqual(withConnectorDeny(["WebFetch", CONNECTOR_DENY], true), ["WebFetch", CONNECTOR_DENY]);
+  assert.deepEqual(withConnectorDeny(["WebFetch"], true), ["WebFetch", CONNECTOR_DENY, MCP_DENY]);
+  assert.deepEqual(withConnectorDeny(["WebFetch", CONNECTOR_DENY, MCP_DENY], true), ["WebFetch", CONNECTOR_DENY, MCP_DENY]);
   assert.equal(CONNECTOR_DENY, "mcp__claude_ai_*");
 });
 
@@ -91,11 +92,11 @@ test("test instance: every session starts with --disallowed-tools mcp__claude_ai
   marked(root, true);
   for (const resuming of [false, true]) {
     const args = buildClaudeArgs({ workspaceRoot: root, tmuxSession: "t", disallowedTools: ["WebFetch"] }, "sid", resuming, undefined);
-    assert.equal(denyValue(args), `WebFetch ${CONNECTOR_DENY}`, `resuming=${resuming}`);
+    assert.equal(denyValue(args), `WebFetch ${CONNECTOR_DENY} ${MCP_DENY}`, `resuming=${resuming}`);
   }
   // A quoted table name counts too (F1).
   fs.writeFileSync(path.join(root, "nucleus.toml"), '["instance"]\ntest = true\n');
-  assert.equal(denyValue(buildClaudeArgs({ workspaceRoot: root, tmuxSession: "t" }, "sid", false, undefined)), CONNECTOR_DENY);
+  assert.equal(denyValue(buildClaudeArgs({ workspaceRoot: root, tmuxSession: "t" }, "sid", false, undefined)), `${CONNECTOR_DENY} ${MCP_DENY}`);
 });
 
 test("outside a test instance a session keeps its own deny rules", () => {
@@ -268,4 +269,41 @@ test("F10: the bot's transport comes from its config: a test instance writes the
   assert.equal(t.mode, "whatsapp");
   await t.start(() => assert.fail("file mode in a live instance"));
   assert.equal(connects, 1);
+});
+
+// ── ADR-049 package 2 ────────────────────────────────────────────────────
+
+test("package 2, change 4: a test instance's session denies every MCP tool and allows none", () => {
+  const root = tmp("nucleus-instance-");
+  marked(root, true);
+  const args = buildClaudeArgs(
+    { workspaceRoot: root, tmuxSession: "t", allowedTools: ["mcp__playwright__browser_navigate", "Bash(nucleus tasks:*)"] },
+    "sid",
+    false,
+    undefined,
+  );
+  assert.ok(denyValue(args)!.split(" ").includes("mcp__*"));
+  assert.equal(args[args.indexOf("--allowed-tools") + 1], "Bash(nucleus tasks:*)");
+  const live = tmp("nucleus-instance-");
+  marked(live, false);
+  const liveArgs = buildClaudeArgs(
+    { workspaceRoot: live, tmuxSession: "t", allowedTools: ["mcp__playwright__browser_navigate"] },
+    "sid",
+    false,
+    undefined,
+  );
+  assert.equal(liveArgs[liveArgs.indexOf("--allowed-tools") + 1], "mcp__playwright__browser_navigate");
+});
+
+test("package 2, change 5: a test instance's session gets its own CLAUDE_CONFIG_DIR and transcripts there", () => {
+  const root = tmp("nucleus-instance-");
+  marked(root, true);
+  const env = sessionConfigEnv(root);
+  assert.equal(env.CLAUDE_CONFIG_DIR, path.join(root, "claude-config"));
+  assert.equal(fs.statSync(env.CLAUDE_CONFIG_DIR).mode & 0o777, 0o700);
+  assert.ok(transcriptPathFor(root, "sid").startsWith(path.join(root, "claude-config", "projects") + path.sep));
+  const live = tmp("nucleus-instance-");
+  marked(live, false);
+  assert.deepEqual(sessionConfigEnv(live), {});
+  assert.ok(transcriptPathFor(live, "sid").startsWith(path.join(os.homedir(), ".claude", "projects") + path.sep));
 });

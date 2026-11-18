@@ -315,3 +315,146 @@ checks C1, C2, C4, C5) found four problems.
   (ADR-009 lists it). Fix: `.env.example` sets `NUCLEUS_PERSONA_CHAT=assistant`.
   That the dashboard reads `.env` only at start, and needs a restart after
   a change, is expected behaviour.
+
+## Package 2: before checks C3, C6, C7 and C8
+
+Five changes from the plan for the remaining checks (change 6, the trust
+screen, is not built: Nucleus still answers it as today). Each claim of the
+plan was checked against the code first; the corrections are noted below.
+
+### 1. The signer and keygen run in a test instance
+
+`nucleus node signer` and `nucleus node keygen` run from the signer's
+root-owned configuration folder, whose `.env` names the workspace. The gate
+refused them in a test instance by the working-folder rule (the plan's
+claim is right). `core/src/instance.rs` `runs_from_its_own_folder` now
+covers `serve`, `signer` and `keygen`; the kind rule still applies (the
+configuration folder and the workspace must both be test instances), and in
+a test instance the configuration folder's path must carry the instance
+prefix (`gate`). They run as the signer's own OS user and start no session,
+so they do not move to the instance's tmux folder (`runs_as_its_own_user`).
+Test: `package2_signer_runs_from_its_test_configuration_folder`.
+
+### 2. The signer's machine-wide names come from the prefix
+
+`tools/deploy/instance-names.sh` (new, sourced by every install script)
+reads `NUCLEUS_LAUNCHD_PREFIX` (environment, else the workspace `.env`).
+With the default prefix nothing changes. With another prefix
+`tools/deploy/setup-signer-user.sh` derives every name: the user
+(`<unit prefix>-signer`, `_<prefix without dots and dashes>signer` on
+macOS), `/usr/local/lib/<prefix>-signer`, `/etc/<prefix>-signer`
+(`/usr/local/etc/…` on macOS), `/var/lib/<prefix>-signer`
+(`/var/db/…`), the socket `/run/<prefix>-signer/signer.sock`
+(`/var/db/<prefix>-signer-run/…`), the key `<state>/node-key.pk8`, the
+systemd unit `<unit prefix>-signer.service`, the LaunchDaemon label
+`<prefix>.signer`. The unit and the plist are rendered from the same
+templates with `nucleus-signer` and `dev.nucleus.signer` replaced, which
+covers `RuntimeDirectory`, `StateDirectory`, `ReadWritePaths`,
+`WorkingDirectory`, `ExecStart` and the log path. The signer's `.env`
+also gets `NUCLEUS_LAUNCHD_PREFIX`, so its own gate checks the prefix. The
+socket and the key file carry the prefix, which the check's "Node signer"
+rule requires. Test: "test-instance prefix: the node job's paths and the
+signer's names come from the prefix" (`tools/tests/test-deploy-scripts.sh`).
+
+### 3. The node job's install paths come from the prefix
+
+The plan's claim is right: the node job ran `/usr/local/lib/nucleus-node/nucleus`
+from `/etc/nucleus-node` for any prefix. `tools/systemd/install.sh` and
+`tools/launchd/install.sh` now render the node template with
+`/usr/local/lib/<prefix>-node` and `/etc/<prefix>-node`, and
+`tools/deploy/install-node-binary.sh` installs there (and names the
+`<unit prefix>-node.service` to restart). A test node daemon and a live one
+can then exist on one machine. The job manifest and the generated templates
+are unchanged (`cargo test -p deploy` passes its drift check), so nothing was
+regenerated. Test: the same shell test.
+
+Default prefix: the rendered node unit and plist, the node binary install's
+dry run, and the signer setup's dry runs (Linux as the workspace user, Linux
+as root, macOS) were recorded from the scripts before this change in
+`tools/tests/golden/` (with the machine's box folder, user, group, uid and
+binary replaced by placeholders), together with the two signer templates.
+The test "default prefix: node units, node binary install and signer setup
+are byte-identical to before" compares every one; it passes.
+
+### 4. No MCP tool in a test instance's sessions
+
+In a test instance every session gets `--disallowed-tools … mcp__*` next to
+`mcp__claude_ai_*`, and its `--allowed-tools` loses every `mcp__` entry
+(`core/src/instance.rs` `with_connector_deny`, `session_allowed_tools`;
+`messaging/whatsapp/src/instance.ts` `withConnectorDeny`,
+`sessionAllowedTools`). Claude Code's documentation, "Configure
+permissions": "Rules are evaluated in order: deny, then ask, then allow. The
+first match in that order determines the outcome, and rule specificity
+doesn't change the order." and "Deny and ask rules also accept glob patterns
+in the tool-name position. The pattern must match the full tool name: `"*"`
+matches every tool, and `"mcp__*"` matches every MCP tool across all
+servers." The CLI reference: `--disallowedTools` "Deny rules. … `"mcp__*"`
+removes every MCP tool". A project's `.mcp.json` server is an MCP server
+like any other (its tools are `mcp__<server>__<tool>`), so the rule removes
+its tools too, whatever `.claude/settings.json` enables. Tests:
+`test_instance_sessions_deny_every_mcp_tool` (Rust), "package 2, change 4: …"
+(TypeScript).
+
+### 5. A separate Claude Code configuration folder
+
+`CLAUDE_CONFIG_DIR` is documented. The environment-variable reference:
+"Override the configuration directory (default: `~/.claude`). All settings,
+session history, and plugins are stored under this path." The `.claude`
+directory page: "If you set `CLAUDE_CONFIG_DIR`, every `~/.claude` path on
+this page lives under that directory instead. The same applies to
+`.claude.json`, which otherwise sits at `~/.claude.json`." That page lists
+`~/.claude/CLAUDE.md`, `~/.claude/settings.json` (permissions, hooks),
+`~/.claude/skills/`, `~/.claude/projects/` (transcripts and auto memory)
+and `.claude.json` ("account details, MCP server configurations, per-project
+state such as trust decisions"). The authentication page: Claude Code
+"keeps the `.credentials.json` file under that directory instead … and keys
+the macOS Keychain entry to that directory too". So the folder moves the
+settings and hooks, the login, the transcripts, the user skills, the user
+`CLAUDE.md`, the user MCP servers and the trust decisions.
+
+In a test instance every session Nucleus starts gets
+`CLAUDE_CONFIG_DIR=<root>/claude-config` (created, mode 0700): Rust
+`core/src/claude_session.rs` `launch_window` → `session_config_dir`
+(control side and the node daemon's worker sessions, which use the same
+Session code), TypeScript `messaging/whatsapp/src/claude_session.ts`
+`launchWindow` → `sessionConfigEnv`. A live instance gets nothing. The
+readers that follow the same folder (`core/src/instance.rs` `claude_home`,
+`claude_projects_dir`, `claude_home_of_this_process`):
+
+- the transcript path: `claude_session::transcript_path_for`, TypeScript
+  `transcriptPathFor` (the chat engine uses it);
+- the session search index: `session_index::transcripts_dir`, also used by
+  the agent-message reader (`agent_msg`), the knowledge review and the
+  skill-gap learner's transcript sweep;
+- the usage refresh: `usage::claude_projects_dir` (for the sources and the
+  orphan project mapping);
+- the operator-session readers of ADR-042: `agents::repo_sessions::projects_root`,
+  `agents::evidence::find_transcript`;
+- `nucleus sandbox collect`'s default transcripts folder;
+- the user skills: `skills::global_skills_root`, `global_archive_root`,
+  `LibraryRoots::for_workspace`;
+- the skill-use hook `tools/stamp-skill-last-used.py`: it reads
+  `CLAUDE_CONFIG_DIR` from the session's environment.
+
+The trust state is in `.claude.json` inside the folder; Nucleus reads no
+trust state, it answers the trust screen as before. `nucleus instance check`
+has the row "Claude config": in a test instance the folder must be inside
+the workspace root (a link out of it is refused). Cost: the operator logs in
+once into that folder on each machine. Tests:
+`test_instance_sessions_use_their_own_claude_config_folder`,
+`package2_claude_config_folder_inside_the_root` (Rust), "package 2, change
+5: …" (TypeScript), "skill-use hook: a session with CLAUDE_CONFIG_DIR stamps
+the skill in that folder" (shell).
+
+Not changed, and why:
+
+- The credential scan (`nucleus secrets scan`) reads the OS user's
+  `~/.claude` (history, transcripts). It only reads, and its subject is the
+  user's own files.
+- The write sandbox's protected list (ADR-041) names `~/.claude/settings.json`;
+  with the sandbox on in a test instance it does not also name the test
+  folder's `settings.json`. The sandbox is off by default.
+
+Every new test fails without its change: the Rust ones in one build with
+the changes reverted, the TypeScript ones with each change reverted, the
+shell ones against the previous scripts.

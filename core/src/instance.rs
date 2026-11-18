@@ -234,6 +234,8 @@ pub fn broker_socket(prefix: &str) -> PathBuf {
 pub struct Current {
     pub test: bool,
     pub prefix: Option<String>,
+    /// The workspace root the gate resolved.
+    pub root: Option<PathBuf>,
 }
 
 static CURRENT: std::sync::OnceLock<Current> = std::sync::OnceLock::new();
@@ -251,7 +253,7 @@ pub fn broker_socket_of_this_process() -> PathBuf {
         return PathBuf::from(v);
     }
     match current() {
-        Some(Current { test: true, prefix: Some(p) }) => broker_socket(p),
+        Some(Current { test: true, prefix: Some(p), .. }) => broker_socket(p),
         _ => PathBuf::from(crate::broker::client::DEFAULT_SOCKET),
     }
 }
@@ -320,10 +322,86 @@ fn env_file_value(path: &Path, key: &str) -> Option<String> {
 /// [`CONNECTOR_DENY`] when `test` is true and the list does not hold it.
 pub fn with_connector_deny(configured: &[String], test: bool) -> Vec<String> {
     let mut out = configured.to_vec();
-    if test && !out.iter().any(|r| r == CONNECTOR_DENY) {
-        out.push(CONNECTOR_DENY.to_string());
+    if test {
+        for rule in [CONNECTOR_DENY, MCP_DENY] {
+            if !out.iter().any(|r| r == rule) {
+                out.push(rule.to_string());
+            }
+        }
     }
     out
+}
+
+/// Every MCP tool, of every server (package 2, change 4): a test instance's
+/// sessions use no MCP server, also not a project's `.mcp.json` servers
+/// (the Playwright browser with the operator's logins). Claude Code
+/// evaluates deny rules before allow rules, and a bare-name glob deny
+/// removes the tools from the session.
+pub const MCP_DENY: &str = "mcp__*";
+
+/// The allow list a session starts with: in a test instance without any
+/// `mcp__` entry (a deny rule wins anyway; this keeps the arguments plain).
+pub fn session_allowed_tools(configured: &[String], test: bool) -> Vec<String> {
+    if !test {
+        return configured.to_vec();
+    }
+    configured.iter().filter(|r| !r.starts_with("mcp__")).cloned().collect()
+}
+
+/// The instance a session belongs to: a test instance when the process's
+/// gate admitted one, or when the session's Nucleus state folder, its
+/// working folder or a folder of this process is marked. `root` is that
+/// test instance's workspace root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInstance {
+    pub test: bool,
+    pub root: Option<PathBuf>,
+}
+
+pub fn session_instance(workspace_root: &Path, state_root: Option<&Path>) -> SessionInstance {
+    if let Some(c) = current().filter(|c| c.test) {
+        return SessionInstance { test: true, root: c.root.clone() };
+    }
+    let mut roots: Vec<PathBuf> = state_root.map(Path::to_path_buf).into_iter().collect();
+    roots.push(workspace_root.to_path_buf());
+    roots.extend(roots_of_this_process());
+    match roots.into_iter().find(|r| marked_test(r)) {
+        Some(r) => SessionInstance { test: true, root: Some(r) },
+        None => SessionInstance { test: false, root: None },
+    }
+}
+
+/// The folder name of a test instance's Claude Code configuration, under its
+/// workspace root (package 2, change 5).
+pub const CLAUDE_CONFIG_DIR_NAME: &str = "claude-config";
+
+/// `CLAUDE_CONFIG_DIR` for a session: `<root>/claude-config` in a test
+/// instance, None in a live one (Claude Code's default `~/.claude`).
+pub fn claude_config_dir(workspace_root: &Path, state_root: Option<&Path>) -> Option<PathBuf> {
+    let si = session_instance(workspace_root, state_root);
+    si.test.then(|| si.root.unwrap_or_else(|| workspace_root.to_path_buf()).join(CLAUDE_CONFIG_DIR_NAME))
+}
+
+/// The Claude Code configuration folder the sessions of `workspace_root`
+/// use: [`claude_config_dir`], else `$HOME/.claude`. Every reader of
+/// transcripts, user skills or the session index goes through it.
+pub fn claude_home(workspace_root: &Path) -> PathBuf {
+    claude_config_dir(workspace_root, None).unwrap_or_else(|| {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude")
+    })
+}
+
+/// [`claude_home`] for a reader that has no workspace root at hand: the
+/// test instance this process belongs to (its gate, or a marked folder of
+/// the process), else `$HOME/.claude`.
+pub fn claude_home_of_this_process() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    claude_home(&cwd)
+}
+
+/// `<claude_home>/projects`, where the transcripts are.
+pub fn claude_projects_dir(workspace_root: &Path) -> PathBuf {
+    claude_home(workspace_root).join("projects")
 }
 
 /// The deny rules for a session started with working folder `workspace_root`
@@ -331,15 +409,7 @@ pub fn with_connector_deny(configured: &[String], test: bool) -> Vec<String> {
 /// test instance is any of those folders, or of [`roots_of_this_process`],
 /// that is marked as one.
 pub fn session_deny_rules(configured: &[String], workspace_root: &Path, state_root: Option<&Path>) -> Vec<String> {
-    if current().is_some_and(|c| c.test) {
-        return with_connector_deny(configured, true);
-    }
-    let mut roots = roots_of_this_process();
-    roots.push(workspace_root.to_path_buf());
-    if let Some(s) = state_root {
-        roots.push(s.to_path_buf());
-    }
-    with_connector_deny(configured, any_marked_test(&roots))
+    with_connector_deny(configured, session_instance(workspace_root, state_root).test)
 }
 
 // ── the check ──────────────────────────────────────────────────────────────
@@ -473,6 +543,9 @@ pub struct Inputs {
     pub broker_socket: PathBuf,
     /// A start root of the other kind than the workspace root ([`kind_conflict`]).
     pub kind_conflict: Option<String>,
+    /// The Claude Code configuration folder of the instance's sessions
+    /// (`CLAUDE_CONFIG_DIR`); None for a live instance.
+    pub claude_config: Option<PathBuf>,
 }
 
 impl Default for Inputs {
@@ -502,6 +575,7 @@ impl Default for Inputs {
             node_key_file: String::new(),
             broker_socket: PathBuf::new(),
             kind_conflict: None,
+            claude_config: None,
         }
     }
 }
@@ -674,6 +748,14 @@ pub fn report(i: &Inputs) -> Report {
         });
     }
     paths.push(PathRule {
+        name: "Claude config",
+        ok: !i.test || i.claude_config.as_deref().is_some_and(|c| inside(root, c)),
+        detail: match &i.claude_config {
+            Some(c) => format!("CLAUDE_CONFIG_DIR of every session = {}; must be inside the workspace root", c.display()),
+            None => "the sessions use ~/.claude".into(),
+        },
+    });
+    paths.push(PathRule {
         name: "Broker socket",
         ok: !i.test || i.broker_socket != Path::new(crate::broker::client::DEFAULT_SOCKET),
         detail: format!("{}; a test instance never uses the live broker's socket", i.broker_socket.display()),
@@ -792,6 +874,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
             None => PathBuf::from(crate::broker::client::DEFAULT_SOCKET),
         },
         kind_conflict: None,
+        claude_config: settings.instance.test.then(|| root.join(CLAUDE_CONFIG_DIR_NAME)),
         workspace_root: root,
     }
 }
@@ -858,8 +941,18 @@ pub fn exempt(command: &str, args: &[OsString]) -> bool {
 
 /// `node serve`: started in its configuration folder, whose `.env` names the
 /// workspace (ADR-047), so the working folder is not the workspace root.
+/// `node serve`, `node signer` and `node keygen` (package 2, change 1): the
+/// daemon and the signer broker run from their root-owned configuration
+/// folder, whose `.env` names the workspace (ADR-047), so the working folder
+/// is not the workspace root. The kind rule still applies to them, and in a
+/// test instance that folder must carry the instance prefix.
 pub fn runs_from_its_own_folder(command: &str, args: &[OsString]) -> bool {
-    command == "node" && positionals(args).0.as_deref() == Some("serve")
+    command == "node" && matches!(positionals(args).0.as_deref(), Some("serve" | "signer" | "keygen"))
+}
+
+/// `node signer` and `node keygen`: run as the signer's own OS user.
+pub fn runs_as_its_own_user(command: &str, args: &[OsString]) -> bool {
+    command == "node" && matches!(positionals(args).0.as_deref(), Some("signer" | "keygen"))
 }
 
 /// Commands a test instance never runs, whatever the check says: the mail
@@ -919,6 +1012,19 @@ pub fn gate(command: &str, args: &[OsString], roots: &Roots, load: &dyn Fn() -> 
         );
     }
     if runs_from_its_own_folder(command, args) {
+        // The configuration folder is machine-wide (/etc/<prefix>-node,
+        // /etc/<prefix>-signer, tools/deploy/instance-names.sh): in a test
+        // instance it must carry the instance's own prefix.
+        let folder = roots.starts.first().cloned().unwrap_or_default();
+        let own = inputs.prefix.as_deref().filter(|p| prefix_problem(Some(p)).is_none());
+        if !own.is_some_and(|p| folder.to_string_lossy().contains(p)) {
+            bail!(
+                "`nucleus {command}` does not run in this test instance: its configuration folder {} does not carry the \
+                 instance prefix ({}); install it with tools/deploy/install-node-binary.sh or setup-signer-user.sh",
+                folder.display(),
+                inputs.prefix.as_deref().unwrap_or("unset")
+            );
+        }
         inputs.current_dir = Some(inputs.workspace_root.clone());
     }
     let report = report(&inputs);
@@ -939,11 +1045,13 @@ pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
     }
     let roots = this_process_roots(args)?;
     let admitted = gate(command, args, &roots, &|| Ok(inputs_from(&crate::config::Settings::load()?)))?;
-    if admitted.test {
+    // The signer and keygen run as their own OS user and start no tmux
+    // session: the tmux folder belongs to the workspace user.
+    if admitted.test && !runs_as_its_own_user(command, args) {
         let prefix = admitted.prefix.as_deref().unwrap_or_default();
         enter_tmux_namespace(prefix)?;
     }
-    let _ = CURRENT.set(Current { test: admitted.test, prefix: admitted.prefix });
+    let _ = CURRENT.set(Current { test: admitted.test, prefix: admitted.prefix, root: Some(admitted.root) });
     Ok(())
 }
 
@@ -963,6 +1071,7 @@ mod tests {
             backup_staging: root.join("staging"),
             node_key_file: format!("~/.config/{PREFIX}/node-key.pk8"),
             broker_socket: broker_socket(PREFIX),
+            claude_config: Some(root.join(CLAUDE_CONFIG_DIR_NAME)),
             ..Inputs::default()
         }
     }
@@ -1160,7 +1269,7 @@ mod tests {
         let configured = vec!["Bash(rm -rf *)".to_string()];
         assert_eq!(with_connector_deny(&configured, false), configured);
         let t = with_connector_deny(&configured, true);
-        assert_eq!(t, vec!["Bash(rm -rf *)".to_string(), CONNECTOR_DENY.to_string()]);
+        assert_eq!(t, vec!["Bash(rm -rf *)".to_string(), CONNECTOR_DENY.to_string(), MCP_DENY.to_string()]);
         assert_eq!(with_connector_deny(&t, true), t);
     }
 
@@ -1296,22 +1405,87 @@ mod tests {
     fn instance_gate_refuses_a_test_node_daemon_on_a_live_workspace() {
         // F8: node serve from its configuration folder C (test), whose .env
         // names the live workspace L.
-        let (c, l) = (root(), root());
-        marked(c.path(), true);
+        // Its folder carries the prefix (package 2: /etc/<prefix>-node).
+        let (base, l) = (root(), root());
+        let c = base.path().join(format!("{PREFIX}-node"));
+        std::fs::create_dir(&c).unwrap();
+        marked(&c, true);
         marked(l.path(), false);
-        std::fs::write(c.path().join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
+        std::fs::write(c.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
         let args = vec![OsString::from("serve")];
-        let roots = roots_for(&args, c.path(), None, None);
+        let roots = roots_for(&args, &c, None, None);
         assert_eq!(roots.resolved, l.path());
         assert!(gate("node", &args, &roots, &loaded(l.path(), |_| {})).is_err());
         // With a test workspace the daemon is admitted from its own folder.
         marked(l.path(), true);
-        let roots = roots_for(&args, c.path(), None, None);
+        let roots = roots_for(&args, &c, None, None);
         let admitted = gate("node", &args, &roots, &loaded(l.path(), |i| {
             i.current_dir = Some(PathBuf::from("/etc/elsewhere"));
             i.nodes_enabled = true;
         }));
         assert!(admitted.is_ok(), "{admitted:?}");
+    }
+
+    // ── package 2 ───────────────────────────────────────────────────────────
+
+    /// Change 1: the signer and keygen run from their configuration folder,
+    /// which must carry the prefix; their workspace must be a test instance.
+    #[test]
+    fn package2_signer_runs_from_its_test_configuration_folder() {
+        let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let base = root();
+        let c = base.path().join(format!("{PREFIX}-signer"));
+        std::fs::create_dir(&c).unwrap();
+        let l = root();
+        marked(&c, true);
+        marked(l.path(), true);
+        std::fs::write(c.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
+        for sub in ["signer", "keygen"] {
+            let args = a(&[sub]);
+            assert!(runs_from_its_own_folder("node", &args) && runs_as_its_own_user("node", &args));
+            let roots = roots_for(&args, &c, None, None);
+            let ok = gate("node", &args, &roots, &loaded(l.path(), |i| i.current_dir = Some(PathBuf::from("/elsewhere"))));
+            assert!(ok.is_ok(), "{sub}: {ok:?}");
+        }
+        // Without the change the working-folder rule refused it: a command
+        // that is not exempt from that rule still is.
+        let roots = roots_for(&[], &c, None, None);
+        assert!(gate("tasks", &a(&["list"]), &roots, &loaded(l.path(), |i| i.current_dir = Some(PathBuf::from("/elsewhere")))).is_err());
+        // A live workspace is refused.
+        marked(l.path(), false);
+        let roots = roots_for(&a(&["signer"]), &c, None, None);
+        assert!(gate("node", &a(&["signer"]), &roots, &loaded(l.path(), |_| {})).is_err());
+        // A configuration folder without the prefix (the live /etc/nucleus-signer) is refused.
+        marked(l.path(), true);
+        let live_named = base.path().join("nucleus-signer");
+        std::fs::create_dir(&live_named).unwrap();
+        marked(&live_named, true);
+        std::fs::write(live_named.join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
+        let roots = roots_for(&a(&["signer"]), &live_named, None, None);
+        let e = gate("node", &a(&["signer"]), &roots, &loaded(l.path(), |_| {})).unwrap_err();
+        assert!(format!("{e:#}").contains("does not carry the instance prefix"), "{e:#}");
+    }
+
+    /// Change 5: the sessions' configuration folder is inside the root.
+    #[cfg(unix)]
+    #[test]
+    fn package2_claude_config_folder_inside_the_root() {
+        let t = root();
+        marked(t.path(), true);
+        assert_eq!(claude_config_dir(t.path(), None), Some(t.path().join(CLAUDE_CONFIG_DIR_NAME)));
+        assert_eq!(claude_projects_dir(t.path()), t.path().join("claude-config/projects"));
+        let live = root();
+        marked(live.path(), false);
+        assert_eq!(claude_config_dir(live.path(), None), None);
+        assert!(claude_home(live.path()).ends_with(".claude"));
+        let mut i = passing(t.path());
+        assert!(report(&i).passes());
+        i.claude_config = None;
+        assert!(!report(&i).passes(), "no config folder in a test instance");
+        let other = root();
+        std::os::unix::fs::symlink(other.path(), t.path().join("claude-config")).unwrap();
+        i.claude_config = Some(t.path().join("claude-config"));
+        assert!(!report(&i).passes(), "a config folder that is a link out of the root");
     }
 
     // ── review F7: machine-wide names ──────────────────────────────────────

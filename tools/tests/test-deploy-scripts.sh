@@ -776,4 +776,107 @@ assert_contains "$(logf systemctl)" "--user restart test-copy-discord.service"
 assert_not_contains "$(logf systemctl)" "restart nucleus-"
 EXTRA_ENV=""
 
+# ── default prefix: byte-identical output (ADR-049 package 2) ──────────────
+# The live instance (NUCLEUS_LAUNCHD_PREFIX unset) must get exactly the
+# paths and names it got before the instance prefix reached the node and
+# signer scripts. Each output is compared with tools/tests/golden/<name>,
+# recorded from the scripts before that change, after this machine's
+# details are replaced (box folder, user, uid, group, binary).
+GOLDEN="$REAL_REPO/tools/tests/golden"
+normalize() {
+  # The ACL walk above the box folder depends on where the box is created:
+  # those lines are dropped.
+  BOXP="$BOX" TRUEP="$TRUE_BIN" U="$(id -un)" G="$(id -gn)" I="$(id -u)" perl -pe '
+    s/\Q$ENV{BOXP}\E/__BOX__/g; s/\Q$ENV{TRUEP}\E/__TRUE__/g;
+    s/\b\Q$ENV{U}\E\b/__USER__/g; s/\b\Q$ENV{G}\E\b/__GROUP__/g; s/\b\Q$ENV{I}\E\b/__UID__/g;
+    s/-g (wheel|root) /-g __ROOTGRP__ /g;
+    $_ = "" if /(setfacl -m u:\S+:x|allow search) \// && !/__BOX__/;'
+}
+golden() {  # <name> <text>
+  local got; got="$(printf '%s\n' "$2" | normalize)"
+  if [ "${UPDATE_GOLDEN:-0}" = 1 ]; then printf '%s\n' "$got" > "$GOLDEN/$1"; return 0; fi
+  if [ "$got" != "$(cat "$GOLDEN/$1")" ]; then
+    fail_test "$1 differs from the golden output:
+$(diff <(cat "$GOLDEN/$1") <(printf '%s\n' "$got") | head -20)"
+  fi
+}
+
+test_case "default prefix: node units, node binary install and signer setup are byte-identical to before"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=node\n' > "$R/.env"
+FAKE_LIVE=3 run tools/systemd/install.sh
+assert_eq "$RC" 0
+golden systemd-node.service "$(cat "$H/$UNITS/nucleus-node.service")"
+mkdir -p "$H/Library/LaunchAgents"
+FAKE_LIVE=3 run tools/launchd/install.sh node
+assert_eq "$RC" 0
+golden launchd-node.plist "$(cat "$H/Library/LaunchAgents/dev.nucleus.node.plist")"
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\n' "$R" > "$R/.env"; : > "$R/nucleus.toml"
+run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+golden node-binary.out "$OUT"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+golden signer-linux.out "$OUT"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux NUCLEUS_FAKE_UID=0" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN --workspace-user "$(id -un)" --workspace-root "$R"
+golden signer-linux-root.out "$OUT"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+golden signer-darwin.out "$(printf '%s\n' "$OUT" | grep -v 'dscl\|exists')"
+
+test_case "test-instance prefix: the node job's paths and the signer's names come from the prefix (ADR-049 package 2)"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=node\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+FAKE_LIVE=3 run tools/systemd/install.sh
+assert_eq "$RC" 0
+unit="$(cat "$H/$UNITS/test-copy-node.service")"
+assert_contains "$unit" "ExecStart=/usr/local/lib/test.copy-node/nucleus node serve"
+assert_contains "$unit" "WorkingDirectory=/etc/test.copy-node"
+assert_not_contains "$unit" "/usr/local/lib/nucleus-node"
+assert_not_contains "$unit" "/etc/nucleus-node"
+mkdir -p "$H/Library/LaunchAgents"
+FAKE_LIVE=3 run tools/launchd/install.sh node
+plist="$(cat "$H/Library/LaunchAgents/test.copy.node.plist")"
+assert_contains "$plist" "<string>/usr/local/lib/test.copy-node/nucleus</string>"
+assert_contains "$plist" "<string>/etc/test.copy-node</string>"
+assert_not_contains "$plist" "nucleus-node"
+printf 'NUCLEUS_WORKSPACE_ROOT=%s\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' "$R" > "$R/.env"; : > "$R/nucleus.toml"
+run tools/deploy/install-node-binary.sh --binary $TRUE_BIN
+assert_contains "$OUT" "/usr/local/lib/test.copy-node/nucleus"
+assert_contains "$OUT" "/etc/test.copy-node/.env"
+assert_contains "$OUT" "systemctl --user restart test-copy-node.service"
+assert_not_contains "$OUT" "nucleus-node"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_eq "$RC" 0
+assert_contains "$OUT" "signer user:      test-copy-signer"
+assert_contains "$OUT" 'signer_socket = "/run/test.copy-signer/signer.sock"'
+assert_contains "$OUT" 'key_file = "/var/lib/test.copy-signer/node-key.pk8"'
+assert_contains "$OUT" "/etc/systemd/system/test-copy-signer.service"
+assert_contains "$OUT" "systemctl enable --now test-copy-signer.service"
+assert_contains "$OUT" "NUCLEUS_TZ NUCLEUS_LAUNCHD_PREFIX)"
+for live in /run/nucleus-signer /etc/nucleus-signer /var/lib/nucleus-signer /usr/local/lib/nucleus-signer "system/nucleus-signer.service"; do
+  assert_not_contains "$OUT" "$live"
+done
+EXTRA_ENV="NUCLEUS_FAKE_OS=Darwin" run tools/deploy/setup-signer-user.sh --binary $TRUE_BIN
+assert_contains "$OUT" 'signer_socket = "/var/db/test.copy-signer-run/signer.sock"'
+assert_contains "$OUT" "/Library/LaunchDaemons/test.copy.signer.plist"
+assert_contains "$OUT" "_testcopysigner"
+assert_not_contains "$OUT" "dev.nucleus.signer"
+# The rendered signer unit: every path under the prefix.
+rendered="$(sed -e 's|nucleus-signer|test.copy-signer|g' "$R/tools/deploy/nucleus-signer.service.example")"
+assert_contains "$rendered" "RuntimeDirectory=test.copy-signer"
+assert_contains "$rendered" "ReadWritePaths=/run/test.copy-signer"
+assert_contains "$rendered" "ExecStart=/usr/local/lib/test.copy-signer/nucleus node signer"
+assert_contains "$OUT" "s|nucleus-signer|test.copy-signer|g"
+
+test_case "skill-use hook: a session with CLAUDE_CONFIG_DIR stamps the skill in that folder, not in ~/.claude (ADR-049 package 2)"
+new_box
+for d in "$H/.claude" "$BOX/claude-config"; do
+  mkdir -p "$d/skills/probe"
+  printf -- '---\nname: probe\ndescription: "x"\n---\nbody\n' > "$d/skills/probe/SKILL.md"
+done
+payload='{"tool_name":"Skill","tool_input":{"skill":"probe"}}'
+printf '%s' "$payload" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_CONFIG_DIR="$BOX/claude-config" CLAUDE_PROJECT_DIR="$BOX" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
+assert_contains "$(cat "$BOX/claude-config/skills/probe/SKILL.md")" "last_used:"
+assert_not_contains "$(cat "$H/.claude/skills/probe/SKILL.md")" "last_used:"
+printf '%s' "$payload" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$BOX" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
+assert_contains "$(cat "$H/.claude/skills/probe/SKILL.md")" "last_used:"
+
 finish

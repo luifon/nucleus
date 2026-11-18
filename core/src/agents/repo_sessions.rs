@@ -48,9 +48,12 @@ pub struct ProfileTranscript {
     pub modified: i64,
 }
 
-/// `~/.claude/projects`.
+/// `~/.claude/projects`, or a test instance's own (ADR-049 package 2).
 pub fn projects_root() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("projects"))
+    if std::env::var_os("HOME").is_none() && !crate::instance::current().is_some_and(|c| c.test) {
+        return None;
+    }
+    Some(crate::instance::claude_home_of_this_process().join("projects"))
 }
 
 /// The working directory a transcript names (its first record with `cwd`).

@@ -168,6 +168,16 @@ impl RefreshStats {
 
 /// Run one refresh: ingest new transcript bytes, resolve projects, apply
 /// Nucleus labels, price, reconcile. Errors if another refresh is running.
+/// `[usage] claude_projects_dir`, except in a test instance, whose sessions
+/// write their transcripts into its own configuration folder (ADR-049
+/// package 2): that folder's `projects`, never the operator's.
+pub fn claude_projects_dir(workspace_root: &Path, cfg: &UsageConfig) -> std::path::PathBuf {
+    if crate::instance::session_instance(workspace_root, None).test {
+        return crate::instance::claude_projects_dir(workspace_root);
+    }
+    crate::config::expand_home(&cfg.claude_projects_dir)
+}
+
 pub async fn refresh(workspace_root: &Path, cfg: &UsageConfig, opts: RefreshOptions) -> Result<RefreshStats> {
     let started = std::time::Instant::now();
     let lock = RefreshLock::acquire(workspace_root).await?;
@@ -221,7 +231,7 @@ async fn refresh_inner(
         store::meta_set(pool, "tz", tz.name()).await?;
     }
 
-    let mut sources = ingest::claude_sources(&crate::config::expand_home(&cfg.claude_projects_dir));
+    let mut sources = ingest::claude_sources(&claude_projects_dir(workspace_root, cfg));
     ingest::codex_sources(&crate::config::expand_home(&cfg.codex_sessions_dir), &mut sources);
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     stats.files_seen = sources.len();
@@ -259,7 +269,7 @@ async fn refresh_inner(
     }
     store::derive_rows(pool).await?;
 
-    resolve_projects(pool, cfg).await?;
+    resolve_projects(pool, workspace_root, cfg).await?;
     let labels = attribution::collect(workspace_root).await;
     stats.sessions_labeled = attribution::apply(pool, workspace_root, &labels).await?;
 
@@ -276,7 +286,7 @@ async fn refresh_inner(
 
 /// Map every session's working directory to a project. Sticky for
 /// directories that no longer exist (see `project.rs`).
-async fn resolve_projects(pool: &SqlitePool, cfg: &UsageConfig) -> Result<()> {
+async fn resolve_projects(pool: &SqlitePool, workspace_root: &Path, cfg: &UsageConfig) -> Result<()> {
     // Claude sessions without a cwd line (subagent-only, or a main file
     // that never recorded one): recover the cwd from the encoded project
     // directory the transcript lives in.
@@ -291,7 +301,7 @@ async fn resolve_projects(pool: &SqlitePool, cfg: &UsageConfig) -> Result<()> {
     )
     .fetch_all(pool)
     .await?;
-    let projects_root = crate::config::expand_home(&cfg.claude_projects_dir);
+    let projects_root = claude_projects_dir(workspace_root, cfg);
     for (sid, path) in orphans {
         let dir = Path::new(&path)
             .strip_prefix(&projects_root)

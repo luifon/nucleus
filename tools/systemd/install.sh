@@ -122,8 +122,11 @@ roles_of() { sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1; }
 # (NUCLEUS_LAUNCHD_PREFIX): `nucleus-<job>` for the live instance (prefix
 # unset or dev.nucleus), `<prefix with . as ->-<job>` for a test instance, so
 # the two never share a unit (core/src/instance.rs systemd_unit_prefix).
-INSTANCE_PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
-if [ "$INSTANCE_PREFIX" = "dev.nucleus" ]; then UNIT_PREFIX=nucleus; else UNIT_PREFIX="${INSTANCE_PREFIX//./-}"; fi
+# The node job's install paths come from the same prefix
+# (tools/deploy/instance-names.sh); the default prefix changes nothing.
+# shellcheck source=tools/deploy/instance-names.sh
+. "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
+instance_names "$WORKSPACE_ROOT"
 unit_of_template() { local n="$1"; echo "$UNIT_PREFIX-${n#nucleus-}"; }
 template_of_unit() { local u="$1"; echo "nucleus-${u#"$UNIT_PREFIX"-}"; }
 
@@ -155,7 +158,7 @@ wanted() {
 }
 
 render() {  # <template> <dest>
-  sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" > "$2"
+  sed -e "s|__WORKSPACE_ROOT__|$WORKSPACE_ROOT|g" -e "s|__USER_HOME__|$HOME|g" -e "s|__TZ__|$NUCLEUS_TZ|g" "$1" | rename_node_paths > "$2"
 }
 
 remove_unit() {  # <unit name without suffix>

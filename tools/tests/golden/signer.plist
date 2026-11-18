@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ADR-047 signer broker on a macOS control plane, as a system LaunchDaemon
+  running as its own OS user (UserName). Installed by
+  tools/deploy/setup-signer-user.sh, which substitutes __SIGNER__.
+  Not in tools/launchd/: that folder holds the user agents that
+  tools/launchd/install.sh installs for the workspace user.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.nucleus.signer</string>
+    <key>UserName</key>
+    <string>__SIGNER__</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/lib/nucleus-signer/nucleus</string>
+        <string>node</string>
+        <string>signer</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/usr/local/etc/nucleus-signer</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>NUCLEUS_LOG</key>
+        <string>info</string>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/db/nucleus-signer/signer.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/db/nucleus-signer/signer.log</string>
+</dict>
+</plist>

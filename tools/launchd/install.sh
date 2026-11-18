@@ -77,6 +77,11 @@ fi
 check_workspace_root "$WORKSPACE_ROOT" || exit 2
 
 PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
+# ADR-049: the node job's install paths come from the same prefix
+# (tools/deploy/instance-names.sh); the default prefix changes nothing.
+# shellcheck source=tools/deploy/instance-names.sh
+. "$WORKSPACE_ROOT/tools/deploy/instance-names.sh"
+instance_names "$WORKSPACE_ROOT"
 ROLE="${NUCLEUS_MACHINE_ROLE:-}"
 case "$ROLE" in
   ""|control|node) ;;
@@ -326,7 +331,7 @@ for template in "$SCRIPT_DIR"/*.plist.example; do
     -e "s|__USER_HOME__|$HOME|g" \
     -e "s|__LAUNCHD_PREFIX__|$PREFIX|g" \
     -e "s|__TZ__|$NUCLEUS_TZ|g" \
-    "$template" > "$dest"
+    "$template" | rename_node_paths > "$dest"
   if [ "$hold" = 1 ]; then
     # Written, disabled, not loaded (review H4); checked above not to be
     # loaded (N-M2), so nothing running is booted out here.

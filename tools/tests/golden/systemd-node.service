@@ -1,0 +1,46 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: node
+# Nucleus node daemon (ADR-047)
+#
+# ADR-047 node daemon: `nucleus node serve` on this machine's tailnet address.
+# The daemon's remote workers run as the same user as the daemon, so that user
+# must not be able to change the daemon's binary or configuration (the daemon
+# refuses to start otherwise): the binary is installed root-owned at
+# /usr/local/lib/nucleus-node/nucleus and run from the root-owned
+# /etc/nucleus-node, whose .env sets NUCLEUS_WORKSPACE_ROOT to the writable
+# workspace (tools/deploy/install-node-binary.sh). The daemon refuses to start
+# unless nucleus.toml has [nodes] enabled = true and [nodes] bind is this
+# machine's tailnet address. A user unit cannot order itself after tailscaled
+# (a system unit), so on boot the bind fails until Tailscale is up and the
+# restart retries it. KillMode=process: a stop signals the daemon only; it
+# closes its sessions itself within [nodes] shutdown_grace_secs (default 10 s,
+# below TimeoutStopSec). The tmux server is not killed with the daemon: it may
+# host other sessions of this user, and if the daemon dies without closing its
+# windows the next start adopts or ends every window in [nodes] tmux_session
+# and logs which (memory/node/reconcile.jsonl).
+#
+# Rendered and installed by tools/systemd/install.sh (CLAUDE.md Rule 5:
+# PATH and NUCLEUS_CLAUDE_BIN are set here, as in the launchd plist).
+
+[Unit]
+Description=Nucleus node daemon (ADR-047)
+
+[Service]
+Type=simple
+WorkingDirectory=/etc/nucleus-node
+ExecStart=/usr/local/lib/nucleus-node/nucleus node serve
+Environment=TZ=Etc/UTC
+Environment=NUCLEUS_LOG=info
+Environment=NUCLEUS_CLAUDE_BIN=__BOX__/home/.local/bin/claude
+Environment=PATH=__BOX__/home/.local/bin:__BOX__/home/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:__BOX__/repo/memory/node.log
+StandardError=append:__BOX__/repo/memory/node.log
+Restart=always
+RestartSec=10
+KillMode=process
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=no
+
+[Install]
+WantedBy=default.target

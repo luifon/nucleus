@@ -56,6 +56,13 @@ else
   WS_USER="$(id -un)"
   SUDO=sudo
 fi
+# ADR-049: the paths come from the instance prefix (instance-names.sh):
+# /usr/local/lib/nucleus-node and /etc/nucleus-node for the live instance.
+# shellcheck source=tools/deploy/instance-names.sh
+. "$SCRIPT_DIR/instance-names.sh"
+instance_names "$ROOT"
+LIBDIR="$(echo /usr/local/lib/nucleus-node | rename_node_paths)"
+ETC="$(echo /etc/nucleus-node | rename_node_paths)"
 GROUP="$(id -gn "$WS_USER")"
 ROOTGRP=root
 [ "$(uname -s)" = Darwin ] && ROOTGRP=wheel
@@ -70,10 +77,10 @@ if [ "$APPLY" = 1 ]; then
   [ -x "$BINARY" ] || { echo "$BINARY is missing; build it first" >&2; exit 1; }
   grep -q '^NUCLEUS_WORKSPACE_ROOT=' "$ROOT/.env" || { echo "$ROOT/.env does not set NUCLEUS_WORKSPACE_ROOT" >&2; exit 1; }
 fi
-root_step install -d -o root -g "$ROOTGRP" -m 0755 /usr/local/lib/nucleus-node
-root_step install -o root -g "$ROOTGRP" -m 0755 "$BINARY" /usr/local/lib/nucleus-node/nucleus
-root_step install -d -o root -g "$ROOTGRP" -m 0755 /etc/nucleus-node
-root_step install -o root -g "$GROUP" -m 0640 "$ROOT/nucleus.toml" /etc/nucleus-node/nucleus.toml
-root_step install -o root -g "$GROUP" -m 0640 "$ROOT/.env" /etc/nucleus-node/.env
-echo "then, as $WS_USER: restart the node job (systemctl --user restart nucleus-node.service, or ./tools/launchd/install.sh node)"
+root_step install -d -o root -g "$ROOTGRP" -m 0755 "$LIBDIR"
+root_step install -o root -g "$ROOTGRP" -m 0755 "$BINARY" "$LIBDIR/nucleus"
+root_step install -d -o root -g "$ROOTGRP" -m 0755 "$ETC"
+root_step install -o root -g "$GROUP" -m 0640 "$ROOT/nucleus.toml" "$ETC/nucleus.toml"
+root_step install -o root -g "$GROUP" -m 0640 "$ROOT/.env" "$ETC/.env"
+echo "then, as $WS_USER: restart the node job (systemctl --user restart $UNIT_PREFIX-node.service, or ./tools/launchd/install.sh node)"
 [ "$APPLY" = 1 ] || echo "dry run: nothing changed"

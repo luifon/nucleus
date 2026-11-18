@@ -202,7 +202,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 Some(d) => d,
                 None => {
                     let home = sb.paths.as_ref().map(|p| p.home.clone()).context("HOME is not set")?;
-                    home.join(".claude/projects")
+                    if crate::instance::session_instance(&ws, None).test {
+                        crate::instance::claude_projects_dir(&ws)
+                    } else {
+                        home.join(".claude/projects")
+                    }
                 }
             };
             let opts = collect::Options {

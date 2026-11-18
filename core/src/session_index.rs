@@ -156,8 +156,8 @@ pub async fn session_turns(pool: &SqlitePool, session_id: &str, from_seq: i64) -
 /// (`$HOME/.claude/projects/<encoded-cwd>/`).
 pub fn transcripts_dir(workspace_root: &Path) -> PathBuf {
     let encoded = crate::claude_session::project_dir_name(workspace_root);
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".claude").join("projects").join(encoded)
+    // A test instance's own configuration folder (ADR-049 package 2).
+    crate::instance::claude_projects_dir(workspace_root).join(encoded)
 }
 
 /// session_id → agent label, from every `memory/logs/<agent>/runs.jsonl`

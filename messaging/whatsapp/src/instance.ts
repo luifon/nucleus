@@ -23,6 +23,7 @@
 //   refuse to run (`exitIfTestInstance`).
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { parse as parseTomlStrict } from "smol-toml";
@@ -211,18 +212,56 @@ export function markedTest(root: string): boolean {
  *  when `test` is true and the list does not hold it. Pure. */
 export function withConnectorDeny(configured: readonly string[], test: boolean): string[] {
   const out = [...configured];
-  if (test && !out.includes(CONNECTOR_DENY)) out.push(CONNECTOR_DENY);
+  if (test) {
+    for (const rule of [CONNECTOR_DENY, MCP_DENY]) if (!out.includes(rule)) out.push(rule);
+  }
   return out;
+}
+
+/** Every MCP tool of every server (ADR-049 package 2, change 4; mirror of
+ *  Rust's MCP_DENY): a test instance's sessions use no MCP server, also not
+ *  a project's .mcp.json servers. Deny rules are evaluated before allow
+ *  rules. */
+export const MCP_DENY = "mcp__*";
+
+/** A session's allow list: in a test instance without any `mcp__` entry. */
+export function sessionAllowedTools(configured: readonly string[] | undefined, test: boolean): string[] {
+  const list = [...(configured ?? [])];
+  return test ? list.filter((r) => !r.startsWith("mcp__")) : list;
+}
+
+/** The test instance a session belongs to: the first marked folder among
+ *  its working folder, NUCLEUS_WORKSPACE_ROOT and the current folder; null
+ *  for a live instance. */
+export function sessionTestRoot(workspaceRoot: string): string | null {
+  const roots = [workspaceRoot, process.env.NUCLEUS_WORKSPACE_ROOT, process.cwd()].filter(
+    (r): r is string => typeof r === "string" && r.length > 0,
+  );
+  return roots.find(markedTest) ?? null;
+}
+
+/** The folder name of a test instance's Claude Code configuration (mirror
+ *  of Rust's CLAUDE_CONFIG_DIR_NAME). */
+export const CLAUDE_CONFIG_DIR_NAME = "claude-config";
+
+/** CLAUDE_CONFIG_DIR for a session: `<test root>/claude-config` in a test
+ *  instance, null in a live one (Claude Code's default ~/.claude). */
+export function claudeConfigDir(workspaceRoot: string): string | null {
+  const root = sessionTestRoot(workspaceRoot);
+  return root === null ? null : path.join(root, CLAUDE_CONFIG_DIR_NAME);
+}
+
+/** The Claude Code configuration folder of the sessions of `workspaceRoot`:
+ *  `claudeConfigDir`, else ~/.claude. */
+export function claudeHome(workspaceRoot: string): string {
+  return claudeConfigDir(workspaceRoot) ?? path.join(os.homedir(), ".claude");
 }
 
 /** The deny rules for a session whose working folder is `workspaceRoot`: a
  *  test instance is that folder, NUCLEUS_WORKSPACE_ROOT or the current
  *  folder when any of them is marked. */
 export function sessionDenyRules(configured: readonly string[] | undefined, workspaceRoot: string): string[] {
-  const roots = [workspaceRoot, process.env.NUCLEUS_WORKSPACE_ROOT, process.cwd()].filter(
-    (r): r is string => typeof r === "string" && r.length > 0,
-  );
-  return withConnectorDeny(configured ?? [], roots.some(markedTest));
+  return withConnectorDeny(configured ?? [], sessionTestRoot(workspaceRoot) !== null);
 }
 
 /** Run `nucleus instance check` in the workspace root. ok is false when the

@@ -102,21 +102,29 @@ if [ -z "$WS_HOME" ] && command -v dscl >/dev/null 2>&1; then
 fi
 if [ -z "$WS_HOME" ] && [ "$WS_USER" = "$(id -un)" ]; then WS_HOME="$HOME"; fi
 
+# ADR-049: every machine-wide name comes from the instance prefix
+# (NUCLEUS_LAUNCHD_PREFIX, tools/deploy/instance-names.sh). The default
+# prefix gives the names below unchanged; another prefix replaces
+# `nucleus-signer` with `<prefix>-signer` and `dev.nucleus.signer` with
+# `<prefix>.signer`, in this script and in the rendered unit.
+# shellcheck source=tools/deploy/instance-names.sh
+. "$SCRIPT_DIR/instance-names.sh"
+instance_names "$ROOT"
 case "$OS" in
   Linux)
-    USER_NAME="${USER_NAME:-nucleus-signer}"
-    LIBDIR=/usr/local/lib/nucleus-signer
-    ETC=/etc/nucleus-signer
-    STATE=/var/lib/nucleus-signer
-    SOCKET=/run/nucleus-signer/signer.sock
+    USER_NAME="${USER_NAME:-$(echo nucleus-signer | sed "s|^nucleus|$UNIT_PREFIX|")}"
+    LIBDIR="$(echo /usr/local/lib/nucleus-signer | rename_signer_names)"
+    ETC="$(echo /etc/nucleus-signer | rename_signer_names)"
+    STATE="$(echo /var/lib/nucleus-signer | rename_signer_names)"
+    SOCKET="$(echo /run/nucleus-signer/signer.sock | rename_signer_names)"
     ;;
   Darwin)
-    USER_NAME="${USER_NAME:-_nucleussigner}"
-    LIBDIR=/usr/local/lib/nucleus-signer
-    ETC=/usr/local/etc/nucleus-signer
-    STATE=/var/db/nucleus-signer
+    USER_NAME="${USER_NAME:-_$(echo "$UNIT_PREFIX" | tr -d -)signer}"
+    LIBDIR="$(echo /usr/local/lib/nucleus-signer | rename_signer_names)"
+    ETC="$(echo /usr/local/etc/nucleus-signer | rename_signer_names)"
+    STATE="$(echo /var/db/nucleus-signer | rename_signer_names)"
     # Not inside STATE (0700): the workspace user must reach the socket.
-    SOCKET=/var/db/nucleus-signer-run/signer.sock
+    SOCKET="$(echo /var/db/nucleus-signer-run/signer.sock | rename_signer_names)"
     ;;
   *) echo "unsupported system: $OS" >&2; exit 2 ;;
 esac
@@ -139,6 +147,8 @@ root_step() {
 # settings (review M7), never a copy of the workspace's .env with every
 # token in it. Written from stdin, so no copy lands anywhere else.
 SIGNER_ENV_KEYS="NUCLEUS_USER_NAME NUCLEUS_WORKSPACE_ROOT NUCLEUS_TIER2_DIR NUCLEUS_TZ"
+# A test instance's signer checks its own prefix (ADR-049).
+[ -n "$INSTANCE_DEFAULT" ] || SIGNER_ENV_KEYS="$SIGNER_ENV_KEYS NUCLEUS_LAUNCHD_PREFIX"
 signer_env() {
   local k line
   for k in $SIGNER_ENV_KEYS; do
@@ -195,15 +205,20 @@ if [ "$OS" = Linux ]; then
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step setfacl -m "u:$USER_NAME:r" "$f"; fi
   done
-  root_step install -o root -g root -m 0644 "$SCRIPT_DIR/nucleus-signer.service.example" /etc/systemd/system/nucleus-signer.service
-  root_step sed -i "s|__SIGNER_USER__|$USER_NAME|g" /etc/systemd/system/nucleus-signer.service
+  UNIT="$(echo nucleus-signer | sed "s|^nucleus|$UNIT_PREFIX|").service"
+  if [ -n "$INSTANCE_DEFAULT" ]; then
+    root_step install -o root -g root -m 0644 "$SCRIPT_DIR/nucleus-signer.service.example" "/etc/systemd/system/$UNIT"
+  else
+    root_step sh -c "sed -e 's|nucleus-signer|$NAME_BASE-signer|g' '$SCRIPT_DIR/nucleus-signer.service.example' > '/etc/systemd/system/$UNIT' && chmod 0644 '/etc/systemd/system/$UNIT'"
+  fi
+  root_step sed -i "s|__SIGNER_USER__|$USER_NAME|g" "/etc/systemd/system/$UNIT"
   root_step systemctl daemon-reload
   if [ -n "$SUDO" ]; then
     KEYGEN="sudo -u $USER_NAME sh -c 'cd $ETC && exec $LIBDIR/nucleus node keygen'"
   else
     KEYGEN="runuser -u $USER_NAME -- sh -c 'cd $ETC && exec $LIBDIR/nucleus node keygen'"
   fi
-  START="${SUDO:+sudo }systemctl enable --now nucleus-signer.service"
+  START="${SUDO:+sudo }systemctl enable --now $UNIT"
 else
   if dscl . -read "/Users/$USER_NAME" >/dev/null 2>&1; then
     echo "user $USER_NAME exists"
@@ -234,10 +249,15 @@ else
   for f in "$TASKS_DB" "$TASKS_DB-wal" "$TASKS_DB-shm"; do
     if [ -e "$f" ] || [ "$APPLY" = 0 ]; then root_step chmod +a "user:$USER_NAME allow read" "$f"; fi
   done
-  root_step sh -c "sed 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist"
-  root_step chown root:wheel /Library/LaunchDaemons/dev.nucleus.signer.plist
+  LABEL="$(echo dev.nucleus.signer | rename_signer_names)"
+  if [ -n "$INSTANCE_DEFAULT" ]; then
+    root_step sh -c "sed 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/dev.nucleus.signer.plist"
+  else
+    root_step sh -c "sed -e 's|dev\.nucleus\.signer|$LABEL|g' -e 's|nucleus-signer|$NAME_BASE-signer|g' -e 's|__SIGNER_USER__|$USER_NAME|g' '$SCRIPT_DIR/signer.plist.example' > /Library/LaunchDaemons/$LABEL.plist"
+  fi
+  root_step chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
   KEYGEN="sudo -u $USER_NAME sh -c 'cd $ETC && exec $LIBDIR/nucleus node keygen'"
-  START="${SUDO:+sudo }launchctl bootstrap system /Library/LaunchDaemons/dev.nucleus.signer.plist"
+  START="${SUDO:+sudo }launchctl bootstrap system /Library/LaunchDaemons/$LABEL.plist"
 fi
 
 cat <<EOF
