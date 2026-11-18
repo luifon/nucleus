@@ -4,11 +4,11 @@
 // whatever WhatsApp currently reports as the participant set.
 
 import { openGatedDb } from "./restore_gate.js";
+import { enterInstance } from "./instance.js";
 import path from "node:path";
 
-const workspaceRoot =
-  process.env.NUCLEUS_WORKSPACE_ROOT ??
-  path.resolve(import.meta.dirname, "..", "..", "..");
+// ADR-049: the root this script uses, refused on a mix of kinds (instance.ts).
+const workspaceRoot = enterInstance("reset-chat-state", path.resolve(import.meta.dirname, "..", "..", "..")).root;
 const dbPath = path.join(workspaceRoot, "memory/whatsapp.db");
 
 const db = openGatedDb(dbPath);

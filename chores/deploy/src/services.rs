@@ -213,6 +213,11 @@ impl ServiceControl for Systemd {
     }
 }
 
+/// A generated unit name (`nucleus-<job>`) under the instance's unit prefix.
+pub fn unit_named(unit_prefix: &str, unit: &str) -> String {
+    format!("{unit_prefix}-{}", unit.strip_prefix("nucleus-").unwrap_or(unit))
+}
+
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
@@ -237,9 +242,15 @@ pub fn for_this_machine(m: &Manifest) -> Box<dyn ServiceControl> {
             .map(PathBuf::from)
             .unwrap_or_else(|| home().join(".config"))
             .join("systemd/user");
+        // ADR-049: a test instance's units are named from its own prefix.
+        let prefix = std::env::var("NUCLEUS_LAUNCHD_PREFIX").ok().filter(|p| !p.is_empty());
+        let unit_prefix = nucleus_core::instance::systemd_unit_prefix(prefix.as_deref());
         Box::new(Systemd {
             systemctl: PathBuf::from("systemctl"),
-            units: jobs_to_stop(m).into_iter().map(|(n, u, s)| (n, u, s != Schedule::KeepAlive)).collect(),
+            units: jobs_to_stop(m)
+                .into_iter()
+                .map(|(n, u, s)| (n, unit_named(&unit_prefix, &u), s != Schedule::KeepAlive))
+                .collect(),
             units_dir,
             tmux,
         })

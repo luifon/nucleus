@@ -118,6 +118,15 @@ run() {
 
 roles_of() { sed -n 's/.*nucleus-roles:[[:space:]]*//p' "$1" | head -1; }
 
+# ADR-049: the installed unit names come from the instance prefix
+# (NUCLEUS_LAUNCHD_PREFIX): `nucleus-<job>` for the live instance (prefix
+# unset or dev.nucleus), `<prefix with . as ->-<job>` for a test instance, so
+# the two never share a unit (core/src/instance.rs systemd_unit_prefix).
+INSTANCE_PREFIX="${NUCLEUS_LAUNCHD_PREFIX:-dev.nucleus}"
+if [ "$INSTANCE_PREFIX" = "dev.nucleus" ]; then UNIT_PREFIX=nucleus; else UNIT_PREFIX="${INSTANCE_PREFIX//./-}"; fi
+unit_of_template() { local n="$1"; echo "$UNIT_PREFIX-${n#nucleus-}"; }
+template_of_unit() { local u="$1"; echo "nucleus-${u#"$UNIT_PREFIX"-}"; }
+
 for_this_role() {
   [ -z "$ROLE" ] && return 0
   case " $(roles_of "$1") " in *" $ROLE "*) return 0 ;; esac
@@ -159,7 +168,7 @@ remove_unit() {  # <unit name without suffix>
 # Installed Nucleus units that are ours (they carry the generated tag).
 installed() {
   local f
-  for f in "$DEST"/nucleus-*.service; do
+  for f in "$DEST"/"$UNIT_PREFIX"-*.service; do
     [ -f "$f" ] || continue
     is_generated "$f" || continue
     basename "$f" .service
@@ -245,7 +254,7 @@ fi
 # Prune (full runs only): a unit of another role, or whose template is gone.
 if [ -z "$FILTER" ]; then
   for u in $(installed); do
-    t="$SCRIPT_DIR/$u.service.example"
+    t="$SCRIPT_DIR/$(template_of_unit "$u").service.example"
     if [ ! -f "$t" ]; then
       echo "pruning $u (no template — removed job)"
     elif ! for_this_role "$t"; then
@@ -258,18 +267,19 @@ if [ -z "$FILTER" ]; then
 fi
 
 WANTED="$(wanted)"
-while read -r unit timer; do
-  [ -n "$unit" ] || continue
+while read -r tmpl timer; do
+  [ -n "$tmpl" ] || continue
+  unit="$(unit_of_template "$tmpl")"
   if [ "$DRY_RUN" = 1 ]; then
     hold=""
-    if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$unit.service.example"; then hold=" (standby: not enabled)"; fi
+    if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$tmpl.service.example"; then hold=" (standby: not enabled)"; fi
     if [ "$timer" = 1 ]; then echo "would install $unit (timer)$hold"; else echo "would install $unit$hold"; fi
     if [ -f "$DEST/$unit.service" ]; then echo "  would overwrite $DEST/$unit.service"; fi
     continue
   fi
-  render "$SCRIPT_DIR/$unit.service.example" "$DEST/$unit.service"
+  render "$SCRIPT_DIR/$tmpl.service.example" "$DEST/$unit.service"
   if [ "$timer" = 1 ]; then
-    render "$SCRIPT_DIR/$unit.timer.example" "$DEST/$unit.timer"
+    render "$SCRIPT_DIR/$tmpl.timer.example" "$DEST/$unit.timer"
   else
     rm -f "$DEST/$unit.timer"
   fi
@@ -277,10 +287,11 @@ while read -r unit timer; do
 done <<< "$WANTED"
 
 run "$SYSTEMCTL" --user daemon-reload
-while read -r unit timer; do
-  [ -n "$unit" ] || continue
+while read -r tmpl timer; do
+  [ -n "$tmpl" ] || continue
+  unit="$(unit_of_template "$tmpl")"
   if [ "$timer" = 1 ]; then target="$unit.timer"; else target="$unit.service"; fi
-  if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$unit.service.example"; then
+  if [ "$STANDBY" = 1 ] && control_only "$SCRIPT_DIR/$tmpl.service.example"; then
     # Installed, never enabled or started before the import (review H4); it
     # was checked above to be neither enabled nor running (N-M2).
     echo "standby $unit (not enabled until the import)"

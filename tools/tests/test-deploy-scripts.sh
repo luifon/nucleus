@@ -753,4 +753,27 @@ FAKE_LIVE=1 run tools/launchd/install.sh discord
 assert_eq "$RC" 1
 assert_contains "$OUT" "cannot tell"
 
+test_case "systemd install of a test instance (ADR-049 review F7): units under its own prefix, the live units untouched"
+new_box
+printf 'NUCLEUS_MACHINE_ROLE=control\n' > "$R/.env"
+FAKE_LIVE=0 run tools/systemd/install.sh
+assert_eq "$RC" 0
+[ -f "$H/$UNITS/nucleus-discord.service" ] || fail_test "live discord unit missing"
+live_before="$(cat "$H/$UNITS"/nucleus-*)"
+printf 'NUCLEUS_MACHINE_ROLE=control\nNUCLEUS_LAUNCHD_PREFIX=test.copy\n' > "$R/.env"
+: > "$L/systemctl.log"
+FAKE_LIVE=0 run tools/systemd/install.sh
+assert_eq "$RC" 0
+[ -f "$H/$UNITS/test-copy-discord.service" ] || fail_test "test discord unit missing"
+[ -f "$H/$UNITS/test-copy-reminders-tick.timer" ] || fail_test "test reminders timer missing"
+assert_eq "$(cat "$H/$UNITS"/nucleus-*)" "$live_before"
+assert_not_contains "$(logf systemctl)" " nucleus-"
+assert_contains "$(logf systemctl)" "--user enable test-copy-reminders-tick.timer"
+EXTRA_ENV="NUCLEUS_FAKE_OS=Linux"
+: > "$L/systemctl.log"
+FAKE_LIVE=0 run tools/restart-bots.sh
+assert_contains "$(logf systemctl)" "--user restart test-copy-discord.service"
+assert_not_contains "$(logf systemctl)" "restart nucleus-"
+EXTRA_ENV=""
+
 finish

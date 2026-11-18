@@ -57,10 +57,14 @@ NUCLEUS_BIN="${NUCLEUS_BIN:-$REPO/target/release/nucleus}"
 # shellcheck source=tools/deploy/control-state.sh
 . "$REPO/tools/deploy/control-state.sh"
 
-# The systemd unit of a launchd label: <prefix>.<service> → nucleus-<service>.
+# The systemd unit of a launchd label: <prefix>.<service> → <unit prefix>-<service>,
+# where the unit prefix is `nucleus` for the live instance and the prefix with
+# `.` as `-` for a test instance (ADR-049; tools/systemd/install.sh).
+if [ "$PREFIX" = "dev.nucleus" ]; then UNIT_PREFIX=nucleus; else UNIT_PREFIX="${PREFIX//./-}"; fi
 unit_of() {
   local svc="${1#"$PREFIX".}"
-  case "$svc" in nucleus-*) echo "$svc" ;; *) echo "nucleus-$svc" ;; esac
+  svc="${svc#nucleus-}"
+  echo "$UNIT_PREFIX-$svc"
 }
 
 DRY_RUN=0; FORCE=0

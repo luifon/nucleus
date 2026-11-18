@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolvePersona } from "./persona.js";
 import { textsFrom } from "./texts.js";
+import { markedTest } from "./instance.js";
 
 /** Minimal TOML reader — supports tables (dotted names nest), arrays of
  * tables (`[[a.b]]`), scalars, single-line AND multi-line string arrays.
@@ -304,8 +305,9 @@ export function loadConfig(workspaceRoot: string, discover: boolean): Config {
     link: linkConfig(parsed.whatsapp?.link ?? {}),
     nucleusBin: findNucleusBin(workspaceRoot),
     publicUrl: process.env.NUCLEUS_PUBLIC_URL?.trim() || null,
-    // A value that is not `false` counts, as in instance.ts markedTestText.
-    testInstance: parsed.instance?.test !== undefined && parsed.instance?.test !== false,
+    // The same decision as every other reader (instance.ts markedTest, TOML
+    // 1.0 parsing, fail closed), not this file's minimal parser (review F1).
+    testInstance: markedTest(workspaceRoot),
   };
 }
 

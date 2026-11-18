@@ -125,6 +125,11 @@ export interface DrainDeps {
   timeoutFor?: (kind: OutboundRow["kind"]) => number;
   /** Override of ROT_MIN_SPAN_MS (tests). */
   rotMinSpanMs?: number;
+  /** ADR-049 test instance: the file transport. A row is sent as its text
+   *  (a media row's file is neither read nor deleted: the file line records
+   *  its path), and no staged file is ever deleted, whatever path a copied
+   *  row names. */
+  fileMode?: boolean;
 }
 
 export class OutboundDrain {
@@ -184,6 +189,11 @@ export class OutboundDrain {
     return this.draining && this.tickStartedAt !== null ? Date.now() - this.tickStartedAt : null;
   }
 
+  /** Delete a row's staged media file, except in file mode. */
+  private cleanup(r: OutboundRow): void {
+    if (!this.d.fileMode) cleanupMedia(r);
+  }
+
   /** A server acknowledgement for one of our message ids. */
   onServerAck(msgId: string): void {
     const id = this.d.store.markSentByMsgId(msgId);
@@ -222,14 +232,16 @@ export class OutboundDrain {
       const jid = await this.d.resolveTarget(r.target, r.source, r.id);
       if (!jid) {
         const { status } = this.d.store.markFailure(r.id, `unknown target: ${r.target}`, OUTBOUND_MAX_ATTEMPTS);
-        if (status === "failed") cleanupMedia(r);
+        if (status === "failed") this.cleanup(r);
         this.d.log.warn({ id: r.id, target: r.target }, "whatsapp: outbound target not in allowlist — failed");
         continue;
       }
-      const content = buildOutboundContent(r, this.d.mediaMaxBytes);
+      const content: AnyMessageContent | { error: string } = this.d.fileMode
+        ? { text: r.body }
+        : buildOutboundContent(r, this.d.mediaMaxBytes);
       if ("error" in content) {
         this.d.store.markFailedTerminal(r.id, content.error);
-        cleanupMedia(r);
+        this.cleanup(r);
         this.d.log.warn({ id: r.id, err: content.error }, "whatsapp: outbound media row terminal-failed");
         continue;
       }
@@ -259,7 +271,7 @@ export class OutboundDrain {
     const kinds = [...new Set(res.hits)];
     if (res.withheld) {
       this.d.store.markFailedTerminal(r.id, `withheld by the secret filter (${kinds.join(", ")})`);
-      cleanupMedia(r);
+      this.cleanup(r);
       this.d.log.warn({ id: r.id, source: r.source, hits: res.hits.length, kinds }, "whatsapp: outbound withheld by the secret filter");
       return null;
     }
@@ -307,18 +319,18 @@ export class OutboundDrain {
       void settled.then((late) => {
         if (late.ok) {
           this.d.store.markSent(r.id, late.sent?.key?.id ?? msgId, waSeconds(late.sent?.messageTimestamp));
-          cleanupMedia(r);
+          this.cleanup(r);
           this.d.log.warn({ id: r.id }, "whatsapp: timed-out send completed late — marked sent");
         } else if (this.d.store.status(r.id) === "in_flight") {
           if (linkLost() || isLinkError(late.err)) {
             this.d.store.markLinkLost(r.id, late.err.message);
           } else {
             const { status: s } = this.d.store.markFailure(r.id, late.err.message, OUTBOUND_MAX_ATTEMPTS);
-            if (s === "failed") cleanupMedia(r);
+            if (s === "failed") this.cleanup(r);
           }
         }
       });
-      if (status === "failed") cleanupMedia(r);
+      if (status === "failed") this.cleanup(r);
       this.d.log.warn(
         { id: r.id, kind: r.kind, jid, consecutive: this.consecutiveFailures, linkLost: lost },
         "whatsapp: outbound send timed out — aborting tick (hung socket won't recover row-to-row)",
@@ -327,7 +339,7 @@ export class OutboundDrain {
     }
     if (outcome.ok) {
       this.d.store.markSent(r.id, outcome.sent?.key?.id ?? msgId, waSeconds(outcome.sent?.messageTimestamp));
-      cleanupMedia(r);
+      this.cleanup(r);
       this.resetRot();
       this.d.log.info({ id: r.id, kind: r.kind, target: r.target, jid }, "whatsapp: outbound sent");
       return false;
@@ -350,7 +362,7 @@ export class OutboundDrain {
       return true;
     }
     const { status } = this.d.store.markFailure(r.id, err, OUTBOUND_MAX_ATTEMPTS);
-    if (status === "failed") cleanupMedia(r);
+    if (status === "failed") this.cleanup(r);
     this.d.log.warn({ id: r.id, err, attempts: r.attempts + 1 }, "whatsapp: outbound send failed");
     return false;
   }

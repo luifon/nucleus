@@ -107,8 +107,10 @@ async fn main() -> Result<()> {
     // `deploy` subcommand exempt from the gate (review M4).
     let gate_name = if name == "deploy" && deploy_subcommand(&argv[1..]).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
     nucleus_core::restore_gate::check(&gate_name, &nucleus_core::restore_gate::roots_of_this_process())?;
-    // ADR-049 §6 step 2: in a test instance every long-running entry point
-    // starts only when `nucleus instance check` passes.
+    // ADR-049 §6 step 2: every command but a few read-only ones resolves its
+    // workspace root here; a mix of a test and a live root is refused, and in
+    // a test instance the command runs only when `nucleus instance check`
+    // passes (core/src/instance.rs start_gate).
     nucleus_core::instance::start_gate(&name, &argv[1..])?;
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's

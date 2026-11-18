@@ -33,9 +33,10 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(name = "broker", about = "Login broker (ADR-045): logs in inside its own browser, hands back storage state")]
 struct Cli {
-    /// Broker socket.
-    #[arg(long, global = true, default_value = broker::client::DEFAULT_SOCKET)]
-    socket: PathBuf,
+    /// Broker socket (default: NUCLEUS_BROKER_SOCKET, else a test instance's
+    /// own socket, else /var/run/nucleus-broker/broker.sock).
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -86,16 +87,17 @@ pub const DEFAULT_ALLOWLIST: &str = "/etc/nucleus-broker/allowlist.toml";
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    let socket = cli.socket.clone().unwrap_or_else(crate::instance::broker_socket_of_this_process);
     crate::credential_scan::quiet_panics();
     match cli.cmd {
         #[cfg(debug_assertions)]
         Cmd::Serve { allowlist, socket_mode, same_user_for_testing } => {
-            serve(&cli.socket, &allowlist, &socket_mode, same_user_for_testing).await
+            serve(&socket, &allowlist, &socket_mode, same_user_for_testing).await
         }
         #[cfg(not(debug_assertions))]
-        Cmd::Serve { allowlist, socket_mode } => serve(&cli.socket, &allowlist, &socket_mode, false).await,
+        Cmd::Serve { allowlist, socket_mode } => serve(&socket, &allowlist, &socket_mode, false).await,
         Cmd::Status => {
-            let r = broker::client::request(&cli.socket, &OutRequest::Status).await?;
+            let r = broker::client::request(&socket, &OutRequest::Status).await?;
             match r.state {
                 Some(s) => println!(
                     "{}; store {}; {} requests refused while locked; {} failed unlocks since start{}",
@@ -113,10 +115,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let exe = std::env::current_exe().context("reading this program's path")?;
             // SAFETY: getuid has no failure mode.
             let me = unsafe { libc::getuid() };
-            let broker_uid = unlock_preflight(&exe, me, &allowlist, &cli.socket)?;
+            let broker_uid = unlock_preflight(&exe, me, &allowlist, &socket)?;
             // The check again on the connection that carries the password.
             let master = read_hidden("Operational account master password: ")?;
-            let r = broker::client::request_to_broker(&cli.socket, broker_uid, &OutRequest::Unlock { master: master.expose() }).await;
+            let r = broker::client::request_to_broker(&socket, broker_uid, &OutRequest::Unlock { master: master.expose() }).await;
             drop(master);
             let r = r?;
             if !r.ok {
@@ -127,8 +129,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::AlertCheck => {
             let root = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
-            match broker::alert::check(&root, &cli.socket).await? {
-                None => println!("no broker socket at {}", cli.socket.display()),
+            match broker::alert::check(&root, &socket).await? {
+                None => println!("no broker socket at {}", socket.display()),
                 Some(c) => println!(
                     "{}{}{} closed",
                     c.opened.map(|n| format!("item #{n} opened; ")).unwrap_or_default(),
@@ -141,8 +143,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::Lock => {
             // The broker refuses everyone but the operator's OS user and the
             // dashboard's own user; the socket's owner is checked first.
-            let uid = broker::client::broker_uid(&cli.socket)?;
-            let r = broker::client::request_to_broker(&cli.socket, uid, &OutRequest::Lock).await?;
+            let uid = broker::client::broker_uid(&socket)?;
+            let r = broker::client::request_to_broker(&socket, uid, &OutRequest::Lock).await?;
             if !r.ok {
                 bail!("{}", refusal(&r));
             }
@@ -150,7 +152,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         Cmd::Login { reference, storage_state } => {
-            let mut r = broker::client::request(&cli.socket, &OutRequest::Login { reference: &reference }).await?;
+            let mut r = broker::client::request(&socket, &OutRequest::Login { reference: &reference }).await?;
             if let (Some("needs_operator"), Some(step)) = (r.error.as_deref(), r.step.clone()) {
                 // ADR-045 §6: the broker holds the page; the operator finishes
                 // the step in the dashboard's live login view and the login
@@ -200,7 +202,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     Err(e) => eprintln!("recording the login step for the operator's WhatsApp notice failed: {e:#}"),
                 }
                 eprintln!("{}", broker::steps::session_text(route, &reference, minutes, public_url.as_deref(), &step));
-                let outcome = broker::client::request(&cli.socket, &OutRequest::LoginContinue { step: &step }).await;
+                let outcome = broker::client::request(&socket, &OutRequest::LoginContinue { step: &step }).await;
                 if let Some(ws) = &ws {
                     let reason = match &outcome {
                         Ok(o) if o.storage_state.is_some() => "logged_in".to_string(),
@@ -217,7 +219,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 // ADR-045 §4: the wait becomes a "what needs you" item and
                 // one WhatsApp alert per locked period.
                 let root = crate::config::Settings::load().and_then(|s| s.workspace_root());
-                if let Err(e) = async { broker::alert::check(&root?, &cli.socket).await }.await {
+                if let Err(e) = async { broker::alert::check(&root?, &socket).await }.await {
                     tracing::warn!(target: "nucleus::broker", "locked-broker alert: {e:#}");
                 }
             }

@@ -21,6 +21,7 @@
 // a library original would let the drain delete your passport.
 
 import { randomUUID } from "node:crypto";
+import { enterInstance } from "./instance.js";
 import fs from "node:fs";
 import path from "node:path";
 import { loadConfig } from "./config.js";
@@ -57,9 +58,10 @@ function stage(stagingDir: string, srcPath: string, ext: string): string {
 }
 
 function main(): void {
-  const workspaceRoot =
-    process.env.NUCLEUS_WORKSPACE_ROOT ??
-    path.resolve(import.meta.dirname, "..", "..", "..");
+  // ADR-049: the root this script uses, refused when it differs in kind
+  // from the roots it was started in (instance.ts).
+  const instance = enterInstance("enqueue-media", path.resolve(import.meta.dirname, "..", "..", ".."));
+  const workspaceRoot = instance.root;
   // A fenced or restoring workspace takes no row (ADR-047 review M1).
   exitWhileGateClosed(workspaceRoot, "enqueue-media");
   const config = loadConfig(workspaceRoot, false);

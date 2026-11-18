@@ -19,7 +19,7 @@ import {
 import pino from "pino";
 import { installConsoleKeyFilter } from "./key_redaction.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
-import { exitIfTestInstance } from "./instance.js";
+import { enterInstance, exitIfTestInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import { ChatSessionStore } from "./db.js";
 import { SentMessageStore } from "./sent_store.js";
@@ -41,9 +41,10 @@ function refuseTarget(target: string, reason: string): never {
 }
 
 async function main() {
-  const workspaceRoot =
-    process.env.NUCLEUS_WORKSPACE_ROOT ??
-    path.resolve(import.meta.dirname, "..", "..", "..");
+  // ADR-049: the root this script uses, refused when it differs in kind
+  // from the roots it was started in (instance.ts).
+  const instance = enterInstance("send", path.resolve(import.meta.dirname, "..", "..", ".."));
+  const workspaceRoot = instance.root;
   const config = loadConfig(workspaceRoot, false);
   const args = process.argv.slice(2);
   if (args.length < 2) {
@@ -63,7 +64,7 @@ async function main() {
 
   exitWhileGateClosed(workspaceRoot, "send");
   // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
-  exitIfTestInstance(workspaceRoot, "send");
+  exitIfTestInstance(instance, "send");
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), maxAgeMs: config.link.waVersionMaxAgeMs, log });

@@ -743,8 +743,8 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
     // ADR-045 §4: a locked login broker with a waiting consumer becomes a
     // "what needs you" item and one WhatsApp alert. A machine without a
     // broker socket has nothing to check; a failure never stops the tick.
-    let socket = std::path::Path::new(nucleus_core::broker::client::DEFAULT_SOCKET);
-    match tokio::time::timeout(std::time::Duration::from_secs(10), nucleus_core::broker::alert::check(workspace_root, socket)).await {
+    let socket = nucleus_core::instance::broker_socket_of_this_process();
+    match tokio::time::timeout(std::time::Duration::from_secs(10), nucleus_core::broker::alert::check(workspace_root, &socket)).await {
         Ok(Err(e)) => tracing::warn!("locked-broker check: {e:#}"),
         Err(_) => tracing::warn!("locked-broker check: no answer within 10 s"),
         Ok(Ok(_)) => {}

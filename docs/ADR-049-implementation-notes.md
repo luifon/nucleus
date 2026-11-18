@@ -20,30 +20,47 @@ and the WhatsApp bot (`messaging/whatsapp/src/config.ts`, `Config.testInstance`)
 already read that file. The default is false. Without the setting no
 behaviour changes; `nucleus instance check` only prints its report.
 
-A folder is a test instance when its `nucleus.toml` sets `test = true`, or
-when the file exists but cannot be read or parsed, or `test` holds a value
-that is not a boolean (`core/src/instance.rs` `marked_test`,
-`messaging/whatsapp/src/instance.ts` `markedTest`). The guards that decide
-per process look at several folders and apply when any of them is marked:
-the current folder, `NUCLEUS_WORKSPACE_ROOT` (from the environment or the
-current folder's `.env`), the checkout of the running binary, and for a
-session its working folder and its Nucleus state folder.
+A folder is a live instance only when its `nucleus.toml` is missing, or is
+valid TOML whose `instance.test` is `false` or absent. Everything else
+counts as a test instance: `test = true` in any TOML spelling, a file that
+cannot be read or parsed, an `instance` that is not a table, a `test` that
+is not a boolean (`core/src/instance.rs` `marked_test`,
+`messaging/whatsapp/src/instance.ts` `markedTest`, both with a TOML 1.0
+parser). Both test suites read the same cases from
+`core/fixtures/instance-marker-cases.json`.
+
+A process uses one workspace root, resolved before it runs: the command's
+workspace option (`--workspace-root`, `--workspace`, `--root`), else
+`NUCLEUS_WORKSPACE_ROOT` from the environment, else from the first `.env` at
+or above the working folder, else the working folder (Rust, `roots_for`);
+`NUCLEUS_WORKSPACE_ROOT`, else the script's checkout (TypeScript,
+`rootsFor`). The roots it was started in are the nearest `nucleus.toml`
+folder at or above the working folder and the checkout of the binary or
+script. A process whose start roots differ in kind from its resolved root
+does not run. The session deny rule also applies when the session's working
+folder or Nucleus state folder is marked.
+
+Every machine-wide name of a test instance comes from one prefix,
+`NUCLEUS_LAUNCHD_PREFIX` (in `.env`; unset or `dev.nucleus` is the live
+instance). A test instance must set its own; one that is unset, equal to
+the default, or that starts with `dev.nucleus` or `nucleus` is refused.
 
 ### What the switch does, and where each guard is
 
 | Guard | File and function |
 |---|---|
-| The WhatsApp bot opens no connection. The outbound queue is still drained: each message is appended as one JSON line (`time`, `id`, `target`, `jid`, `kind`, `source`, `body`, `msgId`, and `mediaPath` for media) to `memory/whatsapp-outbound.jsonl`, and the row is marked sent. The target policy and the secret filter run as for a real send. | `messaging/whatsapp/src/index.ts` `main` (calls `startTransport`), `messaging/whatsapp/src/instance.ts` `startTransport`, `messaging/whatsapp/src/file_transport.ts` `fileSender` |
+| The WhatsApp bot opens no connection. The outbound queue is still drained: each message is appended once as one JSON line (`time`, `id`, `target`, `jid`, `kind`, `source`, `body`, `msgId`, and `mediaPath` for media) to `memory/whatsapp-outbound.jsonl`, and the row is marked sent. The target policy and the secret filter run as for a real send. A media file is neither read nor deleted. | `messaging/whatsapp/src/index.ts` `main`, `messaging/whatsapp/src/file_transport.ts` `botTransport`, `fileSender`; `messaging/whatsapp/src/outbound_drain.ts` (`fileMode`) |
 | The start-up step that leaves old work groups (`groupLeave`) never runs: it runs only on an open connection, and its condition also checks the setting. | `messaging/whatsapp/src/index.ts` `connect` (`legacyGroupCleanupStarted && !config.testInstance`) |
-| The scripts that open their own WhatsApp connection refuse to run (exit 78). | `messaging/whatsapp/src/instance.ts` `exitIfTestInstance`, called by `send.ts`, `list-groups.ts`, `check.ts` |
+| Every WhatsApp script resolves its root through one function and refuses a mix of kinds (exit 78); the scripts that open their own WhatsApp connection refuse to run in a test instance. | `messaging/whatsapp/src/instance.ts` `enterInstance`, `resolveInstance`, `exitIfTestInstance`; called by `index.ts`, `send.ts`, `list-groups.ts`, `check.ts`, `ack.ts`, `enqueue-media.ts`, `docs.ts`, `reset-chat-state.ts` |
 | Every session starts with `--disallowed-tools mcp__claude_ai_*` added to its deny rules. One place per language builds every session's arguments. | Rust: `core/src/claude_session.rs` `build_claude_args` (calls `core/src/instance.rs` `session_deny_rules`). TypeScript: `messaging/whatsapp/src/claude_session.ts` `buildClaudeArgs` (calls `instance.ts` `sessionDenyRules`) |
 | `nucleus instance check` prints every outward action as `off`, `file` or `ON`, and the path rules. In a test instance it exits 1 when an action is ON or a path rule fails. | `core/src/cmd/instance.rs` `run`, `core/src/instance.rs` `check`, `report` |
-| Every long-running entry point of the `nucleus` binary runs the check at start and refuses to start when it fails: `discord`, `dashboard`, `distiller`, `news-fetcher`, `skill-gap-learner`, `vault-check`, `reminders due`, `work tick`, `backup run`, `vault-sync run`, `node serve`, `broker serve`. | `nucleus/src/main.rs` `main` (calls `core/src/instance.rs` `start_gate`, `is_entry_point`) |
+| Every command of the `nucleus` binary is gated, except `instance`, `help`, `--version`, `schema-versions` and any call with `--help`/`-h`. The gate refuses a mix of root kinds; in a test instance it runs the check and refuses when it fails, and the command's settings must name the resolved root. | `nucleus/src/main.rs` `main` → `core/src/instance.rs` `start_gate`, `gate`, `exempt`, `roots_for`, `kind_conflict` |
+| A test instance's machine-wide names: its own tmux server (`TMUX_TMPDIR=/tmp/<prefix>.tmux`, `TMUX` removed, set by the Rust gate and by `enterInstance`), launchd labels `<prefix>.<job>`, systemd user units `<prefix with . as ->-<job>`, login-broker socket `/var/run/<prefix>-broker/broker.sock`. The check refuses the default prefix, the live broker socket, a backup staging folder outside the root, and a node signer socket or key file without the prefix. | `core/src/instance.rs` `prefix_problem`, `enter_tmux_namespace`, `systemd_unit_prefix`, `broker_socket_of_this_process`, `report`; `messaging/whatsapp/src/instance.ts` `resolveInstance`; `chores/deploy/src/services.rs` `for_this_machine`; `tools/systemd/install.sh`; `tools/restart-bots.sh` `unit_of` |
 | `gmail-metabolism` and `backup offsite run` never run in a test instance, whatever the check says. | `core/src/instance.rs` `refused_in_test` |
 | The WhatsApp bot runs `nucleus instance check` at start and exits (78) when it fails or the binary is not built. | `messaging/whatsapp/src/instance.ts` `requireInstanceCheck`, called in `index.ts` `main` |
-| The Tier-2 memory folder: refused when `NUCLEUS_TIER2_DIR` is unset, or is not strictly inside `NUCLEUS_WORKSPACE_ROOT` (after links are resolved as far as the path exists, and after `..`). | `core/src/instance.rs` `report` (path rule "Tier-2 memory"), `inside` |
+| The Tier-2 memory folder: refused when `NUCLEUS_TIER2_DIR` is unset, or is not strictly inside `NUCLEUS_WORKSPACE_ROOT`. Paths are resolved in file-system order (each existing component's links followed before the next `..`); a path whose existing part cannot be resolved is refused. | `core/src/instance.rs` `report` (path rule "Tier-2 memory"), `inside`, `resolve` |
 | The vault: refused when `[obsidian] vault_path` is not strictly inside `NUCLEUS_WORKSPACE_ROOT`. | `core/src/instance.rs` `report` (path rule "Vault"), `inside` |
-| The workspace root: refused when `NUCLEUS_WORKSPACE_ROOT` is not the folder the command runs in, so a test instance cannot read the settings of one folder and the databases of another. `node serve` is exempt: it runs from its root-owned configuration folder, whose `.env` names the workspace (ADR-047). | `core/src/instance.rs` `report` (path rule "Workspace root"), `start_gate`, `runs_from_its_own_folder` |
+| The workspace root: refused when the nearest `nucleus.toml` folder of the working folder is not `NUCLEUS_WORKSPACE_ROOT`, so a test instance cannot read the settings of one folder and the databases of another. `node serve` is exempt from this one rule (it runs from its root-owned configuration folder, ADR-047), but not from the kind rule: its configuration folder and its workspace must both be test instances. | `core/src/instance.rs` `report` (path rule "Workspace root"), `gate`, `runs_from_its_own_folder` |
 | Backup: in a test instance a repository is allowed ("scratch") only when it is an absolute local path, without `..`, strictly inside `NUCLEUS_WORKSPACE_ROOT`. An `sftp:` repository, a path outside the root and a relative path are ON. The off-site copy stays refused. | `core/src/instance.rs` `report` (row "Backup"), `scratch_repository` |
 | Nodes: a test instance may have `[nodes] enabled` ("test peers only"). A test instance and a live instance never work together, in either direction: see the next section. | `core/src/instance.rs` `report` (row "Nodes") |
 
@@ -114,16 +131,22 @@ login, including a connector added later; a server-level name such as
   instance is refused; a timer installed on the machine belongs to the
   machine's live setup and the check only reports whether its configuration
   exists.
-- **Operator commands that are not entry points.** For example `nucleus
-  engineers publish`, `nucleus tasks start`, `nucleus reminders add`. They
-  are not gated at start; the outward parts they reach are off by the checked
-  settings (no GitHub repositories or engineer output, WhatsApp to the file,
-  connectors denied).
-- **`nucleus generations supervise`.** It is started with `--root` from a
-  supervisor copy outside the workspace and does no outward action; gating
-  it would read the settings of whatever folder it runs in.
-- **The news fetcher.** It reads public feeds and sends nothing; it is gated
-  only as an entry point.
+- **Per-user security state shared with the live instance on one machine.**
+  `~/.config/nucleus/` (the approvals key, the sealed settings, the approved
+  file copies, the TOTP secret, the passkeys, the sandbox's interactive
+  settings) and `~/.claude` (the login and the global hooks: the approvals
+  hook and the delete guard) belong to the OS user. The approvals hook is
+  one global hook for every session of the user, so it cannot be split per
+  instance. A test instance on the same machine as a live one shares them;
+  run it as another OS user to separate them.
+- **The node daemon's install paths.** `tools/jobs.toml` runs the daemon
+  from `/usr/local/lib/nucleus-node/nucleus` with `/etc/nucleus-node` as its
+  configuration folder. A test node daemon on a machine that also runs a
+  live one needs its own install path and configuration folder, by hand;
+  the gate refuses it when its configuration folder and workspace differ in
+  kind, and its sessions are on its own tmux server.
+- **The tailscaled socket.** Shared and read-only (identity lookups).
+- **The news fetcher.** It reads public feeds and sends nothing.
 - **The Codex reviewer.** A model call for reviews; it sends nothing to a
   third party.
 - **Caddy and the Cloudflare tunnel.** Manual installs, not driven by a
@@ -139,6 +162,9 @@ login, including a connector added later; a server-level name such as
   after the client read its report is still refused, by the node itself
   (the statement check on every request); an older build cannot change its
   kind.
+- **A re-copied database with an old outbound file.** The file's lines are
+  keyed by row id and message id; a new copy of the databases needs a new
+  file.
 - **Vault sync to peers.** Syncthing is not the node daemon; `[vault_sync]
   enabled` stays refused in a test instance.
 
@@ -151,3 +177,79 @@ holds it, as the job requires). "The node daemon gives a task to the Mac and
 gets the result" needs a node daemon on the Mac that is itself a test
 instance (its own configuration folder and workspace with `[instance] test =
 true`); the Mac's live node daemon refuses the test control plane.
+
+## Review fixes (test instance, review of ca202ddc and 1e7677f5)
+
+Each high finding has a test that fails without its fix. Checked by
+reverting each fix and running the test: the TypeScript fixes one at a time
+(each test failed), the Rust fixes F2, F3, F4, F5, F7 and F8 in one build
+(their six tests failed), the systemd and restart-script fix with the
+previous scripts (the shell test failed). For F1 the previous TypeScript
+marker was also run against the shared cases: it disagreed on 10 of them.
+
+- **F1 (high).** TypeScript read the marker with the bot's minimal TOML
+  parser: quoted table names, dotted keys and inline tables were not seen,
+  and malformed files counted as live. Fix: `markedTestText` parses with
+  smol-toml (TOML 1.0) and fails closed; `loadConfig` takes `testInstance`
+  from `markedTest`; Rust also fails closed when `instance` is not a table.
+  Tests: `instance_marker_cases_shared_with_typescript` (Rust), "F1: the
+  marker cases shared with Rust…" and "F1: the bot's config decides like
+  the marker" (TypeScript), all over `core/fixtures/instance-marker-cases.json`.
+- **F2 (high).** A WhatsApp script checked only the root it loaded, so a
+  test checkout with `NUCLEUS_WORKSPACE_ROOT` naming a live workspace sent
+  from the live login. Fix: every script resolves its root with
+  `enterInstance`, which refuses start and resolved roots of different
+  kinds; the Rust gate does the same. Tests: "F2: a script started in a
+  test checkout refuses…" (TypeScript), `instance_gate_refuses_a_test_start_with_a_live_root` (Rust).
+- **F3 (high).** Only long-running commands were gated, so `nucleus tasks
+  list` in a misconfigured test instance could retry a Discord delivery.
+  Fix: every command is gated; only `instance`, help, version and
+  `schema-versions` are exempt. Tests:
+  `instance_gate_covers_every_command_but_the_exempt_ones`,
+  `instance_gate_checks_inspection_commands`.
+- **F4 (high).** `work --workspace-root T tick` was not classified as an
+  entry point (the option's value was read as the subcommand). Fix: no
+  classification is needed any more, and the gate resolves the root from
+  the workspace option. Test: `instance_gate_reads_the_workspace_option`.
+- **F5 (high).** `..` was removed before links were resolved, so
+  `T/link/../vault` passed while the file system reached the link target's
+  parent. Fix: `resolve` follows each existing component before the next
+  `..`, and refuses a path whose existing part cannot be resolved. Test:
+  `instance_check_resolves_links_before_dot_dot`.
+- **F6 (high).** In file mode the drain still deleted a row's staged media
+  file, at whatever absolute path a copied row named. Fix: the drain's file
+  mode never reads or deletes a media file; the line records the path.
+  Test: "F6: file mode never deletes or reads a copied row's media file
+  outside the root".
+- **F7 (high).** Test and live processes on one machine shared tmux
+  sessions, launchd and systemd names and the broker socket; a test node
+  daemon's start-up cleanup could end live workers. Fix: the one prefix
+  `NUCLEUS_LAUNCHD_PREFIX`, required in a test instance; its own tmux
+  server, systemd unit names and broker socket; check rules for the backup
+  staging folder and the node signer. Machine-wide names found: the tmux
+  sessions (`nucleus-discord`, `nucleus-whatsapp`, `nucleus-whatsapp-dm`,
+  `nucleus-whatsapp-braindump`, `nucleus-reminders-fire`, `[tasks]
+  tmux_session`, `[nodes] tmux_session` = `nucleus-node`, and the other
+  `nucleus-*` sessions of the chores), launchd labels `dev.nucleus.*`,
+  systemd units `nucleus-*`, the broker socket
+  `/var/run/nucleus-broker/broker.sock`, `[nodes] signer_socket` and
+  `key_file`, `[backup] staging_dir`, `[work] clones_dir` (work is off in a
+  test instance), `~/.config/nucleus/`, `~/.claude`, the node install paths
+  (the last three are listed under "not guarded"). Tests:
+  `instance_test_needs_its_own_prefix` (Rust), "F7: a test instance needs
+  its own prefix and gets its own tmux server" (TypeScript), "systemd
+  install of a test instance (ADR-049 review F7)…" (`tools/tests/test-deploy-scripts.sh`).
+- **F8 (high).** The `node serve` exception skipped the folder rule without
+  checking that the workspace its configuration names is a test instance.
+  Fix: the kind rule applies to `node serve` too (configuration folder and
+  workspace). Test: `instance_gate_refuses_a_test_node_daemon_on_a_live_workspace`.
+- **F9 (medium).** A row appended to the file but not marked sent was
+  appended again at its retry. Fix: each line's key is the row id and its
+  message id; the sender reads the keys in the file at start and skips a
+  written key. Test: "F9: a row appended but not marked sent is not
+  appended again at its retry".
+- **F10 (low).** The no-connection test called a helper with a boolean.
+  Fix: the bot takes its sender, file mode and start from `botTransport`,
+  which reads the config; the test builds the config with `loadConfig` from
+  a real `nucleus.toml`. Test: "F10: the bot's transport comes from its
+  config…" (fails when the selection is forced to live).

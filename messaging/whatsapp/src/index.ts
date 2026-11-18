@@ -23,8 +23,8 @@ import { loadConfig, normalizeSenderId, type Config } from "./config.js";
 import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction_lock.js";
 import { ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
-import { requireInstanceCheck, startTransport } from "./instance.js";
-import { fileSender, outboundFilePath } from "./file_transport.js";
+import { enterInstance, requireInstanceCheck } from "./instance.js";
+import { botTransport } from "./file_transport.js";
 import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
@@ -385,9 +385,10 @@ on its contents. Files over 64MB can't be delivered.`;
 
 async function main() {
   const discover = process.argv.includes("--discover");
-  const workspaceRoot =
-    process.env.NUCLEUS_WORKSPACE_ROOT ??
-    path.resolve(import.meta.dirname, "..", "..", "..");
+  // ADR-049: the root this script uses, refused when it differs in kind
+  // from the roots it was started in (instance.ts).
+  const instance = enterInstance("bot", path.resolve(import.meta.dirname, "..", "..", ".."));
+  const workspaceRoot = instance.root;
   // ADR-043/047: no start while a restore holds the databases or after the
   // control plane moved to another machine.
   exitWhileGateClosed(workspaceRoot, "bot");
@@ -654,12 +655,10 @@ async function main() {
   // The outbound drain outlives connections: it keeps the in-flight state
   // of every send and uses the socket of the current connection.
   const secretRules = new SecretRuleSource(config.workspaceRoot);
-  // ADR-049 §6 step 2: a test instance writes each message to a file.
-  const outboundFile = outboundFilePath(config.workspaceRoot);
-  const drain = new OutboundDrain({
-    store: outbound,
-    resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
-    send: config.testInstance ? fileSender(outboundFile) : (jid, content, opts) => {
+  // ADR-049 §6 step 2: a test instance writes each message to a file and
+  // never connects (file_transport.ts botTransport).
+  const transport = botTransport(config, {
+    send: (jid, content, opts) => {
       if (process.env.NUCLEUS_WHATSAPP_FORCE_SEND_FAIL === "1") {
         return Promise.reject(new Error("Connection Closed (synthetic — NUCLEUS_WHATSAPP_FORCE_SEND_FAIL)"));
       }
@@ -679,6 +678,13 @@ async function main() {
         return m;
       });
     },
+    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent }),
+  });
+  const drain = new OutboundDrain({
+    store: outbound,
+    resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
+    send: transport.send,
+    fileMode: transport.mode === "file",
     newMessageId: () => generateMessageIDV2(liveSock?.user?.id),
     rules: () => secretRules.current(),
     withheldNote: texts.secretsWithheld,
@@ -698,17 +704,14 @@ async function main() {
   const inbound = new InboundGate(turnStore);
   // ADR-049 §6 step 2: a test instance never connects to WhatsApp, so the
   // start-up cleanup of old groups (run on an open connection) never runs.
-  await startTransport(config.testInstance, {
-    connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent }),
-    fileMode: () => {
-      log.warn({ file: outboundFile }, "whatsapp: test instance — no WhatsApp connection; outbound messages are written to the file");
-      // Configured group JIDs apply; group names need the group list of a
-      // connection, so a row addressed to a group by name fails as an
-      // unknown target.
-      groupAllowlist = new GroupAllowlist(config);
-      drain.linkUp();
-      startOutboundDrain(drain);
-    },
+  await transport.start(() => {
+    log.warn({ file: transport.outboundFile }, "whatsapp: test instance — no WhatsApp connection; outbound messages are written to the file");
+    // Configured group JIDs apply; group names need the group list of a
+    // connection, so a row addressed to a group by name fails as an
+    // unknown target.
+    groupAllowlist = new GroupAllowlist(config);
+    drain.linkUp();
+    startOutboundDrain(drain);
   });
 }
 

@@ -15,6 +15,7 @@
 // the same paired device would knock the bot off, see send.ts).
 
 import path from "node:path";
+import { enterInstance } from "./instance.js";
 import { loadConfig } from "./config.js";
 import { refuseUnlessAllowed } from "./caller_guard.js";
 import { ChatSessionStore, OutboundQueueStore } from "./db.js";
@@ -29,9 +30,10 @@ function main(): void {
     process.exit(2);
   }
 
-  const workspaceRoot =
-    process.env.NUCLEUS_WORKSPACE_ROOT ??
-    path.resolve(import.meta.dirname, "..", "..", "..");
+  // ADR-049: the root this script uses, refused when it differs in kind
+  // from the roots it was started in (instance.ts).
+  const instance = enterInstance("ack", path.resolve(import.meta.dirname, "..", "..", ".."));
+  const workspaceRoot = instance.root;
   // A fenced or restoring workspace takes no row (ADR-047 review M1).
   exitWhileGateClosed(workspaceRoot, "ack");
   // loadConfig loads .env into process.env as a side effect AND resolves

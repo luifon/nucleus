@@ -154,9 +154,8 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // proxy socket, to a client on another device (review M1), then behind
     // the ADR-040 §6 operator gate. The broker's socket is owner-checked at
     // every request.
-    let broker_socket = std::env::var_os("NUCLEUS_BROKER_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(nucleus_core::broker::client::DEFAULT_SOCKET));
+    // NUCLEUS_BROKER_SOCKET, else a test instance's own (ADR-049), else the default.
+    let broker_socket = nucleus_core::instance::broker_socket_of_this_process();
     let broker_routes = Arc::new(handlers::broker::BrokerRoutes {
         gate: operator_gate.clone(),
         broker: Arc::new(handlers::broker::SocketBroker { socket: broker_socket.clone() }),
@@ -385,9 +384,8 @@ async fn run_logins(socket: PathBuf) -> Result<()> {
             ws.join("nucleus.toml").display()
         );
     }
-    let broker_socket = std::env::var_os("NUCLEUS_BROKER_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(nucleus_core::broker::client::DEFAULT_SOCKET));
+    // NUCLEUS_BROKER_SOCKET, else a test instance's own (ADR-049), else the default.
+    let broker_socket = nucleus_core::instance::broker_socket_of_this_process();
     let app = logins_router(approvals.dashboard, broker_socket, proxy_uids()?, &web_dist);
     let unix = bind_proxy_socket(&socket)?;
     tracing::info!(

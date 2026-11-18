@@ -15,6 +15,7 @@
 //   docs.ts remove <id-or-prefix>          (soft delete + unlink)
 
 import path from "node:path";
+import { enterInstance } from "./instance.js";
 import fs from "node:fs";
 import { loadConfig } from "./config.js";
 import { DocStore, type DocRecord } from "./docstore.js";
@@ -81,9 +82,10 @@ function main(): void {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd) fail("usage: docs.ts <add|find|list|path|rename|retag> …");
 
-  const workspaceRoot =
-    process.env.NUCLEUS_WORKSPACE_ROOT ??
-    path.resolve(import.meta.dirname, "..", "..", "..");
+  // ADR-049: the root this script uses, refused when it differs in kind
+  // from the roots it was started in (instance.ts).
+  const instance = enterInstance("docs", path.resolve(import.meta.dirname, "..", "..", ".."));
+  const workspaceRoot = instance.root;
   const config = loadConfig(workspaceRoot, false);
   const store = new DocStore({
     dbPath: config.documentsDbPath,

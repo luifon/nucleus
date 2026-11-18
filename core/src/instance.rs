@@ -12,17 +12,21 @@
 //!   account's connector tools ([`session_deny_rules`], used by
 //!   `claude_session::build_claude_args`, the one place that builds the
 //!   arguments of every session);
-//! - every long-running entry point of the `nucleus` binary runs [`check`]
-//!   at start and refuses to start when it fails ([`start_gate`], called by
-//!   `nucleus/src/main.rs` before the command runs). The WhatsApp bot runs
-//!   `nucleus instance check` itself (`messaging/whatsapp/src/instance.ts`);
+//! - every command of the `nucleus` binary except a short list of read-only
+//!   ones ([`exempt`]) runs [`start_gate`] first (`nucleus/src/main.rs`): it
+//!   resolves the workspace root the command will use, refuses a process
+//!   started in a root of the other kind, and in a test instance runs the
+//!   check and moves the process to the instance's own tmux server. The
+//!   WhatsApp package does the same in `messaging/whatsapp/src/instance.ts`;
 //! - the WhatsApp bot opens no connection and writes the messages it would
 //!   send to a file (`messaging/whatsapp/src/file_transport.ts`).
 //!
 //! Whether a folder is a test instance is read from its `nucleus.toml`
-//! ([`marked_test`]). A file that exists but cannot be read or parsed counts
-//! as a test instance: the guards then apply, and `Settings::load` refuses
-//! the file anyway.
+//! ([`marked_test`]). Only a clean "false or absent" is a live instance: a
+//! file that cannot be read or parsed, or an `instance` or `test` value of
+//! another type, counts as a test instance. The cases are in
+//! `core/fixtures/instance-marker-cases.json`, which the TypeScript tests
+//! read too.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -58,15 +62,219 @@ pub fn marked_test(root: &Path) -> bool {
 
 /// [`marked_test`] on the text of a `nucleus.toml`.
 pub fn marked_test_text(text: &str) -> bool {
-    match toml::from_str::<toml::Value>(text) {
-        Ok(v) => match v.get("instance").and_then(|i| i.get("test")) {
+    let Ok(v) = toml::from_str::<toml::Value>(text) else { return true };
+    match v.get("instance") {
+        None => false,
+        Some(toml::Value::Table(t)) => match t.get("test") {
             None => false,
             Some(toml::Value::Boolean(b)) => *b,
             // A value of another type is a broken setting: guard.
             Some(_) => true,
         },
-        Err(_) => true,
+        Some(_) => true,
     }
+}
+
+// ── the roots of a process (F2, F4, F8 of the review) ─────────────────────
+
+/// The nearest folder at or above `dir` that holds a `nucleus.toml`.
+pub fn nearest_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|d| d.join("nucleus.toml").symlink_metadata().is_ok()).map(Path::to_path_buf)
+}
+
+/// The value of a workspace option among a command's arguments
+/// (`--workspace-root`, `--workspace`, `--root`; `--x v` or `--x=v`). Every
+/// command that takes another root names it with one of these.
+pub fn override_root(args: &[OsString]) -> Option<PathBuf> {
+    const NAMES: [&str; 3] = ["--workspace-root", "--workspace", "--root"];
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if NAMES.contains(&a.as_str()) {
+            if let Some(v) = args.get(i + 1) {
+                found = Some(PathBuf::from(v));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((k, v)) = a.split_once('=') {
+            if NAMES.contains(&k) {
+                found = Some(PathBuf::from(v));
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// `NUCLEUS_WORKSPACE_ROOT` from the first `.env` at or above `dir`, as
+/// `dotenvy::dotenv` finds it for `Settings::load`.
+fn dotenv_root(dir: &Path) -> Option<String> {
+    dir.ancestors().map(|d| d.join(".env")).find(|f| f.is_file()).and_then(|f| env_file_value(&f, "NUCLEUS_WORKSPACE_ROOT"))
+}
+
+/// The checkout of the running binary (`<root>/target/release/nucleus`).
+fn exe_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    exe.parent().filter(|p| p.ends_with("target/release")).and_then(|p| p.parent()).and_then(|p| p.parent()).map(Path::to_path_buf)
+}
+
+/// Where a process stands: the root it will use and the roots it was
+/// started in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roots {
+    /// The workspace root the command uses, after every override: the
+    /// command's workspace option, else `NUCLEUS_WORKSPACE_ROOT` from the
+    /// environment, else from the first `.env` at or above the working
+    /// folder, else the working folder.
+    pub resolved: PathBuf,
+    /// The roots the process was started in: the nearest `nucleus.toml`
+    /// folder at or above the working folder, and the binary's checkout.
+    pub starts: Vec<PathBuf>,
+}
+
+/// [`Roots`] from the given facts. Pure apart from reading `.env` files.
+pub fn roots_for(args: &[OsString], cwd: &Path, env_root: Option<&str>, exe_root: Option<PathBuf>) -> Roots {
+    let resolved = override_root(args)
+        .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+        .or_else(|| env_root.filter(|v| !v.trim().is_empty()).map(|v| PathBuf::from(v.trim())))
+        .or_else(|| dotenv_root(cwd).map(PathBuf::from))
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let mut starts: Vec<PathBuf> = nearest_root(cwd).into_iter().collect();
+    starts.extend(exe_root.filter(|r| r.join("nucleus.toml").symlink_metadata().is_ok()));
+    Roots { resolved, starts }
+}
+
+/// The roots of this process ([`roots_for`] with its real facts).
+pub fn this_process_roots(args: &[OsString]) -> Result<Roots> {
+    // A working folder that no longer exists has no nucleus.toml.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    Ok(roots_for(args, &cwd, std::env::var("NUCLEUS_WORKSPACE_ROOT").ok().as_deref(), exe_root()))
+}
+
+/// A start root whose kind differs from the resolved root's, as a refusal.
+pub fn kind_conflict(roots: &Roots) -> Option<String> {
+    let test = marked_test(&roots.resolved);
+    let kind = |t: bool| if t { "a test instance" } else { "not a test instance" };
+    roots.starts.iter().find(|s| marked_test(s) != test).map(|s| {
+        format!(
+            "the process was started in {} ({}) but uses the workspace root {} ({}); a process never mixes a test \
+             instance and a live one",
+            s.display(),
+            kind(!test),
+            roots.resolved.display(),
+            kind(test)
+        )
+    })
+}
+
+// ── machine-wide names (F7) ───────────────────────────────────────────────
+
+/// The live instance's prefix of machine-wide names (`NUCLEUS_LAUNCHD_PREFIX`
+/// unset). Launchd labels are `<prefix>.<job>`.
+pub const DEFAULT_PREFIX: &str = "dev.nucleus";
+
+/// `NUCLEUS_LAUNCHD_PREFIX`, the one prefix of every machine-wide name of
+/// an instance: from the environment, else from `<root>/.env`.
+pub fn instance_prefix(root: &Path) -> Option<String> {
+    std::env::var("NUCLEUS_LAUNCHD_PREFIX")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| env_file_value(&root.join(".env"), "NUCLEUS_LAUNCHD_PREFIX"))
+}
+
+/// Why `prefix` cannot be a test instance's prefix, or None. A test
+/// instance must set its own: not the default, not a name the live
+/// instance's names start with, letters, digits, `.` and `-` only.
+pub fn prefix_problem(prefix: Option<&str>) -> Option<String> {
+    let Some(p) = prefix else {
+        return Some("NUCLEUS_LAUNCHD_PREFIX is not set; a test instance needs its own prefix for machine-wide names".into());
+    };
+    if p.starts_with(DEFAULT_PREFIX) || p.starts_with("nucleus") {
+        return Some(format!(
+            "NUCLEUS_LAUNCHD_PREFIX = {p} starts like the live instance's names ({DEFAULT_PREFIX}, nucleus-…); a test \
+             instance needs its own prefix"
+        ));
+    }
+    if !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || p.starts_with(['.', '-']) {
+        return Some(format!("NUCLEUS_LAUNCHD_PREFIX = {p}: use letters, digits, `.` and `-` only"));
+    }
+    None
+}
+
+/// The systemd user unit prefix: `nucleus` for the live instance, the
+/// prefix with `.` as `-` otherwise (`tools/systemd/install.sh` and
+/// `tools/restart-bots.sh` use the same rule).
+pub fn systemd_unit_prefix(prefix: Option<&str>) -> String {
+    match prefix {
+        None => "nucleus".into(),
+        Some(p) if p == DEFAULT_PREFIX => "nucleus".into(),
+        Some(p) => p.replace('.', "-"),
+    }
+}
+
+/// The folder of a test instance's own tmux server (`TMUX_TMPDIR`): every
+/// tmux session of the instance is on that server, so a session name equal
+/// to a live one never reaches the live server.
+pub fn tmux_tmpdir(prefix: &str) -> PathBuf {
+    PathBuf::from("/tmp").join(format!("{prefix}.tmux"))
+}
+
+/// A test instance's default login-broker socket.
+pub fn broker_socket(prefix: &str) -> PathBuf {
+    PathBuf::from(format!("/var/run/{prefix}-broker/broker.sock"))
+}
+
+/// The instance this process runs as, once [`start_gate`] passed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Current {
+    pub test: bool,
+    pub prefix: Option<String>,
+}
+
+static CURRENT: std::sync::OnceLock<Current> = std::sync::OnceLock::new();
+
+/// The instance of this process; None before the gate ran (library code,
+/// tests).
+pub fn current() -> Option<&'static Current> {
+    CURRENT.get()
+}
+
+/// The login-broker socket of this process: `NUCLEUS_BROKER_SOCKET`, else a
+/// test instance's own ([`broker_socket`]), else the live default.
+pub fn broker_socket_of_this_process() -> PathBuf {
+    if let Some(v) = std::env::var_os("NUCLEUS_BROKER_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
+    }
+    match current() {
+        Some(Current { test: true, prefix: Some(p) }) => broker_socket(p),
+        _ => PathBuf::from(crate::broker::client::DEFAULT_SOCKET),
+    }
+}
+
+/// Move this process to the test instance's tmux server: `TMUX_TMPDIR` set
+/// to [`tmux_tmpdir`] (created, mode 0700, refused when another user owns
+/// it) and `TMUX` removed, so every tmux command this process and its
+/// children run reaches only that server.
+fn enter_tmux_namespace(prefix: &str) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tmux_tmpdir(prefix);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || meta.uid() != crate::node::signer::current_uid() || meta.permissions().mode() & 0o077 != 0 {
+        bail!("{} must be a folder of this user with mode 0700", dir.display());
+    }
+    std::env::set_var("TMUX_TMPDIR", &dir);
+    std::env::remove_var("TMUX");
+    Ok(())
 }
 
 /// True when any of `roots` is marked as a test instance.
@@ -123,6 +331,9 @@ pub fn with_connector_deny(configured: &[String], test: bool) -> Vec<String> {
 /// test instance is any of those folders, or of [`roots_of_this_process`],
 /// that is marked as one.
 pub fn session_deny_rules(configured: &[String], workspace_root: &Path, state_root: Option<&Path>) -> Vec<String> {
+    if current().is_some_and(|c| c.test) {
+        return with_connector_deny(configured, true);
+    }
     let mut roots = roots_of_this_process();
     roots.push(workspace_root.to_path_buf());
     if let Some(s) = state_root {
@@ -183,9 +394,11 @@ pub struct Report {
 }
 
 impl Report {
-    /// False only in a test instance with an action ON or a path refused.
+    /// False when the process mixes kinds of roots, or in a test instance
+    /// with an action ON or a path refused.
     pub fn passes(&self) -> bool {
-        !self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok))
+        self.paths.iter().filter(|p| p.name == ROOT_KIND).all(|p| p.ok)
+            && (!self.test || (self.actions.iter().all(|a| a.state != State::On) && self.paths.iter().all(|p| p.ok)))
     }
 
     pub fn render(&self) -> String {
@@ -249,6 +462,17 @@ pub struct Inputs {
     pub dns_token: bool,
     /// `NUCLEUS_GMAIL_ACCOUNT` is set.
     pub gmail_account: bool,
+    /// `NUCLEUS_LAUNCHD_PREFIX` ([`instance_prefix`]).
+    pub prefix: Option<String>,
+    /// `[backup] staging_dir`, `~/` expanded.
+    pub backup_staging: PathBuf,
+    /// `[nodes] signer_socket` and `[nodes] key_file`.
+    pub node_signer_socket: Option<String>,
+    pub node_key_file: String,
+    /// The login-broker socket this instance would use.
+    pub broker_socket: PathBuf,
+    /// A start root of the other kind than the workspace root ([`kind_conflict`]).
+    pub kind_conflict: Option<String>,
 }
 
 impl Default for Inputs {
@@ -272,6 +496,12 @@ impl Default for Inputs {
             offsite_config_present: false,
             dns_token: false,
             gmail_account: false,
+            prefix: None,
+            backup_staging: PathBuf::new(),
+            node_signer_socket: None,
+            node_key_file: String::new(),
+            broker_socket: PathBuf::new(),
+            kind_conflict: None,
         }
     }
 }
@@ -383,6 +613,11 @@ pub fn report(i: &Inputs) -> Report {
     let mut paths = Vec::new();
     let root = &i.workspace_root;
     paths.push(PathRule {
+        name: ROOT_KIND,
+        ok: i.kind_conflict.is_none(),
+        detail: i.kind_conflict.clone().unwrap_or_else(|| "the process's roots are all of one kind".into()),
+    });
+    paths.push(PathRule {
         name: "Workspace root",
         ok: !i.test || i.current_dir.as_deref().is_some_and(|c| same_dir(c, root)),
         detail: format!(
@@ -403,6 +638,45 @@ pub fn report(i: &Inputs) -> Report {
         name: "Vault",
         ok: !i.test || inside(root, &i.vault_dir),
         detail: format!("[obsidian] vault_path = {}; must be inside the workspace root", i.vault_dir.display()),
+    });
+    let prefix_problem = prefix_problem(i.prefix.as_deref());
+    paths.push(PathRule {
+        name: "Instance prefix",
+        ok: !i.test || prefix_problem.is_none(),
+        detail: match (&prefix_problem, i.test) {
+            (Some(p), true) => p.clone(),
+            _ => format!(
+                "NUCLEUS_LAUNCHD_PREFIX = {}; tmux server {}, systemd units {}-*",
+                i.prefix.as_deref().unwrap_or(DEFAULT_PREFIX),
+                if i.test { tmux_tmpdir(i.prefix.as_deref().unwrap_or("")).display().to_string() } else { "the default".into() },
+                systemd_unit_prefix(i.prefix.as_deref())
+            ),
+        },
+    });
+    if i.backup_repository.is_some() {
+        paths.push(PathRule {
+            name: "Backup staging",
+            ok: !i.test || inside(root, &i.backup_staging),
+            detail: format!("[backup] staging_dir = {}; must be inside the workspace root", i.backup_staging.display()),
+        });
+    }
+    if i.nodes_enabled {
+        let p = i.prefix.as_deref().filter(|p| !p.is_empty());
+        let own = |v: &str| p.is_some_and(|p| v.contains(p));
+        paths.push(PathRule {
+            name: "Node signer",
+            ok: !i.test || (i.node_signer_socket.as_deref().is_none_or(own) && own(&i.node_key_file)),
+            detail: format!(
+                "[nodes] signer_socket = {}, key_file = {}; in a test instance both must contain the instance prefix",
+                i.node_signer_socket.as_deref().unwrap_or("unset"),
+                i.node_key_file
+            ),
+        });
+    }
+    paths.push(PathRule {
+        name: "Broker socket",
+        ok: !i.test || i.broker_socket != Path::new(crate::broker::client::DEFAULT_SOCKET),
+        detail: format!("{}; a test instance never uses the live broker's socket", i.broker_socket.display()),
     });
     Report { test: i.test, actions, paths }
 }
@@ -429,59 +703,61 @@ pub fn whatsapp_file(workspace_root: &Path) -> PathBuf {
 /// uses the same name.
 pub const WHATSAPP_FILE: &str = "whatsapp-outbound.jsonl";
 
-/// `path` lexically without `.` and `..` (a `..` above the start is kept).
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+/// The real path of an absolute `path`, in file-system order: each existing
+/// component is resolved (links followed) before the next one, so a `..`
+/// after a link goes to the parent of the link's target, as the file system
+/// does. Once a component does not exist, the rest is taken as written (a
+/// `..` there removes the previous missing component). None when the path
+/// is relative, or an existing component cannot be resolved (a dangling or
+/// unreadable link): the caller refuses it.
+pub fn resolve(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut cur = std::fs::canonicalize("/").ok()?;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
     for c in path.components() {
         match c {
-            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+                if missing.pop().is_none() {
+                    // `cur` is a real path, so its parent is real too.
+                    if let Some(p) = cur.parent() {
+                        cur = p.to_path_buf();
+                    }
                 }
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(n) => {
+                if !missing.is_empty() {
+                    missing.push(n.to_os_string());
+                    continue;
+                }
+                let next = cur.join(n);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(_) => cur = std::fs::canonicalize(&next).ok()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(n.to_os_string()),
+                    Err(_) => return None,
+                }
+            }
         }
     }
-    out
-}
-
-/// `path` with links resolved as far as it exists: the longest existing
-/// ancestor is canonicalized and the rest appended.
-fn resolve(path: &Path) -> PathBuf {
-    let path = normalize(path);
-    let mut existing = path.as_path();
-    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
-        if let Ok(c) = existing.canonicalize() {
-            let mut out = c;
-            for r in rest.iter().rev() {
-                out.push(r);
-            }
-            return out;
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(p), Some(n)) => {
-                rest.push(n);
-                existing = p;
-            }
-            _ => return path,
-        }
+    for m in missing {
+        cur.push(m);
     }
+    Some(cur)
 }
 
-/// True when `path` is an absolute path strictly inside `root` (after links
-/// are resolved as far as the paths exist).
+/// True when `path` is an absolute path strictly inside `root`, both
+/// resolved by [`resolve`]. A path that cannot be resolved is not inside.
 pub fn inside(root: &Path, path: &Path) -> bool {
-    if !path.is_absolute() || !root.is_absolute() {
-        return false;
+    match (resolve(root), resolve(path)) {
+        (Some(root), Some(path)) => path != root && path.starts_with(&root),
+        _ => false,
     }
-    let (root, path) = (resolve(root), resolve(path));
-    path != root && path.starts_with(&root)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    resolve(a) == resolve(b)
+    matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// [`Inputs`] from loaded settings and this process's environment.
@@ -491,7 +767,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
     let tier2 = settings.identity.tier2_dir.clone();
     Inputs {
         test: settings.instance.test,
-        current_dir: std::env::current_dir().ok(),
+        current_dir: std::env::current_dir().ok().map(|c| nearest_root(&c).unwrap_or(c)),
         tier2_dir: (!tier2.as_os_str().is_empty()).then_some(tier2),
         vault_dir: settings.obsidian.vault_dir(),
         discord_token: env_set("DISCORD_BOT_TOKEN"),
@@ -506,6 +782,16 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         offsite_config_present: Path::new(crate::backup_offsite::DEFAULT_CONFIG).exists(),
         dns_token: env_set("CF_API_TOKEN") || env_file_value(&root.join(".env"), "CF_API_TOKEN").is_some(),
         gmail_account: !settings.gmail.account.trim().is_empty(),
+        prefix: instance_prefix(&root),
+        backup_staging: crate::config::expand_home(&settings.backup.staging_dir),
+        node_signer_socket: settings.nodes.signer_socket.clone(),
+        node_key_file: settings.nodes.key_file.clone(),
+        broker_socket: match std::env::var_os("NUCLEUS_BROKER_SOCKET").filter(|v| !v.is_empty()) {
+            Some(v) => PathBuf::from(v),
+            None if settings.instance.test => broker_socket(instance_prefix(&root).as_deref().unwrap_or("")),
+            None => PathBuf::from(crate::broker::client::DEFAULT_SOCKET),
+        },
+        kind_conflict: None,
         workspace_root: root,
     }
 }
@@ -525,45 +811,59 @@ fn engineer_draft_prs(root: &Path, settings: &crate::config::Settings) -> std::r
         .count())
 }
 
-/// Load the settings and build the report.
+/// The path rule for the kinds of a process's roots.
+pub const ROOT_KIND: &str = "Root kind";
+
+/// Load the settings and build the report (`nucleus instance check`).
 pub fn check() -> Result<Report> {
+    let roots = this_process_roots(&[])?;
     let settings = crate::config::Settings::load()?;
-    Ok(report(&inputs_from(&settings)))
+    let mut inputs = inputs_from(&settings);
+    inputs.kind_conflict = kind_conflict(&roots);
+    Ok(report(&inputs))
 }
 
 // ── the start gate ─────────────────────────────────────────────────────────
 
-/// The first two arguments that do not start with `-`.
+/// The first two arguments that do not start with `-` and are not the value
+/// of a workspace option.
 fn positionals(args: &[OsString]) -> (Option<String>, Option<String>) {
-    let mut it = args.iter().map(|a| a.to_string_lossy().into_owned()).filter(|a| !a.starts_with('-'));
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(a.as_str(), "--workspace-root" | "--workspace" | "--root") {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            out.push(a.clone());
+        }
+        i += 1;
+    }
+    let mut it = out.into_iter();
     (it.next(), it.next())
 }
 
-/// True for the long-running entry points: every `nucleus` command a job of
-/// `tools/jobs.toml` runs, plus `backup offsite run` and `broker serve`.
-/// `args` are the command's arguments after its name.
-pub fn is_entry_point(command: &str, args: &[OsString]) -> bool {
-    let (a, b) = positionals(args);
-    match command {
-        "discord" | "dashboard" | "distiller" | "news-fetcher" | "gmail-metabolism" | "skill-gap-learner"
-        | "vault-check" => true,
-        "reminders" => a.as_deref() == Some("due"),
-        "work" => a.as_deref() == Some("tick"),
-        "backup" => a.as_deref() == Some("run") || (a.as_deref() == Some("offsite") && b.as_deref() == Some("run")),
-        "vault-sync" => a.as_deref() == Some("run"),
-        "node" => a.as_deref() == Some("serve"),
-        "broker" => a.as_deref() == Some("serve"),
-        _ => false,
+/// The commands the gate lets through without a check: they only print and
+/// can cause no delivery, retry or database write. Every other command is
+/// gated.
+pub fn exempt(command: &str, args: &[OsString]) -> bool {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return true;
     }
+    matches!(command, "instance" | "help" | "-h" | "--help" | "--version" | "-V" | "version" | "schema-versions")
 }
 
-/// `node serve`: started in its configuration folder, not in the workspace.
+/// `node serve`: started in its configuration folder, whose `.env` names the
+/// workspace (ADR-047), so the working folder is not the workspace root.
 pub fn runs_from_its_own_folder(command: &str, args: &[OsString]) -> bool {
     command == "node" && positionals(args).0.as_deref() == Some("serve")
 }
 
-/// Entry points a test instance never runs, whatever the check says: the
-/// mail sweep works only through the connector tools, and the off-site copy
+/// Commands a test instance never runs, whatever the check says: the mail
+/// sweep works only through the connector tools, and the off-site copy
 /// reads a root-owned configuration that no instance setting changes.
 pub fn refused_in_test(command: &str, args: &[OsString]) -> Option<&'static str> {
     let (a, b) = positionals(args);
@@ -576,40 +876,74 @@ pub fn refused_in_test(command: &str, args: &[OsString]) -> Option<&'static str>
     }
 }
 
-/// Run before every command of the `nucleus` binary. Does nothing unless
-/// the command is a long-running entry point ([`is_entry_point`]) and this
-/// process belongs to a test instance ([`roots_of_this_process`]); then the
-/// command starts only when the check passes.
-pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
-    if !is_entry_point(command, args) || !any_marked_test(&roots_of_this_process()) {
-        return Ok(());
+/// What the gate decided for a command that may run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Admitted {
+    pub test: bool,
+    pub prefix: Option<String>,
+    pub root: PathBuf,
+}
+
+/// The gate's decision from the given facts. `load` loads the settings the
+/// command will use and returns the check's inputs; it is called only for
+/// a test instance.
+pub fn gate(command: &str, args: &[OsString], roots: &Roots, load: &dyn Fn() -> Result<Inputs>) -> Result<Admitted> {
+    if let Some(why) = kind_conflict(roots) {
+        bail!("`nucleus {command}` does not run: {why}");
+    }
+    let test = marked_test(&roots.resolved);
+    let prefix = instance_prefix(&roots.resolved);
+    if !test {
+        return Ok(Admitted { test, prefix, root: roots.resolved.clone() });
     }
     if let Some(why) = refused_in_test(command, args) {
         bail!("`nucleus {command}` does not run in a test instance ([instance] test = true): {why}");
     }
-    let settings = match crate::config::Settings::load() {
-        Ok(s) => s,
-        Err(e) => bail!("`nucleus {command}` does not start: this is a test instance and its settings cannot be checked: {e:#}"),
+    let mut inputs = match load() {
+        Ok(i) => i,
+        Err(e) => bail!("`nucleus {command}` does not run: this is a test instance and its settings cannot be checked: {e:#}"),
     };
-    let mut inputs = inputs_from(&settings);
+    if !inputs.test {
+        bail!(
+            "`nucleus {command}` does not run: {} marks a test instance, but the settings this command loads do not \
+             ([instance] test); run it from the test instance's workspace root",
+            roots.resolved.display()
+        );
+    }
+    if !same_dir(&inputs.workspace_root, &roots.resolved) {
+        bail!(
+            "`nucleus {command}` does not run: it would use the workspace root {}, but its settings name {} \
+             (NUCLEUS_WORKSPACE_ROOT); a test instance uses one root",
+            roots.resolved.display(),
+            inputs.workspace_root.display()
+        );
+    }
     if runs_from_its_own_folder(command, args) {
-        // The node daemon runs from its root-owned configuration folder,
-        // whose `.env` names the workspace (ADR-047): the working-folder
-        // rule does not apply to it.
         inputs.current_dir = Some(inputs.workspace_root.clone());
     }
     let report = report(&inputs);
-    if !report.test {
-        // A folder of this process is marked, but the settings this process
-        // loads are not: a mix of two workspaces.
-        bail!(
-            "`nucleus {command}` does not start: a nucleus.toml of this process marks a test instance, but the \
-             settings it loads do not ([instance] test); run it from the test instance's workspace root"
-        );
-    }
     if !report.passes() {
-        bail!("`nucleus {command}` does not start in this test instance:\n\n{}", report.render());
+        bail!("`nucleus {command}` does not run in this test instance:\n\n{}", report.render());
     }
+    Ok(Admitted { test, prefix: inputs.prefix.clone(), root: roots.resolved.clone() })
+}
+
+/// Run before every command of the `nucleus` binary except [`exempt`] ones
+/// (`nucleus/src/main.rs`). Refuses a process whose start and resolved
+/// roots differ in kind; in a test instance, runs the check, then moves the
+/// process to the instance's own tmux server and records the instance
+/// ([`current`]) for the names derived from it.
+pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
+    if exempt(command, args) {
+        return Ok(());
+    }
+    let roots = this_process_roots(args)?;
+    let admitted = gate(command, args, &roots, &|| Ok(inputs_from(&crate::config::Settings::load()?)))?;
+    if admitted.test {
+        let prefix = admitted.prefix.as_deref().unwrap_or_default();
+        enter_tmux_namespace(prefix)?;
+    }
+    let _ = CURRENT.set(Current { test: admitted.test, prefix: admitted.prefix });
     Ok(())
 }
 
@@ -625,9 +959,15 @@ mod tests {
             tier2_dir: Some(root.join("memory/tier2")),
             vault_dir: root.join("vault"),
             engineer_draft_prs: Ok(0),
+            prefix: Some(PREFIX.into()),
+            backup_staging: root.join("staging"),
+            node_key_file: format!("~/.config/{PREFIX}/node-key.pk8"),
+            broker_socket: broker_socket(PREFIX),
             ..Inputs::default()
         }
     }
+
+    const PREFIX: &str = "test.nucleus-copy";
 
     fn root() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -758,6 +1098,27 @@ mod tests {
         assert!(!report(&i).passes());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn instance_check_resolves_links_before_dot_dot() {
+        // F5: T/link -> R/child; T/link/../vault is R/vault on disk.
+        let (t, r) = (root(), root());
+        std::fs::create_dir(r.path().join("child")).unwrap();
+        std::os::unix::fs::symlink(r.path().join("child"), t.path().join("link")).unwrap();
+        let mut i = passing(t.path());
+        i.vault_dir = t.path().join("link/../vault");
+        assert!(!report(&i).passes(), "vault through a link and ..");
+        i.vault_dir = t.path().join("vault");
+        i.tier2_dir = Some(t.path().join("link/../memory"));
+        assert!(!report(&i).passes(), "Tier-2 folder through a link and ..");
+        assert_eq!(resolve(&t.path().join("link/../x")), Some(r.path().canonicalize().unwrap().join("x")));
+        // A missing component followed by .. stays inside.
+        assert!(inside(t.path(), &t.path().join("missing/../vault")));
+        // A dangling link cannot be resolved: refused.
+        std::os::unix::fs::symlink(t.path().join("nowhere"), t.path().join("dangling")).unwrap();
+        assert!(!inside(t.path(), &t.path().join("dangling/vault")));
+    }
+
     #[test]
     fn instance_check_refuses_a_vault_outside_the_root() {
         let d = root();
@@ -815,23 +1176,176 @@ mod tests {
     }
 
     #[test]
-    fn instance_entry_points() {
+    fn instance_gate_covers_every_command_but_the_exempt_ones() {
         let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
-        assert!(is_entry_point("dashboard", &a(&[])));
-        assert!(is_entry_point("reminders", &a(&["due"])));
-        assert!(!is_entry_point("reminders", &a(&["add", "--at", "now"])));
-        assert!(is_entry_point("work", &a(&["tick"])));
-        assert!(!is_entry_point("work", &a(&["list"])));
-        assert!(is_entry_point("backup", &a(&["run", "--scheduled"])));
-        assert!(is_entry_point("backup", &a(&["offsite", "run"])));
-        assert!(!is_entry_point("backup", &a(&["status"])));
-        assert!(is_entry_point("node", &a(&["serve"])));
-        assert!(is_entry_point("vault-sync", &a(&["run"])));
-        assert!(!is_entry_point("instance", &a(&["check"])));
+        for (cmd, args) in [
+            ("tasks", a(&["list"])),
+            ("tasks", a(&["status", "x"])),
+            ("work", a(&["--workspace-root", "/tmp/t", "tick"])),
+            ("engineers", a(&["publish"])),
+            ("reminders", a(&["add", "--at", "now"])),
+            ("dashboard", a(&[])),
+            ("approvals", a(&["hook"])),
+        ] {
+            assert!(!exempt(cmd, &args), "{cmd} {args:?} must be gated");
+        }
+        for (cmd, args) in [("instance", a(&["check"])), ("schema-versions", a(&[])), ("tasks", a(&["--help"]))] {
+            assert!(exempt(cmd, &args), "{cmd} {args:?}");
+        }
         assert!(refused_in_test("gmail-metabolism", &a(&[])).is_some());
         assert!(refused_in_test("backup", &a(&["offsite", "run"])).is_some());
         assert!(refused_in_test("backup", &a(&["run"])).is_none());
         assert!(runs_from_its_own_folder("node", &a(&["serve"])));
         assert!(!runs_from_its_own_folder("dashboard", &a(&[])));
+        assert_eq!(override_root(&a(&["--workspace-root", "/w", "tick"])), Some(PathBuf::from("/w")));
+        assert_eq!(override_root(&a(&["tick", "--root=/r"])), Some(PathBuf::from("/r")));
+        assert_eq!(positionals(&a(&["--workspace-root", "/w", "tick"])).0.as_deref(), Some("tick"));
+    }
+
+    // ── review F1: the shared marker cases ─────────────────────────────────
+
+    #[test]
+    fn instance_marker_cases_shared_with_typescript() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/instance-marker-cases.json")).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let want = c["test"].as_bool().unwrap();
+            let d = root();
+            if c["unreadable"].as_bool() == Some(true) {
+                std::fs::create_dir(d.path().join("nucleus.toml")).unwrap();
+            } else if c["missing"].as_bool() != Some(true) {
+                std::fs::write(d.path().join("nucleus.toml"), c["text"].as_str().unwrap()).unwrap();
+            }
+            assert_eq!(marked_test(d.path()), want, "case {name:?}");
+        }
+    }
+
+    // ── review F2, F3, F4, F8: the roots and the gate ──────────────────────
+
+    fn marked(dir: &Path, test: bool) {
+        std::fs::write(dir.join("nucleus.toml"), format!("[instance]\ntest = {test}\n")).unwrap();
+    }
+
+    fn loaded(root: &Path, change: impl Fn(&mut Inputs) + 'static) -> impl Fn() -> Result<Inputs> {
+        let root = root.to_path_buf();
+        move || {
+            let mut i = passing(&root);
+            change(&mut i);
+            Ok(i)
+        }
+    }
+
+    #[test]
+    fn instance_gate_refuses_a_test_start_with_a_live_root() {
+        // F2: started in the test checkout T, NUCLEUS_WORKSPACE_ROOT names
+        // the live workspace L.
+        let (t, l) = (root(), root());
+        marked(t.path(), true);
+        marked(l.path(), false);
+        let roots = roots_for(&[], t.path(), Some(&l.path().to_string_lossy()), None);
+        assert_eq!(roots.resolved, l.path());
+        assert!(kind_conflict(&roots).is_some());
+        let e = gate("tasks", &[OsString::from("list")], &roots, &loaded(l.path(), |_| {})).unwrap_err();
+        assert!(format!("{e:#}").contains("never mixes"), "{e:#}");
+        // And the other way round: a live start with a test root.
+        let roots = roots_for(&[], l.path(), Some(&t.path().to_string_lossy()), None);
+        assert!(gate("tasks", &[OsString::from("list")], &roots, &loaded(t.path(), |_| {})).is_err());
+        // One kind: admitted.
+        let roots = roots_for(&[], t.path(), Some(&t.path().to_string_lossy()), None);
+        assert!(gate("tasks", &[OsString::from("list")], &roots, &loaded(t.path(), |_| {})).unwrap().test);
+    }
+
+    #[test]
+    fn instance_gate_checks_inspection_commands() {
+        // F3: `tasks list` in a test instance whose copied .env still has a
+        // Discord token is refused like the daemons.
+        let t = root();
+        marked(t.path(), true);
+        let roots = roots_for(&[], t.path(), Some(&t.path().to_string_lossy()), None);
+        let e = gate("tasks", &[OsString::from("list")], &roots, &loaded(t.path(), |i| i.discord_token = true)).unwrap_err();
+        assert!(format!("{e:#}").contains("Discord"), "{e:#}");
+    }
+
+    #[test]
+    fn instance_gate_reads_the_workspace_option() {
+        // F4: `work --workspace-root T tick` from an unmarked folder resolves
+        // T and runs T's check.
+        let (t, elsewhere) = (root(), root());
+        marked(t.path(), true);
+        let args: Vec<OsString> = vec!["--workspace-root".into(), t.path().into(), "tick".into()];
+        let roots = roots_for(&args, elsewhere.path(), None, None);
+        assert_eq!(roots.resolved, t.path());
+        assert!(!exempt("work", &args));
+        let e = gate("work", &args, &roots, &loaded(t.path(), |i| i.work_enabled = true)).unwrap_err();
+        assert!(format!("{e:#}").contains("Work pipeline"), "{e:#}");
+    }
+
+    #[test]
+    fn instance_gate_refuses_settings_of_another_root() {
+        let (t, t2) = (root(), root());
+        marked(t.path(), true);
+        let roots = roots_for(&[], t.path(), Some(&t.path().to_string_lossy()), None);
+        let e = gate("tasks", &[OsString::from("list")], &roots, &loaded(t2.path(), |_| {})).unwrap_err();
+        assert!(format!("{e:#}").contains("one root"), "{e:#}");
+    }
+
+    #[test]
+    fn instance_gate_refuses_a_test_node_daemon_on_a_live_workspace() {
+        // F8: node serve from its configuration folder C (test), whose .env
+        // names the live workspace L.
+        let (c, l) = (root(), root());
+        marked(c.path(), true);
+        marked(l.path(), false);
+        std::fs::write(c.path().join(".env"), format!("NUCLEUS_WORKSPACE_ROOT={}\n", l.path().display())).unwrap();
+        let args = vec![OsString::from("serve")];
+        let roots = roots_for(&args, c.path(), None, None);
+        assert_eq!(roots.resolved, l.path());
+        assert!(gate("node", &args, &roots, &loaded(l.path(), |_| {})).is_err());
+        // With a test workspace the daemon is admitted from its own folder.
+        marked(l.path(), true);
+        let roots = roots_for(&args, c.path(), None, None);
+        let admitted = gate("node", &args, &roots, &loaded(l.path(), |i| {
+            i.current_dir = Some(PathBuf::from("/etc/elsewhere"));
+            i.nodes_enabled = true;
+        }));
+        assert!(admitted.is_ok(), "{admitted:?}");
+    }
+
+    // ── review F7: machine-wide names ──────────────────────────────────────
+
+    #[test]
+    fn instance_test_needs_its_own_prefix() {
+        assert!(prefix_problem(None).is_some());
+        assert!(prefix_problem(Some(DEFAULT_PREFIX)).is_some());
+        assert!(prefix_problem(Some("dev.nucleus.test")).is_some());
+        assert!(prefix_problem(Some("nucleus-test")).is_some());
+        assert!(prefix_problem(Some("t/x")).is_some());
+        assert!(prefix_problem(Some(PREFIX)).is_none());
+        let t = root();
+        marked(t.path(), true);
+        let roots = roots_for(&[], t.path(), Some(&t.path().to_string_lossy()), None);
+        for p in [None, Some(DEFAULT_PREFIX.to_string())] {
+            let e = gate("dashboard", &[], &roots, &loaded(t.path(), move |i| i.prefix = p.clone())).unwrap_err();
+            assert!(format!("{e:#}").contains("Instance prefix"), "{e:#}");
+        }
+        // The live broker socket, a shared staging folder, a live signer key.
+        let mut i = passing(t.path());
+        i.broker_socket = PathBuf::from(crate::broker::client::DEFAULT_SOCKET);
+        assert!(!report(&i).passes());
+        let mut i = passing(t.path());
+        i.backup_repository = Some(t.path().join("restic").to_string_lossy().into_owned());
+        i.backup_staging = PathBuf::from("/tmp/shared-staging");
+        assert!(!report(&i).passes());
+        let mut i = passing(t.path());
+        i.nodes_enabled = true;
+        i.node_key_file = "~/.config/nucleus/node-key.pk8".into();
+        assert!(!report(&i).passes());
+        assert_eq!(systemd_unit_prefix(None), "nucleus");
+        assert_eq!(systemd_unit_prefix(Some(DEFAULT_PREFIX)), "nucleus");
+        assert_eq!(systemd_unit_prefix(Some("test.copy")), "test-copy");
+        assert_eq!(tmux_tmpdir("test.copy"), PathBuf::from("/tmp/test.copy.tmux"));
     }
 }
