@@ -25,6 +25,7 @@ import { ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance, requireInstanceCheck } from "./instance.js";
 import { botTransport } from "./file_transport.js";
+import { exitCleanlyOnStop } from "./stop.js";
 import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
@@ -396,6 +397,15 @@ async function main() {
   // ADR-049 §6 step 2: a test instance starts only when `nucleus instance
   // check` passes (every outward action off, its paths inside the root).
   requireInstanceCheck(config.testInstance, config.nucleusBin, workspaceRoot);
+  // A stop by systemd or launchd (SIGTERM) is a normal end: close the
+  // connection without logging out (Rule 8) and exit 0 (stop.ts).
+  exitCleanlyOnStop(() => {
+    try {
+      liveSock?.end(undefined);
+    } catch {
+      /* already closed */
+    }
+  }, log);
   baileysLogger = makeBaileysLogger(path.join(path.dirname(config.dbPath), "whatsapp-baileys.log"));
   supervisor = new ConnectionSupervisor(config.breaker);
   configurePersona(config.personaDisplayName);

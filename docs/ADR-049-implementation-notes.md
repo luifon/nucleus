@@ -253,3 +253,65 @@ marker was also run against the shared cases: it disagreed on 10 of them.
   which reads the config; the test builds the config with `loadConfig` from
   a real `nucleus.toml`. Test: "F10: the bot's transport comes from its
   config…" (fails when the selection is forced to live).
+
+## Found by the first install
+
+The first install of the test instance on a Linux server (ADR-049 §6 step 2,
+checks C1, C2, C4, C5) found four problems.
+
+- **C5: the backup guard refused the scratch repository.** The ADR-039 guard
+  (`chores/backup/src/guard.rs`) refuses a repository on the filesystem of
+  `/`, so that real backups land on a separate disk. A test instance's
+  scratch repository must be inside its workspace root, which on that server
+  is the same filesystem as `/`. Fix: `guard::policy_for` gives
+  `Policy::Scratch` when the instance is a test instance and the repository
+  is a scratch repository by `nucleus_core::instance::scratch_repository`;
+  that policy skips the separate-disk rule and the HDD-UUID requirement and
+  keeps the rest of the guard (the path must exist; a probed path that is
+  not a scratch path is refused). Every other case gets `Policy::Hdd`, the
+  ADR-039 rule, unchanged. Tests (`chores/backup/src/guard.rs`):
+  `test_instance_scratch_repository_passes_on_the_root_filesystem`,
+  `test_instance_other_repository_keeps_the_hdd_rule` (and the instance
+  check still refuses such a repository:
+  `instance_check_fails_for_each_action_on`),
+  `live_instance_is_refused_on_the_root_filesystem`,
+  `live_instance_on_the_hdd_passes`.
+- **The needs-you reader warned at every tick about skill_learner.db.** The
+  reader opens the store read-only on purpose (it is also the dashboard's
+  read path) and never migrates it; the store is migrated by the commands
+  that write it (`skill_learner::open`). A copied store at an older version
+  lacks the tables of newer migrations, and nothing was written to them,
+  because every writer migrates first. Fix
+  (`core/src/needs_you/sources.rs` `skill_learner_store`,
+  `behind_is_empty`): when the store is behind this build's schema, a "no
+  such table" or "no such column" error reads as an empty list; a warning
+  is logged once per pair of versions (recorded in chore_state under
+  `needs-you:not-migrated:skill_learner.db`), then at debug level. The same
+  error in a current store is still an error. The daily message no longer
+  waits for it. Test:
+  `a_skill_learner_store_not_migrated_yet_reads_as_empty_and_is_noted_once`
+  (fails when the empty read is removed).
+- **The WhatsApp unit ended "failed (143)" on every stop.** The cause is in
+  the bot: it had no SIGTERM handler, so node ended by the signal, and npm,
+  which runs it, then exited 143. When the child handles SIGTERM and exits
+  0, npm exits 0 too (tried with npm and a two-line script). Fix:
+  `messaging/whatsapp/src/stop.ts` `exitCleanlyOnStop`, called in
+  `index.ts` `main`: on SIGTERM or SIGINT the bot ends its connection (never
+  a logout, Rule 8) and exits 0. The unit template and the job manifest are
+  unchanged. launchd stops the bot with SIGTERM too, so the same fix ends
+  the "last exit code 143" there. Tests (`src/stop.test.ts`): the bot's
+  process group, run through tsx and stopped with SIGTERM, exits 0 after the
+  cleanup; without the handler the same stop does not exit 0.
+- **Personas.** `.env.example` names the persona `assistant`, but only
+  `personas/assistant.md.example` was committed, while `robot` has both
+  `robot.md` and `robot.md.example`. A `.env` made from the example failed
+  at the bot's start. Fix: `personas/assistant.md` is committed, a copy of
+  its template, as for `robot`.
+- **The dashboard's chat surface stayed off.** The cause is not the start
+  order: the chat surface resolves the persona of the venue `chat`
+  (`nucleus-dashboard/api/src/lib.rs` `init_chat`), which needs
+  `NUCLEUS_PERSONA_CHAT`. The test instance's `.env` did not set it, so a
+  restart would not have turned it on. `.env.example` lacked the variable
+  (ADR-009 lists it). Fix: `.env.example` sets `NUCLEUS_PERSONA_CHAT=assistant`.
+  That the dashboard reads `.env` only at start, and needs a restart after
+  a change, is expected behaviour.

@@ -78,6 +78,60 @@ impl Source for WorkItems {
     }
 }
 
+/// `skill_learner.db` opened read-only, and how far it is behind this
+/// build's schema: `Some((applied, known))` when its highest applied
+/// migration is older than the newest this build knows. `None` store when
+/// the file does not exist. The reader never migrates it: the store is
+/// migrated by the commands that write it (`skill_learner::open`).
+async fn skill_learner_store(ws: &std::path::Path) -> Result<Option<(sqlx::SqlitePool, Option<(i64, i64)>)>> {
+    let Some(pool) = crate::skill_learner::open_read_only(ws).await? else {
+        return Ok(None);
+    };
+    let known = crate::skill_learner::SCHEMA.migrations.iter().map(|m| m.version).max().unwrap_or(0);
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&pool).await.unwrap_or(None);
+    let applied = applied.unwrap_or(0);
+    Ok(Some((pool, (applied < known).then_some((applied, known)))))
+}
+
+/// The key under which the once-per-version note is recorded.
+pub const NOT_MIGRATED_KEY: &str = "needs-you:not-migrated:skill_learner.db";
+
+/// A read of a `skill_learner.db` that this build has not migrated yet: a
+/// table or column a newer migration adds does not exist, and nothing was
+/// written to it (every writer migrates first), so the source has nothing
+/// waiting. That case reads as empty, and is logged as a warning once per
+/// pair of versions (recorded in chore_state), then quietly. Any other error,
+/// or the same error in a current store, stays an error.
+async fn behind_is_empty<T>(
+    ws: &std::path::Path,
+    behind: Option<(i64, i64)>,
+    read: Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    let e = match read {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    let text = format!("{e:#}");
+    let Some((applied, known)) = behind else { return Err(e) };
+    if !(text.contains("no such table") || text.contains("no such column")) {
+        return Err(e);
+    }
+    let value = format!("{applied}/{known}");
+    let seen = crate::chore_state::watermark(ws, NOT_MIGRATED_KEY).await.ok().flatten();
+    if seen.as_deref() == Some(value.as_str()) {
+        tracing::debug!(applied, known, "needs-you: skill_learner.db not migrated yet; its newer stores read as empty");
+    } else {
+        tracing::warn!(
+            applied,
+            known,
+            "needs-you: skill_learner.db is not migrated yet (a writer of it migrates it); its newer stores read as empty until then"
+        );
+        let _ = crate::chore_state::set_watermark(ws, NOT_MIGRATED_KEY, &value).await;
+    }
+    Ok(Vec::new())
+}
+
 /// ADR-038 pending skill suggestions, with their rationale as source text
 /// (dashboard only).
 pub struct SkillSuggestions {
@@ -92,12 +146,12 @@ impl Source for SkillSuggestions {
 
     async fn pending(&self) -> Result<Vec<Entry>> {
         use crate::skill_learner::suggestions::{self, SuggestionKind, SuggestionStatus};
-        let Some(pool) = crate::skill_learner::open_read_only(&self.workspace_root).await? else {
+        let Some((pool, behind)) = skill_learner_store(&self.workspace_root).await? else {
             return Ok(Vec::new());
         };
-        let list = suggestions::list(&pool, &[SuggestionStatus::Pending]).await?;
+        let list = suggestions::list(&pool, &[SuggestionStatus::Pending]).await;
         pool.close().await;
-        Ok(list
+        Ok(behind_is_empty(&self.workspace_root, behind, list).await?
             .into_iter()
             .map(|s| {
                 Entry::new(Pending::SkillSuggestion { id: s.id, patch: s.kind == SuggestionKind::Patch })
@@ -251,12 +305,12 @@ impl Source for KnowledgeSuggestions {
 
     async fn pending(&self) -> Result<Vec<Entry>> {
         use crate::skill_learner::{knowledge, suggestions::SuggestionStatus};
-        let Some(pool) = crate::skill_learner::open_read_only(&self.workspace_root).await? else {
+        let Some((pool, behind)) = skill_learner_store(&self.workspace_root).await? else {
             return Ok(Vec::new());
         };
         let list = knowledge::list(&pool, &[SuggestionStatus::Pending]).await;
         pool.close().await;
-        Ok(list?
+        Ok(behind_is_empty(&self.workspace_root, behind, list.map_err(Into::into)).await?
             .into_iter()
             .map(|k| Entry::new(Pending::KnowledgeSuggestion { id: k.id }).with_source_text(k.rationale).since(k.created_at))
             .collect())
@@ -277,12 +331,12 @@ impl Source for AgentReviews {
 
     async fn pending(&self) -> Result<Vec<Entry>> {
         use crate::agents::track_record::{self, Recommendation};
-        let Some(pool) = crate::skill_learner::open_read_only(&self.workspace_root).await? else {
+        let Some((pool, behind)) = skill_learner_store(&self.workspace_root).await? else {
             return Ok(Vec::new());
         };
         let items = track_record::items(&pool, true).await;
         pool.close().await;
-        Ok(items?
+        Ok(behind_is_empty(&self.workspace_root, behind, items.map_err(Into::into)).await?
             .into_iter()
             .map(|i| {
                 let verdict = match i.recommendation {
@@ -315,7 +369,7 @@ impl Source for AutoEdits {
     }
 
     async fn pending(&self) -> Result<Vec<Entry>> {
-        let Some(pool) = crate::skill_learner::open_read_only(&self.workspace_root).await? else {
+        let Some((pool, behind)) = skill_learner_store(&self.workspace_root).await? else {
             return Ok(Vec::new());
         };
         let since = (chrono::Utc::now() - chrono::Duration::hours(AUTO_EDIT_HOURS))
@@ -328,7 +382,7 @@ impl Source for AutoEdits {
         .fetch_all(&pool)
         .await;
         pool.close().await;
-        Ok(rows?
+        Ok(behind_is_empty(&self.workspace_root, behind, rows.map_err(Into::into)).await?
             .into_iter()
             .filter_map(|(id, kind, at)| {
                 let target = match kind.as_str() {
@@ -704,6 +758,35 @@ mod connected_tests {
             workdir: None,
             engineer: None,
         }
+    }
+
+    /// Found by the first install of the test instance: a copied
+    /// skill_learner.db at an older version made every tick warn and hold
+    /// the daily message. It now reads as empty and warns once.
+    #[tokio::test]
+    async fn a_skill_learner_store_not_migrated_yet_reads_as_empty_and_is_noted_once() {
+        let d = ws();
+        let path = d.path().join(crate::skill_learner::DB_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let pool = crate::db::open(&path).await.unwrap();
+        let old = &crate::skill_learner::SCHEMA.migrations[..5];
+        crate::migrate::migrate_steps(&pool, old).await.unwrap();
+        pool.close().await;
+        let sources = crate::needs_you::core_sources(d.path());
+        let list = collect(&sources, &CredentialRules::default()).await;
+        assert!(list.unreadable.is_empty(), "{:?}", list.unreadable);
+        let known = crate::skill_learner::SCHEMA.migrations.iter().map(|m| m.version).max().unwrap();
+        let noted = crate::chore_state::watermark(d.path(), NOT_MIGRATED_KEY).await.unwrap();
+        assert_eq!(noted, Some(format!("5/{known}")));
+        // A second tick: still readable, nothing new recorded.
+        assert!(collect(&sources, &CredentialRules::default()).await.unreadable.is_empty());
+        // The reader did not migrate the store.
+        let ro = crate::db::open_read_only(&path).await.unwrap();
+        let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&ro).await.unwrap();
+        assert_eq!(applied, 5);
+        // A missing table in a current store is still an error.
+        let r: Result<Vec<i64>> = Err(anyhow::anyhow!("no such table: x"));
+        assert!(behind_is_empty(d.path(), None, r).await.is_err());
     }
 
     #[tokio::test]

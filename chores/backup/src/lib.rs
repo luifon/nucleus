@@ -208,11 +208,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             tz: reminders::store::nucleus_tz(),
             alerts: Alerts::from_config(&cfg),
         };
-        let job = Job::new(&cfg, ws.clone(), ctx);
+        let job = Job::new(&cfg, ws.clone(), ctx, settings.instance.test);
         return run_scheduled(&ws, &cfg, job, &sched, Utc::now()).await;
     }
 
-    let job = Job::new(&cfg, ws.clone(), ctx)?;
+    let job = Job::new(&cfg, ws.clone(), ctx, settings.instance.test)?;
     match cli.cmd {
         Cmd::Run { check, .. } => {
             let _lock = job.lock()?.ok_or_else(|| anyhow!("another backup run holds {LOCK_FILE}"))?;
@@ -223,7 +223,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Guard { path } => {
             let path = path.unwrap_or_else(|| job.repo.path().to_string());
-            match guard::check(&job.repo, &path, &job.hdd_uuid, job.cfg.ssh_connect_timeout_secs).await {
+            match guard::check(&job.repo, &path, &job.policy, job.cfg.ssh_connect_timeout_secs).await {
                 Ok(v) => {
                     println!("{}: {} ({:?})", if v.passed() { "PASS" } else { "REFUSED" }, v.reason(), v);
                     if v.passed() { Ok(()) } else { std::process::exit(1) }
@@ -280,7 +280,8 @@ struct Job {
     cfg: BackupConfig,
     ctx: ExpandContext,
     repo: guard::Repo,
-    hdd_uuid: String,
+    /// The guard's rule (ADR-039, or ADR-049's scratch repository).
+    policy: guard::Policy,
     restic: Restic,
     excludes: Excludes,
     /// `[backup] staging_dir`; the run only writes inside `work()`.
@@ -288,9 +289,9 @@ struct Job {
 }
 
 impl Job {
-    fn new(cfg: &BackupConfig, ws: PathBuf, ctx: ExpandContext) -> Result<Self> {
+    fn new(cfg: &BackupConfig, ws: PathBuf, ctx: ExpandContext, test_instance: bool) -> Result<Self> {
         let repository = cfg.repository.clone().context("NUCLEUS_BACKUP_REPOSITORY is not set (.env)")?;
-        let hdd_uuid = cfg.hdd_uuid.clone().context("NUCLEUS_BACKUP_HDD_UUID is not set (.env)")?;
+        let policy = guard::policy_for(test_instance, &ws, &repository, cfg.hdd_uuid.as_deref())?;
         let repo = guard::parse_repo(&repository)?;
         let mut restic = Restic::new(
             &cfg.restic_bin,
@@ -308,7 +309,7 @@ impl Job {
         }
         let staging = nucleus_core::config::expand_home(&cfg.staging_dir);
         validate_staging(&staging, &cfg.paths, &ctx)?;
-        Ok(Self { excludes: Excludes::new(&cfg.exclude)?, ws, cfg: cfg.clone(), ctx, repo, hdd_uuid, restic, staging })
+        Ok(Self { excludes: Excludes::new(&cfg.exclude)?, ws, cfg: cfg.clone(), ctx, repo, policy, restic, staging })
     }
 
     fn work(&self) -> PathBuf {
@@ -327,7 +328,7 @@ impl Job {
     }
 
     async fn require_guard(&self) -> Result<()> {
-        match guard::check(&self.repo, self.repo.path(), &self.hdd_uuid, self.cfg.ssh_connect_timeout_secs).await {
+        match guard::check(&self.repo, self.repo.path(), &self.policy, self.cfg.ssh_connect_timeout_secs).await {
             Ok(v) if v.passed() => Ok(()),
             Ok(v) => bail!("HDD guard refused: {} ({v:?})", v.reason()),
             Err(e) => bail!("HDD guard could not decide: {e:?}"),
@@ -511,7 +512,7 @@ async fn run_backup(job: &Job, run_check: bool) -> RunReport {
 
 /// Run the HDD guard; record a refusal or an SSH failure in the report.
 async fn guard_step(job: &Job, r: &mut RunReport, stage: &str) -> bool {
-    match guard::check(&job.repo, job.repo.path(), &job.hdd_uuid, job.cfg.ssh_connect_timeout_secs).await {
+    match guard::check(&job.repo, job.repo.path(), &job.policy, job.cfg.ssh_connect_timeout_secs).await {
         Ok(v) if v.passed() => true,
         Ok(v) => {
             r.details.push(format!("guard ({stage}): {v:?}"));
@@ -1206,7 +1207,7 @@ mod tests {
         let ws = t.path();
         let mut c = cfg();
         c.repository = Some("sftp:backup-host:/srv/backups/r".into());
-        let job = Job::new(&c, ws.to_path_buf(), ctx(ws));
+        let job = Job::new(&c, ws.to_path_buf(), ctx(ws), false);
         assert!(job.is_err());
         let sched = Schedule { tz: UTC, alerts: alerts() };
         let now = Utc.with_ymd_and_hms(2026, 11, 3, 5, 31, 0).unwrap();
