@@ -604,3 +604,23 @@ the script (`--print-manifest`) and compared with the recorded
   `TMPDIR` and is not affected by these changes.
 - `deploy` `the_reverse_move_rolls_back_with_the_targets_new_state` failed
   once under load and passed alone and in two further full runs.
+
+### The Claude folder before the first session
+
+- `nucleus instance check` in a test instance whose other rows pass, and the
+  start gate of every test-instance command (except the signer and keygen,
+  which run as their own OS user), create `<root>/claude-config` with mode
+  0700 when it does not exist (`instance::ensure_claude_config`,
+  `prepare_after_check`), so the operator can log in into it before any
+  session starts. An existing link or non-folder there is refused. Test:
+  `instance_check_creates_the_claude_config_folder`.
+- `.gitignore` lists `/claude-config/`, so its login file never shows as
+  untracked. Before this change a force-staged `claude-config/.credentials.json`
+  passed `tools/check-secrets.sh` (no layer matched its path or a login
+  token); the guard's path layer E now refuses any staged path under
+  `claude-config/`, as it does for `.nucleus/`, so the repository's
+  pre-commit hook (which pipes the staged diff into the guard) refuses the
+  commit with exit 2. The per-clone pre-push hook in `.git/hooks/` checks
+  only `.nucleus/` and is not part of the repository. Test (shell): "a test
+  instance's Claude folder is ignored by git, and a force-staged login file
+  is refused by the secret guard".

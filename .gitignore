@@ -89,3 +89,7 @@ nucleus-dashboard/api/bindings/
 
 # update generations and their database snapshots (ADR-043)
 /generations/
+
+# A test instance's own Claude Code configuration folder (ADR-049 package 2):
+# its login (.credentials.json), settings, transcripts and trust state.
+/claude-config/

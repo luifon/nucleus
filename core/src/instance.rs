@@ -907,7 +907,37 @@ pub fn check() -> Result<Report> {
     let settings = crate::config::Settings::load()?;
     let mut inputs = inputs_from(&settings);
     inputs.kind_conflict = kind_conflict(&roots);
-    Ok(report(&inputs))
+    let report = report(&inputs);
+    prepare_after_check(&report, &inputs.workspace_root)?;
+    Ok(report)
+}
+
+/// After a passing check of a test instance: create its Claude Code
+/// configuration folder ([`ensure_claude_config`]), so the operator can log
+/// in into it before the first session starts. Does nothing for a live
+/// instance or a failing check.
+pub fn prepare_after_check(report: &Report, workspace_root: &Path) -> Result<()> {
+    if report.test && report.passes() {
+        ensure_claude_config(workspace_root)?;
+    }
+    Ok(())
+}
+
+/// `<root>/claude-config`, created with mode 0700 when it does not exist.
+/// An existing one must be a folder, not a symbolic link.
+pub fn ensure_claude_config(workspace_root: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = workspace_root.join(CLAUDE_CONFIG_DIR_NAME);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_symlink() => bail!("{} is a symbolic link; not used", dir.display()),
+        Ok(m) if !m.is_dir() => bail!("{} exists and is not a folder", dir.display()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(dir)
 }
 
 // ── the start gate ─────────────────────────────────────────────────────────
@@ -1072,6 +1102,9 @@ pub fn start_gate(command: &str, args: &[OsString]) -> Result<()> {
     if admitted.test && !runs_as_its_own_user(command, args) {
         let prefix = admitted.prefix.as_deref().unwrap_or_default();
         enter_tmux_namespace(prefix)?;
+        // The Claude folder exists before the first session, so the
+        // operator can log in into it.
+        ensure_claude_config(&admitted.root)?;
     }
     let _ = CURRENT.set(Current { test: admitted.test, prefix: admitted.prefix, root: Some(admitted.root) });
     Ok(())
@@ -1528,6 +1561,31 @@ mod tests {
         std::os::unix::fs::symlink(other.path(), t.path().join("claude-config")).unwrap();
         i.claude_config = Some(t.path().join("claude-config"));
         assert!(!report(&i).passes(), "a config folder that is a link out of the root");
+    }
+
+    /// The Claude folder is created (0700) by a passing check of a test
+    /// instance, not by a live one or a failing check; a link is refused.
+    #[cfg(unix)]
+    #[test]
+    fn instance_check_creates_the_claude_config_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = root();
+        let dir = t.path().join(CLAUDE_CONFIG_DIR_NAME);
+        let mut i = passing(t.path());
+        i.discord_token = true;
+        prepare_after_check(&report(&i), t.path()).unwrap();
+        assert!(!dir.exists(), "a failing check creates nothing");
+        let mut live = passing(t.path());
+        live.test = false;
+        prepare_after_check(&report(&live), t.path()).unwrap();
+        assert!(!dir.exists(), "a live instance creates nothing");
+        prepare_after_check(&report(&passing(t.path())), t.path()).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        prepare_after_check(&report(&passing(t.path())), t.path()).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        let other = root();
+        std::os::unix::fs::symlink(other.path(), &dir).unwrap();
+        assert!(ensure_claude_config(t.path()).is_err());
     }
 
     // ── review F7: machine-wide names ──────────────────────────────────────

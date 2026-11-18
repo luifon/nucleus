@@ -24,8 +24,9 @@
 #      ~/.claude/skills or .nucleus/.claude/skills (operator-private, the
 #      latter gitignored) but NOT in .claude/skills (repo-wired). That
 #      content belongs in the private trees, never here.
-#   E. Structural (staged diffs only) — any staged path under .nucleus/.
-#      That tree is gitignored; a staged path there means it was force-added.
+#   E. Structural (staged diffs only) — any staged path under .nucleus/ or
+#      claude-config/ (a test instance's Claude Code folder with its login,
+#      ADR-049). Both are gitignored; a staged path there was force-added.
 #
 # For a diff, the scanned text is the added lines plus the new path of every
 # file in the diff, so A–D also catch an identifier that appears only in a
@@ -139,6 +140,16 @@ case "$HAY" in
         printf '%s\n' "$staged_private" | sed 's/^/    - /'
         echo ""
         echo "  Unstage: git restore --staged -- .nucleus"
+      } >&2
+      exit 2
+    fi
+    staged_config="$(printf '%s\n' "$staged_paths" | grep -iE '^claude-config(/|$)' || true)"
+    if [ -n "$staged_config" ]; then
+      {
+        echo "✖ staged paths under claude-config/ (a test instance's Claude Code folder: login, settings, transcripts):"
+        printf '%s\n' "$staged_config" | sed 's/^/    - /'
+        echo ""
+        echo "  Unstage: git restore --staged -- claude-config"
       } >&2
       exit 2
     fi

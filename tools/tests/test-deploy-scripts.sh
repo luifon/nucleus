@@ -1034,4 +1034,18 @@ for os in Linux Darwin; do
   [ "$OUT" = "$(cat "$GOLDEN/$g")" ] || fail_test "$os manifest differs from $g: $(diff <(cat "$GOLDEN/$g") <(printf '%s\n' "$OUT") | head -5)"
 done
 
+test_case "a test instance's Claude folder is ignored by git, and a force-staged login file is refused by the secret guard"
+new_box
+g="$BOX/gitrepo"
+mkdir -p "$g/tools" "$g/claude-config"
+cp "$REAL_REPO/.gitignore" "$g/.gitignore"
+cp "$REAL_REPO/tools/check-secrets.sh" "$g/tools/check-secrets.sh"
+git -C "$g" init -q && git -C "$g" add .gitignore tools && git -C "$g" -c user.name=t -c user.email=t@example.invalid commit -q -m init
+printf '{"claudeAiOauth":{"accessToken":"x"}}\n' > "$g/claude-config/.credentials.json"
+assert_eq "$(git -C "$g" status --porcelain)" ""
+git -C "$g" add -f claude-config/.credentials.json
+OUT="$(cd "$g" && git diff --cached --no-color | env -i HOME="$H" PATH=/usr/bin:/bin bash tools/check-secrets.sh 2>&1)"; RC=$?
+assert_eq "$RC" 2
+assert_contains "$OUT" "claude-config/.credentials.json"
+
 finish
