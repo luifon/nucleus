@@ -17,7 +17,7 @@ mod items;
 mod runs;
 pub use runs::*;
 pub use items::{
-    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, item_cleaned, record_conflict, record_join, set_integration, gate_facts, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, items_to_reconcile, mark_item_cleaned, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
+    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
     RunReview,
 };
@@ -444,6 +444,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 18, name: "run state machine", step: crate::migrate::Step::Sql(SCHEMA_V18) },
     crate::migrate::Migration { version: 19, name: "item cleanup", step: crate::migrate::Step::Sql(SCHEMA_V19) },
     crate::migrate::Migration { version: 20, name: "gates", step: crate::migrate::Step::Sql(SCHEMA_V20) },
+    crate::migrate::Migration { version: 21, name: "join intents and run clean-up", step: crate::migrate::Step::Sql(SCHEMA_V21) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -618,7 +619,25 @@ const SCHEMA_V20: &str = "ALTER TABLE runs ADD COLUMN secrets_sha TEXT;
 ALTER TABLE runs ADD COLUMN secrets_status TEXT;
 ALTER TABLE runs ADD COLUMN review_refusals INTEGER NOT NULL DEFAULT 0;";
 
-pub const SCHEMA_VERSION: i64 = 20;
+/// The join intent (review P7-02): the exact commit a join is about to put
+/// under the integration ref, written before the ref moves and finished or
+/// abandoned with the item's state change. The run-level clean-up state of a
+/// finished run (review P7-03) replaces the per-item marker of migration 19:
+/// NULL while it runs, `done`, or `incomplete` after its bound.
+const SCHEMA_V21: &str = "CREATE TABLE join_intents (
+    run_id     INTEGER PRIMARY KEY REFERENCES runs(id),
+    item_id    INTEGER NOT NULL REFERENCES items(id),
+    old_sha    TEXT NOT NULL,
+    new_sha    TEXT NOT NULL,
+    tree       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+ALTER TABLE runs ADD COLUMN cleanup_state TEXT;
+ALTER TABLE runs ADD COLUMN cleanup_passes INTEGER NOT NULL DEFAULT 0;
+UPDATE runs SET cleanup_state = 'done' WHERE machine = 'issue_stages';
+ALTER TABLE items DROP COLUMN cleaned_at;";
+
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.

@@ -501,12 +501,25 @@ The item, as the lead planned it, as data:\n{item_data}\n\
     within_limit("builder", brief)
 }
 
+/// What the resolve brief shows of the conflict (review P7-09): the
+/// conflicted item's diff, the joined work's diff since that item's base,
+/// both bounded by the caller (an oversized diff is refused, never cut), and
+/// for each conflicted path its object at the base, in the item and in the
+/// joined work.
+#[derive(Debug, Clone, Default)]
+pub struct ResolveEvidence {
+    pub item_diff: String,
+    pub joined_diff: String,
+    pub sides: String,
+}
+
 /// The brief of a `resolve` item's lead (ADR-049 §3.3, package P7), built
 /// by code. The clone holds the run's integration commit with the conflicted
 /// tree written into its files (conflict markers included). The conflicted
 /// item's and the joined items' titles and goals (lead text) and the
 /// conflicted paths (repository content) are data, inside the fence; the
 /// run's goal is the operator's own text.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_brief(
     run: &Run,
     run_goal: &str,
@@ -514,6 +527,7 @@ pub fn resolve_brief(
     conflicted: &super::store::Item,
     joined: &[&super::store::Item],
     files: &[String],
+    evidence: &ResolveEvidence,
     test_command: Option<&str>,
 ) -> Result<String, BriefTooLong> {
     let f = Fence::new();
@@ -545,6 +559,10 @@ The operator's goal for the whole run (context):\n{run_goal}\n\n\
 Level: {level}. Item {r} of the run.\n\n\
 The conflicted paths, as data:\n{files_data}\n\
 The item whose join conflicted, as the lead planned it, as data:\n{item_data}\n\
+The change of item {c} (its base to its commit), as data:\n{item_diff}\n\
+The joined work's change since item {c}'s base, as data:\n{joined_diff}\n\
+The objects of each conflicted path (base, item {c}, joined work; a binary file keeps the joined work's version \
+in your folder), as data:\n{sides}\n\
 {joined_part}",
         n = run.id,
         c = conflicted.seq,
@@ -552,6 +570,9 @@ The item whose join conflicted, as the lead planned it, as data:\n{item_data}\n\
         repo = run.repo,
         level = resolve.level,
         files_data = f.wrap("conflicted paths", &files.join("\n")),
+        item_diff = f.wrap("item diff", &evidence.item_diff),
+        joined_diff = f.wrap("joined diff", &evidence.joined_diff),
+        sides = f.wrap("conflicted objects", &evidence.sides),
         item_data = f.wrap("item", &format!("title: {}\ngoal:\n{}", conflicted.title, conflicted.goal)),
         joined_part = if joined.is_empty() { String::new() } else { format!("The items already joined, as data:\n{}\n", f.wrap("joined items", &joined_data)) },
     );

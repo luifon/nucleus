@@ -97,17 +97,50 @@ impl std::fmt::Display for PartialRepository {
 }
 impl std::error::Error for PartialRepository {}
 
-/// Refuse a git directory that is shallow (`shallow` file) or partial (a
-/// promisor pack, or `extensions.partialClone` in its configuration file).
-pub fn refuse_partial(git_dir: &Path) -> Result<()> {
-    let partial_config = std::fs::read_to_string(git_dir.join("config"))
-        .map(|c| c.to_ascii_lowercase().contains("partialclone") || c.to_ascii_lowercase().contains("promisor = true"))
-        .unwrap_or(false);
+/// Refuse a git directory that is shallow or partial, from git's own
+/// answers through the guarded start (review P7-04): `rev-parse
+/// --is-shallow-repository`; `extensions.partialClone`, any
+/// `remote.<name>.promisor` that git reads as true, and any
+/// `remote.<name>.partialCloneFilter`, read with `git config` (so git's own
+/// rules for case, whitespace, includes and booleans apply, and comments,
+/// section names and values of other keys never count); and a `.promisor`
+/// pack in its object folder.
+pub async fn refuse_partial(git_dir: &Path) -> Result<()> {
+    let pre = vec![format!("--git-dir={}", git_dir.display())];
+    let refuse = || Err(anyhow::Error::new(PartialRepository(git_dir.display().to_string())));
+    let shallow = run(git_dir, &pre, &["rev-parse", "--is-shallow-repository"], &[]).await?;
+    if !shallow.ok {
+        bail!("reading whether {} is shallow failed: {}", git_dir.display(), shallow.stderr);
+    }
+    if shallow.stdout.trim() == "true" {
+        return refuse();
+    }
+    // Exit 1 from `config --get*`: the key is not set.
+    let read = |args: Vec<&'static str>| {
+        let pre = pre.clone();
+        async move {
+            let o = run(git_dir, &pre, &args, &[]).await?;
+            match o.code {
+                Some(0) => Ok(o.stdout),
+                Some(1) => Ok(String::new()),
+                _ => bail!("reading the partial-clone settings of {} failed: {}", git_dir.display(), o.stderr),
+            }
+        }
+    };
+    if !read(vec!["config", "--get-regexp", r"^extensions\.partialclone$"]).await?.trim().is_empty() {
+        return refuse();
+    }
+    if read(vec!["config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"]).await?.lines().any(|l| l.trim_end().ends_with(" true")) {
+        return refuse();
+    }
+    if !read(vec!["config", "--get-regexp", r"^remote\..*\.partialclonefilter$"]).await?.trim().is_empty() {
+        return refuse();
+    }
     let promisor_pack = std::fs::read_dir(git_dir.join("objects/pack"))
         .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".promisor")))
         .unwrap_or(false);
-    if git_dir.join("shallow").exists() || partial_config || promisor_pack {
-        return Err(anyhow::Error::new(PartialRepository(git_dir.display().to_string())));
+    if promisor_pack {
+        return refuse();
     }
     Ok(())
 }
@@ -153,7 +186,7 @@ pub async fn secret_guard_inputs(ws: &Path) -> Result<SecretGuardInputs> {
     if !abs_git_dir.ok {
         return Err(read_failed("git rev-parse --absolute-git-dir", &abs_git_dir));
     }
-    refuse_partial(Path::new(abs_git_dir.stdout.trim()))?;
+    refuse_partial(Path::new(abs_git_dir.stdout.trim())).await?;
     let top = git(ws, &["rev-parse", "--show-toplevel"]).await?;
     let workspace_root = if top.ok && !top.stdout.trim().is_empty() { top.stdout.trim().to_string() } else { ws.to_string_lossy().into_owned() };
     let root = Path::new(&workspace_root);
@@ -162,7 +195,7 @@ pub async fn secret_guard_inputs(ws: &Path) -> Result<SecretGuardInputs> {
         return Err(read_failed("git rev-parse --git-common-dir", &common));
     }
     let main_checkout = common.stdout.trim().trim_end_matches("/.git").to_string();
-    refuse_partial(Path::new(common.stdout.trim()))?;
+    refuse_partial(Path::new(common.stdout.trim())).await?;
     // Committed skill names: an unborn HEAD has none; any other failure
     // stops the check (fail closed).
     let mut repo_skills = String::new();
@@ -367,6 +400,28 @@ pub(super) async fn mirror_git(mirror: &Path, pre: &[String], args: &[&str], env
     run(mirror, &all, args, env).await
 }
 
+/// A hardened git command on the mirror whose standard output is kept as
+/// bytes (paths that are not UTF-8 survive; review P7-06), with `input` on
+/// its standard input when given. Returns the exit code and the output.
+pub(super) async fn mirror_git_raw(mirror: &Path, pre: &[String], args: &[&str], input: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>, String)> {
+    use tokio::io::AsyncWriteExt;
+    let mut all = vec![format!("--git-dir={}", mirror.display())];
+    all.extend(pre.iter().cloned());
+    let mut cmd = git_command(mirror, &all, args, &[])?;
+    cmd.stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("running git")?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        let data = data.to_vec();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&data).await;
+        });
+    }
+    let out = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output()).await.context("git did not finish within 600 s")??;
+    Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).trim().to_string()))
+}
+
 pub(super) async fn mirror_ok(mirror: &Path, args: &[&str]) -> Result<String> {
     let out = mirror_git(mirror, &[], args, &[]).await?;
     if !out.ok {
@@ -518,7 +573,7 @@ pub async fn reset_mirror(mirror: &Path, remote: &Remote) -> Result<bool> {
     // A mirror Nucleus made is a complete clone (`init --bare`, a fetch with
     // no filter and no depth); a partial or shallow one is refused (review
     // P5-03).
-    refuse_partial(mirror)?;
+    refuse_partial(mirror).await?;
     sweep_scratch(mirror)?;
     Ok(changed)
 }
@@ -807,6 +862,26 @@ pub async fn import_to(
     spec: &CommitSpec,
     limits: &ImportLimits,
 ) -> Result<Option<String>> {
+    import_tracked(mirror, remote, wt, base_sha, None, target_ref, tag, spec, limits).await
+}
+
+/// [`import_to`] whose tracked paths come from `tracked` (a tree or commit
+/// Nucleus made) instead of the parent `base_sha` (review P7-01): a resolve
+/// item's import reads the recorded conflicted tree as its baseline, so a
+/// file that one item added and that another item's ignore rule now
+/// matches is still collected. The commit's only parent stays `base_sha`.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_tracked(
+    mirror: &Path,
+    remote: &Remote,
+    wt: &Path,
+    base_sha: &str,
+    tracked: Option<&str>,
+    target_ref: &str,
+    tag: &str,
+    spec: &CommitSpec,
+    limits: &ImportLimits,
+) -> Result<Option<String>> {
     if !target_ref.starts_with("refs/nucleus/") || target_ref.contains("..") || target_ref.chars().any(|c| c.is_whitespace() || c.is_control()) {
         bail!("{target_ref:?} is not a Nucleus ref");
     }
@@ -821,7 +896,7 @@ pub async fn import_to(
     let scratch = mirror.join(format!("{SCRATCH_PREFIX}{tag}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(scratch.join("objects"))?;
     std::fs::create_dir_all(scratch.join("tree"))?;
-    let result = import_in(mirror, &root, base_sha, target_ref, spec, limits, &scratch).await;
+    let result = import_in(mirror, &root, base_sha, tracked.unwrap_or(base_sha), target_ref, spec, limits, &scratch).await;
     let _ = std::fs::remove_dir_all(&scratch);
     result
 }
@@ -831,6 +906,7 @@ async fn import_in(
     mirror: &Path,
     root: &std::os::fd::OwnedFd,
     base_sha: &str,
+    tracked: &str,
     target_ref: &str,
     spec: &CommitSpec,
     limits: &ImportLimits,
@@ -845,14 +921,15 @@ async fn import_in(
         ("GIT_OBJECT_DIRECTORY", objects_s.as_str()),
         ("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror_objects.as_str()),
     ];
-    let out = mirror_git(mirror, &[], &["read-tree", base_sha], &env).await?;
+    let out = mirror_git(mirror, &[], &["read-tree", tracked], &env).await?;
     if !out.ok {
         bail!("git read-tree failed: {}", out.stderr);
     }
-    // The base tree, read through the capped reader.
+    // The tracked tree (the parent's, or the one the caller names), read
+    // through the capped reader.
     let cap = limits.max_files.saturating_mul(1024).saturating_add(1 << 20);
     let Some(base_listing) =
-        run_capped(mirror, &[format!("--git-dir={}", mirror.display())], &["ls-tree", "-r", "-z", base_sha], &[], cap).await?
+        run_capped(mirror, &[format!("--git-dir={}", mirror.display())], &["ls-tree", "-r", "-z", tracked], &[], cap).await?
     else {
         refuse!("the base tree lists more than the import limits allow; nothing was imported");
     };
@@ -1439,24 +1516,35 @@ pub async fn commit_header(mirror: &Path, sha: &str) -> Result<String> {
     mirror_ok(mirror, &["log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", sha]).await
 }
 
-/// Paths the commit `sha` changes relative to its parent `base_sha`.
-/// Delete the mirror ref `name`: only while it points to `expected` when a
-/// commit is given (a ref that points elsewhere is not Nucleus's record and
-/// is kept); a ref that does not exist is not an error.
-pub async fn delete_ref(mirror: &Path, name: &str, expected: Option<&str>) -> Result<()> {
+/// What [`delete_ref`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefOutcome {
+    /// The ref does not exist.
+    Absent,
+    /// The ref pointed to the expected commit and was deleted.
+    Deleted,
+    /// The ref exists and was kept: no expected commit was recorded for it,
+    /// or it points elsewhere (review P7-08).
+    Kept,
+}
+
+/// Delete the mirror ref `name` only while it points to `expected`, the
+/// commit this run recorded for it (`update-ref -d <ref> <old>`). With no
+/// recorded commit the ref is never deleted by its name alone.
+pub async fn delete_ref(mirror: &Path, name: &str, expected: Option<&str>) -> Result<RefOutcome> {
     let exists = mirror_git(mirror, &[], &["rev-parse", "-q", "--verify", name], &[]).await?;
     if !exists.ok {
-        return Ok(());
+        return Ok(RefOutcome::Absent);
     }
-    let mut args = vec!["update-ref", "-d", name];
-    if let Some(e) = expected {
-        args.push(e);
-    }
-    let out = mirror_git(mirror, &[], &args, &[]).await?;
-    if !out.ok {
-        tracing::warn!(r#ref = name, "work: a ref was kept: it does not point to the recorded commit");
-    }
-    Ok(())
+    let Some(e) = expected else { return Ok(RefOutcome::Kept) };
+    let out = mirror_git(mirror, &[], &["update-ref", "-d", name, e], &[]).await?;
+    Ok(if out.ok { RefOutcome::Deleted } else { RefOutcome::Kept })
+}
+
+/// The refs under `prefix` (`for-each-ref`), to find what a run left.
+pub async fn refs_under(mirror: &Path, prefix: &str) -> Result<Vec<String>> {
+    let out = mirror_ok(mirror, &["for-each-ref", "--format=%(refname)", prefix]).await?;
+    Ok(out.lines().map(str::to_string).collect())
 }
 
 pub async fn changed_files(mirror: &Path, base_sha: &str, sha: &str) -> Result<Vec<String>> {
@@ -1851,6 +1939,38 @@ pub const COMMAND_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "
 /// Most characters of a command's output kept in its result (the end).
 pub const COMMAND_OUTPUT_CHARS: usize = 4_000;
 
+/// A variable listed in `env_pass` holds a credential (review P7-07): the
+/// command was not started. Names the variable, never its value.
+#[derive(Debug)]
+pub struct EnvRefused(pub String);
+
+impl std::fmt::Display for EnvRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "env-pass-credential: the value of {} (listed in env_pass) holds a credential; the command was not started", self.0)
+    }
+}
+impl std::error::Error for EnvRefused {}
+
+/// Whether an environment value is a credential: a URL with user
+/// information (`scheme://user[:password]@host`), a credential shape of the
+/// secret filter, or the value of a variable of this process whose name the
+/// credential rule matches.
+pub fn credential_value(v: &str) -> bool {
+    if let Some((_, rest)) = v.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    if !crate::secret_filter::credential_spans(v).is_empty() {
+        return true;
+    }
+    std::env::vars_os().any(|(k, val)| {
+        let k = k.to_string_lossy();
+        crate::secret_filter::is_credential_key(&k) && val.len() >= 8 && val.to_string_lossy() == v
+    })
+}
+
 /// Run a repository's configured command in a clone (`sh -c`): its tests,
 /// or its build check (ADR-049 P6). The command comes from the operator's
 /// configuration (`[[work.repos]]`), never from an agent, a plan or an
@@ -1876,8 +1996,18 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, en
         .process_group(0)
         .kill_on_drop(true);
     // The repository's `env_pass` names (review P6-01), checked again here:
-    // a name the settings check refuses is never passed.
+    // a name the settings check refuses is never passed. The value of each
+    // passed name is checked too (review P7-07): a URL with user
+    // information, a credential shape, or the value of a credential-named
+    // variable of this process stops the command before it starts.
     let extra: Vec<&str> = env_pass.iter().map(String::as_str).filter(|n| crate::config::env_pass_refusal(n).is_none()).collect();
+    for name in &extra {
+        if let Some(v) = std::env::var_os(name) {
+            if credential_value(&v.to_string_lossy()) {
+                return Err(anyhow::Error::new(EnvRefused((*name).to_string())));
+            }
+        }
+    }
     for (k, v) in std::env::vars_os() {
         if COMMAND_ENV.iter().chain(extra.iter()).any(|keep| k == *keep) {
             cmd.env(k, v);
@@ -1971,6 +2101,30 @@ mod tests {
 
     fn remote_branches(root: &Path) -> String {
         out(&root.join("remote.git"), &["branch", "--list"])
+    }
+
+    /// Review P7-04: the partial/shallow decision comes from git's answers.
+    /// A complete repository whose configuration merely contains the words
+    /// (a comment, a section name, a URL, another key's value) is accepted;
+    /// a real partial clone and a real shallow clone are refused.
+    #[tokio::test]
+    async fn partial_and_shallow_are_decided_by_git_not_by_text() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let sh = |dir: &Path, script: &str| {
+            let o = std::process::Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{script}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        sh(&root, "git init -q src && cd src && echo a > a && echo b > b && git add . && git -c user.name=T -c user.email=t@example.invalid commit -q -m one \
+                   && echo c > a && git -c user.name=T -c user.email=t@example.invalid commit -q -am two && git config uploadpack.allowFilter true");
+        sh(&root, "git init -q complete && cd complete && printf '# partialclone is deliberately not enabled; promisor = true\\n[remote \"partialclone\"]\\n\\turl = /srv/partialclone.git\\n[core]\\n\\tcomment = extensions.partialClone\\n' >> .git/config");
+        refuse_partial(&root.join("complete/.git")).await.unwrap();
+        sh(&root, &format!("git clone -q --no-local --filter=blob:none file://{}/src partial", root.display()));
+        let e = refuse_partial(&root.join("partial/.git")).await.unwrap_err();
+        assert!(e.downcast_ref::<PartialRepository>().is_some(), "{e:#}");
+        sh(&root, &format!("git clone -q --depth 1 file://{}/src shallow", root.display()));
+        let e = refuse_partial(&root.join("shallow/.git")).await.unwrap_err();
+        assert!(e.downcast_ref::<PartialRepository>().is_some(), "{e:#}");
     }
 
     /// Review P5-03: a mirror that is partial or shallow is refused with the

@@ -801,6 +801,8 @@ pub async fn record_join(pool: &SqlitePool, run_id: i64, item_id: i64, old: &str
         return Ok(false);
     }
     log_item(&mut tx, item_id, Some(ItemState::Built), joined, Who::Code, &format!("joined as {}", &new[..12.min(new.len())]), &now).await?;
+    // The join intent is finished with the item's state change (P7-02).
+    sqlx::query("DELETE FROM join_intents WHERE run_id = ?1 AND new_sha = ?2").bind(run_id).bind(new).execute(&mut *tx).await?;
     if let Some(c) = resolves {
         let to = item_transition(ItemState::Conflict, ItemEvent::ResolutionJoined, Who::Lead)?;
         let moved = sqlx::query("UPDATE items SET state = ?2, join_sha = ?3, updated_at = ?4 WHERE id = ?1 AND run_id = ?5 AND state = 'conflict'")
@@ -870,35 +872,73 @@ pub async fn record_conflict(pool: &SqlitePool, run_id: i64, item_id: i64, confl
     Ok(Some(id))
 }
 
-/// The items of a finished run (on the run state machine) that are not yet
-/// reconciled (review P5-04).
-pub async fn items_to_reconcile(pool: &SqlitePool, run_id: i64) -> Result<Vec<Item>> {
-    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE run_id = ?1 AND cleaned_at IS NULL ORDER BY seq"))
-        .bind(run_id)
-        .fetch_all(pool)
-        .await?)
+/// A join intent (review P7-02).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct JoinIntent {
+    pub run_id: i64,
+    pub item_id: i64,
+    pub old_sha: String,
+    pub new_sha: String,
+    pub tree: String,
 }
 
-/// Mark an item reconciled: no task, no clone.
-pub async fn mark_item_cleaned(pool: &SqlitePool, id: i64) -> Result<()> {
-    sqlx::query("UPDATE items SET cleaned_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), current_task_id = NULL, clone_path = NULL WHERE id = ?1")
-        .bind(id)
+/// Record the commit a join is about to put under the run's integration
+/// ref, before the ref moves (one intent per run; a newer one replaces an
+/// abandoned one).
+pub async fn put_join_intent(pool: &SqlitePool, run_id: i64, item_id: i64, old: &str, new: &str, tree: &str) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO join_intents (run_id, item_id, old_sha, new_sha, tree, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .bind(run_id)
+        .bind(item_id)
+        .bind(old)
+        .bind(new)
+        .bind(tree)
+        .bind(crate::timestamp::now())
         .execute(pool)
         .await?;
     Ok(())
 }
 
-/// Whether an item was reconciled.
-pub async fn item_cleaned(pool: &SqlitePool, id: i64) -> Result<bool> {
-    let v: Option<String> = sqlx::query_scalar("SELECT cleaned_at FROM items WHERE id = ?1").bind(id).fetch_one(pool).await?;
-    Ok(v.is_some())
+pub async fn join_intent(pool: &SqlitePool, run_id: i64) -> Result<Option<JoinIntent>> {
+    Ok(sqlx::query_as("SELECT run_id, item_id, old_sha, new_sha, tree FROM join_intents WHERE run_id = ?1").bind(run_id).fetch_optional(pool).await?)
+}
+
+/// Abandon the intent for commit `new` (the ref did not move to it, or was
+/// moved back).
+pub async fn abandon_join_intent(pool: &SqlitePool, run_id: i64, new: &str) -> Result<()> {
+    sqlx::query("DELETE FROM join_intents WHERE run_id = ?1 AND new_sha = ?2").bind(run_id).bind(new).execute(pool).await?;
+    Ok(())
+}
+
+/// The clean-up state of a finished run (review P7-03).
+pub async fn cleanup_state(pool: &SqlitePool, run_id: i64) -> Result<(Option<String>, i64)> {
+    Ok(sqlx::query_as("SELECT cleanup_state, cleanup_passes FROM runs WHERE id = ?1").bind(run_id).fetch_one(pool).await?)
+}
+
+/// Record a clean-up pass: `state` set (`done`, `incomplete`) or the pass
+/// count raised when the pass found something (`found`).
+pub async fn cleanup_progress(pool: &SqlitePool, run_id: i64, found: bool, state: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE runs SET cleanup_passes = cleanup_passes + ?2, cleanup_state = COALESCE(?3, cleanup_state) WHERE id = ?1")
+        .bind(run_id)
+        .bind(found as i64)
+        .bind(state)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// When the run entered its current state (its latest transition to it).
+pub async fn terminal_since(pool: &SqlitePool, run_id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT MAX(t.at) FROM run_transitions t JOIN runs r ON r.id = t.run_id WHERE t.run_id = ?1 AND t.to_stage = r.stage")
+        .bind(run_id)
+        .fetch_one(pool)
+        .await?)
 }
 
 pub async fn cleanup_candidates(pool: &SqlitePool) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar(&format!(
         "SELECT id FROM runs WHERE stage IN {}
             AND (EXISTS (SELECT 1 FROM items it WHERE it.run_id = runs.id AND it.clone_path IS NOT NULL)
-                 OR (runs.machine = 'run_states' AND EXISTS (SELECT 1 FROM items it WHERE it.run_id = runs.id AND it.cleaned_at IS NULL))
+                 OR (runs.machine = 'run_states' AND runs.cleanup_state IS NULL)
                  OR EXISTS (SELECT 1 FROM run_messages m WHERE m.run_id = runs.id AND m.wa_state IS NULL))",
         OldStage::terminal_sql()
     ))

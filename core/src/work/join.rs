@@ -7,15 +7,16 @@
 //!
 //! One join of an item whose commit `head` was imported on `base`:
 //!
-//! 1. `git version` (at least 2.40, for `merge-tree --write-tree`);
+//! 1. `git version` (at least 2.45: `--no-lazy-fetch` on every work command,
+//!    `--attr-source`, `merge-tree --write-tree --merge-base`);
 //! 2. `config --get-regexp ^(filter|diff|merge)\.` — the mirror defines no
 //!    driver (the import's check, applied again);
 //! 3. `rev-parse <item ref>`, `rev-parse <head>^@`, `merge-base
 //!    --is-ancestor <base> <integration>` — the item's commit is the one
 //!    under this run's item ref, its single parent is its recorded base, and
 //!    that base is in the run's integration history;
-//! 4. `merge-tree --write-tree --name-only -z --no-messages
-//!    --merge-base=<base> <integration> <head>` — exit 0: the tree `T`;
+//! 4. `--attr-source=<integration> merge-tree --write-tree --name-only -z
+//!    --no-messages --merge-base=<base> <integration> <head>` — exit 0: the tree `T`;
 //!    exit 1: `T` with conflict markers and the conflicted paths;
 //! 5. clean: `ls-tree -r -z` of `T` and of the run's base (gitlinks) and
 //!    `rev-parse <tree>:.gitmodules` of both — they must be equal;
@@ -27,10 +28,12 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
-use super::git::{mirror_git, GitOut};
+use super::git::{mirror_git, mirror_git_raw, GitOut};
 
-/// The oldest git whose `merge-tree --write-tree` the join uses.
-pub const MIN_GIT: (u32, u32) = (2, 40);
+/// The oldest git Nucleus's work commands support: `--no-lazy-fetch` on
+/// every work git command (git 2.45.0); the join also uses `--attr-source`
+/// (2.41.0) and `merge-tree --write-tree --merge-base` (2.40.0).
+pub const MIN_GIT: (u32, u32) = (2, 45);
 
 /// The pinned git is older than [`MIN_GIT`].
 #[derive(Debug)]
@@ -82,6 +85,43 @@ pub async fn check_git_version(mirror: &Path) -> Result<()> {
     }
     let out = git_ok(mirror, &["version"]).await?;
     check_version_text(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_by_size() {
+        assert!(has_marker(b"a\n<<<<<<< ours\nb\n", 7));
+        assert!(has_marker(b"<<<<<<<<< ours\n", 7), "a lengthened marker is found");
+        assert!(has_marker(b">>>>>>>\n", 7));
+        assert!(!has_marker(b"<<<<<< six\n", 7));
+        assert!(!has_marker(b"<<<<<<<x\n", 7));
+        assert!(!has_marker(b"<<<<<<< ours\n", 9), "below the size in force");
+        assert!(!has_marker(b"=======\n", 7), "a separator alone is ordinary text");
+    }
+
+    /// Review P7-06: a conflicted path that is not UTF-8 is read by its
+    /// bytes; its markers are found.
+    #[tokio::test]
+    async fn a_path_that_is_not_utf8_is_checked_by_its_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let m = d.path().join("m.git");
+        let sh = |script: &str| {
+            let o = std::process::Command::new("sh").arg("-c").arg(script).current_dir(d.path()).output().unwrap();
+            assert!(o.status.success(), "{script}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        sh("git init -q --bare m.git");
+        let blob = sh("printf '<<<<<<< ours\\nx\\n>>>>>>> theirs\\n' | git --git-dir=m.git hash-object -w --stdin");
+        let tree = sh(&format!("printf '100644 blob {blob}\\tbad\\377.txt\\0' | git --git-dir=m.git mktree -z"));
+        let commit = sh(&format!("git --git-dir=m.git -c user.name=T -c user.email=t@example.invalid commit-tree {tree} -m x"));
+        let path = b"bad\xff.txt".to_vec();
+        let e = check_no_markers(&m, &commit, &commit, std::slice::from_ref(&path)).await.unwrap_err();
+        assert!(is_refusal(&e).unwrap().contains("conflict markers"), "{e:#}");
+        assert_eq!(ls_tree(&m, &commit).await.unwrap()[0].path, path);
+    }
 }
 
 #[cfg(test)]
@@ -147,26 +187,101 @@ pub async fn check_item_commit(mirror: &Path, item_ref: &str, head: &str, base: 
 pub enum Merge {
     /// The merged tree.
     Clean(String),
-    /// The tree with conflict markers, and the conflicted paths.
-    Conflict { tree: String, files: Vec<String> },
+    /// The tree with conflict markers, and the conflicted paths as bytes.
+    Conflict { tree: String, files: Vec<Vec<u8>> },
 }
 
 /// `merge-tree --write-tree` of `head` onto `integration`, with `base` as
-/// the merge base (the commit the item was built on).
+/// the merge base (the commit the item was built on), reading attributes
+/// from `integration`. Paths stay bytes (review P7-06).
 pub async fn merge(mirror: &Path, base: &str, integration: &str, head: &str) -> Result<Merge> {
     refuse_drivers(mirror).await?;
     let mb = format!("--merge-base={base}");
-    let out = git(mirror, &["merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", &mb, integration, head], &[]).await?;
-    let mut fields = out.stdout.split('\0');
-    let tree = fields.next().unwrap_or("").trim().to_string();
-    match out.code {
+    // Attributes (merge behaviour, conflict-marker-size) come from the
+    // checked integration commit, not from the mirror's HEAD (review P7-05).
+    let attrs = vec![format!("--attr-source={integration}")];
+    let (code, out, err) =
+        mirror_git_raw(mirror, &attrs, &["merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", &mb, integration, head], None).await?;
+    let mut fields = out.split(|b| *b == 0);
+    let tree = String::from_utf8_lossy(fields.next().unwrap_or_default()).trim().to_string();
+    match code {
         Some(0) if is_oid(&tree) => Ok(Merge::Clean(tree)),
         Some(1) if is_oid(&tree) => {
-            let files: Vec<String> = fields.filter(|f| !f.is_empty()).map(str::to_string).collect();
+            let files: Vec<Vec<u8>> = fields.filter(|f| !f.is_empty()).map(<[u8]>::to_vec).collect();
             Ok(Merge::Conflict { tree, files })
         }
-        _ => bail!("git merge-tree failed ({:?}): {}", out.code, out.stderr.trim()),
+        _ => bail!("git merge-tree failed ({code:?}): {err}"),
     }
+}
+
+/// One entry of `ls-tree -r -z`, its path as bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub mode: String,
+    pub oid: String,
+    pub path: Vec<u8>,
+}
+
+/// Every entry of a tree or commit, recursively, paths as bytes.
+pub async fn ls_tree(mirror: &Path, treeish: &str) -> Result<Vec<TreeEntry>> {
+    let (code, out, err) = mirror_git_raw(mirror, &[], &["ls-tree", "-r", "-z", treeish], None).await?;
+    if code != Some(0) {
+        bail!("git ls-tree {treeish} failed: {err}");
+    }
+    let mut v = Vec::new();
+    for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = rec.iter().position(|b| *b == b'\t') else { bail!("unexpected ls-tree output") };
+        let head = String::from_utf8_lossy(&rec[..tab]);
+        let mut f = head.split_whitespace();
+        let (Some(mode), Some(_kind), Some(oid)) = (f.next(), f.next(), f.next()) else { bail!("unexpected ls-tree output") };
+        v.push(TreeEntry { mode: mode.to_string(), oid: oid.to_string(), path: rec[tab + 1..].to_vec() });
+    }
+    Ok(v)
+}
+
+/// A path for display (briefs, notes, JSON): lossy UTF-8.
+pub fn show_path(p: &[u8]) -> String {
+    String::from_utf8_lossy(p).into_owned()
+}
+
+/// The conflict-marker size git uses for each path, from the
+/// `conflict-marker-size` attribute read at `attr_source` (default 7).
+async fn marker_sizes(mirror: &Path, attr_source: &str, paths: &[Vec<u8>]) -> Result<Vec<usize>> {
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p);
+        input.push(0);
+    }
+    let pre = vec![format!("--attr-source={attr_source}")];
+    let (code, out, err) = mirror_git_raw(mirror, &pre, &["check-attr", "-z", "--stdin", "conflict-marker-size"], Some(&input)).await?;
+    if code != Some(0) {
+        bail!("git check-attr failed: {err}");
+    }
+    // Records of three NUL-ended fields: path, attribute, value.
+    let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+    let mut sizes = vec![7usize; paths.len()];
+    for rec in fields.chunks(3).filter(|c| c.len() == 3) {
+        if let Some(i) = paths.iter().position(|p| p.as_slice() == rec[0]) {
+            if let Ok(n) = String::from_utf8_lossy(rec[2]).trim().parse::<usize>() {
+                sizes[i] = n.max(1);
+            }
+        }
+    }
+    Ok(sizes)
+}
+
+/// Whether `text` holds a conflict-marker line for marker size `n`: a line
+/// that starts with at least `n` `<` or `>` characters followed by a space
+/// or the end of the line. Git writes exactly `n`; a longer run is counted
+/// too, so a lengthened delimiter is still found (review P7-06).
+pub fn has_marker(text: &[u8], n: usize) -> bool {
+    text.split(|b| *b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        b"<>".iter().any(|c| {
+            let run = line.iter().take_while(|b| *b == c).count();
+            run >= n && matches!(line.get(run), None | Some(b' '))
+        })
+    })
 }
 
 /// Submodule entries (path, commit) of a tree or commit.
@@ -204,15 +319,42 @@ pub async fn check_links(mirror: &Path, tree: &str, run_base: &str) -> Result<()
 }
 
 /// A conflicted path of a resolution commit still holds a conflict marker
-/// line (`<<<<<<< ` or `>>>>>>> ` at a line start).
-pub async fn check_no_markers(mirror: &Path, commit: &str, files: &[String]) -> Result<()> {
-    for f in files {
-        let o = git(mirror, &["cat-file", "-p", &format!("{commit}:{f}")], &[]).await?;
-        if !o.ok {
-            continue; // the resolution deleted the path
+/// line, by the marker size in force for that path at the integration
+/// commit. Paths are compared as bytes against the resolution's tree; a path
+/// the resolution deleted is not read; any other read failure is an error.
+pub async fn check_no_markers(mirror: &Path, integration: &str, commit: &str, files: &[Vec<u8>]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let entries = ls_tree(mirror, commit).await?;
+    let sizes = marker_sizes(mirror, integration, files).await?;
+    for (f, n) in files.iter().zip(sizes) {
+        let Some(e) = entries.iter().find(|e| e.path == *f) else { continue };
+        if e.mode == "160000" {
+            continue;
         }
-        if o.stdout.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ")) {
-            return Err(refused(format!("the resolution still has conflict markers in {f}")));
+        let (code, blob, err) = mirror_git_raw(mirror, &[], &["cat-file", "blob", &e.oid], None).await?;
+        if code != Some(0) {
+            bail!("reading {} of the resolution failed: {err}", show_path(f));
+        }
+        if has_marker(&blob, n) {
+            return Err(refused(format!("the resolution still has conflict markers in {}", show_path(f))));
+        }
+    }
+    Ok(())
+}
+
+/// Every entry of the recorded merged tree that was not in conflict is
+/// present and unchanged (mode and object) in the resolution (review
+/// P7-01): a lead resolves the conflicted paths and edits no other file.
+pub async fn check_unconflicted_kept(mirror: &Path, conflict_tree: &str, commit: &str, files: &[Vec<u8>]) -> Result<()> {
+    let merged = ls_tree(mirror, conflict_tree).await?;
+    let resolved = ls_tree(mirror, commit).await?;
+    for e in merged.iter().filter(|e| !files.contains(&e.path)) {
+        match resolved.iter().find(|r| r.path == e.path) {
+            Some(r) if r.mode == e.mode && r.oid == e.oid => {}
+            Some(_) => return Err(refused(format!("the resolution changed {}, which was not in conflict", show_path(&e.path)))),
+            None => return Err(refused(format!("the resolution removed {}, which was not in conflict", show_path(&e.path)))),
         }
     }
     Ok(())

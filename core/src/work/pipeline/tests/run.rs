@@ -395,12 +395,22 @@ async fn a_crash_after_the_cancel_transition_is_reconciled_by_the_next_tick() {
     }
     let after = items(&f).await;
     assert!(after.iter().all(|i| i.state == "cancelled" && i.clone_path.is_none() && i.current_task_id.is_none()), "{:?}", states(&after));
-    for i in &after {
-        assert!(store::item_cleaned(&f.ctx.db, i.id).await.unwrap());
-    }
-    assert!(!store::cleanup_candidates(&f.ctx.db).await.unwrap().contains(&1), "nothing is left to reconcile");
+    // Not done yet: that pass found things, and a pass that finds nothing
+    // counts only once the run has been terminal longer than a claim lives.
+    assert_eq!(store::cleanup_state(&f.ctx.db, 1).await.unwrap().0, None);
     tick(&f).await;
+    assert_eq!(store::cleanup_state(&f.ctx.db, 1).await.unwrap().0, None);
+    age_terminal(&f).await;
+    tick(&f).await;
+    assert_eq!(store::cleanup_state(&f.ctx.db, 1).await.unwrap().0.as_deref(), Some("done"));
+    assert!(!store::cleanup_candidates(&f.ctx.db).await.unwrap().contains(&1), "nothing is left to reconcile");
     assert_eq!(states(&items(&f).await), [("a", "cancelled"), ("b", "cancelled")]);
+}
+
+/// Move the run's latest transition back past the claim lifetime.
+async fn age_terminal(f: &Fixture) {
+    let old = (chrono::Utc::now() - chrono::Duration::seconds(store::CLAIM_STALE_SECS + 60)).to_rfc3339();
+    sqlx::query("UPDATE run_transitions SET at = ?1 WHERE run_id = 1").bind(old).execute(&f.ctx.db).await.unwrap();
 }
 
 /// A builder bound while the cancel ran (its task and its clone appear
@@ -418,10 +428,16 @@ async fn a_builder_bound_or_finishing_after_the_cancel_is_stopped_and_not_collec
     let _ = tasks::finish_for_tests(&f.ctx.tasks_db, &late, TaskStatus::Done, Some("done"), None).await;
     // A concurrent binder created the second item's task and clone after
     // the cancel's cleanup had read the item.
+    // A pass that finds nothing happens before the late resources appear
+    // (review P7-03): the clean-up is still not done, because the run has
+    // been terminal for less than a claim lives.
+    tick(&f).await;
+    tick(&f).await;
+    assert_eq!(store::cleanup_state(&f.ctx.db, 1).await.unwrap().0, None);
     let b = &before[1];
     let clone = PathBuf::from(b.clone_path.clone().unwrap());
     std::fs::create_dir_all(&clone).unwrap();
-    sqlx::query("UPDATE items SET cleaned_at = NULL WHERE id = ?1").bind(b.id).execute(&f.ctx.db).await.unwrap();
+    // No manual reopening of the clean-up: the next tick finds them.
     let bound = tasks::create(
         &f.ctx.tasks_db,
         NewTask {
@@ -448,7 +464,6 @@ async fn a_builder_bound_or_finishing_after_the_cancel_is_stopped_and_not_collec
     assert!(!clone.exists(), "the concurrently made clone is removed");
     assert!(!ref_exists(&f, "refs/nucleus/run-1-items/a"), "the late result is not collected");
     assert_eq!(states(&items(&f).await), [("a", "cancelled"), ("b", "cancelled")]);
-    assert!(store::item_cleaned(&f.ctx.db, b.id).await.unwrap());
 }
 
 /// Review P5-06: a dependency's key and the item's goal stay inside the
@@ -785,10 +800,10 @@ async fn an_item_ref_that_points_elsewhere_blocks_the_run() {
 }
 
 #[tokio::test]
-async fn git_older_than_2_40_is_refused_with_a_named_error() {
-    assert!(crate::work::join::check_version_text("git version 2.40.0").is_ok());
+async fn git_older_than_2_45_is_refused_with_a_named_error() {
+    assert!(crate::work::join::check_version_text("git version 2.45.0").is_ok());
     assert!(crate::work::join::check_version_text("git version 2.55.0 (Apple Git-150)").is_ok());
-    for old in ["git version 2.39.5", "git version 1.9.0", "unexpected"] {
+    for old in ["git version 2.44.2", "git version 2.40.0", "git version 1.9.0", "unexpected"] {
         let e = crate::work::join::check_version_text(old).unwrap_err();
         assert!(e.downcast_ref::<crate::work::join::GitTooOld>().is_some(), "{old}");
     }
@@ -796,7 +811,7 @@ async fn git_older_than_2_40_is_refused_with_a_named_error() {
     approved(&f, &plan(&[("a", "hard", &[])])).await;
     tick(&f).await;
     build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
-    crate::work::join::VERSION_TEXT.with(|t| *t.borrow_mut() = Some("git version 2.39.2".into()));
+    crate::work::join::VERSION_TEXT.with(|t| *t.borrow_mut() = Some("git version 2.44.2".into()));
     tick(&f).await;
     crate::work::join::VERSION_TEXT.with(|t| *t.borrow_mut() = None);
     let r = run1(&f).await;
@@ -832,6 +847,8 @@ async fn each_crash_point_of_a_join_is_continued_by_the_next_tick() {
     let stray = join::commit(&m, &tree, &after_a, "stray", &id).await.unwrap();
     // (2) a join commit and the ref moved, work.db not written.
     let c = join::commit(&m, &tree, &after_a, &join::join_message(1, b.seq), &id).await.unwrap();
+    // As the driver does: the intent, then the ref moves; then the crash.
+    store::put_join_intent(&f.ctx.db, 1, b.id, &after_a, &c, &tree).await.unwrap();
     assert!(join::move_ref(&m, "refs/nucleus/run-1", &c, &after_a).await.unwrap());
     tick(&f).await;
     let b2 = items(&f).await.into_iter().find(|i| i.id == b.id).unwrap();
@@ -853,7 +870,7 @@ async fn an_integration_ref_moved_by_something_else_blocks_the_run() {
     tick(&f).await;
     let r = run1(&f).await;
     assert_eq!(r.run_state(), Some(RS::Blocked));
-    assert!(r.error.as_deref().unwrap().contains("does not point to the recorded integration commit"), "{:?}", r.error);
+    assert!(r.error.as_deref().unwrap().contains("join-ref-unrecorded"), "{:?}", r.error);
     assert_eq!(items(&f).await.into_iter().find(|i| i.id == b.id).unwrap().state, "built");
 }
 
@@ -1130,4 +1147,229 @@ async fn a_crash_between_the_test_result_and_its_record_runs_the_tests_again() {
     let fx = facts(&f).await;
     assert_eq!((fx.tested_sha.as_deref(), fx.tests_status.as_deref()), (Some(integ(&f).await.as_str()), Some("passed")));
     assert_eq!(std::fs::read_to_string(counter.path()).unwrap().lines().count(), 1);
+}
+
+// ── P7 fix round ───────────────────────────────────────────────────────
+
+/// Review P7-02: a commit under the integration ref with the expected
+/// parent, message and tree but no join intent (another author) is not
+/// adopted; an intent for another commit does not adopt it either.
+#[tokio::test]
+async fn a_foreign_commit_under_the_integration_ref_is_not_adopted() {
+    use crate::work::join;
+    let f = fixture().await;
+    let (after_a, b) = one_joined_one_building(&f).await;
+    build_files(&f, "b", &[("b.txt", Some(b"b\n"))]).await;
+    join::VERSION_TEXT.with(|t| *t.borrow_mut() = Some("git version 2.44.0".into()));
+    tick(&f).await;
+    join::VERSION_TEXT.with(|t| *t.borrow_mut() = None);
+    super::super::run_states::retry(&f.ctx, &run1(&f).await, "cli").await.unwrap();
+    let b = items(&f).await.into_iter().find(|i| i.id == b.id).unwrap();
+    let m = mirror(&f);
+    let join::Merge::Clean(tree) = join::merge(&m, b.base_sha.as_deref().unwrap(), &after_a, b.head_sha.as_deref().unwrap()).await.unwrap() else { panic!() };
+    let foreign = join::Identity { name: "FOREIGN-AUTHOR".into(), email: "x@example.com".into() };
+    let c = join::commit(&m, &tree, &after_a, &join::join_message(1, b.seq), &foreign).await.unwrap();
+    // An intent for a different commit (the one Nucleus made) is recorded.
+    let ours = join::commit(&m, &tree, &after_a, &format!("{}\n", join::join_message(1, b.seq)), &join::Identity { name: "T".into(), email: "t@example.invalid".into() }).await.unwrap();
+    store::put_join_intent(&f.ctx.db, 1, b.id, &after_a, &ours, &tree).await.unwrap();
+    assert!(join::move_ref(&m, "refs/nucleus/run-1", &c, &after_a).await.unwrap());
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("join-ref-unrecorded"), "{:?}", r.error);
+    assert_eq!(integ(&f).await, after_a, "the foreign commit is not recorded");
+    assert_eq!(items(&f).await.into_iter().find(|i| i.id == b.id).unwrap().state, "built");
+}
+
+/// Review P7-03: a builder whose bind loses to the cancel leaves no task
+/// and no clone; and a clean-up that keeps finding something is shown as
+/// incomplete after its bound, with the kept ref reported once (P7-08).
+#[tokio::test]
+async fn a_clean_up_that_keeps_finding_something_ends_incomplete() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    cancel(&f.ctx, 1, "cli").await.unwrap();
+    // A ref of this run with no recorded commit (P7-08): kept, reported once.
+    let m = mirror(&f);
+    let base = run1(&f).await.base_sha.unwrap();
+    sh(&m, &format!("git --git-dir=. update-ref refs/nucleus/run-1-items/stray {base}"));
+    for _ in 0..super::super::run::CLEANUP_MAX_PASSES + 2 {
+        tick(&f).await;
+    }
+    assert!(ref_exists(&f, "refs/nucleus/run-1-items/stray"), "no recorded commit: the ref is kept");
+    assert_eq!(store::cleanup_state(&f.ctx.db, 1).await.unwrap().0.as_deref(), Some("incomplete"));
+    let notes: Vec<String> = store::messages(&f.ctx.db, 1).await.unwrap().into_iter().map(|m| m.body).collect();
+    assert_eq!(notes.iter().filter(|b| b.contains("kept the ref refs/nucleus/run-1-items/stray")).count(), 1, "reported once");
+    assert_eq!(notes.iter().filter(|b| b.contains("Clean-up incomplete")).count(), 1);
+}
+
+/// Review P7-08: an item ref is deleted only with the commit this run
+/// recorded; a ref that points elsewhere is kept.
+#[tokio::test]
+async fn a_ref_is_deleted_only_with_its_recorded_commit() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let m = mirror(&f);
+    let base = run1(&f).await.base_sha.unwrap();
+    // b has no head_sha; someone puts its item ref. a's item ref is moved.
+    sh(&m, &format!("git --git-dir=. update-ref refs/nucleus/run-1-items/b {base}"));
+    sh(&m, &format!("git --git-dir=. update-ref refs/nucleus/run-1-items/a {base}"));
+    cancel(&f.ctx, 1, "cli").await.unwrap();
+    tick(&f).await;
+    assert!(ref_exists(&f, "refs/nucleus/run-1-items/b"), "no recorded commit");
+    assert!(ref_exists(&f, "refs/nucleus/run-1-items/a"), "points elsewhere than the recorded commit");
+    assert!(!ref_exists(&f, "refs/nucleus/run-1-bases/a"), "the base ref with its recorded commit is deleted");
+}
+
+/// Review P7-07: a value passed through env_pass that holds a credential
+/// (a proxy URL with user information) stops the build check before it
+/// starts; the item fails naming the variable, never the value.
+#[tokio::test]
+async fn an_env_pass_value_with_a_credential_is_not_passed() {
+    let marker = tempfile::NamedTempFile::new().unwrap();
+    let mut f = with_build(Some(&format!("echo ran > '{}'", marker.path().display())), None).await;
+    f.ctx.cfg.repos[0].env_pass = vec!["P7_PROXY_URL".into()];
+    std::env::set_var("P7_PROXY_URL", "http://user:synthetic-pass-9@proxy.example.com:8080");
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let a = items(&f).await.remove(0);
+    assert_eq!(a.state, "failed");
+    let why = a.error.unwrap();
+    assert!(why.contains("env-pass-credential") && why.contains("P7_PROXY_URL") && !why.contains("synthetic-pass-9"), "{why}");
+    assert_eq!(std::fs::read_to_string(marker.path()).unwrap(), "", "the command did not start");
+    assert!(crate::work::git::credential_value("https://u@h.example.com"));
+    assert!(!crate::work::git::credential_value("http://proxy.example.invalid:8080"));
+}
+
+/// Two independent items in conflict on README.md, where `a` adds an
+/// ignore rule matching a file `b` adds; returns after `b` conflicted.
+async fn conflict_with_ignored_addition(f: &Fixture, ignore: &[u8], added: &str) {
+    approved(f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(f).await;
+    build_files(f, "a", &[("README.md", Some(b"alpha\n")), (".gitignore", Some(ignore))]).await;
+    build_files(f, "b", &[("README.md", Some(b"beta\n")), (added, Some(b"kept\n"))]).await;
+    tick(f).await;
+    assert_eq!(states(&items(f).await), [("a", "joined"), ("b", "conflict"), ("resolve_2", "building")]);
+    let r = items(f).await.remove(2);
+    assert!(Path::new(r.clone_path.as_deref().unwrap()).join(added).exists(), "the conflicted tree has it");
+}
+
+/// Review P7-01: the resolution keeps a file one item added that another
+/// item's ignore rule now matches (as a file and inside an ignored folder).
+#[tokio::test]
+async fn a_resolution_keeps_an_added_file_that_an_ignore_rule_now_matches() {
+    for (ignore, added) in [(&b"saved.txt\n"[..], "saved.txt"), (&b"cache/\n"[..], "cache/saved.txt")] {
+        let f = fixture().await;
+        conflict_with_ignored_addition(&f, ignore, added).await;
+        build_files(&f, "resolve_2", &[("README.md", Some(b"alpha and beta\n"))]).await;
+        tick(&f).await;
+        assert_eq!(states(&items(&f).await), [("a", "joined"), ("b", "joined"), ("resolve_2", "joined")], "{added}");
+        let head = integ(&f).await;
+        assert_eq!(show(&f, &format!("{head}:{added}")), "kept", "{added} is in the joined work");
+    }
+}
+
+/// Review P7-01: a resolution that removes or changes a file that was not
+/// in conflict is refused with a named reason.
+#[tokio::test]
+async fn a_resolution_that_edits_a_file_not_in_conflict_is_refused() {
+    let f = fixture().await;
+    conflict_with_ignored_addition(&f, b"other.txt\n", "saved.txt").await;
+    build_files(&f, "resolve_2", &[("README.md", Some(b"alpha and beta\n")), ("saved.txt", Some(b"changed\n"))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("changed saved.txt, which was not in conflict"), "{:?}", r.error);
+}
+
+/// An attribute line committed by a first joined item `s`, then `a` and `b`
+/// change `doc.txt`; returns after their join.
+async fn with_attributes(f: &Fixture, attrs: &str, a: &[u8], b: &[u8]) {
+    approved(f, &plan(&[("s", "hard", &[]), ("a", "hard", &["s"]), ("b", "simple", &["s"])])).await;
+    tick(f).await;
+    let doc: String = (1..=10).map(|i| format!("line {i}\n")).collect();
+    build_files(f, "s", &[("doc.txt", Some(doc.as_bytes())), (".gitattributes", Some(attrs.as_bytes()))]).await;
+    tick(f).await;
+    build_files(f, "a", &[("doc.txt", Some(a))]).await;
+    build_files(f, "b", &[("doc.txt", Some(b))]).await;
+    tick(f).await;
+}
+
+fn doc_with(line: usize, text: &str) -> Vec<u8> {
+    (1..=10).map(|i| if i == line { format!("{text}\n") } else { format!("line {i}\n") }).collect::<String>().into_bytes()
+}
+
+/// Review P7-05: the merge reads the attributes of the integration commit:
+/// `-merge` from an earlier join makes edits on different lines a conflict.
+#[tokio::test]
+async fn an_attribute_from_an_earlier_join_decides_the_merge_minus_merge() {
+    let f = fixture().await;
+    with_attributes(&f, "doc.txt -merge\n", &doc_with(2, "two by a"), &doc_with(8, "eight by b")).await;
+    assert_eq!(states(&items(&f).await)[..3], [("s", "joined"), ("a", "joined"), ("b", "conflict")]);
+}
+
+/// `merge=union` from an earlier join makes a same-line edit clean.
+#[tokio::test]
+async fn an_attribute_from_an_earlier_join_decides_the_merge_union() {
+    let f = fixture().await;
+    with_attributes(&f, "doc.txt merge=union\n", &doc_with(5, "five by a"), &doc_with(5, "five by b")).await;
+    assert_eq!(states(&items(&f).await)[..3], [("s", "joined"), ("a", "joined"), ("b", "joined")]);
+    let head = integ(&f).await;
+    let doc = show(&f, &format!("{head}:doc.txt"));
+    assert!(doc.contains("five by a") && doc.contains("five by b"), "{doc}");
+}
+
+/// A conflict-marker size from an earlier join is used for the markers, and
+/// the resolution check uses it (review P7-06).
+#[tokio::test]
+async fn a_marker_size_from_an_earlier_join_is_used() {
+    let f = fixture().await;
+    with_attributes(&f, "doc.txt conflict-marker-size=9\n", &doc_with(5, "five by a"), &doc_with(5, "five by b")).await;
+    let its = items(&f).await;
+    assert_eq!(its[2].state, "conflict");
+    let clone = PathBuf::from(its[3].clone_path.clone().unwrap());
+    let text = std::fs::read_to_string(clone.join("doc.txt")).unwrap();
+    assert!(text.lines().any(|l| l.starts_with("<<<<<<<<< ") && !l.starts_with("<<<<<<<<<<")), "nine-character markers: {text}");
+    // The lead leaves them: refused.
+    build_files(&f, "resolve_3", &[("other.txt", Some(b"x\n"))]).await;
+    tick(&f).await;
+    assert!(run1(&f).await.error.as_deref().unwrap().contains("conflict markers in doc.txt"));
+}
+
+/// Review P7-06: lengthened markers left in a resolution are found.
+#[tokio::test]
+async fn lengthened_conflict_markers_in_a_resolution_are_refused() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("shared.txt", Some(b"alpha\n"))]).await;
+    build_files(&f, "b", &[("shared.txt", Some(b"beta\n"))]).await;
+    tick(&f).await;
+    build_files(&f, "resolve_2", &[("shared.txt", Some(b"<<<<<<<<< ours\nalpha\n=========\nbeta\n>>>>>>>>> theirs\n"))]).await;
+    tick(&f).await;
+    assert!(run1(&f).await.error.as_deref().unwrap().contains("conflict markers in shared.txt"));
+}
+
+/// Review P7-09: the resolve brief carries both sides' diffs and the
+/// conflicted objects inside the data fence.
+#[tokio::test]
+async fn the_resolve_brief_carries_both_diffs_inside_the_fence() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("shared.txt", Some(b"ALPHA-SIDE-MARK\n"))]).await;
+    build_files(&f, "b", &[("shared.txt", Some(b"BETA-SIDE-MARK\n"))]).await;
+    tick(&f).await;
+    let brief = builder_tasks(&f).await.into_iter().last().unwrap().brief;
+    for mark in ["ALPHA-SIDE-MARK", "BETA-SIDE-MARK"] {
+        assert!(brief.contains(mark), "{mark}");
+        assert!(super::only_inside_fences(&brief, mark), "{mark} outside a fence");
+    }
+    assert!(brief.contains("shared.txt: base absent; item 100644"), "{brief}");
 }

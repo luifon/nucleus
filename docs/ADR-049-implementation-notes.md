@@ -2595,3 +2595,114 @@ stays in `publishing`, where P10 publishes.
 - The build check moved into a Nucleus-made checkout of the item's commit
   (the P6 open item).
 - A diff larger than `scan_max_bytes` blocks the run in reviewing.
+
+## Package P7, fix round
+
+Review of a7c2cbb1, 1015b02c and d99ed479: 5 high, 3 medium, 1 low. Every
+finding was confirmed against the code. Each high and medium finding has a
+test that was run once against the unfixed code and failed there; the
+review's six regression cases are among them.
+
+- **P7-01 (a resolution lost an added file).** A resolve item's import
+  takes its tracked paths from the recorded conflicted tree, which Nucleus
+  made (`git::import_tracked`, the `tracked` baseline), never from the
+  agent's index or the integration commit alone; its only parent stays the
+  integration commit. Before the join, `join::check_unconflicted_kept`
+  requires every entry of the recorded merged tree that was not in conflict
+  to be present and unchanged (mode and object) in the resolution, else the
+  run is blocked ("the resolution changed/removed <path>, which was not in
+  conflict"). Tests: an added file that another item's ignore rule matches,
+  as a file and inside an ignored folder; a resolution that edits a file not
+  in conflict.
+- **P7-02 (a matching commit was adopted).** Before the integration ref
+  moves, the join writes a **join intent** (table `join_intents`, migration
+  21): `run_id` (one per run), `item_id`, `old_sha` (the integration commit
+  it moves from), `new_sha` (the exact commit it moves to), `tree` (the
+  joined tree), `created_at`. `store::record_join` deletes the intent in the
+  same transaction as the item's state change; a ref move that did not
+  happen, or was moved back, abandons it. `settle_ref` records only the
+  intent's exact `new_sha`, from its `old_sha`, for its built item; any
+  other commit under the ref blocks the run with `join-ref-unrecorded: …`.
+  Test: a commit with the expected parent, message and tree but another
+  author, with an intent for a different commit, is not adopted.
+- **P7-03 (late resources after a cancel).** The clean-up of a finished run
+  is run-level (`runs.cleanup_state`, `runs.cleanup_passes`; the per-item
+  `cleaned_at` of migration 19 is dropped). A pass cancels every task of the
+  run still queued or running (by its `work` link), counts a fresh
+  preparation claim as alive (the cancel keeps the claim on the item so the
+  pass still sees it; a stale one is released and its task cancelled),
+  removes every clone and checkout of the run, and deletes the run's refs by
+  P7-08's rule. The run is `done` only after a pass that found nothing, once
+  it has been terminal for longer than `CLAIM_STALE_SECS`; after 30 passes
+  that found something it is `incomplete`, with a note. A builder whose bind
+  loses to the cancel removes the clone it made. Tests: the late-builder
+  test without the manual reset (one quiet tick before the late task and
+  clone appear), and a clean-up that keeps finding something ends
+  `incomplete`.
+- **P7-04 (complete repositories refused).** `git::refuse_partial` asks git
+  through the guarded start: `rev-parse --is-shallow-repository`, `config
+  --get-regexp ^extensions\.partialclone$`, `config --type=bool
+  --get-regexp ^remote\..*\.promisor$` (a true value), `config
+  --get-regexp ^remote\..*\.partialclonefilter$`, and a `.promisor` pack.
+  Test: a complete repository with the words in a comment, a section name, a
+  URL and another key's value is accepted; a real `--filter=blob:none` clone
+  and a real `--depth 1` clone are refused.
+- **P7-05 (attributes from the wrong place).** `merge-tree` runs with
+  `--attr-source=<integration commit>`. `git(1)`: "--attr-source=<tree-ish>
+  Read gitattributes from <tree-ish> instead of the worktree … This is
+  equivalent to setting the GIT_ATTR_SOURCE environment variable." The
+  refusal of filter, diff and merge drivers stays. Tests: `-merge`,
+  `merge=union` and `conflict-marker-size=9`, each committed by an earlier
+  joined item.
+- **P7-06 (marker spellings, byte paths).** Conflicted paths stay bytes from
+  `merge-tree -z` to the checks (`git::mirror_git_raw`; `conflict_json`
+  keeps a display form and the hex bytes). The marker check finds each
+  path's blob in `ls-tree -r -z` by its bytes (a path the resolution deleted
+  is not read; any other read failure is an error) and reads the marker size
+  in force from `check-attr -z --stdin conflict-marker-size` at the
+  integration commit; a line that starts with at least that many `<` or `>`
+  followed by a space or the line end is a marker (git writes exactly that
+  many; a longer run is counted too). Tests: lengthened markers; the
+  marker size from an earlier join; a path that is not UTF-8 (unit test in
+  `join::tests`).
+- **P7-07 (credentials in env_pass values).** `run_command` checks the value
+  of every passed name before the command starts: a URL with user
+  information, a credential shape of the secret filter, or the value of a
+  credential-named variable of the process. Such a value stops the command
+  (`git::EnvRefused`, `env-pass-credential: …`, naming the variable, never
+  the value); the build check fails the item, the tests block the run. Test:
+  a proxy URL with user information.
+- **P7-08 (deletion without a recorded commit).** `git::delete_ref` deletes
+  only with the commit this run recorded (`update-ref -d <ref> <old>`) and
+  reports `Kept` otherwise; a kept ref of the run is noted once in the
+  thread. Test: an item ref with no recorded commit and one moved elsewhere
+  are kept; a base ref with its recorded commit is deleted.
+- **P7-09 (low; diffs in the resolve brief).** The brief carries, inside the
+  data fence, the conflicted item's diff (its base to its commit), the
+  joined work's diff since that base, and each conflicted path's object at
+  the base, in the item and in the joined work. A diff over 40 000 bytes
+  blocks the run; it is never cut. Test: both sides' sentinels inside the
+  fence.
+
+### git options and the lowest supported git
+
+Every work git command: `-c` hardening settings (including
+`maintenance.auto=false` and `gc.auto=0` from P4), `--no-lazy-fetch`, and
+for a local command `git::LOCAL_ONLY`. The join adds `--attr-source`,
+`merge-tree --write-tree --name-only -z --no-messages --merge-base`,
+`update-ref` with an old value, `check-attr -z --stdin`, `ls-tree -r -z`,
+`rev-parse --is-shallow-repository` and `config --type=bool --get-regexp`.
+From git's release notes: `merge-tree --write-tree` with `--merge-base` in
+2.40.0, `--attr-source` in 2.41.0, `--no-lazy-fetch` in 2.45.0. The lowest
+supported git is therefore **2.45.0**; `join::MIN_GIT` is raised to it and
+the join refuses an older git with `git-too-old`.
+
+### Behaviour changes for a live instance
+
+- The lowest supported git for the work pipeline is 2.45.0.
+- A complete repository is no longer refused for words in its
+  configuration file.
+- A value passed through `env_pass` that holds a credential stops the build
+  or test command.
+- Refs of a finished run with no commit recorded for them are kept and
+  reported, not deleted.

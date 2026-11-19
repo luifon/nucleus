@@ -101,9 +101,16 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
         }
         let its_deps: Vec<&store::Item> =
             deps.iter().filter(|(i, _)| *i == it.id).filter_map(|(_, d)| items.iter().find(|x| x.id == *d)).collect();
-        if start_builder(ctx, run, it, &its_deps).await? {
-            free -= 1;
-            node_free -= 1;
+        match start_builder(ctx, run, it, &its_deps).await {
+            Ok(true) => {
+                free -= 1;
+                node_free -= 1;
+            }
+            Ok(false) => {}
+            Err(e) => match join::is_refusal(&e) {
+                Some(why) => return run_states::block(ctx, run, RS::Building, RE::ItemFailed, &format!("item {} cannot start: {why}", it.seq)).await,
+                None => return Err(e),
+            },
         }
     }
     Ok(())
@@ -172,7 +179,8 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
             Some((conflicted, c)) => {
                 let all = store::items(&ctx.db, run.id).await?;
                 let joined: Vec<&store::Item> = all.iter().filter(|i| i.state == ItemState::Joined.as_str()).collect();
-                briefs::resolve_brief(run, &ev.body, item, conflicted, &joined, &c.files, repo.test_command.as_deref())?
+                let evidence = resolve_evidence(&mirror, conflicted, c).await?;
+                briefs::resolve_brief(run, &ev.body, item, conflicted, &joined, &c.files, &evidence, repo.test_command.as_deref())?
             }
             None => briefs::builder_brief(run, &ev.body, item, deps, repo.test_command.as_deref())?,
         };
@@ -205,7 +213,12 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
         )
         .await?;
         if !store::start_item(&ctx.db, item.id, &claim, &task.id, &wt.to_string_lossy(), &base).await? {
+            // The item moved meanwhile (a cancel): the task and the clone
+            // made here go (review P7-03).
             let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
+            if !reuse && std::fs::symlink_metadata(&wt).is_ok() {
+                git::remove_clone(&wt)?;
+            }
             bail!("item {} of run #{} changed while its builder was created", item.seq, run.id);
         }
         ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
@@ -243,6 +256,16 @@ async fn check_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
     let res = match build_check(ctx, run, item, timeout).await {
         Ok(r) => r,
         Err(e) => {
+            // A credential in a value passed through env_pass: the item
+            // fails, naming the variable (review P7-07).
+            if let Some(r) = e.downcast_ref::<git::EnvRefused>() {
+                let why = r.to_string();
+                let set = vec![("error", Val::from(why.clone())), ("current_task_id", Val::Text(None))];
+                if !store::advance_item(&ctx.db, item.id, ItemState::Collected, ItemEvent::GaveUp, Who::Code, &why, set).await? {
+                    store::release_item_claim(&ctx.db, item.id, &claim).await?;
+                }
+                return Ok(());
+            }
             store::release_item_claim(&ctx.db, item.id, &claim).await?;
             return Err(e);
         }
@@ -398,7 +421,10 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
         let set = vec![("error", Val::from(clip(&why, 2_000))), ("current_task_id", Val::Text(None)), ("last_task_id", Val::from(id.clone()))];
         (why, set)
     };
-    let moved = match git::import_to(&mirror, &remote, &wt, &base, &target, &tag, &spec, &limits).await {
+    // A resolve item's tracked paths come from the recorded conflicted tree
+    // (review P7-01); its parent stays the integration commit.
+    let tracked = if item.kind == "resolve" { Some(resolved_by(ctx, run, item).await?.1.tree) } else { None };
+    let moved = match git::import_tracked(&mirror, &remote, &wt, &base, tracked.as_deref(), &target, &tag, &spec, &limits).await {
         Ok(Some(sha)) => {
             store::advance_item(
                 &ctx.db,
@@ -434,8 +460,12 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
 /// What a join conflict recorded (`items.conflict_json`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ConflictRecord {
-    /// The conflicted paths, as `merge-tree` listed them.
+    /// The conflicted paths, for display (lossy UTF-8).
     pub files: Vec<String>,
+    /// The same paths as bytes, hex-encoded (review P7-06): every check
+    /// reads these.
+    #[serde(default)]
+    pub paths_hex: Vec<String>,
     /// The integration commit the merge was computed on.
     pub integration_sha: String,
     /// The tree with conflict markers.
@@ -443,6 +473,23 @@ pub(super) struct ConflictRecord {
     /// The mirror commit that carries that tree, and its ref.
     pub commit: String,
     pub conflict_ref: String,
+}
+
+impl ConflictRecord {
+    /// The conflicted paths as bytes.
+    pub(super) fn paths(&self) -> Vec<Vec<u8>> {
+        if self.paths_hex.is_empty() {
+            return self.files.iter().map(|f| f.as_bytes().to_vec()).collect();
+        }
+        self.paths_hex
+            .iter()
+            .map(|h| (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect())
+            .collect()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The conflicted item a resolve item resolves (by its code-owned key
@@ -456,6 +503,33 @@ async fn resolved_by(ctx: &Ctx, run: &Run, resolve: &store::Item) -> Result<(sto
         .with_context(|| format!("item {seq} is not in conflict"))?;
     let rec: ConflictRecord = serde_json::from_str(conflicted.conflict_json.as_deref().context("the conflicted item has no conflict record")?)?;
     Ok((conflicted, rec))
+}
+
+/// The longest diff the resolve brief carries, in bytes (review P7-09).
+const RESOLVE_DIFF_MAX: usize = 40_000;
+
+/// The diffs and conflicted objects for a resolve brief, from the checked
+/// commits in the mirror. A diff over [`RESOLVE_DIFF_MAX`] refuses the brief
+/// (the run is blocked) rather than cutting required evidence.
+async fn resolve_evidence(mirror: &Path, conflicted: &store::Item, c: &ConflictRecord) -> Result<briefs::ResolveEvidence> {
+    let base = conflicted.base_sha.as_deref().context("the conflicted item has no base")?;
+    let head = conflicted.head_sha.as_deref().context("the conflicted item has no commit")?;
+    let diff = |from: String, to: String| async move {
+        git::diff_text(mirror, &from, &to, RESOLVE_DIFF_MAX).await?.ok_or_else(|| {
+            anyhow::Error::new(join::JoinRefused(format!("a diff for the resolve brief is larger than {RESOLVE_DIFF_MAX} bytes; it is not cut")))
+        })
+    };
+    let item_diff = diff(base.to_string(), head.to_string()).await?;
+    let joined_diff = diff(base.to_string(), c.integration_sha.clone()).await?;
+    let (b, h, i) = (join::ls_tree(mirror, base).await?, join::ls_tree(mirror, head).await?, join::ls_tree(mirror, &c.integration_sha).await?);
+    let obj = |t: &[join::TreeEntry], p: &[u8]| t.iter().find(|e| e.path == p).map(|e| format!("{} {}", e.mode, e.oid)).unwrap_or_else(|| "absent".into());
+    let sides = c
+        .paths()
+        .iter()
+        .map(|p| format!("{}: base {}; item {}; joined {}", join::show_path(p), obj(&b, p), obj(&h, p), obj(&i, p)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(briefs::ResolveEvidence { item_diff, joined_diff, sides })
 }
 
 fn join_identity(ctx: &Ctx) -> join::Identity {
@@ -526,7 +600,11 @@ async fn join_one(ctx: &Ctx, run: &Run, mirror: &Path, it: &store::Item, integ: 
     let resolves = match it.kind.as_str() {
         "resolve" => {
             let (conflicted, rec) = resolved_by(ctx, run, it).await?;
-            join::check_no_markers(mirror, head, &rec.files).await?;
+            // The lead resolved the conflicted paths and edited nothing else,
+            // and no conflict marker is left (reviews P7-01, P7-06).
+            let paths = rec.paths();
+            join::check_unconflicted_kept(mirror, &rec.tree, head, &paths).await?;
+            join::check_no_markers(mirror, integ, head, &paths).await?;
             Some(conflicted.id)
         }
         _ => None,
@@ -535,7 +613,11 @@ async fn join_one(ctx: &Ctx, run: &Run, mirror: &Path, it: &store::Item, integ: 
         join::Merge::Clean(tree) => {
             join::check_links(mirror, &tree, run_base).await?;
             let c = join::commit(mirror, &tree, integ, &join::join_message(run.id, it.seq), &join_identity(ctx)).await?;
+            // The intent first (review P7-02): `settle_ref` records only this
+            // exact commit after a crash.
+            store::put_join_intent(&ctx.db, run.id, it.id, integ, &c, &tree).await?;
             if !join::move_ref(mirror, &join::integration_ref(run.id), &c, integ).await? {
+                store::abandon_join_intent(&ctx.db, run.id, &c).await?;
                 return Ok(Joined::Lost);
             }
             // A crash here leaves the ref ahead of work.db: `settle_ref`
@@ -544,6 +626,7 @@ async fn join_one(ctx: &Ctx, run: &Run, mirror: &Path, it: &store::Item, integ: 
                 // The item or the run moved meanwhile: the ref goes back,
                 // only while it still points to this commit.
                 join::move_ref(mirror, &join::integration_ref(run.id), integ, &c).await?;
+                store::abandon_join_intent(&ctx.db, run.id, &c).await?;
                 return Ok(Joined::Lost);
             }
             tracing::info!(run = run.id, item = it.seq, commit = %c, "work: item joined");
@@ -556,7 +639,14 @@ async fn join_one(ctx: &Ctx, run: &Run, mirror: &Path, it: &store::Item, integ: 
             let commit = join::commit(mirror, &tree, integ, &join::conflict_message(run.id, it.seq), &join_identity(ctx)).await?;
             let cref = join::conflict_ref(run.id, &it.key);
             git::set_ref(mirror, &cref, &commit).await?;
-            let rec = ConflictRecord { files, integration_sha: integ.to_string(), tree, commit, conflict_ref: cref };
+            let rec = ConflictRecord {
+                files: files.iter().map(|f| join::show_path(f)).collect(),
+                paths_hex: files.iter().map(|f| hex(f)).collect(),
+                integration_sha: integ.to_string(),
+                tree,
+                commit,
+                conflict_ref: cref,
+            };
             if store::record_conflict(&ctx.db, run.id, it.id, &serde_json::to_string(&rec)?).await?.is_none() {
                 return Ok(Joined::Lost);
             }
@@ -567,124 +657,178 @@ async fn join_one(ctx: &Ctx, run: &Run, mirror: &Path, it: &store::Item, integ: 
 }
 
 /// The integration ref must point to the recorded integration commit. A
-/// crash between moving the ref and recording the join leaves the ref one
-/// join commit ahead: when that commit has the recorded commit as its only
-/// parent, the code-owned message of a built item of this run, and the tree
-/// the join computes again for that item, it is recorded now. Anything else
-/// blocks the run (`Some(reason)`).
-async fn settle_ref(ctx: &Ctx, run: &Run, mirror: &Path, iref: &str, run_base: &str) -> Result<Option<String>> {
+/// crash between moving the ref and recording the join leaves the ref at
+/// the commit of the run's join intent (review P7-02): only that exact
+/// commit, written to work.db before the ref moved, from the recorded
+/// integration commit, for a built item of this run, is recorded now.
+/// Matching contents are not proof of origin: any other commit under the
+/// ref blocks the run (`Some(reason)`). A stale intent whose ref never
+/// moved is abandoned.
+async fn settle_ref(ctx: &Ctx, run: &Run, mirror: &Path, iref: &str, _run_base: &str) -> Result<Option<String>> {
     let integ = store::integration(&ctx.db, run.id).await?.integration_sha.context("the run has no integration commit")?;
     let at = join::read_ref(mirror, iref).await?;
+    let intent = store::join_intent(&ctx.db, run.id).await?;
     if at.as_deref() == Some(integ.as_str()) {
+        if let Some(i) = intent {
+            store::abandon_join_intent(&ctx.db, run.id, &i.new_sha).await?;
+        }
         return Ok(None);
     }
-    let moved = || Ok(Some(format!("the integration ref {iref} does not point to the recorded integration commit")));
-    let Some(at) = at else { return moved() };
-    let (parents, message, tree) = join::commit_facts(mirror, &at).await?;
-    if parents != [integ.clone()] {
-        return moved();
+    let foreign = || {
+        Ok(Some(format!(
+            "join-ref-unrecorded: the integration ref {iref} points to a commit this run did not record as a join intent"
+        )))
+    };
+    let (Some(at), Some(i)) = (at, intent) else { return foreign() };
+    if i.new_sha != at || i.old_sha != integ {
+        return foreign();
     }
-    for it in store::items(&ctx.db, run.id).await?.iter().filter(|i| i.state == ItemState::Built.as_str()) {
-        if message.trim_end() != join::join_message(run.id, it.seq).trim_end() {
-            continue;
-        }
-        let (Some(head), Some(base)) = (it.head_sha.as_deref(), it.base_sha.as_deref()) else { continue };
-        join::check_item_commit(mirror, &item_commit_ref(run, it), head, base, &integ).await?;
-        if join::merge(mirror, base, &integ, head).await? != join::Merge::Clean(tree.clone()) {
-            continue;
-        }
-        join::check_links(mirror, &tree, run_base).await?;
-        let resolves = if it.kind == "resolve" { Some(resolved_by(ctx, run, it).await?.0.id) } else { None };
-        store::record_join(&ctx.db, run.id, it.id, &integ, &at, resolves).await?;
-        tracing::warn!(run = run.id, item = it.seq, "work: a join whose record was lost (a crash) was recorded");
+    let Some(it) = store::items(&ctx.db, run.id).await?.into_iter().find(|x| x.id == i.item_id && x.state == ItemState::Built.as_str()) else {
+        return foreign();
+    };
+    let resolves = if it.kind == "resolve" { Some(resolved_by(ctx, run, &it).await?.0.id) } else { None };
+    if store::record_join(&ctx.db, run.id, it.id, &integ, &at, resolves).await? {
+        tracing::warn!(run = run.id, item = it.seq, "work: a join whose record was lost (a crash) was recorded from its intent");
         return Ok(None);
     }
-    moved()
+    foreign()
 }
 
-/// Reconcile a finished run's items (review P5-04). Idempotent; the cancel
-/// runs it, and every tick runs it again for a run in a terminal state until
-/// each item is marked reconciled, so a crash after the run's transition or
-/// a builder bound concurrently with the cancel is still handled:
-/// - every builder task of the item still queued or running (found by its
-///   `work` and `item` links, whatever the item row records) is cancelled;
-/// - the item's clone is removed: the recorded path and the code-derived
-///   path (a clone made before its task was bound is not recorded);
-/// - the item's two mirror refs, by their exact code-derived names, each
-///   only while it points to the recorded commit;
-/// - in a cancelled run, an item that is not finished moves to cancelled.
+/// Passes that found something before a finished run's clean-up is shown
+/// as incomplete (review P7-03).
+pub(super) const CLEANUP_MAX_PASSES: i64 = 30;
+
+/// Reconcile a finished run (reviews P5-04, P7-03, P7-08). The cancel runs
+/// it, and every tick runs it again for a run in a terminal state until it
+/// is done. One pass:
+/// - every task of the run still queued or running (by its `work` link) is
+///   cancelled; a fresh preparation claim of an item counts as alive (its
+///   clone and task may still appear); a stale one is released and the task
+///   created under it cancelled;
+/// - in a cancelled run, an item that is not finished moves to cancelled
+///   (a preparation claim is kept, so the pass still sees it);
+/// - every clone of the run is removed (recorded and code-derived item
+///   paths, the build-check, test and review checkouts);
+/// - every ref of the run except the integration ref is deleted only while
+///   it points to the commit this run recorded for it; a ref with no
+///   recorded commit, or pointing elsewhere, is kept and reported once.
 ///
-/// An item is marked reconciled only when none of its tasks is still queued
-/// or running.
+/// The run is marked `done` only after a pass that found nothing alive and
+/// nothing left, and only once it has been terminal for longer than
+/// `CLAIM_STALE_SECS` (a preparation that started before the transition
+/// has bound, been released or become stale by then). After
+/// [`CLEANUP_MAX_PASSES`] passes that found something it is marked
+/// `incomplete` with a note, instead of stopping silently.
 pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
-    let cancelled = run.run_state() == Some(RS::Cancelled);
-    let mirror = match (clones_dir(ctx), remote_for(ctx, &run.repo)) {
-        (Ok(wd), Ok(remote)) if git::mirror_path(&wd, &run.repo).is_dir() => Some(git::open_mirror(&wd, &run.repo, &remote).await?),
-        _ => None,
-    };
-    // The run's own checkouts (tests, review; P9).
-    if let Ok(wd) = clones_dir(ctx) {
-        for dir in [tests_dir(&wd, run), review_dir(&wd, run)] {
-            if std::fs::symlink_metadata(&dir).is_ok() {
-                git::remove_clone(&dir)?;
-            }
-        }
+    if store::cleanup_state(&ctx.db, run.id).await?.0.is_some() {
+        return Ok(());
     }
-    for it in store::items_to_reconcile(&ctx.db, run.id).await? {
-        for t in &live_item_tasks(ctx, run, &it).await? {
-            let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, t, &Scope::Operator).await;
-        }
-        let derived = item_clone(ctx, run, &it).ok();
-        for p in it.clone_path.iter().map(PathBuf::from).chain(derived) {
-            if std::fs::symlink_metadata(&p).is_ok() {
-                git::remove_clone(&p)?;
+    let cancelled = run.run_state() == Some(RS::Cancelled);
+    let mut found: Vec<String> = Vec::new();
+    // Tasks of the run that are alive.
+    let live: Vec<String> = sqlx::query_scalar(
+        "SELECT t.id FROM tasks t JOIN task_links w ON w.task_id = t.id AND w.rel = 'work' AND w.target = ?1
+          WHERE t.status IN ('queued', 'running')",
+    )
+    .bind(run.tag())
+    .fetch_all(&ctx.tasks_db)
+    .await?;
+    for t in &live {
+        let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, t, &Scope::Operator).await;
+        found.push(format!("task {t}"));
+    }
+    let items = store::items(&ctx.db, run.id).await?;
+    for it in &items {
+        if let Some(claim) = it.current_task_id.as_deref().filter(|c| store::claim_age_secs(c).is_some()) {
+            if store::claim_age_secs(claim).unwrap_or(0) > store::CLAIM_STALE_SECS {
+                clear_stale_claim(ctx, it, claim).await?;
             }
-        }
-        if let Some(m) = &mirror {
-            git::delete_ref(m, &item_commit_ref(run, &it), it.head_sha.as_deref()).await?;
-            git::delete_ref(m, &item_base_ref(run, &it), it.base_sha.as_deref()).await?;
-            // A join conflict's commit, by the ref and commit it recorded (P7).
-            if let Some(rec) = it.conflict_json.as_deref().and_then(|j| serde_json::from_str::<ConflictRecord>(j).ok()) {
-                git::delete_ref(m, &rec.conflict_ref, Some(&rec.commit)).await?;
-            }
+            found.push(format!("a preparation of item {}", it.seq));
         }
         let finished = |s: ItemState| matches!(s, ItemState::Cancelled | ItemState::Failed);
         if cancelled {
             if let Some(from) = ItemState::parse(&it.state).filter(|s| !finished(*s)) {
-                store::advance_item(
-                    &ctx.db,
-                    it.id,
-                    from,
-                    ItemEvent::RunCancelled,
-                    Who::Operator,
-                    "the run was cancelled",
-                    vec![("current_task_id", Val::Text(None)), ("clone_path", Val::Text(None))],
-                )
-                .await?;
+                let mut set = vec![("clone_path", Val::Text(None))];
+                if it.current_task_id.as_deref().is_some_and(|c| store::claim_age_secs(c).is_none()) {
+                    set.push(("current_task_id", Val::Text(None)));
+                }
+                store::advance_item(&ctx.db, it.id, from, ItemEvent::RunCancelled, Who::Operator, "the run was cancelled", set).await?;
             }
         }
-        let moved_on = !cancelled || ItemState::parse(&store::item(&ctx.db, it.id).await?.state).is_some_and(finished);
-        if moved_on && live_item_tasks(ctx, run, &it).await?.is_empty() {
-            store::mark_item_cleaned(&ctx.db, it.id).await?;
+    }
+    // Clones and checkouts.
+    if let Ok(wd) = clones_dir(ctx) {
+        let mut dirs = vec![tests_dir(&wd, run), review_dir(&wd, run)];
+        for it in &items {
+            dirs.extend(it.clone_path.iter().map(PathBuf::from));
+            dirs.extend(item_clone(ctx, run, it).ok());
+            dirs.push(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}", run.id, it.seq)));
         }
+        dirs.sort();
+        dirs.dedup();
+        for d in dirs {
+            if std::fs::symlink_metadata(&d).is_ok() {
+                git::remove_clone(&d)?;
+                found.push(d.display().to_string());
+            }
+        }
+    }
+    // Refs, each with the commit this run recorded for it.
+    let wd = clones_dir(ctx).ok();
+    let mirror = match (wd.as_ref(), remote_for(ctx, &run.repo)) {
+        (Some(wd), Ok(remote)) if git::mirror_path(wd, &run.repo).is_dir() => Some(git::open_mirror(wd, &run.repo, &remote).await?),
+        _ => None,
+    };
+    if let Some(m) = &mirror {
+        let facts = store::gate_facts(&ctx.db, run.id).await?;
+        let mut owned: Vec<(String, Option<String>)> = vec![(tests_pin_ref(run), facts.tested_sha.clone()), (review_pin_ref(run), facts.review_sha.clone())];
+        for it in &items {
+            owned.push((item_commit_ref(run, it), it.head_sha.clone()));
+            owned.push((item_base_ref(run, it), it.base_sha.clone()));
+            owned.push((check_pin_ref(run, it), it.head_sha.clone()));
+            if let Some(rec) = it.conflict_json.as_deref().and_then(|j| serde_json::from_str::<ConflictRecord>(j).ok()) {
+                owned.push((rec.conflict_ref.clone(), Some(rec.commit.clone())));
+            }
+        }
+        // `for-each-ref` matches a pattern only up to a slash: list the
+        // Nucleus refs and keep this run's by their prefix.
+        let mut present = git::refs_under(m, "refs/nucleus/").await?;
+        present.retain(|r| r.starts_with(&format!("refs/nucleus/run-{}-", run.id)));
+        for r in &present {
+            let expected = owned.iter().find(|(n, _)| n == r).and_then(|(_, e)| e.clone());
+            match git::delete_ref(m, r, expected.as_deref()).await? {
+                git::RefOutcome::Deleted => found.push(r.clone()),
+                git::RefOutcome::Kept => {
+                    found.push(r.clone());
+                    let text = format!("ℹ️ The clean-up kept the ref {r}: this run recorded no commit for it, or it points elsewhere.");
+                    note_once(ctx, run.id, &text, &format!("cleanup-kept:{r}"), None).await?;
+                }
+                git::RefOutcome::Absent => {}
+            }
+        }
+    }
+    let (_, passes) = store::cleanup_state(&ctx.db, run.id).await?;
+    if found.is_empty() {
+        let quiet = store::terminal_since(&ctx.db, run.id)
+            .await?
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+            .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() > store::CLAIM_STALE_SECS);
+        if quiet {
+            store::cleanup_progress(&ctx.db, run.id, false, Some("done")).await?;
+        }
+        return Ok(());
+    }
+    if passes + 1 >= CLEANUP_MAX_PASSES {
+        store::cleanup_progress(&ctx.db, run.id, true, Some("incomplete")).await?;
+        let text = format!("⚠️ Clean-up incomplete for #{} after {CLEANUP_MAX_PASSES} passes; left: {}", run.id, clip(&found.join(", "), 1_000));
+        note_once(ctx, run.id, &text, "cleanup-incomplete", None).await?;
+        tracing::warn!(run = run.id, "work: the clean-up of a finished run is incomplete");
+    } else {
+        store::cleanup_progress(&ctx.db, run.id, true, None).await?;
     }
     Ok(())
 }
 
-/// The item's builder tasks still queued or running, by their `work` and
-/// `item` links.
-async fn live_item_tasks(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT t.id FROM tasks t
-           JOIN task_links w ON w.task_id = t.id AND w.rel = 'work' AND w.target = ?1
-           JOIN task_links i ON i.task_id = t.id AND i.rel = 'item' AND i.target = ?2
-          WHERE t.status IN ('queued', 'running')",
-    )
-    .bind(run.tag())
-    .bind(item.seq.to_string())
-    .fetch_all(&ctx.tasks_db)
-    .await?)
-}
 
 /// Retry of a run blocked in building: its failed items start again with
 /// their attempts reset (the item table's `run_retried`, operator).
@@ -790,6 +934,10 @@ async fn run_tests(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<boo
         Ok(r) => r,
         Err(e) => {
             store::release_claim(&ctx.db, run.id, &claim).await?;
+            if let Some(r) = e.downcast_ref::<git::EnvRefused>() {
+                run_states::block(ctx, run, RS::Testing, RE::TestsFailedNoRound, &r.to_string()).await?;
+                return Ok(false);
+            }
             return Err(e);
         }
     };
