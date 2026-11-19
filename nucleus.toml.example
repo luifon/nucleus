@@ -416,6 +416,14 @@ max_runtime_hours = 12
 # # allow_merge = false                      # true allows result mode merge for this repository
 # # default_branch = "main"                 # default: the remote's HEAD
 # # pr_issue_keyword = "Closes"             # or "Refs" to link without closing
+# # The build and test commands run with a reduced environment: PATH, HOME,
+# # USER, LOGNAME, SHELL, TMPDIR, LANG, LC_ALL, LC_CTYPE, TZ. List here the
+# # NAMES of other variables the commands need (toolchain, TLS, proxy); each
+# # value comes from the Nucleus process environment when the command starts.
+# # Never values. Refused at load: names starting with NUCLEUS_, WHATSAPP_,
+# # DISCORD_, CLAUDE_, ANTHROPIC_, GH_ or GITHUB_, and credential names
+# # (TOKEN, SECRET, PASSWORD, KEY, AUTH, ...).
+# # env_pass = ["CARGO_HOME", "RUSTUP_HOME", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY"]
 #
 # [work.github]
 # gh_bin = "/opt/homebrew/bin/gh"   # launchd has no shell PATH (Rule 5)

@@ -149,6 +149,7 @@ async fn fixture() -> Fixture {
         install_paths: vec![],
         allow_merge: false,
         pr_issue_keyword: "Closes".into(),
+        env_pass: vec![],
     });
     let gh = Arc::new(FakeGh::default());
     let interp = Arc::new(FakeInterpreter::default());

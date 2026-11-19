@@ -1984,3 +1984,61 @@ text stays visible.
   item refs are removed, on every tick until done; item refs of finished
   runs are no longer kept.
 - Migration 19 adds `items.cleaned_at`.
+
+## Package P6, fix round
+
+Review of 0cd67d80: 0 high, 2 medium, 1 low. Each finding was confirmed
+against the code, and each new test was run once against the unfixed code
+and failed there.
+
+- **P6-01 (the reduced environment).** The reduced environment and its
+  default list stay. A repository may add `[[work.repos]] env_pass`: a list
+  of variable names also passed to its build and test commands, each value
+  taken from the Nucleus process's environment when the command starts.
+  Names only, never values. `config::env_pass_refusal` refuses a name that is
+  not a variable name, that starts with `NUCLEUS_`, `WHATSAPP_`, `DISCORD_`,
+  `CLAUDE_`, `ANTHROPIC_`, `GH_` or `GITHUB_`, or that the credential rule of
+  the secret filter matches (`secret_filter::is_credential_key`, the rule
+  used for `.env` keys: TOKEN, SECRET, PASSWORD, KEY, AUTH, …). The settings
+  load (`WorkConfig::validate`) refuses such a name; `run_command` checks
+  each name again and never passes a refused one. Documented in
+  `nucleus.toml.example`. Tests:
+  `config::work_run_settings_tests::env_pass_refuses_reserved_and_credential_names`,
+  and the environment test in `git::tests` (a listed name arrives with its
+  value, `HOME` arrives, an unlisted name and a listed credential name do
+  not).
+- **P6-02 (a blank build command).** `WorkRepo::build_check_command` trims
+  each setting and treats a blank one as absent before the fallback, so a
+  blank `build_command` selects `test_command`. Tests:
+  `a_blank_build_command_falls_back_to_the_test_command` (absent, empty and
+  whitespace build settings; both blank gives none) and
+  `a_blank_build_command_runs_the_test_command_as_the_check` (the fallback
+  command runs in the clone and the item is built with `passed`).
+- **P6-03 (tests).** `a_credential_in_build_output_is_redacted_before_storage_and_the_next_brief`
+  (a `.env` credential value and a credential-shaped token are absent from
+  the stored output and from the next builder brief; other output stays);
+  the environment sentinels above; the two-tick test counts imports at the
+  import boundary (`git::IMPORTS`, test-only) and requires exactly one. The
+  production tick still holds the per-run lock; the claims protect callers
+  that step a run directly.
+
+### OPEN for P9: build files in the next import
+
+A file that a failed build check leaves in the item's clone, and that no
+ignore rule matches, is part of the item's next import when the builder's
+next turn ends (the clone is reused). It is bounded only by the import
+limits: `[work] import_max_files` (20 000), `import_max_file_bytes`
+(10 MiB), `import_max_total_bytes` (200 MiB) and `import_max_entries`
+(1 000 000). P9 runs the tests in a checkout Nucleus makes; it must also
+decide how such files are kept out of an item's commit, because an imported
+file is part of the commit P9 tests.
+
+### Behaviour changes for a live instance
+
+- A repository whose build or test command needs a variable outside the
+  default list (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
+  `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`) must list its name in `env_pass`
+  (for example `CARGO_HOME`, `SSL_CERT_FILE`, `HTTPS_PROXY`). This also
+  applies to the issue pipeline's test run.
+- A settings file with a refused `env_pass` name is refused at load.
+- A blank `build_command` now means the test command is the build check.

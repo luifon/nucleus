@@ -1555,7 +1555,12 @@ impl WorkRepo {
     /// The command of the per-item build check: `build_command`, else
     /// `test_command`, else none.
     pub fn build_check_command(&self) -> Option<&str> {
-        self.build_command.as_deref().or(self.test_command.as_deref()).map(str::trim).filter(|c| !c.is_empty())
+        // Each setting is trimmed and a blank one counts as absent before
+        // the fallback (review P6-02).
+        fn present(c: &Option<String>) -> Option<&str> {
+            c.as_deref().map(str::trim).filter(|c| !c.is_empty())
+        }
+        present(&self.build_command).or_else(|| present(&self.test_command))
     }
 
     /// Whether a plan with more than one item can be accepted: only when a
@@ -1599,6 +1604,33 @@ pub struct WorkRepo {
     /// (`Closes` closes the issue when the PR is merged; `Refs` only links).
     #[serde(default = "default_work_issue_keyword")]
     pub pr_issue_keyword: String,
+    /// Names of environment variables also passed to this repository's
+    /// build and test commands, besides the default list
+    /// (`work::git::COMMAND_ENV`). Names only: each value comes from the
+    /// Nucleus process's own environment when the command starts. A name
+    /// that [`env_pass_refusal`] refuses (Nucleus, bot, Claude, GitHub
+    /// prefixes and every name the credential rule matches) is refused at
+    /// load (ADR-049 P6 review P6-01).
+    #[serde(default)]
+    pub env_pass: Vec<String>,
+}
+
+/// Why `name` may not be listed in `[[work.repos]] env_pass`; `None` when
+/// it may.
+pub fn env_pass_refusal(name: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &["NUCLEUS_", "WHATSAPP_", "DISCORD_", "CLAUDE_", "ANTHROPIC_", "GH_", "GITHUB_"];
+    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+    if !valid {
+        return Some(format!("{name:?} is not an environment variable name"));
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(p) = PREFIXES.iter().find(|p| upper.starts_with(*p)) {
+        return Some(format!("{name} starts with {p}, which belongs to Nucleus, its bots or a credential"));
+    }
+    if crate::secret_filter::is_credential_key(name) {
+        return Some(format!("{name} names a credential"));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2094,6 +2126,18 @@ impl Default for WorkGithubConfig {
 }
 
 impl WorkConfig {
+    /// Settings that are refused at load.
+    pub fn validate(&self) -> Result<()> {
+        for r in &self.repos {
+            for name in &r.env_pass {
+                if let Some(why) = env_pass_refusal(name) {
+                    bail!("[[work.repos]] {}: env_pass: {why}", r.repo);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The configured repo `owner/name`, compared case-insensitively.
     pub fn repo(&self, name: &str) -> Option<&WorkRepo> {
         self.repos.iter().find(|r| r.repo.eq_ignore_ascii_case(name.trim()))
@@ -2875,6 +2919,7 @@ impl Settings {
         gmail.personal_email = std::env::var("NUCLEUS_PERSONAL_EMAIL").unwrap_or_default();
 
         toml.needs_you.validate().context("loading nucleus.toml")?;
+        toml.work.validate().context("loading nucleus.toml")?;
 
         let mut backup = toml.backup;
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
@@ -3777,4 +3822,56 @@ mod work_run_settings_tests {
         assert_eq!((b.build_check_command(), b.allow_merge, b.allows_multi_item_plans()), (Some("make test"), false, true));
         assert_eq!((c.build_check_command(), c.allows_multi_item_plans()), (None, false));
     }
+    /// Review P6-01: `env_pass` holds names only, and a name of Nucleus, its
+    /// bots, GitHub or a credential is refused at load.
+    #[test]
+    fn env_pass_refuses_reserved_and_credential_names() {
+        for ok in ["CARGO_HOME", "SSL_CERT_FILE", "HTTPS_PROXY", "https_proxy", "GOPATH"] {
+            assert_eq!(env_pass_refusal(ok), None, "{ok}");
+        }
+        for bad in [
+            "NUCLEUS_WORKSPACE_ROOT", "WHATSAPP_ALLOWED_DM_JIDS", "DISCORD_HOME_CHANNEL_ID", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL",
+            "GH_HOST", "GITHUB_ACTIONS", "NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "API_KEY", "SSH_AUTH_SOCK_KEY", "1ABC", "A-B", "",
+        ] {
+            assert!(env_pass_refusal(bad).is_some(), "{bad}");
+        }
+        let mut w = WorkConfig::default();
+        w.repos.push(WorkRepo {
+            repo: "acme/widget".into(),
+            default_branch: None,
+            test_command: None,
+            build_command: None,
+            install_paths: vec![],
+            allow_merge: false,
+            pr_issue_keyword: "Closes".into(),
+            env_pass: vec!["CARGO_HOME".into()],
+        });
+        w.validate().unwrap();
+        w.repos[0].env_pass.push("NPM_TOKEN".into());
+        let e = w.validate().unwrap_err().to_string();
+        assert!(e.contains("acme/widget") && e.contains("NPM_TOKEN"), "{e}");
+    }
+
+    /// Review P6-02: a blank build command is absent, so the test command is
+    /// the build check.
+    #[test]
+    fn a_blank_build_command_falls_back_to_the_test_command() {
+        let repo = |b: Option<&str>, t: Option<&str>| WorkRepo {
+            repo: "acme/widget".into(),
+            default_branch: None,
+            test_command: t.map(str::to_string),
+            build_command: b.map(str::to_string),
+            install_paths: vec![],
+            allow_merge: false,
+            pr_issue_keyword: "Closes".into(),
+            env_pass: vec![],
+        };
+        for b in [None, Some(""), Some("   "), Some("\t\n")] {
+            assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");
+        }
+        assert_eq!(repo(Some(" make build "), Some("make test")).build_check_command(), Some("make build"));
+        assert_eq!(repo(Some(" "), Some(" ")).build_check_command(), None);
+        assert!(!repo(Some(" "), None).allows_multi_item_plans());
+    }
+
 }

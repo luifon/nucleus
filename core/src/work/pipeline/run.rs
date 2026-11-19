@@ -273,7 +273,7 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
     }
     let repo = repo_cfg(ctx, run)?;
     let wt = PathBuf::from(item.clone_path.as_deref().context("a collected item has no clone")?);
-    git::run_command(&wt, repo.build_check_command(), timeout).await
+    git::run_command(&wt, repo.build_check_command(), timeout, &repo.env_pass).await
 }
 
 /// Follow a building item's task: done → the import collects its commit

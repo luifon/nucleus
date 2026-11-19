@@ -934,6 +934,7 @@ mod tests {
             install_paths: vec![],
             allow_merge: false,
             pr_issue_keyword: "Closes".into(),
+            env_pass: vec![],
         });
         let st = Arc::new(st);
         let app = router(st.clone());

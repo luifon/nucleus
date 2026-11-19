@@ -740,6 +740,12 @@ pub async fn import(
     import_to(mirror, remote, wt, base_sha, &item_ref(item), &item.to_string(), spec, limits).await
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Imports started on this thread (tests count them).
+    pub(crate) static IMPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`import`] into the mirror ref `target_ref` (one item of a run, ADR-049
 /// P5); `tag` names the scratch folder. The same walk, limits, single
 /// commit with one parent and code-owned identity.
@@ -758,6 +764,8 @@ pub async fn import_to(
         bail!("{target_ref:?} is not a Nucleus ref");
     }
     reset_mirror(mirror, remote).await?;
+    #[cfg(test)]
+    IMPORTS.with(|c| c.set(c.get() + 1));
     let root = super::snapshot::open_root(wt)?;
     let drivers = mirror_git(mirror, &[], &["config", "--get-regexp", r"^(filter|diff|merge)\.[^.]+\."], &[]).await?;
     if !drivers.stdout.trim().is_empty() {
@@ -1705,12 +1713,13 @@ pub const COMMAND_OUTPUT_CHARS: usize = 4_000;
 /// Run a repository's configured command in a clone (`sh -c`): its tests,
 /// or its build check (ADR-049 P6). The command comes from the operator's
 /// configuration (`[[work.repos]]`), never from an agent, a plan or an
-/// issue. It runs with a minimal environment ([`COMMAND_ENV`]), in its own
+/// issue. It runs with a minimal environment ([`COMMAND_ENV`] and the
+/// repository's `env_pass` names, values from this process), in its own
 /// process group, with a time limit; stdout and stderr are drained at once
 /// into a buffer that keeps the last [`TEST_OUTPUT_TAIL_BYTES`], and the
 /// result keeps the last [`COMMAND_OUTPUT_CHARS`] characters; on timeout
 /// the whole group is killed and the shell reaped. No command: `not_run`.
-pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration) -> Result<CommandRun> {
+pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, env_pass: &[String]) -> Result<CommandRun> {
     use tokio::io::AsyncReadExt;
     let Some(command) = command.filter(|c| !c.trim().is_empty()) else {
         return Ok(CommandRun { status: "not_run", output: String::new() });
@@ -1725,8 +1734,11 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration) ->
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    // The repository's `env_pass` names (review P6-01), checked again here:
+    // a name the settings check refuses is never passed.
+    let extra: Vec<&str> = env_pass.iter().map(String::as_str).filter(|n| crate::config::env_pass_refusal(n).is_none()).collect();
     for (k, v) in std::env::vars_os() {
-        if COMMAND_ENV.iter().any(|keep| k == *keep) {
+        if COMMAND_ENV.iter().chain(extra.iter()).any(|keep| k == *keep) {
             cmd.env(k, v);
         }
     }
@@ -2358,22 +2370,22 @@ mod tests {
     #[tokio::test]
     async fn tests_run_with_a_status_and_a_limit() {
         let d = tempfile::tempdir().unwrap();
-        let r = run_command(d.path(), Some("echo ok"), Duration::from_secs(10)).await.unwrap();
+        let r = run_command(d.path(), Some("echo ok"), Duration::from_secs(10), &[]).await.unwrap();
         assert_eq!((r.status, r.output.trim()), ("passed", "ok"));
-        let r = run_command(d.path(), Some("echo bad >&2; exit 3"), Duration::from_secs(10)).await.unwrap();
+        let r = run_command(d.path(), Some("echo bad >&2; exit 3"), Duration::from_secs(10), &[]).await.unwrap();
         assert_eq!((r.status, r.output.trim()), ("failed", "bad"));
-        let r = run_command(d.path(), Some("sleep 5"), Duration::from_millis(200)).await.unwrap();
+        let r = run_command(d.path(), Some("sleep 5"), Duration::from_millis(200), &[]).await.unwrap();
         assert_eq!(r.status, "timeout");
         // Endless output: stopped at the timeout, the tail kept, memory
         // bounded by the tail buffer.
         let started = std::time::Instant::now();
-        let r = run_command(d.path(), Some("while :; do echo endless-line; done"), Duration::from_millis(800)).await.unwrap();
+        let r = run_command(d.path(), Some("while :; do echo endless-line; done"), Duration::from_millis(800), &[]).await.unwrap();
         assert_eq!(r.status, "timeout");
         assert!(r.output.contains("endless-line") && r.output.len() < 5_000, "{}", r.output.len());
         assert!(started.elapsed() < Duration::from_secs(10));
         // The whole process group is killed, not only the shell.
         let pidfile = d.path().join("pid");
-        let r = run_command(d.path(), Some(&format!("sleep 30 & echo $! > {}; wait", pidfile.display())), Duration::from_millis(500))
+        let r = run_command(d.path(), Some(&format!("sleep 30 & echo $! > {}; wait", pidfile.display())), Duration::from_millis(500), &[])
             .await
             .unwrap();
         assert_eq!(r.status, "timeout");
@@ -2386,7 +2398,7 @@ mod tests {
         t.push(b"0123456789");
         t.push(b"ab");
         assert_eq!(t.buf.iter().copied().collect::<Vec<_>>(), b"456789ab");
-        assert_eq!(run_command(d.path(), None, Duration::from_secs(1)).await.unwrap().status, "not_run");
+        assert_eq!(run_command(d.path(), None, Duration::from_secs(1), &[]).await.unwrap().status, "not_run");
         // (P5-01) every protocol git names is denied by name for a local
         // command, besides the general setting.
         for proto in ["file", "http", "https", "ssh", "git", "ext"] {
@@ -2395,10 +2407,22 @@ mod tests {
         assert!(LOCAL_ONLY.contains(&"protocol.allow=never"));
         // A minimal environment (ADR-049 P6): only the listed variables, plus
         // what the shell sets itself.
-        let r = run_command(d.path(), Some("env"), Duration::from_secs(10)).await.unwrap();
+        // Sentinels (review P6-03): a default-list variable and an
+        // `env_pass` name arrive with their values; an unlisted name and a
+        // listed name the settings refuse do not.
+        std::env::set_var("P6_KEPT_SENTINEL", "kept-value-1");
+        std::env::set_var("P6_FORBIDDEN_SENTINEL", "forbidden-value-2");
+        std::env::set_var("P6_SERVICE_PASSWORD", "refused-value-3");
+        let passed = ["P6_KEPT_SENTINEL".to_string(), "P6_SERVICE_PASSWORD".to_string()];
+        let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &passed).await.unwrap();
+        assert!(r.output.lines().any(|l| l == "P6_KEPT_SENTINEL=kept-value-1"), "{}", r.output);
+        assert!(r.output.lines().any(|l| l == format!("HOME={}", std::env::var("HOME").unwrap())), "{}", r.output);
+        assert!(!r.output.contains("forbidden-value-2") && !r.output.contains("refused-value-3"), "{}", r.output);
+        let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &[]).await.unwrap();
         for line in r.output.lines().filter(|l| l.contains('=')) {
             let key = line.split('=').next().unwrap();
             assert!(COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&key), "{key} reached the command");
+            assert!(key != "P6_KEPT_SENTINEL", "an unlisted name reached the command");
         }
     }
 

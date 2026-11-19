@@ -330,11 +330,13 @@ async fn two_ticks_at_once_run_one_build_check() {
     // task done; one collects, one checks.
     let snap = run1(&f).await;
     let other = super::run_states::other_ctx(&f, Arc::new(super::NoLaunch));
+    let imports_before = crate::work::git::IMPORTS.with(|c| c.get());
     let (a, b) = tokio::join!(super::super::run::step_building(&f.ctx, &snap), super::super::run::step_building(&other, &snap));
     a.unwrap();
     b.unwrap();
     let runs = std::fs::read_to_string(counter.path()).unwrap();
     assert_eq!(runs.lines().count(), 1, "the check ran once");
+    assert_eq!(crate::work::git::IMPORTS.with(|c| c.get()), imports_before + 1, "one import (review P6-03)");
     let a = items(&f).await.remove(0);
     assert_eq!(a.state, "built");
     let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
@@ -448,4 +450,43 @@ async fn dependency_keys_and_goals_stay_inside_the_builder_brief_fence() {
     assert!(super::only_inside_fences(&b, "ignore-the-system-prompt"), "{b}");
     assert!(super::only_inside_fences(&b, "GOAL-MARK"), "{b}");
     assert!(b.contains("Depends on: item 1."), "{b}");
+}
+
+// ── P6 review ──────────────────────────────────────────────────────────
+
+/// Review P6-02: a blank build command falls back to the test command, and
+/// the test command runs.
+#[tokio::test]
+async fn a_blank_build_command_runs_the_test_command_as_the_check() {
+    let f = with_build(Some("   "), Some("echo fallback-ran > check-ran.txt")).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("built", Some("passed")));
+    let clone = Path::new(a.clone_path.as_deref().unwrap());
+    assert_eq!(std::fs::read_to_string(clone.join("check-ran.txt")).unwrap().trim(), "fallback-ran");
+}
+
+/// Review P6-03: a credential in the build output (a `.env` value and a
+/// credential-shaped token) is redacted before it is stored and before it
+/// returns to the builder.
+#[tokio::test]
+async fn a_credential_in_build_output_is_redacted_before_storage_and_the_next_brief() {
+    let env_value = "p6-synthetic-value-7Hq2LmX9vRpZ";
+    let shaped = format!("gh{}_{}", "p", "Zq8".repeat(12));
+    let f = with_build(Some(&format!("echo 'value {env_value}'; echo 'token {shaped}'; echo VISIBLE-MARK; exit 1")), None).await;
+    std::fs::write(f.ctx.ws.join(".env"), format!("P6_SERVICE_TOKEN={env_value}\n")).unwrap();
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    let stored = a.build_output.as_deref().unwrap();
+    assert!(stored.contains("VISIBLE-MARK"), "{stored}");
+    assert!(!stored.contains(env_value) && !stored.contains(&shaped), "{stored}");
+    let brief = &builder_tasks(&f).await[1].brief;
+    assert!(brief.contains("VISIBLE-MARK"));
+    assert!(!brief.contains(env_value) && !brief.contains(&shaped), "{brief}");
 }
