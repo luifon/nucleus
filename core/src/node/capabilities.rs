@@ -49,6 +49,13 @@ pub struct Capabilities {
     /// command for the item's repository.
     #[serde(default)]
     pub work_builds: std::collections::BTreeMap<String, String>,
+    /// The runners this node starts with a pinned binary and a recorded
+    /// choice (ADR-049 C3): `claude-code`, and `codex` when its
+    /// `[agents] codex_bin` has the operator's recorded hash. Set by the
+    /// daemon; empty in a report of an older build, whose worker starts only
+    /// Claude Code with the default model.
+    #[serde(default)]
+    pub runners: Vec<String>,
 }
 
 impl Capabilities {
@@ -190,6 +197,7 @@ pub fn detect(cfg: &NodesConfig, active: u32) -> Capabilities {
         vault: false,
         test_instance: cfg.test_instance,
         work_builds: Default::default(),
+        runners: Default::default(),
     }
 }
 

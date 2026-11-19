@@ -67,6 +67,15 @@ impl RunnerId {
 
     /// Whether this runner has `op`. The table is documented in
     /// docs/ADR-049-implementation-notes.md, "Package: runner".
+    /// Whether a task session can run in this runner (ADR-049 C3): with a
+    /// window, followed through its transcript, or without one: one prompt
+    /// and one answer, which needs start, submit, turn end, read result and
+    /// stop. The operations table itself is unchanged.
+    pub fn runs_task_sessions(self) -> bool {
+        self.supports(Operation::Window)
+            || [Operation::Start, Operation::Submit, Operation::TurnEnd, Operation::ReadResult, Operation::Stop].into_iter().all(|op| self.supports(op))
+    }
+
     pub fn supports(self, op: Operation) -> bool {
         match self {
             Self::ClaudeCode => true,

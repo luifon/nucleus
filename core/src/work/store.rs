@@ -1552,6 +1552,19 @@ pub async fn skipped_choices(pool: &SqlitePool, run_id: i64, item_id: Option<i64
     Ok(rows.into_iter().map(|(p, m)| (p.unwrap_or_default(), m)).collect())
 }
 
+/// The runners recorded for run `run_id`'s builders (ADR-049 C3, the
+/// reviewer rule): every builder choice whose session was not refused
+/// before it started (`outcome` `unavailable` or `on_node`).
+pub async fn builder_runners(pool: &SqlitePool, run_id: i64) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT runner FROM level_choices WHERE run_id = ?1 AND role = 'builder'
+            AND (outcome IS NULL OR outcome NOT IN ('unavailable', 'on_node')) ORDER BY runner",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Record how the chosen session of task `task_id` ended (`None` while it
 /// runs) and the model that answered (first write wins).
 pub async fn settle_choice(pool: &SqlitePool, task_id: &str, outcome: Option<&str>, answered_model: Option<&str>) -> Result<()> {

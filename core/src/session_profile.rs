@@ -250,6 +250,13 @@ impl SessionProfile {
         self
     }
 
+    /// The program binary with the hash it must have right before it
+    /// starts (ADR-049 C3: the pinned Codex binary of a windowless task).
+    pub fn program(mut self, program: crate::runner::Program) -> Self {
+        self.spawn.program = Some(program);
+        self
+    }
+
     pub fn spawn_options(&self) -> &SpawnOptions {
         &self.spawn
     }

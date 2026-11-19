@@ -16,7 +16,7 @@
 //! [`PROVIDER_LINK`] and the level); the task worker starts exactly the
 //! recorded runner and model ([`recorded`]) and refuses one it cannot run.
 
-use crate::runner::{Operation, RunnerId};
+use crate::runner::RunnerId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -238,7 +238,7 @@ fn is_date(s: &str) -> bool {
 /// The runner a provider names, when it can run task sessions.
 fn task_runner(p: &Provider) -> Result<RunnerId, TableError> {
     let r = RunnerId::parse(&p.runner).ok_or_else(|| TableError::RunnerUnknown { provider: p.name.clone(), runner: p.runner.clone() })?;
-    if !r.supports(Operation::Window) {
+    if !r.runs_task_sessions() {
         return Err(TableError::RunnerNoTasks { provider: p.name.clone(), runner: p.runner.clone() });
     }
     Ok(r)
@@ -419,6 +419,54 @@ pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String,
     }
 }
 
+/// The reviewer's choice (ADR-049 §3.3, C3): "the reviewer is not the
+/// vendor that built". Among the `hard` entries (all of main vendors), the
+/// first whose runner differs from every runner in `builders` (the run's
+/// builders' recorded runners) is used; while such an entry exists but its
+/// provider is at its session limit, the review waits for it. With no such
+/// entry left (none in the table, or every one skipped) the review is by the
+/// same vendor, and the stored fact says it is not independent
+/// (`store::gate_facts().independent_high` stays `None`), as before.
+pub fn choose_reviewer(table: &ModelsConfig, facts: &Facts, skip: &[(String, String)], builders: &[String]) -> Chosen {
+    let Some(entry) = table.levels.iter().find(|l| l.level == "hard") else {
+        return choose(table, "hard", facts, skip);
+    };
+    let other = |u: &Use| {
+        table
+            .providers
+            .iter()
+            .find(|p| p.name == u.provider)
+            .is_some_and(|p| !builders.iter().any(|b| *b == p.runner))
+    };
+    if entry.entries.iter().any(other) {
+        let mut only = table.clone();
+        for l in only.levels.iter_mut().filter(|l| l.level == "hard") {
+            l.entries.retain(other);
+        }
+        match choose(&only, "hard", facts, skip) {
+            Chosen::Use(mut c) => {
+                // The position in the level's own list.
+                c.position = entry
+                    .entries
+                    .iter()
+                    .position(|u| Some(u.provider.as_str()) == c.provider.as_deref() && u.model == c.model)
+                    .unwrap_or(c.position);
+                c.why = format!("{}; the reviewer is not the vendor that built ({})", c.why, builders.join(", "));
+                return Chosen::Use(c);
+            }
+            Chosen::Wait => return Chosen::Wait,
+            Chosen::UsedUp => {}
+        }
+    }
+    match choose(table, "hard", facts, skip) {
+        Chosen::Use(mut c) => {
+            c.why = format!("{}; no other vendor than the builders' is available: the review is not independent", c.why);
+            Chosen::Use(c)
+        }
+        other => other,
+    }
+}
+
 /// Whether every entry `level` can choose is of a main-vendor provider
 /// (review C2-07: a plan approved by code). The built-in default (no
 /// level table) is the operator's own Claude Code account and counts as
@@ -467,7 +515,7 @@ pub fn recorded(links: &[(String, String)]) -> Result<Option<(RunnerId, Option<S
         return Ok(get(crate::work::levels::LEVEL_LINK).map(|_| (RunnerId::ClaudeCode, None)));
     };
     let id = RunnerId::parse(runner).ok_or_else(|| RecordedError::RunnerUnknown(runner.to_string()))?;
-    if !id.supports(Operation::Window) {
+    if !id.runs_task_sessions() {
         return Err(RecordedError::RunnerNoTasks(runner.to_string()));
     }
     let model = get(MODEL_LINK).filter(|m| *m != DEFAULT_MODEL && !m.trim().is_empty()).map(str::to_string);

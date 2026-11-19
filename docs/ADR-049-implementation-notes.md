@@ -5554,3 +5554,183 @@ with a time limit:
   failed the same way), so it is not from this package.
 - The mutations named above, each run once with its fix removed: every one
   fails its test.
+
+## Package C3: runners without a window
+
+Codex runs builder and reviewer tasks, locally and on nodes, with ruling
+D3.1: a Codex builder runs in Codex's own `workspace-write` sandbox, the
+binary's hash checked before every start. **This confinement is the
+vendor's**, not ADR-041's session sandbox. The gates do not change: build
+and test commands are run by Nucleus in its own sandbox whatever the builder
+was, and a run is judged for a merge by the same stored facts.
+
+### How a windowless task is driven
+
+- `tasks::drive_session` reads the recorded choice; a runner without a
+  window (`RunnerId::runs_task_sessions` holds, `Operation::Window` does
+  not) goes to `drive_windowless`.
+- The program is the pinned Codex binary (`runner::codex::pinned`):
+  `[agents] codex_bin` at its canonical path with the hash the operator
+  recorded (`nucleus agents trust reviewer`, the record the second reviewer
+  uses). `Program::checked_path` compares the hash again immediately before
+  every start. No recorded hash: nothing starts.
+- The brief (`worker_message`, the same text a Claude Code builder gets, with
+  issue text inside the data fence; the fence's wording does not depend on
+  the runner) goes in as the run's one prompt on the program's **standard
+  input**. The program is started from an argument vector, without a shell;
+  the brief is never on a command line.
+- One `ask` with `max_wait` = what is left of the task's runtime limit. The
+  answer is the result, cut at `WINDOWLESS_RESULT_MAX_CHARS` (60 000) with a
+  code-owned note, stored as text; the dashboard shows task results as
+  text. There is no transcript to follow; the supervisor's heartbeat goes on
+  every second while the run works.
+- A limit or login message of the program is recognised by code from closed
+  lists (`runner::codex::LIMIT_TEXTS`, `LOGIN_TEXTS`) in its output when it
+  fails, or in an answer of at most 300 characters, and becomes
+  `task-runner-limit:` or `task-runner-login:`, never a result. Both count
+  as an attempt of the item (the plan's test). A timeout is
+  `task-runner-time-limit:`; another failure `task-runner-failed:`.
+
+### Cancel and the runtime limit
+
+The program starts as a process-group leader with a random marker in
+`NUCLEUS_WORK_COMMAND` (the P11 rule); the record (marker, group, leader
+start time) is written to `memory/logs/tasks/<task>.command`. Cancel (the
+task's status leaves `running`) and the runtime limit stop the run, then
+`sandbox::command::end_marked` signals the recorded group (only when the
+number is still that group's) and every process of this user whose start
+environment carries the marker; nothing else is signalled. A run that ends
+normally ends its group too. The sweep ends the group from the record when
+the worker died. The runner now waits for the program's own exit, not for
+every process holding its output pipes, and keeps at most 256 KiB of each
+output stream.
+
+### The Codex process: environment and files
+
+The environment is cleared; the run gets the reduced command environment of
+the P6 rule (`git::COMMAND_ENV`: `PATH`, `HOME`, `USER`, `LOGNAME`,
+`SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`), `CODEX_HOME` when
+set, the session variables of every runner (`NUCLEUS_SESSION`,
+`NUCLEUS_AGENT`, the caller's `env`, account variables) and the marker. This
+applies to every Codex start, the second reviewer's included.
+
+Files the program reads to find its login (written from documentation): the
+login is in `auth.json` under `CODEX_HOME`, default `~/.codex` (found
+through `HOME`), or in the OS credential store. Quoted from the vendor's
+authentication page: "Codex caches login details locally in a plaintext file
+at ~/.codex/auth.json or in your OS-specific credential store", and "file
+stores credentials in auth.json under CODEX_HOME (defaults to ~/.codex)".
+Its configuration is `config.toml` in the same folder.
+
+Whether code a builder runs inside Codex's sandbox can read the login file
+(written from documentation): it can. The vendor's sandboxing page says of
+`workspace-write`: "The agent can read files, edit within the workspace, and
+run routine local commands inside that boundary"; reads are not limited to
+the workspace, so `~/.codex/auth.json` is readable by the code the builder
+runs, when the login is stored in a file. Keeping the login in the OS
+credential store (`cli_auth_credentials_store = "keyring"`) avoids the
+plaintext file. This is the cost ruling D3.1 names.
+
+### Usage
+
+Task runs (a recorded choice) start without `--ephemeral`, so Codex writes
+its session log and `usage::codex` counts it; the second reviewer's runs
+stay ephemeral. Nucleus does not know a Codex run's thread id, so
+`usage::attribution::apply` labels Codex sessions whose working folder is a
+Codex task's working folder (an item's own clone) with the task's agent
+(`label_source = task-workdir`).
+
+### Nodes
+
+- The start request (`node::SpawnWorker`) carries the recorded `runner` and
+  `model`. A node of an older build ignores them; so the control plane
+  places a non-default choice only on a node whose report
+  (`Capabilities::runners`) names the choice's runner
+  (`remote::node_starts`). A node reports `claude-code`, and `codex` when its
+  own `[agents] codex_bin` has the operator's recorded hash. The C2 fix
+  round's rule (every non-default choice on the control plane) is replaced
+  by this.
+- A node has no model table. It checks (`node::server::check_choice`): the
+  runner is one it starts with a pinned binary (Claude Code as its workers
+  always start; Codex only with the recorded hash); the model id is passed as
+  the primary gave it, at most 100 characters of `A-Z a-z 0-9 . _ - [ ]`,
+  starting with a letter or digit. A refusal is `task-choice-on-node:`
+  (CONFLICT), which the pipeline does not count as an attempt; nothing
+  starts.
+- A windowless run on a node: the start answers an empty window; `submit`
+  starts the run in the daemon's background with the brief on standard
+  input; the control plane reads `GET /v1/sessions/{id}/result` (`running`,
+  `done` with the bounded result, `failed` with the named reason) every
+  second; cancel and the runtime limit close the session, which aborts the
+  run and ends its group on the node. The node writes the group record under
+  its own `memory/logs/tasks/`, and ending a recorded session of an earlier
+  daemon ends that group. Residual: a daemon killed hard leaves the group
+  running until the daemon's next start ends recorded sessions.
+
+### The reviewer rule
+
+`models::choose_reviewer`, called by `choose_session` for the reviewer
+role: among the `hard` entries, the first whose runner differs from every
+runner of the run's builders, from their recorded choices
+(`store::builder_runners`: `level_choices` rows of builders not refused
+before they started). While such an entry exists but its provider is at its
+session limit, the review waits for it. With none left (none in the table, or
+every one's model could not start) the review is by the same vendor, the
+choice's reason says it is not independent, and the stored fact
+(`gate_facts().independent_high`) stays `None`, as before. The independent
+review of a merge is unchanged.
+
+### Tests
+
+Fake `codex` on a pinned test path (no real Codex run):
+`tasks::tests::a_windowless_task_runs_to_done_with_the_brief_on_standard_input`,
+`program_messages_are_named_reasons_and_results_are_bounded`,
+`cancel_and_the_runtime_limit_end_the_whole_process_group` (the program and
+the child it started are gone), `a_node_is_never_asked_to_start_a_recorded_model`;
+`models::tests::the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it`;
+`node::server::tests::a_node_validates_the_runner_and_bounds_the_model_id`;
+`node::client::tests::a_recorded_choice_and_a_windowless_run_through_the_daemon`;
+`work::pipeline::tests::run::a_codex_builder_and_a_codex_reviewer_follow_the_table`;
+`work::pipeline::tests::remote::a_recorded_choice_goes_only_to_a_node_that_reports_its_runner`.
+Tests changed on purpose: Codex is now a task runner (`models` and `tasks`
+tests that expected `task-runner-no-tasks` / `models-runner-no-tasks`), and a
+pinned Claude Code model may go to a node that reports Claude Code (the C2
+fix round's placement test).
+
+### Where the plan was wrong or silent
+
+- "Codex runs are counted by `usage/codex.rs` already": the runner used
+  `--ephemeral`, which keeps no session log; see Usage.
+- The node's existing `ask` route holds the session lock for the whole run
+  (at most one hour) and `close` waits for that lock, so a cancel could not
+  reach the run; the windowless node run uses `submit` + `result` instead.
+- `codex exec` with a child holding its output pipes made the run wait for
+  the child; the runner now waits for the program itself.
+
+### Open fact O9: operator steps on the test instance
+
+1. Install Codex and log in with the operator's account; prefer
+   `cli_auth_credentials_store = "keyring"` in `~/.codex/config.toml`.
+2. `nucleus agents trust reviewer` from the operator's terminal, to record
+   the hash of `[agents] codex_bin`.
+3. In the test instance's `nucleus.toml`, a `[[models.provider]]` with
+   `runner = "codex"`, its `no_training` record and `main_vendor = true`,
+   and `simple = [{ provider = "<it>", model = "<an allowed id>" }]`.
+4. `nucleus work start acme/widget "<a small change>"` on a scratch remote;
+   approve the one-item simple plan.
+5. Check: the builder task's runner is `codex`; the item is collected and
+   built; `ps` shows no Codex process after the task ends; repeat with
+   `nucleus work cancel` during the build and check the pid is gone.
+6. Record the run time and any limit message text; a limit text not in
+   `LIMIT_TEXTS` goes into that list.
+
+### Changes for a live instance
+
+- A table may name a `codex` provider for any level (lead and hard only as
+  a main vendor). Codex runs need `[agents] codex_bin` recorded on every
+  machine that runs them, nodes included.
+- Every Codex start, the second reviewer's included, now gets the reduced
+  environment above instead of the whole environment of the starting
+  process.
+- Nodes must run this build to receive a non-default choice; an older node
+  keeps getting only default choices.

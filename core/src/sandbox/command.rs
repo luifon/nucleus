@@ -958,6 +958,33 @@ pub fn end_group(pgid: i32, leader_start: Option<u64>) -> bool {
     }
 }
 
+/// End one record's process group ([`end_group`]) and every process of
+/// this user whose start environment carries its marker (the P11 rule for
+/// one command; ADR-049 C3 uses it for a runner without a window). Returns
+/// the number of groups and processes signalled.
+pub fn end_marked(r: &CommandRecord) -> usize {
+    let mut n = usize::from(end_group(r.pgid, r.leader_start));
+    let want = format!("{}={}", crate::work::git::COMMAND_MARKER, r.token);
+    for pid in own_processes() {
+        if pid == std::process::id() as i32 {
+            continue;
+        }
+        if process_env(pid).is_some_and(|env| env.iter().any(|e| *e == want)) {
+            // SAFETY: the process carries a marker this code set.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Read a command record from `path` (a file [`CommandRecord::write`]
+/// wrote).
+pub fn read_record(path: &Path) -> Option<CommandRecord> {
+    std::fs::read_to_string(path).ok().as_deref().and_then(CommandRecord::parse)
+}
+
 /// End the leftovers of run `run`'s repository commands under `repo_dir`
 /// (review P11-01): for each command record (`run-<run>-*.command`) its
 /// process group ([`end_group`]) and every process of this user whose

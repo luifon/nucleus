@@ -2337,3 +2337,85 @@ async fn c1_fix_a_task_stopped_by_an_install_starts_its_step_again() {
     .await
     .expect("time limit");
 }
+
+// ── runners without a window (ADR-049 C3) ─────────────────────────────────
+
+/// A table with Claude Code and Codex, both main vendors: `simple` on
+/// Codex, `hard` on Claude Code then Codex.
+fn write_two_vendor_table(f: &Fixture) {
+    std::fs::write(
+        f.ctx.ws.join("nucleus.toml"),
+        r#"[models]
+[[models.provider]]
+name = "cc"
+runner = "claude-code"
+main_vendor = true
+allow_default = true
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }
+
+[[models.provider]]
+name = "cx"
+runner = "codex"
+main_vendor = true
+allow_default = true
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }
+
+[[models.level]]
+level = "lead"
+use = [{ provider = "cc" }]
+
+[[models.level]]
+level = "hard"
+use = [{ provider = "cc" }, { provider = "cx" }]
+
+[[models.level]]
+level = "simple"
+use = [{ provider = "cx" }]
+"#,
+    )
+    .unwrap();
+}
+
+/// ADR-049 C3 acceptance in the pipeline: a simple item's builder is a
+/// Codex task; a limit message of the program fails the task with
+/// `task-runner-limit`, which counts as the item's attempt; a run built by
+/// Claude Code gets a Codex reviewer.
+#[tokio::test]
+async fn a_codex_builder_and_a_codex_reviewer_follow_the_table() {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let f = fixture().await;
+        write_two_vendor_table(&f);
+        approved(&f, &plan(&[("a", "simple", &[])])).await;
+        tick(&f).await;
+        let it = items(&f).await.remove(0);
+        let task = it.current_task_id.clone().unwrap();
+        assert!(choice_links(&f, &task).await.contains(&("runner".to_string(), "codex".to_string())));
+        tasks::finish_for_tests(&f.ctx.tasks_db, &task, TaskStatus::Failed, None, Some(crate::runner::codex::ProgramStop::Limit.reason())).await.unwrap();
+        tick(&f).await;
+        let it = items(&f).await.remove(0);
+        assert_eq!(it.attempts, 1, "a limit message is an attempt (the plan's test)");
+        assert!(it.error.as_deref().unwrap().contains("task-runner-limit:"));
+
+        // A run built by Claude Code: the reviewer is Codex.
+        let f = fixture().await;
+        write_two_vendor_table(&f);
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        tick(&f).await;
+        let it = items(&f).await.remove(0);
+        assert!(choice_links(&f, it.current_task_id.as_deref().unwrap()).await.contains(&("runner".to_string(), "claude-code".to_string())));
+        build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+        for _ in 0..4 {
+            tick(&f).await;
+            if run1(&f).await.run_state() == Some(RS::Reviewing) {
+                break;
+            }
+        }
+        assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+        let reviewer = run1(&f).await.current_task_id.unwrap();
+        assert!(choice_links(&f, &reviewer).await.contains(&("runner".to_string(), "codex".to_string())));
+        let why: String = sqlx::query_scalar("SELECT why FROM level_choices WHERE role = 'reviewer'").fetch_one(&f.ctx.db).await.unwrap();
+        assert!(why.contains("not the vendor that built"), "{why}");
+    })
+    .await
+    .unwrap();
+}

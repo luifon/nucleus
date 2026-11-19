@@ -60,6 +60,26 @@ pub struct SpawnWorker {
     /// when its own differs (review L5).
     #[serde(default)]
     pub posture: String,
+    /// The task's recorded runner (ADR-049 C3, `crate::models::RUNNER_LINK`);
+    /// `None`: Claude Code. The node starts exactly it or refuses with
+    /// `task-choice-on-node:`; a node of an older build ignores the field, so
+    /// the control plane sends a non-default choice only to a node that
+    /// reports the runner in [`capabilities::Capabilities::runners`].
+    #[serde(default)]
+    pub runner: Option<String>,
+    /// The task's recorded model; `None`: the program's default.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// The state of a windowless run on a node (`GET
+/// /v1/sessions/{id}/result`, ADR-049 C3): `running`, `done` (the bounded
+/// result in `text`) or `failed` (the named reason in `text`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResult {
+    pub state: String,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

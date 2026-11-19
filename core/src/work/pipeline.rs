@@ -2659,7 +2659,15 @@ pub(super) async fn choose_session(
     .await?;
     let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect() };
     let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
-    match crate::models::choose(&table, level, &facts, &skip) {
+    // The reviewer is not the vendor that built, when the table allows it
+    // (ADR-049 §3.3, C3): decided from the builders' recorded choices.
+    let chosen = if role == store::ChoiceRole::Reviewer {
+        let builders = store::builder_runners(&ctx.db, run_id).await?;
+        crate::models::choose_reviewer(&table, &facts, &skip, &builders)
+    } else {
+        crate::models::choose(&table, level, &facts, &skip)
+    };
+    match chosen {
         crate::models::Chosen::Use(c) => {
             store::clear_choice_wait(&ctx.db, run_id, item_id, role).await?;
             Ok(Some(c))

@@ -1196,6 +1196,8 @@ pub async fn sweep(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) 
                 let _ = std::fs::remove_file(workspace_root.join(STOPPED_BY_INSTALL_DIR).join(&t.id));
             }
             kill_task_windows(&cfg.tmux_session, &t).await;
+            // A windowless run's group, when its worker died (ADR-049 C3).
+            end_run_group(workspace_root, &t.id);
             let t = get(pool, &t.id, &Scope::Operator).await?;
             deliver(workspace_root, pool, cfg, &t).await;
             marked.push(t);
@@ -1741,22 +1743,6 @@ async fn choice_links(pool: &SqlitePool, task_id: &str) -> Result<Vec<(String, S
     .await?)
 }
 
-/// Why a node cannot start task `task_id` as recorded (ADR-049 C2): a
-/// recorded runner other than Claude Code, or a model other than the
-/// program's default; `None` when it can.
-async fn node_cannot_start(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
-    let links = choice_links(pool, task_id).await?;
-    Ok(match crate::models::recorded(&links)? {
-        None | Some((crate::runner::RunnerId::ClaudeCode, None)) => None,
-        Some((runner, model)) => Some(format!(
-            "{}: the task records the runner {} and the model {}, which a node cannot start in this build \
-             (a node starts Claude Code with the program's default model); it is not started on another runner or model",
-            crate::models::CHOICE_ON_NODE,
-            runner.as_str(),
-            model.as_deref().unwrap_or(crate::models::DEFAULT_MODEL)
-        )),
-    })
-}
 
 /// What a session start records in the task's row (review C2-08, M3): the
 /// runner, the model (`default` for the program's default), and whether
@@ -1822,6 +1808,12 @@ async fn drive_session(
     let mut profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
     profile = with_recorded_choice(pool, &task.id, profile).await?;
     let brief = worker_message(task);
+    // A runner without a window (ADR-049 C3): one ask, no transcript.
+    if !profile.spawn_options().runner.supports(crate::runner::Operation::Window) {
+        let runner = profile.spawn_options().runner;
+        let profile = profile.program(windowless_program(settings, workspace_root, runner).await?);
+        return drive_windowless(workspace_root, pool, task, sup, profile, &brief).await;
+    }
 
     // The runner this session starts with, recorded with the session
     // (review P9-06).
@@ -1883,6 +1875,151 @@ async fn drive_session(
     let result = follow(workspace_root, pool, task, sup, &mut session, offset, requested).await;
     let _ = session.close().await;
     result
+}
+
+/// Most characters of a windowless run's result stored as the task's result
+/// (ADR-049 C3); a longer answer is cut at the end with a code-owned note.
+pub const WINDOWLESS_RESULT_MAX_CHARS: usize = 60_000;
+
+/// The record of a windowless run's process group (`<task>.command` under
+/// `memory/logs/tasks/`): the sweep ends the group from it when the worker
+/// died (ADR-049 C3, the P11 rule).
+pub fn run_group_record(workspace_root: &Path, task_id: &str) -> PathBuf {
+    crate::sandbox::command::CommandRecord::path(&workspace_root.join("memory/logs/tasks").join(task_id))
+}
+
+/// End the process group of task `task_id`'s windowless run from its
+/// record, and remove the record (ADR-049 C3).
+pub fn end_run_group(workspace_root: &Path, task_id: &str) -> usize {
+    let path = run_group_record(workspace_root, task_id);
+    let n = crate::sandbox::command::read_record(&path).map(|r| crate::sandbox::command::end_marked(&r)).unwrap_or(0);
+    let _ = std::fs::remove_file(&path);
+    n
+}
+
+/// The pinned program a windowless runner starts (ADR-049 C3, ruling
+/// D3.1): Codex from `[agents] codex_bin` with the operator's recorded
+/// hash.
+pub async fn windowless_program(settings: &Settings, workspace_root: &Path, runner: crate::runner::RunnerId) -> Result<crate::runner::Program> {
+    match runner {
+        crate::runner::RunnerId::Codex => {
+            let learner = crate::skill_learner::open(workspace_root).await?;
+            let p = crate::runner::codex::pinned(&learner, &settings.agents.codex_bin).await;
+            learner.close().await;
+            p
+        }
+        crate::runner::RunnerId::ClaudeCode => bail!("Claude Code has a window"),
+    }
+}
+
+/// How a windowless run's answer or error becomes the task's outcome
+/// (ADR-049 C3): a limit or login message of the program, from the closed
+/// lists of [`crate::runner::codex::ProgramStop`], is a named reason and
+/// never a result; a result is bounded and stored as text.
+pub(crate) fn windowless_result(answer: Result<String>) -> std::result::Result<String, String> {
+    match windowless_outcome(answer) {
+        Outcome::Done { text, .. } => Ok(text),
+        Outcome::Failed(why) => Err(why),
+        Outcome::Superseded => Err("task-runner-failed: superseded".into()),
+    }
+}
+
+fn windowless_outcome(answer: Result<String>) -> Outcome {
+    use crate::runner::codex::{CodexRunError, ProgramStop, PROGRAM_MESSAGE_MAX_CHARS};
+    match answer {
+        Ok(text) => {
+            if text.trim().chars().count() <= PROGRAM_MESSAGE_MAX_CHARS {
+                if let Some(stop) = ProgramStop::of(&text) {
+                    return Outcome::Failed(stop.reason().to_string());
+                }
+            }
+            let n = text.chars().count();
+            let text = if n > WINDOWLESS_RESULT_MAX_CHARS {
+                let cut: String = text.chars().take(WINDOWLESS_RESULT_MAX_CHARS).collect();
+                format!("{cut}\n\n[Nucleus: the result was cut at {WINDOWLESS_RESULT_MAX_CHARS} of {n} characters]")
+            } else {
+                text
+            };
+            Outcome::Done { text, tool_failures: Vec::new() }
+        }
+        Err(e) => {
+            let program = e.chain().find_map(|c| c.downcast_ref::<CodexRunError>()).cloned();
+            match program {
+                Some(CodexRunError::Exited { output, .. }) | Some(CodexRunError::NoAnswer { output }) if ProgramStop::of(&output).is_some() => {
+                    Outcome::Failed(ProgramStop::of(&output).map(ProgramStop::reason).unwrap_or_default().to_string())
+                }
+                Some(CodexRunError::TimedOut { secs }) => {
+                    Outcome::Failed(format!("task-runner-time-limit: the run did not end within the task's runtime limit ({secs} s)"))
+                }
+                Some(other) => Outcome::Failed(format!("task-runner-failed: {other}")),
+                None => Outcome::Failed(failure_text(&e)),
+            }
+        }
+    }
+}
+
+/// A task whose recorded runner has no window (ADR-049 C3): the session
+/// starts with the pinned program; the brief goes in as the run's one
+/// prompt (on the program's standard input, never on a command line);
+/// the answer, bounded, is the result. Cancel and the runtime limit stop
+/// the run and end its whole process group (and every process with its
+/// marker); a run ended by the limit records `task-runner-time-limit`.
+/// The heartbeat goes on from the supervisor while the run works.
+async fn drive_windowless(
+    workspace_root: &Path,
+    pool: &SqlitePool,
+    task: &Task,
+    sup: &mut Supervisor,
+    profile: SessionProfile,
+    brief: &str,
+) -> Result<Outcome> {
+    let (runner_name, model, _) = start_record(&profile);
+    let (mut session, _) = profile.spawn().await?;
+    let record = run_group_record(workspace_root, &task.id);
+    if let Some(g) = session.run_group() {
+        if let Some(dir) = record.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let stem = record.with_extension("");
+        g.write(&stem)?;
+    }
+    let recorded = sqlx::query("UPDATE tasks SET session_id = ?2, runner = ?3, model = ?4 WHERE id = ?1")
+        .bind(&task.id)
+        .bind(session.session_id())
+        .bind(runner_name)
+        .bind(&model)
+        .execute(pool)
+        .await;
+    if let Err(e) = recorded {
+        let _ = session.close().await;
+        end_run_group(workspace_root, &task.id);
+        return Err(e.into());
+    }
+    add_event(pool, &task.id, "windowless_run", &format!("{runner_name} run started; the brief went in on its standard input")).await?;
+    let max_wait = sup.limit.saturating_sub(sup.started.elapsed()).max(Duration::from_secs(1));
+    let opts = crate::claude_session::AskOptions { max_wait, quiescent_window: Duration::from_secs(0), await_turn_complete: true };
+    let outcome = {
+        let ask = session.ask(brief, opts);
+        tokio::pin!(ask);
+        loop {
+            tokio::select! {
+                r = &mut ask => break windowless_outcome(r),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if let Some(o) = sup.check(pool).await? {
+                        // Cancel or the runtime limit: the run stops below.
+                        break match o {
+                            Outcome::Failed(why) => Outcome::Failed(format!("task-runner-time-limit: {why}")),
+                            other => other,
+                        };
+                    }
+                }
+            }
+        }
+    };
+    // The run's process and its whole group end, whatever ended it.
+    let _ = session.close().await;
+    end_run_group(workspace_root, &task.id);
+    Ok(outcome)
 }
 
 /// A failed task's error text: a failed session start's named reason in
@@ -2186,13 +2323,15 @@ async fn drive_remote(
         tokio::fs::create_dir_all(dir).await?;
     }
     let brief = worker_message(task);
-    // A node starts its worker in Claude Code with the program's default
-    // model: its request carries no runner and no model (ADR-049 C2 leaves
-    // `node/` unchanged). A task that records another choice is refused
-    // here, never started on another runner or model.
-    if let Some(why) = node_cannot_start(pool, &task.id).await? {
-        bail!("{why}");
-    }
+    // The recorded choice goes to the node (ADR-049 C3): it starts exactly
+    // it or refuses with `task-choice-on-node:`. Placement sends a
+    // non-default choice only to a node that reports its runner.
+    let links = choice_links(pool, &task.id).await?;
+    let (runner, model) = match crate::models::recorded(&links)? {
+        Some((r, m)) => (Some(r), m),
+        None => (None, None),
+    };
+    let windowless = runner.is_some_and(|r| !r.supports(crate::runner::Operation::Window));
     // A task with a working directory reaches a node only when that folder
     // is on the node (`remote_workdir`); the node checks it against its
     // `[nodes] workdir_roots`.
@@ -2201,6 +2340,8 @@ async fn drive_remote(
         profile: task.profile.clone(),
         workdir: task.workdir.clone(),
         posture,
+        runner: runner.map(|r| r.as_str().to_string()),
+        model: model.clone(),
     };
     let setup = async {
         let s = client.spawn_worker(&req).await?;
@@ -2239,11 +2380,62 @@ async fn drive_remote(
         }
     };
     add_event(pool, &task.id, "progress", &format!("worker session {sid} started on node {node}")).await?;
-    let result = follow_remote(workspace_root, approvals, pool, task, sup, client, &sid, offset, &copy).await;
+    if let Some(r) = runner {
+        let _ = sqlx::query("UPDATE tasks SET runner = ?2, model = ?3 WHERE id = ?1")
+            .bind(&task.id)
+            .bind(r.as_str())
+            .bind(model.as_deref().unwrap_or(crate::models::DEFAULT_MODEL))
+            .execute(pool)
+            .await;
+    }
+    let result = if windowless {
+        follow_remote_windowless(pool, sup, client, &sid).await
+    } else {
+        follow_remote(workspace_root, approvals, pool, task, sup, client, &sid, offset, &copy).await
+    };
     if let Err(e) = client.close(&sid).await {
         tracing::warn!(node = %node, session = %sid, err = %format!("{e:#}"), "tasks: closing the remote session failed");
     }
     result
+}
+
+/// Follow a windowless run on a node (ADR-049 C3): its state every
+/// [`REMOTE_POLL`] until it is done or failed; cancel and the runtime limit
+/// close the session, which ends the run's process group on the node. A
+/// node that does not answer for [`REMOTE_UNREACHABLE_LIMIT`] fails the task.
+async fn follow_remote_windowless(
+    pool: &SqlitePool,
+    sup: &mut Supervisor,
+    client: &crate::node::client::NodeClient,
+    sid: &str,
+) -> Result<Outcome> {
+    let mut failing_since: Option<Instant> = None;
+    loop {
+        match client.run_result(sid).await {
+            Ok(r) => {
+                failing_since = None;
+                match r.state.as_str() {
+                    "done" => return Ok(Outcome::Done { text: r.text.unwrap_or_default(), tool_failures: Vec::new() }),
+                    "failed" => return Ok(Outcome::Failed(r.text.unwrap_or_else(|| "task-runner-failed: the node gave no reason".into()))),
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                let since = *failing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > REMOTE_UNREACHABLE_LIMIT {
+                    return Ok(Outcome::Failed(format!("the node stopped answering for the run: {e:#}")));
+                }
+            }
+        }
+        if let Some(o) = sup.check(pool).await? {
+            return Ok(match o {
+                Outcome::Failed(why) => Outcome::Failed(format!("task-runner-time-limit: {why}")),
+                other => other,
+            });
+        }
+
+        tokio::time::sleep(REMOTE_POLL).await;
+    }
 }
 
 /// The control plane's approval settings, for a remote task's requests.
@@ -3463,12 +3655,9 @@ mod tests {
         assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
         let Err(e) = start(unknown.id.clone()).await else { panic!("an unknown runner is refused") };
         assert!(format!("{e:#}").starts_with("task-runner-unknown:"), "{e:#}");
-        let Err(e) = start(no_tasks.id.clone()).await else { panic!("a runner without task sessions is refused") };
-        assert!(format!("{e:#}").starts_with("task-runner-no-tasks:"), "{e:#}");
-        // A node starts only Claude Code with the default model.
-        assert!(node_cannot_start(&pool, &chosen.id).await.unwrap().unwrap().starts_with("task-choice-on-node:"));
-        assert_eq!(node_cannot_start(&pool, &default.id).await.unwrap(), None);
-        assert_eq!(node_cannot_start(&pool, &without.id).await.unwrap(), None);
+        // A runner without a window runs task sessions (ADR-049 C3).
+        let s = start(no_tasks.id.clone()).await.unwrap();
+        assert_eq!((s.runner, s.model.as_deref(), s.recorded_choice), (crate::runner::RunnerId::Codex, Some("m"), true));
         assert_eq!(
             answered_model("{\"type\":\"user\"}\n{\"type\":\"assistant\",\"message\":{\"model\":\"m-1\",\"content\":[]}}\n").as_deref(),
             Some("m-1")
@@ -3506,6 +3695,167 @@ mod tests {
         }
         assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"), "written once");
         assert!(matches!(note_answered(&pool, &t.id, &line("m-other"), None).await.unwrap(), Some(None)), "no recorded choice: no check");
+    }
+
+    // ── runners without a window (ADR-049 C3) ──
+
+    /// A fake Codex on a pinned test path: records its pid, its arguments,
+    /// its environment and its standard input; starts a child in its group
+    /// (`sleep 60 &`, its pid recorded); sleeps `sleep_s`; writes `answer`
+    /// to the `-o` file; prints `stderr` and exits `code`.
+    fn fake_codex(dir: &Path, answer: &str, stderr: &str, code: i32, sleep_s: u32) -> crate::runner::Program {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir.display();
+        let path = dir.join("codex");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho $$ > \"{d}/pid\"\nprintf '%s\\n' \"$@\" > \"{d}/args\"\nenv > \"{d}/env\"\ncat > \"{d}/stdin\"\n\
+                 sleep 60 &\necho $! > \"{d}/child\"\nout=''\nprev=''\nfor a in \"$@\"; do [ \"$prev\" = '-o' ] && out=\"$a\"; prev=\"$a\"; done\n\
+                 sleep {sleep_s}\nprintf '%s' '{answer}' > \"$out\"\nprintf '%s' '{stderr}' >&2\nexit {code}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sha256 = crate::agents::trust::hash_file(&path).ok();
+        crate::runner::Program { path, sha256 }
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn read_pid(dir: &Path, name: &str) -> i32 {
+        for _ in 0..100 {
+            if let Some(p) = std::fs::read_to_string(dir.join(name)).ok().and_then(|t| t.trim().parse().ok()) {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no {name} file");
+    }
+
+    /// A claimed code task of the dispatcher with a recorded Codex choice,
+    /// and the profile its worker starts (the fake program pinned).
+    async fn windowless_task(pool: &SqlitePool, dir: &Path, program: crate::runner::Program) -> (Task, SessionProfile) {
+        let mut nt = new_task("build");
+        nt.origin = "pipeline".into();
+        nt.requested_by = "pipeline".into();
+        nt.profile = WorkerProfile::Code;
+        let choice = vec![("runner".to_string(), "codex".to_string()), ("model".to_string(), "m-x".to_string())];
+        let t = create_dispatched(pool, nt, &choice).await.unwrap();
+        assert!(matches!(claim(pool, &t.id, std::process::id(), 5).await.unwrap(), Claim::Claimed));
+        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+        let ctx = crate::session_profile::ProfileContext { workspace_root: dir, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
+        let p = with_recorded_choice(pool, &t.id, SessionProfile::one_shot_utility(&ctx).sandbox_profile(crate::sandbox::WriteProfile::Code))
+            .await
+            .unwrap()
+            .program(program);
+        (get(pool, &t.id, &Scope::Operator).await.unwrap(), p)
+    }
+
+    /// ADR-049 C3: a windowless task runs its brief as the program's one
+    /// prompt on standard input (not on the command line), in Codex's
+    /// workspace-write sandbox with the recorded model, with only the
+    /// reduced environment and the run's marker; its answer is the result.
+    #[tokio::test]
+    async fn a_windowless_task_runs_to_done_with_the_brief_on_standard_input() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (d, pool) = temp_pool().await;
+            let dir = tempfile::tempdir().unwrap();
+            let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), "built it", "", 0, 0)).await;
+            std::env::set_var("NUCLEUS_C3_NOT_PASSED", "x");
+            let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
+            let brief = "Build item 1.\n<<<DATA-x>>> issue text $(touch pwned) <<<END-x>>>";
+            let o = drive_windowless(d.path(), &pool, &t, &mut sup, p, brief).await.unwrap();
+            let Outcome::Done { text, .. } = o else { panic!("{o:?}") };
+            assert_eq!(text, "built it");
+            assert_eq!(std::fs::read_to_string(dir.path().join("stdin")).unwrap(), brief);
+            let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+            assert!(!args.contains("Build item") && args.contains("workspace-write") && args.contains("m-x"), "{args}");
+            assert!(!dir.path().join("pwned").exists());
+            let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
+            assert!(!env.contains("NUCLEUS_C3_NOT_PASSED") && env.contains(crate::work::git::COMMAND_MARKER), "{env}");
+            let row: (Option<String>, Option<String>) =
+                sqlx::query_as("SELECT runner, model FROM tasks WHERE id = ?1").bind(&t.id).fetch_one(&pool).await.unwrap();
+            assert_eq!((row.0.as_deref(), row.1.as_deref()), (Some("codex"), Some("m-x")));
+            assert!(!run_group_record(d.path(), &t.id).exists(), "the group record goes with the run");
+        })
+        .await
+        .unwrap();
+    }
+
+    /// ADR-049 C3: a limit or login message of the program is a named
+    /// reason, never a result; a long answer is cut with a note.
+    #[tokio::test]
+    async fn program_messages_are_named_reasons_and_results_are_bounded() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for (answer, stderr, code, want) in [
+                ("", "ERROR: You have hit your usage limit. Try again later.", 1, "task-runner-limit:"),
+                ("", "Error: not logged in. Run codex login.", 1, "task-runner-login:"),
+                ("Rate limit reached; please try again later.", "", 0, "task-runner-limit:"),
+            ] {
+                let (d, pool) = temp_pool().await;
+                let dir = tempfile::tempdir().unwrap();
+                let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), answer, stderr, code, 0)).await;
+                let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
+                match drive_windowless(d.path(), &pool, &t, &mut sup, p, "b").await.unwrap() {
+                    Outcome::Failed(why) => assert!(why.starts_with(want), "{why}"),
+                    o => panic!("{o:?}"),
+                }
+            }
+            let long = "x".repeat(WINDOWLESS_RESULT_MAX_CHARS + 10);
+            let Outcome::Done { text, .. } = windowless_outcome(Ok(long)) else { panic!() };
+            assert!(text.contains("the result was cut at") && text.chars().count() < WINDOWLESS_RESULT_MAX_CHARS + 200);
+            // A report that mentions a limit is a result.
+            let report = format!("Done. {} The API has a rate limit, handled with retries.", "Details. ".repeat(50));
+            assert!(matches!(windowless_outcome(Ok(report)), Outcome::Done { .. }));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// ADR-049 C3: cancel and the runtime limit end the run's whole process
+    /// group (the program and the child it started); the limit is a named
+    /// reason.
+    #[tokio::test]
+    async fn cancel_and_the_runtime_limit_end_the_whole_process_group() {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            for cancel in [true, false] {
+                let (d, pool) = temp_pool().await;
+                let dir = tempfile::tempdir().unwrap();
+                let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), "late", "", 0, 30)).await;
+                let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
+                if !cancel {
+                    sup.limit = Duration::from_secs(2);
+                }
+                let (pool2, id, dpath) = (pool.clone(), t.id.clone(), dir.path().to_path_buf());
+                let canceller = tokio::spawn(async move {
+                    read_pid(&dpath, "child").await;
+                    if cancel {
+                        sqlx::query("UPDATE tasks SET status = 'cancelled' WHERE id = ?1").bind(&id).execute(&pool2).await.unwrap();
+                    }
+                });
+                let o = drive_windowless(d.path(), &pool, &t, &mut sup, p, "b").await.unwrap();
+                canceller.await.unwrap();
+                match (&o, cancel) {
+                    (Outcome::Superseded, true) => {}
+                    (Outcome::Failed(why), false) => assert!(why.starts_with("task-runner-time-limit:"), "{why}"),
+                    _ => panic!("{o:?}"),
+                }
+                let (pid, child) = (read_pid(dir.path(), "pid").await, read_pid(dir.path(), "child").await);
+                for _ in 0..50 {
+                    if !pid_alive(pid) && !pid_alive(child) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(!pid_alive(pid) && !pid_alive(child), "cancel {cancel}: the program and its child are gone");
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// Review C2-03: the choice links are the dispatcher's. `create` (the
@@ -3682,8 +4032,9 @@ mod tests {
         assert!(!set_queued_remote(&pool, &t.id, "homelab", None).await.unwrap(), "a task no longer queued");
     }
 
-    /// Review C2-08 (M6): `drive_remote` refuses a task whose recorded
-    /// choice a node cannot start before it asks the node for anything.
+    /// Review C2-08 (M6), ADR-049 C3: a node refuses a recorded choice it
+    /// cannot start (here a runner it has no pinned binary of) with the
+    /// named reason, and starts nothing.
     #[tokio::test]
     async fn a_node_is_never_asked_to_start_a_recorded_model() {
         use crate::node::sign::Signer;
@@ -3697,12 +4048,12 @@ mod tests {
         let mut nt = new_task("build");
         nt.origin = "pipeline".into();
         nt.requested_by = "pipeline".into();
-        let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "m-hard".to_string())];
+        let choice = vec![("runner".to_string(), "codex".to_string()), ("model".to_string(), "m-hard".to_string())];
         let t = create_dispatched(&pool, nt, &choice).await.unwrap();
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
         let e = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap_err();
-        assert!(e.to_string().starts_with(crate::models::CHOICE_ON_NODE), "{e:#}");
+        assert!(format!("{e:#}").contains(crate::models::CHOICE_ON_NODE), "{e:#}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -4062,7 +4413,7 @@ mod tests {
         let t = create(&pool, nt, &Scope::Operator).await.unwrap();
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         let s = c
-            .spawn_worker(&crate::node::SpawnWorker {
+            .spawn_worker(&crate::node::SpawnWorker { runner: None, model: None,
                 task_id: t.id.clone(),
                 profile: "agentic".into(),
                 workdir: None,

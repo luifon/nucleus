@@ -113,6 +113,29 @@ pub async fn apply(pool: &SqlitePool, workspace_root: &Path, labels: &HashMap<St
     }
     tx.commit().await?;
 
+    // A run task in a runner whose session id Nucleus does not know (Codex,
+    // ADR-049 C3): its Codex sessions are those in the task's working
+    // folder (an item's own clone), labelled with the task's agent.
+    let tasks_db = workspace_root.join("memory/tasks.db");
+    if tasks_db.exists() {
+        for (workdir, agent) in read_pairs(
+            &tasks_db,
+            "SELECT workdir, agent_label FROM tasks WHERE runner = 'codex' AND workdir IS NOT NULL AND agent_label IS NOT NULL",
+        )
+        .await
+        {
+            let res = sqlx::query(
+                "UPDATE sessions SET agent = ?1, label_source = 'task-workdir'
+                  WHERE vendor = 'codex' AND cwd = ?2 AND (agent IS NULL OR label_source = 'task-workdir')",
+            )
+            .bind(&agent)
+            .bind(&workdir)
+            .execute(pool)
+            .await?;
+            n += res.rows_affected() as usize;
+        }
+    }
+
     let db = workspace_root.join("memory/reminders.db");
     if db.exists() {
         if let Ok(rpool) = crate::db::open_read_only(&db).await {

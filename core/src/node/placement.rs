@@ -238,6 +238,7 @@ mod tests {
             vault: false,
             test_instance: false,
             work_builds: Default::default(),
+            runners: Default::default(),
         }
     }
 

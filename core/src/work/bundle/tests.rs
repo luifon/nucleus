@@ -538,7 +538,7 @@ async fn prepare_runs_once_and_a_working_session_blocks_the_clone() {
     let task = "0123456789abcdef0123456789abcdef";
     let session = n
         .client
-        .spawn_worker(&crate::node::SpawnWorker {
+        .spawn_worker(&crate::node::SpawnWorker { runner: None, model: None,
             task_id: task.into(),
             profile: "code".into(),
             workdir: Some(c.path.clone()),
@@ -697,7 +697,7 @@ fn a_reserved_clone_answer_is_checked() {
 
 async fn spawn_in(n: &Node, dir: &Path) -> Result<crate::node::Spawned> {
     n.client
-        .spawn_worker(&crate::node::SpawnWorker {
+        .spawn_worker(&crate::node::SpawnWorker { runner: None, model: None,
             task_id: format!("{:032x}", rand_id()),
             profile: "code".into(),
             workdir: Some(dir.to_string_lossy().into_owned()),

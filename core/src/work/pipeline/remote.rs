@@ -97,12 +97,6 @@ pub(super) async fn place_item(ctx: &Ctx, run: &Run, item: &store::Item, choice:
     if ctx.nodes.clients.is_empty() || !ctx.nodes.cfg.enabled || item.kind == "resolve" {
         return Ok(Place::Local);
     }
-    // A node starts Claude Code with the program's default model only, until
-    // package C3 carries the choice to node sessions (review C2-04): any
-    // other choice runs on the control plane.
-    if !node_starts(choice) {
-        return Ok(Place::Local);
-    }
     let reqs = requirements(ctx, run)?;
     let local = tasks::control_plane_report(&ctx.nodes.cfg, &ctx.tasks_db).await?;
     let avoid = avoided(ctx, item.id).await?;
@@ -119,6 +113,13 @@ pub(super) async fn place_item(ctx: &Ctx, run: &Run, item: &store::Item, choice:
         };
         match read {
             Ok(mut caps) if crate::node::client::check_same_instance(c.node(), ctx.nodes.cfg.test_instance, &caps).is_ok() => {
+                // The recorded choice reaches the node (ADR-049 C3): only a node
+                // whose report names the choice's runner may get it; a node of
+                // an older build (no `runners`) gets only the default.
+                if !node_starts(choice, &caps) {
+                    lacking.push(format!("{} reports no runner {} for the item's recorded choice", c.node(), choice.runner.as_str()));
+                    continue;
+                }
                 if let Some(w) = &want {
                     if caps.work_builds.get(&run.repo) != Some(w) {
                         lacking.push(format!("{} has no build command for {} equal to this machine's", c.node(), run.repo));
@@ -559,8 +560,11 @@ mod tests {
     }
 }
 
-/// Whether a node can start `choice` (review C2-04): Claude Code with the
-/// program's default model.
-pub(super) fn node_starts(choice: &crate::models::Choice) -> bool {
-    choice.runner == crate::runner::RunnerId::ClaudeCode && choice.model.is_none()
+/// Whether a node can start `choice`, from what the node reports (review
+/// C2-04, ADR-049 C3): the default (Claude Code, the program's default
+/// model) on every node; any other choice only on a node whose report lists
+/// the choice's runner (a node of an older build reports none).
+pub(super) fn node_starts(choice: &crate::models::Choice, caps: &crate::node::capabilities::Capabilities) -> bool {
+    (choice.runner == crate::runner::RunnerId::ClaudeCode && choice.model.is_none())
+        || caps.runners.iter().any(|r| r == choice.runner.as_str())
 }

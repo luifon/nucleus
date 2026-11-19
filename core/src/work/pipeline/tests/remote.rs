@@ -617,27 +617,51 @@ fn a_node_statement_counts_only_under_the_current_proof_version() {
     assert!(!super::super::remote::statement_counts(&old));
 }
 
-/// Review C2-04: a node starts only the default choice, so a builder whose
-/// choice names a model is never placed on a node; no attempt is lost.
+/// A table whose hard level is one pinned entry of `runner`.
+fn pinned_table(f: &Fixture, runner: &str) {
+    std::fs::write(
+        f.ctx.ws.join("nucleus.toml"),
+        format!(
+            "[models]\n[[models.provider]]\nname = \"main\"\nrunner = \"{runner}\"\nmain_vendor = true\nallow_default = true\n\
+             no_training = {{ checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }}\nallowed = [\"m-hard\"]\n\
+             [[models.provider]]\nname = \"cc\"\nrunner = \"claude-code\"\nmain_vendor = true\nallow_default = true\n\
+             no_training = {{ checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }}\n\
+             [[models.level]]\nlevel = \"lead\"\nuse = [{{ provider = \"cc\" }}]\n\
+             [[models.level]]\nlevel = \"hard\"\nuse = [{{ provider = \"main\", model = \"m-hard\", reason = \"t\", review_on = \"2027-01-01\" }}]\n\
+             [[models.level]]\nlevel = \"simple\"\nuse = [{{ provider = \"cc\" }}]\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Review C2-04 and ADR-049 C3: a recorded choice goes to a node only when
+/// the node reports the choice's runner. The fake nodes report Claude Code:
+/// a pinned Claude Code model is built on them; a Codex choice stays on the
+/// control plane. No attempt is lost either way.
 #[tokio::test]
-async fn a_builder_with_a_pinned_model_is_built_on_the_control_plane() {
+async fn a_recorded_choice_goes_only_to_a_node_that_reports_its_runner() {
     tokio::time::timeout(Duration::from_secs(600), async {
-        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-        let (na, nb) = (node("nodea", &signer).await, node("nodeb", &signer).await);
-        let f = with_nodes(&[&na, &nb], &signer).await;
-        std::fs::write(
-            f.ctx.ws.join("nucleus.toml"),
-            "[models]\n[[models.provider]]\nname = \"main\"\nrunner = \"claude-code\"\nmain_vendor = true\nallow_default = true\n\
-             no_training = { checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }\nallowed = [\"m-hard\"]\n\
-             [[models.level]]\nlevel = \"lead\"\nuse = [{ provider = \"main\" }]\n\
-             [[models.level]]\nlevel = \"hard\"\nuse = [{ provider = \"main\", model = \"m-hard\", reason = \"t\", review_on = \"2027-01-01\" }]\n\
-             [[models.level]]\nlevel = \"simple\"\nuse = [{ provider = \"main\" }]\n",
-        )
-        .unwrap();
-        approved_run(&f).await;
-        tick_until(&f, "both items building", |its| in_state(its, ItemState::Building)).await;
-        for it in run_items(&f).await {
-            assert_eq!((it.host.as_deref(), it.attempts), (None, 0), "item {} on the control plane", it.key);
+        for (runner, on_node) in [("claude-code", true), ("codex", false)] {
+            let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+            let (na, nb) = (node("nodea", &signer).await, node("nodeb", &signer).await);
+            let f = with_nodes(&[&na, &nb], &signer).await;
+            pinned_table(&f, runner);
+            approved_run(&f).await;
+            if on_node {
+                tick_until(&f, "both items building", |its| in_state(its, ItemState::Building)).await;
+            } else {
+                // No node reports Codex, and this fixture's control plane
+                // has no session slot: the items wait unplaced.
+                for _ in 0..3 {
+                    tick(&f).await;
+                }
+            }
+            for it in run_items(&f).await {
+                assert_eq!((it.host.is_some(), it.attempts), (on_node, 0), "{runner}: item {}", it.key);
+                if !on_node {
+                    assert_eq!((it.state.as_str(), it.current_task_id.as_deref()), ("ready", None));
+                }
+            }
         }
     })
     .await

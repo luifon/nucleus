@@ -24,6 +24,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+/// Most bytes of each of the program's output streams kept (ADR-049 C3).
+pub const OUTPUT_MAX_BYTES: u64 = 256 * 1024;
+
 /// The default binary when the options name none.
 pub const DEFAULT_BIN: &str = "codex";
 
@@ -45,6 +48,78 @@ fn clip(s: &str) -> String {
     s.trim().chars().take(300).collect()
 }
 
+/// A message of the program that stops the run for a reason that is not
+/// the task's (ADR-049 C3): recognised by code from closed lists of the
+/// program's own texts, and recorded as a named reason, never as a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStop {
+    /// A usage or rate limit (`task-runner-limit`).
+    Limit,
+    /// The program is not logged in or its login expired
+    /// (`task-runner-login`).
+    Login,
+}
+
+/// The program's limit texts (lower case).
+pub const LIMIT_TEXTS: &[&str] = &["usage limit", "rate limit", "quota exceeded", "exceeded your current quota", "too many requests", "please try again later"];
+/// The program's login texts (lower case).
+pub const LOGIN_TEXTS: &[&str] =
+    &["not logged in", "please log in", "codex login", "unauthorized", "authentication required", "refresh token", "token has expired", "token expired"];
+/// A successful answer is read as a program message only when it is this
+/// short: a builder's report that mentions a limit stays a result.
+pub const PROGRAM_MESSAGE_MAX_CHARS: usize = 300;
+
+impl ProgramStop {
+    /// The stop a program text names, if any (login first: a login error
+    /// can mention a limit).
+    pub fn of(text: &str) -> Option<ProgramStop> {
+        let t = text.to_lowercase();
+        if LOGIN_TEXTS.iter().any(|k| t.contains(k)) {
+            Some(ProgramStop::Login)
+        } else if LIMIT_TEXTS.iter().any(|k| t.contains(k)) {
+            Some(ProgramStop::Limit)
+        } else {
+            None
+        }
+    }
+
+    /// The named reason (code-owned text).
+    pub fn reason(self) -> &'static str {
+        match self {
+            ProgramStop::Limit => "task-runner-limit: the runner program reported a usage or rate limit; the task did not finish",
+            ProgramStop::Login => "task-runner-login: the runner program is not logged in or its login expired; the task did not finish",
+        }
+    }
+}
+
+/// The pinned Codex binary of a workspace (ADR-049 C3, ruling D3.1): the
+/// program `bin` (`[agents] codex_bin`) at its canonical path with the hash
+/// the operator recorded (`nucleus agents trust reviewer`, the record the
+/// second reviewer uses); [`super::Program::checked_path`] compares it again
+/// immediately before every start. An unrecorded or changed binary is an
+/// error: nothing starts.
+pub async fn pinned(learner: &sqlx::SqlitePool, bin: &str) -> Result<super::Program> {
+    let path = crate::agents::trust::check_reviewer(learner, bin).await?;
+    let (sha, _) = crate::agents::trust::recorded(learner, &crate::agents::trust::reviewer_key(&path))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the Codex binary {} is not recorded", path.display()))?;
+    Ok(super::Program { path, sha256: Some(sha) })
+}
+
+/// The variables of the starting process a Codex run gets (ADR-049 C3):
+/// the reduced command environment of the P6 rule
+/// ([`crate::work::git::COMMAND_ENV`]) and `CODEX_HOME`, the folder of the
+/// program's login and configuration (default `~/.codex`, found through
+/// `HOME`). Nothing else of the starting process passes.
+pub fn passed_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    crate::work::git::COMMAND_ENV
+        .iter()
+        .copied()
+        .chain(["CODEX_HOME"])
+        .filter_map(|k| get(k).map(|v| (k.to_string(), v)))
+        .collect()
+}
+
 /// The sandbox mode of a run, from the session's permission profile: the
 /// implementation worker's profile (`code`: its working folder only) is
 /// `workspace-write`; every other profile, and a session with no tools, is
@@ -63,6 +138,12 @@ pub fn exec_args(opts: &SpawnOptions, out_file: &std::path::Path) -> Vec<String>
         .into_iter()
         .map(String::from)
         .collect();
+    // A run task's session (a recorded choice, ADR-049 C3) keeps Codex's own
+    // session log, so its usage is counted (`usage::codex`, attributed by
+    // its working folder); other runs (the second reviewer) stay ephemeral.
+    if opts.recorded_choice {
+        args.retain(|a| a != "--ephemeral");
+    }
     if let Some(model) = &opts.model {
         args.push("-m".into());
         args.push(model.clone());
@@ -104,6 +185,11 @@ pub struct CodexRun {
     /// The answer of the ended turn, until read.
     answer: Option<String>,
     ended_clean: bool,
+    /// The run's process group and marker (ADR-049 C3, the P11 rule): the
+    /// program starts as a group leader with the marker in
+    /// [`crate::work::git::COMMAND_MARKER`]; a stop or a timeout ends the
+    /// group and every process of this user that carries the marker.
+    group: Option<crate::sandbox::command::CommandRecord>,
 }
 
 impl CodexRun {
@@ -125,16 +211,28 @@ impl CodexRun {
         };
         let out_dir = tempfile::tempdir()?;
         let out_file = out_dir.path().join("last-message.txt");
+        let token = crate::sandbox::command::new_token();
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.args(exec_args(opts, &out_file))
-            // The one session environment of every runner (review R3).
-            .envs(super::session_env(opts, vec![], account))
+            // Only the reduced environment (ADR-049 C3), then the one
+            // session environment of every runner (review R3) with the
+            // run's marker.
+            .env_clear()
+            .envs(passed_env(|k| std::env::var(k).ok()))
+            .envs(super::session_env(opts, vec![(crate::work::git::COMMAND_MARKER.to_string(), token.clone())], account))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| StartError::ProgramNotStarted { detail: format!("{} could not be started: {e}", bin.display()) })?;
+        let group = child.id().map(|pid| {
+            let mut r = crate::sandbox::command::CommandRecord::new(pid as i32);
+            r.token = token.clone();
+            r
+        });
         Ok(Self {
+            group,
             session_id: uuid::Uuid::new_v4().to_string(),
             system: opts.append_system_prompt.clone(),
             out_dir,
@@ -148,6 +246,18 @@ impl CodexRun {
     /// The run exited 0 with a non-empty last message.
     pub fn ended_clean(&self) -> bool {
         self.ended_clean
+    }
+
+    /// The run's process group and marker.
+    pub fn group(&self) -> Option<&crate::sandbox::command::CommandRecord> {
+        self.group.as_ref()
+    }
+
+    /// End the run's process group and every process with its marker.
+    fn end_group(&self) {
+        if let Some(g) = &self.group {
+            crate::sandbox::command::end_marked(g);
+        }
     }
 
     /// The folder that holds the run's `-o` file.
@@ -177,18 +287,50 @@ impl AgentRun for CodexRun {
         Ok(TurnMark { offset: 0, started_at })
     }
     async fn wait_turn_end(&mut self, _mark: &TurnMark, wait: TurnWait) -> Result<()> {
-        let State::Running(child) = std::mem::replace(&mut self.state, State::Ended) else {
+        let State::Running(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
             anyhow::bail!("no codex turn is running");
         };
-        // On timeout the child is dropped and killed (kill_on_drop).
-        let out = match tokio::time::timeout(wait.max_wait, child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return Err(CodexRunError::Wait(e.to_string()).into()),
-            Err(_) => return Err(CodexRunError::TimedOut { secs: wait.max_wait.as_secs() }.into()),
+        // The output is read while the program runs, bounded; the turn ends
+        // when the program itself exits (ADR-049 C3), not when every process
+        // holding its output pipes has ended.
+        let read = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = Vec::new();
+                if let Some(p) = pipe {
+                    let _ = p.take(OUTPUT_MAX_BYTES).read_to_end(&mut buf).await;
+                }
+                buf
+            })
         };
-        let output = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        if !out.status.success() {
-            return Err(CodexRunError::Exited { status: out.status.to_string(), output }.into());
+        let out_r = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>));
+        let err_r = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>));
+        let status = match tokio::time::timeout(wait.max_wait, child.wait()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                self.end_group();
+                return Err(CodexRunError::Wait(e.to_string()).into());
+            }
+            Err(_) => {
+                // On timeout the leader is killed (kill_on_drop), and the
+                // rest of its group and the marked processes end.
+                drop(child);
+                self.end_group();
+                out_r.abort();
+                err_r.abort();
+                return Err(CodexRunError::TimedOut { secs: wait.max_wait.as_secs() }.into());
+            }
+        };
+        // A process the run left behind in its group ends with it, which
+        // closes the output pipes it held.
+        self.end_group();
+        let collect = |h: tokio::task::JoinHandle<Vec<u8>>| async move {
+            tokio::time::timeout(Duration::from_secs(5), h).await.ok().and_then(Result::ok).unwrap_or_default()
+        };
+        let (stdout, stderr) = (collect(out_r).await, collect(err_r).await);
+        let output = format!("{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+        if !status.success() {
+            return Err(CodexRunError::Exited { status: status.to_string(), output }.into());
         }
         match std::fs::read_to_string(&self.out_file) {
             Ok(m) if !m.trim().is_empty() => {
@@ -209,6 +351,7 @@ impl AgentRun for CodexRun {
         if let State::Waiting(mut c) | State::Running(mut c) = std::mem::replace(&mut self.state, State::Ended) {
             let _ = c.kill().await;
         }
+        self.end_group();
     }
 }
 
@@ -401,5 +544,23 @@ mod tests {
         assert_eq!(sandbox_mode(&o), "read-only");
         o.sandbox = None;
         assert_eq!(sandbox_mode(&o), "read-only");
+    }
+
+    /// ADR-049 C3: a run task's session keeps Codex's session log (its
+    /// usage is counted); other runs stay ephemeral. The reduced
+    /// environment passes only the listed variables.
+    #[test]
+    fn task_runs_keep_the_session_log_and_get_the_reduced_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let mut o = opts(d.path(), None);
+        assert!(exec_args(&o, std::path::Path::new("/o")).contains(&"--ephemeral".to_string()));
+        o.recorded_choice = true;
+        assert!(!exec_args(&o, std::path::Path::new("/o")).contains(&"--ephemeral".to_string()));
+        let env = passed_env(|k| (k != "TZ").then(|| format!("v-{k}")));
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(names.contains(&"HOME") && names.contains(&"CODEX_HOME") && !names.contains(&"TZ"));
+        assert_eq!(names.len(), crate::work::git::COMMAND_ENV.len());
+        assert_eq!(ProgramStop::of("Error: 401 Unauthorized"), Some(ProgramStop::Login));
+        assert_eq!(ProgramStop::of("the build passed"), None);
     }
 }

@@ -104,6 +104,11 @@ pub trait HostedSession: Send + Sync {
     async fn ask(&mut self, text: &str, max_wait: Duration) -> Result<String>;
     async fn is_alive(&self) -> bool;
     async fn close(self: Box<Self>);
+    /// The state of a windowless run (ADR-049 C3); `None` for a session with
+    /// a window.
+    async fn result(&mut self) -> Option<super::RunResult> {
+        None
+    }
 }
 
 /// A session the daemon started, as recorded in `memory/node/sessions.json`.
@@ -141,6 +146,104 @@ pub trait SessionHost: Send + Sync {
     /// Kill every worker window in the daemon's tmux session whose id is not
     /// in `keep`; return the ids killed.
     async fn end_strays(&self, keep: &[String]) -> Vec<String>;
+    /// The runners this host starts with a pinned binary (ADR-049 C3).
+    async fn runners(&self) -> Vec<String> {
+        vec![crate::runner::RunnerId::ClaudeCode.as_str().to_string()]
+    }
+}
+
+/// The longest model id a node accepts in a start request (ADR-049 C3).
+pub const MAX_MODEL_ID_CHARS: usize = 100;
+
+/// What a node checks of a start request's recorded choice (ADR-049 C3).
+/// A node has no model table: the runner must be one this host starts with
+/// a pinned binary ([`SessionHost::runners`]); the model id is passed as the
+/// primary gave it, bounded to [`MAX_MODEL_ID_CHARS`] characters of
+/// `A-Z a-z 0-9 . _ - [ ]`, starting with a letter or digit. A refusal is
+/// `task-choice-on-node:`, which the pipeline does not count as an attempt.
+pub fn check_choice(req: &SpawnWorker, runners: &[String]) -> std::result::Result<(crate::runner::RunnerId, Option<String>), String> {
+    let refuse = |why: String| format!("{}: {why}; it is not started on another runner or model", crate::models::CHOICE_ON_NODE);
+    let runner = match req.runner.as_deref() {
+        None => crate::runner::RunnerId::ClaudeCode,
+        Some(r) => crate::runner::RunnerId::parse(r).ok_or_else(|| refuse(format!("the runner {:?} is unknown to this node", r.chars().take(40).collect::<String>())))?,
+    };
+    if !runners.iter().any(|r| r == runner.as_str()) {
+        return Err(refuse(format!("this node has no pinned binary of the runner {}", runner.as_str())));
+    }
+    let model = match req.model.as_deref() {
+        None => None,
+        Some(m) if m == crate::models::DEFAULT_MODEL => None,
+        Some(m) => {
+            let ok = m.chars().count() <= MAX_MODEL_ID_CHARS
+                && m.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']'));
+            if !ok {
+                return Err(refuse("the model id is not a model id (at most 100 characters of letters, digits, . _ - [ ])".into()));
+            }
+            Some(m.to_string())
+        }
+    };
+    Ok((runner, model))
+}
+
+/// A windowless run on a node (ADR-049 C3): the run's one prompt starts it
+/// in the background; `result` reads its state; `close` ends it and its
+/// whole process group.
+struct WindowlessSession {
+    id: String,
+    session: Option<crate::claude_session::Session>,
+    max_wait: Duration,
+    workspace_root: PathBuf,
+    task_id: String,
+    slot: Arc<std::sync::Mutex<Option<super::RunResult>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[async_trait]
+impl HostedSession for WindowlessSession {
+    fn session_id(&self) -> &str {
+        &self.id
+    }
+    fn tmux_target(&self) -> &str {
+        ""
+    }
+    fn transcript_path(&self) -> &Path {
+        Path::new("")
+    }
+    async fn submit(&mut self, text: &str) -> Result<u64> {
+        let Some(mut session) = self.session.take() else { anyhow::bail!("the run already took its prompt") };
+        let (slot, text, max_wait) = (self.slot.clone(), text.to_string(), self.max_wait);
+        *slot.lock().unwrap() = Some(super::RunResult { state: "running".into(), text: None });
+        self.handle = Some(tokio::spawn(async move {
+            let opts = crate::claude_session::AskOptions { max_wait, quiescent_window: Duration::from_secs(0), await_turn_complete: true };
+            let r = session.ask(&text, opts).await;
+            let _ = session.close().await;
+            let (state, text) = match crate::tasks::windowless_result(r) {
+                Ok(t) => ("done", t),
+                Err(t) => ("failed", t),
+            };
+            *slot.lock().unwrap() = Some(super::RunResult { state: state.into(), text: Some(text) });
+        }));
+        Ok(0)
+    }
+    async fn ask(&mut self, _: &str, _: Duration) -> Result<String> {
+        anyhow::bail!("a windowless run takes its prompt with submit and is read with result")
+    }
+    async fn is_alive(&self) -> bool {
+        self.session.is_some() || self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+    async fn close(mut self: Box<Self>) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+        if let Some(s) = self.session.take() {
+            let _ = s.close().await;
+        }
+        crate::tasks::end_run_group(&self.workspace_root, &self.task_id);
+    }
+    async fn result(&mut self) -> Option<super::RunResult> {
+        Some(self.slot.lock().unwrap().clone().unwrap_or(super::RunResult { state: "running".into(), text: None }))
+    }
 }
 
 /// The real backend: `tasks::worker_profile` + `Session`, in the daemon's
@@ -255,7 +358,7 @@ impl SessionHost for LiveHost {
     async fn spawn_worker(&self, req: &SpawnWorker, workdir: &Path) -> Result<Box<dyn HostedSession>> {
         let profile = crate::tasks::WorkerProfile::parse(&req.profile)
             .with_context(|| format!("unknown worker profile {:?}", req.profile))?;
-        let p = crate::tasks::worker_profile(
+        let mut p = crate::tasks::worker_profile(
             &self.settings,
             &self.workspace_root,
             workdir,
@@ -263,6 +366,35 @@ impl SessionHost for LiveHost {
             profile,
             Some(&self.settings.nodes.name),
         );
+        // The recorded choice (ADR-049 C3), checked by `check_choice` in the
+        // route and again here: exactly the runner and model the primary
+        // recorded.
+        if req.runner.is_some() || req.model.is_some() {
+            let (runner, model) = check_choice(req, &self.runners().await).map_err(|why| anyhow::anyhow!(why))?;
+            p = p.runner_and_model(runner, model);
+        }
+        if !p.spawn_options().runner.supports(crate::runner::Operation::Window) {
+            let runner = p.spawn_options().runner;
+            let p = p.program(crate::tasks::windowless_program(&self.settings, &self.workspace_root, runner).await?);
+            let (session, _) = p.spawn().await?;
+            if let Some(g) = session.run_group() {
+                let record = crate::tasks::run_group_record(&self.workspace_root, &req.task_id);
+                if let Some(dir) = record.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                g.write(&record.with_extension(""))?;
+            }
+            let max_wait = Duration::from_secs(self.settings.tasks.max_runtime_hours.max(1) as u64 * 3600);
+            return Ok(Box::new(WindowlessSession {
+                id: session.session_id().to_string(),
+                session: Some(session),
+                max_wait,
+                workspace_root: self.workspace_root.clone(),
+                task_id: req.task_id.clone(),
+                slot: Arc::new(std::sync::Mutex::new(None)),
+                handle: None,
+            }));
+        }
         let (session, ask) = p.spawn().await?;
         let (tmux_target, transcript_path) = match session.require_window() {
             Ok((t, p)) => (t.to_string(), p.to_path_buf()),
@@ -319,6 +451,16 @@ impl SessionHost for LiveHost {
         if ours {
             Self::kill(&rec.tmux_target).await;
         }
+        // A windowless run of an earlier daemon: its group, from its record.
+        crate::tasks::end_run_group(&self.workspace_root, &rec.task_id);
+    }
+
+    async fn runners(&self) -> Vec<String> {
+        let mut r = vec![crate::runner::RunnerId::ClaudeCode.as_str().to_string()];
+        if crate::tasks::windowless_program(&self.settings, &self.workspace_root, crate::runner::RunnerId::Codex).await.is_ok() {
+            r.push(crate::runner::RunnerId::Codex.as_str().to_string());
+        }
+        r
     }
 
     async fn end_strays(&self, keep: &[String]) -> Vec<String> {
@@ -1018,9 +1160,11 @@ async fn capabilities(State(state): State<Arc<NodeState>>) -> Response {
         .iter()
         .filter_map(|r| r.build_check_command().map(|c| (r.repo.clone(), super::command_digest(c))))
         .collect();
+    let runners = state.host.runners().await;
     match tokio::task::spawn_blocking(move || super::capabilities::detect(&cfg, active)).await {
         Ok(mut c) => {
             c.work_builds = builds;
+            c.runners = runners;
             Json(c).into_response()
         }
         Err(e) => internal(e.into()),
@@ -1125,6 +1269,12 @@ async fn spawn_session(
     };
     // Reserve a slot under the sessions lock, so two starts cannot both
     // take the last one.
+    // The recorded choice (ADR-049 C3): a runner this node starts with a
+    // pinned binary, a bounded model id; refused otherwise, not started.
+    if let Err(why) = check_choice(&req, &state.host.runners().await) {
+        tracing::warn!(caller = %caller, "node: refused a start whose recorded choice this node cannot start");
+        return err(StatusCode::CONFLICT, why);
+    }
     let own = state.host.local_tasks().await;
     let _slot = {
         let map = state.sessions.lock().await;
@@ -1229,6 +1379,25 @@ async fn ask(
     match r {
         Ok(reply) => Json(Asked { reply }).into_response(),
         Err(x) => internal(x),
+    }
+}
+
+/// The state of a windowless run (ADR-049 C3).
+async fn run_result(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let e = match entry_for(&state, &caller, &id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let mut guard = e.session.lock().await;
+    let Some(s) = guard.as_mut() else { return err(StatusCode::NOT_FOUND, "no such session") };
+    *e.last_seen.lock().unwrap() = Instant::now();
+    match s.result().await {
+        Some(r) => Json(r).into_response(),
+        None => err(StatusCode::BAD_REQUEST, "this session has a window; read its transcript"),
     }
 }
 
@@ -1510,6 +1679,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/sessions/{id}/submit", post(submit))
         .route("/v1/sessions/{id}/ask", post(ask))
         .route("/v1/sessions/{id}/transcript", get(transcript))
+        .route("/v1/sessions/{id}/result", get(run_result))
         .route("/v1/sessions/{id}", axum::routing::delete(close))
         .route("/v1/sessions/{id}/approvals", get(list_asks))
         .route("/v1/sessions/{id}/approvals/{ask}", post(answer_ask))
@@ -1682,6 +1852,45 @@ pub(crate) mod tests {
         pub quiet: Arc<std::sync::atomic::AtomicBool>,
         /// Every prompt typed into a session of this host.
         pub typed: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The runners this host reports (ADR-049 C3); empty: Claude Code.
+        pub runners: std::sync::Mutex<Vec<String>>,
+        /// The recorded choices the host was asked to start.
+        pub choices: std::sync::Mutex<Vec<(Option<String>, Option<String>)>>,
+    }
+
+    /// A windowless run of the fake host: its prompt is its answer.
+    pub struct FakeWindowless {
+        id: String,
+        result: Option<super::super::RunResult>,
+        typed: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl HostedSession for FakeWindowless {
+        fn session_id(&self) -> &str {
+            &self.id
+        }
+        fn tmux_target(&self) -> &str {
+            ""
+        }
+        fn transcript_path(&self) -> &Path {
+            Path::new("")
+        }
+        async fn submit(&mut self, text: &str) -> Result<u64> {
+            self.typed.lock().unwrap().push(text.to_string());
+            self.result = Some(super::super::RunResult { state: "done".into(), text: Some(format!("ran: {text}")) });
+            Ok(0)
+        }
+        async fn ask(&mut self, _: &str, _: Duration) -> Result<String> {
+            anyhow::bail!("windowless")
+        }
+        async fn is_alive(&self) -> bool {
+            true
+        }
+        async fn close(self: Box<Self>) {}
+        async fn result(&mut self) -> Option<super::super::RunResult> {
+            Some(self.result.clone().unwrap_or(super::super::RunResult { state: "running".into(), text: None }))
+        }
     }
 
     impl FakeHost {
@@ -1692,8 +1901,12 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl SessionHost for FakeHost {
-        async fn spawn_worker(&self, _req: &SpawnWorker, _workdir: &Path) -> Result<Box<dyn HostedSession>> {
+        async fn spawn_worker(&self, req: &SpawnWorker, _workdir: &Path) -> Result<Box<dyn HostedSession>> {
             self.spawned.fetch_add(1, Ordering::SeqCst);
+            self.choices.lock().unwrap().push((req.runner.clone(), req.model.clone()));
+            if req.runner.as_deref() == Some("codex") {
+                return Ok(Box::new(FakeWindowless { id: uuid::Uuid::new_v4().to_string(), result: None, typed: self.typed.clone() }));
+            }
             self.alive.store(true, Ordering::SeqCst);
             let id = if self.bad_ids.load(Ordering::SeqCst) {
                 "../../etc/passwd".to_string()
@@ -1735,6 +1948,44 @@ pub(crate) mod tests {
             self.ended.lock().unwrap().extend(strays.clone());
             strays
         }
+        async fn runners(&self) -> Vec<String> {
+            let r = self.runners.lock().unwrap().clone();
+            if r.is_empty() {
+                vec!["claude-code".to_string()]
+            } else {
+                r
+            }
+        }
+    }
+
+    /// ADR-049 C3: what a node validates of a recorded choice.
+    #[test]
+    fn a_node_validates_the_runner_and_bounds_the_model_id() {
+        let req = |r: Option<&str>, m: Option<&str>| SpawnWorker {
+            runner: r.map(Into::into),
+            model: m.map(Into::into),
+            task_id: "0".repeat(32),
+            profile: "code".into(),
+            workdir: None,
+            posture: String::new(),
+        };
+        let both = vec!["claude-code".to_string(), "codex".to_string()];
+        let cc = vec!["claude-code".to_string()];
+        assert_eq!(check_choice(&req(None, None), &cc), Ok((crate::runner::RunnerId::ClaudeCode, None)));
+        assert_eq!(check_choice(&req(Some("claude-code"), Some("default")), &cc), Ok((crate::runner::RunnerId::ClaudeCode, None)));
+        assert_eq!(check_choice(&req(Some("codex"), Some("gpt-x.1[1m]")), &both), Ok((crate::runner::RunnerId::Codex, Some("gpt-x.1[1m]".into()))));
+        for (r, m, runners) in [
+            (Some("codex"), None, &cc),
+            (Some("other"), None, &both),
+            (None, Some("m; rm -rf /"), &cc),
+            (None, Some("-m"), &cc),
+            (None, Some("m x"), &cc),
+        ] {
+            let e = check_choice(&req(r, m), runners).unwrap_err();
+            assert!(e.starts_with(crate::models::CHOICE_ON_NODE), "{e}");
+        }
+        let long = "m".repeat(MAX_MODEL_ID_CHARS + 1);
+        assert!(check_choice(&req(None, Some(&long)), &cc).is_err());
     }
 
     pub const CONTROL_IP: &str = "127.0.0.1";
@@ -1864,7 +2115,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let (state, host) = test_node(dir.path(), &signer, 2);
-        let s = host.spawn_worker(&SpawnWorker { task_id: "a".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() }, dir.path()).await.unwrap();
+        let s = host.spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "a".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() }, dir.path()).await.unwrap();
         let id = s.session_id().to_string();
         state.sessions.lock().await.insert(
             id.clone(),
@@ -1962,7 +2213,7 @@ pub(crate) mod tests {
         }));
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { task_id: "c".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "c".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2050,7 +2301,7 @@ pub(crate) mod tests {
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         assert_eq!(c.capabilities().await.unwrap().free_sessions(), 0);
         let e = c
-            .spawn_worker(&SpawnWorker { task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("503"), "{e:#}");
@@ -2066,7 +2317,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let e = c
-            .spawn_worker(&SpawnWorker { task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: "looser".into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: "d".repeat(32), profile: "agentic".into(), workdir: None, posture: "looser".into() })
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("409"), "{e:#}");
@@ -2214,7 +2465,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2338,7 +2589,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2412,7 +2663,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();
@@ -2530,7 +2781,7 @@ pub(crate) mod tests {
         let addr = crate::node::client::tests::start(state.clone()).await;
         let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
         let s = c
-            .spawn_worker(&SpawnWorker { task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
+            .spawn_worker(&SpawnWorker { runner: None, model: None, task_id: TASK.into(), profile: "agentic".into(), workdir: None, posture: FAKE_POSTURE.into() })
             .await
             .unwrap();
         let sid = s.session_id.clone();

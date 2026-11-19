@@ -415,6 +415,16 @@ impl Session {
         }
     }
 
+    /// The process group and marker of a run without a window (ADR-049 C3):
+    /// what cancel and the runtime limit end. `None` for Claude Code (its
+    /// window is ended by name).
+    pub fn run_group(&self) -> Option<crate::sandbox::command::CommandRecord> {
+        match &self.run {
+            Run::ClaudeCode(_) => None,
+            Run::Codex(r) => r.group().cloned(),
+        }
+    }
+
     /// The Claude Code run, or the named "unsupported" error for callers
     /// that need its window and transcript (the task worker, the node
     /// daemon, `SessionProfile::run_one_shot`).

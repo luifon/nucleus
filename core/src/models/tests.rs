@@ -70,8 +70,10 @@ fn every_rule_refuses_with_its_named_text() {
     refused(&|t| { let p = t.providers[0].clone(); t.providers.push(p) }, "models-provider-twice:");
     refused(&|t| t.levels[2].entries[0].provider = "nobody".into(), "models-provider-unknown:");
     refused(&|t| t.providers[1].runner = "other-program".into(), "models-runner-unknown:");
-    // Codex has no window: it cannot run task sessions in this build (C3).
-    refused(&|t| t.providers[1].runner = "codex".into(), "models-runner-no-tasks:");
+    // Codex runs task sessions without a window (ADR-049 C3).
+    let mut t = table();
+    t.providers[1].runner = "codex".into();
+    assert_eq!(t.validate(), Ok(()));
     refused(&|t| t.providers[1].no_training = None, "models-no-training:");
     refused(&|t| t.providers[1].no_training.as_mut().unwrap().source = String::new(), "models-no-training:");
     refused(&|t| t.providers[1].no_training.as_mut().unwrap().checked_on = "20 Nov".into(), "models-bad-date:");
@@ -143,7 +145,8 @@ fn a_choice_is_recorded_in_links_and_read_back_exactly() {
     assert_eq!(recorded(&d.links("hard")), Ok(Some((RunnerId::ClaudeCode, None))));
     assert_eq!(recorded(&[]), Ok(None));
     let l = |r: &str| vec![("runner".to_string(), r.to_string()), ("model".to_string(), "m".to_string())];
-    assert_eq!(recorded(&l("codex")), Err(RecordedError::RunnerNoTasks("codex".into())));
+    // Codex runs task sessions without a window (ADR-049 C3).
+    assert_eq!(recorded(&l("codex")), Ok(Some((RunnerId::Codex, Some("m".to_string())))));
     assert_eq!(recorded(&l("x")), Err(RecordedError::RunnerUnknown("x".into())));
 }
 
@@ -450,4 +453,42 @@ fn the_fallback_report_gives_no_fallback_for_a_refused_table() {
     )
     .unwrap();
     assert_eq!(fallback_report(d.path()), FallbackReport { fallback: Some("m".into()), refused: None });
+}
+
+/// ADR-049 §3.3, C3: the reviewer is not the vendor that built, when the
+/// table gives `hard` another main vendor; otherwise the same vendor, with
+/// the reason saying the review is not independent.
+#[test]
+fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
+    let mut t = table();
+    t.providers.push(Provider {
+        name: "other".into(),
+        runner: "codex".into(),
+        main_vendor: true,
+        no_training: Some(NoTraining { checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
+        allowed: vec!["m-codex".into()],
+        allow_default: false,
+        max_sessions: 1,
+    });
+    t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
+    assert_eq!(t.validate(), Ok(()));
+    let none = Facts::default();
+    let use_of = |c: Chosen| match c {
+        Chosen::Use(c) => c,
+        o => panic!("{o:?}"),
+    };
+    let c = use_of(choose_reviewer(&t, &none, &[], &["claude-code".into()]));
+    assert_eq!((c.provider.as_deref(), c.position), (Some("other"), 2));
+    assert!(c.why.contains("not the vendor that built"), "{}", c.why);
+    let c = use_of(choose_reviewer(&t, &none, &[], &["codex".into()]));
+    assert_eq!(c.provider.as_deref(), Some("anthropic"));
+    // Both vendors built: the same vendor, not independent.
+    let c = use_of(choose_reviewer(&t, &none, &[], &["claude-code".into(), "codex".into()]));
+    assert!(c.why.contains("not independent"), "{}", c.why);
+    // The other vendor is at its session limit: the review waits for it.
+    let full = Facts { sessions: [("other".to_string(), 1)].into() };
+    assert_eq!(choose_reviewer(&t, &full, &[], &["claude-code".into()]), Chosen::Wait);
+    // Its model could not start: the same vendor.
+    let skip = vec![skip_key(Some("other"), Some("m-codex"))];
+    assert!(use_of(choose_reviewer(&t, &none, &skip, &["claude-code".into()])).why.contains("not independent"));
 }
