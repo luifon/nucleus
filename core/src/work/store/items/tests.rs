@@ -420,3 +420,47 @@ async fn plan_items_their_dependencies_and_their_transitions_are_stored() {
     assert_eq!((rv[0].id, rv[0].sha.as_str(), rv[0].runner.as_deref(), rv[0].high), (id, "abc", Some("codex"), 1));
     assert!(add_review(&pool, r.id, "abc", "t", None, "not json", 0).await.is_err());
 }
+
+/// Review P2-03: the checks run inside the writer: every invalid plan sent
+/// through `insert_plan_items` is refused and writes nothing.
+#[tokio::test]
+async fn insert_plan_items_refuses_every_invalid_plan_and_writes_nothing() {
+    let (_d, pool) = temp_db().await;
+    let (ev, _, _) = upsert_event(&pool, &issue(1, &["nucleus"], "open")).await.unwrap();
+    let r = new_run(&pool, &ev, "labeled:1").await.unwrap();
+    sqlx::query("DELETE FROM item_transitions").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM items").execute(&pool).await.unwrap();
+    let counts = |pool: SqlitePool| async move {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM items), (SELECT COUNT(*) FROM item_deps), (SELECT COUNT(*) FROM item_transitions)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let long = "x".repeat(33);
+    let cases: Vec<(Vec<NewItem>, &str)> = vec![
+        (vec![], "at least one"),
+        (vec![it("a", "hard", &[]), it("b", "hard", &[]), it("c", "hard", &[])], "at most 2"),
+        (vec![it("A", "hard", &[])], "a-z"),
+        (vec![it(&long, "hard", &[])], "a-z"),
+        (vec![it("a", "hard", &[]), it("a", "simple", &[])], "twice"),
+        (vec![it("a", "lead", &[])], "hard or simple"),
+        (vec![it("a", "hard", &["a"])], "itself"),
+        (vec![it("a", "hard", &["z"])], "not in the plan"),
+        (vec![it("a", "hard", &["b"]), it("b", "hard", &["a"])], "cycle"),
+    ];
+    for (plan, why) in cases {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let e = insert_plan_items(&mut tx, r.id, 1, 2, &plan).await.unwrap_err().to_string();
+        assert!(e.contains(why), "{e} (expected {why})");
+        // Nothing was written inside the caller's transaction either.
+        let inside: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM items), (SELECT COUNT(*) FROM item_deps)")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(inside, (0, 0), "{why}");
+        tx.rollback().await.unwrap();
+        assert_eq!(counts(pool.clone()).await, (0, 0, 0), "{why}");
+    }
+}

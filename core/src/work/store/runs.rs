@@ -134,23 +134,56 @@ pub async fn update_run_in(pool: &SqlitePool, id: i64, state: RunState, set: Vec
     Ok(bind_vals(q, &set).execute(pool).await?.rows_affected() == 1)
 }
 
-/// Record `task_id` as the run's current task only while the run is in
-/// `state` and has no current task: a compare-and-set, so two processes can
-/// never both start a task for one run whatever locks they hold; the loser
-/// gets false and must cancel the task it created.
-pub async fn claim_task_slot(pool: &SqlitePool, id: i64, state: RunState, task_id: &str) -> Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE runs SET current_task_id = ?3, updated_at = ?4
-          WHERE id = ?1 AND stage = ?2 AND machine = 'run_states' AND current_task_id IS NULL",
-    )
-    .bind(id)
-    .bind(state.as_str())
-    .bind(task_id)
-    .bind(crate::timestamp::now())
-    .execute(pool)
-    .await?
-    .rows_affected()
+/// The prefix of a claim on a run's task slot (`claim:<unix seconds>:<random>`).
+pub const CLAIM_PREFIX: &str = "claim:";
+/// A claim older than this is left over from a crash between the claim and
+/// the task's creation; it is cleared and the step starts again.
+pub const CLAIM_STALE_SECS: i64 = 600;
+
+/// Claim run `id`'s task slot before a step creates its task: a
+/// compare-and-set that succeeds only while the run is in `stage` and has no
+/// current task, for either machine. Two processes can never both start a
+/// task for one run, whatever locks they hold: the one whose claim fails
+/// creates nothing. Returns the claim, which [`bind_claimed_task`] replaces
+/// with the task id.
+pub async fn claim_task_slot(pool: &SqlitePool, id: i64, stage: &str) -> Result<Option<String>> {
+    let claim = format!("{CLAIM_PREFIX}{}:{}", chrono::Utc::now().timestamp(), uuid::Uuid::new_v4().simple());
+    let won = sqlx::query("UPDATE runs SET current_task_id = ?3 WHERE id = ?1 AND stage = ?2 AND current_task_id IS NULL")
+        .bind(id)
+        .bind(stage)
+        .bind(&claim)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1;
+    Ok(won.then_some(claim))
+}
+
+/// Replace `claim` with the created task's id. False when the claim is gone
+/// (the run moved on or the claim was cleared as stale).
+pub async fn bind_claimed_task(pool: &SqlitePool, id: i64, claim: &str, task_id: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE runs SET current_task_id = ?3, updated_at = ?4 WHERE id = ?1 AND current_task_id = ?2")
+        .bind(id)
+        .bind(claim)
+        .bind(task_id)
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?
+        .rows_affected()
         == 1)
+}
+
+/// Give back `claim` (the task could not be created).
+pub async fn release_claim(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
+    sqlx::query("UPDATE runs SET current_task_id = NULL WHERE id = ?1 AND current_task_id = ?2").bind(id).bind(claim).execute(pool).await?;
+    Ok(())
+}
+
+/// The age in seconds of a claim written by [`claim_task_slot`]; `None`
+/// when `current` is a task id.
+pub fn claim_age_secs(current: &str) -> Option<i64> {
+    let ts: i64 = current.strip_prefix(CLAIM_PREFIX)?.split(':').next()?.parse().ok()?;
+    Some(chrono::Utc::now().timestamp() - ts)
 }
 
 /// Record the lead's planning task on the run (role `lead`, no item).

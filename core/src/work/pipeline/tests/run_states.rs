@@ -225,16 +225,95 @@ async fn a_change_request_after_the_approval_returns_to_planning_and_needs_a_new
     assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
 }
 
+/// Counts the workers it is asked to start.
+#[derive(Default)]
+struct CountingLaunch(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl Launcher for CountingLaunch {
+    async fn launch(&self, _: &Path, _: &SqlitePool, _: &str) -> Result<()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A second context on the fixture's workspace (another process), with its
+/// own launcher.
+fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
+    Ctx {
+        ws: f.ctx.ws.clone(),
+        cfg: f.ctx.cfg.clone(),
+        tasks_cfg: f.ctx.tasks_cfg.clone(),
+        db: f.ctx.db.clone(),
+        tasks_db: f.ctx.tasks_db.clone(),
+        wa: f.ctx.wa.clone(),
+        gh: f.gh.clone(),
+        launcher,
+        guard: f.ctx.guard.clone(),
+        tools: f.ctx.tools.clone(),
+        viewer: tokio::sync::OnceCell::new(),
+        interpreter: f.interp.clone(),
+        public_url: None,
+        approvals: Default::default(),
+        agents: Default::default(),
+        test_instance: false,
+    }
+}
+
+/// Review P2-02: two processes stepping the same run without a shared lock
+/// (both read it with no current task) create and launch exactly one task,
+/// on the issue pipeline's eval step and on the lead's planning step.
 #[tokio::test]
-async fn the_lead_task_slot_is_claimed_once() {
+async fn two_contexts_without_a_shared_lock_start_exactly_one_task() {
+    // The issue pipeline: a run in eval with no task yet.
+    let f = fixture().await;
+    accept(&f, 1).await;
+    super::super::admit_events(&f.ctx, &mut TickReport::default()).await.unwrap();
+    super::super::step_queued(&f.ctx, &run1(&f).await).await.unwrap();
+    let snap = run1(&f).await;
+    assert_eq!((snap.stage(), snap.current_task_id.as_deref()), (RunState::Eval, None));
+    let (la, lb) = (Arc::new(CountingLaunch::default()), Arc::new(CountingLaunch::default()));
+    let (a, b) = (other_ctx(&f, la.clone()), other_ctx(&f, lb.clone()));
+    let (mut ra, mut rb) = (TickReport::default(), TickReport::default());
+    tokio::join!(super::super::step_run(&a, &snap, &mut ra), super::super::step_run(&b, &snap, &mut rb));
+    assert!(ra.errors.is_empty() && rb.errors.is_empty(), "{:?} {:?}", ra.errors, rb.errors);
+    assert_eq!(task_count(&f).await, 1, "exactly one task is created");
+    let launched = la.0.load(std::sync::atomic::Ordering::SeqCst) + lb.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(launched, 1, "and launched");
+    let it = run1(&f).await;
+    assert!(store::claim_age_secs(it.current_task_id.as_deref().unwrap()).is_none(), "the claim became the task id");
+    // The loser read the run before the claim: stepping again with that
+    // snapshot creates nothing.
+    super::super::step_run(&b, &snap, &mut rb).await;
+    assert_eq!(task_count(&f).await, 1);
+
+    // The run states: the lead's turn.
     let f = fixture().await;
     start(&f).await;
-    tick(&f).await;
+    super::super::run_states::step_queued(&f.ctx, &run1(&f).await).await.unwrap();
+    let snap = run1(&f).await;
+    assert_eq!((snap.run_state(), snap.current_task_id.as_deref()), (Some(RS::Planning), None));
+    let (la, lb) = (Arc::new(CountingLaunch::default()), Arc::new(CountingLaunch::default()));
+    let (a, b) = (other_ctx(&f, la.clone()), other_ctx(&f, lb.clone()));
+    let (mut ra, mut rb) = (TickReport::default(), TickReport::default());
+    tokio::join!(super::super::run_states::step_run(&a, &snap, &mut ra), super::super::run_states::step_run(&b, &snap, &mut rb));
+    assert!(ra.errors.is_empty() && rb.errors.is_empty(), "{:?} {:?}", ra.errors, rb.errors);
+    assert_eq!(task_count(&f).await, 1);
+    assert_eq!(la.0.load(std::sync::atomic::Ordering::SeqCst) + lb.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_claim_left_by_a_crash_is_cleared_and_the_step_starts_again() {
+    let f = fixture().await;
+    start(&f).await;
+    super::super::run_states::step_queued(&f.ctx, &run1(&f).await).await.unwrap();
+    let stale = format!("{}{}:x", store::CLAIM_PREFIX, chrono::Utc::now().timestamp() - store::CLAIM_STALE_SECS - 1);
+    sqlx::query("UPDATE runs SET current_task_id = ?1 WHERE id = 1").bind(&stale).execute(&f.ctx.db).await.unwrap();
+    tick(&f).await; // the stale claim is cleared
+    tick(&f).await; // the lead's turn starts
     let it = run1(&f).await;
-    // Another process that read the run before the first claim cannot
-    // claim the slot again.
-    assert!(!store::claim_task_slot(&f.ctx.db, 1, RS::Planning, "other-task").await.unwrap());
-    assert_eq!(run1(&f).await.current_task_id, it.current_task_id);
+    assert!(it.current_task_id.as_deref().is_some_and(|t| store::claim_age_secs(t).is_none()), "{:?}", it.current_task_id);
+    assert_eq!(task_count(&f).await, 1);
 }
 
 #[tokio::test]

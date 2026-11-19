@@ -22,13 +22,39 @@ impl Launcher for NoLaunch {
     }
 }
 
-struct NoInterpreter;
+/// Answers from a script, in order.
+#[derive(Default)]
+struct Scripted(std::sync::Mutex<std::collections::VecDeque<String>>);
 
 #[async_trait::async_trait]
-impl decide::Interpreter for NoInterpreter {
+impl decide::Interpreter for Scripted {
     async fn interpret(&self, _: &decide::Request) -> Result<String> {
-        anyhow::bail!("not used")
+        self.0.lock().unwrap().pop_front().ok_or_else(|| anyhow::anyhow!("no scripted answer"))
     }
+}
+
+/// A DM message as the bot stores it, after everything queued before it
+/// was delivered (both clocks).
+async fn dm(wa: &SqlitePool, msg_id: &str, text: &str) {
+    let now = chrono::Utc::now();
+    let before = (now - chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE outbound_queue SET status = 'sent', sent_at = ?1, wa_ts = ?2 WHERE status = 'pending'")
+        .bind(before)
+        .bind(now.timestamp() - 1)
+        .execute(wa)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO work_inbound (item_key, chat_id, wa_msg_id, text, received_at, input_kind, sender, wa_ts)
+         VALUES ('dm', 'chat', ?1, ?2, ?3, 'text', 'operator', ?4)",
+    )
+    .bind(msg_id)
+    .bind(text)
+    .bind(nucleus_core::timestamp::now())
+    .bind(now.timestamp())
+    .execute(wa)
+    .await
+    .unwrap();
 }
 
 fn sh(dir: &Path, script: &str) {
@@ -76,6 +102,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
     assert!(tools::test_instance_guard().is_none());
 
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
+    let interp = Arc::new(Scripted::default());
     assert!(tools::test_instance_guard().is_some());
     let ctx = Ctx {
         ws: ws.clone(),
@@ -89,7 +116,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         guard: Arc::new(publish::ScriptGuard { workspace_root: ws.clone() }),
         tools: Arc::new(pins),
         viewer: tokio::sync::OnceCell::new(),
-        interpreter: Arc::new(NoInterpreter),
+        interpreter: interp.clone(),
         public_url: None,
         approvals: Default::default(),
         agents: Default::default(),
@@ -108,8 +135,63 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
     assert!(e.downcast_ref::<TestInstanceRefused>().is_some(), "{e:#}");
     assert!(!ws.join("gh-ran").exists());
 
+    // Review P2-01 (a): a held issue run from a copied database, released
+    // from the terminal and through the inbound route: the release reads the
+    // issue live, and the spawn function refuses the gh start.
+    let (ev, _, _) = store::upsert_event(
+        &ctx.db,
+        &nucleus_core::work::NewEvent {
+            source: "github".into(),
+            external_id: "acme/widget#7".into(),
+            project: Some("acme/widget".into()),
+            kind: "issue".into(),
+            title: "Copied".into(),
+            body: "b".into(),
+            author: None,
+            labels: vec!["nucleus".into()],
+            url: None,
+            state: "open".into(),
+            created_at: None,
+            updated_at: None,
+            raw: serde_json::json!({}),
+            accepted: true,
+        },
+    )
+    .await
+    .unwrap();
+    let held = store::create_run(
+        &ctx.db,
+        &store::NewRun { event: &ev, repo: "acme/widget", rev_title: "Copied", rev_body: "b", gate_event_id: "labeled:7", label_event_id: None, gate_actor: "m", gate_at: "t" },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    sqlx::query("UPDATE runs SET stage = 'held', hold_stage = 'queued', hold_hash = 'a1b2c3d4e5f6' WHERE id = ?1").bind(held.id).execute(&ctx.db).await.unwrap();
+    assert!(pipeline::release(&ctx, held.id, Some("a1b2c3"), "cli").await.is_err());
+    for ddl in [
+        "CREATE TABLE IF NOT EXISTS work_inbound (id INTEGER PRIMARY KEY AUTOINCREMENT, item_key TEXT NOT NULL, chat_id TEXT NOT NULL,
+            wa_msg_id TEXT NOT NULL, text TEXT NOT NULL, received_at TEXT NOT NULL, input_kind TEXT NOT NULL DEFAULT 'text',
+            sender TEXT NOT NULL DEFAULT 'unknown', wa_ts INTEGER)",
+        "CREATE TABLE IF NOT EXISTS chat_turns (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS chat_inbound (ref TEXT PRIMARY KEY, chat_id TEXT NOT NULL, wa_msg_id TEXT, received_at TEXT NOT NULL,
+            turn_id TEXT, status TEXT NOT NULL)",
+    ] {
+        sqlx::query(ddl).execute(&ctx.wa).await.unwrap();
+    }
+    let n = held.id;
+    interp.0.lock().unwrap().push_back(format!(r#"{{"kind":"decision","item":{n},"decision":"release","question":null}}"#));
+    dm(&ctx.wa, "w1", &format!("release #{n}")).await;
+    pipeline::tick_inbound(&ctx).await.unwrap();
+    interp.0.lock().unwrap().push_back(r#"{"kind":"confirm","item":null,"decision":null,"question":null}"#.into());
+    dm(&ctx.wa, "w2", "yes").await;
+    pipeline::tick_inbound(&ctx).await.unwrap();
+    assert!(interp.0.lock().unwrap().is_empty(), "both messages were read");
+    assert_eq!(store::run(&ctx.db, n).await.unwrap().stage, "held", "not released");
+    assert!(!ws.join("gh-ran").exists());
+
     let log = tools::spawn_log();
     let log = &log[before..];
+    assert!(log.iter().any(|s| s.tool == Tool::Gh && s.refused.is_some()), "the release tried gh and was refused: {log:?}");
     assert!(log.iter().any(|s| s.tool == Tool::Git && s.refused.is_none()), "git ran for the clone");
     assert!(log.iter().all(|s| s.tool != Tool::Gh || s.refused.is_some()), "no gh start: {log:?}");
     let network = ["fetch", "push", "ls-remote", "clone", "pull"];

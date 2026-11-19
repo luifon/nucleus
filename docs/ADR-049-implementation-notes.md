@@ -1246,7 +1246,7 @@ is decided by the package that knows the changed files (P10); P3 records
 | After approval the lead cannot change items; a change request plans again (ruling Q10) | `store::request_change` (only while every item waits: the approved version's items are removed, the approval cleared, back to planning), `run_states::message` |
 | One short plan-ready notice with the link, no plan text | `finish_lead_turn` → existing `notice_plan_ready` through `run_messages.notice` and `flush_whatsapp` |
 | Nothing is dispatched | `run_states::step_run` does nothing in building |
-| Two processes never both start a lead turn | `store::claim_task_slot` (compare-and-set on `current_task_id IS NULL`) |
+| Two processes never both start a lead turn | `store::claim_task_slot` (claim before the task is created; see the P2 review fixes) |
 
 ### Changes to the P2 run table
 
@@ -1324,3 +1324,64 @@ fails when a new process command appears in `core/src/work`.
   WorkItem and WorkListItem regenerated.
 - WhatsApp bot `src/work.test.ts`: 18 passed (bot unchanged).
 - Not done: the plan's acceptance on the test instance.
+
+## P2 review fixes
+
+### P2-01: a disabled pipeline could still call GitHub
+
+`work release` (and a DM decision read through the approvals-only route
+`pipeline::tick_inbound`) reached `live_gate`, which reads the issue with
+gh, although `[work] enabled = false`; a gh pin existed whenever gh was
+installed.
+
+- Every instance: with the pipeline off, `pipeline::work_tools` builds no gh
+  client (`NoGh`, no gh pin) whether or not gh is installed; every command
+  or route that changes a run (`start_run`, `approve_plan`, `reply`,
+  `cancel`, `retry`, `release`, `dashboard_message`, `dashboard_answer`)
+  answers `PIPELINE_OFF` ("The work pipeline is off ([work] enabled =
+  false); nothing was changed."); the interpreter's pending list offers no
+  run decision (approval answers still use that path). Reading runs keeps
+  working. Test `with_the_pipeline_off_no_gh_is_started_and_every_change_is_refused`
+  (a held run, a recording gh executable, every change and the inbound
+  route: zero gh starts).
+- Test instance: the P3 spawn guard covers the path. Test
+  `work_test_instance_it` releases a copied held issue run from the
+  terminal and through the inbound route (a release decision and its
+  confirmation): the spawn function refuses the gh start, the run stays
+  held, the gh executable never ran.
+
+### P2-02: two processes could start two tasks for one run
+
+The cause was that a step recorded its task with a condition on the stage
+only. Now a step claims the run's task slot before it creates the task
+(`store::claim_task_slot`: `UPDATE … SET current_task_id = 'claim:<time>:<random>'
+WHERE stage = ? AND current_task_id IS NULL`), then replaces the claim with
+the task id (`bind_claimed_task`). The process whose claim fails creates and
+launches nothing (`SlotTaken`, not a step error). A claim left by a crash
+between the claim and the task's creation is cleared after
+`CLAIM_STALE_SECS` (600 s), and the step starts again. Both the issue
+pipeline's `start_task` and the lead's `start_lead_task` use it. Tests:
+`two_contexts_without_a_shared_lock_start_exactly_one_task` (two contexts
+step the same run from the same snapshot, at the same time, on the eval
+step and on the lead's step: one task created, one launched) and
+`a_claim_left_by_a_crash_is_cleared_and_the_step_starts_again`.
+
+Commit `b02681ba` (P1 before its fix) is an intermediate commit that takes
+the lock `run-<n>`; it must never be installed. No second lock was added
+for it.
+
+**OPEN (install path, not this package):** an install does not stop older
+interval jobs and wait for them before it replaces the binary and a new
+build migrates the database (`generations install` restarts only resident
+jobs, after the binary is replaced; macOS `launchctl kickstart -k`, systemd
+the same). The claim makes a lost lock unable to start two tasks, but an
+older process can still act on a migrated database until it ends.
+
+### P2-03: the writer's checks were tested only separately
+
+Test `insert_plan_items_refuses_every_invalid_plan_and_writes_nothing`
+sends every invalid plan (empty, too many items, bad key, long key,
+duplicate key, level lead, self dependency, unknown dependency, cycle)
+through `insert_plan_items` inside a transaction and checks the refusal and
+unchanged item, dependency and transition counts. With the call to
+`check_plan` removed from the writer, the test fails.

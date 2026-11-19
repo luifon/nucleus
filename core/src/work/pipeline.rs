@@ -106,7 +106,13 @@ pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(
         let clones_dir = crate::instance::resolve(&clones).context("resolving the work clones folder")?;
         super::tools::enter_test_instance(super::tools::TestInstanceGuard { remotes, clones_dir })?;
     }
-    let need_gh = !test_instance && work.enabled && !work.repos.is_empty();
+    // With the pipeline off no gh client exists at all, whether or not gh is
+    // installed (review P2-01): nothing of the pipeline runs then.
+    if !work.enabled {
+        super::tools::git_pin()?;
+        return Ok((super::tools::ToolPins { gh: None }, Arc::new(github::NoGh)));
+    }
+    let need_gh = !test_instance && !work.repos.is_empty();
     let tools = super::tools::ToolPins::pin(&work.github.gh_bin, need_gh)?;
     let gh: Arc<dyn GhRunner> = match &tools.gh {
         Some(pin) => Arc::new(github::GhCli { pin: pin.clone() }),
@@ -481,6 +487,7 @@ pub const MAX_GOAL_CHARS: usize = 8_000;
 /// becomes an operator event (source `terminal`) that the run is bound to;
 /// the run starts in `queued`, and the next tick makes the lead's clone.
 pub async fn start_run(ctx: &Ctx, repo: &str, goal: &str) -> Result<Run> {
+    pipeline_on(ctx)?;
     let goal = goal.trim();
     if goal.is_empty() {
         return refuse("The goal is empty.".into());
@@ -840,6 +847,7 @@ pub struct DashboardOutcome {
 /// The message has no WhatsApp timestamps: it can answer a question stored
 /// before its arrival stamp, taken before anything else.
 pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -> Result<DashboardOutcome> {
+    pipeline_on(ctx)?;
     let arrived_at = crate::timestamp::now();
     let text = reply_text(text)?;
     let run = store::run(&ctx.db, n).await?;
@@ -884,6 +892,7 @@ pub enum ReplyKind {
 /// no that the interpreter reads as an answer ([`settle`]). Refused when the
 /// question is no longer open (answered, replaced or expired).
 pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Result<DashboardOutcome> {
+    pipeline_on(ctx)?;
     let now = crate::timestamp::now();
     let origin = Origin::Dashboard { run: n };
     let msg_ref = dashboard_ref(n)?;
@@ -1433,6 +1442,11 @@ async fn answer_line(ctx: &Ctx, line: &str, msg_ref: &str) -> Result<()> {
 /// `waiting`; any open run can be cancelled from the DM).
 async fn pending_decisions(ctx: &Ctx) -> Result<Vec<decide::Pending>> {
     let mut out = Vec::new();
+    // With the pipeline off no run decision is offered (approval answers
+    // still use this path).
+    if !ctx.cfg.enabled {
+        return Ok(out);
+    }
     for id in store::active_run_ids(&ctx.db).await? {
         let Ok(run) = store::run(&ctx.db, id).await else { continue };
         if let Some(p) = pending_for(ctx, &run).await {
@@ -1898,6 +1912,19 @@ async fn run_approval(ctx: &Ctx, origin: &Origin, request: i64, allow: bool, has
 
 // ── operator actions ─────────────────────────────────────────────────────
 
+/// The text every command or route that changes a run answers while the
+/// pipeline is off (review P2-01). Reading runs keeps working.
+pub const PIPELINE_OFF: &str = "The work pipeline is off ([work] enabled = false); nothing was changed.";
+
+/// Refuse a change to a run while the pipeline is off.
+fn pipeline_on(ctx: &Ctx) -> Result<()> {
+    if ctx.cfg.enabled {
+        Ok(())
+    } else {
+        refuse(PIPELINE_OFF.into())
+    }
+}
+
 fn refuse<T>(msg: String) -> Result<T> {
     Err(anyhow::Error::new(Refusal(msg)))
 }
@@ -1910,6 +1937,7 @@ pub async fn approve_plan(ctx: &Ctx, n: i64, version: Option<u32>, via: &str) ->
 }
 
 async fn approve_plan_caused(ctx: &Ctx, n: i64, version: Option<u32>, via: &str, cause: Option<&str>) -> Result<Run> {
+    pipeline_on(ctx)?;
     let run = store::run(&ctx.db, n).await?;
     if run.on_run_states() {
         return run_states::approve(ctx, &run, version, via, cause).await;
@@ -1974,6 +2002,7 @@ pub struct ReplyOutcome {
 /// is saved and the outcome says that no agent reads it. It is not sent to
 /// WhatsApp.
 pub async fn reply(ctx: &Ctx, n: i64, text: &str, via: &str) -> Result<ReplyOutcome> {
+    pipeline_on(ctx)?;
     let text = reply_text(text)?;
     let run = store::run(&ctx.db, n).await?;
     if run.on_run_states() {
@@ -2013,6 +2042,7 @@ pub async fn cancel(ctx: &Ctx, n: i64, via: &str) -> Result<Run> {
 }
 
 async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Result<Run> {
+    pipeline_on(ctx)?;
     let run = store::run(&ctx.db, n).await?;
     if run.on_run_states() {
         return run_states::cancel(ctx, &run, via, cause).await;
@@ -2041,6 +2071,7 @@ async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Res
 
 /// Resume a failed or blocked run at the stage it stopped in.
 pub async fn retry(ctx: &Ctx, n: i64, via: &str) -> Result<Run> {
+    pipeline_on(ctx)?;
     let run = store::run(&ctx.db, n).await?;
     if run.on_run_states() {
         return run_states::retry(ctx, &run, via).await;
@@ -2075,6 +2106,7 @@ pub async fn release(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str) -> Result
 }
 
 async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause: Option<&str>) -> Result<Run> {
+    pipeline_on(ctx)?;
     let run = store::run(&ctx.db, n).await?;
     if run.on_run_states() && run.run_state() != Some(run_state::RunState::Held) {
         return refuse(format!("#{n} is not held (it is {}); there is nothing to release.", run.stage));
@@ -2255,6 +2287,9 @@ async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
                     r.steps.push(format!("#{} {} → {}", run.id, before, now.stage));
                 }
             }
+        }
+        Err(e) if e.downcast_ref::<SlotTaken>().is_some() => {
+            tracing::info!(run = run.id, "work: another process started this run's task");
         }
         Err(e) => {
             let msg = format!("{e:#}");
@@ -2585,6 +2620,15 @@ enum TaskState {
 
 async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
     let Some(id) = &run.current_task_id else { return Ok(TaskState::None) };
+    // Another process claimed the slot and is creating its task; a claim
+    // left by a crash is cleared after a while and the step starts again.
+    if let Some(age) = store::claim_age_secs(id) {
+        if age > store::CLAIM_STALE_SECS {
+            store::release_claim(&ctx.db, run.id, id).await?;
+            return Ok(TaskState::Running);
+        }
+        return Ok(TaskState::Running);
+    }
     let t = match tasks::get(&ctx.tasks_db, id, &Scope::Operator).await {
         Ok(t) => t,
         Err(_) => return Ok(TaskState::Ended { id: id.clone(), why: "the task is missing from the ledger".into() }),
@@ -2599,9 +2643,24 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
     })
 }
 
+/// Another process claimed the run's task slot first: this step creates
+/// nothing (review P2-02). Not a step error.
+#[derive(Debug)]
+pub(crate) struct SlotTaken;
+
+impl std::fmt::Display for SlotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another process started this run's task")
+    }
+}
+impl std::error::Error for SlotTaken {}
+
 /// Create a stage task (a child of the run's previous task), record it on
-/// the run, and start its worker. When the run left `stage` meanwhile,
-/// the task is cancelled and an error returned.
+/// the run, and start its worker. The run's task slot is claimed first
+/// (`store::claim_task_slot`, a compare-and-set on no current task), so two
+/// processes never both create a task for one run; the one that loses
+/// creates nothing ([`SlotTaken`]). When the run left `stage` meanwhile, the
+/// task is cancelled and an error returned.
 async fn start_task(
     ctx: &Ctx,
     run: &Run,
@@ -2617,7 +2676,10 @@ async fn start_task(
         links.push(("issue".to_string(), ev.external_id.clone()));
     }
     let agent = engineer_agent(ctx, run).await?;
-    let task = tasks::create(
+    let Some(claim) = store::claim_task_slot(&ctx.db, run.id, stage.as_str()).await? else {
+        return Err(anyhow::Error::new(SlotTaken));
+    };
+    let created = tasks::create(
         &ctx.tasks_db,
         NewTask {
             kind: kind.into(),
@@ -2648,8 +2710,15 @@ async fn start_task(
         },
         &Scope::Operator,
     )
-    .await?;
-    if !store::update(&ctx.db, run.id, stage, vec![("current_task_id", task.id.clone().into())]).await? {
+    .await;
+    let task = match created {
+        Ok(t) => t,
+        Err(e) => {
+            store::release_claim(&ctx.db, run.id, &claim).await?;
+            return Err(e);
+        }
+    };
+    if !store::bind_claimed_task(&ctx.db, run.id, &claim, &task.id).await? {
         let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
         bail!("item #{} left the {} stage while its task was created", run.id, stage.as_str());
     }

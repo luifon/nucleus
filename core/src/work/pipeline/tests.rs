@@ -4221,3 +4221,54 @@ async fn a_revert_of_a_merged_pull_request_is_recorded_for_the_track_record() {
 }
 
 mod run_states;
+
+/// Review P2-01 (b): with `[work] enabled = false` no gh client exists,
+/// whether or not gh is installed, and every change to a run is refused with
+/// one clear text, also through the approvals-only inbound route; reading
+/// runs keeps working.
+#[tokio::test]
+async fn with_the_pipeline_off_no_gh_is_started_and_every_change_is_refused() {
+    let mut f = fixture().await;
+    accept(&f, 1).await;
+    admit_events(&f.ctx, &mut TickReport::default()).await.unwrap();
+    // A held run, as a copied database brings one.
+    sqlx::query("UPDATE runs SET stage = 'held', hold_stage = 'queued', hold_hash = 'a1b2c3d4e5f6' WHERE id = 1").execute(&f.ctx.db).await.unwrap();
+    // The production construction of the gh client, with a recording gh.
+    let gh_file = f.ctx.ws.join("gh-recording");
+    std::fs::write(&gh_file, format!("#!/bin/sh\ntouch '{}'\necho '{{}}'\n", f.ctx.ws.join("gh-ran").display())).unwrap();
+    sh(&f.ctx.ws, "chmod +x gh-recording");
+    let mut cfg = f.ctx.cfg.clone();
+    cfg.enabled = false;
+    cfg.github.gh_bin = gh_file.to_string_lossy().into_owned();
+    let (tools, gh) = work_tools(&f.ctx.ws, &cfg, false).unwrap();
+    assert!(tools.gh.is_none(), "no gh pin while the pipeline is off");
+    f.ctx.gh = gh;
+    f.ctx.tools = Arc::new(tools);
+    f.ctx.cfg = cfg;
+    let before = f.gh.calls.lock().unwrap().len();
+
+    // The terminal: release, cancel, retry, approve, reply and start answer the same refusal.
+    for e in [
+        release(&f.ctx, 1, Some("a1b2c3"), "cli").await.map(|_| ()).unwrap_err(),
+        cancel(&f.ctx, 1, "cli").await.map(|_| ()).unwrap_err(),
+        retry(&f.ctx, 1, "cli").await.map(|_| ()).unwrap_err(),
+        approve_plan(&f.ctx, 1, None, "cli").await.map(|_| ()).unwrap_err(),
+        reply(&f.ctx, 1, "hello", "cli").await.map(|_| ()).unwrap_err(),
+        start_run(&f.ctx, "acme/widget", "goal").await.map(|_| ()).unwrap_err(),
+        dashboard_message(&f.ctx, 1, "release it", ReplyKind::Text).await.map(|_| ()).unwrap_err(),
+    ] {
+        assert_eq!(e.to_string(), PIPELINE_OFF);
+        assert!(e.downcast_ref::<Refusal>().is_some());
+    }
+    // The approvals-only inbound route: a DM decision on the run is not
+    // offered and nothing changes.
+    f.ctx.approvals.enabled = true;
+    inbound_dm(&f, "off-1", "release #1").await;
+    tick_inbound(&f.ctx).await.unwrap();
+    assert_eq!(run1(&f).await.stage, "held");
+    // Reading keeps working.
+    assert_eq!(store::list_runs(&f.ctx.db, false, 10).await.unwrap().len(), 1);
+    // No gh started: neither the recording executable nor the fixture's fake.
+    assert!(!f.ctx.ws.join("gh-ran").exists());
+    assert_eq!(f.gh.calls.lock().unwrap().len(), before);
+}

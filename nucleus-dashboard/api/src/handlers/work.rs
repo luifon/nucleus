@@ -906,7 +906,8 @@ mod tests {
         use nucleus_core::work::run_state::{RunEvent, RunState, Who};
         let r = pipeline::start_run(c, "acme/widget", "Add a health endpoint").await.unwrap();
         assert!(store::advance_run(&c.db, r.id, RunState::Queued, RunEvent::Prepared, Who::Code, "test", vec![], None).await.unwrap());
-        assert!(store::claim_task_slot(&c.db, r.id, RunState::Planning, "lead-1").await.unwrap());
+        let claim = store::claim_task_slot(&c.db, r.id, RunState::Planning.as_str()).await.unwrap().unwrap();
+        assert!(store::bind_claimed_task(&c.db, r.id, &claim, "lead-1").await.unwrap());
         let json = format!(
             r#"{{"result_mode":"{mode}","criteria":{{"change_size":"small","schema_impact":false,"security_impact":false,"public_api_impact":false,"confidence":0.9}},"items":[{{"key":"a","title":"T","goal":"G","level":"hard","depends_on":[]}}]}}"#
         );

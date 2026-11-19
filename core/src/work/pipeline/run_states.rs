@@ -58,6 +58,9 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
                 }
             }
         }
+        Err(e) if e.downcast_ref::<SlotTaken>().is_some() => {
+            tracing::info!(run = run.id, "work: another process started this run's lead task");
+        }
         Err(e) => {
             let msg = format!("{e:#}");
             r.errors.push(format!("#{} {}: {msg}", run.id, run.stage));
@@ -98,7 +101,7 @@ async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<()> {
 /// Queued: fetch the mirror and make the lead's read-only clone, then
 /// planning. The goal is the operator's own text: there is no issue text
 /// to check for hidden content.
-async fn step_queued(ctx: &Ctx, run: &Run) -> Result<()> {
+pub(super) async fn step_queued(ctx: &Ctx, run: &Run) -> Result<()> {
     let repo = repo_cfg(ctx, run)?;
     let wd = clones_dir(ctx)?;
     let remote = remote_for(ctx, &run.repo)?;
@@ -194,7 +197,10 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
     let ev = store::event(&ctx.db, run.event_id).await?;
     let links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
     let agent = engineer_agent(ctx, run).await?;
-    let task = tasks::create(
+    let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Planning.as_str()).await? else {
+        return Err(anyhow::Error::new(SlotTaken));
+    };
+    let created = tasks::create(
         &ctx.tasks_db,
         NewTask {
             kind: "work-lead".into(),
@@ -213,8 +219,15 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
         },
         &Scope::Operator,
     )
-    .await?;
-    if !store::claim_task_slot(&ctx.db, run.id, RS::Planning, &task.id).await? {
+    .await;
+    let task = match created {
+        Ok(t) => t,
+        Err(e) => {
+            store::release_claim(&ctx.db, run.id, &claim).await?;
+            return Err(e);
+        }
+    };
+    if !store::bind_claimed_task(&ctx.db, run.id, &claim, &task.id).await? {
         let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
         bail!("run #{} left planning while its lead task was created", run.id);
     }
