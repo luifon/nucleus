@@ -391,10 +391,13 @@ pub const BUILDER_KIND: &str = "work-build";
 /// - the request names a task, which exists in the task ledger, has origin
 ///   `pipeline` and kind `work-build` (a builder; no other task kind uses
 ///   clone routes yet), and is placed on the request's target node;
+/// - the clone is that task's own: the clone id in the route equals
+///   `node::clone_id_for_task` of the named task, and a reserve's body
+///   names that task (P8 fix round, M1);
 /// - reserve, bundle upload and prepare: the task is queued or running;
 /// - collect, the result fetch, the run (its body a build run) and the
-///   run's status: the task is queued or running, or finished as `done`
-///   at most `collect_window` ago;
+///   run's status: the task is running, or finished as `done` at most
+///   `collect_window` ago (P8 fix round, L1: not while it is queued);
 /// - delete: the task is queued or running, or finished (in any state) at
 ///   most [`CLONE_DELETE_WINDOW`] ago.
 ///
@@ -415,7 +418,30 @@ pub fn decide_clone(route: &Route, req: &SignRequest, facts: Option<&TaskFacts>,
     if f.host.as_deref() != Some(req.target.as_str()) {
         bail!("task {task_id} is not placed on {}", req.target);
     }
+    // The clone must be the named task's own (M1).
+    let own = super::clone_id_for_task(task_id).context("not a task id")?;
+    let clone_id = match route {
+        Route::CloneReserve => {
+            let body: super::CloneCreate = serde_json::from_str(&req.body).context("the reserve is not a clone reserve")?;
+            if body.task_id != task_id {
+                bail!("the reserve is for another task");
+            }
+            None
+        }
+        Route::CloneUpload(c)
+        | Route::ClonePrepare(c)
+        | Route::CloneRun(c)
+        | Route::CloneRunStatus(c)
+        | Route::CloneCollect(c)
+        | Route::CloneDownload(c)
+        | Route::CloneDelete(c) => Some(c.as_str()),
+        _ => bail!("not a clone route"),
+    };
+    if clone_id.is_some_and(|c| c != own) {
+        bail!("the clone is not task {task_id}'s clone");
+    }
     let live = matches!(f.status.as_str(), "queued" | "running");
+    let running = f.status == "running";
     let finished_ago = f
         .finished_at
         .as_deref()
@@ -430,9 +456,9 @@ pub fn decide_clone(route: &Route, req: &SignRequest, facts: Option<&TaskFacts>,
             if body.kind != super::CommandKind::Build {
                 bail!("a builder task's clone runs only its build command");
             }
-            live || (f.status == "done" && within(collect_window))
+            running || (f.status == "done" && within(collect_window))
         }
-        Route::CloneCollect(_) | Route::CloneDownload(_) | Route::CloneRunStatus(_) => live || (f.status == "done" && within(collect_window)),
+        Route::CloneCollect(_) | Route::CloneDownload(_) | Route::CloneRunStatus(_) => running || (f.status == "done" && within(collect_window)),
         Route::CloneDelete(_) => live || within(CLONE_DELETE_WINDOW),
         _ => bail!("not a clone route"),
     };
@@ -788,7 +814,10 @@ pub(crate) mod tests {
 
     // ── the clone rule (ADR-049 P8) ────────────────────────────────────
 
-    const CID: &str = "0123456789abcdef0123456789abcdef";
+    /// The clone id of the test builder task (P8 fix round, M1).
+    fn cid() -> String {
+        super::super::clone_id_for_task(BTASK).unwrap()
+    }
     const BTASK: &str = "fedcba9876543210fedcba9876543210";
 
     fn clone_req(method: &str, path: &str, body: &str) -> SignRequest {
@@ -816,6 +845,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn reserve_body(task: &str) -> String {
+        serde_json::json!({"task_id": task, "repo": "acme/widget", "base_sha": "a".repeat(40), "candidates": []}).to_string()
+    }
+
     fn build_body() -> String {
         serde_json::json!({"repo": "acme/widget", "kind": "build", "timeout_secs": 60}).to_string()
     }
@@ -823,14 +856,14 @@ pub(crate) mod tests {
     /// Every clone route, with its method, path and a body.
     fn clone_routes() -> Vec<(&'static str, Route, SignRequest)> {
         vec![
-            ("reserve", Route::CloneReserve, clone_req("POST", "/v1/clones", "{}")),
-            ("upload", Route::CloneUpload(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/bundle"), "{}")),
-            ("prepare", Route::ClonePrepare(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/prepare"), "{}")),
-            ("run", Route::CloneRun(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/run"), &build_body())),
-            ("run status", Route::CloneRunStatus(CID.into()), clone_req("GET", &format!("/v1/clones/{CID}/run"), "")),
-            ("collect", Route::CloneCollect(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/collect"), "{}")),
-            ("fetch", Route::CloneDownload(CID.into()), clone_req("GET", &format!("/v1/clones/{CID}/bundle?offset=0"), "")),
-            ("delete", Route::CloneDelete(CID.into()), clone_req("DELETE", &format!("/v1/clones/{CID}"), "")),
+            ("reserve", Route::CloneReserve, clone_req("POST", "/v1/clones", &reserve_body(BTASK))),
+            ("upload", Route::CloneUpload(cid()), clone_req("POST", &format!("/v1/clones/{}/bundle", cid()), "{}")),
+            ("prepare", Route::ClonePrepare(cid()), clone_req("POST", &format!("/v1/clones/{}/prepare", cid()), "{}")),
+            ("run", Route::CloneRun(cid()), clone_req("POST", &format!("/v1/clones/{}/run", cid()), &build_body())),
+            ("run status", Route::CloneRunStatus(cid()), clone_req("GET", &format!("/v1/clones/{}/run", cid()), "")),
+            ("collect", Route::CloneCollect(cid()), clone_req("POST", &format!("/v1/clones/{}/collect", cid()), "{}")),
+            ("fetch", Route::CloneDownload(cid()), clone_req("GET", &format!("/v1/clones/{}/bundle?offset=0", cid()), "")),
+            ("delete", Route::CloneDelete(cid()), clone_req("DELETE", &format!("/v1/clones/{}", cid()), "")),
         ]
     }
 
@@ -847,10 +880,10 @@ pub(crate) mod tests {
         for (m, p) in [
             ("POST", "/v1/clones/ABC/prepare"),
             ("POST", "/v1/clones/0123/prepare"),
-            ("GET", &*format!("/v1/clones/{CID}/bundle?offset=1&x=2")),
-            ("GET", &*format!("/v1/clones/{CID}/bundle")),
-            ("POST", &*format!("/v1/clones/{CID}/write")),
-            ("PUT", &*format!("/v1/clones/{CID}")),
+            ("GET", &*format!("/v1/clones/{}/bundle?offset=1&x=2", cid())),
+            ("GET", &*format!("/v1/clones/{}/bundle", cid())),
+            ("POST", &*format!("/v1/clones/{}/write", cid())),
+            ("PUT", &*format!("/v1/clones/{}", cid())),
             ("DELETE", "/v1/clones"),
         ] {
             assert_eq!(route(m, p), None, "{m} {p}");
@@ -863,7 +896,8 @@ pub(crate) mod tests {
         let window = CLONE_COLLECT_WINDOW_MIN.as_secs() as i64;
         // (state, finished seconds ago) → routes signed
         let cases: Vec<(TaskFacts, &[&str])> = vec![
-            (builder("queued", None), &["reserve", "upload", "prepare", "run", "run status", "collect", "fetch", "delete"]),
+            // L1: a queued builder only makes its clone (and may delete it).
+            (builder("queued", None), &["reserve", "upload", "prepare", "delete"]),
             (builder("running", None), &["reserve", "upload", "prepare", "run", "run status", "collect", "fetch", "delete"]),
             (builder("done", Some(60)), &["run", "run status", "collect", "fetch", "delete"]),
             (builder("done", Some(window + 60)), &["delete"]),
@@ -902,11 +936,20 @@ pub(crate) mod tests {
                 assert!(!signs(&r, &req, &bad), "{name}: {bad:?}");
             }
         }
-        let run = Route::CloneRun(CID.into());
-        let tests = clone_req("POST", &format!("/v1/clones/{CID}/run"), &serde_json::json!({"repo": "acme/widget", "kind": "tests", "timeout_secs": 60}).to_string());
+        // M1: another task's clone, and a reserve for another task.
+        let other = super::super::clone_id_for_task("00000000000000000000000000000000").unwrap();
+        for (m, p) in [("POST", format!("/v1/clones/{other}/collect")), ("DELETE", format!("/v1/clones/{other}")), ("POST", format!("/v1/clones/{other}/run"))] {
+            let req = clone_req(m, &p, &build_body());
+            let r = route(m, &p).unwrap();
+            assert!(!signs(&r, &req, &ok), "{m} {p}: another task's clone was signed");
+        }
+        let foreign = clone_req("POST", "/v1/clones", &reserve_body("00000000000000000000000000000000"));
+        assert!(!signs(&Route::CloneReserve, &foreign, &ok));
+        let run = Route::CloneRun(cid());
+        let tests = clone_req("POST", &format!("/v1/clones/{}/run", cid()), &serde_json::json!({"repo": "acme/widget", "kind": "tests", "timeout_secs": 60}).to_string());
         assert!(!signs(&run, &tests, &ok));
         let with_command =
-            clone_req("POST", &format!("/v1/clones/{CID}/run"), &serde_json::json!({"repo": "acme/widget", "kind": "build", "timeout_secs": 60, "command": "x"}).to_string());
+            clone_req("POST", &format!("/v1/clones/{}/run", cid()), &serde_json::json!({"repo": "acme/widget", "kind": "build", "timeout_secs": 60, "command": "x"}).to_string());
         assert!(!signs(&run, &with_command, &ok));
         // The window follows a longer configured build-check limit.
         assert_eq!(clone_collect_window(30), CLONE_COLLECT_WINDOW_MIN);
@@ -921,7 +964,7 @@ pub(crate) mod tests {
         ledger.0.lock().unwrap().insert(BTASK.to_string(), builder("running", None));
         let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
-        let req = clone_req("POST", &format!("/v1/clones/{CID}/prepare"), "{}");
+        let req = clone_req("POST", &format!("/v1/clones/{}/prepare", cid()), "{}");
         assert!(p.handle(&key, 501, Some(4242), &req).await.is_ok());
         ledger.0.lock().unwrap().insert(BTASK.to_string(), TaskFacts { origin: "operator".into(), ..builder("running", None) });
         assert!(p.handle(&key, 501, Some(4242), &req).await.is_err());

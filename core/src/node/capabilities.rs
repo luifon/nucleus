@@ -42,6 +42,13 @@ pub struct Capabilities {
     /// the field (an older build) is a live instance's.
     #[serde(default)]
     pub test_instance: bool,
+    /// The work repositories this node holds a build command for, with the
+    /// command's digest (`node::command_digest`), from its own
+    /// `[[work.repos]]` (ADR-049 P8 fix round, M4). Set by the daemon;
+    /// placement chooses for an item only a node with the control plane's
+    /// command for the item's repository.
+    #[serde(default)]
+    pub work_builds: std::collections::BTreeMap<String, String>,
 }
 
 impl Capabilities {
@@ -182,6 +189,7 @@ pub fn detect(cfg: &NodesConfig, active: u32) -> Capabilities {
         control_plane: false,
         vault: false,
         test_instance: cfg.test_instance,
+        work_builds: Default::default(),
     }
 }
 

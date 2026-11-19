@@ -3298,6 +3298,25 @@ mod tests {
         assert_ne!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
     }
 
+    /// P8 fix round (L6): a queued task gets a node host and folder only
+    /// when it is pinned to that node and still queued.
+    #[tokio::test]
+    async fn set_queued_remote_needs_the_pin_and_a_queued_task() {
+        let (_d, pool) = temp_pool().await;
+        let mut nt = new_task("builder");
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(!set_queued_remote(&pool, &t.id, "laptop", None).await.unwrap(), "another node than the pin");
+        assert!(set_queued_remote(&pool, &t.id, "homelab", Some(Path::new("/srv/roots/acme__widget/clone-x"))).await.unwrap());
+        let got = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        assert_eq!((got.host.as_deref(), got.workdir.as_deref()), (Some("homelab"), Some("/srv/roots/acme__widget/clone-x")));
+        assert!(set_queued_remote(&pool, &t.id, "homelab", Some(Path::new("relative"))).await.is_err());
+        let unpinned = create(&pool, new_task("plain"), &Scope::Operator).await.unwrap();
+        assert!(!set_queued_remote(&pool, &unpinned.id, "homelab", None).await.unwrap(), "a task without the pin");
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        assert!(!set_queued_remote(&pool, &t.id, "homelab", None).await.unwrap(), "a task no longer queued");
+    }
+
     /// ADR-049 §3.2 (runs package P4): a task whose working directory is a
     /// folder on a node (an item's clone there) is created without a local
     /// folder, placed on that node only, and started there in that folder;

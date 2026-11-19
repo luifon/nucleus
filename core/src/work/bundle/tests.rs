@@ -369,18 +369,22 @@ async fn two_test_nodes_prepare_run_collect_verify_and_delete() {
     let (s, l) = (spec(), limits());
     let mut commits = Vec::new();
     for (k, n) in nodes.iter().enumerate() {
-        let c = put_clone(&n.client, &p.mirror, REPO, &p.base, Some("nucleus/item-1")).await.unwrap();
+        let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, Some("nucleus/item-1")).await.unwrap();
         let path = PathBuf::from(&c.path);
         assert!(path.starts_with(&n.root), "{}", c.path);
         assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "one\n");
         assert_eq!(sh(&path, "git rev-parse --abbrev-ref HEAD"), "nucleus/item-1");
         // The agent's work.
         std::fs::write(path.join(format!("b{k}.txt")), "built\n").unwrap();
+        // A build run needs a collected commit (P8 fix round, H1).
+        assert!(run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(60)).await.is_err());
+        let target = format!("refs/nucleus/run-1/item-{k}");
+        let commit = collect_clone(&n.client, &p.mirror, &p.remote, &c, &s, &l, &target, None).await.unwrap().expect("a change");
+        // The build run checks out exactly the collected commit.
         let ran = run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(60)).await.unwrap();
         assert_eq!(ran.status, "passed", "{}", ran.output);
         assert!(ran.output.contains("configured-command-ran"));
-        let target = format!("refs/nucleus/run-1/item-{k}");
-        let commit = collect_clone(&n.client, &p.mirror, &p.remote, &c, &s, &l, &target, None).await.unwrap().expect("a change");
+        assert_eq!(ran.commit.as_deref(), Some(commit.as_str()));
         assert_eq!(sh(&p.mirror, &format!("git --git-dir=. rev-parse {target}")), commit);
         assert_eq!(sh(&p.mirror, &format!("git --git-dir=. rev-parse {commit}^")), p.base);
         assert_eq!(sh(&p.mirror, &format!("git --git-dir=. show {commit}:b{k}.txt")), "built");
@@ -394,19 +398,19 @@ async fn two_test_nodes_prepare_run_collect_verify_and_delete() {
 
     // A second clone on the same node: the node has the base, no bundle.
     let n = &nodes[0];
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     delete_clone(&n.client, &c).await.unwrap();
     // A newer base: the bundle builds on what the node's mirror has.
     advance(&mut p, "c.txt").await;
     let created = n
         .client
-        .create_clone(&CloneCreate { repo: REPO.into(), base_sha: p.base.clone(), candidates: candidates(&p.mirror, &p.base).await.unwrap() })
+        .create_clone(&CloneCreate { task_id: fresh_task(), repo: REPO.into(), base_sha: p.base.clone(), candidates: candidates(&p.mirror, &p.base).await.unwrap() })
         .await
         .unwrap();
     assert!(!created.has_base);
     assert_eq!(created.have.len(), 1, "the node holds the previous base");
     n.client.delete_clone(&created.clone_id).await.unwrap();
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     assert!(PathBuf::from(&c.path).join("c.txt").is_file());
     // An unchanged clone collects to nothing.
     assert_eq!(collect_clone(&n.client, &p.mirror, &p.remote, &c, &s, &l, "refs/nucleus/run-2/item-a", None).await.unwrap(), None);
@@ -426,7 +430,7 @@ async fn the_node_imports_with_the_control_planes_rules() {
     let p = primary().await;
     let n = node(true).await;
     let (s, l) = (spec(), limits());
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let path = PathBuf::from(&c.path);
     // The agent plants git configuration and hooks that would run if git
     // ran in the clone.
@@ -472,7 +476,7 @@ async fn clone_paths_never_go_through_a_link() {
     let p = primary().await;
     let n = node_cmd(true, Some("touch ran")).await;
     let (s, l) = (spec(), limits());
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let path = PathBuf::from(&c.path);
     let elsewhere = n.ws.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -498,7 +502,7 @@ async fn clone_paths_never_go_through_a_link() {
     let repo_dir = git::repo_dir(&n.root, REPO);
     std::fs::rename(&repo_dir, n.ws.join("moved")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &repo_dir).unwrap();
-    let e = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap_err();
+    let e = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap_err();
     assert!(format!("{e:#}").contains("symlink"), "{e:#}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1, "nothing was made through the link");
 }
@@ -509,14 +513,15 @@ async fn clone_paths_never_go_through_a_link() {
 async fn delete_removes_only_its_own_clone() {
     let p = primary().await;
     let n = node(true).await;
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let neighbour = git::repo_dir(&n.root, REPO).join(format!("clone-{}", "f".repeat(32)));
     std::fs::create_dir_all(&neighbour).unwrap();
     delete_clone(&n.client, &c).await.unwrap();
     assert!(!PathBuf::from(&c.path).exists());
     assert!(neighbour.is_dir());
-    // A made-up id is not found; the neighbour stays.
-    assert!(n.client.delete_clone(&"f".repeat(32)).await.is_err());
+    // A made-up id: the node answers that it holds no such clone (a typed
+    // answer, P8 fix round M2); the neighbour stays.
+    assert_eq!(n.client.delete_clone(&"f".repeat(32)).await.unwrap(), crate::node::client::Deleted::Absent);
     assert!(neighbour.is_dir());
 }
 
@@ -527,7 +532,7 @@ async fn prepare_runs_once_and_a_working_session_blocks_the_clone() {
     let p = primary().await;
     let n = node(true).await;
     let (s, l) = (spec(), limits());
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let again = n.client.prepare_clone(&c.clone_id, &ClonePrepare { bundle_len: 0, bundle_sha256: String::new(), branch: None }).await;
     assert!(format!("{:#}", again.unwrap_err()).contains("prepare runs once"));
     let task = "0123456789abcdef0123456789abcdef";
@@ -561,8 +566,8 @@ async fn prepare_runs_once_and_a_working_session_blocks_the_clone() {
 async fn the_run_is_the_nodes_configured_command_only() {
     let p = primary().await;
     let n = node_cmd(true, Some("echo \"n=$# 0=$0\"")).await;
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
-    for kind in [CommandKind::Build, CommandKind::Tests] {
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
+    for kind in [CommandKind::Tests] {
         let r = run_in_clone(&n.client, &c, REPO, kind, Duration::from_secs(10)).await.unwrap();
         assert_eq!((r.status.as_str(), r.output.trim()), ("passed", "n=0 0=sh"));
     }
@@ -585,14 +590,14 @@ async fn the_run_is_the_nodes_configured_command_only() {
     // Exit status and time limit.
     for (cmd, want, limit) in [("exit 3", "failed", 10), ("sleep 5", "timeout", 1)] {
         let n = node_cmd(true, Some(cmd)).await;
-        let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
-        assert_eq!(run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(limit)).await.unwrap().status, want);
+        let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
+        assert_eq!(run_in_clone(&n.client, &c, REPO, CommandKind::Tests, Duration::from_secs(limit)).await.unwrap().status, want);
         delete_clone(&n.client, &c).await.unwrap();
     }
     // A node whose settings have no command for the repository.
     for cmd in [None, Some("  ")] {
         let n = node_cmd(true, cmd).await;
-        let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+        let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
         let e = run_in_clone(&n.client, &c, REPO, CommandKind::Tests, Duration::from_secs(5)).await.unwrap_err();
         assert!(format!("{e:#}").contains("no Tests command"), "{e:#}");
         delete_clone(&n.client, &c).await.unwrap();
@@ -621,34 +626,14 @@ async fn every_clone_route_checks_the_caller_before_the_body() {
     let http = reqwest::Client::new();
     for (method, path) in &routes {
         // A test caller at a live daemon (it sends the test statement).
-        let r = http
-            .request(method.clone(), format!("http://{}{path}", live.addr))
-            .header(crate::node::sign::HEADER_CALLER, "mac")
-            .header(crate::node::sign::HEADER_INSTANCE, crate::node::sign::INSTANCE_TEST)
-            .body(big.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 401, "{method} {path} at a live daemon");
+        let r = status_of(&http, method, &format!("http://{}{path}", live.addr), &[(crate::node::sign::HEADER_CALLER, "mac"), (crate::node::sign::HEADER_INSTANCE, crate::node::sign::INSTANCE_TEST)], &big).await;
+        assert_eq!(r, 401, "{method} {path} at a live daemon");
         // A live caller (no statement) at a test daemon.
-        let r = http
-            .request(method.clone(), format!("http://{}{path}", test.addr))
-            .header(crate::node::sign::HEADER_CALLER, "mac")
-            .body(big.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 401, "{method} {path} from a live caller");
+        let r = status_of(&http, method, &format!("http://{}{path}", test.addr), &[(crate::node::sign::HEADER_CALLER, "mac")], &big).await;
+        assert_eq!(r, 401, "{method} {path} from a live caller");
         // An unknown caller.
-        let r = http
-            .request(method.clone(), format!("http://{}{path}", test.addr))
-            .header(crate::node::sign::HEADER_CALLER, "laptop")
-            .header(crate::node::sign::HEADER_INSTANCE, crate::node::sign::INSTANCE_TEST)
-            .body(big.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status().as_u16(), 401, "{method} {path} from an unknown caller");
+        let r = status_of(&http, method, &format!("http://{}{path}", test.addr), &[(crate::node::sign::HEADER_CALLER, "laptop"), (crate::node::sign::HEADER_INSTANCE, crate::node::sign::INSTANCE_TEST)], &big).await;
+        assert_eq!(r, 401, "{method} {path} from an unknown caller");
         // Without a valid signature.
         let r = http
             .request(method.clone(), format!("http://{}{path}", test.addr))
@@ -666,7 +651,7 @@ async fn every_clone_route_checks_the_caller_before_the_body() {
     // The signed clients: a live control plane at the test daemon, and a
     // test control plane at the live daemon, are refused; nothing was made.
     let as_live = client(test.addr, test.signer.clone(), NODE_ID, "mac");
-    let req = CloneCreate { repo: REPO.into(), base_sha: "a".repeat(40), candidates: vec![] };
+    let req = CloneCreate { task_id: fresh_task(), repo: REPO.into(), base_sha: "a".repeat(40), candidates: vec![] };
     assert!(as_live.create_clone(&req).await.is_err());
     assert!(live.client.create_clone(&req).await.is_err());
     for n in [&live, &test] {
@@ -675,6 +660,24 @@ async fn every_clone_route_checks_the_caller_before_the_body() {
     // The same request from the matching kind is served.
     assert!(test.client.create_clone(&req).await.is_ok());
     let _ = &test.state;
+}
+
+/// The status a daemon answers to a request with an oversized body. The
+/// daemon answers before it reads the body and closes the connection, so the
+/// client can fail while it still sends the body; such a send is tried again
+/// (at most 5 times) until the status is read.
+async fn status_of(http: &reqwest::Client, method: &reqwest::Method, url: &str, headers: &[(&str, &str)], body: &[u8]) -> u16 {
+    for _ in 0..5 {
+        let mut req = http.request(method.clone(), url).body(body.to_vec()).timeout(Duration::from_secs(20));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Ok(r) = req.send().await {
+            return r.status().as_u16();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{method} {url}: no status after 5 sends");
 }
 
 /// What a node answers about a reserved clone is checked before use.
@@ -714,7 +717,7 @@ fn rand_id() -> u128 {
 async fn a_session_starts_only_at_a_prepared_clone_or_in_a_session_root() {
     let p = primary().await;
     let n = node(true).await;
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let repo_dir = git::repo_dir(&n.root, REPO);
     let inside = PathBuf::from(&c.path).join("src");
     for bad in [repo_dir.join("mirror.git"), repo_dir.clone(), n.root.clone(), inside] {
@@ -722,7 +725,7 @@ async fn a_session_starts_only_at_a_prepared_clone_or_in_a_session_root() {
         assert!(format!("{e:#}").contains("400"), "{}: {e:#}", bad.display());
     }
     // A reserved clone without its folder made yet.
-    let reserved = n.client.create_clone(&CloneCreate { repo: REPO.into(), base_sha: p.base.clone(), candidates: vec![] }).await.unwrap();
+    let reserved = n.client.create_clone(&CloneCreate { task_id: fresh_task(), repo: REPO.into(), base_sha: p.base.clone(), candidates: vec![] }).await.unwrap();
     std::fs::create_dir_all(&reserved.path).unwrap();
     assert!(spawn_in(&n, Path::new(&reserved.path)).await.is_err());
     // The records folder and the workspace are outside every session root.
@@ -799,7 +802,7 @@ async fn an_edited_record_cannot_point_a_route_elsewhere() {
     use std::os::unix::fs::MetadataExt;
     let p = primary().await;
     let n = node(true).await;
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let victim = n.root.join("victim");
     std::fs::create_dir_all(&victim).unwrap();
     std::fs::write(victim.join("keep.txt"), "keep").unwrap();
@@ -921,8 +924,8 @@ fn the_shared_tree_rules_refuse_names_and_modes() {
 async fn the_run_gets_the_command_environment_rule() {
     let p = primary().await;
     let n = node_cmd(true, Some("env")).await;
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
-    let r = run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(10)).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
+    let r = run_in_clone(&n.client, &c, REPO, CommandKind::Tests, Duration::from_secs(10)).await.unwrap();
     assert_eq!(r.status, "passed");
     assert!(r.output.lines().any(|l| l.starts_with("PATH=")), "{}", r.output);
     assert!(!r.output.contains("CARGO_MANIFEST_DIR"), "a variable of the daemon reached the command: {}", r.output);
@@ -958,13 +961,13 @@ async fn a_lost_compare_and_swap_installs_nothing() {
 async fn a_long_run_holds_no_connection_permit() {
     let p = primary().await;
     let n = node_with(true, Some("sleep 3"), |c| c.max_connections = 1).await;
-    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     let path = format!("/v1/clones/{}/run", c.clone_id);
-    n.client.post_raw(&path, serde_json::json!({"repo": REPO, "kind": "build", "timeout_secs": 30})).await.unwrap();
+    n.client.post_raw(&path, serde_json::json!({"repo": REPO, "kind": "tests", "timeout_secs": 30})).await.unwrap();
     n.client.health().await.unwrap();
     // The clone is busy while it runs.
     assert!(format!("{:#}", delete_clone(&n.client, &c).await.unwrap_err()).contains("run of this clone"));
-    let r = run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(1)).await;
+    let r = run_in_clone(&n.client, &c, REPO, CommandKind::Tests, Duration::from_secs(1)).await;
     assert!(r.is_err(), "a second run while one goes on is refused");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -974,4 +977,9 @@ async fn a_long_run_holds_no_connection_permit() {
         assert!(std::time::Instant::now() < deadline, "the run did not end");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+}
+
+/// A new task id for a clone (P8 fix round: one clone per task).
+fn fresh_task() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }

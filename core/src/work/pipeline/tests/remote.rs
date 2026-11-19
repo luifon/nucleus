@@ -18,10 +18,22 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// One node daemon (test instance) with its clone root and records folder.
 struct Node {
     _dir: tempfile::TempDir,
+    base: PathBuf,
     name: String,
     addr: std::net::SocketAddr,
+    test_instance: bool,
+    repos: Vec<crate::config::WorkRepo>,
+    signer: Arc<Signer>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     server: tokio::task::JoinHandle<()>,
+}
+
+fn repo_with(test: &str, build: Option<&str>) -> crate::config::WorkRepo {
+    let mut t = format!("repo = \"acme/widget\"\ntest_command = {test:?}\n");
+    if let Some(b) = build {
+        t.push_str(&format!("build_command = {b:?}\n"));
+    }
+    toml::from_str(&t).unwrap()
 }
 
 async fn node(name: &str, signer: &Arc<Signer>) -> Node {
@@ -29,29 +41,57 @@ async fn node(name: &str, signer: &Arc<Signer>) -> Node {
 }
 
 async fn node_of(name: &str, signer: &Arc<Signer>, test_instance: bool) -> Node {
+    node_with_repos(name, signer, test_instance, vec![repo_with("test -f README.md", None)]).await
+}
+
+async fn node_with_repos(name: &str, signer: &Arc<Signer>, test_instance: bool, repos: Vec<crate::config::WorkRepo>) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
-    let (root, ws, records) = (base.join("roots"), base.join("ws"), base.join("records"));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::create_dir_all(&ws).unwrap();
-    let (r, rec, n) = (root.to_string_lossy().into_owned(), records.to_string_lossy().into_owned(), name.to_string());
-    let (state, _host) = crate::node::server::tests::test_node_cfg(&ws, &ws, signer, 1, test_instance, |c| {
-        c.name = n;
-        c.clone_roots = vec![r];
-        c.clone_records_dir = Some(rec);
-    });
-    let repo: crate::config::WorkRepo = toml::from_str("repo = \"acme/widget\"\ntest_command = \"test -f README.md\"\n").unwrap();
-    let state = state.with_repo_commands(vec![repo]);
+    for d in ["roots", "ws"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        let _ = crate::node::server::serve(state, listener, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    Node { _dir: dir, name: name.to_string(), addr, stop: Some(tx), server }
+    let mut n = Node {
+        _dir: dir,
+        base,
+        name: name.to_string(),
+        addr,
+        test_instance,
+        repos,
+        signer: signer.clone(),
+        stop: None,
+        server: tokio::spawn(async {}),
+    };
+    n.serve(listener);
+    n
+}
+
+impl Node {
+    fn serve(&mut self, listener: tokio::net::TcpListener) {
+        let ws = self.base.join("ws");
+        let (r, rec, n) = (self.base.join("roots").to_string_lossy().into_owned(), self.base.join("records").to_string_lossy().into_owned(), self.name.clone());
+        let (state, _host) = crate::node::server::tests::test_node_cfg(&ws, &ws, &self.signer, 1, self.test_instance, |c| {
+            c.name = n;
+            c.clone_roots = vec![r];
+            c.clone_records_dir = Some(rec);
+        });
+        let state = state.with_repo_commands(self.repos.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        self.stop = Some(tx);
+        self.server = tokio::spawn(async move {
+            let _ = crate::node::server::serve(state, listener, async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+    }
+
+    /// Start the daemon again on the same address, with the same folders.
+    async fn restart(&mut self) {
+        let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
+        self.serve(listener);
+    }
 }
 
 impl Node {
@@ -90,7 +130,7 @@ async fn with_nodes(nodes: &[&Node], signer: &Arc<Signer>) -> Fixture {
     cfg.name = "mac".into();
     cfg.max_sessions = 0;
     cfg.test_instance = true;
-    f.ctx.nodes = NodeAccess { cfg, clients: nodes.iter().map(|n| client(n, signer)).collect() };
+    f.ctx.nodes = NodeAccess { cfg, clients: nodes.iter().map(|n| client(n, signer)).collect(), ..Default::default() };
     f
 }
 
@@ -319,6 +359,231 @@ async fn a_node_of_the_other_instance_kind_is_never_chosen() {
         assert!(super::super::remote::clones_of(&f.ctx, 1).await.unwrap().is_empty());
         let built: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE kind = 'work-build'").fetch_one(&f.ctx.tasks_db).await.unwrap();
         assert_eq!(built, 0);
+    })
+    .await
+    .expect("the test took longer than its time limit");
+}
+
+// ── fix round of P8 ──────────────────────────────────────────────────────
+
+/// Play item `key`'s builder with these files (relative path, content).
+async fn play_files(f: &Fixture, key: &str, files: &[(&str, &str)]) {
+    let it = run_items(f).await.into_iter().find(|i| i.key == key).unwrap();
+    let clone = PathBuf::from(it.clone_path.as_deref().unwrap());
+    for (p, c) in files {
+        std::fs::write(clone.join(p), c).unwrap();
+    }
+    tasks::finish_for_tests(&f.ctx.tasks_db, it.current_task_id.as_deref().unwrap(), TaskStatus::Done, Some("done"), None).await.unwrap();
+}
+
+/// H1, the review's probe: the builder writes a file in an ignored path
+/// that the build needs; the commit lacks it. The build check fails on a
+/// node as it fails on the control plane (the node checks a fresh checkout
+/// of the collected commit, never the builder's clone), and the next turn
+/// gets a fresh clone.
+#[tokio::test]
+async fn a_file_the_commit_lacks_fails_the_build_check_on_a_node_as_locally() {
+    tokio::time::timeout(Duration::from_secs(600), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let build = "test -f needed.local";
+        let repos = vec![repo_with("test -f README.md", Some(build))];
+        let (na, nb) = (node_with_repos("nodea", &signer, true, repos.clone()).await, node_with_repos("nodeb", &signer, true, repos).await);
+        let files: &[(&str, &str)] = &[(".gitignore", "*.local\n"), ("needed.local", "x\n"), ("tracked.txt", "t\n")];
+        let mut results = Vec::new();
+        for on_nodes in [true, false] {
+            let mut f = if on_nodes { with_nodes(&[&na, &nb], &signer).await } else { fixture().await };
+            f.ctx.cfg.repos[0].build_command = Some(build.into());
+            approved_run(&f).await;
+            tick_until(&f, "both items building", |its| in_state(its, ItemState::Building)).await;
+            let first_clones: Vec<Option<String>> = run_items(&f).await.iter().map(|i| i.clone_path.clone()).collect();
+            play_files(&f, "a", files).await;
+            play_files(&f, "b", files).await;
+            tick_until(&f, "both build checks ran", |its| its.iter().all(|i| i.build_status.is_some())).await;
+            let its = run_items(&f).await;
+            for it in &its {
+                assert_eq!(it.build_status.as_deref(), Some("failed"), "on nodes = {on_nodes}: item {} passed with a file its commit lacks", it.key);
+                assert_eq!(it.attempts, 1);
+            }
+            if on_nodes {
+                // The check never ran in the builder's clone: nothing new there.
+                for it in &its {
+                    let clone = PathBuf::from(it.clone_path.as_deref().unwrap());
+                    assert!(!clone.join("check-output").exists());
+                }
+                // The next turn gets a fresh clone (one per builder task).
+                tick_until(&f, "the next turns started", |its| its.iter().all(|i| i.state == ItemState::Building.as_str())).await;
+                let next: Vec<Option<String>> = run_items(&f).await.iter().map(|i| i.clone_path.clone()).collect();
+                for (a, b) in first_clones.iter().zip(&next) {
+                    assert_ne!(a, b, "a further turn on a node must not reuse another task's clone");
+                }
+            }
+            results.push(its.iter().map(|i| (i.key.clone(), i.build_status.clone(), i.attempts)).collect::<Vec<_>>());
+        }
+        assert_eq!(results[0], results[1], "a node and the control plane decided the build check differently");
+    })
+    .await
+    .expect("the test took longer than its time limit");
+}
+
+/// M1 at the node: a task gets one clone, named from the task id.
+#[tokio::test]
+async fn a_task_gets_one_clone_named_from_its_id() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let na = node("nodea", &signer).await;
+        let c = client(&na, &signer);
+        let task = "0123456789abcdef0123456789abcdef";
+        let req = crate::node::CloneCreate { task_id: task.into(), repo: "acme/widget".into(), base_sha: "a".repeat(40), candidates: vec![] };
+        let made = c.create_clone(&req).await.unwrap();
+        assert_eq!(Some(made.clone_id.clone()), crate::node::clone_id_for_task(task));
+        let e = c.create_clone(&req).await.unwrap_err();
+        assert_eq!(crate::node::client::node_answer(&e).map(|a| a.status), Some(409), "{e:#}");
+        let bad = crate::node::CloneCreate { task_id: "x".into(), ..req };
+        assert!(c.create_clone(&bad).await.is_err());
+    })
+    .await
+    .expect("time limit");
+}
+
+/// M2: a node that does not answer keeps the clone's record, also when the
+/// error text contains "404" (here: in the node's name and the clone id).
+#[tokio::test]
+async fn an_unanswered_delete_keeps_the_record_whatever_its_text() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        // The node's name puts "404" into every error text about it.
+        let mut na = node("node404", &signer).await;
+        let f = with_nodes(&[&na], &signer).await;
+        na.stop().await;
+        let rec = super::super::remote::CloneRecord {
+            node: "node404".into(),
+            clone_id: "4040404040404040404040404040404a".into(),
+            path: "/x/clone-4040404040404040404040404040404a".into(),
+            base_sha: "a".repeat(40),
+            task: "0123456789abcdef0123456789abcdef".into(),
+            item_id: 1,
+        };
+        let run = start_run(&f.ctx, "acme/widget", "x").await.unwrap();
+        store::set_meta(&f.ctx.db, &format!("nodeclone:{}:1:4040404040404040404040404040404a", run.id), &serde_json::to_string(&rec).unwrap()).await.unwrap();
+        let left = super::super::remote::drop_all(&f.ctx, &run).await.unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(super::super::remote::clones_of(&f.ctx, run.id).await.unwrap().len(), 1, "the record was dropped");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// M3: an item that no machine can take blocks the run after the wait
+/// limit, with the reason; the operator's retry returns the run.
+#[tokio::test]
+async fn an_item_no_machine_takes_blocks_the_run_with_the_reason() {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let live = node_of("nodea", &signer, false).await;
+        let mut f = with_nodes(&[&live], &signer).await;
+        f.ctx.cfg.placement_wait_minutes = 0;
+        approved_run(&f).await;
+        for _ in 0..3 {
+            tick(&f).await;
+        }
+        let run = store::run(&f.ctx.db, 1).await.unwrap();
+        assert_eq!(run.run_state(), Some(RS::Blocked), "{:?}", run.stage);
+        let why = run.error.clone().unwrap_or_default();
+        assert!(why.contains("no machine can take it"), "{why}");
+        retry(&f.ctx, 1, "cli").await.unwrap();
+        assert_eq!(store::run(&f.ctx.db, 1).await.unwrap().run_state(), Some(RS::Building));
+    })
+    .await
+    .expect("time limit");
+}
+
+/// M4: a node without the control plane's build command for the repository
+/// is never chosen; the item goes to the node that has it, or waits.
+#[tokio::test]
+async fn a_node_without_the_build_command_is_not_chosen() {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let none = node_with_repos("nodea", &signer, true, vec![]).await;
+        let other = node_with_repos("nodec", &signer, true, vec![repo_with("make test", None)]).await;
+        let good = node("nodeb", &signer).await;
+        let f = with_nodes(&[&none, &other, &good], &signer).await;
+        approved_run(&f).await;
+        for _ in 0..3 {
+            tick(&f).await;
+        }
+        let its = run_items(&f).await;
+        let hosts: Vec<Option<String>> = its.iter().map(|i| i.host.clone()).collect();
+        assert!(hosts.contains(&Some("nodeb".into())), "{hosts:?}");
+        assert!(!hosts.contains(&Some("nodea".into())) && !hosts.contains(&Some("nodec".into())), "{hosts:?}");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// M5: a node that does not answer is not asked again during its back-off,
+/// and a tick stops asking nodes once its budget is spent.
+#[tokio::test]
+async fn a_down_node_is_backed_off_and_a_tick_bounds_its_node_calls() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let mut na = node("nodea", &signer).await;
+        let f = with_nodes(&[&na], &signer).await;
+        na.stop().await;
+        let c = f.ctx.nodes.client("nodea").unwrap().clone();
+        let first = super::super::remote::node_call(&f.ctx, "nodea", Duration::from_secs(5), c.capabilities()).await.unwrap();
+        assert!(matches!(first, Some(Err(_))));
+        assert!(super::super::remote::backing_off(&f.ctx, "nodea").await.unwrap());
+        let again = super::super::remote::node_call(&f.ctx, "nodea", Duration::from_secs(5), c.capabilities()).await.unwrap();
+        assert!(again.is_none(), "a node in its back-off was asked again");
+        // The budget: once spent, nothing is asked.
+        store::delete_meta(&f.ctx.db, "nodedown:nodea").await.unwrap();
+        *f.ctx.nodes.spent.lock().unwrap() = super::super::remote::TICK_NODE_BUDGET;
+        let spent = super::super::remote::node_call(&f.ctx, "nodea", Duration::from_secs(5), c.capabilities()).await.unwrap();
+        assert!(spent.is_none(), "a node was asked after the tick's budget was spent");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// L4 and L6: the clean-up counts a clone left on a node, ends incomplete
+/// after its last pass with the clone named, and deletes it once the node
+/// answers again.
+#[tokio::test]
+async fn node_clones_left_by_an_incomplete_clean_up_are_deleted_later() {
+    tokio::time::timeout(Duration::from_secs(600), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (mut na, mut nb) = (node("nodea", &signer).await, node("nodeb", &signer).await);
+        let f = with_nodes(&[&na, &nb], &signer).await;
+        approved_run(&f).await;
+        tick_until(&f, "both items building", |its| in_state(its, ItemState::Building)).await;
+        let paths: Vec<String> = run_items(&f).await.iter().map(|i| i.clone_path.clone().unwrap()).collect();
+        na.stop().await;
+        nb.stop().await;
+        cancel(&f.ctx, 1, "cli").await.unwrap();
+        tick(&f).await;
+        let (_, passes) = store::cleanup_state(&f.ctx.db, 1).await.unwrap();
+        assert!(passes >= 1, "a pass with clones left on nodes found nothing");
+        // The last pass.
+        store::cleanup_progress(&f.ctx.db, 1, false, None).await.unwrap();
+        sqlx::query("UPDATE runs SET cleanup_passes = ?2 WHERE id = ?1").bind(1).bind(super::super::run::CLEANUP_MAX_PASSES - 1).execute(&f.ctx.db).await.unwrap();
+        for k in ["nodea", "nodeb"] {
+            store::delete_meta(&f.ctx.db, &format!("nodedown:{k}")).await.unwrap();
+        }
+        tick(&f).await;
+        assert_eq!(store::cleanup_state(&f.ctx.db, 1).await.unwrap().0.as_deref(), Some("incomplete"));
+        let notes: Vec<String> = sqlx::query_scalar("SELECT body FROM run_messages WHERE run_id = 1").fetch_all(&f.ctx.db).await.unwrap();
+        assert!(notes.iter().any(|n| n.contains("Clean-up incomplete") && n.contains("on node")), "{notes:?}");
+        // The nodes answer again: the next ticks delete what was left.
+        na.restart().await;
+        nb.restart().await;
+        for k in ["nodea", "nodeb"] {
+            store::delete_meta(&f.ctx.db, &format!("nodedown:{k}")).await.unwrap();
+        }
+        tick(&f).await;
+        for p in &paths {
+            assert!(!Path::new(p).exists(), "{p} is still on its node");
+        }
+        assert!(super::super::remote::clones_of(&f.ctx, 1).await.unwrap().is_empty());
     })
     .await
     .expect("the test took longer than its time limit");

@@ -111,6 +111,9 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
                 node_free -= 1;
             }
             Ok(false) => {}
+            Err(e) if e.downcast_ref::<super::remote::WaitedTooLong>().is_some() => {
+                return run_states::block(ctx, run, RS::Building, RE::ItemFailed, &format!("{e:#}")).await;
+            }
             Err(e) => match join::is_refusal(&e) {
                 Some(why) => return run_states::block(ctx, run, RS::Building, RE::ItemFailed, &format!("item {} cannot start: {why}", it.seq)).await,
                 None => return Err(e),
@@ -150,11 +153,20 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
     let Some(claim) = store::claim_item_slot(&ctx.db, item.id).await? else { return Ok(false) };
     // Where the item builds (P8): here, on a node, or later.
     let node = match super::remote::place_item(ctx, run, item).await {
-        Ok(super::remote::Place::Local) => None,
-        Ok(super::remote::Place::Node(n)) => Some(n),
+        Ok(super::remote::Place::Local) => {
+            super::remote::clear_wait(ctx, item.id).await?;
+            None
+        }
+        Ok(super::remote::Place::Node(n)) => {
+            super::remote::clear_wait(ctx, item.id).await?;
+            Some(n)
+        }
         Ok(super::remote::Place::Wait(why)) => {
             tracing::info!(run = run.id, item = item.seq, why = %why, "work: no machine fits the item now; it waits");
             store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            // After `[work] placement_wait_minutes` the run is blocked with
+            // the reason (M3).
+            super::remote::note_wait(ctx, item, &why).await?;
             return Ok(false);
         }
         Err(e) => {
@@ -290,6 +302,12 @@ async fn check_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
     let Some(claim) = store::claim_item_check(&ctx.db, item.id).await? else { return Ok(()) };
     let res = match build_check(ctx, run, item, timeout).await {
         Ok(r) => r,
+        // A node with no free run slot: tried again at a later tick,
+        // without using an attempt (P8 fix round, L5).
+        Err(e) if e.downcast_ref::<super::remote::NodeBusy>().is_some() => {
+            store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            return Ok(());
+        }
         Err(e) => {
             // A credential in a value passed through env_pass: the item
             // fails, naming the variable (review P7-07).
@@ -367,6 +385,7 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
         // the next turn goes elsewhere (P8).
         return match super::remote::build_check(ctx, run, item, timeout).await {
             Ok(r) => Ok(r),
+            Err(e) if e.downcast_ref::<super::remote::NodeBusy>().is_some() => Err(e),
             Err(e) => {
                 super::remote::avoid(ctx, item.id, node).await?;
                 Ok(git::CommandRun { status: "failed", output: format!("the build check on node {node} failed: {e:#}"), sandboxed: false })
@@ -805,8 +824,23 @@ pub(super) const CLEANUP_MAX_PASSES: i64 = 30;
 /// [`CLEANUP_MAX_PASSES`] passes that found something it is marked
 /// `incomplete` with a note, instead of stopping silently.
 pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
-    if store::cleanup_state(&ctx.db, run.id).await?.0.is_some() {
-        return Ok(());
+    match store::cleanup_state(&ctx.db, run.id).await?.0.as_deref() {
+        None => {}
+        // A clean-up that ended incomplete still deletes the clones left on
+        // nodes, while the signer signs a delete (7 days after the builder
+        // finished; P8 fix round, L4).
+        Some("incomplete") => {
+            if super::remote::clones_of(ctx, run.id).await?.is_empty() {
+                return Ok(());
+            }
+            let left = super::remote::drop_all(ctx, run).await?;
+            if left.is_empty() {
+                let text = "ℹ️ The clones left on nodes by the incomplete clean-up are deleted now.".to_string();
+                note_once(ctx, run.id, &text, "cleanup-nodes-done", None).await?;
+            }
+            return Ok(());
+        }
+        Some(_) => return Ok(()),
     }
     let cancelled = run.run_state() == Some(RS::Cancelled);
     let mut found: Vec<String> = Vec::new();

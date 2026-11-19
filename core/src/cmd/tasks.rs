@@ -50,7 +50,8 @@ enum Cmd {
         #[arg(long)]
         brief_file: Option<PathBuf>,
         /// Where the task came from and where its result goes:
-        /// whatsapp-dm | discord-home | cli | dashboard | pipeline. A chat
+        /// whatsapp-dm | discord-home | cli | dashboard (pipeline is the work
+        /// pipeline's own and refused here). A chat
         /// session's origin is set by its scope and cannot be given here.
         #[arg(long)]
         origin: Option<String>,
@@ -270,6 +271,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 
     match cli.cmd {
         Cmd::Start { title, brief, brief_file, origin, origin_ref, requested_by, kind, parent, links, host, requires } => {
+            refuse_pipeline_task(origin.as_deref(), &kind)?;
             let requirements = match &requires {
                 Some(spec) => crate::node::placement::Requirements::parse(spec)?,
                 None => Default::default(),
@@ -599,5 +601,31 @@ mod tests {
         assert_eq!(authorize(&caller(Role::Detached, 0), &Cmd::Sweep).unwrap(), Scope::Operator);
         assert!(authorize(&caller(Role::Unknown("x".into()), 0), &list()).is_err());
         assert!(authorize(&caller(Role::Unknown("x".into()), 0), &Cmd::Sweep).is_err());
+    }
+}
+
+/// Only the work pipeline creates pipeline tasks (origin `pipeline`, kinds
+/// `work-*`): the signer broker signs a node's clone routes for such a task
+/// (ADR-049 P8 fix round, L2), so the CLI refuses them for every caller.
+pub fn refuse_pipeline_task(origin: Option<&str>, kind: &str) -> Result<()> {
+    if origin == Some("pipeline") {
+        bail!("only the work pipeline starts tasks with origin pipeline; choose another origin");
+    }
+    if kind.starts_with("work-") {
+        bail!("task kinds starting with work- belong to the work pipeline; choose another kind");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pipeline_task_tests {
+    /// P8 fix round (L2): the CLI never starts a pipeline task.
+    #[test]
+    fn the_cli_refuses_pipeline_tasks() {
+        assert!(super::refuse_pipeline_task(Some("pipeline"), "general").is_err());
+        assert!(super::refuse_pipeline_task(Some("cli"), "work-build").is_err());
+        assert!(super::refuse_pipeline_task(None, "work-review").is_err());
+        assert!(super::refuse_pipeline_task(Some("cli"), "general").is_ok());
+        assert!(super::refuse_pipeline_task(None, "report").is_ok());
     }
 }

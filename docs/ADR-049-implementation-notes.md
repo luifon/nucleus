@@ -2991,7 +2991,8 @@ unchanged.
    (`git::check_tree_rules`) before any object enters the mirror, with a
    compare-and-swap on the item ref from its current value. Unchanged from
    P4.
-5. The build check runs on the node in the item's clone, with the node's own
+5. (Changed in the fix round, H1: the node checks a fresh checkout of the
+   collected commit.) The build check runs on the node in the item's clone, with the node's own
    build command (P4's run route; the window below covers it). **This
    differs from the local check**, which P9 moved into a fresh checkout of
    the imported commit: on a node the check runs in the builder's clone,
@@ -3051,7 +3052,7 @@ test_timeout_minutes`) plus 30 minutes when that is longer, read by the
 broker from its settings at start. Everything else is refused as before;
 the session routes keep their own rule (`decide`).
 
-**Residual.** A process of the workspace user on the control plane that can
+**Residual** (updated in "Package P8, fix round"). A process of the workspace user on the control plane that can
 reach the signer's socket can have these routes signed for a pipeline
 builder task that is live at that moment. It can then put content of its
 choice into that task's clone on the node (by uploading a bundle of its own
@@ -3109,3 +3110,112 @@ tasks on a node adds their routes to the signer rule, with its own review.
 - When nothing fits, the item waits; it is not built on a full control
   plane.
 
+
+## Package P8, fix round
+
+Review of 3842f3c7: 1 high, 5 medium, 6 low. Every finding was confirmed
+against the code; none was wrong. Each high and medium finding has a test
+that was run once with its fix turned off and failed there (the M2 test
+first passed that way; it now names the node `node404`, so every error text
+about it holds "404", and fails without the fix).
+
+- **H1 (the build check ran in the builder's clone).** The node's run route
+  with kind `build` (`node::clones::run_start`, `build_checkout`) refuses a
+  clone with no collected commit; otherwise it makes a fresh checkout of
+  the collected commit (the node mirror's `git::item_ref` of the clone,
+  set by the collect) in `<root>/<owner>__<name>/check-<id>`, a folder
+  under the clone root it creates and removes, and runs the configured
+  command there. `CloneRan::commit` names that commit; the control plane
+  requires it to equal the item's `head_sha` (`remote::build_check`). The
+  builder's clone is never where the check runs. The command is still
+  started by `git::run_command` at that one call site. Test (the review's
+  probe): the builder writes `.gitignore` with `*.local`, `needed.local`
+  and a tracked file; the build command is `test -f needed.local`; on the
+  nodes and on the control plane both items fail the check and take a
+  second turn (`a_file_the_commit_lacks_fails_the_build_check_on_a_node_as_locally`).
+- **M1 (clone not bound to the task).** `node::clone_id_for_task` derives a
+  clone's id from its task's id: the first 32 hex characters of SHA-256
+  over `nucleus-node-clone-v1\n<task id>`. The reserve names the task
+  (`CloneCreate::task_id`); the node names the clone by that function and
+  refuses a second clone for the same task; `bundle::put_clone` refuses an
+  answer with another id. The signer (`decide_clone`) signs a clone route
+  only when the route's clone id equals the id derived from the named task,
+  and a reserve only when its body names that task. So each builder task
+  has its own clone, and a further turn of an item on a node gets a fresh
+  clone from the item's base (before, it continued in the earlier turn's
+  clone). Tests: `node::signer::tests::the_clone_rule_checks_the_task`
+  (another task's clone, a reserve for another task),
+  `a_task_gets_one_clone_named_from_its_id`.
+- **M2 ("404" as text).** `NodeClient::call` returns a typed
+  `node::client::NodeAnswered` (node, status, message) for every error
+  answer; `delete_clone` returns `Deleted` on 204 and `Absent` only on a
+  404 whose message is the node's "no such clone"; every other answer or
+  failure is an error. `remote::drop_one` forgets a record only on
+  `Deleted` or `Absent`. Test: `an_unanswered_delete_keeps_the_record_whatever_its_text`.
+- **M3 (an item waits forever).** `[work] placement_wait_minutes` (default
+  30): the first tick an item cannot be placed records the time
+  (`meta nodewait:<item>`); once the item has waited that long the run is
+  blocked with "item N waited M minutes and no machine can take it: <the
+  placement reason>" (which names the requirement or the missing build
+  command), one blocked notice like any other; the operator's retry returns
+  the run to building with a new waiting period. A placement clears the
+  record. Test: `an_item_no_machine_takes_blocks_the_run_with_the_reason`.
+- **M4 (a node without the build command).** A node's capability report
+  carries `work_builds`: each repository of its own `[[work.repos]]` with
+  a build command, by the command's digest (`node::command_digest`).
+  Placement takes a node only when it holds the control plane's build
+  command for the item's repository (the same digest); the wait reason
+  names the nodes that lack it. Test: `a_node_without_the_build_command_is_not_chosen`
+  (a node with no entry and a node with another command are not chosen).
+- **M5 (a down node costs every tick).** `remote::node_call` wraps the
+  capability reads and the deletions: a node whose call timed out or
+  failed in transport is not asked again for a back-off that starts at 60
+  s and doubles up to 30 minutes (`meta nodedown:<node>`; any answer of the
+  node ends it), and one tick spends at most `TICK_NODE_BUDGET` (60 s)
+  waiting for those calls; a call after that is skipped for the tick.
+  Moved clones on such a node are left to the next pass. Test:
+  `a_down_node_is_backed_off_and_a_tick_bounds_its_node_calls`.
+- **L1.** Collect, fetch, the build run and its status are signed only while
+  the builder runs or in the window after `done`; a queued builder only
+  reserves, uploads, prepares (and may delete). Test: the signer's state
+  table.
+- **L2.** `nucleus tasks start` refuses origin `pipeline` and every
+  `work-*` kind for every caller (`cmd::tasks::refuse_pipeline_task`).
+  Test: `the_cli_refuses_pipeline_tasks`.
+- **L3.** The clone's record is written before the reserve (the id is
+  known from the task), with an empty folder until the prepare answers; a
+  preparation cut off by its time limit leaves a record, so the clone is
+  deleted. `drop_one` deletes by clone id and does not need the folder.
+- **L4.** The tick visits every run with a node clone whose deletion the
+  signer still signs (builder not finished, or finished at most 7 days ago,
+  `remote::runs_with_node_clones`); a clean-up that ended incomplete keeps
+  deleting the clones left on nodes and notes once when they are gone.
+  The "incomplete" note names each clone with its node and folder. Test:
+  `node_clones_left_by_an_incomplete_clean_up_are_deleted_later` (the pass
+  counts the node clones, the 30th pass ends incomplete naming them, the
+  restarted nodes' clones are deleted at the next tick).
+- **L5.** The node's command must be the control plane's (M4's digest). A
+  node with no free run slot (503) is "not now": the check's claim is
+  released and the check runs at a later tick, without using an attempt or
+  avoiding the node (`remote::NodeBusy`).
+- **L6.** Added: `set_queued_remote_needs_the_pin_and_a_queued_task`, the
+  M2, L4 and H1 tests above. The flaky oversized-body test
+  (`every_clone_route_checks_the_caller_before_the_body`) sends again when
+  the daemon closed the connection before the client read its 401.
+
+### The residual, updated
+
+A process of the workspace user on the control plane that can reach the
+signer's socket can have the clone routes signed only for the clone of a
+pipeline builder task that is live at that moment (or, for collect and the
+build run, done within the collect window; for delete, finished within 7
+days), on that task's node: it can put content of its choice into that one
+clone and start the repository's configured build command on it, which
+runs code of its choice on the node as the node's workspace user. It cannot
+touch another task's clone. It can create a pipeline builder task only by
+writing the task database directly (the tasks CLI refuses pipeline tasks),
+which ADR-033 records as outside what the checks prevent. The limits named
+in "Package P8" (command text from the node's settings, clones inside the
+clone roots, the import checks before the mirror, the gates before any
+publish) and the session sandbox as the protection against a manipulated
+session reaching the socket are unchanged.

@@ -189,7 +189,7 @@ fn save(state: &NodeState, rec: &CloneRecord) -> Result<()> {
 
 /// The caller's own clone record, or 404.
 fn load(state: &NodeState, caller: &str, id: &str) -> Answer<CloneRecord> {
-    let not_found = || Refused(StatusCode::NOT_FOUND, "no such clone".into());
+    let not_found = || Refused(StatusCode::NOT_FOUND, super::client::NO_SUCH_CLONE.into());
     if !super::is_clone_id(id) {
         return Err(not_found());
     }
@@ -429,12 +429,19 @@ async fn create_in(state: &NodeState, caller: &str, req: CloneCreate) -> Answer<
     if !wb::is_oid(&req.base_sha) || req.candidates.len() > wb::MAX_CANDIDATES || req.candidates.iter().any(|c| !wb::is_oid(c)) {
         return Err(Refused::bad("the base and the candidates must be object ids"));
     }
+    // The clone's id is derived from its task's id (P8 fix round, M1): one
+    // clone per task, and the signer binds every clone route to it.
+    let Some(id) = super::clone_id_for_task(&req.task_id) else {
+        return Err(Refused::bad("the reserve must name the task the clone is for"));
+    };
     let root = clones_root(state).map_err(|e| Refused::conflict(format!("{e:#}")))?;
     sweep_reserved(state);
+    if record_path(state, &id).map(|p| std::fs::symlink_metadata(p).is_ok()).unwrap_or(false) {
+        return Err(Refused::conflict("this task already has a clone on this node"));
+    }
     if all_records(state).len() >= MAX_CLONES {
         return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, format!("this node keeps {MAX_CLONES} clones already")));
     }
-    let id = uuid::Uuid::new_v4().simple().to_string();
     let repo_dir = git::repo_dir(&root, &req.repo);
     if std::fs::symlink_metadata(&repo_dir).is_ok() && repo_dir.canonicalize().ok().as_deref() != Some(repo_dir.as_path()) {
         return Err(Refused(StatusCode::UNPROCESSABLE_ENTITY, format!("{} goes through a symlink; refused", repo_dir.display())));
@@ -729,23 +736,60 @@ async fn run_start(state: &Arc<NodeState>, caller: &str, id: &str, req: CloneRun
     }
     let path = checked_ready(state, &rec)?;
     not_busy(state, id, &path).await?;
+    // A build run checks exactly the collected commit (P8 fix round, H1):
+    // it needs a collect first, and runs in a fresh checkout of that commit
+    // that this route makes and removes, never in the builder's clone.
+    let build = req.kind == super::CommandKind::Build;
+    if build && rec.out_len == 0 {
+        return Err(Refused::conflict("a build run needs a collected commit; collect the clone first"));
+    }
+    let root = clones_root(state)?;
+    let check_dir = git::repo_dir(&root, &rec.repo).join(format!("check-{id}"));
     let Ok(slot) = state.run_slots.clone().try_acquire_owned() else {
         return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "this node runs as many commands as it allows; try again later".into()));
     };
     state.runs.lock().unwrap().insert(id.to_string(), None);
     let (st, key) = (state.clone(), id.to_string());
     let timeout = Duration::from_secs(req.timeout_secs);
+    let (repo, import_number) = (rec.repo.clone(), rec.import_number());
     tokio::spawn(async move {
         let _slot = slot;
-        let ran = match git::run_command(&path, Some(&command), timeout, &env_pass).await {
-            Ok(r) => CloneRan { status: r.status.to_string(), output: r.output },
-            Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}") },
+        let ran = if build {
+            match build_checkout(&st, &root, &repo, import_number, &key, &check_dir).await {
+                Ok((dir, commit)) => match git::run_command(&dir.0, Some(&command), timeout, &env_pass).await {
+                    Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: Some(commit) },
+                    Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: Some(commit) },
+                },
+                Err(e) => CloneRan { status: "failed".into(), output: format!("the checkout of the collected commit failed: {e:#}"), commit: None },
+            }
+        } else {
+            match git::run_command(&path, Some(&command), timeout, &env_pass).await {
+                Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: None },
+                Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: None },
+            }
         };
         if let Some(j) = st.runs.lock().unwrap().get_mut(&key) {
             *j = Some(ran);
         }
     });
     Ok(RunStatus { running: true, result: None })
+}
+
+/// A fresh checkout of the clone's collected commit (the node mirror's
+/// ref `git::item_ref(import_number)`, set by the collect) in `dir`, under
+/// the clone root, removed when the returned guard is dropped. Returns the
+/// guard and the commit.
+async fn build_checkout(state: &NodeState, root: &Path, repo: &str, import_number: i64, id: &str, dir: &Path) -> Result<(git::RemoveOnDrop, String)> {
+    let (mirror, remote) = node_mirror(root, repo);
+    let rlock = lock_of(state, &format!("repo:{repo}"));
+    let _rg = rlock.lock().await;
+    git::reset_mirror(&mirror, &remote).await?;
+    let commit = wb::ref_commit(&mirror, &git::item_ref(import_number)).await?.context("no collected commit in this node's mirror")?;
+    let guard = git::RemoveOnDrop(dir.to_path_buf());
+    git::prepare_clone_at(&mirror, dir, &commit, &format!("refs/nucleus/check/{id}")).await?;
+    let _ = wb::set_ref(&mirror, &format!("refs/nucleus/check/{id}"), None).await;
+    check_clone_path(dir, root, None)?;
+    Ok((guard, commit))
 }
 
 pub async fn run_status(

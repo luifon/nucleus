@@ -102,6 +102,9 @@ pub struct NodeAccess {
     /// One client per configured peer; requests are signed by the signer
     /// broker (`node::client::clients`).
     pub clients: Vec<crate::node::client::NodeClient>,
+    /// Time this context (one tick) spent waiting for node capability reads
+    /// and deletions (bounded by `remote::TICK_NODE_BUDGET`).
+    pub spent: Arc<std::sync::Mutex<std::time::Duration>>,
 }
 
 impl NodeAccess {
@@ -111,13 +114,13 @@ impl NodeAccess {
     pub fn from_settings(settings: &Settings) -> NodeAccess {
         let cfg = settings.nodes.clone();
         if !cfg.enabled || cfg.peers.is_empty() {
-            return NodeAccess { cfg, clients: vec![] };
+            return NodeAccess { cfg, ..Default::default() };
         }
         match crate::node::client::clients(settings) {
-            Ok(clients) => NodeAccess { cfg, clients },
+            Ok(clients) => NodeAccess { cfg, clients, ..Default::default() },
             Err(e) => {
                 tracing::warn!(err = %format!("{e:#}"), "work: node clients unavailable; items build on the control plane");
-                NodeAccess { cfg, clients: vec![] }
+                NodeAccess { cfg, ..Default::default() }
             }
         }
     }
@@ -370,6 +373,8 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     ids.extend(store::not_merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
     // A merged run whose work-log entry failed is tried again.
     ids.extend(store::work_log_pending_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
+    // Runs whose clones on nodes are still to be deleted (P8 fix round, L4).
+    ids.extend(remote::runs_with_node_clones(ctx).await?);
     ids.sort_unstable();
     ids.dedup();
     for id in ids {

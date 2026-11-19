@@ -586,14 +586,20 @@ fn sha256_file(path: &Path) -> Result<String> {
 /// send the bundle of the base (only what the node's mirror lacks), and
 /// have the node make the clone (with `branch` created at the base when
 /// given). The base must be in `mirror`.
-pub async fn put_clone(client: &NodeClient, mirror: &Path, repo: &str, base_sha: &str, branch: Option<&str>) -> Result<NodeClone> {
+pub async fn put_clone(client: &NodeClient, task_id: &str, mirror: &Path, repo: &str, base_sha: &str, branch: Option<&str>) -> Result<NodeClone> {
     git::check_repo_name(repo)?;
     if let Some(b) = branch {
         git::check_branch_name(b)?;
     }
+    let want = crate::node::clone_id_for_task(task_id).context("a clone is made for a task; the task id is not one")?;
     let cands = candidates(mirror, base_sha).await?;
-    let created =
-        client.create_clone(&CloneCreate { repo: repo.to_string(), base_sha: base_sha.to_string(), candidates: cands.clone() }).await?;
+    let created = client
+        .create_clone(&CloneCreate { task_id: task_id.to_string(), repo: repo.to_string(), base_sha: base_sha.to_string(), candidates: cands.clone() })
+        .await?;
+    if created.clone_id != want {
+        let _ = client.delete_clone(&created.clone_id).await;
+        bail!("node {} named the clone {}, not the id of task {task_id}", client.node(), created.clone_id);
+    }
     let id = created.clone_id.clone();
     let work = async {
         let haves: Vec<String> = created.have.iter().filter(|h| cands.contains(h)).cloned().collect();
@@ -722,8 +728,14 @@ pub async fn run_in_clone(client: &NodeClient, clone: &NodeClone, repo: &str, ki
 }
 
 /// Delete the clone on the node (only the clone this route created).
-pub async fn delete_clone(client: &NodeClient, clone: &NodeClone) -> Result<()> {
+pub async fn delete_clone(client: &NodeClient, clone: &NodeClone) -> Result<crate::node::client::Deleted> {
     client.delete_clone(&clone.clone_id).await
+}
+
+/// The commit `name` points to in the mirror, if it exists.
+pub async fn ref_commit(mirror: &Path, name: &str) -> Result<Option<String>> {
+    let r = git::mirror_git(mirror, &[], &["rev-parse", "-q", "--verify", &format!("{name}^{{commit}}")], &[]).await?;
+    Ok(r.ok.then(|| r.stdout.trim().to_string()))
 }
 
 #[cfg(test)]

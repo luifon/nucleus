@@ -223,7 +223,7 @@ impl NodeClient {
         let text = String::from_utf8_lossy(&buf).into_owned();
         if !status.is_success() {
             let msg = serde_json::from_str::<ErrorBody>(&text).map(|e| e.error).unwrap_or(text);
-            bail!("node {} answered {}: {}", self.peer.name, status.as_u16(), msg);
+            return Err(anyhow::Error::new(NodeAnswered { node: self.peer.name.clone(), status: status.as_u16(), message: msg }));
         }
         Ok(Some(serde_json::from_str(&text).with_context(|| format!("node {}: unexpected answer", self.peer.name))?))
     }
@@ -404,13 +404,54 @@ impl NodeClient {
         self.call(reqwest::Method::POST, path, Some(body), CALL_TIMEOUT).await
     }
 
-    /// Delete the clone (`DELETE /v1/clones/{id}`).
-    pub async fn delete_clone(&self, id: &str) -> Result<()> {
-        let _: Option<serde_json::Value> =
-            self.call(reqwest::Method::DELETE, &Self::clone_path(id, "")?, None, Duration::from_secs(300)).await?;
-        Ok(())
+    /// Delete the clone (`DELETE /v1/clones/{id}`): `Deleted` on 204,
+    /// `Absent` on the node's 404 "no such clone" answer; every other
+    /// answer or failure is an error.
+    pub async fn delete_clone(&self, id: &str) -> Result<Deleted> {
+        match self.call::<serde_json::Value>(reqwest::Method::DELETE, &Self::clone_path(id, "")?, None, Duration::from_secs(300)).await {
+            Ok(_) => Ok(Deleted::Deleted),
+            Err(e) => match node_answer(&e) {
+                Some(a) if a.status == 404 && a.message == NO_SUCH_CLONE => Ok(Deleted::Absent),
+                _ => Err(e),
+            },
+        }
     }
 }
+
+/// A node answered a request with an error status (ADR-049 P8 fix round,
+/// M2): callers decide from `status` and the typed answer, never from the
+/// text of an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAnswered {
+    pub node: String,
+    pub status: u16,
+    /// The node's error message (`ErrorBody::error`), or its raw answer.
+    pub message: String,
+}
+
+impl std::fmt::Display for NodeAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "node {} answered {}: {}", self.node, self.status, self.message)
+    }
+}
+impl std::error::Error for NodeAnswered {}
+
+/// The node's typed answer in `e`, if `e` is one.
+pub fn node_answer(e: &anyhow::Error) -> Option<&NodeAnswered> {
+    e.downcast_ref::<NodeAnswered>()
+}
+
+/// What a node's delete answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    /// The node deleted the clone.
+    Deleted,
+    /// The node holds no such clone (404 with its "no such clone" answer).
+    Absent,
+}
+
+/// The node's answer to an unknown clone id (`clones::load`).
+pub const NO_SUCH_CLONE: &str = "no such clone";
 
 /// ADR-049 §6 step 2: a node's report must state the instance kind of this
 /// instance (`own_test`). Pure.

@@ -132,6 +132,11 @@ pub fn is_session_id(id: &str) -> bool {
 /// the repository already has, so the bundle of the base can leave them out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneCreate {
+    /// The task the clone is made for (32 hex characters). The node names
+    /// the clone [`clone_id_for_task`] of it and refuses a second clone for
+    /// the same task; the signer signs a clone route only for the clone of
+    /// the task the request names (ADR-049 P8 fix round, M1).
+    pub task_id: String,
     /// `owner/name`.
     pub repo: String,
     /// The commit the clone starts from.
@@ -271,9 +276,36 @@ pub struct CloneRan {
     pub status: String,
     /// The end of the output.
     pub output: String,
+    /// A build run: the collected commit it ran on, in a fresh checkout
+    /// (ADR-049 P8 fix round, H1). The control plane requires it to be the
+    /// commit it collected.
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 /// Is `id` a clone id (32 lowercase hex characters)?
 pub fn is_clone_id(id: &str) -> bool {
     is_task_id(id)
+}
+
+/// The id of the clone made for task `task_id` (ADR-049 P8 fix round, M1):
+/// the first 32 hex characters of SHA-256 over a fixed prefix and the task
+/// id. The node uses it when it reserves the clone, and the signer signs a
+/// clone route only when the route's clone id equals it for the task the
+/// request names. `None` for a value that is not a task id.
+pub fn clone_id_for_task(task_id: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !is_task_id(task_id) {
+        return None;
+    }
+    let digest = Sha256::digest(format!("nucleus-node-clone-v1\n{task_id}").as_bytes());
+    Some(digest.iter().take(16).map(|b| format!("{b:02x}")).collect())
+}
+
+/// SHA-256 (hex) of a configured command's text: how a node reports which
+/// build command it would run, so the control plane can require the same
+/// command (ADR-049 P8 fix round, M4 and L5).
+pub fn command_digest(command: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(command.trim().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }

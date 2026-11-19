@@ -1011,8 +1011,18 @@ pub fn resolve_workdir(requested: Option<&str>, roots: &[PathBuf], workspace_roo
 async fn capabilities(State(state): State<Arc<NodeState>>) -> Response {
     let active = state.active().await;
     let cfg = state.cfg.clone();
+    // The repositories this node can build an item of: its own
+    // `[[work.repos]]` with a build command, by the command's digest (P8).
+    let builds: std::collections::BTreeMap<String, String> = state
+        .repo_commands
+        .iter()
+        .filter_map(|r| r.build_check_command().map(|c| (r.repo.clone(), super::command_digest(c))))
+        .collect();
     match tokio::task::spawn_blocking(move || super::capabilities::detect(&cfg, active)).await {
-        Ok(c) => Json(c).into_response(),
+        Ok(mut c) => {
+            c.work_builds = builds;
+            Json(c).into_response()
+        }
         Err(e) => internal(e.into()),
     }
 }

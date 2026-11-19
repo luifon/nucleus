@@ -1499,6 +1499,12 @@ pub struct WorkConfig {
     /// finished are stopped after this many minutes.
     #[serde(default = "default_work_test_timeout_minutes")]
     pub test_timeout_minutes: u32,
+    /// An item that no machine can take (every candidate lacks a
+    /// requirement, holds no matching build command, is full or does not
+    /// answer) waits this many minutes; then its run is blocked with the
+    /// reason (ADR-049 P8 fix round, M3).
+    #[serde(default = "default_work_placement_wait_minutes")]
+    pub placement_wait_minutes: u32,
     /// Author and committer of the one commit Nucleus publishes per item.
     /// The agent's own commits, authors and messages are never published.
     #[serde(default = "default_work_commit_author_name")]
@@ -2047,6 +2053,9 @@ fn default_work_label() -> String {
 fn default_work_min_confidence() -> f64 {
     0.7
 }
+fn default_work_placement_wait_minutes() -> u32 {
+    30
+}
 fn default_work_test_timeout_minutes() -> u32 {
     30
 }
@@ -2113,6 +2122,7 @@ impl Default for WorkConfig {
             label: default_work_label(),
             min_confidence: default_work_min_confidence(),
             test_timeout_minutes: default_work_test_timeout_minutes(),
+            placement_wait_minutes: default_work_placement_wait_minutes(),
             commit_author_name: default_work_commit_author_name(),
             commit_author_email: default_work_commit_author_email(),
             import_max_files: default_work_import_max_files(),

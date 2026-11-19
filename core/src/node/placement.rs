@@ -237,6 +237,7 @@ mod tests {
             control_plane: false,
             vault: false,
             test_instance: false,
+            work_builds: Default::default(),
         }
     }
 
