@@ -24,9 +24,10 @@ import {
   isArchiveTier,
   isMutableTier,
   tierLabel,
+  recordHealthText,
 } from "@/lib/skills";
 
-type TabValue = keyof SkillLibrary;
+type TabValue = Exclude<keyof SkillLibrary, "record">;
 
 export default function SkillsPage() {
   const skills = useFetch(getSkillLibrary);
@@ -95,6 +96,11 @@ export default function SkillsPage() {
       />
 
       <TierHint tab={tab} />
+      {recordHealthText(skills.data?.record ?? null) && (
+        <p className="mb-4 text-xs text-[var(--color-nucleus-faint)]">
+          record of use: {recordHealthText(skills.data?.record ?? null)}
+        </p>
+      )}
 
       {busy && <div className="mb-3 text-xs text-[var(--color-nucleus-faint)]">working…</div>}
       {outcome && <OutcomePanel outcome={outcome} onDismiss={() => setOutcome(null)} />}

@@ -22,18 +22,56 @@ package 2, fail closed) it is the worktree itself.
 
 Bounds: it never blocks or fails the session. git gets at most GIT_LIMIT
 seconds, the recorder at most RECORD_LIMIT seconds (it is killed after that;
-it stops itself after 3 seconds), so the hook returns within about
-GIT_LIMIT + RECORD_LIMIT seconds plus Python's start. It prints nothing and
-exits 0 on every failure: a missing binary, a crash, a timeout, bad input.
+its own process ends after 3 seconds from its start), so the hook returns
+within about GIT_LIMIT + RECORD_LIMIT seconds plus Python's start. It prints
+nothing and exits 0 on every failure: a missing binary, a crash, a timeout,
+bad input.
+
+Failures are not silent (C8 review C8-1): when the workspace is known and
+the recorder is missing, cannot start, is killed or exits non-zero, one line
+`<UTC time>\t<kind>` is appended to FAILURE_LOG under the workspace (kinds:
+FAILURE_KINDS; no skill name, no payload text). At FAILURE_LOG_MAX bytes the
+file is renamed to `<log>.1` (one copy kept). `nucleus skills uses`, the
+dashboard and the learner's archive read it.
 """
 import json
 import os
 import subprocess
 import sys
+import time
 
 GIT_LIMIT = 2
 RECORD_LIMIT = 5
 MAX_PAYLOAD = 1024 * 1024
+# The same values as core/src/skill_learner/uses.rs (a Rust test compares).
+FAILURE_LOG = "memory/logs/skill-use-failures.log"
+FAILURE_LOG_MAX = 64 * 1024
+EXIT_KINDS = {10: "settings", 11: "store", 12: "write", 13: "deadline", 14: "payload"}
+FAILURE_KINDS = ("missing-binary", "spawn", "timeout", "deadline", "settings", "store", "write", "payload", "failed")
+
+
+def log_failure(workspace: str, kind: str) -> None:
+    """Append one bounded line; never raises."""
+    if kind not in FAILURE_KINDS:
+        kind = "failed"
+    try:
+        path = os.path.join(workspace, FAILURE_LOG)
+        if not os.path.isdir(os.path.join(workspace, "memory")):
+            return  # not a workspace: write nothing
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            if os.path.getsize(path) >= FAILURE_LOG_MAX:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, f"{stamp}\t{kind}\n".encode())
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -52,9 +90,10 @@ def main() -> int:
         workspace = repo
     binary = os.path.join(workspace, "target", "release", "nucleus")
     if not os.access(binary, os.X_OK):
+        log_failure(workspace, "missing-binary")
         return 0
     try:
-        subprocess.run(
+        done = subprocess.run(
             [binary, "skills", "record-use"],
             input=raw,
             cwd=workspace,
@@ -63,8 +102,14 @@ def main() -> int:
             timeout=RECORD_LIMIT,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        log_failure(workspace, "timeout")
+        return 0
     except Exception:
-        pass
+        log_failure(workspace, "spawn")
+        return 0
+    if done.returncode != 0:
+        log_failure(workspace, EXIT_KINDS.get(done.returncode, "failed"))
     return 0
 
 

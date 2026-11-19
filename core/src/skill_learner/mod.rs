@@ -413,6 +413,13 @@ crate::migrate::Migration {
     version: 12,
     name: "adr049-skill-uses",
     step: crate::migrate::Step::Rust(uses::migrate_v12),
+},
+// C8 review: at most one use row per skill, label, session (or task) and
+// day (a unique index), and `summary` rows for the retention of old rows.
+crate::migrate::Migration {
+    version: 13,
+    name: "adr049-skill-uses-once",
+    step: crate::migrate::Step::Rust(uses::migrate_v13),
 }];
 
 /// This database and its migrations (ADR-043).

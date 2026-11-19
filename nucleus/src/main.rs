@@ -105,6 +105,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // `skills record-use` runs inside a session's tool call (the `Skill`
+    // hook): its whole run, start gates included, ends after the deadline.
+    if name == "skills" && argv.get(1).is_some_and(|a| a == "record-use") {
+        std::thread::spawn(|| {
+            std::thread::sleep(nucleus_core::cmd::skills::RECORD_DEADLINE);
+            std::process::exit(nucleus_core::skill_learner::uses::EXIT_DEADLINE);
+        });
+    }
+
     // ADR-043 §4: while a rollback restores database snapshots, no command
     // that can write to them runs (the rollback and the checks still do).
     // `deploy move` sets and lifts the ADR-047 move fence and is the only

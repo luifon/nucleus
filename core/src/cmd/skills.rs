@@ -107,10 +107,14 @@ enum Cmd {
     /// target. The id is the one in the automatic-edit digest.
     Revert { id: i64 },
     /// The record of skill use (ADR-049 §4.4): per skill and profile, the
-    /// number of uses, tasks and the last use in the window.
+    /// distinct sessions, days and tasks with a use and the last use in the
+    /// window; then the last use recorded by the hook and the recorder's
+    /// failures in the last 7 days.
     Uses {
-        /// Only this profile (agent label; `operator` for your own sessions,
-        /// `unknown` for sessions that could not be identified).
+        /// Only this profile (agent label). `operator` covers every Claude
+        /// session Nucleus did not start: your own, and Orca or other
+        /// automated sessions in the workspace. `unknown`: sessions that
+        /// could not be identified.
         #[arg(long)]
         profile: Option<String>,
         #[arg(long, default_value_t = 30)]
@@ -120,14 +124,17 @@ enum Cmd {
     },
     /// Record one use of a skill. Run by the `Skill` PostToolUse hook
     /// (`tools/stamp-skill-last-used.py`) with the hook payload on stdin.
-    /// Always exits 0 and prints nothing; it gives up after
-    /// `RECORD_DEADLINE`.
+    /// Prints nothing. Exit 0, or one of the `skill_learner::uses::EXIT_*`
+    /// codes, which the script writes to the failure log by kind. `main`
+    /// ends the process after `RECORD_DEADLINE`, start gates included.
     #[command(hide = true)]
     RecordUse,
 }
 
-/// The recorder stops after this long, whatever it was doing, so the hook
-/// never holds a session longer.
+/// The recorder's process ends after this long (exit
+/// `uses::EXIT_DEADLINE`), counted from the start of `main`: a thread
+/// started there calls `process::exit`, so the start gates and every
+/// synchronous call are covered too.
 pub const RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 /// The most of the hook payload the recorder reads.
 const RECORD_MAX_PAYLOAD: u64 = 1024 * 1024;
@@ -208,16 +215,14 @@ fn require_operator(caller: &Caller, what: &str) -> Result<()> {
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     if matches!(cli.cmd, Cmd::RecordUse) {
-        // Called inside every session's tool call: bounded, silent, exit 0.
+        // Called inside every session's tool call: bounded and silent; the
+        // exit code names the failure for the hook script's log.
         match tokio::time::timeout(RECORD_DEADLINE, record_use()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::debug!("skills record-use: {e:#}"),
-            Err(_) => {
-                // A blocking read may still run; do not wait for it.
-                std::process::exit(0);
-            }
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(f)) => std::process::exit(f.code()),
+            // A blocking read may still run; do not wait for it.
+            Err(_) => std::process::exit(skill_learner::uses::EXIT_DEADLINE),
         }
-        return Ok(());
     }
     let ws = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
     let roots = LibraryRoots::for_workspace(&ws);
@@ -241,19 +246,32 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let since = (chrono::Utc::now() - chrono::Duration::days(days.into()))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let (lines, unknown) = skill_learner::uses::uses(&pool, profile.as_deref(), &since).await?;
+            let health = skill_learner::uses::health(Some(&pool), &ws, chrono::Utc::now()).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "uses": lines, "unknown_skill_uses": unknown }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "uses": lines, "unknown_skill_uses": unknown, "record": health }))?
+                );
                 return Ok(());
             }
             if lines.is_empty() {
                 println!("no recorded skill use in the last {days} days");
             }
             for l in &lines {
-                println!("{:<32} {:<8} {:<24} uses {:>4}  tasks {:>3}  last {}", l.skill, l.tree, l.agent_label, l.uses, l.tasks, l.last_used);
+                println!(
+                    "{:<32} {:<8} {:<24} days {:>3}  sessions {:>4}  tasks {:>3}  last {}",
+                    l.skill, l.tree, l.agent_label, l.days, l.sessions, l.tasks, l.last_used
+                );
             }
             if unknown > 0 {
                 println!("uses of names that are not a skill of the two trees: {unknown}");
             }
+            println!(
+                "last use recorded by the hook: {}; recorder failures in the last 7 days: {} ({})",
+                health.last_hook_use.as_deref().unwrap_or("none"),
+                health.failures_7d,
+                skill_learner::uses::FAILURE_LOG
+            );
             Ok(())
         }
         Cmd::Suggest { kind, name, rationale, file, edits, base, session, quotes, overrides_rejected, why_new } => {
@@ -322,24 +340,49 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 /// One hook call: read the payload, identify the session from the process
 /// tree, and store one row (or one unknown-skill count) through the store's
 /// owner.
-async fn record_use() -> Result<skill_learner::uses::Recorded> {
+async fn record_use() -> std::result::Result<skill_learner::uses::Recorded, RecordFailure> {
     use skill_learner::uses;
     let payload = tokio::task::spawn_blocking(|| {
         let mut payload = String::new();
         std::io::stdin().take(RECORD_MAX_PAYLOAD).read_to_string(&mut payload).map(|_| payload)
     })
-    .await?
-    .context("reading the hook payload")?;
+    .await
+    .map_err(|_| RecordFailure::Payload)?
+    .map_err(|_| RecordFailure::Payload)?;
     let fields = uses::parse_hook(&payload);
     if !fields.is_skill {
         return Ok(uses::Recorded::NotASkillCall);
     }
-    let ws = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
-    let origin = tokio::task::spawn_blocking(crate::proc_tree::origin).await?;
+    let ws = crate::config::Settings::load()
+        .and_then(|s| s.workspace_root())
+        .map_err(|_| RecordFailure::Settings)?;
+    let origin = tokio::task::spawn_blocking(crate::proc_tree::origin).await.map_err(|_| RecordFailure::Write)?;
     let who = uses::who(&origin, fields.session_id.as_deref());
     let roots = LibraryRoots::for_workspace(&ws);
-    let pool = skill_learner::open(&ws).await?;
-    uses::record(&pool, &roots, &fields, &who).await
+    let pool = skill_learner::open(&ws).await.map_err(|_| RecordFailure::Store)?;
+    uses::record(&pool, &roots, &fields, &who).await.map_err(|_| RecordFailure::Write)
+}
+
+/// Why `record-use` failed, as an exit code (no text: the error could name
+/// a skill or a path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordFailure {
+    Payload,
+    Settings,
+    Store,
+    Write,
+}
+
+impl RecordFailure {
+    fn code(self) -> i32 {
+        use skill_learner::uses::{EXIT_PAYLOAD, EXIT_SETTINGS, EXIT_STORE, EXIT_WRITE};
+        match self {
+            Self::Payload => EXIT_PAYLOAD,
+            Self::Settings => EXIT_SETTINGS,
+            Self::Store => EXIT_STORE,
+            Self::Write => EXIT_WRITE,
+        }
+    }
 }
 
 async fn suggestions_cmd(ws: &Path, roots: &LibraryRoots, cmd: SuggestionsCmd) -> Result<()> {

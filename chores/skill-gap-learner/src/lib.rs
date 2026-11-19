@@ -571,12 +571,30 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
     // The last use comes from the record of skill use (ADR-049 §4.4,
     // ruling D8.1); without the record nothing is archived.
     let activity = match skill_learner::open(workspace_root).await {
-        Ok(pool) => skill_learner::uses::activity(&pool, skills::SkillTier::Personal).await,
+        Ok(pool) => {
+            // Retention (C8 review C8-6): rows older than 400 days become
+            // one summary row per skill and label.
+            match skill_learner::uses::prune(&pool, chrono::Utc::now()).await {
+                Ok(n) if n > 0 => tracing::info!("learn: removed {n} skill-use row(s) older than the retention"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("learn: skill-use retention failed: {e:#}"),
+            }
+            skill_learner::uses::activity(&pool, skills::SkillTier::Personal).await.map(|mut a| {
+                a.failures = skill_learner::uses::read_failures(workspace_root);
+                a
+            })
+        }
         Err(e) => Err(e),
     };
     let (stale, archived) = match (activity, skill_learner::library_lock(workspace_root, Duration::from_secs(120)).await) {
         (Ok(activity), Ok(_library)) => {
-            apply_auto_transitions(&operator_root, &activity, cfg.stale_after_days, cfg.archive_after_days)
+            let (stale, archived, held) =
+                archive_step(&operator_root, &activity, cfg.stale_after_days, cfg.archive_after_days, chrono::Utc::now());
+            if let Some(line) = held {
+                tracing::warn!("learn: {line}");
+                run.lines.push(line);
+            }
+            (stale, archived)
         }
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!("learn: stale-skill archive skipped: {e:#}");
@@ -781,6 +799,25 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
     // `nucleus agents auto digest` prints the terminal digest.
 }
 
+/// The archive step: nothing while the record of skill use looks broken
+/// (the third value says why, for the nightly lines), else
+/// [`apply_auto_transitions`].
+fn archive_step(
+    root: &Path,
+    activity: &skill_learner::uses::Activity,
+    stale_days: u32,
+    archive_days: u32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (usize, Vec<String>, Option<String>) {
+    match activity.archive_blocked(now) {
+        Some(reason) => (0, Vec::new(), Some(format!("stale-skill archive did not run: {reason}"))),
+        None => {
+            let (stale, archived) = apply_auto_transitions(root, activity, stale_days, archive_days);
+            (stale, archived, None)
+        }
+    }
+}
+
 /// Archive agent-created, unpinned skills whose last activity is older than
 /// `archive_days`; return (stale_count, archived_names). "Activity" = the
 /// later of the skill's latest use in the record of skill use (an imported
@@ -788,8 +825,12 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
 /// mtime (`skill_learner::uses::Activity::evidence`). The start of the
 /// record counts as a use, so a skill without a row is not archived before
 /// `archive_days` have passed since the record started; a record that has
-/// not started archives nothing. Hand-written skills (created_by != "agent")
-/// and pinned skills are never auto-managed.
+/// not started archives nothing. A skill whose idle period holds more than
+/// `uses::MAX_FAILURES_IN_IDLE` recorder failures, or reaches back before
+/// the oldest line of a rotated failure log, is kept
+/// (`Activity::archivable_since`). The caller does not call this at all
+/// while `Activity::archive_blocked` gives a reason. Hand-written skills
+/// (created_by != "agent") and pinned skills are never auto-managed.
 fn apply_auto_transitions(
     root: &Path,
     activity: &skill_learner::uses::Activity,
@@ -818,7 +859,7 @@ fn apply_auto_transitions(
         if fm.created_by.as_deref() != Some("agent") || fm.pinned {
             continue;
         }
-        let Some(evidence) = activity.evidence(&name) else { continue };
+        let Some(evidence) = activity.archivable_since(&name) else { continue };
         let age_days = skill_age_days(evidence, &skill_md, now);
         if age_days >= archive_days as i64 {
             let ts = now.format("%Y%m%dT%H%M%S");
@@ -957,8 +998,51 @@ mod tests {
     fn old_record() -> skill_learner::uses::Activity {
         skill_learner::uses::Activity {
             since: Some(chrono::Utc::now() - chrono::Duration::days(1000)),
-            last: Default::default(),
+            last_hook: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+            ..Default::default()
         }
+    }
+
+    /// C8 review C8-1: a recorder that fails for weeks must not lead to the
+    /// archive of skills used in that time. No row written by the hook in
+    /// the last 7 days: the archive does not run, and says why.
+    #[test]
+    fn the_archive_does_not_run_when_the_hook_wrote_nothing_for_7_days() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        write_skill(&root, "idle-agent", "created_by: agent", true);
+        let now = chrono::Utc::now();
+        let mut activity = old_record();
+        activity.last_hook = Some(now - chrono::Duration::days(8));
+        let (_, archived, held) = archive_step(&root, &activity, 30, 90, now);
+        assert!(archived.is_empty(), "{archived:?}");
+        assert!(held.unwrap().contains("last 7 days"));
+        assert!(root.join("idle-agent").exists());
+        activity.last_hook = None;
+        assert!(archive_step(&root, &activity, 30, 90, now).1.is_empty());
+        activity.last_hook = Some(now - chrono::Duration::days(1));
+        let (_, archived, held) = archive_step(&root, &activity, 30, 90, now);
+        assert_eq!(archived, vec!["idle-agent".to_string()]);
+        assert!(held.is_none());
+    }
+
+    /// C8 review C8-1: more than 3 recorder failures in a skill's idle
+    /// period, or a rotated failure log that does not reach back to its last
+    /// use, keep the skill.
+    #[test]
+    fn recorder_failures_in_the_idle_period_keep_a_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let now = chrono::Utc::now();
+        let mut activity = old_record();
+        write_skill(&root, "idle-agent", "created_by: agent", true);
+        activity.failures.times = vec![now - chrono::Duration::days(20); 4];
+        assert!(archive_step(&root, &activity, 30, 90, now).1.is_empty(), "4 failures in the idle period");
+        activity.failures.times.truncate(3);
+        activity.failures.complete_since = Some(now - chrono::Duration::days(50));
+        assert!(archive_step(&root, &activity, 30, 90, now).1.is_empty(), "the log does not cover the idle period");
+        activity.failures.complete_since = None;
+        assert_eq!(archive_step(&root, &activity, 30, 90, now).1, vec!["idle-agent".to_string()], "3 failures: archived");
     }
 
     #[test]
@@ -1002,6 +1086,9 @@ mod tests {
         write_skill(&root, "idle-agent", "created_by: agent", true);
         let (_, archived) = apply_auto_transitions(&root, &skill_learner::uses::Activity::default(), 30, 90);
         assert!(archived.is_empty(), "no record: nothing is archived");
+        let (_, archived, held) = archive_step(&root, &skill_learner::uses::Activity::default(), 30, 90, chrono::Utc::now());
+        assert!(archived.is_empty());
+        assert!(held.is_some());
     }
 
     /// On the day the record starts (this package installed), a skill with

@@ -4,6 +4,7 @@
 // pre-disable actions whose refusal the UI can already predict from the
 // listing (pinned, symlink, same-named copy in another active tier).
 
+import type { RecordHealth } from "@/lib/api/generated/RecordHealth";
 import type {
   ArchiveTier,
   GitOutcome,
@@ -15,10 +16,20 @@ import type {
 } from "@/lib/api/skills";
 
 /** The profiles that used a skill, from the record of skill use
- *  (ADR-049 §4.4): `label ×uses`, most uses first as the API sends them.
- *  Labels are session data; the caller renders the result as text. */
+ *  (ADR-049 §4.4): `label Nd` (distinct days with a use), most days first
+ *  as the API sends them. Labels are session data; the caller renders the
+ *  result as text. */
 export function usedByText(users: Skill["used_by"]): string {
-  return users.map((u) => `${u.label} ×${u.uses}`).join(" · ");
+  return users.map((u) => `${u.label} ${u.days}d`).join(" · ");
+}
+
+/** One line about the recorder: the last use the hook recorded and the
+ *  failures of the last 7 days (C8 review C8-1). */
+export function recordHealthText(h: RecordHealth | null): string | null {
+  if (!h) return null;
+  const last = h.last_hook_use ? `last recorded use ${h.last_hook_use.slice(0, 16).replace("T", " ")} UTC` : "no use recorded by the hook yet";
+  const failures = h.failures_7d === 1 ? "1 recorder failure" : `${h.failures_7d} recorder failures`;
+  return `${last} · ${failures} in the last 7 days`;
 }
 
 /** Operator-facing tier name. `personal` shows as "private" (the

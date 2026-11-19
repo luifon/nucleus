@@ -228,7 +228,7 @@ pub struct Skill {
     /// null. The `last_used` frontmatter field is no longer read or written.
     pub last_used: Option<String>,
     /// The profiles (agent labels) that used this skill, from the same
-    /// record, most uses first. Empty where `last_used` is null for the
+    /// record, most days first. Empty where `last_used` is null for the
     /// same reasons, and for a skill whose only evidence is an imported
     /// stamp.
     pub used_by: Vec<SkillUser>,
@@ -248,8 +248,14 @@ pub struct SkillUser {
     /// `unknown` when the session could not be identified). Data from a
     /// session: show it as text.
     pub label: String,
+    /// Distinct sessions (a task without a session id counts as one) with
+    /// a recorded use. Rows are never counted: a session can record its own
+    /// uses, at most one per skill and day (`skill_learner::uses`).
     #[ts(type = "number")]
-    pub uses: i64,
+    pub sessions: i64,
+    /// Distinct UTC days with a recorded use.
+    #[ts(type = "number")]
+    pub days: i64,
     pub last_used: String,
 }
 
@@ -497,6 +503,9 @@ pub struct SkillLibrary {
     pub global: Vec<Skill>,
     /// Tiers `personal-archive` and `global-archive`, told apart by `tier`.
     pub archived: Vec<Skill>,
+    /// The state of the record of skill use (`skill_learner::uses`): null
+    /// from [`read_library`]; the dashboard fills it.
+    pub record: Option<crate::skill_learner::uses::RecordHealth>,
 }
 
 impl SkillLibrary {

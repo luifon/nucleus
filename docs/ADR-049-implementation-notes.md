@@ -6942,3 +6942,125 @@ or the file's mtime decides as before.
   nothing (exit 0).
 - The dashboard's API and web bundle are deployed together (`Skill.used_by`
   is new).
+
+## Package C8, fix round
+
+The review (0 high, 2 medium, 6 low) was confirmed finding by finding
+against d9ffb87a; each is fixed in this commit.
+
+### C8-1 (medium): recorder failures were silent
+
+Confirmed: every failure path of the hook script and of `record-use` ended
+in `DEVNULL` or a dropped debug line.
+
+- (a) The hook script appends one line `<UTC time>\t<kind>` to
+  `memory/logs/skill-use-failures.log` of the workspace when the recorder is
+  missing, cannot start, is killed after 5 s, or exits non-zero. Kinds, a
+  closed list: `missing-binary`, `spawn`, `timeout`, `deadline`, `settings`,
+  `store`, `write`, `payload`, `failed`. `record-use` exits with a code per
+  kind (`uses::EXIT_*`, 10–14), never with text; any other non-zero exit
+  (a start gate, a binary without `record-use`) is `failed`. No skill name
+  and no payload text is written. At 64 KiB the file is renamed to
+  `<log>.1` (one copy kept), so the log uses at most about 128 KiB. A
+  folder without `memory/` is not a workspace and gets no log.
+- (b) `nucleus skills uses` ends with the time of the last row the hook
+  wrote and the number of failures of the last 7 days (also in `--json` as
+  `record`); the dashboard's skills page shows the same under the tier hint
+  (`SkillLibrary.record`, `RecordHealth { last_hook_use, failures_7d }`).
+- (c) The archive does not run at all when the record has not started or
+  has no row written by the hook in the last 7 days
+  (`Activity::archive_blocked`); the nightly lines say why. For each skill
+  it archives only when its idle period (since its evidence of use) holds at
+  most 3 failures and, if the log was rotated, the rotated copy reaches back
+  before that evidence (`Activity::archivable_since`); otherwise the skill
+  is kept. A line of the log that does not parse counts at the time of the
+  line before it. Chosen: 7 days of hook silence, 3 failures.
+- Tests that fail without the fix (seen failing with the gate replaced by
+  `None` and `archivable_since` by `evidence`):
+  `the_archive_does_not_run_when_the_hook_wrote_nothing_for_7_days`,
+  `recorder_failures_in_the_idle_period_keep_a_skill` (learner); the hook
+  script's cases check the log line and its kind for a failing, a missing
+  and a hanging recorder and that a success writes no line; core:
+  `the_failure_log_is_read_with_its_rotated_copy`,
+  `the_archive_is_blocked_without_a_recent_hook_row_and_held_in_doubt`,
+  `health_shows_the_last_hook_use_and_failures_of_7_days`,
+  `the_hook_script_and_the_reader_name_the_same_failure_log` (the path,
+  the size and the kinds of the script and of `uses.rs` agree).
+
+### C8-2 (medium): any session could add unlimited rows
+
+Confirmed: one `INSERT` per call, no key. Migration 13 rebuilds
+`skill_uses` (adds `summary` to `source`, for C8-6), keeps the first row of
+each key, and adds the unique index `skill_uses_once` on (tree, skill,
+agent_label, `COALESCE(session_id, task_id, '')`, UTC day of `used_at`); the
+recorder uses `INSERT OR IGNORE`. Readers count distinct sessions
+(`COALESCE(session_id, task_id)`) and distinct days, never rows:
+`UseLine { sessions, days, tasks }`, `SkillUser { sessions, days }` (the
+field `uses` is gone; the dashboard shows `label Nd`).
+
+A session can still record one false use per skill per day under its own
+label (the hook and a tool command of the session are both children of its
+`claude` process, so the recorder cannot tell them apart), and as
+`operator` through the ADR-033 detach. That keeps a skill from the archive.
+The per-profile skill lists of a later package must not take one use, or
+`operator` or `unknown` rows, as proof that a profile needs a skill.
+
+Tests that fail without the fix (seen failing with the index left out):
+`one_row_per_skill_label_session_and_day` (20 calls of one session = 1
+row; another session, a task without a session and another day add their
+own), `migration_13_removes_repeated_rows_and_adds_the_index`. The hook
+script's real-recorder case runs the same payload twice and expects one row.
+
+### Low findings
+
+- C8-3: `resolve_skill` accepts a name only when it equals a directory
+  entry of the tree root exactly (letter case included); test
+  `a_name_must_match_the_folder_letter_case`.
+- C8-4: a name in both trees is stored for the committed tree only:
+  Claude Code loads that copy (`repo` over `personal`), so the private copy
+  is not in use, and the archive (private tree only) may move it. Rule 11
+  forbids the duplicate. Stated in `resolve_skill`; the existing test
+  `a_name_is_a_skill_only_when_one_of_the_two_trees_holds_it` covers it.
+- C8-5: `main` starts a thread for `skills record-use` before the start
+  gates that ends the process after 3 s with `EXIT_DEADLINE`; the deadline
+  now covers the gates and every synchronous call. The script's 5 s kill
+  stays as the outer bound.
+- C8-6: retention, `uses::prune`, run first in the learner's archive step
+  each night: rows older than 400 days are removed in one transaction,
+  after the latest of them for each tree, skill and label is kept as one
+  `summary` row when that key has no newer row (only the newest summary per
+  key is kept). Summary rows count for the last use, not for `used_by`.
+  Test `retention_folds_old_rows_into_one_summary_per_skill_and_label`.
+- C8-7: the label `operator` covers every Claude session Nucleus did not
+  start (the operator's own, Orca coordinators and workers, other automated
+  sessions in the workspace or its linked worktrees). Documented in
+  `uses.rs` and in the `--profile` help. Orca's terminals carry
+  `ORCA_AGENT_PANE` in their environment; `proc_tree` keeps only `NUCLEUS_*`
+  variables of ancestors, so a separate label would need that module (and
+  its TypeScript copy) to keep one more variable. Not done here.
+- C8-8: `a_name_that_leaves_the_tree_is_refused_even_when_its_file_exists`
+  (`../outside` with a real `SKILL.md` there) and
+  `a_store_not_in_memory_imports_nothing_from_the_trees_above_it` (store at
+  `ws/other/`, skills under `ws/.nucleus`): each fails with its guard
+  removed.
+
+### Tests
+
+`skill_learner` filter 88 passed; learner 38; dashboard API 186; web 289
+and the build; hook script 8 cases with the real binary. The complete core
+library: 1,500 passed, 1 failed, 17 ignored. The failure is
+`claude_session::tests::the_auto_mode_notice_is_waited_out_without_a_key`
+("TUI did not become ready within 2 s"). It also failed when run alone at load
+average 36 and passed alone at load average 11. It does not touch the
+changed code. `npm run check:api` clean.
+
+### Changes for a live instance
+
+- skill_learner.db migration 13 runs on the first open (rebuild of
+  `skill_uses`, repeated rows of a day removed).
+- `memory/logs/skill-use-failures.log` appears on the first recorder
+  failure.
+- The learner archives nothing while no hook row is less than 7 days old,
+  and prunes rows older than 400 days.
+- The dashboard's API and web bundle are deployed together
+  (`SkillUser.uses` became `sessions` and `days`; `SkillLibrary.record`).

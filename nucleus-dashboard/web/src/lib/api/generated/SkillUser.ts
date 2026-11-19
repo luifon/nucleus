@@ -9,4 +9,14 @@ export type SkillUser = {
  * `unknown` when the session could not be identified). Data from a
  * session: show it as text.
  */
-label: string, uses: number, last_used: string, };
+label: string,
+/**
+ * Distinct sessions (a task without a session id counts as one) with
+ * a recorded use. Rows are never counted: a session can record its own
+ * uses, at most one per skill and day (`skill_learner::uses`).
+ */
+sessions: number,
+/**
+ * Distinct UTC days with a recorded use.
+ */
+days: number, last_used: string, };

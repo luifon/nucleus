@@ -277,21 +277,26 @@ async fn list_skills(State(s): State<Arc<SkillsState>>) -> Result<Json<SkillLibr
     // (ADR-049 §4.4). A store that is missing, not migrated yet or
     // unreadable leaves them empty: the list itself does not depend on it.
     match record_of_use(s.workspace_root()).await {
-        Ok(records) => nucleus_core::skill_learner::uses::attach(&mut library, &records),
+        Ok((records, health)) => {
+            nucleus_core::skill_learner::uses::attach(&mut library, &records);
+            library.record = Some(health);
+        }
         Err(e) => tracing::debug!("skills: the record of skill use was not read: {e:#}"),
     }
     Ok(Json(library))
 }
 
-async fn record_of_use(
-    workspace_root: &Path,
-) -> anyhow::Result<std::collections::HashMap<(SkillTier, String), nucleus_core::skill_learner::uses::SkillRecord>> {
+type UseRecords = std::collections::HashMap<(SkillTier, String), nucleus_core::skill_learner::uses::SkillRecord>;
+
+async fn record_of_use(workspace_root: &Path) -> anyhow::Result<(UseRecords, nucleus_core::skill_learner::uses::RecordHealth)> {
+    use nucleus_core::skill_learner::uses;
+    let now = chrono::Utc::now();
     let Some(pool) = nucleus_core::skill_learner::open_read_only(workspace_root).await? else {
-        return Ok(Default::default());
+        return Ok((Default::default(), uses::health(None, workspace_root, now).await?));
     };
-    let records = nucleus_core::skill_learner::uses::records(&pool).await;
+    let read = async { Ok::<_, anyhow::Error>((uses::records(&pool).await?, uses::health(Some(&pool), workspace_root, now).await?)) }.await;
     pool.close().await;
-    records
+    read
 }
 
 #[derive(Deserialize)]

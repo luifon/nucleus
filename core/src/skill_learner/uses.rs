@@ -24,6 +24,28 @@
 //!   outermost Nucleus ancestor (`crate::proc_tree`), which a tool command of
 //!   the session cannot change, never from the recorder's own environment.
 //!
+//! Rows are evidence written by sessions, not a grant. A session can run the
+//! recorder itself (the hook and a tool command of the same session are both
+//! children of its `claude` process), so it can record a use it did not make,
+//! under its own label. The unique index `skill_uses_once` (migration 13)
+//! keeps at most one row per tree, skill, label, session (or task) and UTC
+//! day, so a session adds at most one false use per skill and day; every
+//! reader counts distinct sessions and days, never rows. The later step that
+//! builds per-profile skill lists must not take one use, or `operator` or
+//! `unknown` rows, as proof that a profile needs a skill.
+//!
+//! The label `operator` covers every Claude session Nucleus did not start:
+//! the operator's own terminal sessions and also Orca coordinators and
+//! workers and any other automated Claude session in the workspace or its
+//! linked worktrees (ADR-033's classification; they carry no
+//! `NUCLEUS_SESSION`).
+//!
+//! Failures of the recorder are visible: the hook script appends one line
+//! (`<UTC time>\t<kind>`, kinds in [`FAILURE_KINDS`]) to [`FAILURE_LOG`],
+//! a file bounded to [`FAILURE_LOG_MAX`] bytes with one rotated copy. The
+//! learner's archive does not run while the record looks broken
+//! ([`Activity::archive_blocked`], [`Activity::archivable_since`]).
+//!
 //! Migration 12 creates the tables, stores the time the record starts
 //! (`store_meta` key [`SINCE_KEY`]) and imports, once, the `last_used`
 //! stamps the SKILL.md files of the two trees carry at that time, as rows of
@@ -49,6 +71,26 @@ pub const SINCE_KEY: &str = "skill_uses_since";
 /// Longest agent label and id stored.
 pub const MAX_LABEL: usize = 64;
 pub const MAX_ID: usize = 64;
+/// The hook script's failure log, relative to the workspace root (the same
+/// literal is in `tools/stamp-skill-last-used.py`; a test compares them).
+pub const FAILURE_LOG: &str = "memory/logs/skill-use-failures.log";
+/// The size at which the script moves the log to `<log>.1` (one copy kept).
+pub const FAILURE_LOG_MAX: u64 = 64 * 1024;
+/// The failure kinds the script writes (closed list).
+pub const FAILURE_KINDS: &[&str] =
+    &["missing-binary", "spawn", "timeout", "deadline", "settings", "store", "write", "payload", "failed"];
+/// Exit codes of `nucleus skills record-use` the script maps to kinds.
+pub const EXIT_SETTINGS: i32 = 10;
+pub const EXIT_STORE: i32 = 11;
+pub const EXIT_WRITE: i32 = 12;
+pub const EXIT_DEADLINE: i32 = 13;
+pub const EXIT_PAYLOAD: i32 = 14;
+/// The archive runs only when a hook row is this recent.
+pub const HOOK_SILENCE_DAYS: i64 = 7;
+/// More failures than this in a skill's idle period keep it from the archive.
+pub const MAX_FAILURES_IN_IDLE: usize = 3;
+/// Rows older than this are folded into one summary row per skill and label.
+pub const RETENTION_DAYS: i64 = 400;
 
 pub const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS skill_uses (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,15 +149,26 @@ pub fn clean_id(raw: Option<&str>) -> Option<String> {
 }
 
 /// The tree whose skill of this directory name a session loads, among the
-/// two recorded trees (Claude Code's precedence: `repo` over `personal`).
-/// `None` for a name that is not a valid directory name or that neither tree
-/// holds (a plugin skill `plugin:name`, a machine-wide skill, a typo).
+/// two recorded trees. `None` for a name that is not a valid directory name
+/// or that neither tree holds (a plugin skill `plugin:name`, a machine-wide
+/// skill, a typo).
+///
+/// The name must equal a directory entry of the tree root exactly, letter
+/// case included (the Mac's file system would find `PROBE/SKILL.md` for a
+/// folder `probe`; that use would be stored under a name no reader matches).
+///
+/// A name in both trees (which CLAUDE.md Rule 11 forbids) is stored for the
+/// committed tree only: Claude Code loads that copy (precedence `repo` over
+/// `personal`), so the private copy is not in use, and the archive, which
+/// reads only the private tree, may move it.
 pub fn resolve_skill(roots: &LibraryRoots, raw: &str) -> Option<(String, SkillTier)> {
     let name = raw.trim();
     crate::skills::validate_dir_name(name).ok()?;
     for tier in [SkillTier::Repo, SkillTier::Personal] {
-        let root = roots.root(tier)?;
-        if root.join(name).join(SKILL_FILE).is_file() {
+        let Some(root) = roots.root(tier) else { continue };
+        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        let exact = entries.flatten().any(|e| e.file_name().to_str() == Some(name));
+        if exact && root.join(name).join(SKILL_FILE).is_file() {
             return Some((name.to_string(), tier));
         }
     }
@@ -180,7 +233,8 @@ pub fn who(origin: &Origin, payload_session: Option<&str>) -> Who {
 /// What one record call stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recorded {
-    /// One row in `skill_uses`.
+    /// One row in `skill_uses`, or the row of this skill, label, session (or
+    /// task) and day that was already there.
     Use { skill: String, tree: SkillTier },
     /// One more in the day's `skill_use_unknown` count.
     UnknownSkill,
@@ -188,7 +242,9 @@ pub enum Recorded {
     NotASkillCall,
 }
 
-/// Record one hook call: one row, or one count. Nothing else is written.
+/// Record one hook call: at most one row (a second use by the same session
+/// on the same day is ignored by the unique index), or one count. Nothing
+/// else is written.
 pub async fn record(pool: &SqlitePool, roots: &LibraryRoots, fields: &HookFields, who: &Who) -> Result<Recorded> {
     if !fields.is_skill {
         return Ok(Recorded::NotASkillCall);
@@ -198,7 +254,7 @@ pub async fn record(pool: &SqlitePool, roots: &LibraryRoots, fields: &HookFields
         return Ok(Recorded::UnknownSkill);
     };
     sqlx::query(
-        "INSERT INTO skill_uses (skill, tree, agent_label, task_id, session_id, source, used_at)
+        "INSERT OR IGNORE INTO skill_uses (skill, tree, agent_label, task_id, session_id, source, used_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'hook', ?6)",
     )
     .bind(&skill)
@@ -225,36 +281,50 @@ async fn count_unknown(pool: &SqlitePool, day: &str) -> Result<()> {
 
 // ─── readers ────────────────────────────────────────────────────────────────
 
-/// Uses of one skill by one profile in a window.
+/// Uses of one skill by one profile in a window. Counts are of distinct
+/// sessions (a task without a session id counts as one), tasks and UTC days,
+/// never of rows.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UseLine {
     pub skill: String,
     pub tree: String,
     pub agent_label: String,
-    pub uses: i64,
-    pub last_used: String,
-    /// Distinct tasks among the uses.
+    pub sessions: i64,
+    pub days: i64,
     pub tasks: i64,
+    pub last_used: String,
 }
+
+/// SQL: distinct sessions (or tasks) and distinct days of the grouped rows.
+const DISTINCT_SESSIONS: &str = "COUNT(DISTINCT COALESCE(session_id, task_id))";
+const DISTINCT_DAYS: &str = "COUNT(DISTINCT substr(used_at, 1, 10))";
 
 /// `nucleus skills uses`: recorded uses (source `hook`) since `since`,
 /// grouped by skill and profile, newest first; and the unknown-skill count
 /// of the days since then.
 pub async fn uses(pool: &SqlitePool, profile: Option<&str>, since: &str) -> Result<(Vec<UseLine>, i64)> {
-    let rows: Vec<(String, String, String, i64, String, i64)> = sqlx::query_as(
-        "SELECT skill, tree, agent_label, COUNT(*), MAX(used_at), COUNT(DISTINCT task_id)
+    let rows: Vec<(String, String, String, i64, i64, i64, String)> = sqlx::query_as(&format!(
+        "SELECT skill, tree, agent_label, {DISTINCT_SESSIONS}, {DISTINCT_DAYS}, COUNT(DISTINCT task_id), MAX(used_at)
          FROM skill_uses
          WHERE source = 'hook' AND used_at >= ?1 AND (?2 IS NULL OR agent_label = ?2)
          GROUP BY skill, tree, agent_label
-         ORDER BY MAX(used_at) DESC, skill, agent_label",
-    )
+         ORDER BY MAX(used_at) DESC, skill, agent_label"
+    ))
     .bind(since)
     .bind(profile)
     .fetch_all(pool)
     .await?;
     let lines = rows
         .into_iter()
-        .map(|(skill, tree, agent_label, uses, last_used, tasks)| UseLine { skill, tree, agent_label, uses, last_used, tasks })
+        .map(|(skill, tree, agent_label, sessions, days, tasks, last_used)| UseLine {
+            skill,
+            tree,
+            agent_label,
+            sessions,
+            days,
+            tasks,
+            last_used,
+        })
         .collect();
     let since_day = since.get(..10).unwrap_or(since);
     let unknown: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(uses), 0) FROM skill_use_unknown WHERE local_day >= ?1")
@@ -269,7 +339,7 @@ pub async fn uses(pool: &SqlitePool, profile: Option<&str>, since: &str) -> Resu
 pub struct SkillRecord {
     /// The latest use of any source (an imported stamp included).
     pub last_used: Option<String>,
-    /// Per profile (recorded uses only), most uses first.
+    /// Per profile (recorded uses only), most days first.
     pub used_by: Vec<crate::skills::SkillUser>,
 }
 
@@ -283,16 +353,16 @@ pub async fn records(pool: &SqlitePool) -> Result<HashMap<(SkillTier, String), S
             out.entry((t, skill)).or_default().last_used = Some(at);
         }
     }
-    let by: Vec<(String, String, String, i64, String)> = sqlx::query_as(
-        "SELECT tree, skill, agent_label, COUNT(*), MAX(used_at) FROM skill_uses
+    let by: Vec<(String, String, String, i64, i64, String)> = sqlx::query_as(&format!(
+        "SELECT tree, skill, agent_label, {DISTINCT_SESSIONS}, {DISTINCT_DAYS}, MAX(used_at) FROM skill_uses
          WHERE source = 'hook' GROUP BY tree, skill, agent_label
-         ORDER BY COUNT(*) DESC, agent_label",
-    )
+         ORDER BY {DISTINCT_DAYS} DESC, {DISTINCT_SESSIONS} DESC, agent_label"
+    ))
     .fetch_all(pool)
     .await?;
-    for (tree, skill, label, uses, last_used) in by {
+    for (tree, skill, label, sessions, days, last_used) in by {
         if let Some(t) = tree_of(&tree) {
-            out.entry((t, skill)).or_default().used_by.push(crate::skills::SkillUser { label, uses, last_used });
+            out.entry((t, skill)).or_default().used_by.push(crate::skills::SkillUser { label, sessions, days, last_used });
         }
     }
     Ok(out)
@@ -316,7 +386,15 @@ pub struct Activity {
     pub since: Option<DateTime<Utc>>,
     /// The latest use of each skill of the tree, any source.
     pub last: HashMap<String, DateTime<Utc>>,
+    /// The latest row written by the hook, in any tree.
+    pub last_hook: Option<DateTime<Utc>>,
+    /// The hook script's failure log.
+    pub failures: FailureLog,
 }
+
+/// Why the archive does not run at all.
+pub const BLOCKED_SILENT: &str = "the record of skill use has no use recorded by the hook in the last 7 days";
+pub const BLOCKED_NO_RECORD: &str = "the record of skill use has not started";
 
 impl Activity {
     /// The latest evidence of use of `skill` the record has: its latest
@@ -326,6 +404,157 @@ impl Activity {
     pub fn evidence(&self, skill: &str) -> Option<DateTime<Utc>> {
         let since = self.since?;
         Some(self.last.get(skill).map_or(since, |l| (*l).max(since)))
+    }
+
+    /// `Some(reason)` when the archive must not run at all: no record, or no
+    /// row written by the hook in the last [`HOOK_SILENCE_DAYS`] days (the
+    /// recorder may be failing, or no session runs a recorder that works).
+    pub fn archive_blocked(&self, now: DateTime<Utc>) -> Option<&'static str> {
+        if self.since.is_none() {
+            return Some(BLOCKED_NO_RECORD);
+        }
+        match self.last_hook {
+            Some(t) if now - t <= chrono::Duration::days(HOOK_SILENCE_DAYS) => None,
+            _ => Some(BLOCKED_SILENT),
+        }
+    }
+
+    /// The evidence of use of `skill` when the record can be trusted for its
+    /// idle period, else `None` (archive nothing in doubt): more than
+    /// [`MAX_FAILURES_IN_IDLE`] recorder failures since the evidence, or a
+    /// failure log that was rotated after the evidence, so failures of the
+    /// idle period may be lost.
+    pub fn archivable_since(&self, skill: &str) -> Option<DateTime<Utc>> {
+        let evidence = self.evidence(skill)?;
+        if self.failures.complete_since.is_some_and(|c| c > evidence) {
+            return None;
+        }
+        let failed = self.failures.times.iter().filter(|t| **t >= evidence).count();
+        (failed <= MAX_FAILURES_IN_IDLE).then_some(evidence)
+    }
+}
+
+/// The failure lines of the hook script's log and its rotated copy.
+#[derive(Debug, Clone, Default)]
+pub struct FailureLog {
+    pub times: Vec<DateTime<Utc>>,
+    /// `None` when the log was never rotated (it holds every failure);
+    /// otherwise the time of its oldest line: failures before it are lost.
+    pub complete_since: Option<DateTime<Utc>>,
+}
+
+impl FailureLog {
+    pub fn since(&self, t: DateTime<Utc>) -> usize {
+        self.times.iter().filter(|x| **x >= t).count()
+    }
+}
+
+/// Read the failure log of a workspace (at most twice its size limit). A
+/// line that does not parse is counted at the time of the line before it,
+/// never dropped. An unreadable rotated copy counts as a rotation at an
+/// unknown time (now), so the archive holds every skill.
+pub fn read_failures(workspace_root: &Path) -> FailureLog {
+    let path = workspace_root.join(FAILURE_LOG);
+    let rotated = PathBuf::from(format!("{}.1", path.display()));
+    let read = |p: &Path| -> Option<Vec<DateTime<Utc>>> {
+        use std::io::Read;
+        let f = std::fs::File::open(p).ok()?;
+        let mut text = String::new();
+        f.take(FAILURE_LOG_MAX * 2).read_to_string(&mut text).ok()?;
+        let mut out = Vec::new();
+        let mut prev = DateTime::<Utc>::MIN_UTC;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let t = line.split('\t').next().and_then(parse_time).unwrap_or(prev);
+            prev = t;
+            out.push(t);
+        }
+        Some(out)
+    };
+    let mut log = FailureLog::default();
+    if rotated.exists() {
+        match read(&rotated) {
+            Some(old) => {
+                log.complete_since = Some(old.iter().min().copied().unwrap_or_else(Utc::now));
+                log.times.extend(old);
+            }
+            None => log.complete_since = Some(Utc::now()),
+        }
+    }
+    if let Some(cur) = read(&path) {
+        log.times.extend(cur);
+    }
+    log
+}
+
+/// What `nucleus skills uses` and the dashboard show about the recorder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct RecordHealth {
+    /// The latest row written by the hook (canonical UTC time), any tree.
+    pub last_hook_use: Option<String>,
+    /// Recorder failures in the hook script's log in the last 7 days.
+    #[ts(type = "number")]
+    pub failures_7d: i64,
+}
+
+pub async fn last_hook_use(pool: &SqlitePool) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT MAX(used_at) FROM skill_uses WHERE source = 'hook'").fetch_one(pool).await?)
+}
+
+pub async fn health(pool: Option<&SqlitePool>, workspace_root: &Path, now: DateTime<Utc>) -> Result<RecordHealth> {
+    let last_hook_use = match pool {
+        Some(p) => last_hook_use(p).await?,
+        None => None,
+    };
+    let failures = read_failures(workspace_root);
+    Ok(RecordHealth { last_hook_use, failures_7d: failures.since(now - chrono::Duration::days(7)) as i64 })
+}
+
+/// Retention, run by the learner's nightly pass: rows older than
+/// [`RETENTION_DAYS`] are removed, after the latest of them for each tree,
+/// skill and label is kept as one `summary` row when that key has no newer
+/// row. One transaction. Returns the number of rows removed.
+pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64> {
+    let cutoff = (now - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let result = async {
+        sqlx::query(
+            "INSERT OR IGNORE INTO skill_uses (skill, tree, agent_label, task_id, session_id, source, used_at)
+             SELECT skill, tree, agent_label, NULL, NULL, 'summary', MAX(used_at) FROM skill_uses o
+             WHERE used_at < ?1 AND source != 'summary'
+               AND NOT EXISTS (SELECT 1 FROM skill_uses n WHERE n.tree = o.tree AND n.skill = o.skill
+                               AND n.agent_label = o.agent_label AND n.used_at >= ?1)
+             GROUP BY tree, skill, agent_label",
+        )
+        .bind(&cutoff)
+        .execute(&mut *conn)
+        .await?;
+        // Of the summaries, keep only the newest per key.
+        sqlx::query(
+            "DELETE FROM skill_uses WHERE source = 'summary' AND used_at < (
+                 SELECT MAX(s.used_at) FROM skill_uses s WHERE s.source = 'summary' AND s.tree = skill_uses.tree
+                 AND s.skill = skill_uses.skill AND s.agent_label = skill_uses.agent_label)",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let removed = sqlx::query("DELETE FROM skill_uses WHERE used_at < ?1 AND source != 'summary'")
+            .bind(&cutoff)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok::<_, anyhow::Error>(removed)
+    }
+    .await;
+    match result {
+        Ok(n) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e)
+        }
     }
 }
 
@@ -338,7 +567,8 @@ pub async fn activity(pool: &SqlitePool, tree: SkillTier) -> Result<Activity> {
         .fetch_all(pool)
         .await?;
     let last = rows.into_iter().filter_map(|(s, at)| parse_time(&at).map(|t| (s, t))).collect();
-    Ok(Activity { since, last })
+    let last_hook = last_hook_use(pool).await?.and_then(|s| parse_time(&s));
+    Ok(Activity { since, last, last_hook, failures: FailureLog::default() })
 }
 
 fn parse_time(s: &str) -> Option<DateTime<Utc>> {
@@ -443,6 +673,80 @@ pub(crate) fn migrate_v12(pool: &SqlitePool) -> BoxFuture<'_, Result<()>> {
                 .bind(&s.used_at)
                 .execute(&mut *conn)
                 .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    })
+}
+
+// ─── migration 13 ───────────────────────────────────────────────────────────
+
+/// The `skill_uses` table of migration 13: `source` may also be `summary`
+/// (retention, [`prune`]).
+const V13_TABLE: &str = "CREATE TABLE skill_uses_v13 (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            skill       TEXT NOT NULL,
+            tree        TEXT NOT NULL CHECK (tree IN ('personal','repo')),
+            agent_label TEXT NOT NULL,
+            task_id     TEXT,
+            session_id  TEXT,
+            source      TEXT NOT NULL CHECK (source IN ('hook','import','summary')),
+            used_at     TEXT NOT NULL
+        )";
+
+/// At most one row per tree, skill, label, session (else task) and UTC day.
+pub const ONCE_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS skill_uses_once ON skill_uses
+            (tree, skill, agent_label, COALESCE(session_id, task_id, ''), substr(used_at, 1, 10))";
+
+/// Migration 13 (C8 review C8-2, C8-6): rebuild `skill_uses` with the
+/// `summary` source, keep the first row of each (tree, skill, label,
+/// session or task, day) and add the unique index. One `BEGIN IMMEDIATE`
+/// transaction; a table that already allows `summary` is left alone.
+pub(crate) fn migrate_v13(pool: &SqlitePool) -> BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let mut conn = pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result = async {
+            let current: Option<String> =
+                sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'skill_uses'")
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if current.as_deref().is_some_and(|t| t.contains("'summary'")) {
+                return Ok(());
+            }
+            sqlx::query(V13_TABLE).execute(&mut *conn).await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX skill_uses_v13_once ON skill_uses_v13
+                 (tree, skill, agent_label, COALESCE(session_id, task_id, ''), substr(used_at, 1, 10))",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO skill_uses_v13 (id, skill, tree, agent_label, task_id, session_id, source, used_at)
+                 SELECT id, skill, tree, agent_label, task_id, session_id, source, used_at FROM skill_uses ORDER BY id",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("DROP TABLE skill_uses").execute(&mut *conn).await?;
+            sqlx::query("DROP INDEX skill_uses_v13_once").execute(&mut *conn).await?;
+            sqlx::query("ALTER TABLE skill_uses_v13 RENAME TO skill_uses").execute(&mut *conn).await?;
+            for stmt in [
+                "CREATE INDEX IF NOT EXISTS skill_uses_skill ON skill_uses(tree, skill, used_at)",
+                "CREATE INDEX IF NOT EXISTS skill_uses_agent ON skill_uses(agent_label, used_at)",
+                ONCE_INDEX,
+            ] {
+                sqlx::query(stmt).execute(&mut *conn).await?;
             }
             Ok::<_, anyhow::Error>(())
         }

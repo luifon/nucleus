@@ -72,7 +72,7 @@ pinned: boolean, mcp_needed: Array<string> | null,
 last_used: string | null,
 /**
  * The profiles (agent labels) that used this skill, from the same
- * record, most uses first. Empty where `last_used` is null for the
+ * record, most days first. Empty where `last_used` is null for the
  * same reasons, and for a skill whose only evidence is an imported
  * stamp.
  */

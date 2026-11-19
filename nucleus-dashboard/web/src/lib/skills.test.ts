@@ -9,6 +9,7 @@ import {
   skillActions,
   tierLabel,
   usedByText,
+  recordHealthText,
 } from "./skills";
 
 function skill(over: Partial<Skill> = {}): Skill {
@@ -218,10 +219,22 @@ describe("usedByText", () => {
   test("lists each profile with its number of uses, as plain text", () => {
     expect(
       usedByText([
-        { label: "engineer-acme", uses: 3, last_used: "2026-11-18T10:00:00.000Z" },
-        { label: "<b>unknown</b>", uses: 1, last_used: "2026-11-17T10:00:00.000Z" },
+        { label: "engineer-acme", sessions: 4, days: 3, last_used: "2026-11-18T10:00:00.000Z" },
+        { label: "<b>unknown</b>", sessions: 1, days: 1, last_used: "2026-11-17T10:00:00.000Z" },
       ]),
-    ).toBe("engineer-acme ×3 · <b>unknown</b> ×1");
+    ).toBe("engineer-acme 3d · <b>unknown</b> 1d");
     expect(usedByText([])).toBe("");
+  });
+});
+
+describe("recordHealthText", () => {
+  test("names the last hook use and the failures of 7 days", () => {
+    expect(recordHealthText(null)).toBeNull();
+    expect(recordHealthText({ last_hook_use: null, failures_7d: 0 })).toBe(
+      "no use recorded by the hook yet · 0 recorder failures in the last 7 days",
+    );
+    expect(recordHealthText({ last_hook_use: "2026-11-19T10:05:00.000Z", failures_7d: 1 })).toBe(
+      "last recorded use 2026-11-19 10:05 UTC · 1 recorder failure in the last 7 days",
+    );
   });
 });

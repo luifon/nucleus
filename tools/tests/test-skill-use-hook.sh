@@ -34,6 +34,7 @@ make_ws() {
 { echo "args: \$*"; echo "cwd: \$(pwd -P)"; echo "stdin: \$(cat)"; } > "$ws/recorder.log"
 case "$mode" in
   fail) echo "recorder error" >&2; echo "recorder output"; exit 3 ;;
+  store) exit 11 ;;
   hang) echo \$\$ > "$ws/recorder.pid"; sleep 60 ;;
 esac
 exit 0
@@ -72,17 +73,44 @@ done
 OUT="$(printf '%s' "$PAYLOAD" | env -i HOME="$H" PATH=/usr/bin:/bin python3 "$HOOK" 2>&1)"; RC=$?
 [ "$RC" = 0 ] && [ -z "$OUT" ] || fail "no project: exit $RC, output [$OUT]"
 
-case_ "a failing recorder: the hook still exits 0 and prints nothing"
+LOG_REL=memory/logs/skill-use-failures.log
+# One line per failure: a UTC time, a tab, the kind; nothing else.
+log_is() {
+  local f="$1/$LOG_REL" want="$2"
+  [ -f "$f" ] || { fail "no failure log"; return; }
+  last="$(tail -n 1 "$f")"
+  printf '%s' "$last" | grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z	$want\$" || fail "log line [$last], want kind $want"
+  grep -q probe "$f" && fail "the log names the skill"
+  grep -q sess-1 "$f" && fail "the log holds payload text"
+}
+
+case_ "a failing recorder: the hook still exits 0, prints nothing and logs the failure's kind (C8-1)"
 WS="$SCRATCH/ws-fail"; make_ws "$WS" fail
 hook "$WS" "$PAYLOAD"
 [ "$RC" = 0 ] || fail "exit $RC"
 [ -z "$OUT" ] || fail "printed: $OUT"
 [ -e "$WS/recorder.log" ] || fail "the recorder did not run"
+log_is "$WS" failed
+WS="$SCRATCH/ws-store"; make_ws "$WS" store
+hook "$WS" "$PAYLOAD"
+log_is "$WS" store
+WS="$SCRATCH/ws-ok2"; make_ws "$WS" ok
+hook "$WS" "$PAYLOAD"
+[ -e "$WS/$LOG_REL" ] && fail "a success was logged"
 
-case_ "a missing recorder binary: exit 0"
+case_ "the failure log is bounded: at its limit it moves to .1 and starts again"
+WS="$SCRATCH/ws-rot"; make_ws "$WS" fail
+mkdir -p "$WS/memory/logs"
+head -c 65536 /dev/zero | tr '\0' 'x' > "$WS/$LOG_REL"
+hook "$WS" "$PAYLOAD"
+[ "$(wc -c < "$WS/$LOG_REL.1")" -eq 65536 ] || fail "the full log was not moved"
+[ "$(wc -l < "$WS/$LOG_REL")" -eq 1 ] || fail "the new log has not one line"
+
+case_ "a missing recorder binary: exit 0, logged"
 WS="$SCRATCH/ws-missing"; make_ws "$WS" ok; rm "$WS/target/release/nucleus"
 hook "$WS" "$PAYLOAD"
 [ "$RC" = 0 ] && [ -z "$OUT" ] || fail "exit $RC, output [$OUT]"
+log_is "$WS" missing-binary
 
 case_ "a recorder that does not return is killed; the hook returns within its limit"
 WS="$SCRATCH/ws-hang"; make_ws "$WS" hang
@@ -92,6 +120,7 @@ hook "$WS" "$PAYLOAD"
 [ "$SECS" -le 9 ] || fail "the hook took ${SECS}s"
 pid="$(cat "$WS/recorder.pid" 2>/dev/null)"
 [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && { fail "the recorder still runs"; kill -9 "$pid"; }
+log_is "$WS" timeout
 
 case_ "a live worktree records in its main checkout; a test-instance worktree in itself"
 MAIN="$SCRATCH/main"; WT="$SCRATCH/wt"
@@ -130,6 +159,10 @@ if [ -x "${NUCLEUS_TEST_REAL_BIN:-}" ] && command -v sqlite3 >/dev/null; then
   case "$label" in operator|unknown) ;; *) fail "label [$label]" ;; esac
   sqlite3 -readonly "$db" .dump | grep -q invented-elsewhere && fail "the unknown name was stored"
   [ "$(cat "$WS/.nucleus/.claude/skills/probe/SKILL.md")" = "$before" ] || fail "the SKILL.md changed"
+  [ -e "$WS/$LOG_REL" ] && fail "the real recorder's success was logged: $(cat "$WS/$LOG_REL")"
+  # A second use by the same session on the same day adds no row (C8-2).
+  hook "$WS" "$PAYLOAD"
+  [ "$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM skill_uses WHERE source = 'hook'")" = 1 ] || fail "a second row for the same session and day"
 else
   echo "skip: the real-recorder case needs NUCLEUS_TEST_REAL_BIN and sqlite3"
 fi

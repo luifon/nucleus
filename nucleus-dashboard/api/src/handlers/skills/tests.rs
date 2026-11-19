@@ -178,7 +178,10 @@ async fn list_shows_the_record_of_skill_use() {
         let json = serde_json::to_value(&lib).unwrap();
         let shared = &json["repo"][0];
         assert_eq!(shared["used_by"][0]["label"], "engineer-acme");
-        assert_eq!(shared["used_by"][0]["uses"], 2, "a number, not a string");
+        assert_eq!(shared["used_by"][0]["days"], 1, "a number, not a string; two uses of one day are one");
+        assert_eq!(shared["used_by"][0]["sessions"], 0);
+        assert_eq!(json["record"]["failures_7d"], 0);
+        assert!(json["record"]["last_hook_use"].is_string());
         assert_eq!(shared["used_by"][1]["label"], "unknown");
         assert!(shared["last_used"].is_string());
         let mine = &json["personal"][0];
