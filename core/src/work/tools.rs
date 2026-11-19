@@ -567,11 +567,9 @@ mod tests {
                 // `bwrap`) with a code-made profile or arguments and a fixed
                 // probe command; no agent text in its arguments.
                 "../sandbox/command.rs:Command::new(",
-                // The doctor's per-repository probe (review S-03): the
-                // pinned sandbox tool around `<program> --version`, the
-                // program being the first word of the operator's configured
-                // build or test command, resolved on this machine.
-                "../sandbox/command.rs:Command::new(",
+                // (The doctor's per-repository probes, review S-03, start
+                // through `git::run_command` since the Linux sandbox fix
+                // 69cd53c1: no start of their own.)
                 // The run's clean-up: `/usr/sbin/lsof -a -u <uid> -Fpn` on
                 // macOS, fixed arguments and this process's user id; it reads
                 // working folders and open files and passes nothing from an
