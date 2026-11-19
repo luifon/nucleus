@@ -3,11 +3,14 @@
 //! A script that watches something (a homelab alert, a mailbox) reports it
 //! as an event in the common record; the store deduplicates by
 //! `(source, external id)`, so a script can report the same thing on every
-//! run. An event becomes a pipeline item only with `--accept` (the
-//! operator's own terminal) and a `--project` that is a configured repo.
+//! run. An event becomes work only through intake's rules (ADR-049 C11,
+//! ruling D11.2): an open event of kind `alert` naming a service
+//! (`--service`) is assigned to the profile that owns the service; other
+//! events are recorded only. (`--accept`, which made an event a pipeline
+//! item, is gone; a run from the terminal is `nucleus work start`.)
 //!
-//!   nucleus events emit --source homelab --id disk-sda-2026-09-24 \
-//!     --title "Disk sda above 90%" --body - <<'EOF'
+//!   nucleus events emit --source watcher --id disk-sda-2026-09-24 --kind alert \
+//!     --service some-service --title "Disk sda above 90%" --body - <<'EOF'
 //!   …details…
 //!   EOF
 //!   nucleus events list
@@ -47,8 +50,12 @@ enum Cmd {
         #[arg(long, default_value = "")]
         body: String,
         /// The repo (`owner/name`) or project the event is about.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "service")]
         project: Option<String>,
+        /// The service an `alert` is about (a service id the registry lists
+        /// under a profile's `services`).
+        #[arg(long)]
+        service: Option<String>,
         #[arg(long, default_value = "event")]
         kind: String,
         #[arg(long)]
@@ -60,10 +67,6 @@ enum Cmd {
         /// open | closed.
         #[arg(long, default_value = "open")]
         state: String,
-        /// Start pipeline work on it (operator only; needs a configured
-        /// repo as --project).
-        #[arg(long)]
-        accept: bool,
     },
     /// Recent events, newest first.
     List {
@@ -83,11 +86,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     };
     let caller = caller::detect(&ws).await?;
     match (&caller.role, &cli.cmd) {
-        (Role::Operator, _) => {}
-        (Role::Detached, Cmd::Emit { accept: false, .. }) | (Role::Detached, Cmd::List { .. }) => {}
-        (Role::Detached, Cmd::Emit { accept: true, .. }) => {
-            bail!("--accept starts pipeline work; only the operator's terminal may use it")
-        }
+        (Role::Operator, _) | (Role::Detached, _) => {}
         (role, _) => bail!("this caller ({role:?}) cannot report events"),
     }
     if caller.inbound_hop > 0 {
@@ -95,7 +94,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let ctx = Ctx::open(&ws, &settings).await?;
     match cli.cmd {
-        Cmd::Emit { source, external_id, title, body, project, kind, author, labels, url, state, accept } => {
+        Cmd::Emit { source, external_id, title, body, project, service, kind, author, labels, url, state } => {
+            if service.is_some() && kind != "alert" {
+                bail!("--service names the service of an alert: use --kind alert");
+            }
+            let project = service.or(project);
             let body = if body == "-" {
                 let mut s = String::new();
                 std::io::stdin().read_to_string(&mut s)?;
@@ -118,16 +121,12 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 created_at: Some(crate::timestamp::now()),
                 updated_at: Some(crate::timestamp::now()),
                 raw,
-                accepted: accept,
+                accepted: false,
             };
-            let (ev, item) = pipeline::record_event(&ctx, &e).await?;
+            let ev = pipeline::record_event(&ctx, &e).await?;
             println!("event {} recorded ({} {})", ev.id, ev.source, ev.external_id);
-            match item {
-                Some(i) => println!("pipeline item #{} created on {}", i.id, i.repo),
-                None if accept && ev.project.as_deref().and_then(|p| ctx.cfg.repo(p)).is_none() => {
-                    println!("not a pipeline item: --project is not a configured repo")
-                }
-                None => {}
+            if ev.kind == "alert" && ev.state == "open" {
+                println!("an arrival for intake: the next work tick gives it to the owner of {}", ev.project.as_deref().unwrap_or("?"));
             }
         }
         Cmd::List { limit, json } => {

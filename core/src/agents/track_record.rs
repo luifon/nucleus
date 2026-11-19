@@ -484,6 +484,8 @@ mod tests {
 
     fn profile(name: &str, kind: ProfileKind, label: &str) -> Profile {
         Profile {
+            allowed: vec![],
+            services: vec![],
             name: name.into(),
             kind,
             source: ProfileSource::Registry,

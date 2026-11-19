@@ -866,8 +866,9 @@ mod tests {
         })
     }
 
-    /// An operator-accepted event (`nucleus events emit --accept`, no
-    /// adapter) with a hidden comment in its body, as item `n`.
+    /// An operator-accepted event without an adapter (as the removed
+    /// `nucleus events emit --accept` made them) with a hidden comment in
+    /// its body, as item `n`.
     async fn hidden_item(c: &Ctx, id: &str) -> i64 {
         let e = nucleus_core::work::NewEvent {
             source: "cli".into(),

@@ -178,6 +178,8 @@ pub(crate) mod tests_support {
 
     pub(crate) fn engineer(name: &str) -> Profile {
         Profile {
+            allowed: vec![],
+            services: vec![],
             name: name.into(),
             kind: ProfileKind::Engineer,
             source: ProfileSource::Registry,

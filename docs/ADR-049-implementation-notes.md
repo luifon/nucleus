@@ -4667,3 +4667,118 @@ expected the machine-based macOS reason this round removed (updated).
   `{title}` is empty; `[work.texts] notice_reason_withheld` is ignored.
 - `SCHEMA_VERSION` is 27: a dashboard of this build shows nothing for a
   work.db below migration 27 until a writer of this build migrates it.
+
+## Package C11: intake
+
+Rulings D11.1 (default allowed lists), D11.2 (intake replaces
+`events emit --accept`) and D11.3 (own database, one writer).
+
+### Arrivals and assignments
+
+`core/src/intake/` turns everything that arrives into an `Arrival` and at
+most one `Assignment`:
+
+- `store.rs` owns `memory/intake.db` (D11.3), opened only through
+  `crate::db::open` and `crate::migrate::migrate`. Table `arrivals`: source,
+  external id (`UNIQUE (source, external_id)`), origin (`issue`, `alert`,
+  `scheduled`, `work_start`, `words`), the operator's words (origin `words`
+  and `work_start` only), the event id, and the fields a rule reads:
+  repository, service, agent; state `new → assigned → started`, or
+  `new → unassigned | unclear` with a code-owned note. Table `assignments`:
+  kind (`reply`, `task`, `run`), profile, level, repository, who decided
+  (`rule:<name>` or `model`), the validated reading as JSON (the four
+  fields, never the raw answer), and the started reference (`run:<n>`,
+  `task:<id>`). Every write is one `BEGIN IMMEDIATE` transaction with the
+  old state in its `WHERE`.
+- `rules.rs`: an issue and `nucleus work start` → the repository's
+  engineer, a run at level lead (`issue-engineer`, `work-start-engineer`);
+  an `alert` → the profile whose `services` lists the service: a task for
+  an area, a read-only reply for an engineer, level hard (`alert-owner`); a
+  scheduled job → the agent it names, by name or agent label
+  (`scheduled-agent`, used by C12). A rule reads only those fields.
+- `model.rs`: the operator's words. The request is built by code and holds
+  exactly: his text (cut at 4 000 characters), its origin (`terminal`),
+  the profiles he may give work to (name, kind, description cut at 200
+  characters to one line, allowed kinds, an engineer's repository) and the
+  levels. Profile names and descriptions come from the private registry,
+  which only the operator writes, read through the trust check
+  (`trusted_agent_profiles`). Never issue text, event payloads, titles,
+  files or agent output. The session is `SessionProfile::one_shot_no_tools`.
+  `parse_reading` accepts one JSON object with exactly kind, profile, level
+  and repo (unknown fields refused); the kind must be in the profile's
+  allowed list, the level in the list, and a run's repository must be the
+  engineer's own; a reply or task with a repository is refused. Anything
+  else is `unclear` and gets `intake_unclear`.
+- `mod.rs`: `run_once` assigns new arrivals and starts assigned ones,
+  behind `is_primary()` (always true until the takeover half of §3.8).
+  `intake::tick` is the work tick's single call; it opens the profiles only
+  when an arrival waits. The tick has no interpreter: words arrive with
+  `nucleus intake --words`, which runs intake at once with the session
+  interpreter; words left `new` wait for a surface that has one.
+
+### Starting at most once
+
+A run from intake is made by `pipeline::start_run_as` with the operator
+event `(terminal, intake:<arrival>)`; a second call returns the run of that
+event. A task carries the link `intake = arrival-<id>`, looked up before a
+task is created. So a crash between the start and the `started` record
+starts nothing twice: the next tick finds the run or the task and records
+it. An issue's run is still made by `admit_one` with all its gates;
+`admit_one` records the arrival (`<event>@<gate event>`, one per label
+event), assigns it by the rule and records the run; intake never starts an
+issue arrival itself. A run started from words begins in planning; the
+plan's approval stays the operator's (P3).
+
+A rule's task brief is code-built: one head line and the event's title and
+body inside the data fence.
+
+### Registry fields
+
+`allowed` and `services` on `[[engineer]]` and `[[area]]` entries
+(documented in the module comment of `core/src/agents/profiles.rs`, with
+placeholder names). Defaults per D11.1: `["reply", "run"]` for engineers
+(also the implicit engineers of `[[work.repos]]`), `["reply"]` for areas.
+Load refuses an engineer kind outside reply/run and an area kind outside
+reply/task, a service id that is not kebab-case or is longer than 64
+characters, and a service listed by two profiles.
+
+### `--accept` removed (D11.2)
+
+`nucleus events emit --accept` is gone; `record_event` no longer makes
+runs and returns only the event. An open event of kind `alert` with
+`--service <id>` (stored as the event's project) becomes an intake
+arrival. Callers and references changed: `core/src/cmd/events.rs` (the
+flag, its role check, its output; a detached process may now emit every
+event, since none starts work), `pipeline::record_event` and `poll_one`,
+the doc comments of `store::Run::gate_event_id` (and the generated
+`WorkRun.ts`, `WorkListRun.ts`), the dashboard test helper
+`hidden_item`, ADR-036 §1 and §2, README. The tests that build accepted
+events (`work_test_instance_it`, `briefs.rs`, the dashboard helper) set the
+gate field directly and are unchanged.
+
+For a live instance:
+
+- A script that called `events emit --accept` now records an event and
+  gets nothing started; to start a run use `nucleus work start <repo>`,
+  to give an alert to a profile use `--kind alert --service <id>` and list
+  the service under the profile's `services`.
+- Runs that `--accept` made earlier keep working: their gate
+  `accept:<time>` and stored event are checked as before.
+- `memory/intake.db` is created at the first arrival.
+
+### Texts
+
+In `[work.texts]` (`intake_unclear`, `intake_no_engineer`,
+`intake_no_owner`, `intake_no_agent`, `intake_started_run`,
+`intake_started_task`), documented in `nucleus.toml.example`. The plan
+named a new `[intake.texts]`; a `nucleus.toml` with an `[intake]` table is
+refused at start (ADR-036), so the texts are in `[work.texts]`.
+
+### Where the plan was wrong or silent
+
+- `[intake.texts]`: impossible, see above.
+- The alert rule needs to know which profile owns a service; the plan
+  gives no such list before C13. The registry's `services` field is it;
+  C13 may move it.
+- An engineer's `task` kind has no session that fits (an engineer changes
+  a repository only through a run); load refuses it.

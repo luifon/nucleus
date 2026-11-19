@@ -119,11 +119,14 @@ has no discussion and no reply channel; its item closes after the draft PR
 without the link comment.
 
 `nucleus events emit --source S --id X --title T [--body - | --body B]
-[--project owner/name] [--label L]… [--url U] [--state open|closed]
-[--accept]` records an event. `--accept` (the operator's terminal only)
-marks it as passing the gate; with a configured repo as `--project` it
-becomes an item. A detached process (a launchd script) may emit without
-`--accept`. `nucleus events list` shows recent events.
+[--project owner/name | --service S] [--kind K] [--label L]… [--url U]
+[--state open|closed]` records an event. An event of a script never
+becomes an item by itself: ADR-049 C11 removed `--accept` and sends
+events through intake's rules, where an open event of kind `alert` with
+`--service` becomes work for the profile that owns the service. A run
+from the terminal is `nucleus work start`. The operator's terminal and a
+detached process (a launchd script) may emit. `nucleus events list` shows
+recent events.
 
 ### 2. The GitHub adapter
 
@@ -801,8 +804,8 @@ item stopped after its push keeps the record of the pushed branch
 longer than `max_pages`) is a step error: nothing is written; after three
 errors the item fails and `retry` reads again. The label removed cancels
 the item at every stage, including `pr`. Events without an
-adapter (`nucleus events emit --accept`) have no live source; their stored
-event is checked instead.
+adapter (items made by the earlier `nucleus events emit --accept`) have no
+live source; their stored event is checked instead.
 
 Limit: a gate change between the last read and the write it authorizes
 (the time of one API call) is not seen for that write.

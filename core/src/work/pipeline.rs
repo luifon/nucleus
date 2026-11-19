@@ -360,6 +360,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = admit_events(ctx, &mut r).await {
             r.errors.push(format!("admitting events: {e:#}"));
         }
+        // Intake (ADR-049 C11): the single entry point of its control job.
+        if let Err(e) = crate::intake::tick(ctx).await {
+            r.errors.push(format!("intake: {e:#}"));
+        }
         if let Err(e) = poll_reverts(ctx, &mut r).await {
             r.errors.push(format!("looking for reverted pull requests: {e:#}"));
         }
@@ -502,7 +506,7 @@ async fn poll_sources(ctx: &Ctx, force: bool, r: &mut TickReport) {
                 continue;
             }
         }
-        match poll_one(ctx, &a, r).await {
+        match poll_one(ctx, &a).await {
             Ok(n) => r.polled.push(format!("{} ({n} events)", repo.repo)),
             Err(e) => r.errors.push(format!("polling {}: {e:#}", repo.repo)),
         }
@@ -510,16 +514,13 @@ async fn poll_sources(ctx: &Ctx, force: bool, r: &mut TickReport) {
     }
 }
 
-async fn poll_one(ctx: &Ctx, a: &dyn SourceAdapter, r: &mut TickReport) -> Result<usize> {
+async fn poll_one(ctx: &Ctx, a: &dyn SourceAdapter) -> Result<usize> {
     let key = a.cursor_key();
     let cursor = crate::chore_state::watermark(&ctx.ws, &key).await?;
     let batch = a.poll(cursor.as_deref()).await?;
     let n = batch.events.len();
     for e in &batch.events {
-        let (_, run) = record_event(ctx, e).await?;
-        if let Some(i) = run {
-            r.new_runs.push(i.id);
-        }
+        record_event(ctx, e).await?;
     }
     if let Some(c) = batch.next_cursor {
         crate::chore_state::set_watermark(&ctx.ws, &key, &c).await?;
@@ -529,48 +530,20 @@ async fn poll_one(ctx: &Ctx, a: &dyn SourceAdapter, r: &mut TickReport) -> Resul
 
 /// Store an event (deduplicated). GitHub events become runs only through
 /// [`admit_events`], which checks the gate at the source. An event from a
-/// source without an adapter (`nucleus events emit --accept`, the
-/// operator's terminal) becomes a run when it is accepted, open, on a
-/// configured repo, has no open run, and its gate just opened (first
-/// report, or it was not accepted and open before). Returns the new run,
-/// if one was created. Changes to an existing run's event (closed, label
-/// removed, text edited) are acted on by the run's own step.
-pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<(Event, Option<Run>)> {
-    let (ev, kind, prev) = store::upsert_event(&ctx.db, e).await?;
-    if ev.source == "github" || !ev.accepted || ev.state != "open" {
-        return Ok((ev, None));
+/// source without an adapter becomes work only through intake (ADR-049
+/// C11): an open `alert` is an arrival for the owner of its service. No
+/// event of a script becomes a run (`--accept` was removed in C11). Changes
+/// to an existing run's event (closed, label removed, text edited) are
+/// acted on by the run's own step.
+pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<Event> {
+    let (ev, _, _) = store::upsert_event(&ctx.db, e).await?;
+    // An event of a script becomes work only through intake's rules
+    // (ADR-049 C11, ruling D11.2): an open `alert` naming a service is an
+    // arrival for the service's owner. `--accept` is gone.
+    if ev.source != "github" && ev.kind == "alert" && ev.state == "open" {
+        crate::intake::record_alert(ctx, &ev).await?;
     }
-    let Some(repo) = ev.project.as_deref().and_then(|p| ctx.cfg.repo(p)) else {
-        return Ok((ev, None));
-    };
-    let opened_now = match (kind, &prev) {
-        (store::Upsert::Inserted, _) => true,
-        (_, Some(p)) => !(p.accepted && p.state == "open"),
-        _ => false,
-    };
-    if !opened_now || store::open_run_for_event(&ctx.db, ev.id).await?.is_some() {
-        return Ok((ev, None));
-    }
-    let now = crate::timestamp::now();
-    let gate = format!("accept:{now}");
-    let run = store::create_run(
-        &ctx.db,
-        &store::NewRun {
-            event: &ev,
-            repo: &repo.repo,
-            rev_title: &ev.title,
-            rev_body: &ev.body,
-            gate_event_id: &gate,
-            label_event_id: None,
-            gate_actor: "operator",
-            gate_at: &now,
-        },
-    )
-    .await?;
-    if let Some(i) = &run {
-        tracing::info!(run = i.id, event = %ev.external_id, "work: new item");
-    }
-    Ok((ev, run))
+    Ok(ev)
 }
 
 /// The event source of a goal the operator typed (`nucleus work start`):
@@ -586,6 +559,14 @@ pub const MAX_GOAL_CHARS: usize = 8_000;
 /// becomes an operator event (source `terminal`) that the run is bound to;
 /// the run starts in `queued`, and the next tick makes the lead's clone.
 pub async fn start_run(ctx: &Ctx, repo: &str, goal: &str) -> Result<Run> {
+    check_goal(ctx, repo, goal)?;
+    // Through intake (ADR-049 C11): the rule work start → the repository's
+    // engineer records the arrival and its assignment and starts the run.
+    crate::intake::start_work(ctx, repo, goal.trim()).await
+}
+
+/// The checks of `nucleus work start` before anything is recorded.
+fn check_goal(ctx: &Ctx, repo: &str, goal: &str) -> Result<()> {
     pipeline_on(ctx)?;
     let goal = goal.trim();
     if goal.is_empty() {
@@ -594,16 +575,31 @@ pub async fn start_run(ctx: &Ctx, repo: &str, goal: &str) -> Result<Run> {
     if goal.chars().count() > MAX_GOAL_CHARS {
         return refuse(format!("The goal is longer than {MAX_GOAL_CHARS} characters."));
     }
-    let Some(cfg) = ctx.cfg.repo(repo) else {
+    if ctx.cfg.repo(repo).is_none() {
         return refuse(format!("{repo} is not a [[work.repos]] repository."));
-    };
+    }
+    Ok(())
+}
+
+/// A run for the operator's `goal` on `repo` bound to the operator event
+/// `external_id` (source `terminal`): a second call with the same
+/// reference returns the run it made (intake's at-most-once start).
+pub(crate) async fn start_run_as(ctx: &Ctx, repo: &str, goal: &str, external_id: &str) -> Result<Run> {
+    check_goal(ctx, repo, goal)?;
+    let goal = goal.trim();
+    let cfg = ctx.cfg.repo(repo).context("a configured repository")?;
+    if let Some(ev) = store::event_by_ref(&ctx.db, TERMINAL_SOURCE, external_id).await? {
+        if let Some(run) = store::runs_for_event(&ctx.db, ev.id).await?.into_iter().next() {
+            return Ok(run);
+        }
+    }
     let title = clip(goal.lines().next().unwrap_or(goal).trim(), 200);
     let now = crate::timestamp::now();
     let (ev, _, _) = store::upsert_event(
         &ctx.db,
         &NewEvent {
             source: TERMINAL_SOURCE.into(),
-            external_id: format!("start:{}", random_hex(8)?),
+            external_id: external_id.to_string(),
             project: Some(cfg.repo.clone()),
             kind: "goal".into(),
             title: title.clone(),
@@ -676,6 +672,9 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Run>> {
     let Some(repo) = ev.project.as_deref().and_then(|p| ctx.cfg.repo(p)) else { return Ok(None) };
     store::set_event_content(&ctx.db, ev.id, &st.title, &st.body).await?;
     let ev = store::event(&ctx.db, ev.id).await?;
+    // Intake (ADR-049 C11): the issue is an arrival, assigned by the rule
+    // issue → the repository's engineer; one arrival per label event.
+    let arrival = crate::intake::record_issue(ctx, &ev, &g.event_id, &repo.repo).await?;
     let run = store::create_run(
         &ctx.db,
         &store::NewRun {
@@ -690,10 +689,13 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Run>> {
         },
     )
     .await?;
-    if run.is_none() {
+    let Some(run) = run else {
         return refuse("the event already has an open item".into()).await;
+    };
+    if let Some(id) = arrival {
+        crate::intake::record_started(&ctx.ws, id, run.id).await?;
     }
-    Ok(run)
+    Ok(Some(run))
 }
 
 // ── operator messages from WhatsApp ──────────────────────────────────────

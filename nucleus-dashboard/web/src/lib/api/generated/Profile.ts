@@ -26,4 +26,13 @@ permission: Permission | null,
  * Area agents only: the folder its sessions run in, from the private
  * registry (`None`: the workspace root).
  */
-workdir: string | null, engineer: EngineerRepo | null, };
+workdir: string | null, engineer: EngineerRepo | null,
+/**
+ * The kinds of work intake's model may give it (ADR-049 C11, from the
+ * registry's `allowed`; default per ruling D11.1).
+ */
+allowed: Array<string>,
+/**
+ * The services it owns: an `alert` for one becomes its work.
+ */
+services: Array<string>, };

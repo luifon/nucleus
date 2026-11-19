@@ -1885,6 +1885,21 @@ pub struct WorkTexts {
     /// WhatsApp group that were never interpreted (`{messages}`: short
     /// previews, quoted, separated by `; `).
     pub group_messages_dropped: String,
+    // Intake (ADR-049 C11). Code-owned; `[intake]` cannot hold them (a
+    // nucleus.toml with an `[intake]` table is refused at start, ADR-036).
+    /// The operator's words could not be read as work for one of his
+    /// profiles (the model's answer was not a valid reading).
+    pub intake_unclear: String,
+    /// No engineer takes the repository (`{repo}` is not filled: none).
+    pub intake_no_engineer: String,
+    /// No profile owns the alert's service.
+    pub intake_no_owner: String,
+    /// No profile has the scheduled job's agent name.
+    pub intake_no_agent: String,
+    /// A run started from his words (`{n}`, `{profile}`).
+    pub intake_started_run: String,
+    /// A task or a reply started (`{task}`, `{profile}`).
+    pub intake_started_task: String,
     /// Runs on the run states (ADR-049 P3). Thread note when `nucleus work
     /// start` created the run (`{n}`, `{repo}`).
     pub run_started: String,
@@ -2016,6 +2031,14 @@ impl Default for WorkTexts {
                                      an item's group were not handled: {messages}. If one of them was a decision or a \
                                      message for the agent, send it again here, starting with the item's #n."
                 .into(),
+            intake_unclear: "I could not tell which of your agents should take this. Name the agent and say whether you want \
+                             an answer, a task or a change to a repository."
+                .into(),
+            intake_no_engineer: "No engineer takes this repository; nothing was started.".into(),
+            intake_no_owner: "No agent owns this service (services in the registry); nothing was started.".into(),
+            intake_no_agent: "No agent has that name; nothing was started.".into(),
+            intake_started_run: "Run #{n} started for {profile}. Its plan waits for your approval.".into(),
+            intake_started_task: "Task {task} started for {profile}.".into(),
             run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
             wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
             wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),

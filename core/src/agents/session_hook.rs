@@ -167,6 +167,8 @@ mod tests {
 
     fn widget() -> Profile {
         Profile {
+            allowed: vec![],
+            services: vec![],
             name: "widget".into(),
             kind: ProfileKind::Engineer,
             source: ProfileSource::Registry,

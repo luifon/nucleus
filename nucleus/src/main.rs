@@ -36,6 +36,7 @@ Services (run by launchd):
   deploy <sub>          job templates from tools/jobs.toml and the control-plane move (units|move)
   instance check        outward actions of this instance; refuses a wrong test instance (ADR-049)
   models show           the table of models per level and the latest choice per level (ADR-049)
+  intake --words -      give work in your own words; intake show lists arrivals (ADR-049)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -149,6 +150,7 @@ async fn main() -> Result<()> {
             | "deploy"
             | "instance"
             | "models"
+            | "intake"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -206,6 +208,7 @@ async fn main() -> Result<()> {
         "deploy" => deploy::run(sub).await,
         "instance" => nucleus_core::cmd::instance::run(sub).await,
         "models" => nucleus_core::cmd::models::run(sub).await,
+        "intake" => nucleus_core::cmd::intake::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

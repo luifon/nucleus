@@ -746,6 +746,8 @@ mod connected_tests {
 
     fn area(name: &str) -> crate::agents::profiles::Profile {
         crate::agents::profiles::Profile {
+            allowed: vec![],
+            services: vec![],
             name: name.into(),
             kind: crate::agents::profiles::ProfileKind::Area,
             source: crate::agents::profiles::ProfileSource::Registry,

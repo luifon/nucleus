@@ -32,6 +32,9 @@
 //! related = ["other-engineer"] # "related profiles" links
 //! skills = ["some-skill"]
 //! description = "…"
+//! allowed = ["reply", "run"]   # what intake's model may give it (ADR-049 C11):
+//!                              # reply | run; default reply and run
+//! services = ["some-service"]  # services it owns: their alerts become its work
 //!
 //! [[area]]
 //! name = "some-area"
@@ -39,6 +42,8 @@
 //! permission = "read-only"     # read-only | code
 //! skills = []
 //! workdir = "~/some-folder"    # where its sessions run (default: the workspace)
+//! allowed = ["reply", "task"]  # reply | task; default reply
+//! services = []
 //! ```
 
 use super::Registry;
@@ -184,6 +189,12 @@ struct EngineerEntry {
     /// expanded): the knowledge reviews read it.
     #[serde(default)]
     checkout: Option<String>,
+    /// The kinds of work intake's model may give it (ADR-049 C11).
+    #[serde(default)]
+    allowed: Option<Vec<String>>,
+    /// The services it owns (their alerts become its work).
+    #[serde(default)]
+    services: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -200,6 +211,12 @@ struct AreaEntry {
     /// The learner also reviews the operator's own sessions under it.
     #[serde(default)]
     workdir: Option<String>,
+    /// The kinds of work intake's model may give it (ADR-049 C11).
+    #[serde(default)]
+    allowed: Option<Vec<String>>,
+    /// The services it owns (their alerts become its work).
+    #[serde(default)]
+    services: Vec<String>,
 }
 
 /// The repository side of an engineer.
@@ -236,6 +253,31 @@ pub struct Profile {
     /// registry (`None`: the workspace root).
     pub workdir: Option<String>,
     pub engineer: Option<EngineerRepo>,
+    /// The kinds of work intake's model may give it (ADR-049 C11, from the
+    /// registry's `allowed`; default per ruling D11.1).
+    pub allowed: Vec<String>,
+    /// The services it owns: an `alert` for one becomes its work.
+    pub services: Vec<String>,
+}
+
+/// The longest service id.
+pub const MAX_SERVICE_CHARS: usize = 64;
+
+/// The checked `allowed` and `services` of registry entry `name` of `kind`.
+fn intake_fields(name: &str, kind: ProfileKind, allowed: Option<Vec<String>>, services: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+    let allowed = allowed.unwrap_or_else(|| crate::intake::default_allowed(kind));
+    let possible = crate::intake::possible(kind);
+    for a in &allowed {
+        if !possible.contains(&a.as_str()) {
+            bail!("{} `{name}`: allowed {a:?} is not one of {}", kind.as_str(), possible.join(", "));
+        }
+    }
+    for svc in &services {
+        if !valid_name(svc) || svc.len() > MAX_SERVICE_CHARS {
+            bail!("{} `{name}`: service {svc:?} is not lowercase kebab-case (at most {MAX_SERVICE_CHARS} characters)", kind.as_str());
+        }
+    }
+    Ok((allowed, services))
 }
 
 impl Profile {
@@ -479,9 +521,12 @@ fn build(
             permission: None,
             workdir: None,
             engineer: None,
+            allowed: vec![],
+            services: vec![],
         });
     }
     let private = private.unwrap_or(PrivateRegistry { engineer: vec![], area: vec![] });
+    let mut owners: HashSet<String> = HashSet::new();
     let mut githubs: HashSet<String> = HashSet::new();
     let mut roots: HashSet<String> = HashSet::new();
     // A binding's name belongs to its repository: no other profile may
@@ -523,7 +568,15 @@ fn build(
                 bail!("engineer `{}`: {s:?} is not a skill name", e.name);
             }
         }
+        let (allowed, services) = intake_fields(&e.name, ProfileKind::Engineer, e.allowed, e.services)?;
+        for svc in &services {
+            if !owners.insert(svc.clone()) {
+                bail!("engineer `{}`: the service {svc} has another owner", e.name);
+            }
+        }
         out.push(Profile {
+            allowed,
+            services,
             agent_label: format!("engineer-{}", e.name),
             name: e.name,
             kind: ProfileKind::Engineer,
@@ -551,7 +604,15 @@ fn build(
         if let Some(b) = bound_to(&a.name) {
             bail!("area `{}`: that name belongs to the engineer of {} (bindings.toml); choose another name", a.name, b.github);
         }
+        let (allowed, services) = intake_fields(&a.name, ProfileKind::Area, a.allowed, a.services)?;
+        for svc in &services {
+            if !owners.insert(svc.clone()) {
+                bail!("area `{}`: the service {svc} has another owner", a.name);
+            }
+        }
         out.push(Profile {
+            allowed,
+            services,
             agent_label: format!("area-{}", a.name),
             name: a.name,
             kind: ProfileKind::Area,
@@ -609,6 +670,8 @@ fn build(
             permission: None,
             workdir: None,
             engineer: Some(EngineerRepo { github: Some(g), root_commit: None, output: RepoOutput::Off, related: vec![], checkout: None }),
+            allowed: crate::intake::default_allowed(ProfileKind::Engineer),
+            services: vec![],
         });
     }
     for p in &out {

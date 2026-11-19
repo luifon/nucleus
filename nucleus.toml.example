@@ -533,11 +533,24 @@ max_runtime_hours = 12
 # notice_plan_ready = "📋 Run #{n} waits for you: {waiting}. Read it on the dashboard, then decide there or tell me here. {link}"
 # notice_blocked = "🛑 Run #{n} stopped ({state}): {reason} {link}"
 # notice_finished = "✅ Run #{n} is done: {result}. {link}"
+# Intake (ADR-049 C11). Its texts live here: a nucleus.toml with an
+# [intake] table is refused at start. intake_started_run takes {n} and
+# {profile}; intake_started_task takes {task} and {profile}.
+# intake_unclear = "I could not tell which of your agents should take this. Name the agent and say whether you want an answer, a task or a change to a repository."
+# intake_no_engineer = "No engineer takes this repository; nothing was started."
+# intake_no_owner = "No agent owns this service (services in the registry); nothing was started."
+# intake_no_agent = "No agent has that name; nothing was started."
+# intake_started_run = "Run #{n} started for {profile}. Its plan waits for your approval."
+# intake_started_task = "Task {task} started for {profile}."
 
 # ADR-042 agent profiles. Engineers and area agents live in the private
 # registry .nucleus/agents/registry.toml (never in a tracked file); each
 # repository in [[work.repos]] gets an engineer without an entry there.
-# Every value is optional.
+# A registry entry may set `allowed` (the kinds of work intake's model may
+# give it: reply and run for an engineer, default both; reply and task for
+# an area, default reply) and `services` (the services it owns: an `alert`
+# event with `--service <id>` becomes its work). The format is in
+# core/src/agents/profiles.rs. Every value below is optional.
 # [agents]
 # knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
 # size_review_percent = 80      # a file at this share of its limit gets a size review

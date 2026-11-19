@@ -36,7 +36,7 @@ const track = (over: Partial<TrackRecord>): TrackRecord => ({
 });
 
 const view = (name: string, kind: "venue" | "engineer" | "area"): ProfileView => ({
-  profile: { name, kind, source: "registry", agent_label: name, description: null, skills: [], permission: null, workdir: null, engineer: null },
+  profile: { name, kind, source: "registry", agent_label: name, description: null, skills: [], permission: null, workdir: null, engineer: null, allowed: [], services: [] },
   track: track({ name, kind }),
   review: null,
   pending_knowledge: null,

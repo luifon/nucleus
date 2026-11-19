@@ -620,7 +620,10 @@ tmux attach -t nucleus-tasks                        # watch the workers
 ./target/release/nucleus work show 3 --hidden     # a held item: every hidden finding in full, and its hold code
 ./target/release/nucleus work release 3 --hold a1b2c3   # continue with that hold
 ./target/release/nucleus work tick --poll         # poll every repo now and advance items
-./target/release/nucleus events emit --source homelab --id disk-1 --title "Disk above 90%"
+./target/release/nucleus events emit --source homelab --id disk-1 --kind alert --service some-service --title "Disk above 90%"
+./target/release/nucleus intake --words - <<'EOF'   # give work in your own words; intake show lists arrivals
+…
+EOF
 tail -f memory/work.log
 
 # Give the WhatsApp DM session context without a message from you (ADR-021/033)

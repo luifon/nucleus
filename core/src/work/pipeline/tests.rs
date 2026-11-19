@@ -429,8 +429,7 @@ async fn simple_issue_goes_from_work_to_a_draft_pr_and_the_pr_link_on_the_issue(
     // Work: a labeled issue becomes run #1 once its gate is read at
     // GitHub; an unlabeled one stays an event.
     accept(&f, 1).await;
-    let (_, none) = record_event(&f.ctx, &issue(2, &[], "open")).await.unwrap();
-    assert!(none.is_none());
+    record_event(&f.ctx, &issue(2, &[], "open")).await.unwrap();
     assert!(store::run(&f.ctx.db, 1).await.is_err(), "no run before the gate check");
 
     let r = tick(&f).await; // gate checked: run #1; queued → planning (clone), the lead's task started
@@ -440,7 +439,7 @@ async fn simple_issue_goes_from_work_to_a_draft_pr_and_the_pr_link_on_the_issue(
     assert_eq!(it.rev_body.as_deref(), Some("body"));
     assert_eq!(it.stage(), RunState::Planning);
     // The same event again creates nothing.
-    assert!(record_event(&f.ctx, &issue(1, &["nucleus"], "open")).await.unwrap().1.is_none());
+    assert!(record_event(&f.ctx, &issue(1, &["nucleus"], "open")).await.is_ok());
     assert!(tick(&f).await.new_runs.is_empty());
     let lead_clone = super::run_states::lead_clone(&f.ctx, &it).unwrap();
     assert!(lead_clone.join("README.md").exists());
@@ -710,7 +709,7 @@ async fn the_source_can_stop_a_run() {
     assert_eq!(tasks::get(&f.ctx.tasks_db, &lead1, &Scope::Operator).await.unwrap().status, "cancelled");
     assert_eq!(store::run(&f.ctx.db, 2).await.unwrap().stage(), RunState::Closed);
     // A closed issue never creates a run.
-    assert!(record_event(&f.ctx, &issue(3, &["nucleus"], "closed")).await.unwrap().1.is_none());
+    assert!(record_event(&f.ctx, &issue(3, &["nucleus"], "closed")).await.is_ok());
 }
 
 #[tokio::test]
@@ -3932,6 +3931,7 @@ async fn a_revert_of_a_merged_pull_request_is_recorded_for_the_track_record() {
     assert!(store::meta(&f.ctx.db, "revertpoll:1").await.unwrap().is_none());
 }
 
+mod intake;
 mod remote;
 mod run;
 mod run_states;

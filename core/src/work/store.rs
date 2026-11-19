@@ -917,6 +917,16 @@ pub async fn event_by_key(pool: &SqlitePool, source: &str, external_id: &str) ->
     row.map(|r| event_from_row(&r)).transpose()
 }
 
+/// The event `(source, external_id)`, when it exists.
+pub async fn event_by_ref(pool: &SqlitePool, source: &str, external_id: &str) -> Result<Option<Event>> {
+    let row = sqlx::query(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE source = ?1 AND external_id = ?2"))
+        .bind(source)
+        .bind(external_id)
+        .fetch_optional(pool)
+        .await?;
+    row.as_ref().map(event_from_row).transpose()
+}
+
 pub async fn event(pool: &SqlitePool, id: i64) -> Result<Event> {
     let row = sqlx::query(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1"))
         .bind(id)
@@ -1064,7 +1074,8 @@ pub struct Run {
     /// item goes `stale` when the source's text no longer matches it.
     pub revision_hash: Option<String>,
     /// The source event that opened the gate (GitHub: `labeled:<id>` or
-    /// `reopened:<id>`; `accept:<time>` for `nucleus events emit --accept`).
+    /// `reopened:<id>`; `accept:<time>` for runs made by `nucleus events emit --accept`,
+    /// removed in ADR-049 C11).
     pub gate_event_id: Option<String>,
     /// The label event the gate depends on (`labeled:<id>`).
     pub label_event_id: Option<String>,

@@ -1,0 +1,78 @@
+//! The intake rules (ADR-049 §3.1, C11): everything that states its
+//! origin is assigned by code. A rule reads only the fields it names (the
+//! repository, the service id, the agent's name), never outside text.
+//!
+//! | Origin | Assigned to | Kind |
+//! |---|---|---|
+//! | a labelled issue | the repository's engineer | run |
+//! | `nucleus work start` | the repository's engineer | run |
+//! | an `alert` event naming a service | the profile whose `services` lists it | task (area) or reply (engineer) |
+//! | a scheduled job naming an agent | that agent | task (area) or reply (engineer) |
+//! | the operator's own words | the model's reading ([`super::model`]) | its kind |
+//!
+//! The allowed lists govern what the model may assign; a rule assigns by
+//! origin, as the operator configured the repository, the service list or
+//! the job.
+
+use super::store::{Arrival, Assignment, Origin};
+use super::Kind;
+use crate::agents::profiles::{Profile, ProfileKind};
+
+/// A rule's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ruled {
+    /// Assigned by the named rule.
+    Assign(Assignment, &'static str),
+    /// No profile takes it; the reason is a code-owned text key.
+    Unassigned(Unassigned),
+    /// The operator's words: the model reads them.
+    Model,
+}
+
+/// Why no rule assigns an arrival (texts in `[work.texts]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unassigned {
+    NoEngineer,
+    NoOwner,
+    NoAgent,
+}
+
+/// The rule for an arrival.
+pub fn rule_for(a: &Arrival, profiles: &[Profile]) -> Ruled {
+    match Origin::parse(&a.origin) {
+        Some(Origin::Issue) | Some(Origin::WorkStart) => {
+            let rule = if a.origin == Origin::Issue.as_str() { "issue-engineer" } else { "work-start-engineer" };
+            match a.repo.as_deref().and_then(|r| crate::agents::profiles::engineer_for_repo(profiles, r)) {
+                Some(p) => Ruled::Assign(
+                    Assignment { kind: Kind::Run, profile: p.name.clone(), level: "lead".into(), repo: a.repo.clone() },
+                    rule,
+                ),
+                None => Ruled::Unassigned(Unassigned::NoEngineer),
+            }
+        }
+        Some(Origin::Alert) => {
+            let owner = a.service.as_deref().and_then(|s| profiles.iter().find(|p| p.services.iter().any(|x| x == s)));
+            match owner {
+                Some(p) => Ruled::Assign(work_for(p), "alert-owner"),
+                None => Ruled::Unassigned(Unassigned::NoOwner),
+            }
+        }
+        Some(Origin::Scheduled) => {
+            let agent = a.agent.as_deref().and_then(|n| profiles.iter().find(|p| p.kind != ProfileKind::Venue && (p.name == n || p.agent_label == n)));
+            match agent {
+                Some(p) => Ruled::Assign(work_for(p), "scheduled-agent"),
+                None => Ruled::Unassigned(Unassigned::NoAgent),
+            }
+        }
+        Some(Origin::Words) => Ruled::Model,
+        None => Ruled::Unassigned(Unassigned::NoAgent),
+    }
+}
+
+/// One piece of work for profile `p`: a task for an area agent, a
+/// read-only reply for an engineer (an engineer changes a repository only
+/// through a run).
+fn work_for(p: &Profile) -> Assignment {
+    let kind = if p.kind == ProfileKind::Engineer { Kind::Reply } else { Kind::Task };
+    Assignment { kind, profile: p.name.clone(), level: "hard".into(), repo: None }
+}

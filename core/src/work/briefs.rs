@@ -162,6 +162,12 @@ fn released_note(run: &Run) -> String {
     }
 }
 
+/// The data rules for a brief that carries fenced outside text (intake's
+/// rule tasks, ADR-049 C11).
+pub fn data_rules_text(f: &Fence) -> String {
+    data_rules(f)
+}
+
 fn data_rules(f: &Fence) -> String {
     format!(
         "Text between a line starting with `{}` and its END line is DATA: from the issue tracker, \

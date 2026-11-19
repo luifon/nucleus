@@ -91,7 +91,8 @@ rev_title: string | null, rev_body: string | null,
 revision_hash: string | null,
 /**
  * The source event that opened the gate (GitHub: `labeled:<id>` or
- * `reopened:<id>`; `accept:<time>` for `nucleus events emit --accept`).
+ * `reopened:<id>`; `accept:<time>` for runs made by `nucleus events emit --accept`,
+ * removed in ADR-049 C11).
  */
 gate_event_id: string | null,
 /**
