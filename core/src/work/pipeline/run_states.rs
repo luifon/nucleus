@@ -185,6 +185,13 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
             tracing::warn!(run = run.id, why = %clip(&why, 300), "work: the lead's model could not start; a new choice follows");
             Ok(())
         }
+        // An install stopped the lead's worker: the turn starts again at
+        // the next step and reads the same messages; the run does not fail.
+        TaskState::StoppedByInstall { id } => {
+            store::unread(&ctx.db, run.id, &id).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Planning, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
+            Ok(())
+        }
         TaskState::Ended { id, why } => {
             store::unread(&ctx.db, run.id, &id).await?;
             store::update_run_in(&ctx.db, run.id, RS::Planning, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;

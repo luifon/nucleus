@@ -451,6 +451,39 @@ fn verify_snapshots(actions: &[DbAction]) -> Result<()> {
     Ok(())
 }
 
+/// The supervisor protocol generation `g`'s binary speaks (`generations
+/// protocol`); `None` for a build from before ADR-043 or one that does not
+/// answer.
+pub fn protocol_of(l: &Layout, g: u64) -> Option<u32> {
+    crate::deps::run_with_timeout(&l.gen_bin(g), &["generations".into(), "protocol".into()], &l.root, std::time::Duration::from_secs(10))
+        .ok()
+        .filter(|o| o.ok)
+        .and_then(|o| o.stdout.trim().parse().ok())
+}
+
+/// The protocol a rollback to `target` writes its journal and the window
+/// under (fix round H5): this build's, or the target's previous protocol,
+/// whose rollback journal and window have the same format, so that the
+/// target, which completes an interrupted rollback, reads them.
+pub fn journal_protocol(l: &Layout, target: u64) -> u32 {
+    match protocol_of(l, target) {
+        Some(p) if p == store::PREVIOUS_PROTOCOL => p,
+        _ => store::PROTOCOL,
+    }
+}
+
+/// The binary that completes an interrupted rollback (`supervisor/nucleus`):
+/// the target's, when it reads the journal (its protocol is this build's or
+/// the journal was written under its protocol); otherwise (a target from
+/// before ADR-043, which reads no journal) the binary of generation `from`,
+/// which wrote the journal, until the journal is removed.
+fn completing_generation(l: &Layout, t_protocol: u32, r: &RollbackTxn) -> u64 {
+    match protocol_of(l, r.target) {
+        Some(p) if p == store::PROTOCOL || p == t_protocol => r.target,
+        _ => r.from,
+    }
+}
+
 /// Set `supervisor/nucleus` to the target's binary, unless it already is.
 pub fn prepare_supervisor(l: &Layout, target: u64) -> Result<()> {
     let want = store::load_record(l, target)?.sha256;
@@ -501,10 +534,11 @@ pub fn run(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request) -> R
         reconciled: None,
         records_done: false,
     };
-    if !quiesced {
-        prepare_supervisor(l, req.target).map_err(not_started)?;
-    }
     let mut t = txn::new(l, id, cfg.clone(), Op::Rollback(Box::new(r.clone())));
+    t.protocol = journal_protocol(l, req.target);
+    if !quiesced {
+        prepare_supervisor(l, completing_generation(l, t.protocol, &r)).map_err(not_started)?;
+    }
     txn::save(l, &t).map_err(not_started)?;
     if quiesced {
         if let Err(e) = prepare(l, cfg, deps, req, &p.actions, &mut t, &mut r) {
@@ -539,7 +573,7 @@ fn refuse_unapproved(req: &Request, actions: &[DbAction]) -> Result<()> {
 /// for every other writer (and stopping one that stays, review r3 M2).
 fn quiesce(l: &Layout, deps: &Deps, t: &Txn, r: &mut RollbackTxn, timeout: std::time::Duration) -> Result<()> {
     deps.services.stop_writers(&r.stopped).context("stopping the writer jobs")?;
-    let gate = nucleus_core::restore_gate::Gate { txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
+    let gate = nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
     let got = nucleus_core::restore_gate::acquire_exclusive(&l.root, &gate, timeout)?;
     for w in got.terminated {
         let w = w.to_string();
@@ -584,7 +618,7 @@ fn prepare(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, req: &Request, prov
         save(l, t, r)?;
         check_reconciliation(l, r)?;
     }
-    prepare_supervisor(l, r.target)?;
+    prepare_supervisor(l, completing_generation(l, t.protocol, r))?;
     r.phase = Phase::Applying;
     save(l, t, r)
 }
@@ -657,7 +691,7 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
             }
             let timeout = t.settings.writer_stop()?;
             if in_process {
-                let gate = nucleus_core::restore_gate::Gate { txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
+                let gate = nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: t.id.clone(), since: t.started_at.clone(), reason: r.reason.clone() };
                 nucleus_core::restore_gate::acquire_exclusive(&l.root, &gate, timeout)?;
             } else {
                 quiesce(l, deps, t, r, timeout).context("stopping the writers to resume the rollback")?;
@@ -769,9 +803,18 @@ pub fn resume(l: &Layout, deps: &Deps, t: &mut Txn, r: &mut RollbackTxn, in_proc
                 if let Some(mut w) = store::load_window(l)? {
                     if &w.id == id && w.is_open() {
                         w.close(Status::RolledBack, chrono::Utc::now().timestamp(), r.reason.clone());
+                        w.protocol = t.protocol;
                         store::write_json(&l.window_path(), &w)?;
                         store::append_line(&l.windows_log(), &serde_json::to_string(&w)?)?;
                     }
+                }
+            }
+            // Fix round H4: the window file in the form the target reads
+            // (a closed window of an install without one included).
+            if let Some(mut w) = store::load_window(l)? {
+                if w.protocol != t.protocol {
+                    w.protocol = t.protocol;
+                    store::write_json(&l.window_path(), &w)?;
                 }
             }
             store::drop_reserve(l)?;

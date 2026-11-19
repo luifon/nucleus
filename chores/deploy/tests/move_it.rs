@@ -417,7 +417,7 @@ fn an_import_interrupted_half_way_is_finished_by_running_it_again() {
     std::fs::rename(dst.join("memory/reminders.db"), first.join("memory/reminders.db")).unwrap();
     nucleus_core::restore_gate::close(
         &root,
-        &nucleus_core::restore_gate::Gate { txn: format!("move-in-{}", m.move_id), since: "x".into(), reason: "test".into() },
+        &nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: format!("move-in-{}", m.move_id), since: "x".into(), reason: "test".into() },
     )
     .unwrap();
     nucleus_core::restore_gate::set_fence(
@@ -527,7 +527,7 @@ fn the_fence_survives_a_rollback_and_a_move_waits_for_an_update_window() {
 
     let m = export(&src, &t.path().join("bundle"));
     // What the rollback does: take the gate, and open it at its end.
-    let gate = nucleus_core::restore_gate::Gate { txn: "r-7-x".into(), since: "now".into(), reason: "window rollback".into() };
+    let gate = nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: "r-7-x".into(), since: "now".into(), reason: "window rollback".into() };
     assert!(nucleus_core::restore_gate::acquire_exclusive(&root, &gate, Duration::from_millis(300)).is_err());
     nucleus_core::restore_gate::release_exclusive(&root);
     nucleus_core::restore_gate::open(&root, "r-7-x").unwrap();
@@ -663,7 +663,7 @@ fn the_plan_opens_no_database_while_the_gate_is_closed() {
     assert!(!root.join("memory/whatsapp.db-shm").exists());
     nucleus_core::restore_gate::close(
         &root,
-        &nucleus_core::restore_gate::Gate { txn: "r-1".into(), since: "now".into(), reason: "restore".into() },
+        &nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: "r-1".into(), since: "now".into(), reason: "restore".into() },
     )
     .unwrap();
     match moving::export(&root, &t.path().join("b"), &eo(true)).unwrap() {
@@ -839,7 +839,7 @@ fn r2_live_state_after_a_reopen_a_retire_and_a_closed_gate() {
     assert!(moving::live(&mac).unwrap());
     // A restore holds the gate: cannot be decided, scripts change nothing.
     let root = std::fs::canonicalize(&mac).unwrap();
-    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { txn: "r-1".into(), since: "x".into(), reason: "t".into() })
+    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: "r-1".into(), since: "x".into(), reason: "t".into() })
         .unwrap();
     assert!(matches!(moving::live_state(&mac), LiveState::Unknown(_)));
     nucleus_core::restore_gate::open(&root, "r-1").unwrap();
@@ -899,7 +899,7 @@ fn r2_an_interrupted_move_is_cleared_by_abort() {
     let mac = source(t.path());
     let root = std::fs::canonicalize(&mac).unwrap();
     let old = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
-    let gate = |txn: &str, since: &str| nucleus_core::restore_gate::Gate { txn: txn.into(), since: since.into(), reason: "killed".into() };
+    let gate = |txn: &str, since: &str| nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: txn.into(), since: since.into(), reason: "killed".into() };
     // An export killed during the copy: gate, no fence, no records.
     nucleus_core::restore_gate::close(&root, &gate("move-out-X1", &chrono::Utc::now().to_rfc3339())).unwrap();
     assert!(moving::status(&mac).unwrap().contains("abort --txn move-out-X1"));
@@ -1376,7 +1376,7 @@ fn r3_a_login_left_in_the_workspace_is_never_handed_over() {
     std::fs::rename(&aside, root.join(moving::AUTH_DIR)).unwrap();
     let txn = format!("move-out-{}", ma.move_id);
     let old = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
-    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { txn: txn.clone(), since: old, reason: "killed".into() }).unwrap();
+    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: txn.clone(), since: old, reason: "killed".into() }).unwrap();
     // With the gate open again (as after an abort that did not move it):
     // the hand-over refuses while the login is in the workspace.
     nucleus_core::restore_gate::open(&root, &txn).unwrap();
@@ -1384,7 +1384,7 @@ fn r3_a_login_left_in_the_workspace_is_never_handed_over() {
     let e = format!("{:#}", moving::hand_over_confirm(&mac, &ma.move_id, &r.text()).unwrap_err());
     assert!(e.contains("is not empty"), "{e}");
     let old = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
-    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { txn: txn.clone(), since: old, reason: "killed".into() }).unwrap();
+    nucleus_core::restore_gate::close(&root, &nucleus_core::restore_gate::Gate { kind: None, exempt: Vec::new(), txn: txn.clone(), since: old, reason: "killed".into() }).unwrap();
     let changes = moving::abort(&mac, &txn, true, Duration::from_secs(1)).unwrap();
     assert!(changes.iter().any(|c| c.contains("whatsapp-auth")), "{changes:?}");
     moving::abort(&mac, &txn, false, Duration::from_secs(1)).unwrap();
@@ -1456,7 +1456,9 @@ fn r3_a_retired_node_refuses_every_moved_database() {
     // through the gate or is on this list with its reason.
     let direct: &[(&str, &str)] = &[
         ("core/src/db.rs", "admit_db"),                   // the gated opener every store uses
-        ("core/src/credential_scan/redact.rs", "admit_db"), // redaction writes: admitted
+        ("core/src/credential_scan/redact.rs", "db::admit"), // redaction writes: the gates and the schema fence (ADR-049 C1 fix round M3)
+        ("core/src/migrate.rs", "immutable"),               // the schema fence's own read of the ledger, without writing
+        ("chores/generations/src/install.rs", "SQLITE_OPEN_READ_ONLY"), // the installer reads tasks.db's workers
         ("core/src/node/signer.rs", "read_only(true)"),     // reads tasks.db
         ("core/src/node/server.rs", "read_only(true)"),     // reads
         ("tools/hooks/delete-guard/src/dryrun.rs", "SQLITE_OPEN_READ_ONLY"), // lists what a delete would remove

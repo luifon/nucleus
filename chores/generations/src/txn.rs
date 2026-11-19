@@ -124,7 +124,7 @@ pub fn recover(l: &Layout, deps: &Deps) -> Result<Recovered> {
         // ADR-049 C1: the binary never moved; the install is undone and the
         // jobs it stopped run again.
         Op::Install(i) if i.phase == crate::install::InstallPhase::Preparing => {
-            crate::install::abort_preparing(l, deps, &i)
+            crate::install::abort_preparing(l, deps, &t.id, &i)
                 .with_context(|| format!("undoing the interrupted install of generation {}", i.generation))?;
             Ok(Recovered::InstallAbandoned {
                 generation: i.generation,
@@ -144,7 +144,7 @@ pub fn recover(l: &Layout, deps: &Deps) -> Result<Recovered> {
             }
             Err(e) if e.downcast_ref::<crate::install::NotMoved>().is_some() => {
                 let why = format!("{e:#}");
-                crate::install::abandon(l, deps, &i)?;
+                crate::install::abandon(l, deps, &t.id, &i)?;
                 Ok(Recovered::InstallAbandoned { generation: i.generation, why })
             }
             Err(e) => Err(e.context(format!("completing the interrupted install of generation {}", i.generation))),

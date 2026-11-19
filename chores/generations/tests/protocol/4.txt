@@ -29,7 +29,6 @@ settings.json.check_interval
 settings.json.check_timeout
 settings.json.check_window
 settings.json.dir
-settings.json.install_wait_timeout
 settings.json.rehearse_max_bytes
 settings.json.restart_services
 settings.json.service_check
@@ -52,6 +51,9 @@ state.json.last_number
 txn-install-preparing.json.format
 txn-install-preparing.json.id
 txn-install-preparing.json.op
+txn-install-preparing.json.op.exempt
+txn-install-preparing.json.op.exempt[].pid
+txn-install-preparing.json.op.exempt[].start
 txn-install-preparing.json.op.generation
 txn-install-preparing.json.op.kind
 txn-install-preparing.json.op.kind=install
@@ -102,7 +104,6 @@ txn-install-preparing.json.op.window.settings.check_interval
 txn-install-preparing.json.op.window.settings.check_timeout
 txn-install-preparing.json.op.window.settings.check_window
 txn-install-preparing.json.op.window.settings.dir
-txn-install-preparing.json.op.window.settings.install_wait_timeout
 txn-install-preparing.json.op.window.settings.rehearse_max_bytes
 txn-install-preparing.json.op.window.settings.restart_services
 txn-install-preparing.json.op.window.settings.service_check
@@ -122,7 +123,6 @@ txn-install-preparing.json.settings.check_interval
 txn-install-preparing.json.settings.check_timeout
 txn-install-preparing.json.settings.check_window
 txn-install-preparing.json.settings.dir
-txn-install-preparing.json.settings.install_wait_timeout
 txn-install-preparing.json.settings.rehearse_max_bytes
 txn-install-preparing.json.settings.restart_services
 txn-install-preparing.json.settings.service_check
@@ -132,6 +132,9 @@ txn-install-preparing.json.started_at
 txn-install-restarting.json.format
 txn-install-restarting.json.id
 txn-install-restarting.json.op
+txn-install-restarting.json.op.exempt
+txn-install-restarting.json.op.exempt[].pid
+txn-install-restarting.json.op.exempt[].start
 txn-install-restarting.json.op.generation
 txn-install-restarting.json.op.kind
 txn-install-restarting.json.op.kind=install
@@ -182,7 +185,6 @@ txn-install-restarting.json.op.window.settings.check_interval
 txn-install-restarting.json.op.window.settings.check_timeout
 txn-install-restarting.json.op.window.settings.check_window
 txn-install-restarting.json.op.window.settings.dir
-txn-install-restarting.json.op.window.settings.install_wait_timeout
 txn-install-restarting.json.op.window.settings.rehearse_max_bytes
 txn-install-restarting.json.op.window.settings.restart_services
 txn-install-restarting.json.op.window.settings.service_check
@@ -202,7 +204,6 @@ txn-install-restarting.json.settings.check_interval
 txn-install-restarting.json.settings.check_timeout
 txn-install-restarting.json.settings.check_window
 txn-install-restarting.json.settings.dir
-txn-install-restarting.json.settings.install_wait_timeout
 txn-install-restarting.json.settings.rehearse_max_bytes
 txn-install-restarting.json.settings.restart_services
 txn-install-restarting.json.settings.service_check
@@ -212,6 +213,9 @@ txn-install-restarting.json.started_at
 txn-install.json.format
 txn-install.json.id
 txn-install.json.op
+txn-install.json.op.exempt
+txn-install.json.op.exempt[].pid
+txn-install.json.op.exempt[].start
 txn-install.json.op.generation
 txn-install.json.op.kind
 txn-install.json.op.kind=install
@@ -262,7 +266,6 @@ txn-install.json.op.window.settings.check_interval
 txn-install.json.op.window.settings.check_timeout
 txn-install.json.op.window.settings.check_window
 txn-install.json.op.window.settings.dir
-txn-install.json.op.window.settings.install_wait_timeout
 txn-install.json.op.window.settings.rehearse_max_bytes
 txn-install.json.op.window.settings.restart_services
 txn-install.json.op.window.settings.service_check
@@ -282,7 +285,6 @@ txn-install.json.settings.check_interval
 txn-install.json.settings.check_timeout
 txn-install.json.settings.check_window
 txn-install.json.settings.dir
-txn-install.json.settings.install_wait_timeout
 txn-install.json.settings.rehearse_max_bytes
 txn-install.json.settings.restart_services
 txn-install.json.settings.service_check
@@ -346,7 +348,6 @@ txn-rollback-applying.json.settings.check_interval
 txn-rollback-applying.json.settings.check_timeout
 txn-rollback-applying.json.settings.check_window
 txn-rollback-applying.json.settings.dir
-txn-rollback-applying.json.settings.install_wait_timeout
 txn-rollback-applying.json.settings.rehearse_max_bytes
 txn-rollback-applying.json.settings.restart_services
 txn-rollback-applying.json.settings.service_check
@@ -410,7 +411,6 @@ txn-rollback-preparing.json.settings.check_interval
 txn-rollback-preparing.json.settings.check_timeout
 txn-rollback-preparing.json.settings.check_window
 txn-rollback-preparing.json.settings.dir
-txn-rollback-preparing.json.settings.install_wait_timeout
 txn-rollback-preparing.json.settings.rehearse_max_bytes
 txn-rollback-preparing.json.settings.restart_services
 txn-rollback-preparing.json.settings.service_check
@@ -474,7 +474,6 @@ txn-rollback-restarting.json.settings.check_interval
 txn-rollback-restarting.json.settings.check_timeout
 txn-rollback-restarting.json.settings.check_window
 txn-rollback-restarting.json.settings.dir
-txn-rollback-restarting.json.settings.install_wait_timeout
 txn-rollback-restarting.json.settings.rehearse_max_bytes
 txn-rollback-restarting.json.settings.restart_services
 txn-rollback-restarting.json.settings.service_check
@@ -517,7 +516,6 @@ window.json.settings.check_interval
 window.json.settings.check_timeout
 window.json.settings.check_window
 window.json.settings.dir
-window.json.settings.install_wait_timeout
 window.json.settings.rehearse_max_bytes
 window.json.settings.restart_services
 window.json.settings.service_check

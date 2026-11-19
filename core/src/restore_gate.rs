@@ -242,6 +242,95 @@ pub struct Gate {
     pub txn: String,
     pub since: String,
     pub reason: String,
+    /// `install` while a generation install holds the gate (ADR-049 C1 fix
+    /// round H3); absent for a restore. A build that does not know the
+    /// field reads the gate as a restore's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The processes an install lets through while it holds the gate: the
+    /// installer and the task workers its journal names, by pid and start
+    /// time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exempt: Vec<GateProc>,
+}
+
+/// A process by its identity: the pid and the kernel's start time
+/// (`sandbox::command::process_start`), so a reused pid is another process.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GateProc {
+    pub pid: i32,
+    pub start: Option<u64>,
+}
+
+impl GateProc {
+    /// This process.
+    pub fn this() -> GateProc {
+        let pid = std::process::id() as i32;
+        GateProc { pid, start: crate::sandbox::command::process_start(pid) }
+    }
+    /// The process `pid` as it runs now.
+    pub fn of(pid: i32) -> GateProc {
+        GateProc { pid, start: crate::sandbox::command::process_start(pid) }
+    }
+    /// The process still runs (same pid and start time).
+    pub fn alive(&self) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        let exists = unsafe { libc::kill(self.pid, 0) } == 0;
+        exists && crate::sandbox::command::process_start(self.pid) == self.start
+    }
+}
+
+/// The value of [`Gate::kind`] while an install holds the gate.
+pub const INSTALL_KIND: &str = "install";
+
+impl Gate {
+    /// The gate of an install (ADR-049 C1 fix round H3).
+    pub fn install(txn: &str, reason: &str, exempt: Vec<GateProc>) -> Gate {
+        Gate {
+            txn: txn.to_string(),
+            since: chrono::Utc::now().to_rfc3339(),
+            reason: reason.to_string(),
+            kind: Some(INSTALL_KIND.to_string()),
+            exempt,
+        }
+    }
+    pub fn is_install(&self) -> bool {
+        self.kind.as_deref() == Some(INSTALL_KIND)
+    }
+    /// This process is one the install lets through.
+    pub fn exempts_this_process(&self) -> bool {
+        let me = GateProc::this();
+        self.exempt.iter().any(|p| *p == me)
+    }
+}
+
+/// An install of a new generation holds the gate (ADR-049 C1 fix round
+/// H3): this process is not one it lets through, so it opens no database
+/// and starts no command that could.
+#[derive(Debug, Clone)]
+pub struct InstallInProgress {
+    pub root: PathBuf,
+    pub txn: String,
+    pub since: String,
+}
+
+impl std::fmt::Display for InstallInProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "an install of a new Nucleus build is in progress in {} ({}, since {}); no database of it is opened by another process until the install ends (seconds to a few minutes)",
+            self.root.display(),
+            self.txn,
+            self.since
+        )
+    }
+}
+
+impl std::error::Error for InstallInProgress {}
+
+fn install_refusal(root: &Path, g: &Gate) -> anyhow::Error {
+    anyhow::Error::new(InstallInProgress { root: root.to_path_buf(), txn: g.txn.clone(), since: g.since.clone() })
 }
 
 pub fn path(workspace_root: &Path) -> PathBuf {
@@ -355,7 +444,7 @@ thread_local! {
 }
 
 fn broken_gate(reason: String) -> Gate {
-    Gate { txn: "unknown".into(), since: String::new(), reason }
+    Gate { txn: "unknown".into(), since: String::new(), reason, kind: None, exempt: Vec::new() }
 }
 
 /// The gate file alone (not the move fence). A file that cannot be read or
@@ -408,7 +497,7 @@ impl Fence {
         format!("move-{}-{}", self.direction, self.move_id)
     }
     pub fn as_gate(&self) -> Gate {
-        Gate { txn: self.txn(), since: self.since.clone(), reason: self.reason.clone() }
+        Gate { txn: self.txn(), since: self.since.clone(), reason: self.reason.clone(), kind: None, exempt: Vec::new() }
     }
 }
 
@@ -487,6 +576,12 @@ pub fn check(command: &str, roots: &[PathBuf]) -> Result<()> {
             }
         }
         if let Some(g) = closed(root) {
+            if g.is_install() {
+                if g.exempts_this_process() {
+                    continue;
+                }
+                return Err(install_refusal(root, &g).context(format!("`nucleus {command}` does not run until the install ends")));
+            }
             bail!(
                 "a database restore is in progress in {}, or a control-plane move fenced it ({}, since {}: {}); `nucleus {command}` does not run until it ends",
                 root.display(),
@@ -611,6 +706,9 @@ pub fn admit(root: &Path) -> Result<()> {
         // read needs no other thread to wait.
         drop(holds);
         return match closed_checked(&k) {
+            // An install lets its installer and the task workers its
+            // journal names through (ADR-049 C1 fix round H3).
+            Ok(Some(g)) if g.is_install() && g.exempts_this_process() => Ok(()),
             Ok(Some(g)) => stop_for_restore(&k, &g),
             Ok(None) => Ok(()),
             Err(e) => Err(anyhow::anyhow!(
@@ -627,7 +725,13 @@ pub fn admit(root: &Path) -> Result<()> {
         return Err(refused(&k, "the restore holds the writers lock"));
     }
     if let Some(g) = closed(&k) {
-        return Err(refused(&k, &format!("rollback {}, since {}", g.txn, g.since)));
+        if g.is_install() {
+            if !g.exempts_this_process() {
+                return Err(install_refusal(&k, &g));
+            }
+        } else {
+            return Err(refused(&k, &format!("rollback {}, since {}", g.txn, g.since)));
+        }
     }
     holds.insert(k, Hold::Shared(f, reg));
     Ok(())
@@ -657,10 +761,14 @@ fn prune_orphaned(holds: &mut BTreeMap<PathBuf, Hold>) {
 /// can run. In this crate's unit tests it panics instead, so a test can fail
 /// but never end the test process (which runs every other test too).
 fn stop_for_restore(root: &Path, g: &Gate) -> Result<()> {
-    let msg = format!(
-        "{:#}; this process stops now (exit {STOPPED_BY_RESTORE}) so the restore can run",
-        refused(root, &format!("rollback {}, since {}: {}", g.txn, g.since, g.reason))
-    );
+    let msg = if g.is_install() {
+        format!("{:#}; this process stops now (exit {STOPPED_BY_RESTORE})", install_refusal(root, g))
+    } else {
+        format!(
+            "{:#}; this process stops now (exit {STOPPED_BY_RESTORE}) so the restore can run",
+            refused(root, &format!("rollback {}, since {}: {}", g.txn, g.since, g.reason))
+        )
+    };
     #[cfg(test)]
     panic!("{msg}");
     #[cfg(not(test))]
@@ -928,7 +1036,7 @@ mod tests {
         std::fs::create_dir(t.path().join("memory")).unwrap();
         let roots = vec![t.path().to_path_buf()];
         assert!(check("reminders", &roots).is_ok());
-        close(t.path(), &Gate { txn: "r-1".into(), since: "now".into(), reason: "restore".into() }).unwrap();
+        close(t.path(), &Gate { kind: None, exempt: Vec::new(), txn: "r-1".into(), since: "now".into(), reason: "restore".into() }).unwrap();
         let e = check("reminders", &roots).unwrap_err();
         assert!(format!("{e}").contains("restore is in progress"), "{e}");
         assert!(check("tasks", &roots).is_err());
@@ -950,7 +1058,7 @@ mod tests {
         let root = t.path().join("ws");
         std::fs::create_dir_all(root.join("memory")).unwrap();
         let roots = vec![root.clone()];
-        let g = |txn: &str| Gate { txn: txn.into(), since: "now".into(), reason: "test".into() };
+        let g = |txn: &str| Gate { kind: None, exempt: Vec::new(), txn: txn.into(), since: "now".into(), reason: "test".into() };
 
         // Another transaction's gate is neither taken over nor removed.
         close(&root, &g("r-1")).unwrap();
@@ -1088,7 +1196,7 @@ mod tests {
         assert!(!transient(&std::io::Error::from_raw_os_error(libc::EISDIR)));
         // A real gate on an admitted root stops the writer; in a unit test
         // that is a panic of this test, never the end of the process.
-        close(&root, &Gate { txn: "r-9".into(), since: "now".into(), reason: "restore".into() }).unwrap();
+        close(&root, &Gate { kind: None, exempt: Vec::new(), txn: "r-9".into(), since: "now".into(), reason: "restore".into() }).unwrap();
         let stopped = std::panic::catch_unwind(|| admit(&root));
         let msg = stopped.unwrap_err();
         let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
@@ -1151,7 +1259,7 @@ mod tests {
         assert_eq!(root_of_db(Path::new("memory/x.db")).as_deref(), Some(Path::new("")));
         assert_eq!(root_of_db(&t.path().join("x.db")), None);
         std::fs::create_dir_all(root.join("memory")).unwrap();
-        let gate = Gate { txn: "r-1".into(), since: "now".into(), reason: "restore".into() };
+        let gate = Gate { kind: None, exempt: Vec::new(), txn: "r-1".into(), since: "now".into(), reason: "restore".into() };
         close(&root, &gate).unwrap();
         assert!(admit_db(&db).is_err(), "a new writer is refused and holds nothing");
         open(&root, "r-1").unwrap();
@@ -1164,5 +1272,52 @@ mod tests {
         release_exclusive(&root);
         open(&root, "r-1").unwrap();
         admit_db(&db).unwrap();
+    }
+
+    /// ADR-049 C1 fix round H3: while an install holds the gate, a process
+    /// it does not let through is refused at the early check (`tasks start`
+    /// included) and at its first open, with the named error; a process it
+    /// lets through (pid and start time) is admitted, also when it was
+    /// admitted before; a gate naming another start time of the same pid
+    /// lets nothing through. A build that does not know the fields reads
+    /// the file as a restore's gate.
+    #[test]
+    fn c1_fix_the_install_gate_lets_only_its_processes_through() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("ws");
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        let other = GateProc { pid: 1, start: Some(1) };
+        close(&root, &Gate::install("i-7", "install of generation 7", vec![other.clone()])).unwrap();
+        let e = check("tasks", std::slice::from_ref(&root)).unwrap_err();
+        assert!(e.chain().any(|c| c.is::<InstallInProgress>()), "{e:#}");
+        assert!(format!("{e:#}").contains("install of a new Nucleus build is in progress"), "{e:#}");
+        check("generations", std::slice::from_ref(&root)).unwrap();
+        let e = admit(&root).unwrap_err();
+        assert!(e.is::<InstallInProgress>(), "{e:#}");
+        // The same pid with another start time is another process.
+        let me = GateProc::this();
+        assert!(me.alive());
+        let reused = GateProc { pid: me.pid, start: me.start.map(|s| s + 1) };
+        open(&root, "i-7").unwrap();
+        close(&root, &Gate::install("i-7", "install", vec![reused])).unwrap();
+        assert!(admit(&root).is_err(), "a reused pid is not let through");
+        open(&root, "i-7").unwrap();
+        close(&root, &Gate::install("i-7", "install", vec![me.clone()])).unwrap();
+        check("tasks", std::slice::from_ref(&root)).unwrap();
+        admit(&root).unwrap();
+        admit(&root).unwrap();
+        // The file as a build without the fields reads it.
+        #[derive(serde::Deserialize)]
+        struct OldGate {
+            txn: String,
+            #[allow(dead_code)]
+            since: String,
+            #[allow(dead_code)]
+            reason: String,
+        }
+        let old: OldGate = serde_json::from_str(&std::fs::read_to_string(path(&root)).unwrap()).unwrap();
+        assert_eq!(old.txn, "i-7");
+        open(&root, "i-7").unwrap();
+        release_shared(&root);
     }
 }

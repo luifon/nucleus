@@ -260,12 +260,35 @@ pub async fn fence_file_as(path: &Path, schema: &Schema) -> Result<()> {
 /// sweep marks it interrupted.
 pub async fn fence_tx(conn: &mut sqlx::SqliteConnection, schema: &Schema) -> Result<()> {
     let known_last = schema.versions().last().copied().unwrap_or(0);
-    let above: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version > ?1 ORDER BY version")
+    let mut above: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version > ?1 ORDER BY version")
         .bind(known_last)
         .fetch_all(&mut *conn)
         .await
         .context("reading the migration ledger in the transaction")?;
-    ahead(schema, above)
+    // An unfinished Rust step of a newer build counts too (fix round L1),
+    // as it does at open.
+    let attempts: Option<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .bind(ATTEMPTS_TABLE)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if attempts.is_some() {
+        let v: Vec<i64> = sqlx::query_scalar(&format!("SELECT version FROM {ATTEMPTS_TABLE} WHERE version > ?1"))
+            .bind(known_last)
+            .fetch_all(&mut *conn)
+            .await?;
+        above.extend(v);
+    }
+    ahead(schema, unknown_of(schema, above))
+}
+
+/// The fence on a connection a module opened itself (after
+/// `crate::db::admit`), for the registered database at `path`: refused when
+/// its ledger holds a version this build does not know. A module that
+/// writes through its own connection calls it before the first write.
+pub async fn fence_conn(conn: &mut sqlx::SqliteConnection, path: &Path) -> Result<()> {
+    let Some(schema) = registered_for(path) else { return Ok(()) };
+    let found = recorded_versions(conn).await?;
+    ahead(schema, unknown_of(schema, found))
 }
 
 /// Apply all unapplied migrations in order; returns how many ran. Without
@@ -688,6 +711,11 @@ mod tests {
                 .unwrap();
             sqlx::query(&format!("INSERT INTO {ATTEMPTS_TABLE} VALUES (5, 'newer rust step', 'now')")).execute(&pool).await.unwrap();
             assert_eq!(fence_pool(&pool, &FENCE_SCHEMA).await.unwrap_err().downcast_ref::<SchemaAhead>().unwrap().unknown, vec![5]);
+            // Fix round L1: the transaction fence counts it too.
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let e = fence_tx(&mut *tx, &FENCE_SCHEMA).await.unwrap_err();
+            assert_eq!(e.downcast_ref::<SchemaAhead>().unwrap().unknown, vec![5]);
+            tx.rollback().await.unwrap();
             // The known versions pass.
             let pool = mem_pool().await;
             migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();

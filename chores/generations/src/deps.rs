@@ -149,6 +149,23 @@ pub fn job_services(root: &Path, stop_timeout: Duration) -> Result<Box<dyn Servi
     Ok(Box::new(systemd::SystemdServices::from_env(root, stop_timeout)?))
 }
 
+/// The machine-wide names of the instance whose workspace is `root` (fix
+/// rounds H2, M1): its prefix from the settings of that instance
+/// (`nucleus_core::instance::instance_prefix`: the environment, else
+/// `<root>/.env`; an empty value counts as unset), the names derived by
+/// `nucleus_core::instance_names`, the one place every install script
+/// asks. A prefix that is not the default and does not match the pattern
+/// is refused.
+pub fn instance_names(root: &Path, os: nucleus_core::instance_names::Os) -> Result<nucleus_core::instance_names::Names> {
+    let prefix = nucleus_core::instance::instance_prefix(root);
+    if let Some(p) = prefix.as_deref().filter(|p| *p != nucleus_core::instance_names::DEFAULT_PREFIX) {
+        if let Some(why) = nucleus_core::instance_names::pattern_problem(p) {
+            bail!("{why}; no job of this instance can be named");
+        }
+    }
+    Ok(nucleus_core::instance_names::names_for(prefix.as_deref(), os))
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn job_services(_root: &Path, _stop_timeout: Duration) -> Result<Box<dyn Services>> {
     bail!("[generations] restart_services = true needs launchd (macOS) or systemd (Linux); set it to false here")
@@ -173,6 +190,11 @@ pub trait Alerter: Send + Sync {
 pub trait Launcher: Send + Sync {
     /// Start the window supervisor from `bin` (the rollback target's copy).
     fn start_supervisor(&self, bin: &Path, layout: &Layout) -> Result<()>;
+
+    /// Start the install's guard (fix round H1): a detached process of the
+    /// installing binary that undoes the install when the installer ends
+    /// while the journal `txn` is still preparing ([`crate::guard`]).
+    fn start_guard(&self, layout: &Layout, txn: &str, installer: &nucleus_core::restore_gate::GateProc) -> Result<()>;
 }
 
 /// One running process, as the operating system's process table shows it.
@@ -182,6 +204,17 @@ pub struct Proc {
     /// Its command line (`ps -o command=` on macOS, `/proc/<pid>/cmdline`
     /// on Linux), for messages and to recognise a task worker.
     pub command: String,
+    /// The kernel's start time of the process
+    /// (`nucleus_core::sandbox::command::process_start`), so a reused pid
+    /// is another process (fix round H3).
+    pub start: Option<u64>,
+}
+
+impl Proc {
+    /// The identity the install gate records.
+    pub fn gate_proc(&self) -> nucleus_core::restore_gate::GateProc {
+        nucleus_core::restore_gate::GateProc { pid: self.pid as i32, start: self.start }
+    }
 }
 
 impl std::fmt::Display for Proc {
@@ -198,6 +231,13 @@ pub trait Processes: Send + Sync {
     /// well where the kernel still reports the path (Linux marks it
     /// ` (deleted)`).
     fn of_binary(&self, bin: &Path) -> Result<Vec<Proc>>;
+
+    /// Processes of this user whose executable cannot be read (Linux: the
+    /// `/proc/<pid>/exe` link of a process of the same user that cannot be
+    /// resolved), for the wait's messages (fix round L6). Default: none.
+    fn unreadable(&self) -> Vec<i64> {
+        Vec::new()
+    }
 }
 
 /// The operating system's process table: `proc_listallpids` and
@@ -212,10 +252,27 @@ impl Processes for ProcessTable {
             let exe = exe.to_string_lossy();
             let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
             if nucleus_core::config::physical_path(Path::new(exe)) == want || Path::new(exe) == want {
-                out.push(Proc { pid, command: command_line(pid) });
+                out.push(Proc { pid, command: command_line(pid), start: nucleus_core::sandbox::command::process_start(pid as i32) });
             }
         }
         Ok(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unreadable(&self) -> Vec<i64> {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid never fails.
+        let uid = unsafe { libc::getuid() };
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else { return out };
+        for e in entries.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
+            let same_user = std::fs::metadata(e.path()).is_ok_and(|m| m.uid() == uid);
+            if same_user && std::fs::read_link(e.path().join("exe")).is_err() && e.path().join("exe").symlink_metadata().is_ok() {
+                out.push(pid);
+            }
+        }
+        out
     }
 }
 
@@ -583,6 +640,37 @@ impl Launcher for DetachedLauncher {
             });
         }
         cmd.spawn().with_context(|| format!("starting the window supervisor {}", bin.display()))?;
+        Ok(())
+    }
+
+    /// `<this binary> generations guard --root <root> --dir <dir> --txn <id>
+    /// --pid <installer> --start <its start time>`, in its own session, its
+    /// output in `<dir>/guard.log`, so a closed terminal or a signal to the
+    /// installer's process group does not end it.
+    fn start_guard(&self, layout: &Layout, txn: &str, installer: &nucleus_core::restore_gate::GateProc) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let bin = std::env::current_exe().context("locating the installing binary")?;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(layout.dir.join("guard.log"))?;
+        let mut cmd = Command::new(&bin);
+        cmd.args(["generations", "guard", "--root"])
+            .arg(&layout.root)
+            .arg("--dir")
+            .arg(&layout.dir)
+            .args(["--txn", txn, "--pid", &installer.pid.to_string(), "--start", &installer.start.map(|s| s.to_string()).unwrap_or_default()])
+            .current_dir(&layout.root)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        // SAFETY: setsid is async-signal-safe and touches no Rust state.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().with_context(|| format!("starting the install guard {}", bin.display()))?;
         Ok(())
     }
 }

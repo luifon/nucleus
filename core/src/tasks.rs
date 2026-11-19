@@ -1184,9 +1184,17 @@ pub async fn sweep(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig) 
         if !stale || worker_alive(t.runner_pid, &t.id) {
             continue;
         }
-        let reason = "the worker process stopped before the task finished (machine or process \
-                      restart); not resumed";
+        let by_install = was_stopped_by_install(workspace_root, &t.id);
+        let reason = if by_install {
+            INTERRUPTED_BY_INSTALL
+        } else {
+            "the worker process stopped before the task finished (machine or process \
+                      restart); not resumed"
+        };
         if finish_if(pool, &t.id, TaskStatus::Interrupted, None, Some(reason), Some(&last)).await? {
+            if by_install {
+                let _ = std::fs::remove_file(workspace_root.join(STOPPED_BY_INSTALL_DIR).join(&t.id));
+            }
             kill_task_windows(&cfg.tmux_session, &t).await;
             let t = get(pool, &t.id, &Scope::Operator).await?;
             deliver(workspace_root, pool, cfg, &t).await;
@@ -1377,6 +1385,62 @@ pub async fn consume_run_token(pool: &SqlitePool, task_id: &str, token: &str) ->
 /// consumed). Waits for a free slot,
 /// runs the session to completion, records the outcome, delivers it.
 pub async fn run_worker(
+    settings: &Settings,
+    workspace_root: &Path,
+    task_id: &str,
+    run_token: &str,
+) -> Result<()> {
+    let r = run_worker_steps(settings, workspace_root, task_id, run_token).await;
+    if let Err(e) = &r {
+        if stopped_by_install(e) {
+            note_stopped_by_install(workspace_root, task_id);
+        }
+    }
+    r
+}
+
+// ── tasks stopped by an install (ADR-049 C1 fix round M2) ────────────────
+
+/// The `error` of a task whose worker an install stopped (the schema fence
+/// or the install gate refused it); the sweep sets it, and the work
+/// pipeline starts such a task's step again without counting an attempt
+/// or a refusal.
+pub const INTERRUPTED_BY_INSTALL: &str =
+    "the worker stopped because an install of a new Nucleus build was in progress or migrated the task database; the step starts again";
+
+/// Where a worker records that an install stopped it: one empty file per
+/// task id. The worker cannot write tasks.db at that point (the fence or
+/// the gate refuses it); the sweep reads the file when it marks the task.
+pub const STOPPED_BY_INSTALL_DIR: &str = "memory/tasks-stopped-by-install";
+
+/// The error is the schema fence's or the install gate's.
+pub fn stopped_by_install(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<crate::migrate::SchemaAhead>() || c.is::<crate::restore_gate::InstallInProgress>())
+}
+
+fn plain_task_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Record that an install stopped the worker of `task_id`.
+pub fn note_stopped_by_install(workspace_root: &Path, task_id: &str) {
+    if !plain_task_id(task_id) {
+        return;
+    }
+    let dir = workspace_root.join(STOPPED_BY_INSTALL_DIR);
+    let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(task_id), b""));
+}
+
+fn was_stopped_by_install(workspace_root: &Path, task_id: &str) -> bool {
+    plain_task_id(task_id) && workspace_root.join(STOPPED_BY_INSTALL_DIR).join(task_id).exists()
+}
+
+/// The task ended because an install stopped its worker.
+pub fn ended_by_install(t: &Task) -> bool {
+    t.status() == TaskStatus::Interrupted && t.error.as_deref() == Some(INTERRUPTED_BY_INSTALL)
+}
+
+async fn run_worker_steps(
     settings: &Settings,
     workspace_root: &Path,
     task_id: &str,
@@ -3509,6 +3573,42 @@ mod tests {
             assert_eq!(get(&pool, &queued.id, &Scope::Operator).await.unwrap().status, "queued");
             let r = get(&pool, &running.id, &Scope::Operator).await.unwrap();
             assert_eq!((r.status.as_str(), r.result), ("running", None), "no result written");
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// ADR-049 C1 fix round M2: a worker refused by the fence (or the
+    /// install gate) records it; the sweep then marks its task with
+    /// `INTERRUPTED_BY_INSTALL`, which the pipeline starts again, and
+    /// removes the record. Another stale task keeps the usual reason.
+    #[tokio::test]
+    async fn c1_fix_a_task_stopped_by_an_install_is_marked_as_such() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (d, pool) = temp_pool().await;
+            let a = create(&pool, new_task("stopped by an install"), &Scope::Operator).await.unwrap();
+            let b = create(&pool, new_task("crashed"), &Scope::Operator).await.unwrap();
+            for t in [&a, &b] {
+                claim(&pool, &t.id, 1, 6).await.unwrap();
+                sqlx::query("UPDATE tasks SET heartbeat_at = '2020-01-01T00:00:00.000Z', runner_pid = NULL WHERE id = ?1")
+                    .bind(&t.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let fence = anyhow::Error::new(crate::migrate::SchemaAhead { db: TASKS_DB_PATH.into(), unknown: vec![99], known_last: 10 })
+                .context("finishing the task");
+            assert!(stopped_by_install(&fence));
+            assert!(!stopped_by_install(&anyhow::anyhow!("another error")));
+            note_stopped_by_install(d.path(), &a.id);
+            note_stopped_by_install(d.path(), "../not-a-task-id");
+            assert!(!d.path().join("memory/not-a-task-id").exists());
+            sweep(d.path(), &pool, &cfg()).await.unwrap();
+            let a = get(&pool, &a.id, &Scope::Operator).await.unwrap();
+            let b = get(&pool, &b.id, &Scope::Operator).await.unwrap();
+            assert!(ended_by_install(&a), "{:?}", a.error);
+            assert!(!ended_by_install(&b) && b.status == "interrupted");
+            assert!(!d.path().join(STOPPED_BY_INSTALL_DIR).join(&a.id).exists(), "the record is removed");
         })
         .await
         .expect("time limit");

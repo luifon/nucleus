@@ -424,7 +424,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             if start {
                 let m = units::Manifest::load(root)?;
                 let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
-                services::for_this_machine(&m).start(&jobs)?;
+                services::for_this_machine(root, &m).start(&jobs)?;
                 println!("enabled and started: {}", jobs.join(", "));
             } else {
                 println!("next: enable and start the control plane's jobs (this command's --start, or the install script, which enables them now that this machine is live)");
@@ -512,7 +512,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             if stop {
                 let m = units::Manifest::load(root)?;
                 let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
-                let svc = services::for_this_machine(&m);
+                let svc = services::for_this_machine(root, &m);
                 if dry_run {
                     for c in svc.stop_commands(&jobs) {
                         println!("would run: {}", c.join(" "));
@@ -622,7 +622,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             let control: Vec<String> = services::control_jobs(&m).into_iter().map(|(n, _, _)| n).collect();
             let checks = moving::RetireChecks {
                 role: nucleus_core::config::machine_role(root),
-                installed_control_jobs: services::for_this_machine(&m).installed(&control)?,
+                installed_control_jobs: services::for_this_machine(root, &m).installed(&control)?,
             };
             if dry_run {
                 println!("retire of move {move_id} would:");
@@ -664,7 +664,7 @@ fn run_move(root: &Path, cmd: MoveCmd) -> Result<()> {
             if start {
                 let m = units::Manifest::load(root)?;
                 let jobs: Vec<String> = services::jobs_to_stop(&m).into_iter().map(|(n, _, _)| n).collect();
-                services::for_this_machine(&m).start(&jobs)?;
+                services::for_this_machine(root, &m).start(&jobs)?;
                 println!("enabled and started: {}", jobs.join(", "));
             } else {
                 println!("next: start the control plane's jobs again (this command's --start)");

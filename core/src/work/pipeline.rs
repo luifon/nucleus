@@ -2568,6 +2568,9 @@ enum TaskState {
     /// C2-01, C2-04): not an answer and not a failure of the run; the next
     /// dispatch makes a new choice.
     Refused { id: String, why: String },
+    /// An install stopped the task's worker (ADR-049 C1 fix round M2): the
+    /// step starts again; no attempt or refusal is counted.
+    StoppedByInstall { id: String },
 }
 
 /// Record how a dispatched task ended in its `level_choices` row (review
@@ -2623,6 +2626,7 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
         TaskStatus::Queued | TaskStatus::Running => TaskState::Running,
         _ if refusal.is_some() => TaskState::Refused { id: t.id.clone(), why: t.error.clone().unwrap_or_default() },
         TaskStatus::Done => TaskState::Done { id: t.id.clone(), result: t.result.clone().unwrap_or_default() },
+        _ if tasks::ended_by_install(&t) => TaskState::StoppedByInstall { id: t.id.clone() },
         s => TaskState::Ended {
             id: t.id.clone(),
             why: format!("the task {} ended as {}: {}", t.short_id(), s.as_str(), t.error.as_deref().unwrap_or("no reason")),

@@ -22,8 +22,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// The prefix of every Nucleus unit name (`tools/systemd/nucleus-*.example`).
-const UNIT_PREFIX: &str = "nucleus-";
+/// The prefix of every unit template's name (`tools/systemd/nucleus-<job>.service.example`).
+/// The installed unit is `<the instance's unit prefix>-<job>`
+/// (`nucleus_core::instance_names`: `nucleus` for the live instance, the
+/// test instance's prefix with `.` as `-` otherwise; fix round H2).
+const TEMPLATE_PREFIX: &str = "nucleus-";
 
 /// The properties [`SystemdServices`] reads from `systemctl show`.
 const PROPERTIES: &str =
@@ -38,6 +41,9 @@ pub struct SystemdServices {
     pub systemctl: PathBuf,
     /// How long a stop waits for the jobs to stop.
     pub stop_timeout: Duration,
+    /// The instance's unit prefix, without the `-` (`nucleus`,
+    /// `test-nucleus`).
+    pub unit_prefix: String,
 }
 
 /// One Nucleus unit, by name without the `.service` suffix.
@@ -155,7 +161,25 @@ impl SystemdServices {
             templates_dir: root.join("tools/systemd"),
             systemctl: PathBuf::from("systemctl"),
             stop_timeout,
+            unit_prefix: super::instance_names(root, nucleus_core::instance_names::Os::Linux)?.unit_prefix,
         })
+    }
+
+    /// The job of a unit name of this instance (`<unit prefix>-<job>`), when
+    /// its template exists.
+    fn job_of<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let job = name.strip_prefix(&format!("{}-", self.unit_prefix))?;
+        (!job.is_empty() && self.templates_dir.join(format!("{TEMPLATE_PREFIX}{job}.service.example")).exists()).then_some(job)
+    }
+
+    /// Refuse a name that is not a unit of this instance (fix round H2).
+    pub fn check_own(&self, names: &[String]) -> Result<()> {
+        for n in names {
+            if self.job_of(n).is_none() {
+                bail!("{n} is not a unit of this instance (unit prefix {}-): nothing was stopped or started", self.unit_prefix);
+            }
+        }
+        Ok(())
     }
 
     /// Every installed Nucleus unit that has a template.
@@ -169,7 +193,7 @@ impl SystemdServices {
         for e in entries {
             let file = e?.file_name().to_string_lossy().into_owned();
             let Some(name) = file.strip_suffix(".service") else { continue };
-            if !name.starts_with(UNIT_PREFIX) || !self.templates_dir.join(format!("{name}.service.example")).exists() {
+            if self.job_of(name).is_none() {
                 continue;
             }
             out.push(Job { name: name.to_string(), timer: self.units_dir.join(format!("{name}.timer")).exists() });
@@ -224,8 +248,8 @@ impl SystemdServices {
         u
     }
 
-    fn service_of(name: &str) -> &str {
-        name.strip_prefix(UNIT_PREFIX).unwrap_or(name)
+    fn service_of<'a>(&self, name: &'a str) -> &'a str {
+        self.job_of(name).unwrap_or(name)
     }
 }
 
@@ -252,7 +276,7 @@ impl Services for SystemdServices {
     fn writers(&self, _installed_bin: &Path) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for job in self.jobs()? {
-            if NOT_WRITERS.contains(&Self::service_of(&job.name)) {
+            if NOT_WRITERS.contains(&self.service_of(&job.name)) {
                 continue;
             }
             if self.is_running(&job)? {
@@ -263,6 +287,7 @@ impl Services for SystemdServices {
     }
 
     fn stop_writers(&self, labels: &[String]) -> Result<()> {
+        self.check_own(labels)?;
         for name in labels {
             let job = self.job(name);
             if !self.is_running(&job)? {
@@ -292,6 +317,7 @@ impl Services for SystemdServices {
     }
 
     fn start_writers(&self, labels: &[String]) -> Result<Vec<String>> {
+        self.check_own(labels)?;
         let mut started = Vec::new();
         let mut errors = Vec::new();
         for name in labels {
@@ -431,7 +457,7 @@ exit 0
         )
         .unwrap();
         std::fs::write(state.join("nucleus-generations-supervisor.timer"), "LoadState=loaded\nActiveState=active\n").unwrap();
-        let s = SystemdServices { units_dir: units, templates_dir: templates, systemctl, stop_timeout: Duration::from_secs(5) };
+        let s = SystemdServices { units_dir: units, templates_dir: templates, systemctl, stop_timeout: Duration::from_secs(5), unit_prefix: "nucleus".into() };
         (t, s)
     }
 
@@ -486,5 +512,36 @@ exit 0
         std::fs::remove_file(s.units_dir.join("nucleus-discord.service")).unwrap();
         s.stop_writers(&writers).unwrap();
         assert_eq!(s.start_writers(&writers).unwrap(), ["nucleus-reminders-tick"]);
+    }
+
+    /// Fix round H2: the units of a test instance (`test-nucleus-*`) on a
+    /// machine that also has the live instance's units (`nucleus-*`): the
+    /// test instance lists, stops and starts only its own; a list with a
+    /// unit of the other instance is refused before anything is stopped.
+    #[test]
+    fn a_test_instance_acts_only_on_its_own_units() {
+        let (t, mut s) = setup();
+        let state = t.path().join("state");
+        for name in ["test-nucleus-discord", "test-nucleus-reminders-tick"] {
+            std::fs::write(s.units_dir.join(format!("{name}.service")), "").unwrap();
+        }
+        std::fs::write(s.units_dir.join("test-nucleus-reminders-tick.timer"), "").unwrap();
+        std::fs::write(state.join("test-nucleus-discord.service"), RUNNING.replace("/w/", "/test/")).unwrap();
+        std::fs::write(
+            state.join("test-nucleus-reminders-tick.service"),
+            "LoadState=loaded\nActiveState=inactive\nType=oneshot\nRestart=no\nExecStart={ path=/test/target/release/nucleus ; argv[]=/test/target/release/nucleus reminders due }\n",
+        )
+        .unwrap();
+        std::fs::write(state.join("test-nucleus-reminders-tick.timer"), "LoadState=loaded\nActiveState=active\n").unwrap();
+        s.unit_prefix = "test-nucleus".into();
+        let writers = s.writers(Path::new("/test/target/release/nucleus")).unwrap();
+        assert_eq!(writers, ["test-nucleus-discord", "test-nucleus-reminders-tick"], "only the test instance's units");
+        let e = s.stop_writers(&["test-nucleus-discord".into(), "nucleus-discord".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("nucleus-discord is not a unit of this instance"), "{e:#}");
+        assert!(!log(&t).contains("stop "), "nothing was stopped: {}", log(&t));
+        assert!(s.start_writers(&["nucleus-reminders-tick".into()]).is_err());
+        assert!(!log(&t).contains("start "), "nothing was started");
+        s.stop_writers(&writers).unwrap();
+        assert!(log(&t).contains("stop test-nucleus-discord.service") && !log(&t).contains("stop nucleus-discord"), "{}", log(&t));
     }
 }

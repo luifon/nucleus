@@ -216,6 +216,9 @@ impl generations::deps::Launcher for NoLaunch {
     fn start_supervisor(&self, _: &Path, _: &generations::store::Layout) -> anyhow::Result<()> {
         Ok(())
     }
+    fn start_guard(&self, _: &generations::store::Layout, _: &str, _: &nucleus_core::restore_gate::GateProc) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// Cross-version recovery: this build's install is interrupted right after

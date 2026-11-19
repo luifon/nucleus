@@ -222,8 +222,12 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
 
-/// The service manager of this machine, for the control plane's jobs.
-pub fn for_this_machine(m: &Manifest) -> Box<dyn ServiceControl> {
+/// The service manager of this machine, for the control plane's jobs of
+/// the instance whose workspace is `root`: its prefix from that instance's
+/// settings (`nucleus_core::instance::instance_prefix`: the environment,
+/// else `<root>/.env`; empty counts as unset), as every other name.
+pub fn for_this_machine(root: &Path, m: &Manifest) -> Box<dyn ServiceControl> {
+    let prefix = nucleus_core::instance::instance_prefix(root);
     let tmux = std::env::var("NUCLEUS_TMUX_BIN").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| "tmux".into());
     if cfg!(target_os = "macos") {
         // SAFETY: getuid never fails.
@@ -231,7 +235,7 @@ pub fn for_this_machine(m: &Manifest) -> Box<dyn ServiceControl> {
         Box::new(Launchd {
             launchctl: PathBuf::from("/bin/launchctl"),
             domain: format!("gui/{uid}"),
-            prefix: std::env::var("NUCLEUS_LAUNCHD_PREFIX").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "dev.nucleus".into()),
+            prefix: prefix.clone().unwrap_or_else(|| nucleus_core::instance_names::DEFAULT_PREFIX.into()),
             agents_dir: home().join("Library/LaunchAgents"),
             tmux,
         })
@@ -243,7 +247,6 @@ pub fn for_this_machine(m: &Manifest) -> Box<dyn ServiceControl> {
             .unwrap_or_else(|| home().join(".config"))
             .join("systemd/user");
         // ADR-049: a test instance's units are named from its own prefix.
-        let prefix = std::env::var("NUCLEUS_LAUNCHD_PREFIX").ok().filter(|p| !p.is_empty());
         let unit_prefix = nucleus_core::instance::systemd_unit_prefix(prefix.as_deref());
         Box::new(Systemd {
             systemctl: PathBuf::from("systemctl"),

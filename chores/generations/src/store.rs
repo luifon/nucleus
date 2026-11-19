@@ -284,7 +284,7 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>>
 pub fn read_versioned<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     let Some(v) = read_json::<serde_json::Value>(path)? else { return Ok(None) };
     let found = v.get("protocol").and_then(|p| p.as_u64());
-    if found != Some(PROTOCOL as u64) {
+    if found != Some(PROTOCOL as u64) && !same_format_under(&v, found) {
         let written = found.map(|p| format!("supervisor protocol {p}")).unwrap_or_else(|| "supervisor protocol 2 or earlier".into());
         bail!(
             "{} was written under {written}; this build speaks protocol {PROTOCOL} and does not act on it. The binary that wrote it completes it: `<generations dir>/supervisor/nucleus generations supervise` ({} runs it)",
@@ -293,6 +293,27 @@ pub fn read_versioned<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Optio
         );
     }
     Ok(Some(serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?))
+}
+
+/// The supervisor protocol whose window and rollback journal have the same
+/// format as this build's (the pinned manifests `tests/protocol/3.txt` and
+/// `4.txt` differ only in the install journal; test
+/// `c1_fix_a_window_and_a_rollback_journal_have_the_protocol_3_format`). A
+/// rollback to a build of that protocol writes them under its number, so
+/// that build reads them (ADR-049 C1 fix rounds H4, H5).
+pub const PREVIOUS_PROTOCOL: u32 = 3;
+
+/// A file written under [`PREVIOUS_PROTOCOL`] whose format this build
+/// shares: a window, or a journal of a rollback. An install journal of that
+/// protocol has another format and is left to the binary that wrote it.
+fn same_format_under(v: &serde_json::Value, found: Option<u64>) -> bool {
+    if found != Some(PREVIOUS_PROTOCOL as u64) {
+        return false;
+    }
+    match v.get("op") {
+        None => true,
+        Some(op) => op.get("kind").and_then(|k| k.as_str()) == Some("rollback"),
+    }
 }
 
 /// The check window in `<dir>/window.json`, if any ([`read_versioned`]).

@@ -464,6 +464,14 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
         Ok(t) => match t.status() {
             TaskStatus::Queued | TaskStatus::Running => return Ok(()),
             TaskStatus::Done => (true, String::new()),
+            // An install stopped the builder's worker: the item is ready
+            // again and the attempt is not counted.
+            _ if tasks::ended_by_install(t) => {
+                let set = vec![("current_task_id", Val::Text(None)), ("last_task_id", Val::from(id.clone()))];
+                let reason = format!("the builder task {} was stopped by an install; it starts again", t.short_id());
+                store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::TaskEndedAttemptsLeft, Who::Code, &reason, set).await?;
+                return Ok(());
+            }
             s => (false, format!("the builder task {} ended as {}: {}", t.short_id(), s.as_str(), t.error.as_deref().unwrap_or("no reason"))),
         },
         Err(e) => (false, e.clone()),
@@ -1276,6 +1284,12 @@ pub(super) async fn step_reviewing(ctx: &Ctx, run: &Run) -> Result<()> {
             TaskState::Refused { id, why } => {
                 store::update_run_in(&ctx.db, run.id, RS::Reviewing, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
                 tracing::warn!(run = run.id, why = %clip(&why, 300), "work: the reviewer's model could not start; a new choice follows");
+                return Ok(());
+            }
+            // An install stopped the reviewer's worker: the review runs
+            // again at the next step; no refusal is counted.
+            TaskState::StoppedByInstall { id } => {
+                store::update_run_in(&ctx.db, run.id, RS::Reviewing, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
                 return Ok(());
             }
             TaskState::Ended { id, why } => {

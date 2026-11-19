@@ -19,6 +19,7 @@
 //!   the install read from a build ([`selftest`], [`schema`]).
 
 pub mod deps;
+pub mod guard;
 pub mod install;
 pub mod protocol;
 pub mod reconcile;
@@ -67,6 +68,21 @@ enum Cmd {
         /// build's check window: no window and no automatic rollback.
         #[arg(long)]
         without_window: bool,
+    },
+    /// The guard of an install (started by the install itself): undo the
+    /// install when its installer ends while the journal is preparing.
+    Guard {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        txn: String,
+        #[arg(long)]
+        pid: i32,
+        /// The installer's start time; empty when it could not be read.
+        #[arg(long, default_value = "")]
+        start: String,
     },
     /// Run the window supervisor until no window and no transaction is open.
     Supervise {
@@ -237,8 +253,26 @@ fn run_sync(cli: Cli) -> Result<()> {
             let l = layout(&root, &cfg);
             let p = Production::new(&l, &cfg)?;
             let binary = std::fs::canonicalize(&binary).with_context(|| format!("{}", binary.display()))?;
-            let r = install::install(&l, &cfg, &p.deps(), &install::Args { binary, built_at, source_rev, without_window })?;
+            let r = install::install(
+                &l,
+                &cfg,
+                &p.deps(),
+                &install::Args { binary, built_at, source_rev, without_window, wait: None, handle_signals: true },
+            )?;
             print_install(&l, &r);
+            Ok(())
+        }
+        Cmd::Guard { root, dir, txn, pid, start } => {
+            let l = Layout::new(&root, &dir);
+            // The settings the install started with, from its journal.
+            let cfg = match txn::load(&l) {
+                Ok(Some(t)) => t.settings,
+                _ => return Ok(()),
+            };
+            let p = Production::new(&l, &cfg)?;
+            let installer = nucleus_core::restore_gate::GateProc { pid, start: start.parse().ok() };
+            let outcome = guard::run(&l, &p.deps(), &txn, &installer, std::time::Duration::from_millis(500))?;
+            println!("{} guard of {txn}: {outcome:?}", store::now());
             Ok(())
         }
         Cmd::Supervise { root, dir } => {

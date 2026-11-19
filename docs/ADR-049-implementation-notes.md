@@ -4929,6 +4929,11 @@ work.db migration 28 (`SCHEMA_VERSION` 28): `level_choices.outcome`,
 
 ## Package C1: the install stops and waits
 
+(The fix round below changes several points of this section: the setting's
+name and table, the install gate, the guard, the protocol of a rollback's
+journal, and what happens to a lead's or a reviewer's task. Where they
+differ, the fix round is current.)
+
 Plan item g and package C1 of the capacity plan, with rulings D1.1 (the
 install stops every writer job, then starts them) and D1.2 (the schema
 fence). ADR-043 as amended by §3.5: the live Nucleus changes only through a
@@ -5216,3 +5221,336 @@ its 7 integration binaries; `generations` 39 unit and 52 flow tests;
 The invariant tests in `nucleus-core` (spawn-site list, run-state tables,
 instance markers, start-screen fixtures, old stage names) are in the
 library run.
+
+## Package C1, fix round
+
+The review of fa7fc8e7 (5 high, 3 medium, 7 low; two surviving mutations).
+Every finding was confirmed against the code; none was wrong. Each high and
+medium finding has a test that was run once with its fix removed and seen
+failing (a mutation per fix, listed below).
+
+### H1: an interrupted install starts the jobs again
+
+- (a) While the install prepares (journal `preparing`), SIGINT, SIGTERM and
+  SIGHUP are handled (`install::interrupt`, armed by the command,
+  `Args::handle_signals`): the handler records the signal; the install
+  checks it before the stop, after it, in every round of the wait and before
+  the journal moves to `applying`, and then undoes itself
+  (`fail_preparing`: generation N and its snapshots removed, the install
+  gate opened, the stopped jobs started, the journal removed) and fails with
+  the named error `install::Interrupted`. From `applying` on the signal is not
+  checked: the install completes the binary's move and the start of the jobs.
+- (b) Before any job stops, the install starts its guard: `<the installing
+  binary> generations guard --root --dir --txn --pid --start`, in its own
+  session, output in `<dir>/guard.log` (`deps::Launcher::start_guard`,
+  `guard.rs`). The guard watches the installer by pid and start time. While
+  the journal is this install's and `preparing` and the installer runs, it
+  only reads. When the journal has left `preparing`, is another one's, or is
+  gone, it exits without acting. When the installer has ended while the
+  journal is still `preparing`, it takes `memory/generations.lock` (the lock
+  of every install, rollback and supervisor pass, so it never acts at the
+  same time as a `generations` command), reads the journal again and undoes
+  the install as a recovery does (`install::abort_preparing`). The undo is
+  safe twice: a second run finds no journal, or repeats steps already done.
+- When the guard itself is ended before it acts, the journal stays. The next
+  `generations` command of a build of supervisor protocol 4 completes it
+  (`txn::recover`, at the start of every install, rollback and supervisor
+  pass). When the installed binary is older (the first C1 install, or the
+  live system's first install), the operator runs the candidate's stored
+  copy: `<generations dir>/gen-<N, six digits>/nucleus generations supervise --root
+  <root> --dir <generations dir>` (it recovers the journal first, then
+  exits because no window is open). After a reboot the service manager loads
+  the jobs again by itself, because the install's stop does not disable them:
+  launchd's `bootout` removes a job from the running domain, while `disable`
+  is the state that "persists across boots" (`launchctl(1)`, read on this
+  machine), and launchd loads `~/Library/LaunchAgents` at login (`launchd(8)`
+  lists the folder as the per-user agents; Apple's daemons and services
+  guide states the load at login); `systemctl --user stop` changes no unit's
+  enablement and the user manager starts enabled units at its start
+  (`systemctl(1)`). Marked: from documentation, not verified by a reboot.
+- (c) The wait writes to stderr, at once and every 5 seconds, which
+  processes it waits for (pid and command line), how long is left, and
+  "Ctrl-C stops the install safely: the jobs start again and nothing is
+  installed".
+- Tests: `c1_fix_after_kill_9_of_the_install_its_guard_starts_the_jobs_again`
+  (the acceptance: an install in a child process waits; kill -9; the jobs
+  run again within 30 seconds with no command; the gate is open and the
+  candidate removed; the fake service layer is a set of files shared by the
+  child, its guard and the test), `c1_fix_ctrl_c_during_the_wait_undoes_the_install`.
+  Mutations: no guard start → the first fails; signals never seen → the
+  second fails.
+
+### H2 and M1: the instance's own names, both platforms
+
+- `deps::instance_names(root, os)`: the prefix from
+  `nucleus_core::instance::instance_prefix(root)` (the environment, else
+  `<root>/.env`, an empty value counts as unset), the names from
+  `nucleus_core::instance_names::names_for`, the function every install script
+  reaches through `tools/deploy/instance-names.sh`; a prefix that is not the
+  default and does not match the pattern is refused.
+- launchd (`deps/macos.rs`): labels `<prefix>.<job>` with that prefix;
+  `check_own` refuses a label that is not `<prefix>.<job>` with a template
+  `tools/launchd/<job>.plist.example`, in `stop_writers` and
+  `start_writers`, before any `launchctl` call.
+- systemd (`deps/systemd.rs`): units `<unit prefix>-<job>` (`nucleus`, or
+  the test prefix with `.` as `-`) whose template is
+  `tools/systemd/nucleus-<job>.service.example`; the fixed `nucleus-` prefix
+  is gone; `check_own` refuses any other unit in a stop or a start.
+- `chores/deploy/src/services.rs` `for_this_machine` takes the workspace
+  root and uses the same prefix (it read the environment only). The
+  remaining literal `nucleus-` in `chores/deploy/src/units.rs` is the
+  template's name, which is the same for every instance.
+- Tests: `deps::systemd::tests::a_test_instance_acts_only_on_its_own_units`
+  (live and test units side by side; the test instance lists only its own,
+  a list with a live unit is refused before anything stops),
+  `deps::macos::tests::the_prefix_is_the_instances_and_a_foreign_label_is_refused`
+  (the prefix from `.env`, an empty value, a foreign label). Mutations: the
+  fixed prefix back → the first fails; the environment-only prefix back → the
+  second fails.
+
+### H3: the install gate
+
+The install uses the ADR-043 restore gate, one mechanism: the same file
+`memory/restore-in-progress.json`, the same `restore_gate::check` at the
+start of every command and the same `admit` in every open, with two new
+optional fields: `kind: "install"` and `exempt` (pid and start time of the
+processes it lets through). The install closes it (owner `i-<N>`) after its
+journal names the exempt processes and before the stop, and opens it after
+the binary moved and before the jobs start, or in every undo
+(`fail_preparing`, `abandon`, which recovery and the guard use).
+
+While it is closed, a process of a build that knows the field:
+
+- refuses every command but the exempt ones (`generations`, `rollback`, …)
+  at start with `restore_gate::InstallInProgress` ("an install of a new
+  Nucleus build is in progress …"), `tasks start` and `tasks run` included;
+- refuses its first open of any database of the workspace with the same
+  error, in `crate::db::admit`, which now holds the gate and the schema
+  fence together and which `db::open`, `db::open_read_only` and the
+  redaction call (so no opening path has one without the other);
+- when it was admitted before and is not exempt, stops at its next
+  connection (exit 75), as for a restore;
+- when it is the installer or a task worker the journal names (same pid and
+  start time), is let through.
+
+The process table is read again after the gate is closed, after the wait
+(immediately before the snapshot), and again immediately before the journal
+moves to `applying` (the binary's move); a process of the binary that is
+not exempt makes the install undo (`install::NewProcess`).
+
+Deviation from the ruling: the gate opens immediately before the jobs start,
+not after. A job of the new build started while the gate is closed is
+refused at start, exits non-zero, and the window's service check counts that
+run as a failure. After the move every new process runs the new build, so
+the gate has nothing left to refuse.
+
+What remains: a binary built before ADR-043 knows neither the gate nor the
+fence. A binary built with ADR-043 but before this commit reads the install
+gate as a restore's gate: it refuses commands and opens, and an admitted
+process of it stops at its next connection (an exempt task worker of such a
+build therefore stops too, and the sweep marks its task interrupted); it has
+no schema fence.
+
+Tests: `c1_fix_a_process_that_starts_after_the_wait_undoes_the_install`
+(the gate is closed and exempts the installer during the snapshot; a process
+that appears before the binary moves undoes the install),
+`restore_gate::tests::c1_fix_the_install_gate_lets_only_its_processes_through`
+(refusal at the early check and at the first open, exemption by pid and
+start time, a reused pid is not exempt, a reader without the fields sees a
+gate). Mutations: no read before the move → the first fails; the
+exemption check removed → the second fails.
+
+### H4: the setting in its own table; files a protocol-3 build reads
+
+- The wait's limit moved out of `[generations]` into `[install]
+  wait_timeout` (`config::InstallConfig`, `load_install`). Every build
+  ignores an unknown table, and a build of protocol 3 refuses an unknown
+  key in `[generations]` and in `settings.json`, so `GenerationsConfig` is
+  back to the protocol-3 shape and `settings.json`, the window and the
+  journals carry no new setting.
+- The pinned manifests decide what a protocol-3 build reads: test
+  `protocol::tests::c1_fix_a_window_and_a_rollback_journal_have_the_protocol_3_format`
+  checks that the window, the rollback journal of each phase, the settings,
+  the state, the records, the snapshot set, the reserve and the owner
+  record have exactly the key paths of `3.txt`; only the install journal
+  differs.
+- A rollback writes the window under the protocol its journal has (below),
+  also a closed window of an install without a window.
+- `settings.json` is written when the install has completed (L4).
+- Test: `c1_fix_a_rollback_to_a_protocol_3_build_leaves_files_it_reads`
+  (`[install] wait_timeout` set, this build installed over a protocol-3
+  build, rolled back: `[generations]`, `settings.json`, the window, the state
+  and the records hold only protocol-3 keys, the window carries 3). Mutation:
+  the window left at 4 → fails.
+
+### H5: an interrupted rollback to an older build
+
+`rollback::journal_protocol`: a rollback to a target that answers
+`generations protocol` with 3 writes its journal under 3 (its format is the
+same, see H4), so that target, which `supervisor/nucleus` is during the
+rollback, completes an interrupted one; this build reads such a journal and
+window too (`store::PREVIOUS_PROTOCOL`, `store::read_versioned`; an install
+journal of protocol 3 is still left to the binary that wrote it). A target
+that answers no protocol (from before ADR-043, reads no journal) gets a
+protocol-4 journal, and `supervisor/nucleus` is the binary of the generation
+rolled back from, which wrote it, until the journal is removed
+(`rollback::completing_generation`).
+
+Tests: `c1_fix_a_crash_of_a_rollback_to_a_protocol_3_build_is_completed`
+(a crash while preparing, at the binary's move, and a failed start: the
+journal on disk has protocol 3 and only protocol-3 keys, and the next
+recovery completes it; the target is `supervisor/nucleus`),
+`c1_fix_a_rollback_to_a_build_without_a_supervisor_is_completed_by_this_build`.
+Mutation: the journal under protocol 4 → the first fails.
+
+### M2: a task stopped by an install, every role
+
+A worker whose `finish` the fence refuses, or whose start the install gate
+refuses, writes `memory/tasks-stopped-by-install/<task id>` (it cannot write
+tasks.db then). The sweep marks such a task `interrupted` with
+`tasks::INTERRUPTED_BY_INSTALL` and removes the file. The pipeline reads it
+as `TaskState::StoppedByInstall`: a lead's turn starts again (the run does
+not fail; the messages are unread again), a reviewer's review runs again (no
+refusal counted), a builder's item goes back to `ready` without an attempt.
+
+Functions changed, for joining with C2 (7a722aa8 changes other lines of the
+same files):
+
+- `core/src/tasks.rs`: `run_worker` is a wrapper that records the stop and
+  calls `run_worker_steps` (the former body, unchanged); `sweep` (the reason
+  and the file's removal); new: `INTERRUPTED_BY_INSTALL`,
+  `STOPPED_BY_INSTALL_DIR`, `stopped_by_install`, `note_stopped_by_install`,
+  `ended_by_install`, `was_stopped_by_install`, `plain_task_id`; one test.
+- `core/src/work/pipeline.rs`: `TaskState` (variant `StoppedByInstall`),
+  `task_state`.
+- `core/src/work/pipeline/run_states.rs`: `step_planning` (one match arm).
+- `core/src/work/pipeline/run.rs`: `step_reviewing` (one match arm),
+  `follow_builder` (one match arm).
+- `nucleus/src/main.rs`: the early gate check records a refused `tasks run`.
+- The stores (`items.rs`, `runs.rs`) are unchanged in this round.
+
+Tests: `work::pipeline::tests::run::c1_fix_a_task_stopped_by_an_install_starts_its_step_again`,
+`tasks::tests::c1_fix_a_task_stopped_by_an_install_is_marked_as_such`.
+Mutation: the pipeline arm disabled → the first fails.
+
+### M3: every open through the admission
+
+`credential_scan::redact::open_for_redaction` calls `crate::db::admit` (the
+gates and the fence) and `migrate::fence_conn` on its own connection before
+the first write. The workspace already had a test that scans every Rust file
+(test modules left out) for a connection opened outside `crate::db` and
+fails on any file not on its list with its reason:
+`chores/deploy/tests/move_it.rs` `r3_a_retired_node_refuses_every_moved_database`
+(ADR-047). It now requires `db::admit` in the redaction and lists the two
+opens C1 added: the fence's own read in `core/src/migrate.rs` (immutable,
+writes nothing) and the installer's read-only read of tasks.db in
+`chores/generations/src/install.rs` (the first commit failed this test; it
+had not been run then). A second scan was not added. Test of the fix:
+`schemas::tests::c1_a_store_refuses_a_database_a_newer_build_migrated` now
+also opens through `open_for_redaction`. Mutation: the redaction's own
+connection without the admission → fails.
+
+The WhatsApp bot's TypeScript opens (`messaging/whatsapp/src`): `db.ts`
+(whatsapp.db), `docstore.ts` and `docstore_vault.ts` (documents.db),
+`jobs.ts` (jobs.db), `sent_store.ts`, `turn_store.ts` and `work.ts` (tables
+of whatsapp.db), `reset-chat-state.ts`: every one through `openGatedDb`
+(`restore_gate.ts`), which reads the same gate file after the open and exits
+75 while it is closed, so the install gate stops them; `caller_guard.ts`
+opens whatsapp.db read-only. None of these databases is in the schema
+registry (the bot is outside the generations, ADR-043 §1), so no fence is
+needed at its start; the bot is a writer job the install stops.
+
+### The low findings
+
+- L1: `fence_tx` counts `schema_migration_attempts` too (assertion added to
+  `migrate::tests::c1_migrate_and_a_transaction_refuse_an_unknown_version`;
+  mutation fails it).
+- L2: an exempt worker's heartbeat (every second) and its other writes
+  outside `claim` and `finish` are not fenced; they write the migrated
+  tasks.db until the session ends. A migration that changes those columns
+  makes the worker fail, which the sweep handles.
+- L3: an unreadable record of the previous generation before the move is a
+  `NotMoved` error: the install is undone and says the binary did not move.
+- L4: `settings.json` is written once the install completed.
+- L5: every install now stops interval runs in progress (bootout, `systemctl
+  stop`: SIGTERM). A work tick cut there is continued by `push_intent`. A
+  reminder fire cut after its `attempt_started_at` was committed is held, not
+  repeated: the next tick marks that channel `failed` with an audit row
+  (`chores/reminders`, ADR-043 r2 H6), and firing it again is the operator's
+  action; one cut before that mark is fired at the next tick.
+- L6: on Linux, processes of the same user whose executable link cannot be
+  read are named in the wait's message (`Processes::unreadable`), not waited
+  for. On macOS a process of a file an earlier install replaced may not
+  report its path and is not seen (unchanged).
+- L7: `c1_fix_the_installer_does_not_wait_for_itself` (a process with the
+  installer's pid does not keep the install waiting) and
+  `c1_fix_a_recovery_that_cannot_start_the_jobs_says_so`.
+
+### Protocol 4
+
+`tests/protocol/4.txt` was written again: the setting is gone from every
+file, the install journal has `phase`, `stopped` and `exempt`. `3.txt` is
+unchanged (its pinned hash test passes). Protocol 4 has not been installed
+anywhere, so its manifest was rewritten instead of raising the number again.
+
+### Changes for a live instance (replaces the list of the first commit)
+
+- An install stops every Nucleus job of this instance (named from the
+  instance's own prefix) but the supervisor's, for its duration, and starts
+  them after the binary moved; it waits up to `[install] wait_timeout`
+  (default `5m`) for the other processes of the binary, and says every 5
+  seconds what it waits for. A wait that times out changes nothing.
+- During the install the gate refuses every other `nucleus` command and
+  every database open of a build that knows it, and the WhatsApp scripts;
+  sessions see the error "an install of a new Nucleus build is in progress"
+  for seconds to a few minutes.
+- Ctrl-C, a closed terminal or kill during the preparation start the jobs
+  again (the installer itself, or its guard within a second).
+- A Nucleus process refuses a database with a migration it does not know.
+- A task an install stops starts its step again.
+- Settings: `[install] wait_timeout` (optional). Not in `[generations]`: a
+  rollback to an older build keeps a `nucleus.toml` it accepts.
+- Supervisor protocol 4: the first install of this build over a protocol-3
+  generation runs without a window (`NUCLEUS_INSTALL_WITHOUT_WINDOW=1
+  tools/build.sh`), so for that one install there is no check window and no
+  automatic rollback; the operator rolls back with `nucleus rollback`. A
+  rollback to such a generation writes its journal and the window under
+  protocol 3, so that generation reads them. The live system has no
+  generation installed today (`docs/ADR-043-implementation-notes.md`, line
+  3); its first install is without a window in any case.
+- When that first install is interrupted and its guard was ended too, the
+  operator runs `<generations dir>/gen-<N, six digits>/nucleus generations supervise
+  --root <root> --dir <generations dir>`.
+- No migration.
+
+### What remains for binaries built before this commit
+
+- Built before ADR-043: no gate, no fence, no guard. Such a process that
+  runs during an install can write a database the new build migrates.
+- Built with ADR-043, before this commit: it reads the install gate as a
+  restore's gate (refuses, and stops at its next connection), but has no
+  schema fence, so one started after the install ended can write a database
+  the new build migrated. Its task workers are not exempt from the gate: they
+  stop when it closes.
+
+### Runs
+
+All in this checkout's own target folder (`~/nucleus-wt-target-c1`), each
+with a time limit:
+
+- `generations`: 42 unit and 60 flow tests pass (4 helpers ignored: the
+  child install and guard of the H1 tests, and two that existed before).
+- `nucleus-core`: the complete library, 1 471 of 1 472; the one failure is
+  `claude_session::tests::the_auto_mode_notice_is_waited_out_without_a_key`
+  (a tmux start over its time limit while other tests ran), which passes
+  alone (`claude_session::` 58 of 58). The 7 integration binaries pass. The
+  invariant tests are in the library run.
+- `nucleus`: 4 unit tests and every integration binary pass
+  (`generations_it` 4).
+- `deploy`: 11 unit tests pass; `move_it` passes 41 of 41 in some runs and
+  fails one or two tests at line 113 or 124 in others ("a process opened
+  the state while it was copied", the test process itself). The same happens
+  at 55059e9f (four runs in a separate checkout and target folder: two
+  failed the same way), so it is not from this package.
+- The mutations named above, each run once with its fix removed: every one
+  fails its test.

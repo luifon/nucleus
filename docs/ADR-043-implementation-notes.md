@@ -94,12 +94,18 @@ Since ADR-049 package C1 (supervisor protocol 4), between steps 7 and 8 the
 install writes the journal in phase `preparing` with the list of loaded
 writer jobs, stops them, and waits until no process of
 `target/release/nucleus` runs except itself and the detached task workers
-(`[generations] install_wait_timeout`, default 5 minutes; when it passes,
+(`[install] wait_timeout`, default 5 minutes; when it passes,
 the jobs start again and nothing is installed). After the rename the
 journal moves to `restarting`, the listed jobs are started, and the journal
 is removed once all are loaded; step 11 restarts no job. A database that a
 newer build migrated is refused by every process built with the schema
-fence (`migrate::SchemaAhead`). Details, the recovery of each phase and the
+fence (`migrate::SchemaAhead`). Since the C1 fix round the install also
+closes the restore gate as an install gate (kind `install`, with the
+processes it lets through) from before the stop until after the binary
+moved, starts a guard that undoes an install whose installer ended while
+preparing, and handles SIGINT, SIGTERM and SIGHUP while it prepares. A
+rollback to a build of supervisor protocol 3 writes its journal and the
+window under protocol 3 (same format). Details, the recovery of each phase and the
 changes for a live instance: `ADR-049-implementation-notes.md`, "Package
 C1: the install stops and waits".
 

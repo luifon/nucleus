@@ -75,6 +75,12 @@ pub struct Args {
     /// `NUCLEUS_INSTALL_WITHOUT_WINDOW=1`). Without it such an install is
     /// refused (review r3 H1).
     pub without_window: bool,
+    /// The longest wait for the other processes of the installed binary;
+    /// `None`: `[install] wait_timeout` of the workspace's `nucleus.toml`.
+    pub wait: Option<Duration>,
+    /// Handle SIGINT, SIGTERM and SIGHUP while the install prepares (the
+    /// command does; tests in one process do not).
+    pub handle_signals: bool,
 }
 
 /// The rollback target cannot supervise this build's window; nothing was
@@ -134,6 +140,10 @@ pub struct InstallTxn {
     /// before the first is stopped and started again before the journal is
     /// removed.
     pub stopped: Vec<String>,
+    /// The processes the install gate lets through (fix round H3): the
+    /// installer and the task workers that ran when it started, by pid and
+    /// start time.
+    pub exempt: Vec<nucleus_core::restore_gate::GateProc>,
 }
 
 /// The phase of an install journal (supervisor protocol 4).
@@ -195,7 +205,6 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         other => eprintln!("completed an interrupted transaction first: {other:?}"),
     }
     claim_directory(l)?;
-    store::write_json(&l.settings_path(), cfg)?;
     let mut state = store::load_state(l)?;
     let window = store::load_window(l)?;
 
@@ -344,10 +353,10 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
 
     // ADR-049 C1: every writer job stops, and every other process of the
-    // installed binary ends (task workers excepted), before the snapshots,
-    // the binary and the migrations. The list goes into the journal before
-    // the first job is stopped, so a crash at any later point starts them
-    // again.
+    // installed binary ends (the recorded task workers excepted), before the
+    // snapshots, the binary and the migrations. The list goes into the
+    // journal before the first job is stopped, so a crash at any later
+    // point starts them again.
     let stopped = match deps.services.writers(&l.installed_bin()) {
         Ok(v) => v,
         Err(e) => {
@@ -357,8 +366,10 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     };
     // The supervisor that would complete this journal after a crash runs
     // `supervisor/nucleus`: the rollback target's binary, when it speaks
-    // this build's supervisor protocol. An older target cannot read the
-    // journal; then the next install or rollback completes it.
+    // this build's supervisor protocol. When it does not (the first install
+    // of this build, or of any build), the install's guard undoes an
+    // interrupted preparation (fix round H1), and otherwise the next
+    // `generations` command of this build completes the journal.
     if let Some(t) = target {
         if speaks_protocol(l, t) {
             if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
@@ -367,6 +378,28 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
             }
         }
     }
+    let wait_limit = match args.wait.map(Ok).unwrap_or_else(|| nucleus_core::config::load_install(&l.root).and_then(|c| c.wait())) {
+        Ok(w) => w,
+        Err(e) => {
+            undo(l);
+            return Err(e.context("the installed binary is unchanged"));
+        }
+    };
+    // The processes the install lets through, by pid and start time (fix
+    // round H3): the installer, and the task workers that run now (tasks.db
+    // records their pid, and their command is that task's worker command).
+    let installer = nucleus_core::restore_gate::GateProc::this();
+    let workers = match task_workers_now(l, deps) {
+        Ok(w) => w,
+        Err(e) => {
+            undo(l);
+            return Err(e.context("reading the task workers; the installed binary is unchanged"));
+        }
+    };
+    let task_workers: Vec<String> = workers.iter().map(|(id, p)| format!("task {id}: {p}")).collect();
+    let mut exempt = vec![installer.clone()];
+    exempt.extend(workers.iter().map(|(_, p)| p.gate_proc()));
+    let txn_id = format!("i-{n}");
     let mut it = InstallTxn {
         generation: n,
         previous,
@@ -375,21 +408,43 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         supersedes: open.map(|w| w.id.clone()),
         phase: InstallPhase::Preparing,
         stopped: stopped.clone(),
+        exempt: exempt.clone(),
     };
-    let mut t = txn::new(l, format!("i-{n}"), cfg.clone(), Op::Install(Box::new(it.clone())));
+    let mut t = txn::new(l, txn_id.clone(), cfg.clone(), Op::Install(Box::new(it.clone())));
     if let Err(e) = txn::save(l, &t) {
         undo(l);
         let _ = txn::finish(l);
         return Err(e.context("writing the install journal; the installed binary is unchanged"));
     }
-    let fail = |e: anyhow::Error, it: &InstallTxn| fail_preparing(l, deps, it, &undo, e);
+    let fail = |e: anyhow::Error, it: &InstallTxn| fail_preparing(l, deps, &txn_id, it, &undo, e);
+    // Fix round H1: a signal (Ctrl-C, a closed terminal, a stop) while the
+    // install prepares undoes it; an install ended without that chance is
+    // undone by its guard, a detached process started before any job stops.
+    if args.handle_signals {
+        interrupt::arm();
+    }
+    if let Err(e) = deps.launcher.start_guard(l, &txn_id, &installer) {
+        return Err(fail(e.context("starting the install guard"), &it));
+    }
+    // Fix round H3: the gate refuses every other process of a build that
+    // knows it (no database opens, no command starts) until the jobs are
+    // started again; the processes above are let through.
+    let gate = nucleus_core::restore_gate::Gate::install(&txn_id, &format!("install of generation {n}"), exempt.clone());
+    if let Err(e) = nucleus_core::restore_gate::close(&l.root, &gate) {
+        return Err(fail(e.context("closing the install gate"), &it));
+    }
+    if let Err(e) = interrupt::check() {
+        return Err(fail(e, &it));
+    }
     if let Err(e) = deps.services.stop_writers(&stopped) {
         return Err(fail(e.context("stopping the writer jobs"), &it));
     }
-    let task_workers = match cfg.install_wait().and_then(|limit| wait_for_binary(l, deps, limit)) {
-        Ok(w) => w,
-        Err(e) => return Err(fail(e, &it)),
-    };
+    if let Err(e) = interrupt::check().and_then(|()| wait_for_binary(l, deps, wait_limit, &exempt)) {
+        return Err(fail(e, &it));
+    }
+    if let Err(e) = no_new_process(l, deps, &exempt, "before the snapshot") {
+        return Err(fail(e, &it));
+    }
 
     // Snapshots, stored with the generation installed before.
     let mut snapshot_dbs = Vec::new();
@@ -464,6 +519,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         no_window = Some("this is the first generation; there is nothing to roll back to".to_string());
     }
 
+    // Fix round H3: the process table again, immediately before the
+    // journal moves to applying and the binary moves.
+    if let Err(e) = interrupt::check().and_then(|()| no_new_process(l, deps, &exempt, "before the binary moves")) {
+        return Err(fail(e, &it));
+    }
+
     // The journal moves to its applying phase, then the steps.
     it.window = window_rec;
     it.phase = InstallPhase::Applying;
@@ -475,7 +536,7 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         Ok(r) => r,
         Err(e) => {
             if e.downcast_ref::<NotMoved>().is_some() {
-                let undone = abandon(l, deps, &it);
+                let undone = abandon(l, deps, &t.id, &it);
                 return Err(match undone {
                     Ok(()) => e.context("the installed binary is unchanged and the stopped jobs run again"),
                     Err(u) => e.context(format!("the installed binary is unchanged; starting the stopped jobs again failed ({u:#}), and the next recovery starts them")),
@@ -507,6 +568,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         None => store::drop_reserve(l),
     };
     let reserve_result = reserved.map_err(|e| format!("{e:#}"));
+    // The validated settings, for a command that cannot read nucleus.toml;
+    // written once the install is complete (fix round L4), in the shape
+    // every supervisor protocol since 3 reads.
+    if let Err(e) = store::write_json(&l.settings_path(), cfg) {
+        eprintln!("writing {} failed: {e:#}", l.settings_path().display());
+    }
     if let (Err(e), Some(w)) = (&reserve_result, &new_window) {
         deps.alerter.alert(
             &format!("{}:reserve", w.id),
@@ -570,6 +637,10 @@ pub fn resume(l: &Layout, deps: &Deps, t: &Txn, it: &InstallTxn) -> Result<Resum
         }
         InstallPhase::Restarting => {}
     }
+    // The new binary is in place: the install gate opens before the jobs
+    // start, so a job of the new build is not refused by it (a refused
+    // start would count as a failed run in the window's service check).
+    nucleus_core::restore_gate::open_if_own(&l.root, &t.id).context("opening the install gate")?;
     let started = deps.services.start_writers(&it.stopped).map_err(|e| format!("{e:#}"));
     if started.is_ok() {
         txn::finish(l)?;
@@ -584,8 +655,10 @@ fn apply(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<Vec<u64>> {
     let want = store::load_record(l, n).map_err(|e| anyhow::Error::new(NotMoved(format!("{e:#}"))))?.sha256;
     let installed = store::sha256_file(&l.installed_bin()).ok();
     if installed.as_deref() != Some(want.as_str()) {
+        // Fix round L3: nothing has moved yet, so an unreadable record of
+        // the previous generation leaves the install to be undone.
         let previous_sha = match it.previous {
-            Some(p) => Some(store::load_record(l, p)?.sha256),
+            Some(p) => Some(store::load_record(l, p).map_err(|e| anyhow::Error::new(NotMoved(format!("reading generation {p}'s record: {e:#}"))))?.sha256),
             None => None,
         };
         if installed.is_some() && installed != previous_sha {
@@ -627,8 +700,13 @@ fn apply(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<Vec<u64>> {
 /// remove what it created, start the stopped jobs, remove the journal. When
 /// a job cannot be started the journal stays, and the next recovery starts
 /// it ([`abort_preparing`]).
-fn fail_preparing(l: &Layout, deps: &Deps, it: &InstallTxn, undo: &dyn Fn(&Layout), e: anyhow::Error) -> anyhow::Error {
+fn fail_preparing(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn, undo: &dyn Fn(&Layout), e: anyhow::Error) -> anyhow::Error {
     undo(l);
+    if let Err(g) = nucleus_core::restore_gate::open_if_own(&l.root, txn) {
+        return e.context(format!(
+            "the installed binary is unchanged; opening the install gate failed ({g:#}): the journal keeps the stopped jobs, and the next recovery opens it and starts them"
+        ));
+    }
     match deps.services.start_writers(&it.stopped) {
         Ok(_) => match txn::finish(l) {
             Ok(()) => e.context("the installed binary is unchanged; the stopped jobs run again"),
@@ -643,8 +721,8 @@ fn fail_preparing(l: &Layout, deps: &Deps, it: &InstallTxn, undo: &dyn Fn(&Layou
 /// Recovery of an install interrupted while it prepared (ADR-049 C1): the
 /// binary never moved, so the install is undone and the jobs it stopped are
 /// started again. The journal stays when a job cannot be started.
-pub fn abort_preparing(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<()> {
-    abandon(l, deps, it)
+pub fn abort_preparing(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn) -> Result<()> {
+    abandon(l, deps, txn, it)
 }
 
 /// The rollback target answers `generations protocol` with this build's
@@ -668,42 +746,151 @@ impl std::error::Error for StillRunning {}
 /// How often the wait reads the process table.
 const WAIT_STEP: Duration = Duration::from_millis(250);
 
-/// Wait until no process of the installed binary runs except this one and
-/// the detached task workers, at most `limit`. Returns the task workers
-/// that were running (they keep running; the schema fence stops their
-/// state changes in a database the new build migrates).
-///
-/// A process is a task worker when its pid is the `runner_pid` that
-/// tasks.db records for a queued or running task, and its command line is
-/// that task's worker command (`tasks run <task id>`), the rule of
-/// `nucleus_core::tasks::worker_alive`. A pid alone, or a command line
-/// alone, does not make a process a task worker.
-pub fn wait_for_binary(l: &Layout, deps: &Deps, limit: Duration) -> Result<Vec<String>> {
+/// How often the wait says what it waits for (fix round H1).
+const WAIT_REPORT: Duration = Duration::from_secs(5);
+
+/// The processes of the installed binary that the install does not let
+/// through: every process at that path but the ones in `exempt` (same pid
+/// and start time) and this one.
+fn others(l: &Layout, deps: &Deps, exempt: &[nucleus_core::restore_gate::GateProc]) -> Result<Vec<crate::deps::Proc>> {
     let own = std::process::id() as i64;
+    let procs = deps.processes.of_binary(&l.installed_bin()).context("reading the process table")?;
+    Ok(procs.into_iter().filter(|p| p.pid != own && !exempt.contains(&p.gate_proc())).collect())
+}
+
+/// Wait until no process of the installed binary runs but this one and the
+/// processes in `exempt` (the task workers the journal names, by pid and
+/// start time), at most `limit`. Every [`WAIT_REPORT`] it writes to stderr
+/// which processes it waits for and how to stop the install safely.
+pub fn wait_for_binary(l: &Layout, deps: &Deps, limit: Duration, exempt: &[nucleus_core::restore_gate::GateProc]) -> Result<()> {
+    use std::io::Write;
     let started = std::time::Instant::now();
+    let mut reported: Option<std::time::Instant> = None;
     loop {
-        let procs = deps.processes.of_binary(&l.installed_bin()).context("reading the process table")?;
-        let workers = recorded_workers(&l.root)?;
-        let mut task = Vec::new();
-        let mut others = Vec::new();
-        for p in procs.into_iter().filter(|p| p.pid != own) {
-            match workers.iter().find(|(id, pid)| is_task_worker(&p, id, *pid)) {
-                Some((id, _)) => task.push(format!("task {id}: {p}")),
-                None => others.push(p),
-            }
-        }
+        let others = others(l, deps, exempt)?;
         if others.is_empty() {
-            return Ok(task);
+            return Ok(());
         }
+        let list = others.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("; ");
         if started.elapsed() >= limit {
             return Err(anyhow::Error::new(StillRunning(format!(
-                "after {}s ([generations] install_wait_timeout) these processes of {} were still running: {}. The install ends no process; let them finish (or stop them yourself) and install again",
+                "after {}s ([install] wait_timeout) these processes of {} were still running: {list}. The install ends no process; let them finish (or stop them yourself) and install again",
                 limit.as_secs(),
                 l.installed_bin().display(),
-                others.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("; ")
             ))));
         }
+        if reported.is_none_or(|r| r.elapsed() >= WAIT_REPORT) {
+            let unreadable = deps.processes.unreadable();
+            let extra = if unreadable.is_empty() {
+                String::new()
+            } else {
+                format!(" (processes of this user whose program could not be read, not waited for: {unreadable:?})")
+            };
+            // A closed terminal makes this write fail; the install goes on.
+            let _ = writeln!(
+                std::io::stderr(),
+                "install: the writer jobs are stopped; waiting up to {}s more for {} process(es) of {} to end: {list}{extra}. Ctrl-C stops the install safely: the jobs start again and nothing is installed.",
+                limit.saturating_sub(started.elapsed()).as_secs(),
+                others.len(),
+                l.installed_bin().display(),
+            );
+            reported = Some(std::time::Instant::now());
+        }
+        interrupt::check()?;
         std::thread::sleep(WAIT_STEP);
+    }
+}
+
+/// A process of the installed binary appeared after the wait (fix round
+/// H3): a process that started before the gate closed, or a binary that
+/// does not know the gate. The install is undone.
+#[derive(Debug)]
+pub struct NewProcess(pub String);
+impl std::fmt::Display for NewProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NewProcess {}
+
+/// The process table read again `when` (before the snapshot, before the
+/// binary moves): any process of the installed binary that is not let
+/// through undoes the install.
+fn no_new_process(l: &Layout, deps: &Deps, exempt: &[nucleus_core::restore_gate::GateProc], when: &str) -> Result<()> {
+    let others = others(l, deps, exempt)?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::Error::new(NewProcess(format!(
+        "{} process(es) of {} started after the wait ({when}): {}",
+        others.len(),
+        l.installed_bin().display(),
+        others.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("; ")
+    ))))
+}
+
+/// The task workers that run now: processes of the installed binary whose
+/// pid is the `runner_pid` tasks.db records for a queued or running task
+/// and whose command line is that task's worker command.
+fn task_workers_now(l: &Layout, deps: &Deps) -> Result<Vec<(String, crate::deps::Proc)>> {
+    let procs = deps.processes.of_binary(&l.installed_bin()).context("reading the process table")?;
+    let workers = recorded_workers(&l.root)?;
+    Ok(procs
+        .into_iter()
+        .filter_map(|p| workers.iter().find(|(id, pid)| is_task_worker(&p, id, *pid)).map(|(id, _)| (id.clone(), p)))
+        .collect())
+}
+
+/// The install was interrupted by a signal while it prepared (fix round
+/// H1): it was undone.
+#[derive(Debug)]
+pub struct Interrupted(pub i32);
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.0 {
+            libc::SIGINT => "SIGINT (Ctrl-C)",
+            libc::SIGTERM => "SIGTERM",
+            libc::SIGHUP => "SIGHUP (the terminal closed)",
+            _ => "a signal",
+        };
+        write!(f, "the install was interrupted by {name} while it prepared")
+    }
+}
+impl std::error::Error for Interrupted {}
+
+/// The signals that interrupt an install while it prepares (fix round H1).
+/// The handler only records the signal; the install checks it between its
+/// steps and in the wait, and undoes itself. Once the journal is applying
+/// the signal is not checked any more: the install completes.
+pub mod interrupt {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn record(sig: libc::c_int) {
+        SIGNAL.store(sig, Ordering::SeqCst);
+    }
+
+    /// Handle SIGINT, SIGTERM and SIGHUP in this process from now on.
+    pub fn arm() {
+        SIGNAL.store(0, Ordering::SeqCst);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores an integer.
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = record as extern "C" fn(libc::c_int) as usize;
+                libc::sigemptyset(&mut act.sa_mask);
+                libc::sigaction(sig, &act, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// An error when a signal arrived.
+    pub fn check() -> anyhow::Result<()> {
+        match SIGNAL.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            s => Err(anyhow::Error::new(super::Interrupted(s))),
+        }
     }
 }
 
@@ -737,11 +924,12 @@ fn recorded_workers(root: &Path) -> Result<Vec<(String, i64)>> {
 /// generation and its snapshots, start the writer jobs it stopped, and
 /// remove the journal. The window file is unchanged. When a job cannot be
 /// started the journal stays, and every recovery tries again.
-pub fn abandon(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<()> {
+pub fn abandon(l: &Layout, deps: &Deps, txn: &str, it: &InstallTxn) -> Result<()> {
     if let Some(p) = it.previous {
         let _ = std::fs::remove_dir_all(l.snapshot_dir(p, it.generation));
     }
     let _ = std::fs::remove_dir_all(l.gen_dir(it.generation));
+    nucleus_core::restore_gate::open_if_own(&l.root, txn).context("opening the install gate")?;
     deps.services.start_writers(&it.stopped).context("starting the jobs the install stopped")?;
     txn::finish(l)
 }

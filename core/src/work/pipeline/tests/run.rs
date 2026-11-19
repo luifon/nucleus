@@ -2285,3 +2285,55 @@ async fn code_does_not_approve_a_plan_whose_level_may_run_on_a_provider_that_is_
     let r = run1(&f).await;
     assert_eq!((r.run_state(), r.approved_version), (Some(RS::Planning), None), "the plan waits for the operator");
 }
+
+/// ADR-049 C1 fix round M2: a task whose worker an install stopped (the
+/// sweep marks it `interrupted` with `tasks::INTERRUPTED_BY_INSTALL`)
+/// starts its step again for every role: a lead's turn starts again and the
+/// run does not fail, a builder's item is retried without an attempt, a
+/// reviewer's review runs again without a refusal.
+#[tokio::test]
+async fn c1_fix_a_task_stopped_by_an_install_starts_its_step_again() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let stopped = |f: &Fixture, id: String| {
+            let db = f.ctx.tasks_db.clone();
+            async move {
+                tasks::finish_for_tests(&db, &id, TaskStatus::Interrupted, None, Some(tasks::INTERRUPTED_BY_INSTALL)).await.unwrap();
+            }
+        };
+        // The lead's turn.
+        let f = fixture().await;
+        start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+        tick(&f).await;
+        let first = run1(&f).await.current_task_id.expect("a lead turn");
+        stopped(&f, first.clone()).await;
+        tick(&f).await;
+        tick(&f).await;
+        let r = run1(&f).await;
+        assert_eq!(r.run_state(), Some(RS::Planning), "the run did not fail: {:?}", r.error);
+        assert!(r.current_task_id.as_deref().is_some_and(|t| t != first), "a new lead turn started");
+
+        // A builder.
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        tick(&f).await;
+        let id = items(&f).await[0].current_task_id.clone().expect("a builder");
+        stopped(&f, id).await;
+        tick(&f).await;
+        let a = &items(&f).await[0];
+        assert_eq!((a.state.as_str(), a.attempts), ("building", 0), "retried without an attempt");
+        assert_eq!(builder_tasks(&f).await.len(), 2);
+
+        // A reviewer.
+        let f = fixture().await;
+        in_review(&f).await;
+        let id = run1(&f).await.current_task_id.expect("a reviewer");
+        stopped(&f, id).await;
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+        assert_eq!(facts(&f).await.review_refusals, 0, "no refusal counted");
+        assert_eq!(review_tasks(&f).await.len(), 2, "the review runs again");
+    })
+    .await
+    .expect("time limit");
+}

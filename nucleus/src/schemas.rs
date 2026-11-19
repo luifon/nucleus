@@ -22,6 +22,7 @@ pub const ALL: &[&Schema] = &[
     &nucleus_core::broker::alert::SCHEMA,
     &nucleus_core::chore_state::SCHEMA,
     &nucleus_core::chore_state::MACHINE_SCHEMA,
+    &nucleus_core::intake::store::SCHEMA,
     &nucleus_core::session_index::SCHEMA,
     &nucleus_core::skill_learner::SCHEMA,
     &nucleus_core::tasks::SCHEMA,
@@ -100,6 +101,7 @@ mod tests {
             (nucleus_core::usage::schema::SCHEMA.db, nucleus_core::usage::open(root).await.unwrap()),
             (nucleus_core::vault::check::SCHEMA.db, nucleus_core::vault::check::open(root).await.unwrap()),
             (nucleus_core::work::store::SCHEMA.db, nucleus_core::work::store::open(root).await.unwrap()),
+            (nucleus_core::intake::store::SCHEMA.db, nucleus_core::intake::store::open(root).await.unwrap()),
             (nucleus_core::vault::sync::conflict::SCHEMA.db, nucleus_core::vault::sync::conflict::open(root).await.unwrap()),
             (reminders::store::SCHEMA.db, reminders::store::open(&root.join(reminders::store::SCHEMA.db)).await.unwrap()),
             (reminders::commands::SCHEMA.db, reminders::commands::open(root).await.unwrap().pool),
@@ -139,6 +141,10 @@ mod tests {
                 let ahead = e.downcast_ref::<nucleus_core::migrate::SchemaAhead>().unwrap_or_else(|| panic!("not the named error: {e:#}"));
                 assert_eq!((ahead.db.as_str(), ahead.unknown.clone()), (nucleus_core::tasks::TASKS_DB_PATH, vec![newer]));
             }
+            // Fix round M3: the redaction's own connection is refused the
+            // same way (before it is opened).
+            let e = nucleus_core::credential_scan::redact::open_for_redaction(&path).await.unwrap_err();
+            assert!(e.downcast_ref::<nucleus_core::migrate::SchemaAhead>().is_some(), "{e:#}");
             assert_eq!(std::fs::read(&path).unwrap(), before, "tasks.db is unchanged");
             assert!(!side("-wal") && !side("-shm"), "no log file was created");
         })

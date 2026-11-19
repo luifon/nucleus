@@ -250,18 +250,27 @@ fn redact_text_store(root: &Path, r: &Redactor<'_>, out: &mut Applied) -> Result
     Ok(())
 }
 
+/// The connection a redaction writes through. Every write to a database
+/// under memory/ is admitted as every other open is (`crate::db::admit`:
+/// the restore and install gates, ADR-047's retired-machine rule, then the
+/// schema fence; ADR-049 C1 fix round M3), and the fence is checked again
+/// on this connection before the first write.
+pub async fn open_for_redaction(path: &Path) -> Result<sqlx::SqliteConnection> {
+    use sqlx::Connection;
+    crate::db::admit(path).await?;
+    let opts = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&format!("sqlite://{}", path.display()))?
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.with_context(|| format!("opening {}", path.display()))?;
+    crate::migrate::fence_conn(&mut conn, path).await?;
+    Ok(conn)
+}
+
 async fn redact_db(path: &Path, index: bool, r: &Redactor<'_>, out: &mut Applied) -> Result<()> {
     use sqlx::Connection;
     if !path.exists() {
         return Ok(());
     }
-    // Every write to a database under memory/ is admitted through the gate
-    // (ADR-043), and refused on a retired machine unless it stays there
-    // (ADR-047 review M-D).
-    crate::restore_gate::admit_db(path)?;
-    let opts = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&format!("sqlite://{}", path.display()))?
-        .busy_timeout(std::time::Duration::from_secs(5));
-    let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.with_context(|| format!("opening {}", path.display()))?;
+    let mut conn = open_for_redaction(path).await?;
     sqlx::query("PRAGMA secure_delete = ON").execute(&mut conn).await?;
     let tables: Vec<(String, String)> =
         sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")

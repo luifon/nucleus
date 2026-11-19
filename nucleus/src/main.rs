@@ -108,7 +108,20 @@ async fn main() -> Result<()> {
     // `deploy move` sets and lifts the ADR-047 move fence and is the only
     // `deploy` subcommand exempt from the gate (review M4).
     let gate_name = if name == "deploy" && deploy_subcommand(&argv[1..]).is_some_and(|a| a == "move") { "deploy move".to_string() } else { name.clone() };
-    nucleus_core::restore_gate::check(&gate_name, &nucleus_core::restore_gate::roots_of_this_process())?;
+    let roots = nucleus_core::restore_gate::roots_of_this_process();
+    if let Err(e) = nucleus_core::restore_gate::check(&gate_name, &roots) {
+        // ADR-049 C1 fix round M2: a task worker refused by the install
+        // gate records it, so the sweep marks its task as stopped by an
+        // install and the run starts its step again.
+        if name == "tasks" && argv.get(1).is_some_and(|a| a == "run") && nucleus_core::tasks::stopped_by_install(&e) {
+            if let Some(id) = argv.get(2).map(|a| a.to_string_lossy().into_owned()) {
+                for root in &roots {
+                    nucleus_core::tasks::note_stopped_by_install(root, &id);
+                }
+            }
+        }
+        return Err(e);
+    }
     // ADR-049 §6 step 2: every command but a few read-only ones resolves its
     // workspace root here; a mix of a test and a live root is refused, and in
     // a test instance the command runs only when `nucleus instance check`

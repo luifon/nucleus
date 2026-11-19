@@ -1130,7 +1130,7 @@ pub fn export(root: &Path, bundle: &Path, opts: &ExportOptions) -> Result<Export
     let (seq, parent_move) = next_seq(&root)?;
     let id = new_id()?;
     let txn = format!("{GATE_OUT}{id}");
-    let gate = Gate {
+    let gate = Gate { kind: None, exempt: Vec::new(),
         txn: txn.clone(),
         since: now(),
         reason: format!("the control plane is moving out of this machine (ADR-047 move {id})"),
@@ -1703,7 +1703,7 @@ pub fn import(root: &Path, bundle: &Path, opts: &ImportOptions) -> Result<Import
         h("before_lock", &root)?;
     }
     let txn = format!("{GATE_IN}{id}");
-    let gate = Gate {
+    let gate = Gate { kind: None, exempt: Vec::new(),
         txn: txn.clone(),
         since: now(),
         reason: format!("the control plane is moving in (ADR-047 move {id}); run the same import again if it was interrupted"),
@@ -2277,7 +2277,7 @@ pub fn go_live(root: &Path, move_id: &str, code: &str, writer_timeout: Duration)
     if !refusals.is_empty() {
         bail!("this machine cannot go live now:\n{}", refusals.iter().map(|r| format!("  - {r}")).collect::<Vec<_>>().join("\n"));
     }
-    let gate = Gate { txn: txn.clone(), since: now(), reason: format!("the control plane goes live here (ADR-047 move {move_id})") };
+    let gate = Gate { kind: None, exempt: Vec::new(), txn: txn.clone(), since: now(), reason: format!("the control plane goes live here (ADR-047 move {move_id})") };
     if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, writer_timeout) {
         restore_gate::release_exclusive(&root);
         return Err(e.context("taking the writers lock"));
@@ -2393,7 +2393,7 @@ pub fn discard(root: &Path, move_id: &str, dry_run: bool, writer_timeout: Durati
     if !busy.is_empty() {
         bail!("{}", busy.join("; "));
     }
-    let gate = Gate { txn: txn.clone(), since: now(), reason: format!("discarding the import of ADR-047 move {move_id}") };
+    let gate = Gate { kind: None, exempt: Vec::new(), txn: txn.clone(), since: now(), reason: format!("discarding the import of ADR-047 move {move_id}") };
     if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, writer_timeout) {
         restore_gate::release_exclusive(&root);
         return Err(e.context("taking the writers lock"));
@@ -2550,7 +2550,7 @@ pub fn abort(root: &Path, txn: &str, dry_run: bool, lock_timeout: Duration) -> R
     if dry_run {
         return Ok(changes);
     }
-    let gate = Gate { txn: txn.to_string(), since: g.since.clone(), reason: g.reason.clone() };
+    let gate = Gate { kind: None, exempt: Vec::new(), txn: txn.to_string(), since: g.since.clone(), reason: g.reason.clone() };
     if let Err(e) = restore_gate::acquire_exclusive_for_move(&root, &gate, lock_timeout) {
         restore_gate::release_exclusive(&root);
         return Err(e.context("the writers lock is held: a move or a writer still runs; nothing changed"));

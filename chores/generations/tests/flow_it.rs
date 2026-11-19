@@ -138,6 +138,10 @@ impl Launcher for Recording {
         self.launches.lock().unwrap().push(bin.to_path_buf());
         Ok(())
     }
+    fn start_guard(&self, _: &Layout, txn: &str, _: &nucleus_core::restore_gate::GateProc) -> anyhow::Result<()> {
+        self.events.lock().unwrap().push(format!("guard {txn}"));
+        Ok(())
+    }
 }
 impl Verifier for Recording {
     fn verify(&self, _: &Path) -> anyhow::Result<()> {
@@ -1895,7 +1899,7 @@ impl Root {
 }
 
 fn proc(pid: i64, command: &str) -> Proc {
-    Proc { pid, command: command.into() }
+    Proc { pid, command: command.into(), start: None }
 }
 
 fn pos(ev: &[String], prefix: &str) -> usize {
@@ -1923,14 +1927,18 @@ fn c1_an_install_stops_the_writers_and_waits_before_the_snapshot_and_the_binary(
         let rep = r.install_recorded(&rec, &r.build("next", &[("memory/a.db", &[1, 2])], PASS)).unwrap();
         let ev = rec.events();
         let stop = pos(&ev, "stop p.discord,p.reminders-tick");
-        let reads: Vec<&String> = ev.iter().filter(|e| e.starts_with("procs")).collect();
+        // One read names the task workers before the stop; after it, the
+        // wait reads until only the task worker runs, then the table is read
+        // again before the snapshot and before the binary moves (fix round
+        // H3).
+        assert!(pos(&ev, "procs") < stop && pos(&ev, "guard i-2") < stop, "{ev:?}");
+        let reads: Vec<&String> = ev[stop..].iter().filter(|e| e.starts_with("procs")).collect();
         assert_eq!(
             reads,
-            ["procs n=2 watched=false", "procs n=2 watched=false", "procs n=2 watched=false", "procs n=1 watched=false"],
-            "the install read the process table until only the task worker ran, before any snapshot: {ev:?}"
+            ["procs n=2 watched=false", "procs n=2 watched=false", "procs n=1 watched=false", "procs n=1 watched=false", "procs n=1 watched=true"],
+            "{ev:?}"
         );
-        assert!(stop < pos(&ev, "procs"), "{ev:?}");
-        let verify = pos(&ev, "verify gate=false stopped=true");
+        let verify = pos(&ev, "verify gate=true stopped=true");
         let start = pos(&ev, "start p.discord,p.reminders-tick");
         assert!(ev.iter().rposition(|e| e.starts_with("procs")).unwrap() < verify && verify < start, "{ev:?}");
         assert_eq!(ev.iter().filter(|e| e.starts_with("start")).count(), 1, "{ev:?}");
@@ -1956,7 +1964,7 @@ fn c1_the_wait_ends_at_its_time_limit_starts_the_jobs_and_changes_nothing() {
     within(60, || {
         let r = Root::new("1h");
         let rec = Recording::default();
-        r.add_setting("install_wait_timeout = \"1s\"");
+        r.add_setting("[install]\nwait_timeout = \"1s\"");
         r.make_db("a.db", &[1]);
         r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
         r.tasks_db(&[("t-1", "running", 501)]);
@@ -1970,7 +1978,8 @@ fn c1_the_wait_ends_at_its_time_limit_starts_the_jobs_and_changes_nothing() {
         assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "{took:?}");
         assert!(e.downcast_ref::<install::StillRunning>().is_some(), "{e:#}");
         let msg = format!("{e:#}");
-        assert!(msg.contains("pid 501") && msg.contains("pid 502") && msg.contains("install_wait_timeout"), "{msg}");
+        assert!(msg.contains("pid 501") && msg.contains("pid 502") && msg.contains("[install] wait_timeout"), "{msg}");
+        assert!(nucleus_core::restore_gate::gate_file(&r.root).is_none(), "the gate is open again");
         assert!(msg.contains("the stopped jobs run again"), "{msg}");
         assert!(r.installed_text().contains("build good"), "the binary did not move");
         assert_eq!(r.layout().generations().unwrap(), vec![1], "the candidate's generation is removed");
@@ -2098,4 +2107,456 @@ fn c1_the_protocol_3_manifest_is_unchanged() {
     assert_eq!(hex, "5f0355d732f0f16cedc5b086c6f5276d488bc0e07abc77f13894c84744c8c12b");
     assert!(dir.join(format!("{}.txt", store::PROTOCOL)).exists());
     assert_eq!(store::PROTOCOL, 4);
+}
+
+// ── ADR-049 C1 fix round ─────────────────────────────────────────────────
+
+/// A service layer, process table and launcher kept in files, so an install
+/// in a child process and its guard in another share them with the test:
+/// `loaded.json` (the loaded writer jobs), `procs.json` (processes of the
+/// installed binary that never end), `alerts.log`.
+struct FileFake {
+    dir: PathBuf,
+}
+
+impl FileFake {
+    fn loaded(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("loaded.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    fn set_loaded(&self, v: &[String]) {
+        let tmp = self.dir.join(format!("loaded.json.{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string(v).unwrap()).unwrap();
+        std::fs::rename(tmp, self.dir.join("loaded.json")).unwrap();
+    }
+    fn deps(&self) -> Deps<'_> {
+        Deps { verifier: self, services: self, alerter: self, launcher: self, processes: self }
+    }
+}
+impl Services for FileFake {
+    fn restart(&self, _: &Path) -> anyhow::Result<Vec<String>> {
+        Ok(vec![])
+    }
+    fn writers(&self, _: &Path) -> anyhow::Result<Vec<String>> {
+        Ok(self.loaded())
+    }
+    fn stop_writers(&self, labels: &[String]) -> anyhow::Result<()> {
+        let left: Vec<String> = self.loaded().into_iter().filter(|l| !labels.contains(l)).collect();
+        self.set_loaded(&left);
+        Ok(())
+    }
+    fn start_writers(&self, labels: &[String]) -> anyhow::Result<Vec<String>> {
+        let mut now = self.loaded();
+        for l in labels {
+            if !now.contains(l) {
+                now.push(l.clone());
+            }
+        }
+        self.set_loaded(&now);
+        Ok(labels.to_vec())
+    }
+    fn health(&self, _: &Path) -> anyhow::Result<Vec<ServiceState>> {
+        Ok(vec![])
+    }
+    fn boot_id(&self) -> anyhow::Result<String> {
+        Ok("boot-1".into())
+    }
+}
+impl Processes for FileFake {
+    fn of_binary(&self, _: &Path) -> anyhow::Result<Vec<Proc>> {
+        let list: Vec<(i64, String)> =
+            std::fs::read_to_string(self.dir.join("procs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        Ok(list.into_iter().map(|(pid, command)| Proc { pid, command, start: None }).collect())
+    }
+}
+impl Alerter for FileFake {
+    fn alert(&self, key: &str, text: &str) {
+        let _ = store::append_line(&self.dir.join("alerts.log"), &format!("{key} {text}"));
+    }
+}
+impl Verifier for FileFake {
+    fn verify(&self, _: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+impl Launcher for FileFake {
+    fn start_supervisor(&self, _: &Path, _: &Layout) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// The guard runs this test binary's `c1_guard_child` in its own
+    /// session, as `DetachedLauncher` runs `generations guard`.
+    fn start_guard(&self, l: &Layout, txn: &str, installer: &nucleus_core::restore_gate::GateProc) -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt;
+        let log = std::fs::File::create(self.dir.join("guard.out"))?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args(["--exact", "c1_guard_child", "--ignored", "--nocapture"])
+            .env("C1_ROOT", &l.root)
+            .env("C1_DIR", &l.dir)
+            .env("C1_STATE", &self.dir)
+            .env("C1_TXN", txn)
+            .env("C1_PID", installer.pid.to_string())
+            .env("C1_START", installer.start.map(|s| s.to_string()).unwrap_or_default())
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        // SAFETY: setsid only.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn()?;
+        Ok(())
+    }
+}
+
+/// The install of a child process (`C1_ROOT`, `C1_STATE`, `C1_BIN`): run
+/// only by the tests below, with signal handling as the command has it.
+#[test]
+#[ignore]
+fn c1_install_child() {
+    let Ok(root) = std::env::var("C1_ROOT") else { return };
+    let root = PathBuf::from(root);
+    let fake = FileFake { dir: PathBuf::from(std::env::var("C1_STATE").unwrap()) };
+    let cfg = nucleus_core::config::load_generations(&root).unwrap();
+    let l = Layout::new(&root, &cfg.dir_path(&root));
+    let args = install::Args {
+        binary: PathBuf::from(std::env::var("C1_BIN").unwrap()),
+        wait: Some(Duration::from_secs(120)),
+        handle_signals: true,
+        ..Default::default()
+    };
+    match install::install(&l, &cfg, &fake.deps(), &args) {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("install failed: {e:#}");
+            std::process::exit(3);
+        }
+    }
+}
+
+/// The guard of a child install (started by `FileFake::start_guard`).
+#[test]
+#[ignore]
+fn c1_guard_child() {
+    let Ok(root) = std::env::var("C1_ROOT") else { return };
+    let l = Layout::new(Path::new(&root), Path::new(&std::env::var("C1_DIR").unwrap()));
+    let fake = FileFake { dir: PathBuf::from(std::env::var("C1_STATE").unwrap()) };
+    let installer =
+        nucleus_core::restore_gate::GateProc { pid: std::env::var("C1_PID").unwrap().parse().unwrap(), start: std::env::var("C1_START").unwrap().parse().ok() };
+    let out = generations::guard::run(&l, &fake.deps(), &std::env::var("C1_TXN").unwrap(), &installer, Duration::from_millis(100)).unwrap();
+    println!("guard: {out:?}");
+}
+
+/// A child install over generation 1, waiting for a process of the
+/// installed binary that never ends; returns the child, the state folder
+/// and the fake, once the jobs are stopped and the journal is preparing.
+fn child_install_waiting(r: &Root) -> (std::process::Child, PathBuf, FileFake) {
+    let rec = Recording::default();
+    r.install(&rec, &r.build("good", &[], PASS));
+    let state = r.bins.parent().unwrap().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let fake = FileFake { dir: state.clone() };
+    fake.set_loaded(&["p.discord".to_string(), "p.reminders-tick".to_string()]);
+    std::fs::write(state.join("procs.json"), r#"[[999999, "/w/target/release/nucleus vault-check"]]"#).unwrap();
+    let cand = r.build("candidate", &[], PASS);
+    let err = std::fs::File::create(state.join("install.err")).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "c1_install_child", "--ignored", "--nocapture"])
+        .env("C1_ROOT", &r.root)
+        .env("C1_STATE", &state)
+        .env("C1_BIN", &cand)
+        .stdout(std::process::Stdio::null())
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(fake.loaded().is_empty() && r.txn_phase().as_deref() == Some("preparing")) {
+        assert!(Instant::now() < deadline, "the child install did not stop the jobs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (child, state, fake)
+}
+
+fn until(secs: u64, what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < deadline, "{what} within {secs}s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Fix round H1 (b), the acceptance: kill -9 of the install during the
+/// wait; its guard undoes the install and the jobs run again within 30
+/// seconds with no command; the install gate is open again.
+#[test]
+fn c1_fix_after_kill_9_of_the_install_its_guard_starts_the_jobs_again() {
+    within(120, || {
+        let r = Root::new("1h");
+        let (mut child, _state, fake) = child_install_waiting(&r);
+        assert!(nucleus_core::restore_gate::gate_file(&r.root).is_some_and(|g| g.is_install()), "the install gate is closed");
+        child.kill().unwrap();
+        let _ = child.wait();
+        until(30, "the jobs run again", || fake.loaded().len() == 2 && !r.layout().txn_path().exists());
+        assert!(nucleus_core::restore_gate::gate_file(&r.root).is_none(), "the gate is open");
+        assert_eq!(r.layout().generations().unwrap(), vec![1], "the candidate's generation is removed");
+        assert!(r.installed_text().contains("build good"));
+    });
+}
+
+/// Fix round H1 (a) and (c): Ctrl-C during the wait undoes the install in
+/// the installer itself: the jobs start again, the gate opens, the journal
+/// is removed, the error is named; the wait said what it waited for and how
+/// to stop it.
+#[test]
+fn c1_fix_ctrl_c_during_the_wait_undoes_the_install() {
+    within(120, || {
+        let r = Root::new("1h");
+        let (mut child, state, fake) = child_install_waiting(&r);
+        let err = || std::fs::read_to_string(state.join("install.err")).unwrap_or_default();
+        until(20, "the wait says what it waits for", || err().contains("Ctrl-C stops the install safely"));
+        // SAFETY: a signal to the child this test started.
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGINT);
+        }
+        let status = child.wait().unwrap();
+        let err = err();
+        assert_eq!(status.code(), Some(3), "{err}");
+        assert!(err.contains("interrupted by SIGINT"), "{err}");
+        assert!(err.contains("Ctrl-C stops the install safely") && err.contains("pid 999999"), "the wait said what it waits for: {err}");
+        assert_eq!(fake.loaded().len(), 2, "the jobs run again");
+        assert!(!r.layout().txn_path().exists());
+        assert!(nucleus_core::restore_gate::gate_file(&r.root).is_none());
+        assert_eq!(r.layout().generations().unwrap(), vec![1]);
+    });
+}
+
+/// Fix round H3: a process of the installed binary that starts after the
+/// wait (here: found when the table is read again before the binary moves)
+/// undoes the install; the gate was closed from before the stop until the
+/// undo, and named the installer.
+#[test]
+fn c1_fix_a_process_that_starts_after_the_wait_undoes_the_install() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = std::sync::Arc::new(Recording::default());
+        r.make_db("a.db", &[1]);
+        r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
+        let (root, rec2) = (r.root.clone(), rec.clone());
+        *rec.on_health.lock().unwrap() = Some(Box::new(move || {
+            let g = nucleus_core::restore_gate::gate_file(&root).expect("the gate is closed after the snapshot");
+            assert!(g.is_install() && g.exempts_this_process(), "{g:?}");
+            rec2.procs.lock().unwrap().push((proc(4711, "/w/target/release/nucleus reminders add"), u32::MAX));
+        }));
+        let e = r.install_recorded(&rec, &r.build("next", &[("memory/a.db", &[1, 2])], PASS)).unwrap_err();
+        assert!(e.downcast_ref::<install::NewProcess>().is_some(), "{e:#}");
+        assert!(format!("{e:#}").contains("pid 4711") && format!("{e:#}").contains("before the binary moves"), "{e:#}");
+        assert!(r.installed_text().contains("build good"));
+        assert_eq!(r.layout().generations().unwrap(), vec![1]);
+        assert!(!r.layout().snapshot_dir(1, 2).exists(), "the snapshot is removed");
+        assert!(nucleus_core::restore_gate::gate_file(&r.root).is_none());
+        assert_eq!(rec.loaded().len(), 2);
+    });
+}
+
+/// Fix round L7: the installer's own process never keeps the install
+/// waiting (a mutation that drops the exclusion of its own pid fails here).
+#[test]
+fn c1_fix_the_installer_does_not_wait_for_itself() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.add_setting("[install]\nwait_timeout = \"2s\"");
+        r.install(&rec, &r.build("good", &[], PASS));
+        let me = Proc { pid: std::process::id() as i64, command: "the installer".into(), start: None };
+        *rec.procs.lock().unwrap() = vec![(me, u32::MAX)];
+        r.install(&rec, &r.build("next", &[], PASS));
+        assert!(r.installed_text().contains("build next"));
+    });
+}
+
+/// Fix round L7: a recovery whose start of the stopped jobs fails reports
+/// it, and the journal stays for the next one.
+#[test]
+fn c1_fix_a_recovery_that_cannot_start_the_jobs_says_so() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.install(&rec, &r.build("good", &[], PASS));
+        *rec.fail_starts.lock().unwrap() = 2;
+        let rep = r.install_recorded(&rec, &r.build("candidate", &[], PASS)).unwrap();
+        assert!(rep.started.is_err());
+        let e = {
+            let l = r.layout();
+            let _lock = store::FileLock::acquire(&l.lock_path()).unwrap();
+            generations::txn::recover(&l, &rec.deps()).unwrap_err()
+        };
+        assert!(format!("{e:#}").contains("could not all be started"), "{e:#}");
+        assert_eq!(r.txn_phase().as_deref(), Some("restarting"));
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
+        assert_eq!(rec.loaded().len(), 2);
+    });
+}
+
+/// The manifest lines of protocol 3 (`tests/protocol/3.txt`).
+fn pinned_3() -> std::collections::BTreeSet<String> {
+    let t = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/protocol/3.txt")).unwrap();
+    t.lines().skip(1).map(str::to_string).collect()
+}
+
+/// Every manifest line of `file` read as the protocol-3 file `name` is in
+/// the protocol-3 manifest.
+fn assert_protocol_3(name: &str, file: &Path) {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let pinned = pinned_3();
+    // The values of tag fields (`status=abandoned`) are lines of the
+    // manifest only for the samples' values; their key is what is checked
+    // here, and the variants are the same (the protocol test checks them).
+    let extra: Vec<String> =
+        generations::protocol::paths_of(name, &v).into_iter().filter(|p| !p.contains('=') && !pinned.contains(p)).collect();
+    assert!(extra.is_empty(), "{} has keys protocol 3 does not read: {extra:?}", file.display());
+}
+
+/// A generation of supervisor protocol 3 (the build before this one), then
+/// this build installed over it without a window (the target cannot read
+/// protocol 4), with one migration of a.db, and `[install] wait_timeout`
+/// set.
+fn over_a_protocol_3_build(r: &Root, rec: &Recording) {
+    r.add_setting("[install]\nwait_timeout = \"10m\"");
+    r.make_db("a.db", &[1]);
+    r.install(rec, &r.build_speaking("old", &[("memory/a.db", &[1])], PASS, "3", false));
+    let args =
+        install::Args { binary: r.build("new", &[("memory/a.db", &[1, 2])], PASS), without_window: true, ..Default::default() };
+    *rec.root.lock().unwrap() = Some(r.root.clone());
+    install::install(&r.layout(), &r.cfg(), &rec.deps(), &args).unwrap();
+    r.db("a.db").execute("INSERT INTO schema_migrations VALUES (2, 'm', 'now')", []).unwrap();
+}
+
+fn rollback_to_1(r: &Root, rec: &Recording) -> anyhow::Result<generations::rollback::Report> {
+    *rec.root.lock().unwrap() = Some(r.root.clone());
+    let l = r.layout();
+    let _lock = store::FileLock::acquire(&l.lock_path()).unwrap();
+    let req = generations::rollback::Request { target: 1, chain: vec![2], reason: "test".into(), restore_allowed: true, window_id: None };
+    generations::rollback::run(&l, &r.cfg(), &rec.deps(), &req)
+}
+
+/// Fix round H4: with `[install] wait_timeout` set, an install of this
+/// build and a rollback to a protocol-3 build leave every file that build
+/// reads in a form it accepts: `[generations]` and `settings.json` hold only
+/// protocol-3 keys, and the window, state and records have the protocol-3
+/// format and number.
+#[test]
+fn c1_fix_a_rollback_to_a_protocol_3_build_leaves_files_it_reads() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        over_a_protocol_3_build(&r, &rec);
+        rollback_to_1(&r, &rec).unwrap();
+        assert!(r.installed_text().contains("build old"));
+        let l = r.layout();
+        assert!(!l.txn_path().exists());
+        // The keys of `[generations]` in nucleus.toml.
+        let text = std::fs::read_to_string(r.root.join("nucleus.toml")).unwrap();
+        let mut table = None;
+        let mut keys = serde_json::Map::new();
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                table = Some(line.to_string());
+            } else if table.as_deref() == Some("[generations]") {
+                if let Some((k, _)) = line.split_once('=') {
+                    keys.insert(k.trim().to_string(), serde_json::json!(1));
+                }
+            }
+        }
+        assert!(text.contains("[install]") && keys.contains_key("check_window"));
+        assert_protocol_3_value("settings.json", &serde_json::Value::Object(keys));
+        assert_protocol_3("settings.json", &l.settings_path());
+        assert_protocol_3("window.json", &l.window_path());
+        assert_protocol_3("state.json", &l.state_path());
+        assert_protocol_3("generation.json", &l.gen_record(1));
+        assert_protocol_3("generation.json", &l.gen_record(2));
+        let w: serde_json::Value = store::read_json(&l.window_path()).unwrap().unwrap();
+        assert_eq!(w["protocol"], 3, "the window carries the target's protocol");
+    });
+}
+
+fn assert_protocol_3_value(name: &str, v: &serde_json::Value) {
+    let pinned = pinned_3();
+    let extra: Vec<String> = generations::protocol::paths_of(name, v).into_iter().filter(|p| !pinned.contains(p)).collect();
+    assert!(extra.is_empty(), "keys protocol 3 does not read: {extra:?}");
+}
+
+/// Fix round H5: a rollback to a protocol-3 build writes its journal in
+/// that protocol's number and format (its target completes it), and a crash
+/// at each point is completed by the next recovery with no other step:
+/// while preparing (after the stop), while applying (at the binary's
+/// move), while restarting (a start that fails).
+#[test]
+fn c1_fix_a_crash_of_a_rollback_to_a_protocol_3_build_is_completed() {
+    within(120, || {
+        let journal_is_3 = |r: &Root, phase: &str| {
+            let l = r.layout();
+            let v: serde_json::Value = store::read_json(&l.txn_path()).unwrap().unwrap();
+            assert_eq!(v["protocol"], 3, "{v}");
+            assert_protocol_3(&format!("txn-rollback-{phase}.json"), &l.txn_path());
+            assert_eq!(r.txn_phase().as_deref(), Some(phase));
+        };
+        // Preparing.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        over_a_protocol_3_build(&r, &rec);
+        *rec.on_stop.lock().unwrap() = Some(Box::new(|| panic!("crash after the stop")));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rollback_to_1(&r, &rec))).is_err());
+        journal_is_3(&r, "preparing");
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackNotStarted { .. }));
+        assert!(r.installed_text().contains("build new") && !r.gate_closed() && rec.loaded().len() == 2);
+
+        // Applying, at the binary's move.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        over_a_protocol_3_build(&r, &rec);
+        rec.on_rollback_rename(|| panic!("crash at the binary's move"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rollback_to_1(&r, &rec))).is_err());
+        journal_is_3(&r, "applying");
+        assert_eq!(store::sha256_file(&r.layout().supervisor_bin()).unwrap(), store::load_record(&r.layout(), 1).unwrap().sha256, "the target completes it");
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackCompleted(..)));
+        assert!(r.installed_text().contains("build old") && !r.gate_closed() && rec.loaded().len() == 2);
+        assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1]);
+
+        // Restarting.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        over_a_protocol_3_build(&r, &rec);
+        *rec.fail_starts.lock().unwrap() = 1;
+        let rep = rollback_to_1(&r, &rec).unwrap();
+        assert!(rep.restarted.is_err());
+        journal_is_3(&r, "restarting");
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackServicesStarted { .. }));
+        assert!(!r.layout().txn_path().exists() && rec.loaded().len() == 2);
+    });
+}
+
+/// Fix round H5: a rollback to a build that reads no journal at all (from
+/// before ADR-043) keeps the completion with this build's binary
+/// (`supervisor/nucleus` is generation 2's) until the journal is removed.
+#[test]
+fn c1_fix_a_rollback_to_a_build_without_a_supervisor_is_completed_by_this_build() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.make_db("a.db", &[1]);
+        r.install(&rec, &r.build_speaking("ancient", &[("memory/a.db", &[1])], PASS, "", false));
+        let args =
+            install::Args { binary: r.build("new", &[("memory/a.db", &[1, 2])], PASS), without_window: true, ..Default::default() };
+        *rec.root.lock().unwrap() = Some(r.root.clone());
+        install::install(&r.layout(), &r.cfg(), &rec.deps(), &args).unwrap();
+        rec.on_rollback_rename(|| panic!("crash at the binary's move"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rollback_to_1(&r, &rec))).is_err());
+        let l = r.layout();
+        assert_eq!(store::sha256_file(&l.supervisor_bin()).unwrap(), store::load_record(&l, 2).unwrap().sha256);
+        let v: serde_json::Value = store::read_json(&l.txn_path()).unwrap().unwrap();
+        assert_eq!(v["protocol"], store::PROTOCOL);
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::RollbackCompleted(..)));
+        assert!(r.installed_text().contains("build ancient") && !r.gate_closed());
+    });
 }

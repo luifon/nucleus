@@ -151,7 +151,10 @@ impl LaunchdServices {
         Ok(Self {
             agents_dir: Path::new(&home).join("Library/LaunchAgents"),
             templates_dir: root.join("tools/launchd"),
-            prefix: std::env::var("NUCLEUS_LAUNCHD_PREFIX").unwrap_or_else(|_| "dev.nucleus".to_string()),
+            // The instance's own prefix (fix round M1): its settings
+            // through the one function every name comes from, never this
+            // process's environment alone.
+            prefix: super::instance_names(root, nucleus_core::instance_names::Os::Macos)?.prefix,
             stop_timeout,
         })
     }
@@ -188,6 +191,20 @@ impl LaunchdServices {
 
     fn service_of<'a>(&self, label: &'a str) -> &'a str {
         label.strip_prefix(&format!("{}.", self.prefix)).unwrap_or(label)
+    }
+
+    /// Refuse a label that is not a job of this instance: `<prefix>.<job>`
+    /// with a template `tools/launchd/<job>.plist.example` (fix round H2).
+    pub fn check_own(&self, labels: &[String]) -> Result<()> {
+        for label in labels {
+            let own = label
+                .strip_prefix(&format!("{}.", self.prefix))
+                .is_some_and(|job| !job.is_empty() && self.templates_dir.join(format!("{job}.plist.example")).exists());
+            if !own {
+                bail!("{label} is not a job of this instance (prefix {}): nothing was stopped or started", self.prefix);
+            }
+        }
+        Ok(())
     }
 
     fn print(label: &str) -> Option<String> {
@@ -278,6 +295,7 @@ impl Services for LaunchdServices {
     }
 
     fn stop_writers(&self, labels: &[String]) -> Result<()> {
+        self.check_own(labels)?;
         for label in labels {
             if Self::print(label).is_none() {
                 continue;
@@ -301,6 +319,7 @@ impl Services for LaunchdServices {
     }
 
     fn start_writers(&self, labels: &[String]) -> Result<Vec<String>> {
+        self.check_own(labels)?;
         let mut started = Vec::new();
         let mut errors = Vec::new();
         for label in labels {
@@ -401,5 +420,31 @@ mod tests {
         assert!(verify_requirement(&a, "identifier \"dev.nucleus\"").is_ok());
         let e = verify_requirement(&b, "identifier \"dev.nucleus\"").unwrap_err();
         assert!(format!("{e:#}").contains("Full Disk Access"), "{e:#}");
+    }
+
+    /// Fix rounds M1 and H2: the launchd prefix comes from the instance's
+    /// own settings (`<root>/.env` when the process environment does not
+    /// set it; an empty value counts as unset), and a label of another
+    /// prefix is refused before anything is stopped or started.
+    #[test]
+    fn the_prefix_is_the_instances_and_a_foreign_label_is_refused() {
+        if std::env::var("NUCLEUS_LAUNCHD_PREFIX").is_ok_and(|v| !v.trim().is_empty()) {
+            eprintln!("skipped: NUCLEUS_LAUNCHD_PREFIX is set in this test's environment");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("ws");
+        std::fs::create_dir_all(root.join("tools/launchd")).unwrap();
+        std::fs::write(root.join("tools/launchd/discord.plist.example"), "").unwrap();
+        std::fs::write(root.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=test.nucleus\n").unwrap();
+        let s = LaunchdServices::from_env(&root, Duration::from_secs(1)).unwrap();
+        assert_eq!(s.prefix, "test.nucleus", "from the instance's .env");
+        s.check_own(&["test.nucleus.discord".into()]).unwrap();
+        let e = s.check_own(&["dev.nucleus.discord".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("not a job of this instance"), "{e:#}");
+        assert!(s.stop_writers(&["dev.nucleus.discord".into()]).is_err(), "refused before any launchctl call");
+        assert!(s.check_own(&["test.nucleus.other".into()]).is_err(), "no template: not a job");
+        std::fs::write(root.join(".env"), "NUCLEUS_LAUNCHD_PREFIX=\n").unwrap();
+        assert_eq!(LaunchdServices::from_env(&root, Duration::from_secs(1)).unwrap().prefix, "dev.nucleus", "an empty value is unset");
     }
 }

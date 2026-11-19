@@ -203,6 +203,7 @@ pub fn samples(root: &Path, cfg: &GenerationsConfig) -> Vec<(String, Kind, serde
         supersedes: Some("w-1-1".into()),
         phase,
         stopped: vec!["p.job".into()],
+        exempt: vec![nucleus_core::restore_gate::GateProc { pid: 1, start: Some(1) }],
     };
     let restore = DbAction::Restore { db: "memory/a.db".into(), snapshot: PathBuf::from("/s/memory/a.db"), ledger: vec![1] };
     let remove = DbAction::Remove { db: "memory/b.db".into() };
@@ -279,33 +280,44 @@ pub fn samples(root: &Path, cfg: &GenerationsConfig) -> Vec<(String, Kind, serde
     ]
 }
 
+/// The manifest lines (key paths, with the values of the tag fields) of one
+/// file named `name` with the content `v`; [`manifest`] is the union over
+/// every sample. A file on disk whose lines are all in a pinned manifest has
+/// that protocol's format.
+pub fn paths_of(name: &str, v: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    let mut lines = std::collections::BTreeSet::new();
+    walk(name, v, &mut lines);
+    lines
+}
+
+fn walk(prefix: &str, v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m {
+                let p = format!("{prefix}.{k}");
+                if matches!(k.as_str(), "kind" | "action" | "phase" | "status") {
+                    if let Some(s) = x.as_str() {
+                        out.insert(format!("{p}={s}"));
+                    }
+                }
+                out.insert(p.clone());
+                walk(&p, x, out);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for x in a {
+                walk(&format!("{prefix}[]"), x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Every JSON key path of every persisted type, one per line, sorted.
 /// Values of the tag fields (`kind`, `action`, `phase`, `status`) are part
 /// of the path, so a new variant changes the manifest too.
 pub fn manifest() -> String {
     let mut lines = std::collections::BTreeSet::new();
-    fn walk(prefix: &str, v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
-        match v {
-            serde_json::Value::Object(m) => {
-                for (k, x) in m {
-                    let p = format!("{prefix}.{k}");
-                    if matches!(k.as_str(), "kind" | "action" | "phase" | "status") {
-                        if let Some(s) = x.as_str() {
-                            out.insert(format!("{p}={s}"));
-                        }
-                    }
-                    out.insert(p.clone());
-                    walk(&p, x, out);
-                }
-            }
-            serde_json::Value::Array(a) => {
-                for x in a {
-                    walk(&format!("{prefix}[]"), x, out);
-                }
-            }
-            _ => {}
-        }
-    }
     for (name, _, v) in samples(Path::new("/root"), &GenerationsConfig::default()) {
         walk(&name, &v, &mut lines);
     }
@@ -343,6 +355,47 @@ mod tests {
                 std::fs::write(&file, now).unwrap();
             }
             Err(e) => panic!("{} is missing ({e}); write it with UPDATE_PROTOCOL_MANIFEST=1", file.display()),
+        }
+    }
+
+    /// ADR-049 C1 fix rounds H4 and H5: a window, a rollback journal of
+    /// every phase, the settings, the state and the records of this build
+    /// have exactly the key paths of supervisor protocol 3 (the pinned
+    /// `tests/protocol/3.txt`); only the install journal differs. So a
+    /// rollback to a protocol-3 build can write them under that number
+    /// (`store::PREVIOUS_PROTOCOL`), and this build reads them back.
+    #[test]
+    fn c1_fix_a_window_and_a_rollback_journal_have_the_protocol_3_format() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/protocol");
+        let three: std::collections::BTreeSet<String> =
+            std::fs::read_to_string(dir.join("3.txt")).unwrap().lines().skip(1).map(str::to_string).collect();
+        let mut checked = 0;
+        for (name, _, v) in samples(Path::new("/root"), &GenerationsConfig::default()) {
+            if name.starts_with("txn-install") {
+                continue;
+            }
+            let now = paths_of(&name, &v);
+            let then: std::collections::BTreeSet<String> = three.iter().filter(|l| l.starts_with(&format!("{name}."))).cloned().collect();
+            assert_eq!(now, then, "{name} differs from protocol 3");
+            checked += 1;
+        }
+        assert!(checked >= 10, "{checked}");
+        assert_eq!(store::PREVIOUS_PROTOCOL, 3);
+        // A protocol-3 window and rollback journal are read; an install
+        // journal of protocol 3 is not.
+        let t = tempfile::tempdir().unwrap();
+        for (name, kind, mut v) in samples(t.path(), &GenerationsConfig::default()) {
+            if !matches!(kind, Kind::Window | Kind::Txn) {
+                continue;
+            }
+            v["protocol"] = serde_json::json!(3);
+            let p = t.path().join(&name);
+            store::write_json(&p, &v).unwrap();
+            let read = match kind {
+                Kind::Window => store::read_versioned::<Window>(&p).map(|_| ()),
+                _ => store::read_versioned::<Txn>(&p).map(|_| ()),
+            };
+            assert_eq!(read.is_ok(), !name.starts_with("txn-install"), "{name}: {read:?}");
         }
     }
 
