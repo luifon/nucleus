@@ -754,18 +754,26 @@ async fn run_start(state: &Arc<NodeState>, caller: &str, id: &str, req: CloneRun
     let (repo, import_number) = (rec.repo.clone(), rec.import_number());
     tokio::spawn(async move {
         let _slot = slot;
+        // The same sandbox wrapper as on the control plane (package
+        // "sandboxed commands"), in the one place the command starts: the
+        // build check in the fresh checkout of the collected commit (P8's fix
+        // round), the tests in the clone; this node's default policy (no
+        // listed paths, no network, no unsandboxed run). `sandboxed` is this
+        // node's statement that its wrapper started the sandbox and saw it
+        // apply.
+        let policy = crate::sandbox::command::CommandPolicy::default();
         let ran = if build {
             match build_checkout(&st, &root, &repo, import_number, &key, &check_dir).await {
-                Ok((dir, commit)) => match git::run_command(&dir.0, Some(&command), timeout, &env_pass).await {
-                    Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: Some(commit) },
-                    Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: Some(commit) },
+                Ok((dir, commit)) => match git::run_command(&dir.0, Some(&command), timeout, &env_pass, &policy).await {
+                    Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: Some(commit), sandboxed: r.sandboxed },
+                    Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: Some(commit), sandboxed: false },
                 },
-                Err(e) => CloneRan { status: "failed".into(), output: format!("the checkout of the collected commit failed: {e:#}"), commit: None },
+                Err(e) => CloneRan { status: "failed".into(), output: format!("the checkout of the collected commit failed: {e:#}"), commit: None, sandboxed: false },
             }
         } else {
-            match git::run_command(&path, Some(&command), timeout, &env_pass).await {
-                Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: None },
-                Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: None },
+            match git::run_command(&path, Some(&command), timeout, &env_pass, &policy).await {
+                Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: None, sandboxed: r.sandboxed },
+                Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: None, sandboxed: false },
             }
         };
         if let Some(j) = st.runs.lock().unwrap().get_mut(&key) {

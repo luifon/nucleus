@@ -281,6 +281,11 @@ pub struct CloneRan {
     /// commit it collected.
     #[serde(default)]
     pub commit: Option<String>,
+    /// The node's statement that its wrapper started the command sandbox
+    /// and saw it apply (package "sandboxed commands"); the control plane
+    /// records it as the node's statement.
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// Is `id` a clone id (32 lowercase hex characters)?

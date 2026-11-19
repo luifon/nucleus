@@ -3219,3 +3219,121 @@ in "Package P8" (command text from the node's settings, clones inside the
 clone roots, the import checks before the mirror, the gates before any
 publish) and the session sandbox as the protection against a manipulated
 session reaching the socket are unchanged.
+## Package: sandboxed commands
+
+Review P9-01 showed that the build check and the test run execute code a
+builder agent wrote, as the operator's user, with that user's whole reach:
+such code wrote the review and secrets rows in work.db. They now run
+inside the operating system's sandbox (`core/src/sandbox/command.rs`,
+called by `git::run_command`, so by the build check, the run's tests, the
+issue path's tests and the node's run route).
+
+### Mechanism per platform
+
+- **macOS**: Seatbelt through `/usr/bin/sandbox-exec -p <profile> -D
+  key=value … /bin/sh -c <command>`, the facility the session sandbox
+  uses. `sandbox-exec(1)` (macOS 27.2): "-p profile-string Specify the
+  profile to be used on the command line", "-D key=value Set the profile
+  parameter key to value". The tool is marked deprecated by Apple; it is the
+  same facility Claude Code's sandbox uses on this Mac. The profile
+  (`seatbelt_profile`) starts with `(deny default)` and allows: fork and
+  exec; signals only to the same sandbox (`(allow signal (target
+  same-sandbox))`); reading the system folders (`/usr`, `/bin`, `/sbin`,
+  `/System`, `/Library` without `/Library/Keychains`, `/private/etc`,
+  `/dev`, `/opt/homebrew`, `/usr/local`, the time-zone data) and each listed
+  path; reading and writing the checkout and the private folder; the
+  network only with `(allow network*)` when the repository allows it.
+  Apple publishes no reference for the profile language; every rule was
+  verified on this Mac by the tests below.
+- **Linux**: bubblewrap (`bwrap`), the tool `nucleus sandbox doctor` checks.
+  Options, from bubblewrap's manual (bwrap(1), read on manpages.debian.org
+  and manpath.be): `--unshare-all` (new namespaces, network included;
+  `--share-net` "retains the network namespace" and is added only when the
+  repository allows the network), `--die-with-parent` (the sandbox's
+  processes get SIGKILL when bwrap's parent dies, `PR_SET_PDEATHSIG`),
+  `--new-session` (`setsid`), `--ro-bind`/`--ro-bind-try` of the system
+  folders and listed paths, `--bind` of the checkout and the private
+  folder, `--proc /proc`, `--dev /dev`, `--chdir`. bubblewrap is not
+  installed on this Mac and no Linux machine was used: the Linux path is
+  built from the manual and not run.
+
+### Properties
+
+| Property | macOS (Seatbelt) | Linux (bubblewrap) |
+|---|---|---|
+| Writes only the checkout and a private `tmp`/`cache` folder (removed afterwards) | holds, tested | from the manual, not run |
+| Reads only system folders and the listed toolchain paths; nothing else of the home folder | holds, tested | from the manual, not run |
+| Workspace root, Claude folders, private skills, mirrors, other clones and checkouts, ssh/git/gh material, keychains, the signer's and broker's sockets, the node daemon's configuration: never readable | holds (default deny), tested for the workspace and the home folder; a setting that would list one is refused at load | the same paths are not bound |
+| Network off by default, on by the setting | holds, tested with a local listener | `--unshare-all`, `--share-net`; not run |
+| Unix sockets outside unreachable | holds, tested | outside paths not bound, separate network namespace; not run |
+| Cannot signal processes outside | holds, tested | PID namespace; not run |
+| Cannot outlive the sandbox | **does not hold**: Seatbelt has no process namespace; a process that leaves the process group (`setsid`) keeps running after the command, still inside the sandbox (it can write only the checkout and the private folder, which are removed); the run's clean-up kills processes whose working folder is a run folder | PID namespace with `--die-with-parent`; not run |
+| P6 environment rule | holds (`env_clear`, the default list plus `env_pass`, `TMPDIR` and `XDG_CACHE_HOME` set to the private folder) | the same environment is passed to bwrap |
+
+### "Ran sandboxed", fail closed
+
+Before every command the same sandbox runs a probe that tries to create a
+file outside the allowed folders; only when that write is refused and the
+shell started does the command run sandboxed, and only that code sets
+`CommandRun::sandboxed`, which the build check and the tests store
+(`items.build_sandboxed`, `runs.tests_sandboxed`). When no sandbox can be
+set up: with `[[work.repos]] allow_unsandboxed_commands = true` the command
+runs unsandboxed (a branch or draft pull request only; a merge by code needs
+every command recorded as sandboxed); otherwise it does not start and the
+item fails, or the run is blocked in testing, with `sandbox-unavailable:
+…`. The node's run route uses the same wrapper with its default policy
+(this package changed only that call site).
+
+### Settings
+
+`[[work.repos]] sandbox_read_paths` (toolchain folders, absolute or `~/`;
+an entry that is or contains the workspace root, the clones folder, the home
+folder, or that lies inside `~/.claude`, `~/.ssh`, `~/.gitconfig`,
+`~/.config/git`, `~/.config/gh`, `~/.config/nucleus`, `~/.gnupg`,
+`~/.netrc`, `~/Library/Keychains` and similar is refused at load),
+`sandbox_network` (default false), `allow_unsandboxed_commands` (default
+false). `nucleus sandbox doctor` reports `command-sandbox`: whether a
+command sandbox can be set up and applies on the machine.
+
+### What a command with network and readable paths can send out
+
+A command with `sandbox_network = true` can send anything it can read to
+any host: the checkout (the run's code), its environment (the default list
+plus `env_pass`) and the listed toolchain paths. That is why the read view
+is default-deny: with the network on, every readable file is something the
+command can publish, so nothing of the operator's home, workspace or
+credentials is readable.
+
+### Rebase onto P8 (luifon/swarm-node-clones, 543fdc36)
+
+This package was replayed on P8 and its fix round. On a node the build check
+runs in the fresh checkout of the collected commit (P8's fix) and the
+command starts there inside the same sandbox wrapper: one call site in the
+node's run route. The node's typed answer (`CloneRan.sandboxed`) carries
+whether its own wrapper started the sandbox and saw it apply; the primary
+records that value as the node's statement (`remote::build_check`): it
+cannot observe a node's sandbox itself.
+
+### Residuals
+
+- macOS: a process can outlive the command (above), inside the sandbox.
+- A node's "ran sandboxed" is the node's statement.
+- The probe shows the sandbox applies to a write outside; it does not prove
+  every rule of the profile.
+- Mach services on macOS are denied by the profile's default; a toolchain
+  that needs one fails rather than being allowed it.
+- Linux: not run on a Linux machine in this package.
+
+### Tests
+
+`sandbox::command::tests` (6): the checkout, the cache and a listed path
+are reachable and work.db, the settings, the home folder, another folder
+and an unlisted toolchain are not; no unix socket outside, no signal
+outside, no process left behind; the network refused by default and allowed
+by the setting; without a sandbox the command runs only when allowed and is
+not recorded as sandboxed; the doctor line; refused read paths. In
+`pipeline/tests/run.rs`: the review's P9-01 reproduction (test code tries to
+write the review and secrets rows: nothing is written and the run waits for
+a real reviewer) and the fail-closed build check. Tests that need the
+sandbox tool are skipped with a stated reason where it is absent; on this
+Mac they run.

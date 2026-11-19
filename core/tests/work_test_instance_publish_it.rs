@@ -95,6 +95,9 @@ async fn result_modes_on_a_test_instance() {
         live_paths: vec![],
         allow_binary_files: false,
         requires: vec![],
+        sandbox_read_paths: vec![],
+        sandbox_network: false,
+        allow_unsandboxed_commands: false,
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -176,6 +179,10 @@ async fn result_modes_on_a_test_instance() {
     // A merge by code needs every command recorded as sandboxed (review
     // P9-01): where the sandbox did not apply, the run is a branch.
     let sandboxed = facts.tests_sandboxed && facts.builds_sandboxed;
+    // macOS has Seatbelt: the commands ran sandboxed and the merge cases run.
+    if cfg!(target_os = "macos") {
+        assert!(sandboxed, "the commands ran sandboxed on macOS");
+    }
     if !sandboxed {
         assert_eq!(r.stage, "finished", "{:?}", r.error);
         let integ = store::integration(&ctx.db, n).await.unwrap();

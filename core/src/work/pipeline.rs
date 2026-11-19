@@ -3268,6 +3268,7 @@ async fn step_implementation(ctx: &Ctx, run: &Run) -> Result<()> {
                 repo.test_command.as_deref(),
                 Duration::from_secs(ctx.cfg.test_timeout_minutes.max(1) as u64 * 60),
                 &repo.env_pass,
+                &repo.command_policy(),
             )
             .await?;
             store::advance(

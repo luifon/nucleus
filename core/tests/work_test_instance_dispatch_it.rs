@@ -86,6 +86,9 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         live_paths: vec![],
         allow_binary_files: false,
         requires: vec![],
+        sandbox_read_paths: vec![],
+        sandbox_network: false,
+        allow_unsandboxed_commands: false,
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {

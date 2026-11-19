@@ -226,7 +226,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::Doctor { json } => {
             let sb = Sandbox::load_for_workspace(&ws).ok();
-            let checks = doctor::run(&doctor::Real, sb.as_ref());
+            let mut checks = doctor::run(&doctor::Real, sb.as_ref());
+            // Repository commands (package "sandboxed commands"): whether a
+            // command sandbox can be set up and applies on this machine.
+            let (ok, detail) = crate::sandbox::command::doctor_line().await;
+            checks.push(doctor::Check {
+                name: "command-sandbox".into(),
+                status: if ok { doctor::Status::Ok } else { doctor::Status::Missing },
+                detail,
+                fix: (!ok).then(|| "macOS: /usr/bin/sandbox-exec; Linux: install bubblewrap (apt-get install bubblewrap)".into()),
+            });
             if json {
                 println!("{}", serde_json::to_string_pretty(&checks)?);
             } else {

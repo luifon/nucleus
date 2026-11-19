@@ -109,6 +109,11 @@ impl ObsidianConfig {
 
 /// Expand a leading `~/` to `$HOME`. Config paths are operator-written and
 /// routinely use `~`; every consumer would otherwise re-implement this.
+/// The home folder (`HOME`).
+fn dirs_home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
 pub fn expand_home(path: &str) -> std::path::PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => {
@@ -1638,6 +1643,35 @@ pub struct WorkRepo {
     /// the control plane.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Toolchain folders the repository's build and test commands may read
+    /// inside their sandbox (absolute or `~/`; package "sandboxed commands"),
+    /// for example the Rust or Node toolchain folders. Nothing else of the
+    /// home folder is readable. An entry that would expose the workspace,
+    /// the clones folder, Claude's, ssh, git or gh configuration, the
+    /// keychains or Nucleus's own configuration is refused at load.
+    #[serde(default)]
+    pub sandbox_read_paths: Vec<String>,
+    /// Whether the build and test commands may use the network. Default
+    /// false.
+    #[serde(default)]
+    pub sandbox_network: bool,
+    /// Whether the build and test commands may run without a sandbox when
+    /// none can be set up on the machine. Default false: the command does not
+    /// run and the item fails. A run with an unsandboxed command is never
+    /// merged by code.
+    #[serde(default)]
+    pub allow_unsandboxed_commands: bool,
+}
+
+impl WorkRepo {
+    /// The sandbox policy of this repository's commands.
+    pub fn command_policy(&self) -> crate::sandbox::command::CommandPolicy {
+        crate::sandbox::command::CommandPolicy {
+            read_paths: self.sandbox_read_paths.iter().map(|p| expand_home(p)).collect(),
+            network: self.sandbox_network,
+            allow_unsandboxed: self.allow_unsandboxed_commands,
+        }
+    }
 }
 
 /// Why `name` may not be listed in `[[work.repos]] env_pass`; `None` when
@@ -2157,7 +2191,21 @@ impl Default for WorkGithubConfig {
 impl WorkConfig {
     /// The `live_paths` of every repository, as paths.
     pub fn live_paths(&self) -> Vec<PathBuf> {
-        self.repos.iter().flat_map(|r| r.live_paths.iter().map(|p| PathBuf::from(expand_home(p)))).collect()
+        self.repos.iter().flat_map(|r| r.live_paths.iter().map(|p| expand_home(p))).collect()
+    }
+
+    /// `sandbox_read_paths` entries that would expose a protected path are
+    /// refused (package "sandboxed commands").
+    pub fn validate_sandbox(&self, workspace_root: &Path, home: &Path) -> Result<()> {
+        let forbidden = crate::sandbox::command::forbidden_paths(workspace_root, &self.clones_dir_path(), home);
+        for r in &self.repos {
+            for p in &r.sandbox_read_paths {
+                if let Some(why) = crate::sandbox::command::read_path_refusal(&expand_home(p), &forbidden, home) {
+                    bail!("[[work.repos]] {}: sandbox_read_paths: {why}", r.repo);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Settings that are refused at load.
@@ -2984,6 +3032,9 @@ impl Settings {
 
         toml.needs_you.validate().context("loading nucleus.toml")?;
         toml.work.validate().context("loading nucleus.toml")?;
+        toml.work
+            .validate_sandbox(&identity.workspace_root, &dirs_home())
+            .context("loading nucleus.toml")?;
 
         let mut backup = toml.backup;
         backup.repository = env_optional("NUCLEUS_BACKUP_REPOSITORY");
@@ -3912,6 +3963,9 @@ mod work_run_settings_tests {
             live_paths: vec![],
             allow_binary_files: false,
             requires: vec![],
+            sandbox_read_paths: vec![],
+            sandbox_network: false,
+            allow_unsandboxed_commands: false,
         });
         w.validate().unwrap();
         w.repos[0].env_pass.push("NPM_TOKEN".into());
@@ -3935,6 +3989,9 @@ mod work_run_settings_tests {
             live_paths: vec![],
             allow_binary_files: false,
             requires: vec![],
+            sandbox_read_paths: vec![],
+            sandbox_network: false,
+            allow_unsandboxed_commands: false,
         };
         for b in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");

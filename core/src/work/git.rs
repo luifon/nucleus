@@ -540,7 +540,7 @@ fn check_live_folders(cwd: &Path, pre: &[String], args: &[&str]) -> Result<()> {
 
 /// `p` with its longest existing prefix canonicalized (symlinks such as
 /// macOS's `/var` → `/private/var` resolved) and the rest appended.
-fn canonical_lenient(p: &Path) -> PathBuf {
+pub fn canonical_lenient(p: &Path) -> PathBuf {
     let mut existing = p.to_path_buf();
     let mut rest = Vec::new();
     while !existing.exists() {
@@ -1619,7 +1619,7 @@ pub fn decode_utf16(b: &[u8]) -> Option<String> {
             }
         }
     };
-    let units: Vec<u16> = b[start..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+    let units: Vec<u16> = b[start..].as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -2094,6 +2094,7 @@ pub fn remove_clone(wt: &Path) -> Result<()> {
 
 /// Result of a command Nucleus runs in a clone: the repository's tests or
 /// its build check.
+#[derive(Debug)]
 pub struct CommandRun {
     /// `passed`, `failed`, `timeout`, `not_run`.
     pub status: &'static str,
@@ -2137,63 +2138,6 @@ pub const COMMAND_OUTPUT_CHARS: usize = 4_000;
 /// the command ran in (review P9-03).
 pub const COMMAND_MARKER: &str = "NUCLEUS_WORK_COMMAND";
 
-/// Kill every process of this user that belongs to one of the run's
-/// folders (`prefixes`: its checkouts and clones), including one that left
-/// its process group: a process whose working folder is under a prefix
-/// (`lsof -a -d cwd -u <uid> -Fpn` on macOS, `/proc/<pid>/cwd` on Linux),
-/// or, on Linux, whose environment carries [`COMMAND_MARKER`] with such a
-/// folder. A process that changed its working folder elsewhere and, on
-/// macOS, any process outside the prefixes is not found (the sandbox of the
-/// package "sandboxed commands" closes that). Returns the number killed.
-pub fn kill_marked(prefixes: &[PathBuf]) -> usize {
-    let me = std::process::id();
-    let prefixes: Vec<PathBuf> = prefixes.iter().map(|p| canonical_lenient(p)).collect();
-    let under = |p: &Path| {
-        let c = canonical_lenient(p);
-        prefixes.iter().any(|x| c.starts_with(x))
-    };
-    let mut pids: Vec<u32> = Vec::new();
-    if cfg!(target_os = "linux") {
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
-                let by_cwd = std::fs::read_link(e.path().join("cwd")).is_ok_and(|c| under(&c));
-                let by_env = std::fs::read(e.path().join("environ")).is_ok_and(|env| {
-                    String::from_utf8_lossy(&env).split('\0').filter_map(|kv| kv.strip_prefix(&format!("{COMMAND_MARKER}="))).any(|v| under(Path::new(v)))
-                });
-                if by_cwd || by_env {
-                    pids.push(pid);
-                }
-            }
-        }
-    } else {
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        if let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-a", "-d", "cwd", "-u", &uid.to_string(), "-Fpn"]).output() {
-            let mut pid: Option<u32> = None;
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(p) = line.strip_prefix('p') {
-                    pid = p.parse().ok();
-                } else if let (Some(n), Some(p)) = (line.strip_prefix('n'), pid) {
-                    if under(Path::new(n)) {
-                        pids.push(p);
-                    }
-                }
-            }
-        }
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    let mut n = 0;
-    for pid in pids.into_iter().filter(|p| *p != me) {
-        // SAFETY: kill sends a signal to a process of this user whose working
-        // folder is a folder of the run.
-        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } == 0 {
-            n += 1;
-        }
-    }
-    n
-}
 
 /// A variable listed in `env_pass` holds a credential (review P7-07): the
 /// command was not started. Names the variable, never its value.
@@ -2236,14 +2180,48 @@ pub fn credential_value(v: &str) -> bool {
 /// into a buffer that keeps the last [`TEST_OUTPUT_TAIL_BYTES`], and the
 /// result keeps the last [`COMMAND_OUTPUT_CHARS`] characters; on timeout
 /// the whole group is killed and the shell reaped. No command: `not_run`.
-pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, env_pass: &[String]) -> Result<CommandRun> {
+pub async fn run_command(
+    wt: &Path,
+    command: Option<&str>,
+    timeout: Duration,
+    env_pass: &[String],
+    policy: &crate::sandbox::command::CommandPolicy,
+) -> Result<CommandRun> {
     use tokio::io::AsyncReadExt;
     let Some(command) = command.filter(|c| !c.trim().is_empty()) else {
         return Ok(CommandRun { status: "not_run", output: String::new(), sandboxed: false });
     };
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
+    // The sandbox (package "sandboxed commands"): the command runs inside it
+    // only after the probe saw it apply; else, only where the repository
+    // allows unsandboxed commands.
+    use crate::sandbox::command as sbx;
+    let wt_c = wt.canonicalize().with_context(|| format!("the checkout {}", wt.display()))?;
+    let mut private: Option<sbx::Private> = None;
+    let (program, args, sandboxed) = match sbx::mechanism() {
+        Some(m) => {
+            let p = sbx::Private::new(&wt_c)?;
+            match sbx::probe(&m, &wt_c, &p.0, policy).await {
+                Ok(()) => {
+                    #[cfg(test)]
+                    let extra: Vec<PathBuf> = sbx::EXTRA_WRITE.with(|e| e.borrow().clone());
+                    #[cfg(not(test))]
+                    let extra: Vec<PathBuf> = Vec::new();
+                    let (prog, args) = sbx::wrapped(&m, &wt_c, &p.0, policy, &extra, command);
+                    private = Some(p);
+                    (prog, args, true)
+                }
+                Err(e) if policy.allow_unsandboxed => {
+                    tracing::warn!("work: the command sandbox did not apply ({e:#}); running unsandboxed as the repository allows");
+                    (PathBuf::from("/bin/sh"), vec!["-c".to_string(), command.to_string()], false)
+                }
+                Err(e) => return Err(anyhow::Error::new(sbx::SandboxRefused(format!("{e:#}")))),
+            }
+        }
+        None if policy.allow_unsandboxed => (PathBuf::from("/bin/sh"), vec!["-c".to_string(), command.to_string()], false),
+        None => return Err(anyhow::Error::new(sbx::SandboxRefused("no sandbox tool on this machine".into()))),
+    };
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
         .current_dir(wt)
         .env_clear()
         .stdin(std::process::Stdio::null())
@@ -2272,6 +2250,11 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, en
     // A marker every process the command starts inherits: the run-level
     // clean-up finds leftovers by it (review P9-03).
     cmd.env(COMMAND_MARKER, wt.as_os_str());
+    // Inside the sandbox the temporary and cache folders are the private
+    // folder's.
+    if let Some(p) = &private {
+        cmd.env("TMPDIR", p.0.join("tmp")).env("XDG_CACHE_HOME", p.0.join("cache"));
+    }
     let mut child = cmd.spawn().context("running the command")?;
     let pgid = child.id().map(|p| p as i32);
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Tail { buf: Default::default(), cap: TEST_OUTPUT_TAIL_BYTES }));
@@ -2320,8 +2303,8 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, en
     let chars: Vec<char> = text.chars().collect();
     let kept: String = chars[chars.len().saturating_sub(COMMAND_OUTPUT_CHARS)..].iter().collect();
     Ok(match status {
-        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()), sandboxed: false },
-        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept, sandboxed: false },
+        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()), sandboxed },
+        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept, sandboxed },
     })
 }
 
@@ -2374,7 +2357,7 @@ mod tests {
     async fn no_process_of_a_command_outlives_it() {
         let d = tempfile::tempdir().unwrap();
         let mark = d.path().join("mark");
-        let r = run_command(d.path(), Some(&format!("(sleep 2; touch '{}') &", mark.display())), Duration::from_secs(10), &[]).await.unwrap();
+        let r = run_command(d.path(), Some(&format!("(sleep 2; touch '{}') &", mark.display())), Duration::from_secs(10), &[], &Default::default()).await.unwrap();
         assert_eq!(r.status, "passed");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!mark.exists(), "the background process was ended with the command");
@@ -2388,7 +2371,7 @@ mod tests {
         }
         let mut child = child.arg("30").env(COMMAND_MARKER, &run_dir).current_dir(&run_dir).spawn().unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(kill_marked(std::slice::from_ref(&run_dir)) >= 1);
+        assert!(crate::sandbox::command::kill_marked(std::slice::from_ref(&run_dir)) >= 1);
         let status = child.wait().unwrap();
         assert!(!status.success(), "killed");
     }
@@ -2967,22 +2950,22 @@ mod tests {
     #[tokio::test]
     async fn tests_run_with_a_status_and_a_limit() {
         let d = tempfile::tempdir().unwrap();
-        let r = run_command(d.path(), Some("echo ok"), Duration::from_secs(10), &[]).await.unwrap();
+        let r = run_command(d.path(), Some("echo ok"), Duration::from_secs(10), &[], &Default::default()).await.unwrap();
         assert_eq!((r.status, r.output.trim()), ("passed", "ok"));
-        let r = run_command(d.path(), Some("echo bad >&2; exit 3"), Duration::from_secs(10), &[]).await.unwrap();
+        let r = run_command(d.path(), Some("echo bad >&2; exit 3"), Duration::from_secs(10), &[], &Default::default()).await.unwrap();
         assert_eq!((r.status, r.output.trim()), ("failed", "bad"));
-        let r = run_command(d.path(), Some("sleep 5"), Duration::from_millis(200), &[]).await.unwrap();
+        let r = run_command(d.path(), Some("sleep 5"), Duration::from_millis(200), &[], &Default::default()).await.unwrap();
         assert_eq!(r.status, "timeout");
         // Endless output: stopped at the timeout, the tail kept, memory
         // bounded by the tail buffer.
         let started = std::time::Instant::now();
-        let r = run_command(d.path(), Some("while :; do echo endless-line; done"), Duration::from_millis(800), &[]).await.unwrap();
+        let r = run_command(d.path(), Some("while :; do echo endless-line; done"), Duration::from_millis(800), &[], &Default::default()).await.unwrap();
         assert_eq!(r.status, "timeout");
         assert!(r.output.contains("endless-line") && r.output.len() < 5_000, "{}", r.output.len());
         assert!(started.elapsed() < Duration::from_secs(10));
         // The whole process group is killed, not only the shell.
         let pidfile = d.path().join("pid");
-        let r = run_command(d.path(), Some(&format!("sleep 30 & echo $! > {}; wait", pidfile.display())), Duration::from_millis(500), &[])
+        let r = run_command(d.path(), Some(&format!("sleep 30 & echo $! > {}; wait", pidfile.display())), Duration::from_millis(500), &[], &Default::default())
             .await
             .unwrap();
         assert_eq!(r.status, "timeout");
@@ -2995,7 +2978,7 @@ mod tests {
         t.push(b"0123456789");
         t.push(b"ab");
         assert_eq!(t.buf.iter().copied().collect::<Vec<_>>(), b"456789ab");
-        assert_eq!(run_command(d.path(), None, Duration::from_secs(1), &[]).await.unwrap().status, "not_run");
+        assert_eq!(run_command(d.path(), None, Duration::from_secs(1), &[], &Default::default()).await.unwrap().status, "not_run");
         // (P5-01) every protocol git names is denied by name for a local
         // command, besides the general setting.
         for proto in ["file", "http", "https", "ssh", "git", "ext"] {
@@ -3011,14 +2994,14 @@ mod tests {
         std::env::set_var("P6_FORBIDDEN_SENTINEL", "forbidden-value-2");
         std::env::set_var("P6_SERVICE_PASSWORD", "refused-value-3");
         let passed = ["P6_KEPT_SENTINEL".to_string(), "P6_SERVICE_PASSWORD".to_string()];
-        let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &passed).await.unwrap();
+        let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &passed, &Default::default()).await.unwrap();
         assert!(r.output.lines().any(|l| l == "P6_KEPT_SENTINEL=kept-value-1"), "{}", r.output);
         assert!(r.output.lines().any(|l| l == format!("HOME={}", std::env::var("HOME").unwrap())), "{}", r.output);
         assert!(!r.output.contains("forbidden-value-2") && !r.output.contains("refused-value-3"), "{}", r.output);
-        let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &[]).await.unwrap();
+        let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &[], &Default::default()).await.unwrap();
         for line in r.output.lines().filter(|l| l.contains('=')) {
             let key = line.split('=').next().unwrap();
-            assert!(COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD", COMMAND_MARKER].contains(&key), "{key} reached the command");
+            assert!(COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD", COMMAND_MARKER, "XDG_CACHE_HOME"].contains(&key), "{key} reached the command");
             assert!(key != "P6_KEPT_SENTINEL", "an unlisted name reached the command");
         }
     }

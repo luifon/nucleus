@@ -29,6 +29,7 @@
 //! the configuration or the environment at run time.
 
 pub mod collect;
+pub mod command;
 pub mod doctor;
 pub mod replace;
 

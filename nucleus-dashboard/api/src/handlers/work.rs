@@ -943,6 +943,9 @@ mod tests {
             live_paths: vec![],
             allow_binary_files: false,
             requires: vec![],
+            sandbox_read_paths: vec![],
+            sandbox_network: false,
+            allow_unsandboxed_commands: false,
         });
         let st = Arc::new(st);
         let app = router(st.clone());

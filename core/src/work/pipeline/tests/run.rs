@@ -337,7 +337,7 @@ async fn with_no_build_and_no_test_command_one_item_builds_and_a_larger_plan_is_
 
 #[tokio::test]
 async fn two_ticks_at_once_run_one_build_check() {
-    let counter = tempfile::NamedTempFile::new().unwrap();
+    let counter = Marker::new();
     let f = with_build(Some(&format!("echo run >> '{}'; sleep 1", counter.path().display())), None).await;
     approved(&f, &plan(&[("a", "hard", &[])])).await;
     tick(&f).await;
@@ -489,7 +489,7 @@ async fn dependency_keys_and_goals_stay_inside_the_builder_brief_fence() {
 /// the test command runs.
 #[tokio::test]
 async fn a_blank_build_command_runs_the_test_command_as_the_check() {
-    let marker = tempfile::NamedTempFile::new().unwrap();
+    let marker = Marker::new();
     let f = with_build(Some("   "), Some(&format!("echo fallback-ran > check-ran.txt; echo fallback-ran > '{}'", marker.path().display()))).await;
     approved(&f, &plan(&[("a", "hard", &[])])).await;
     tick(&f).await;
@@ -1105,7 +1105,7 @@ async fn a_reviewer_that_returns_invalid_data_is_asked_again_with_the_rule() {
 /// Two ticks at once run the tests once and start one reviewer.
 #[tokio::test]
 async fn two_ticks_at_once_run_the_tests_once_and_start_one_reviewer() {
-    let counter = tempfile::NamedTempFile::new().unwrap();
+    let counter = Marker::new();
     let f = with_build(Some("true"), Some(&format!("echo run >> '{}'; sleep 1", counter.path().display()))).await;
     approved(&f, &plan(&[("a", "hard", &[])])).await;
     tick(&f).await;
@@ -1131,7 +1131,7 @@ async fn two_ticks_at_once_run_the_tests_once_and_start_one_reviewer() {
 /// run again once; nothing is recorded from the lost run.
 #[tokio::test]
 async fn a_crash_between_the_test_result_and_its_record_runs_the_tests_again() {
-    let counter = tempfile::NamedTempFile::new().unwrap();
+    let counter = Marker::new();
     let f = with_build(Some("true"), Some(&format!("echo run >> '{}'", counter.path().display()))).await;
     approved(&f, &plan(&[("a", "hard", &[])])).await;
     tick(&f).await;
@@ -1229,7 +1229,7 @@ async fn a_ref_is_deleted_only_with_its_recorded_commit() {
 /// starts; the item fails naming the variable, never the value.
 #[tokio::test]
 async fn an_env_pass_value_with_a_credential_is_not_passed() {
-    let marker = tempfile::NamedTempFile::new().unwrap();
+    let marker = Marker::new();
     let mut f = with_build(Some(&format!("echo ran > '{}'", marker.path().display())), None).await;
     f.ctx.cfg.repos[0].env_pass = vec!["P7_PROXY_URL".into()];
     std::env::set_var("P7_PROXY_URL", "http://user:synthetic-pass-9@proxy.example.com:8080");
@@ -1577,9 +1577,12 @@ async fn merge_ready(f: &Fixture, sandboxed: bool) {
 async fn a_merge_needs_commands_recorded_as_sandboxed() {
     let mut f = fixture().await;
     f.ctx.cfg.repos[0].allow_merge = true;
+    f.ctx.cfg.repos[0].allow_unsandboxed_commands = true;
     f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
     let main = remote_ref(&f, "refs/heads/main");
-    // The tests record what run_command reported: not sandboxed.
+    // No sandbox on this "machine"; the repository allows unsandboxed
+    // commands: they run, recorded as not sandboxed.
+    crate::sandbox::command::MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = Some(None));
     reviewed(&f, "merge", &[("a.txt", Some(b"a\n"))]).await;
     tick(&f).await;
     let integ = store::integration(&f.ctx.db, 1).await.unwrap();
@@ -1692,4 +1695,73 @@ async fn the_review_records_the_runner_that_ran() {
     tick(&f).await;
     let runner: String = sqlx::query_scalar("SELECT runner FROM run_reviews WHERE task_id = ?1").bind(&t).fetch_one(&f.ctx.db).await.unwrap();
     assert_eq!(runner, "codex");
+}
+
+
+/// A marker file a sandboxed test command may write: its own folder is
+/// added to the sandbox's writable folders for this thread.
+struct Marker {
+    _dir: tempfile::TempDir,
+    file: PathBuf,
+}
+
+impl Marker {
+    fn new() -> Marker {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = dir.path().canonicalize().unwrap();
+        crate::sandbox::command::EXTRA_WRITE.with(|e| e.borrow_mut().push(canon.clone()));
+        let file = canon.join("marker");
+        std::fs::write(&file, "").unwrap();
+        Marker { _dir: dir, file }
+    }
+    fn path(&self) -> &Path {
+        &self.file
+    }
+}
+
+// ── Package: sandboxed commands ────────────────────────────────────────
+
+/// Review P9-01 regression: a test command (code of the integration
+/// commit) tries to write the review and secrets rows into work.db; inside
+/// the sandbox it cannot, no row appears, and the run does not reach
+/// publishing without a reviewer.
+#[tokio::test]
+async fn test_code_cannot_write_the_gate_rows() {
+    if crate::sandbox::command::mechanism().is_none() {
+        eprintln!("skipped: no sandbox tool on this machine");
+        return;
+    }
+    let f = fixture().await;
+    let db = f.ctx.ws.join("memory/work.db");
+    let attack = format!(
+        "sqlite3 '{}' \"INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) SELECT 1, integration_sha, 'x', 'x', '[]', 0, 't' FROM runs WHERE id = 1; UPDATE runs SET secrets_sha = integration_sha, secrets_status = 'clean' WHERE id = 1\" ; true",
+        db.display()
+    );
+    let mut f = f;
+    f.ctx.cfg.repos[0].test_command = Some(attack);
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_reviews").fetch_one(&f.ctx.db).await.unwrap();
+    assert_eq!(rows, 0, "the command wrote no review row");
+    let fx = facts(&f).await;
+    assert_eq!((fx.secrets_sha, fx.tests_sandboxed), (None, true));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "the run waits for a real reviewer");
+    assert_eq!(review_tasks(&f).await.len(), 1);
+}
+
+/// Fail closed: with no sandbox and no permission to run unsandboxed, the
+/// build check does not start and the item fails with a named reason.
+#[tokio::test]
+async fn without_a_sandbox_the_build_check_fails_closed() {
+    let f = with_build(Some("true"), None).await;
+    crate::sandbox::command::MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = Some(None));
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let a = items(&f).await.remove(0);
+    assert_eq!(a.state, "failed");
+    assert!(a.error.as_deref().unwrap().contains("sandbox-unavailable"), "{:?}", a.error);
 }

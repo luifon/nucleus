@@ -309,10 +309,11 @@ async fn check_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
             return Ok(());
         }
         Err(e) => {
-            // A credential in a value passed through env_pass: the item
-            // fails, naming the variable (review P7-07).
-            if let Some(r) = e.downcast_ref::<git::EnvRefused>() {
-                let why = r.to_string();
+            // A credential in a value passed through env_pass (review
+            // P7-07), or no sandbox where none may be missing: the item fails
+            // with the named reason.
+            let named = e.downcast_ref::<git::EnvRefused>().map(|r| r.to_string()).or_else(|| e.downcast_ref::<crate::sandbox::command::SandboxRefused>().map(|r| r.to_string()));
+            if let Some(why) = named {
                 let set = vec![("error", Val::from(why.clone())), ("current_task_id", Val::Text(None))];
                 if !store::advance_item(&ctx.db, item.id, ItemState::Collected, ItemEvent::GaveUp, Who::Code, &why, set).await? {
                     store::release_item_claim(&ctx.db, item.id, &claim).await?;
@@ -401,7 +402,7 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
     let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
     let dir = git::RemoveOnDrop(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}", run.id, item.seq)));
     git::prepare_clone_at(&mirror, &dir.0, head, &check_pin_ref(run, item)).await?;
-    git::run_command(&dir.0, Some(command), timeout, &repo.env_pass).await
+    git::run_command(&dir.0, Some(command), timeout, &repo.env_pass, &repo.command_policy()).await
 }
 
 /// Follow a building item's task: done → the import collects its commit
@@ -881,7 +882,7 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
         let prefixes: Vec<PathBuf> = std::fs::read_dir(&base)
             .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("run-{}-", run.id)))).collect())
             .unwrap_or_default();
-        let killed = git::kill_marked(&prefixes);
+        let killed = crate::sandbox::command::kill_marked(&prefixes);
         if killed > 0 {
             found.push(format!("{killed} leftover command process(es)"));
         }
@@ -1069,8 +1070,9 @@ async fn run_tests(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<boo
         Ok(r) => r,
         Err(e) => {
             store::release_claim(&ctx.db, run.id, &claim).await?;
-            if let Some(r) = e.downcast_ref::<git::EnvRefused>() {
-                run_states::block(ctx, run, RS::Testing, RE::TestsFailedNoRound, &r.to_string()).await?;
+            let named = e.downcast_ref::<git::EnvRefused>().map(|r| r.to_string()).or_else(|| e.downcast_ref::<crate::sandbox::command::SandboxRefused>().map(|r| r.to_string()));
+            if let Some(why) = named {
+                run_states::block(ctx, run, RS::Testing, RE::TestsFailedNoRound, &why).await?;
                 return Ok(false);
             }
             return Err(e);
@@ -1093,7 +1095,7 @@ async fn tests_on(ctx: &Ctx, run: &Run, integ: &str, timeout: Duration) -> Resul
     let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
     let dir = git::RemoveOnDrop(tests_dir(&wd, run));
     git::prepare_clone_at(&mirror, &dir.0, integ, &tests_pin_ref(run)).await?;
-    git::run_command(&dir.0, repo.test_command.as_deref(), timeout, &repo.env_pass).await
+    git::run_command(&dir.0, repo.test_command.as_deref(), timeout, &repo.env_pass, &repo.command_policy()).await
 }
 
 /// Why a fix item is added.

@@ -416,9 +416,11 @@ pub(super) async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeou
         "timeout" => "timeout",
         _ => "failed",
     };
-    // Never sandboxed in this version: the node's run starts no sandbox,
-    // and nothing a node answers can make this true (P9-01's fact).
-    Ok(git::CommandRun { status, output: ran.output, sandboxed: false })
+    // `sandboxed` is the node's statement that its own wrapper started the
+    // command sandbox and saw it apply (package "sandboxed commands"); the
+    // primary records it as that statement: it cannot observe the node's
+    // sandbox itself.
+    Ok(git::CommandRun { status, output: ran.output, sandboxed: ran.sandboxed })
 }
 
 /// Delete one recorded clone on its node; the record goes only when the

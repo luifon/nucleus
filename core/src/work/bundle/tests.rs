@@ -569,7 +569,7 @@ async fn the_run_is_the_nodes_configured_command_only() {
     let c = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap();
     for kind in [CommandKind::Tests] {
         let r = run_in_clone(&n.client, &c, REPO, kind, Duration::from_secs(10)).await.unwrap();
-        assert_eq!((r.status.as_str(), r.output.trim()), ("passed", "n=0 0=sh"));
+        assert_eq!((r.status.as_str(), r.output.trim()), ("passed", "n=0 0=/bin/sh"));
     }
     let run_path = format!("/v1/clones/{}/run", c.clone_id);
     let marker = n.root.join("from-request");
@@ -931,7 +931,7 @@ async fn the_run_gets_the_command_environment_rule() {
     assert!(!r.output.contains("CARGO_MANIFEST_DIR"), "a variable of the daemon reached the command: {}", r.output);
     for line in r.output.lines() {
         let key = line.split('=').next().unwrap_or("");
-        assert!(git::COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD", git::COMMAND_MARKER].contains(&key), "{line}");
+        assert!(git::COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD", git::COMMAND_MARKER, "XDG_CACHE_HOME"].contains(&key), "{line}");
     }
     delete_clone(&n.client, &c).await.unwrap();
 }
