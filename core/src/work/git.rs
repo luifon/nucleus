@@ -596,19 +596,57 @@ fn check_live_folders(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &
             places.push(at(dst));
         }
     }
+    // `-c core.worktree=<path>` selects the work tree (review S-14).
+    for (i, a) in all.iter().enumerate() {
+        if *a == "-c" {
+            if let Some(v) = all.get(i + 1).and_then(|n| n.strip_prefix("core.worktree=")) {
+                places.push(at(v));
+            }
+        }
+    }
+    // Discovery (review S-14): git walks up from the working folder to the
+    // first `.git`, so every folder above it counts as a place.
+    let mut up = cwd.parent();
+    while let Some(d) = up {
+        if d.join(".git").exists() {
+            places.push(d.to_path_buf());
+            break;
+        }
+        up = d.parent();
+    }
     // A `.git` file redirects to another git folder (a linked worktree or a
-    // submodule): that folder and its common folder count too.
+    // submodule): that folder and its common folder count too. A `.git`
+    // folder with a `commondir` file has a common folder elsewhere, and the
+    // repository's `core.worktree` names a work tree (review S-14).
     let mut more = Vec::new();
+    let common_and_worktree = |gd: &Path, more: &mut Vec<PathBuf>| {
+        if let Ok(cd) = std::fs::read_to_string(gd.join("commondir")) {
+            let cd = cd.trim();
+            more.push(if Path::new(cd).is_absolute() { PathBuf::from(cd) } else { gd.join(cd) });
+        }
+        if let Ok(cfg) = std::fs::read_to_string(gd.join("config")) {
+            for line in cfg.lines() {
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("worktree").map(str::trim_start).and_then(|r| r.strip_prefix('=')) {
+                    let v = v.trim().trim_matches('"');
+                    more.push(if Path::new(v).is_absolute() { PathBuf::from(v) } else { gd.join(v) });
+                }
+            }
+        }
+    };
     for p in &places {
-        if let Ok(t) = std::fs::read_to_string(p.join(".git")) {
+        let dotgit = p.join(".git");
+        if let Ok(t) = std::fs::read_to_string(&dotgit) {
             if let Some(g) = t.lines().find_map(|l| l.strip_prefix("gitdir:")).map(|g| g.trim()) {
                 let gd = if Path::new(g).is_absolute() { PathBuf::from(g) } else { p.join(g) };
-                if let Ok(cd) = std::fs::read_to_string(gd.join("commondir")) {
-                    let cd = cd.trim();
-                    more.push(if Path::new(cd).is_absolute() { PathBuf::from(cd) } else { gd.join(cd) });
-                }
+                common_and_worktree(&gd, &mut more);
                 more.push(gd);
             }
+        } else if dotgit.is_dir() {
+            common_and_worktree(&dotgit, &mut more);
+        } else if p.join("HEAD").is_file() {
+            // A bare repository or a git folder named directly.
+            common_and_worktree(p, &mut more);
         }
     }
     places.extend(more);
@@ -1970,7 +2008,7 @@ pub async fn remote_heads(mirror: &Path, remote: &Remote) -> Result<std::collect
 pub async fn push_checked(mirror: &Path, remote: &Remote, sha: &str, branch: &str, lease: &str) -> Result<()> {
     if remote.url.starts_with('/') {
         let git = super::tools::git_pin()?;
-        super::tools::check_target_not_symbolic(&git.path, Path::new(&remote.url), branch).map_err(|why| anyhow::Error::new(PushUnverified(why)))?;
+        super::tools::check_target_not_symbolic(git, Path::new(&remote.url), branch).map_err(|why| anyhow::Error::new(PushUnverified(why)))?;
     }
     let before = remote_heads(mirror, remote).await?;
     push_leased(mirror, remote, sha, branch, lease).await?;
@@ -2203,10 +2241,15 @@ pub struct CommandRun {
     pub status: &'static str,
     /// The end of the combined output.
     pub output: String,
-    /// The command ran inside the operating-system sandbox, set only by the
-    /// code path that started the sandbox and saw it apply (review P9-01;
-    /// the package "sandboxed commands"). False until then.
+    /// The command ran sandboxed in the sense a merge by code requires: it
+    /// ran inside the operating-system sandbox (`inside_sandbox`) and that
+    /// sandbox counts as proof ([`crate::sandbox::command::Mechanism::counts_for_merge`]:
+    /// not on macOS, not on Linux with the network on). Set only by the code
+    /// path that started the sandbox and saw it apply (review P9-01).
     pub sandboxed: bool,
+    /// The command ran inside the operating-system sandbox, which the probe
+    /// saw apply.
+    pub inside_sandbox: bool,
 }
 
 /// Most bytes of test output kept in memory: the tail (stdout and stderr
@@ -2292,7 +2335,7 @@ pub async fn run_command(
 ) -> Result<CommandRun> {
     use tokio::io::AsyncReadExt;
     let Some(command) = command.filter(|c| !c.trim().is_empty()) else {
-        return Ok(CommandRun { status: "not_run", output: String::new(), sandboxed: false });
+        return Ok(CommandRun { status: "not_run", output: String::new(), sandboxed: false, inside_sandbox: false });
     };
     // The sandbox (package "sandboxed commands"): the command runs inside it
     // only after the probe saw it apply; else, only where the repository
@@ -2300,7 +2343,7 @@ pub async fn run_command(
     use crate::sandbox::command as sbx;
     let wt_c = wt.canonicalize().with_context(|| format!("the checkout {}", wt.display()))?;
     let mut private: Option<sbx::Private> = None;
-    let (program, args, sandboxed) = match sbx::mechanism() {
+    let (program, args, sandboxed, inside_sandbox) = match sbx::mechanism() {
         Some(m) => {
             let p = sbx::Private::new(&wt_c)?;
             match sbx::probe(&m, &wt_c, &p.0, policy).await {
@@ -2309,18 +2352,20 @@ pub async fn run_command(
                     let extra: Vec<PathBuf> = sbx::EXTRA_WRITE.with(|e| e.borrow().clone());
                     #[cfg(not(test))]
                     let extra: Vec<PathBuf> = Vec::new();
-                    let (prog, args) = sbx::wrapped(&m, &wt_c, &p.0, policy, &extra, command);
+                    let (_, args) = sbx::wrapped(&m, &wt_c, &p.0, policy, &extra, command);
+                    // The pinned tool's hash, right before the start.
+                    let prog = m.program()?;
                     private = Some(p);
-                    (prog, args, true)
+                    (prog, args, m.counts_for_merge(policy), true)
                 }
                 Err(e) if policy.allow_unsandboxed => {
                     tracing::warn!("work: the command sandbox did not apply ({e:#}); running unsandboxed as the repository allows");
-                    (PathBuf::from("/bin/sh"), vec!["-c".to_string(), command.to_string()], false)
+                    (PathBuf::from("/bin/sh"), vec!["-c".to_string(), command.to_string()], false, false)
                 }
                 Err(e) => return Err(anyhow::Error::new(sbx::SandboxRefused(format!("{e:#}")))),
             }
         }
-        None if policy.allow_unsandboxed => (PathBuf::from("/bin/sh"), vec!["-c".to_string(), command.to_string()], false),
+        None if policy.allow_unsandboxed => (PathBuf::from("/bin/sh"), vec!["-c".to_string(), command.to_string()], false, false),
         None => return Err(anyhow::Error::new(sbx::SandboxRefused("no sandbox tool on this machine".into()))),
     };
     let mut cmd = tokio::process::Command::new(&program);
@@ -2406,8 +2451,8 @@ pub async fn run_command(
     let chars: Vec<char> = text.chars().collect();
     let kept: String = chars[chars.len().saturating_sub(COMMAND_OUTPUT_CHARS)..].iter().collect();
     Ok(match status {
-        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()), sandboxed },
-        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept, sandboxed },
+        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()), sandboxed, inside_sandbox },
+        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept, sandboxed, inside_sandbox },
     })
 }
 
@@ -2476,6 +2521,18 @@ mod tests {
         std::fs::write(root.join("linked/.git"), format!("gitdir: {live_s}/.git\n")).unwrap();
         assert!(refused(git(&root.join("linked"), &["config", "x.y", "z"]).await.unwrap_err()));
         assert!(std::fs::read_to_string(root.join("live/.git/config")).unwrap().find("[x]").is_none(), "the live repository was not written");
+        // Review S-14: `-c core.worktree=`, a `.git` folder with `commondir`,
+        // the repository's own core.worktree, and discovery from a folder
+        // below a live work tree.
+        assert!(refused(run(&safe, &["-c".into(), format!("core.worktree={live_s}")], &["status"], &[]).await.unwrap_err()));
+        std::fs::write(safe.join(".git/commondir"), format!("{live_s}/.git\n")).unwrap();
+        assert!(refused(git(&safe, &["config", "x.y", "z"]).await.unwrap_err()));
+        std::fs::remove_file(safe.join(".git/commondir")).unwrap();
+        std::process::Command::new("git").arg("--git-dir").arg(safe.join(".git")).args(["config", "core.worktree", &live_s]).status().unwrap();
+        assert!(refused(git(&safe, &["status"]).await.unwrap_err()));
+        std::process::Command::new("git").arg("--git-dir").arg(safe.join(".git")).args(["config", "--unset", "core.worktree"]).status().unwrap();
+        std::fs::create_dir_all(root.join("live/sub")).unwrap();
+        assert!(refused(git(&root.join("live/sub"), &["status"]).await.unwrap_err()), "discovery from below the live folder");
         // Inherited GIT_DIR does not reach git.
         std::env::set_var("GIT_WORK_TREE", &live_s);
         let o = git(&safe, &["rev-parse", "--show-toplevel"]).await.unwrap();
@@ -2494,17 +2551,22 @@ mod tests {
         assert_eq!(r.status, "passed");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!mark.exists(), "the background process was ended with the command");
-        // A process outside the group, carrying the marker of a run folder.
-        let run_dir = d.path().join("run-7-tests");
+        // Review S-06: a process outside the group, working in a run folder
+        // that was REMOVED before the clean-up, is found by the folder's name
+        // (the clean-up never lists existing folders) and killed.
+        let repo_dir = d.path().join("acme__widget");
+        let run_dir = repo_dir.join("run-7-tests-0123abcd");
         std::fs::create_dir_all(&run_dir).unwrap();
         let mut child = std::process::Command::new("sleep");
         {
             use std::os::unix::process::CommandExt;
             child.process_group(0);
         }
-        let mut child = child.arg("30").env(COMMAND_MARKER, &run_dir).current_dir(&run_dir).spawn().unwrap();
+        let mut child = child.arg("30").current_dir(&run_dir).spawn().unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(crate::sandbox::command::kill_marked(std::slice::from_ref(&run_dir)) >= 1);
+        std::fs::remove_dir_all(&run_dir).unwrap();
+        let prefix = crate::sandbox::command::run_prefix(&repo_dir, 7);
+        assert!(crate::sandbox::command::kill_marked(&[prefix]) >= 1);
         let status = child.wait().unwrap();
         assert!(!status.success(), "killed");
     }

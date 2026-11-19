@@ -419,7 +419,9 @@ max_runtime_hours = 12
 # # installation names), the unit generator (chores/deploy) and the
 # # settings templates.
 # # install_paths = ["tools/**", "chores/deploy/**", "nucleus.toml.example", ".env.example"]
-# # migration_paths = []                     # folders holding migrations (Rust ones are found by content)
+# # Folders holding migrations (Rust ones are also found by content).
+# # Required with allow_merge = true: [] states that there are none.
+# # migration_paths = []
 # # allow_merge = false                      # true allows result mode merge for this repository
 # # default_branch = "main"                 # default: the remote's HEAD
 # # pr_issue_keyword = "Closes"             # or "Refs" to link without closing
@@ -437,13 +439,18 @@ max_runtime_hours = 12
 # # The build and test commands run in the operating system's sandbox
 # # (macOS Seatbelt, Linux bubblewrap): they write only their checkout and a
 # # private temporary folder, and read the system folders and these paths.
+# # The developer tools (Xcode, the Command Line Tools, /usr) are readable
+# # without a setting; `nucleus sandbox doctor` names what a repository's
+# # programs need.
 # # sandbox_read_paths = ["~/.cargo", "~/.rustup"]
 # # The network for the commands (dependency downloads). On Linux it also
 # # gives them the host's abstract unix sockets: --share-net keeps the host's
-# # network namespace and no bubblewrap option separates them.
+# # network namespace and no bubblewrap option separates them; such a
+# # repository is never merged by code there. On macOS unix sockets stay closed.
 # # sandbox_network = false
 # # Run the commands without a sandbox where none can be set up; such a run is
-# # never merged by code.
+# # never merged by code, and while any repository sets this, no repository of
+# # the instance is merged by code.
 # # allow_unsandboxed_commands = false
 #
 # [work.github]

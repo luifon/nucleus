@@ -150,7 +150,7 @@ pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(
             }
             let real = crate::instance::resolve(Path::new(&url)).context("resolving a scratch remote")?;
             let git = super::tools::git_pin()?;
-            if let Err(why) = super::tools::verify_local_remote(&git.path, &real, ws) {
+            if let Err(why) = super::tools::verify_local_remote(git, &real, ws) {
                 bail!("work cannot start in a test instance: the scratch remote of {}: {why}", r.repo);
             }
             remotes.push(real);

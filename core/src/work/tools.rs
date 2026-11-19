@@ -158,7 +158,7 @@ impl TestInstanceGuard {
             // The scratch repository, verified by git's own answers right
             // before the command that names it (review P10-02).
             let git = git_pin().map_err(|e| format!("{e:#}"))?;
-            verify_local_remote(&git.path, &real, &self.workspace_root).map_err(|why| format!("git {sub} to {remote:?}: {why}"))
+            verify_local_remote(git, &real, &self.workspace_root).map_err(|why| format!("git {sub} to {remote:?}: {why}"))
         } else {
             Err(format!("git {sub} to {remote:?}: not the scratch repository of a work repository"))
         }
@@ -173,13 +173,17 @@ impl TestInstanceGuard {
 /// `commondir` file, no linked worktrees, no object alternates, no
 /// `include`/`includeIf` in its configuration (`git config --local
 /// --get-regexp ^include`), and no symbolic ref below `refs/heads`
-/// (`git for-each-ref --format=%(symref) refs/heads/`). `git` is the pinned
-/// executable, started with no global or system configuration.
-pub fn verify_local_remote(git: &Path, remote: &Path, workspace_root: &Path) -> std::result::Result<(), String> {
+/// (`git for-each-ref --format=%(symref) refs/heads/`), and no entry inside
+/// the git folder is a link (review S-02). `git` is the pinned executable,
+/// its hash checked before each start, with no global or system
+/// configuration.
+pub fn verify_local_remote(git: &Pin, remote: &Path, workspace_root: &Path) -> std::result::Result<(), String> {
     let run = |args: &[&str]| -> std::result::Result<(Option<i32>, String), String> {
-        let o = std::process::Command::new(git)
-            .arg("-C")
-            .arg(remote)
+        // The pinned git, its hash checked right before each start (review
+        // S-13); the remote is the working folder (no `-C`).
+        git.verify()?;
+        let o = std::process::Command::new(&git.path)
+            .current_dir(remote)
             .args(args)
             .env_clear()
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -203,6 +207,22 @@ pub fn verify_local_remote(git: &Path, remote: &Path, workspace_root: &Path) -> 
     }
     if gd == ws || !gd.starts_with(&ws) {
         return Err(format!("its git folder {} is not strictly inside the workspace root", gd.display()));
+    }
+    // No entry anywhere inside the git folder is a link (review S-02): a
+    // `refs` or `objects` folder linked to another repository would make a
+    // push write that repository. Walked without following links; the first
+    // link refuses.
+    let mut stack = vec![gd.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).map_err(|e| format!("reading {}: {e}", dir.display()))?.flatten() {
+            let md = std::fs::symlink_metadata(e.path()).map_err(|e| format!("reading an entry: {e}"))?;
+            if md.file_type().is_symlink() {
+                return Err(format!("{} inside its git folder is a link", e.path().display()));
+            }
+            if md.is_dir() {
+                stack.push(e.path());
+            }
+        }
     }
     if std::fs::read_dir(gd.join("worktrees")).map(|mut d| d.next().is_some()).unwrap_or(false) {
         return Err("it has linked worktrees".into());
@@ -229,10 +249,10 @@ pub fn verify_local_remote(git: &Path, remote: &Path, workspace_root: &Path) -> 
 /// symbolic ref but a detached HEAD; instead exit with non-zero status
 /// silently"). `for-each-ref` omits a dangling one, so the push target is
 /// read by name.
-pub fn check_target_not_symbolic(git: &Path, remote: &Path, branch: &str) -> std::result::Result<(), String> {
-    let o = std::process::Command::new(git)
-        .arg("-C")
-        .arg(remote)
+pub fn check_target_not_symbolic(git: &Pin, remote: &Path, branch: &str) -> std::result::Result<(), String> {
+    git.verify()?;
+    let o = std::process::Command::new(&git.path)
+        .current_dir(remote)
         .args(["symbolic-ref", "-q", &format!("refs/heads/{branch}")])
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -445,7 +465,7 @@ mod tests {
         std::fs::create_dir_all(ws.join("scratch")).unwrap();
         std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(ws.join("scratch/remote.git")).status().unwrap();
         std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(root.join("external.git")).status().unwrap();
-        let git = git_pin().unwrap().path.clone();
+        let git = git_pin().unwrap().clone();
         assert_eq!(verify_local_remote(&git, &ws.join("scratch/remote.git"), &ws), Ok(()));
         // A folder whose .git file points outside the workspace (review P10-02).
         std::fs::create_dir_all(ws.join("scratch/pointer")).unwrap();
@@ -465,6 +485,20 @@ mod tests {
         assert_eq!(check_target_not_symbolic(&git, &r, "nucleus/run-1"), Ok(()));
         std::process::Command::new("git").arg("--git-dir").arg(&r).args(["symbolic-ref", "refs/heads/nucleus/run-1", "refs/heads/release"]).status().unwrap();
         assert!(check_target_not_symbolic(&git, &r, "nucleus/run-1").is_err(), "a dangling symbolic ref is found by name");
+        // Review S-02: a scratch remote whose refs/heads and objects folders
+        // are links to an outside repository is refused (git's answers alone
+        // pass it, and a push writes the outside repository).
+        let linked = ws.join("scratch/linked.git");
+        std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&linked).status().unwrap();
+        for sub in ["refs/heads", "objects"] {
+            std::fs::remove_dir_all(linked.join(sub)).unwrap();
+            std::os::unix::fs::symlink(root.join("external.git").join(sub), linked.join(sub)).unwrap();
+        }
+        let e = verify_local_remote(&git, &linked, &ws).unwrap_err();
+        assert!(e.contains("is a link"), "{e}");
+        // The same check before a command that names it, in the guard.
+        let g = TestInstanceGuard { remotes: vec![linked.clone()], clones_dir: root.join("clones"), workspace_root: ws.clone() };
+        assert!(g.check_git(&["push", &linked.to_string_lossy(), "x:refs/heads/nucleus/run-1"]).unwrap_err().contains("is a link"));
     }
 
     #[test]
@@ -533,10 +567,15 @@ mod tests {
                 // `bwrap`) with a code-made profile or arguments and a fixed
                 // probe command; no agent text in its arguments.
                 "../sandbox/command.rs:Command::new(",
-                // The run's clean-up: `/usr/sbin/lsof -a -d cwd -u <uid>
-                // -Fpn` on macOS, fixed arguments and this process's user
-                // id; it reads working folders and passes nothing from an
-                // agent (review P9-03).
+                // The doctor's per-repository probe (review S-03): the
+                // pinned sandbox tool around `<program> --version`, the
+                // program being the first word of the operator's configured
+                // build or test command, resolved on this machine.
+                "../sandbox/command.rs:Command::new(",
+                // The run's clean-up: `/usr/sbin/lsof -a -u <uid> -Fpn` on
+                // macOS, fixed arguments and this process's user id; it reads
+                // working folders and open files and passes nothing from an
+                // agent (reviews P9-03, S-06).
                 "../sandbox/command.rs:Command::new(",
                 "../sandbox/command.rs:std::process::Command",
                 // The repository's own test command (`sh -c`, or the

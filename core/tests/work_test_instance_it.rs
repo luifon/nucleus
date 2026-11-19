@@ -99,7 +99,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         sandbox_read_paths: vec![],
         sandbox_network: false,
         allow_unsandboxed_commands: false,
-        migration_paths: vec![],
+        migration_paths: None,
     });
 
     // A repository whose remote is not a scratch repository: refused before

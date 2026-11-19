@@ -1663,9 +1663,12 @@ pub struct WorkRepo {
     pub allow_unsandboxed_commands: bool,
     /// Globs of paths that hold this repository's database migrations
     /// (review P10-03): a run that changes one is published as a branch,
-    /// besides the Rust rule for Nucleus-style migrations. Optional.
+    /// besides the Rust rule for Nucleus-style migrations. Required (set
+    /// explicitly) with `allow_merge = true` (review S-10): an explicit
+    /// empty list is the operator's statement that the repository has no
+    /// migrations; unset, the repository is refused at load.
     #[serde(default)]
-    pub migration_paths: Vec<String>,
+    pub migration_paths: Option<Vec<String>>,
 }
 
 impl WorkRepo {
@@ -2165,6 +2168,20 @@ impl Default for WorkGithubConfig {
 }
 
 impl WorkConfig {
+    /// Why no repository of this instance is merged by code: one or more
+    /// repositories allow unsandboxed commands (review S-09), whose commands
+    /// could write any run's gate rows. `None` when none does.
+    pub fn merge_blocked_by_unsandboxed(&self) -> Option<String> {
+        let open: Vec<&str> = self.repos.iter().filter(|r| r.allow_unsandboxed_commands).map(|r| r.repo.as_str()).collect();
+        (!open.is_empty()).then(|| {
+            format!(
+                "allow_unsandboxed_commands is set for {}: while any repository of this instance may run unsandboxed commands, \
+                 no repository is merged by code",
+                open.join(", ")
+            )
+        })
+    }
+
     /// The `live_paths` of every repository, as paths.
     pub fn live_paths(&self) -> Vec<PathBuf> {
         self.repos.iter().flat_map(|r| r.live_paths.iter().map(|p| expand_home(p))).collect()
@@ -2191,6 +2208,13 @@ impl WorkConfig {
             // listed (review P10-04).
             if r.allow_merge && r.install_paths.is_empty() {
                 bail!("[[work.repos]] {}: allow_merge needs install_paths listing every file the installation reads", r.repo);
+            }
+            if r.allow_merge && r.migration_paths.is_none() {
+                bail!(
+                    "[[work.repos]] {}: allow_merge needs migration_paths set explicitly: the folders that hold the repository's \
+                     migrations, or [] to state that it has none",
+                    r.repo
+                );
             }
             for p in &r.live_paths {
                 if !(p.starts_with('/') || p.starts_with("~/")) {
@@ -3947,13 +3971,16 @@ mod work_run_settings_tests {
             sandbox_read_paths: vec![],
             sandbox_network: false,
             allow_unsandboxed_commands: false,
-            migration_paths: vec![],
+            migration_paths: None,
         });
         w.validate().unwrap();
         // Review P10-04: allow_merge needs the installation inputs listed.
         w.repos[0].allow_merge = true;
         assert!(w.validate().unwrap_err().to_string().contains("install_paths"));
         w.repos[0].install_paths = vec!["tools/**".into()];
+        // Review S-10: and migration_paths set explicitly ([] states none).
+        assert!(w.validate().unwrap_err().to_string().contains("migration_paths"));
+        w.repos[0].migration_paths = Some(vec![]);
         w.validate().unwrap();
         w.repos[0].env_pass.push("NPM_TOKEN".into());
         let e = w.validate().unwrap_err().to_string();
@@ -3979,7 +4006,7 @@ mod work_run_settings_tests {
             sandbox_read_paths: vec![],
             sandbox_network: false,
             allow_unsandboxed_commands: false,
-            migration_paths: vec![],
+            migration_paths: None,
         };
         for b in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");

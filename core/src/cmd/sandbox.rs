@@ -243,6 +243,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 if let Some(w) = crate::sandbox::command::network_warning(&open) {
                     checks.push(doctor::Check { name: "command-sandbox-network".into(), status: doctor::Status::Warn, detail: w, fix: None });
                 }
+                // Review S-09: one repository's unsandboxed commands stop
+                // merges for every repository.
+                if let Some(w) = settings.work.merge_blocked_by_unsandboxed() {
+                    checks.push(doctor::Check { name: "command-sandbox-unsandboxed".into(), status: doctor::Status::Warn, detail: w, fix: None });
+                }
+                // Review S-03: whether each repository's programs start
+                // inside the sandbox, and which paths to add when not.
+                for line in crate::sandbox::command::program_probes(&settings.work, &ws).await {
+                    checks.push(line);
+                }
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&checks)?);

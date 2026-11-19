@@ -3351,15 +3351,13 @@ Mac they run.
   (`try_lock(run_lock_name(id))`), the same lock P10's publishing step runs
   under; the runs the tick visits for node clones (`runs_with_node_clones`)
   are stepped under it too. P8 does not touch the publishing step.
-- **"Ran sandboxed" (P9-01).** The node's run starts no sandbox; its answer
-  carries `CloneRan::sandboxed` from the node's `CommandRun::sandboxed`
-  (false today). The control plane does not take a node's `true`:
-  `remote::build_check` returns `CommandRun { sandboxed: false }` whatever
-  the node says, and the item's `build_sandboxed` is stored false, so a run
-  with an item built on a node is published as `branch`, never merged by
-  code, until the package "sandboxed commands" defines how a node's
-  sandbox is proven. Test: the two-node acceptance test reads
-  `build_sandboxed = 0` for both items.
+- **"Ran sandboxed" (P9-01).** Superseded by the package "sandboxed
+  commands" and its fix round (review S-11): a node runs its build check in
+  its own sandbox, and the control plane records the node's statement
+  (`CloneRan::sandboxed`) as the item's `build_sandboxed`; the control plane
+  cannot observe the node's sandbox, so a merge by code can rest on that
+  statement alone. The two-node acceptance test expects the node's
+  statement.
 - **Files written into a clone or checkout on a node.** None: the node
   makes clones and the build checkout with `git::prepare_clone_at` (a git
   clone into a new folder), and writes its bundle and record files only into
@@ -3774,3 +3772,124 @@ cargo test -p nucleus-core --lib -- sandbox::command work::pipeline::tests::run:
 `linux_etc_shows_only_what_a_build_reads` and
 `linux_abstract_sockets_are_closed_without_the_network`, which need
 `python3` inside the sandbox.)
+
+## Package: sandboxed commands, fix round
+
+Review of 7a11b69b, 35a7ca08, 541e0bac and c93b807f: 4 high, 7 medium,
+7 low. Each finding was confirmed against the code; each high and medium
+one has a test that fails without its fix.
+
+| Finding | Fix | Test (where it runs) |
+|---|---|---|
+| S-01 (high) network on reaches every unix socket | macOS: `(allow network*)` then `(deny network-outbound (remote unix-socket))`: internet connections only. Linux: a repository with the network on does not count as sandboxed (`Mechanism::counts_for_merge`), so it is never merged by code; the doctor and `nucleus.toml.example` say so | `with_the_network_on_no_unix_socket_outside_is_reachable` (every platform), `only_a_closed_linux_sandbox_counts_for_a_merge`, `linux_abstract_sockets_are_closed_without_the_network` (Linux) |
+| S-02 (high) links inside a scratch remote's git folder | the whole git folder is walked without following links; the first link refuses; at the instance check, the context, and before every command that names the remote | `a_scratch_remote_must_be_the_repository_it_names` (the review's reproduction) |
+| S-03 (high) default-deny view broke existing test commands | (a) developer tools are system paths: macOS `/Applications/Xcode.app` and `/private/var/db/xcode_select_link` (and `/Library/Developer/CommandLineTools` under `/Library`), with the metadata of the folders above them; Linux `/usr`. (b) `nucleus sandbox doctor` starts each program of each repository's build and test commands inside the sandbox (`--version` only) and names the folders to add. (c) the live changes below | `macos_the_developer_tools_compile_and_link` (macOS), `the_doctor_names_the_folder_a_program_needs` |
+| S-04 (medium) process list and arguments readable | macOS: `(deny process-info*)`, `(allow process-info* (target self))`, and `sysctl-read` only for a named list (`hw.`, `kern.os`, `machdep.cpu.` prefixes and named values) | `macos_other_processes_are_not_listed` (macOS) |
+| S-05 (high) launchd reachable | see "launchd" below: the macOS sandbox does not count for a merge | `macos_the_service_manager_query_fails_inside` (macOS), `only_a_closed_linux_sandbox_counts_for_a_merge` |
+| S-06 (medium) leftovers reach later checkouts | every check and test checkout has a random part in its name (the private folder already had one), so no name is used twice; the clean-up matches the run's folder names as text (`<repo>/run-<r>-`) against every process's working folder and open files (`lsof -a -u <uid> -Fpn` names a removed folder; Linux `/proc/<pid>/cwd`, `/fd/*`, the marker), so removed folders are still found | `no_process_of_a_command_outlives_it` (the folder is removed before the clean-up) |
+| S-07 (medium) letter case in read paths | compared by device and inode of the path and every folder above it, and without case on macOS; links resolved | `a_protected_folder_in_another_letter_case_or_through_a_link_is_refused` |
+| S-08 (medium) bwrap from PATH | `/usr/bin/bwrap` or `/bin/bwrap` only, owned by root with no folder on its path writable by others, pinned by SHA-256 and checked before every start | `a_changed_sandbox_tool_is_never_started` |
+| S-09 (medium) one repository's unsandboxed commands reach every run | while any repository allows unsandboxed commands, no repository is merged by code; the doctor (`command-sandbox-unsandboxed`) and `work show` (`merge by code: off — …`) say why | `another_repository_with_unsandboxed_commands_stops_every_merge`, `a_merge_needs_commands_recorded_as_sandboxed`, `cmd::work::tests::show_json_is_valid_json` |
+| S-10 (medium) SQL migrations merged | `allow_merge = true` needs `migration_paths` set explicitly (`[]` states none); refused at load otherwise | `config::work_run_settings_tests::env_pass_refuses_reserved_and_credential_names` |
+| S-11 (low) node statement | the notes corrected (above); the table below says a merge can rest on a node's statement | — |
+| S-12 (low) review errors fail the run | every error inside the independent review makes the run a branch | `an_error_in_the_independent_review_gives_branch` |
+| S-13 (low) two git starts bypass the pin | both check the pinned hash right before the start and use the remote as the working folder instead of `-C` | the scratch-remote test; the spawn-site list |
+| S-14 (low) three ways git selects folders | the guard also reads `-c core.worktree=`, a `.git` folder's `commondir`, the repository's `core.worktree`, and the first `.git` above the working folder | `the_guard_sees_every_way_into_a_live_folder` |
+| S-15 (low) installer walk | `$repo/` and `$here/` references (with `..`) are walked; the hook binary's crate (`tools/hooks/delete-guard`) is under `tools/**`; the `nucleus` binary itself is the product, not an installation input | `the_installation_inputs_of_this_repository_are_listed` |
+| S-16 (low) `/opt/homebrew` whole | only `bin`, `sbin`, `lib`, `opt`, `Cellar`, `share`, `include`, `Frameworks` | `macos_homebrew_logs_and_outside_metadata_are_hidden` (macOS) |
+| S-17 (low) metadata of every path | `file-read-metadata` only for the readable and writable places, the folders above them, and the aliases `/tmp`, `/var`, `/etc` | the same test |
+| S-18 (low) hard links in the builder's clone | the issue path's tests ran in the builder's clone; package P11 removed that path: every test run is in a fresh checkout of the joined commit | — |
+
+### launchd (S-05)
+
+The profile's default already denies every Mach service lookup; the
+allowed list (`sandbox::command::MACH_LOOKUPS`) is empty, because a build
+was observed to need none (`cargo test` of a crate, a C compile through
+`xcrun`). launchd is not reached by a lookup but by the bootstrap port.
+Tried, read-only, each added to the generated profile, with `launchctl
+print gui/<uid>`: `(deny mach-lookup)`, `(deny mach*)`, `(deny
+mach-bootstrap)`, `(deny ipc*)`, `(deny mach-task-special-port*)`, `(deny
+mach-host*)`, `(deny system*)`, `(deny iokit*)`, `(deny
+mach-priv-host-port)`, `(deny mach-kernel-endpoint)`,
+`(deny user-preference*)`: none stopped it. `(deny process-info*)` (the
+S-04 fix) does: `launchctl` ends with a trap, and with the process's own
+information allowed, launchd answers "Could not print domain: 1: Operation
+not permitted". That shows launchd checks the caller for this request; it
+does not show that every request (a job submitted, a job started or
+stopped) is refused, and that was not tried (no job is registered in the
+operator's domain). So the facility cannot be shown to deny the service
+manager. The fact is stored as code: on macOS `CommandRun::sandboxed` is
+false (`Mechanism::counts_for_merge`) while `inside_sandbox` is true, so
+"ran sandboxed" is never recorded on macOS and no merge by code rests on
+the macOS sandbox, until the operator decides on a test of it. The doctor
+line says the commands run sandboxed; the merge rule is in `work show`'s
+forced reason ("did not run sandboxed").
+
+### Properties
+
+macOS (Seatbelt):
+
+| Property | Status |
+|---|---|
+| Writes only the checkout and the private folder (new names per command) | verified by a run |
+| Reads only system paths, the developer tools and listed paths; not Homebrew's `var`/`etc` | verified by a run |
+| Metadata only of the readable places and the folders above them | verified by a run |
+| A listed path in another letter case or through a link | refused at load (tested); Seatbelt checks the resolved path (the review's run) |
+| Process list and arguments of other processes | does not hold any more: refused (verified by a run) |
+| Signals to outside processes | verified by a run |
+| Unix sockets outside, network off and on | verified by a run (refused in both) |
+| Internet connections with the network on | verified by a run |
+| launchd | does not hold as proof: the query is refused (verified by a run), other requests not tried; the sandbox does not count for a merge |
+| A process outliving the command | does not hold: it can stay (own session) inside the sandbox; its write places are never used again; the clean-up kills it when its working folder or an open file is under the run's folders (verified by a run); one that moved to `/` with no file open there is not found |
+| Pasteboard, keychain, Spotlight, notifyd | refused (the review's run, not repeated) |
+| Hard link that already exists in a checkout | does not hold (the review's run); checkouts are fresh clones without hard links |
+
+Linux (bubblewrap):
+
+| Property | Status |
+|---|---|
+| Writes only the checkout and the private folder; root and bind parents read-only | verified by a run (the Linux report, `--remount-ro /`) |
+| Reads only system paths and listed paths | verified by a run |
+| `/etc` file by file | written from documentation; to run (filter below) |
+| Process list of the host | verified by a run (PID namespace) |
+| Signals to outside processes | verified by a run |
+| Unix path sockets outside | verified by a run |
+| Abstract unix sockets with the network off / on | verified by a run: refused / reachable; with the network on the run does not count for a merge |
+| No process left behind | verified by a run |
+| Nested user namespaces (`--disable-userns`) | written from documentation |
+| The pinned bubblewrap | written; the pin test runs on every platform |
+| A node's statement | a merge by code can rest on a node's statement alone; the Linux path behind it is the one above |
+
+On the Linux machine, the Linux-only and changed tests:
+
+```text
+cargo test -p nucleus-core --lib -- sandbox::command work::pipeline::tests::run::test_code_cannot_write_the_gate_rows work::pipeline::tests::run::a_merge_needs_commands_recorded_as_sandboxed work::pipeline::tests::run::another_repository_with_unsandboxed_commands_stops_every_merge work::git::tests::no_process_of_a_command_outlives_it work::tools::tests::a_scratch_remote_must_be_the_repository_it_names
+cargo test -p nucleus-core --test work_test_instance_publish_it
+```
+
+### Changes for a live instance
+
+- Every repository command (build checks, test runs) runs in the sandbox
+  with a default-deny view. Before its commands run again, an existing
+  repository must set, from `nucleus sandbox doctor`'s per-repository lines:
+  `sandbox_read_paths` with its toolchains under the home folder (for
+  example `~/.cargo`, `~/.rustup`, a Node installation such as `~/.nvm`);
+  `sandbox_network = true` when the commands download dependencies (on
+  Linux that also exposes the host's abstract unix sockets and ends merges
+  by code for the repository); or `allow_unsandboxed_commands = true`,
+  which runs them without a sandbox, never merges that repository, and,
+  while set on any repository, ends merges by code for every repository of
+  the instance.
+- The developer tools (Xcode, the Command Line Tools) are readable without
+  a setting.
+- `TMPDIR` and `XDG_CACHE_HOME` point to a private folder removed after
+  each command: tool caches there are not kept between commands.
+- On macOS no repository is merged by code (S-05); merge-mode runs are
+  published as branches with the reason.
+- `allow_merge = true` needs `migration_paths` set (`[]` for none) and
+  `install_paths`.
+- On Linux bubblewrap must be at `/usr/bin/bwrap` or `/bin/bwrap`, owned by
+  root, with unprivileged user namespaces and `--disable-userns` (0.8.0 or
+  later).
+- A node runs its build check with no read paths and no network, whatever
+  the repository's settings (unchanged; the node's statement counts).

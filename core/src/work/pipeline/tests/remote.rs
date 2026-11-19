@@ -255,9 +255,9 @@ async fn a_two_item_run_builds_one_item_on_each_node_and_joins_as_built_locally(
         let remote_tree = integration_tree(&f).await;
         // P9-01's fact: a build check on a node is recorded as the node
         // stated it (package "sandboxed commands"): true when the node's own
-        // wrapper started the sandbox and saw it apply, which on this test
-        // machine depends on its sandbox tool.
-        let expect = crate::sandbox::command::mechanism().is_some() as i64;
+        // wrapper started the sandbox, saw it apply, and that sandbox counts
+        // for a merge (review S-05: not on macOS).
+        let expect = crate::sandbox::command::mechanism().is_some_and(|m| m.counts_for_merge(&Default::default())) as i64;
         let sandboxed: Vec<i64> = sqlx::query_scalar("SELECT COALESCE(build_sandboxed, 0) FROM items WHERE run_id = 1").fetch_all(&f.ctx.db).await.unwrap();
         assert_eq!(sandboxed, vec![expect, expect]);
         // The node clones are deleted after the join.

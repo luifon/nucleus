@@ -397,7 +397,7 @@ thread_local! {
 async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration) -> Result<git::CommandRun> {
     let repo = repo_cfg(ctx, run)?;
     let Some(command) = repo.build_check_command() else {
-        return Ok(git::CommandRun { status: "not_run", output: String::new(), sandboxed: false });
+        return Ok(git::CommandRun { status: "not_run", output: String::new(), sandboxed: false, inside_sandbox: false });
     };
     if let Some(node) = item.host.as_deref() {
         // On the node, in the item's clone, with the node's own command
@@ -408,7 +408,7 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
             Err(e) if e.downcast_ref::<super::remote::NodeBusy>().is_some() => Err(e),
             Err(e) => {
                 super::remote::avoid(ctx, item.id, node).await?;
-                Ok(git::CommandRun { status: "failed", output: format!("the build check on node {node} failed: {e:#}"), sandboxed: false })
+                Ok(git::CommandRun { status: "failed", output: format!("the build check on node {node} failed: {e:#}"), sandboxed: false, inside_sandbox: false })
             }
         };
     }
@@ -419,7 +419,9 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
     let head = item.head_sha.as_deref().context("a collected item has no commit")?;
     let wd = clones_dir(ctx)?;
     let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
-    let dir = git::RemoveOnDrop(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}", run.id, item.seq)));
+    // A new name for every check (review S-06): a process left behind by an
+    // earlier command never finds its folder made again.
+    let dir = git::RemoveOnDrop(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}-{}", run.id, item.seq, uuid::Uuid::new_v4().simple())));
     git::prepare_clone_at(&mirror, &dir.0, head, &check_pin_ref(run, item)).await?;
     git::run_command(&dir.0, Some(command), timeout, &repo.env_pass, &repo.command_policy()).await
 }
@@ -897,25 +899,34 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
     }
     // Leftover processes of the run's repository commands (review P9-03).
     if let Ok(wd) = clones_dir(ctx) {
-        let base = git::repo_dir(&wd, &run.repo);
-        let prefixes: Vec<PathBuf> = std::fs::read_dir(&base)
-            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("run-{}-", run.id)))).collect())
-            .unwrap_or_default();
-        let killed = crate::sandbox::command::kill_marked(&prefixes);
+        // By the folders' names as text (review S-06): the check and test
+        // checkouts are removed when their command returns.
+        let prefix = crate::sandbox::command::run_prefix(&git::repo_dir(&wd, &run.repo), run.id);
+        let killed = crate::sandbox::command::kill_marked(&[prefix]);
         if killed > 0 {
             found.push(format!("{killed} leftover command process(es)"));
         }
     }
     // Clones and checkouts.
     if let Ok(wd) = clones_dir(ctx) {
-        let mut dirs = vec![tests_dir(&wd, run), review_dir(&wd, run)];
+        let mut dirs = vec![review_dir(&wd, run)];
+        // Check and test checkouts left by a crash (their names carry a
+        // random part).
+        let prefix = format!("run-{}-", run.id);
+        if let Ok(rd) = std::fs::read_dir(git::repo_dir(&wd, &run.repo)) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&prefix) && (n.contains("-check-") || n.contains("-tests-")) {
+                    dirs.push(e.path());
+                }
+            }
+        }
         for it in &items {
             // A clone on a node is deleted on that node (below), never here.
             if it.host.is_none() {
                 dirs.extend(it.clone_path.iter().map(PathBuf::from));
             }
             dirs.extend(item_clone(ctx, run, it).ok());
-            dirs.push(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}", run.id, it.seq)));
         }
         dirs.sort();
         dirs.dedup();
@@ -1005,10 +1016,10 @@ pub(super) async fn retry_failed_items(ctx: &Ctx, run: &Run) -> Result<()> {
 
 // ── P9: tests, review and the gates ────────────────────────────────────
 
-/// The folder of the run's test checkout (next to the item clones, outside
-/// every agent clone).
+/// A folder for one test run's checkout (next to the item clones, outside
+/// every agent clone), with a random part: never used twice (review S-06).
 fn tests_dir(wd: &Path, run: &Run) -> PathBuf {
-    git::repo_dir(wd, &run.repo).join(format!("run-{}-tests", run.id))
+    git::repo_dir(wd, &run.repo).join(format!("run-{}-tests-{}", run.id, uuid::Uuid::new_v4().simple()))
 }
 
 /// The mirror refs that pin the commit of a Nucleus-made checkout (P9): the
@@ -1414,8 +1425,14 @@ async fn decide_mode(ctx: &Ctx, run: &Run, mirror: &Path, facts: &store::GateFac
     if !repo.allow_merge {
         return Ok(("branch".into(), Some("merge is not allowed for this repository (allow_merge = false)".into())));
     }
+    // Review S-09: a repository whose commands may run unsandboxed can
+    // write every run's gate rows, so while any repository of this instance
+    // allows that, no repository is merged by code.
+    if let Some(why) = ctx.cfg.merge_blocked_by_unsandboxed() {
+        return Ok(("branch".into(), Some(why)));
+    }
     let base = run.base_sha.clone().context("the run has no base commit")?;
-    if let Some(why) = merge::forced_branch(mirror, &base, integ, &repo.install_paths, &repo.migration_paths).await? {
+    if let Some(why) = merge::forced_branch(mirror, &base, integ, &repo.install_paths, repo.migration_paths.as_deref().unwrap_or(&[])).await? {
         return Ok(("branch".into(), Some(why)));
     }
     let g = gates_of(facts);
@@ -1446,6 +1463,16 @@ async fn decide_mode(ctx: &Ctx, run: &Run, mirror: &Path, facts: &store::GateFac
 /// runner when its output passes validation. `Some(reason)` when it could
 /// not be completed.
 async fn independent_review(ctx: &Ctx, run: &Run, mirror: &Path, integ: &str) -> Result<Option<String>> {
+    // Every failure, a git or database error included, makes the run a
+    // branch (review S-12): a merge never rests on an incomplete review, and
+    // the run is not failed for it.
+    match independent_review_inner(ctx, run, mirror, integ).await {
+        Ok(r) => Ok(r),
+        Err(e) => Ok(Some(format!("an error stopped it: {}", clip(&format!("{e:#}"), 300)))),
+    }
+}
+
+async fn independent_review_inner(ctx: &Ctx, run: &Run, mirror: &Path, integ: &str) -> Result<Option<String>> {
     let Some(reviewer) = ctx.merge_reviewer.clone() else {
         return Ok(Some("no reviewer of another vendor is recorded (nucleus agents trust reviewer)".into()));
     };

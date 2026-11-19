@@ -98,7 +98,7 @@ async fn result_modes_on_a_test_instance() {
         sandbox_read_paths: vec![],
         sandbox_network: false,
         allow_unsandboxed_commands: false,
-        migration_paths: vec![],
+        migration_paths: Some(vec![]),
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -171,8 +171,36 @@ async fn result_modes_on_a_test_instance() {
     };
     let main_of = || git_out(&remote, &["--git-dir=.", "rev-parse", "refs/heads/main"]);
 
+    // The sandbox facts as a machine whose sandbox counts for a merge
+    // records them (Linux; review S-05: macOS does not count).
+    let counted = |n: i64| {
+        let db = ctx.db.clone();
+        async move {
+            sqlx::query("UPDATE runs SET tests_sandboxed = 1 WHERE id = ?1").bind(n).execute(&db).await.unwrap();
+            sqlx::query("UPDATE items SET build_sandboxed = 1 WHERE run_id = ?1").bind(n).execute(&db).await.unwrap();
+        }
+    };
+
+    // 0. On macOS the commands run inside the sandbox but do not count as
+    // sandboxed for a merge (review S-05): a merge run is published as a
+    // branch with the reason, and the default branch does not move.
+    if cfg!(target_os = "macos") {
+        let before = main_of();
+        let n = to_review("Add m.txt", vec![("m.txt", "m\n")]).await;
+        finish(store::run(&ctx.db, n).await.unwrap().current_task_id.unwrap(), review.into()).await;
+        tick().await;
+        let r = store::run(&ctx.db, n).await.unwrap();
+        assert_eq!(r.stage, "finished", "{:?}", r.error);
+        let integ = store::integration(&ctx.db, n).await.unwrap();
+        assert!(integ.forced_reason.as_deref().unwrap().contains("did not run sandboxed"), "{:?}", integ.forced_reason);
+        assert_eq!(main_of(), before, "nothing was merged");
+    }
+
     // 1. Merge: the default branch moves to exactly the tested commit.
     let n = to_review("Add a.txt", vec![("a.txt", "a\n")]).await;
+    if cfg!(target_os = "macos") {
+        counted(n).await;
+    }
     finish(store::run(&ctx.db, n).await.unwrap().current_task_id.unwrap(), review.into()).await;
     tick().await;
     let r = store::run(&ctx.db, n).await.unwrap();
@@ -180,10 +208,6 @@ async fn result_modes_on_a_test_instance() {
     // A merge by code needs every command recorded as sandboxed (review
     // P9-01): where the sandbox did not apply, the run is a branch.
     let sandboxed = facts.tests_sandboxed && facts.builds_sandboxed;
-    // macOS has Seatbelt: the commands ran sandboxed and the merge cases run.
-    if cfg!(target_os = "macos") {
-        assert!(sandboxed, "the commands ran sandboxed on macOS");
-    }
     if !sandboxed {
         assert_eq!(r.stage, "finished", "{:?}", r.error);
         let integ = store::integration(&ctx.db, n).await.unwrap();
@@ -202,6 +226,9 @@ async fn result_modes_on_a_test_instance() {
     sh(&ws.join("seed"), "git pull -q origin main && echo hand > hand.txt && git add . && git commit -qm hand && git push -q origin HEAD:main");
     let hand = main_of();
     let old_integ = store::integration(&ctx.db, n).await.unwrap().integration_sha.unwrap();
+    if cfg!(target_os = "macos") {
+        counted(n).await;
+    }
     finish(store::run(&ctx.db, n).await.unwrap().current_task_id.unwrap(), review.into()).await;
     tick().await;
     assert_eq!(main_of(), hand, "nothing was pushed");
@@ -215,6 +242,9 @@ async fn result_modes_on_a_test_instance() {
     assert_eq!(git_out(&remote, &["--git-dir=.", "rev-parse", "-q", "--verify", &format!("{new_integ}^{{commit}}")]), "", "the rejoined commit is not at the remote yet");
     // The tick took its four steps; the next one starts the new reviewer.
     tick().await;
+    if cfg!(target_os = "macos") {
+        counted(n).await;
+    }
     finish(store::run(&ctx.db, n).await.unwrap().current_task_id.unwrap(), review.into()).await;
     tick().await;
     let r = store::run(&ctx.db, n).await.unwrap();

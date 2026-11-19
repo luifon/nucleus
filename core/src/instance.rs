@@ -806,7 +806,7 @@ pub fn scratch_repository(workspace_root: &Path, repository: &str) -> bool {
 /// `work::tools::verify_local_remote`).
 pub fn scratch_git_repository(workspace_root: &Path, repository: &str) -> bool {
     scratch_repository(workspace_root, repository)
-        && crate::work::tools::git_pin().is_ok_and(|g| crate::work::tools::verify_local_remote(&g.path, Path::new(repository.trim()), workspace_root).is_ok())
+        && crate::work::tools::git_pin().is_ok_and(|g| crate::work::tools::verify_local_remote(g, Path::new(repository.trim()), workspace_root).is_ok())
 }
 
 fn set(b: bool) -> &'static str {

@@ -195,7 +195,7 @@ fn turn_text(msgs: &[pipeline::TurnMessage]) -> String {
 }
 
 /// `work show` output: JSON, or text for the terminal.
-async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hidden: bool) -> Result<String> {
+async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hidden: bool, merge_note: Option<&str>) -> Result<String> {
     let mut out = String::new();
     let it = store::run(db, n).await?;
     let ev = store::event(db, it.event_id).await?;
@@ -310,6 +310,10 @@ async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hid
     }
     writeln!(out, "WhatsApp thread: {}", it.surface)?;
     out.push_str(&render_run_parts(&integ, &parts, &deps));
+    // Review S-09: why no repository is merged by code.
+    if let Some(why) = merge_note {
+        writeln!(out, "merge by code: off — {why}")?;
+    }
     writeln!(out, "\nthread (last 15):")?;
     for m in msgs.iter().rev().take(15).collect::<Vec<_>>().into_iter().rev() {
         writeln!(out, "  [{} {} via {}] {}", m.at, m.author, m.via, crate::work::clip(&m.body, 300).replace('\n', " "))?;
@@ -483,7 +487,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let n = item_number(&item)?;
             // JSON is for programs and stays plain; only a chat session's
             // copy (JSON or text) is fenced, because a session reads it.
-            emit(render_show(&ctx.db, n, json, &ctx.cfg.label, hidden).await?);
+            emit(render_show(&ctx.db, n, json, &ctx.cfg.label, hidden, ctx.cfg.merge_blocked_by_unsandboxed().as_deref()).await?);
             Ok(())
         }
         Cmd::Start { repo, goal } => {
@@ -556,15 +560,19 @@ mod tests {
         let (_d, pool) = crate::work::store::tests::temp_db().await;
         let (ev, _, _) = crate::work::store::upsert_event(&pool, &crate::work::store::tests::issue(1, &["nucleus"], "open")).await.unwrap();
         crate::work::store::tests::new_run(&pool, &ev, "labeled:1").await.unwrap();
-        let out = render_show(&pool, 1, true, "nucleus", false).await.unwrap();
+        let out = render_show(&pool, 1, true, "nucleus", false, None).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).expect("show --json prints JSON");
         assert_eq!(v["item"]["id"], 1);
         // An admitted issue is a queued run; its items come with the
         // approved plan (package P11).
         assert_eq!(v["item"]["stage"], "queued");
         assert_eq!(v["items"].as_array().map(Vec::len), Some(0));
-        let text = render_show(&pool, 1, false, "nucleus", false).await.unwrap();
+        let text = render_show(&pool, 1, false, "nucleus", false, None).await.unwrap();
         assert!(text.starts_with("#1 queued"), "{text}");
+        assert!(!text.contains("merge by code"));
+        // Review S-09: the reason no repository is merged by code.
+        let text = render_show(&pool, 1, false, "nucleus", false, Some("allow_unsandboxed_commands is set for acme/other")).await.unwrap();
+        assert!(text.contains("merge by code: off — allow_unsandboxed_commands is set for acme/other"), "{text}");
     }
 
     #[test]

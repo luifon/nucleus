@@ -948,7 +948,7 @@ mod tests {
             sandbox_read_paths: vec![],
             sandbox_network: false,
             allow_unsandboxed_commands: false,
-            migration_paths: vec![],
+            migration_paths: None,
         });
         let st = Arc::new(st);
         let app = router(st.clone());

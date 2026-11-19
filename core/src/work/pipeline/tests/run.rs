@@ -1572,7 +1572,10 @@ async fn merge_ready(f: &Fixture, sandboxed: bool) {
 }
 
 /// Review P9-01 precondition: a merge by code needs every build check and
-/// the test run recorded as sandboxed; without it the run is a branch.
+/// the test run recorded as sandboxed; without it the run is a branch. A
+/// repository that allows unsandboxed commands stops merges by code for
+/// every repository of the instance (review S-09), so that reason comes
+/// first.
 #[tokio::test]
 async fn a_merge_needs_commands_recorded_as_sandboxed() {
     let mut f = fixture().await;
@@ -1587,8 +1590,59 @@ async fn a_merge_needs_commands_recorded_as_sandboxed() {
     tick(&f).await;
     let integ = store::integration(&f.ctx.db, 1).await.unwrap();
     assert_eq!((run1(&f).await.run_state(), integ.result_applied.as_deref()), (Some(RS::Finished), Some("branch")));
-    assert!(integ.forced_reason.as_deref().unwrap().contains("did not run sandboxed"), "{:?}", integ.forced_reason);
+    assert!(integ.forced_reason.as_deref().unwrap().contains("allow_unsandboxed_commands is set for acme/widget"), "{:?}", integ.forced_reason);
     assert_eq!(remote_ref(&f, "refs/heads/main"), main);
+
+    // Without that setting, commands not recorded as sandboxed give branch.
+    crate::sandbox::command::MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = None);
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
+    merge_ready(&f, false).await;
+    tick(&f).await;
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert!(integ.forced_reason.as_deref().unwrap().contains("did not run sandboxed"), "{:?}", integ.forced_reason);
+}
+
+/// Review S-09: one repository that allows unsandboxed commands stops
+/// merges by code for every other repository of the instance; its
+/// commands could write their gate rows.
+#[tokio::test]
+async fn another_repository_with_unsandboxed_commands_stops_every_merge() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    let mut other = f.ctx.cfg.repos[0].clone();
+    other.repo = "acme/other".into();
+    other.allow_merge = false;
+    other.allow_unsandboxed_commands = true;
+    f.ctx.cfg.repos.push(other);
+    f.gh.on("repos/acme/other/issues -f", true, "[]", "");
+    f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
+    let main = remote_ref(&f, "refs/heads/main");
+    merge_ready(&f, true).await;
+    tick(&f).await;
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!(integ.result_applied.as_deref(), Some("branch"));
+    assert!(integ.forced_reason.as_deref().unwrap().contains("acme/other"), "{:?}", integ.forced_reason);
+    assert_eq!(remote_ref(&f, "refs/heads/main"), main);
+}
+
+/// Review S-12: an error inside the independent review (here the database
+/// refuses its row) makes the run a branch; the run is not failed.
+#[tokio::test]
+async fn an_error_in_the_independent_review_gives_branch() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
+    merge_ready(&f, true).await;
+    sqlx::query("CREATE TRIGGER no_review BEFORE INSERT ON run_reviews WHEN NEW.task_id = 'one-shot' BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        .execute(&f.ctx.db)
+        .await
+        .unwrap();
+    tick(&f).await;
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!((run1(&f).await.run_state(), integ.result_applied.as_deref()), (Some(RS::Finished), Some("branch")));
+    assert!(integ.forced_reason.as_deref().unwrap().contains("an error stopped it"), "{:?}", integ.forced_reason);
 }
 
 /// Review P9-04: a merge needs an independent review (another vendor than
@@ -1750,7 +1804,10 @@ async fn test_code_cannot_write_the_gate_rows() {
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_reviews").fetch_one(&f.ctx.db).await.unwrap();
     assert_eq!(rows, 0, "the command wrote no review row");
     let fx = facts(&f).await;
-    assert_eq!((fx.secrets_sha, fx.tests_sandboxed), (None, true), "the command ran sandboxed");
+    // The run is recorded as sandboxed where the sandbox counts for a merge
+    // (Linux; review S-05: not macOS); it ran inside the sandbox on both.
+    let counts = crate::sandbox::command::mechanism().is_some_and(|m| m.counts_for_merge(&Default::default()));
+    assert_eq!((fx.secrets_sha, fx.tests_sandboxed), (None, counts), "the command ran sandboxed");
     let out = run1(&f).await.tests_output.unwrap_or_default();
     assert!(out.contains("SANDBOX-RAN"), "the command ran: {out}");
     let code = out.split("SQLITE-EXIT=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("?").to_string();

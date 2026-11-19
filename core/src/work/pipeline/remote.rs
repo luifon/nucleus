@@ -420,7 +420,7 @@ pub(super) async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeou
     // command sandbox and saw it apply (package "sandboxed commands"); the
     // primary records it as that statement: it cannot observe the node's
     // sandbox itself.
-    Ok(git::CommandRun { status, output: ran.output, sandboxed: ran.sandboxed })
+    Ok(git::CommandRun { status, output: ran.output, sandboxed: ran.sandboxed, inside_sandbox: ran.sandboxed })
 }
 
 /// Delete one recorded clone on its node; the record goes only when the

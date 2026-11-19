@@ -135,10 +135,14 @@ mod tests {
 
     /// Review P10-04: every repository file this repository's installers
     /// source or read is covered by the example's `install_paths`. The
-    /// install scripts are walked with the files they source (`.`/`source`
-    /// with `$WORKSPACE_ROOT/` or `$SCRIPT_DIR/`), and every
-    /// `$WORKSPACE_ROOT/<path>` they name; a path that is not in the
-    /// repository (`.env`, generated files) is runtime state.
+    /// install scripts are walked with the files they source and every
+    /// repository file they name, in each form the installers use for the
+    /// repository root (`$WORKSPACE_ROOT/`, `$repo/`) and for their own
+    /// folder (`$SCRIPT_DIR/`, `$here/`, review S-15), with `..` resolved;
+    /// a path that is not in the repository (`.env`, generated files, the
+    /// built `target/release/delete-guard`) is runtime state. The crate a
+    /// hook binary is built from (`tools/hooks/delete-guard`) is under
+    /// `tools/` and so an installation input too.
     #[test]
     fn the_installation_inputs_of_this_repository_are_listed() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -159,7 +163,7 @@ mod tests {
             }
         }
         assert!(todo.len() >= 5, "{todo:?}");
-        let re = regex::Regex::new(r#"\$(WORKSPACE_ROOT|SCRIPT_DIR)\}?/([A-Za-z0-9_./{}$-]+)"#).unwrap();
+        let re = regex::Regex::new(r#"\$\{?(WORKSPACE_ROOT|SCRIPT_DIR|repo|here)\}?/([A-Za-z0-9_./{}$-]+)"#).unwrap();
         let mut seen: Vec<String> = Vec::new();
         while let Some(rel) = todo.pop() {
             if seen.contains(&rel) {
@@ -173,7 +177,19 @@ mod tests {
                 if tail.contains('$') || tail.contains('{') {
                     continue;
                 }
-                let path = if &c[1] == "SCRIPT_DIR" { format!("{dir}/{tail}") } else { tail.to_string() };
+                let joined = if matches!(&c[1], "SCRIPT_DIR" | "here") { format!("{dir}/{tail}") } else { tail.to_string() };
+                // Resolve `..` parts (`$here/../lib/settings-lock.sh`).
+                let mut parts: Vec<&str> = Vec::new();
+                for part in joined.split('/') {
+                    match part {
+                        "." | "" => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        p => parts.push(p),
+                    }
+                }
+                let path = parts.join("/");
                 if !repo.join(&path).is_file() {
                     continue;
                 }
@@ -184,6 +200,8 @@ mod tests {
             }
         }
         assert!(seen.iter().any(|s| s == "tools/deploy/instance-names.sh"), "{seen:?}");
+        assert!(seen.iter().any(|s| s == "tools/lib/settings-lock.sh"), "a `$repo/` or `$here/../` reference is walked: {seen:?}");
+        assert!(globs.iter().any(|g| glob_match(g, "tools/hooks/delete-guard/src/main.rs")), "the hook binary's crate is an installation input");
     }
 
     #[test]
