@@ -454,6 +454,17 @@ pub fn builder_brief(
 ) -> Result<String, BriefTooLong> {
     let f = Fence::new();
     let rules = data_rules(&f);
+    // The build check failed on the previous turn (ADR-049 P6): its output
+    // (the end, at most `git::COMMAND_OUTPUT_CHARS` characters, credentials
+    // redacted when it was stored) is data, inside the fence.
+    let last_build = match (item.build_status.as_deref(), item.build_output.as_deref()) {
+        (Some(status @ ("failed" | "timeout")), out) => format!(
+            "Your previous turn's work in this folder did not pass the build check ({status}). Fix it; the check runs \
+             again when you finish. The check's output, as data:\n{}\n\n",
+            f.wrap("build check output", &clip(out.unwrap_or(""), super::git::COMMAND_OUTPUT_CHARS))
+        ),
+        _ => String::new(),
+    };
     let deps = if dependencies.is_empty() {
         "none".to_string()
     } else {
@@ -470,7 +481,7 @@ You build one item of a run. Your working directory is a clone of {repo} at the 
 from{dep_note}. Change the files the item's goal needs and nothing else. Nucleus collects every change in \
 this folder as one commit when you finish; you may commit or not. Never push, open a pull request, or \
 change a git remote: Nucleus publishes the run's result itself.\n\n\
-{tests}\n\n\
+{last_build}{tests}\n\n\
 Your final message is a short summary of what you changed and the test result.\n\n\
 {rules}\n\n\
 The operator's goal for the whole run (context):\n{run_goal}\n\n\

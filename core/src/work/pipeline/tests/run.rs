@@ -84,23 +84,24 @@ async fn ready_items_start_in_plan_order_within_the_parallel_limit_and_are_colle
     assert_eq!(git_out(clone, &["rev-parse", "HEAD"]), base, "an item without dependencies starts at the run's base");
     assert_eq!(it[0].base_sha.as_deref(), Some(base.as_str()));
 
-    // a finishes: collected as one commit on the base, under its ref; d starts.
+    // a finishes: collected as one commit on the base, under its ref, and its
+    // build check (the test command here) passes; d starts.
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let it = items(&f).await;
-    assert_eq!(states(&it), [("a", "collected"), ("b", "building"), ("c", "waiting"), ("d", "building")]);
+    assert_eq!(states(&it), [("a", "built"), ("b", "building"), ("c", "waiting"), ("d", "building")]);
     let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
     assert_eq!(it[0].commit_ref.as_deref(), Some("refs/nucleus/run-1-items/a"));
     let sha = git_out(&mirror, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1-items/a"]);
     assert_eq!(it[0].head_sha.as_deref(), Some(sha.as_str()));
     assert_eq!(git_out(&mirror, &["--git-dir=.", "rev-parse", &format!("{sha}^")]), base, "one parent: the item's base");
     assert!(git_out(&mirror, &["--git-dir=.", "log", "-1", "--format=%B", &sha]).contains("Nucleus-Run: 1"));
-    // collected is where P5 stops; the dependent item waits for joins (P7).
+    // The dependent item waits for joins (P7).
     build(&f, "b", TaskStatus::Done).await;
     build(&f, "d", TaskStatus::Done).await;
     tick(&f).await;
     tick(&f).await;
-    assert_eq!(states(&items(&f).await), [("a", "collected"), ("b", "collected"), ("c", "waiting"), ("d", "collected")]);
+    assert_eq!(states(&items(&f).await), [("a", "built"), ("b", "built"), ("c", "waiting"), ("d", "built")]);
     assert_eq!(builder_tasks(&f).await.len(), 3);
     assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
 }
@@ -219,4 +220,123 @@ async fn a_crash_between_starting_a_builder_and_recording_it_is_recovered() {
     assert_eq!(a.state, "building");
     assert_ne!(a.current_task_id.as_deref(), Some(orphan.id.as_str()));
     assert_eq!(builder_tasks(&f).await.iter().filter(|t| t.status == "queued").count(), 1);
+}
+
+// ── P6: the build check ────────────────────────────────────────────────
+
+/// A fixture whose repository's build command is `build`.
+async fn with_build(build: Option<&str>, test: Option<&str>) -> Fixture {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].build_command = build.map(str::to_string);
+    f.ctx.cfg.repos[0].test_command = test.map(str::to_string);
+    f
+}
+
+#[tokio::test]
+async fn an_item_that_builds_goes_to_built() {
+    let f = with_build(Some("test -f a.txt"), Some("false")).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    assert_eq!((a.state.as_str(), a.build_status.as_deref(), a.attempts), ("built", Some("passed"), 0), "the build command, not the test command");
+    let log = store::item_transitions(&f.ctx.db, a.id).await.unwrap();
+    assert_eq!(log.iter().map(|t| t.to_state.as_str()).collect::<Vec<_>>(), ["waiting", "ready", "building", "collected", "built"]);
+}
+
+#[tokio::test]
+async fn an_item_that_does_not_build_gets_one_more_turn_with_the_output_then_fails_and_blocks_the_run() {
+    let f = with_build(Some("echo 'error: BUILD-FAILED-MARK'; exit 1"), None).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    // Ready again with the output, and its second turn started in the same clone.
+    let a = &items(&f).await[0];
+    assert_eq!((a.state.as_str(), a.attempts, a.build_status.as_deref()), ("building", 1, Some("failed")));
+    assert!(Path::new(a.clone_path.as_deref().unwrap()).join("a.txt").exists(), "the builder's work is kept");
+    let tasks = builder_tasks(&f).await;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks[1].brief.contains("did not pass the build check (failed)"));
+    assert!(super::only_inside_fences(&tasks[1].brief, "BUILD-FAILED-MARK"), "{}", tasks[1].brief);
+    // The second turn fails the check too: no attempt left.
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    assert_eq!((a.state.as_str(), a.attempts), ("failed", 2));
+    let r = run1(&f).await;
+    assert_eq!((r.run_state(), r.failed_stage.as_deref()), (Some(RS::Blocked), Some("building")));
+    assert_eq!(builder_tasks(&f).await.len(), 2, "no turn beyond MAX_ITEM_ATTEMPTS");
+}
+
+#[tokio::test]
+async fn a_build_check_that_times_out_counts_as_a_failure() {
+    let f = with_build(Some("sleep 5"), None).await;
+    super::super::run::CHECK_TIMEOUT_MS.with(|c| c.set(Some(300)));
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    assert_eq!((a.attempts, a.build_status.as_deref()), (1, Some("timeout")));
+    assert!(a.build_output.as_deref().unwrap().starts_with("stopped after"));
+    super::super::run::CHECK_TIMEOUT_MS.with(|c| c.set(None));
+}
+
+#[tokio::test]
+async fn very_large_build_output_is_kept_bounded() {
+    let f = with_build(Some("head -c 5000000 /dev/zero | tr '\\0' x; echo; echo LAST-LINE; exit 1"), None).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    let out = a.build_output.as_deref().unwrap();
+    assert!(out.chars().count() <= crate::work::git::COMMAND_OUTPUT_CHARS && out.contains("LAST-LINE"), "{}", out.len());
+    let brief = &builder_tasks(&f).await[1].brief;
+    assert!(brief.chars().count() < 20_000, "{}", brief.len());
+}
+
+#[tokio::test]
+async fn with_no_build_and_no_test_command_one_item_builds_and_a_larger_plan_is_refused() {
+    let f = with_build(None, None).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    tick(&f).await;
+    let a = &items(&f).await[0];
+    assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("built", Some("not_run")));
+    // Ruling Q4: a plan with more than one item is refused for this repository.
+    let g = with_build(None, None).await;
+    start_run(&g.ctx, "acme/widget", GOAL).await.unwrap();
+    tick(&g).await;
+    finish_current(&g, TaskStatus::Done, Some(&plan(&[("a", "hard", &[]), ("b", "hard", &[])])), None).await;
+    tick(&g).await;
+    let r = run1(&g).await;
+    assert_eq!((r.plan_version, r.plan_refusals), (0, 1));
+    let note = store::messages(&g.ctx.db, 1).await.unwrap().into_iter().find(|m| m.author == "nucleus" && m.body.contains("refused")).unwrap();
+    assert!(note.body.contains("exactly one item"), "{}", note.body);
+}
+
+#[tokio::test]
+async fn two_ticks_at_once_run_one_build_check() {
+    let counter = tempfile::NamedTempFile::new().unwrap();
+    let f = with_build(Some(&format!("echo run >> '{}'; sleep 1", counter.path().display())), None).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build(&f, "a", TaskStatus::Done).await;
+    // Two contexts step the run at the same time: both see the builder's
+    // task done; one collects, one checks.
+    let snap = run1(&f).await;
+    let other = super::run_states::other_ctx(&f, Arc::new(super::NoLaunch));
+    let (a, b) = tokio::join!(super::super::run::step_building(&f.ctx, &snap), super::super::run::step_building(&other, &snap));
+    a.unwrap();
+    b.unwrap();
+    let runs = std::fs::read_to_string(counter.path()).unwrap();
+    assert_eq!(runs.lines().count(), 1, "the check ran once");
+    let a = items(&f).await.remove(0);
+    assert_eq!(a.state, "built");
+    let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
+    assert_eq!(git_out(&mirror, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1-items/a"]), a.head_sha.unwrap(), "one import: the ref is the recorded commit");
 }

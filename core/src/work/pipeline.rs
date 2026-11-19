@@ -3163,7 +3163,7 @@ async fn step_implementation(ctx: &Ctx, run: &Run) -> Result<()> {
             let Some(sha) = imported else {
                 return fail(ctx, run, "the implementation agent changed no file").await;
             };
-            let tests = git::run_tests(
+            let tests = git::run_command(
                 &wt,
                 repo.test_command.as_deref(),
                 Duration::from_secs(ctx.cfg.test_timeout_minutes.max(1) as u64 * 60),

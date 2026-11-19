@@ -1715,3 +1715,89 @@ Tests: `nucleus-core` lib filtered to the work, tasks and session-profile
 filters, 422 passed; `work_test_instance_it`, `work_test_instance_dispatch_it`
 and `work_git_pin` pass; `nucleus-dashboard` lib 178; web 276 and `npm run
 build`; bot `work` 18; `npm run check:api` no diff.
+
+## Package P6: the build check
+
+After an item is `collected`, the run driver (`core/src/work/pipeline/run.rs`,
+`check_item`) runs the repository's build check in the item's clone and moves
+the item by the P2 item table.
+
+### The command and how it starts
+
+- The command is `[[work.repos]] build_command`, else `test_command`
+  (`WorkRepo::build_check_command`, ruling Q4). Nothing from a plan, an issue
+  or a builder's output is part of the command line or its environment.
+  With neither command, a plan of more than one item was already refused at
+  planning (P3); a one-item run has nothing to check and goes to `built` with
+  `build_status = not_run`.
+- `git::run_tests` is generalized to `git::run_command` (the issue
+  pipeline's test run uses it too): `sh -c <command>` in the clone, in its
+  own process group, with today's time limit (`[work] test_timeout_minutes`)
+  and output limits (the last 256 KiB read, the last 4 000 characters kept);
+  on timeout the group is killed.
+- **Environment.** Before P6 the test run inherited Nucleus's whole
+  environment minus the session variables (`proc_tree::SESSION_VARS`). Now
+  the environment is cleared and only `git::COMMAND_ENV` is passed on:
+  `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`,
+  `LC_CTYPE`, `TZ`. This also applies to the issue pipeline's test run (one
+  function).
+- **Node path.** `build_check` is the one place where a check on a node is
+  added (P8, through P4's `run` endpoint, which is on another branch); until
+  then an item with a host is refused there with a named error.
+
+### Outcomes and the attempts rule
+
+- passed → `built` (`build_passed`); failed or timed out → `ready`
+  (`build_failed_attempts_left`) while attempts remain, else `failed`
+  (`gave_up`), which blocks the run (P5).
+- One counter, one limit: `items.attempts` counts every builder turn that did
+  not end in a built item, whatever ended it (a task that ended without a
+  result, or a failed build check), against `MAX_ITEM_ATTEMPTS` = 2. So an
+  item gets at most two builder turns between operator retries; the
+  operator's retry resets the counter (P5).
+- The next turn continues in the item's clone (the builder's work is kept);
+  a first turn, or a changed base, gets a fresh clone.
+- The build output returns to the builder inside the data fence, at most
+  4 000 characters. Before it is stored it passes the credential filter
+  (`secret_filter::CredentialRules`, the filter of outbound texts); session
+  briefs had no filter of their own before.
+
+### Two ticks at once
+
+The check claims the item (`store::claim_item_check`, a compare-and-set on
+`collected` with no current task); the collection now claims too
+(`store::claim_item_collect`: the done task's id becomes a claim, kept in
+`last_task_id`), so two ticks never import one item twice or check it twice.
+A check claim older than the check's time limit plus a minute, or a
+collection claim older than `CLAIM_STALE_SECS`, is left by a crash and given
+back.
+
+### Decided beyond the plan and the rulings
+
+- A one-item run of a repository with no build and no test command is
+  `built` without a check (`not_run`).
+- The command's environment is reduced for every command run in a clone,
+  the issue pipeline's tests included.
+- A further turn reuses the item's clone.
+- The collection got a claim (the P5 collection had none).
+- The check holds the tick while it runs (as today's test run does).
+- A command that writes files the repository does not ignore leaves them
+  in the clone, and a later turn's import would collect them; the import's
+  limits bound it. P9 runs the tests in a Nucleus-made checkout instead
+  (plan Q3).
+
+### Tests
+
+- `pipeline/tests/run.rs` (6 new): an item that builds goes to `built` (the
+  build command, not the test command); one that does not build gets one
+  more turn with the output (fenced, same clone) and then fails and blocks
+  the run, with no third turn; a check that times out counts as a failure;
+  very large output is kept bounded; no build and no test command (one item
+  built, a two-item plan refused); two ticks at once run one check and one
+  import.
+- `git::tests`: the command's environment holds only the listed variables.
+- `work_test_instance_dispatch_it`: both independent items reach `built`, no
+  gh start.
+- `nucleus-core` lib filtered to the work, tasks and session-profile
+  filters: 428 passed; the three integration tests pass; `npm run check:api`
+  no diff. No web code changed.

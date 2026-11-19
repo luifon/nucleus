@@ -490,15 +490,52 @@ async fn log_item(tx: &mut Tx<'_>, id: i64, from: Option<ItemState>, to: ItemSta
 /// Returns the claim (the same form as the run's,
 /// [`super::CLAIM_PREFIX`]).
 pub async fn claim_item_slot(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
+    claim_item_in(pool, id, ItemState::Ready).await
+}
+
+/// Claim a collected item for its build check (ADR-049 P6): the same
+/// compare-and-set, so two ticks never run one item's check twice.
+pub async fn claim_item_check(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
+    claim_item_in(pool, id, ItemState::Collected).await
+}
+
+async fn claim_item_in(pool: &SqlitePool, id: i64, state: ItemState) -> Result<Option<String>> {
     let claim = format!("{}{}:{}", super::CLAIM_PREFIX, chrono::Utc::now().timestamp(), uuid::Uuid::new_v4().simple());
-    let won = sqlx::query("UPDATE items SET current_task_id = ?2 WHERE id = ?1 AND state = 'ready' AND current_task_id IS NULL")
+    let won = sqlx::query("UPDATE items SET current_task_id = ?2 WHERE id = ?1 AND state = ?3 AND current_task_id IS NULL")
         .bind(id)
         .bind(&claim)
+        .bind(state.as_str())
         .execute(pool)
         .await?
         .rows_affected()
         == 1;
     Ok(won.then_some(claim))
+}
+
+/// Claim a building item whose task is done, for its collection (the
+/// import): its task id becomes a claim only while the item is building
+/// with that task, and the task id is kept in `last_task_id`, so two ticks
+/// never import one item twice.
+pub async fn claim_item_collect(pool: &SqlitePool, id: i64, task_id: &str) -> Result<Option<String>> {
+    let claim = format!("{}{}:{}", super::CLAIM_PREFIX, chrono::Utc::now().timestamp(), uuid::Uuid::new_v4().simple());
+    let won = sqlx::query(
+        "UPDATE items SET current_task_id = ?2, last_task_id = ?3 WHERE id = ?1 AND state = 'building' AND current_task_id = ?3",
+    )
+    .bind(id)
+    .bind(&claim)
+    .bind(task_id)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(won.then_some(claim))
+}
+
+/// Give a collection claim back: the item's task id (kept in
+/// `last_task_id`) is its current task again, and the next tick collects it.
+pub async fn return_collect_claim(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
+    sqlx::query("UPDATE items SET current_task_id = last_task_id WHERE id = ?1 AND current_task_id = ?2").bind(id).bind(claim).execute(pool).await?;
+    Ok(())
 }
 
 /// Give back an item's claim (its builder could not be started).

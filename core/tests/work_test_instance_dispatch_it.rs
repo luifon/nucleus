@@ -1,6 +1,6 @@
 //! ADR-049 P5: a test instance with a scratch work repository dispatches the
 //! items of an approved plan: the two independent builders run at the same
-//! time and are collected, the dependent item waits for the joins of P7, no
+//! time, are collected and pass the build check, the dependent item waits for the joins of P7, no
 //! gh starts, and git talks only to the scratch remote and the clones
 //! folder. A separate test binary: the test-instance spawn guard is for the
 //! whole process.
@@ -128,7 +128,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
     let items = store::items(&ctx.db, run.id).await.unwrap();
     let st: Vec<(&str, &str)> = items.iter().map(|i| (i.key.as_str(), i.state.as_str())).collect();
     // The third waits for the joins of P7; its reaching collected is P7's acceptance.
-    assert_eq!(st, [("a", "collected"), ("b", "collected"), ("c", "waiting")]);
+    assert_eq!(st, [("a", "built"), ("b", "built"), ("c", "waiting")], "both independent items pass the build check (the test command)");
     let mirror = nucleus_core::work::git::mirror_path(&clones, "acme/widget");
     for it in &items[..2] {
         let out = std::process::Command::new("git").args(["--git-dir=.", "rev-parse", it.commit_ref.as_deref().unwrap()]).current_dir(&mirror).output().unwrap();

@@ -1538,8 +1538,9 @@ pub fn remove_clone(wt: &Path) -> Result<()> {
     }
 }
 
-/// Result of Nucleus's own test run.
-pub struct TestRun {
+/// Result of a command Nucleus runs in a clone: the repository's tests or
+/// its build check.
+pub struct CommandRun {
     /// `passed`, `failed`, `timeout`, `not_run`.
     pub status: &'static str,
     /// The end of the combined output.
@@ -1565,29 +1566,44 @@ impl Tail {
     }
 }
 
-/// Run the repo's test command in the clone (`sh -c`), with a time limit.
-/// The command comes from the operator's configuration, never from an
-/// agent. It runs in its own process group; stdout and stderr are drained
-/// at once into a buffer that keeps the last [`TEST_OUTPUT_TAIL_BYTES`];
-/// on timeout the whole group is killed and the shell reaped.
-pub async fn run_tests(wt: &Path, command: Option<&str>, timeout: Duration) -> Result<TestRun> {
+/// The environment variables a command in a clone keeps from Nucleus's own
+/// (ADR-049 P6): what a build tool needs to find itself and a home folder.
+/// Everything else (tokens, session variables, Nucleus's own settings) is
+/// left out.
+pub const COMMAND_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+
+/// Most characters of a command's output kept in its result (the end).
+pub const COMMAND_OUTPUT_CHARS: usize = 4_000;
+
+/// Run a repository's configured command in a clone (`sh -c`): its tests,
+/// or its build check (ADR-049 P6). The command comes from the operator's
+/// configuration (`[[work.repos]]`), never from an agent, a plan or an
+/// issue. It runs with a minimal environment ([`COMMAND_ENV`]), in its own
+/// process group, with a time limit; stdout and stderr are drained at once
+/// into a buffer that keeps the last [`TEST_OUTPUT_TAIL_BYTES`], and the
+/// result keeps the last [`COMMAND_OUTPUT_CHARS`] characters; on timeout
+/// the whole group is killed and the shell reaped. No command: `not_run`.
+pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration) -> Result<CommandRun> {
     use tokio::io::AsyncReadExt;
     let Some(command) = command.filter(|c| !c.trim().is_empty()) else {
-        return Ok(TestRun { status: "not_run", output: String::new() });
+        return Ok(CommandRun { status: "not_run", output: String::new() });
     };
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(command)
         .current_dir(wt)
+        .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    for var in crate::proc_tree::SESSION_VARS {
-        cmd.env_remove(var);
+    for (k, v) in std::env::vars_os() {
+        if COMMAND_ENV.iter().any(|keep| k == *keep) {
+            cmd.env(k, v);
+        }
     }
-    let mut child = cmd.spawn().context("running the test command")?;
+    let mut child = cmd.spawn().context("running the command")?;
     let pgid = child.id().map(|p| p as i32);
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Tail { buf: Default::default(), cap: TEST_OUTPUT_TAIL_BYTES }));
     let mut readers = Vec::new();
@@ -1606,7 +1622,7 @@ pub async fn run_tests(wt: &Path, command: Option<&str>, timeout: Duration) -> R
         }));
     }
     let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(s) => Some(s.context("waiting for the test command")?),
+        Ok(s) => Some(s.context("waiting for the command")?),
         Err(_) => {
             if let Some(g) = pgid {
                 // SAFETY: killpg only sends a signal to the group this
@@ -1628,10 +1644,10 @@ pub async fn run_tests(wt: &Path, command: Option<&str>, timeout: Duration) -> R
     let bytes: Vec<u8> = tail.lock().unwrap().buf.iter().copied().collect();
     let text = String::from_utf8_lossy(&bytes);
     let chars: Vec<char> = text.chars().collect();
-    let kept: String = chars[chars.len().saturating_sub(4_000)..].iter().collect();
+    let kept: String = chars[chars.len().saturating_sub(COMMAND_OUTPUT_CHARS)..].iter().collect();
     Ok(match status {
-        None => TestRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()) },
-        Some(s) => TestRun { status: if s.success() { "passed" } else { "failed" }, output: kept },
+        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()) },
+        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept },
     })
 }
 
@@ -2197,22 +2213,22 @@ mod tests {
     #[tokio::test]
     async fn tests_run_with_a_status_and_a_limit() {
         let d = tempfile::tempdir().unwrap();
-        let r = run_tests(d.path(), Some("echo ok"), Duration::from_secs(10)).await.unwrap();
+        let r = run_command(d.path(), Some("echo ok"), Duration::from_secs(10)).await.unwrap();
         assert_eq!((r.status, r.output.trim()), ("passed", "ok"));
-        let r = run_tests(d.path(), Some("echo bad >&2; exit 3"), Duration::from_secs(10)).await.unwrap();
+        let r = run_command(d.path(), Some("echo bad >&2; exit 3"), Duration::from_secs(10)).await.unwrap();
         assert_eq!((r.status, r.output.trim()), ("failed", "bad"));
-        let r = run_tests(d.path(), Some("sleep 5"), Duration::from_millis(200)).await.unwrap();
+        let r = run_command(d.path(), Some("sleep 5"), Duration::from_millis(200)).await.unwrap();
         assert_eq!(r.status, "timeout");
         // Endless output: stopped at the timeout, the tail kept, memory
         // bounded by the tail buffer.
         let started = std::time::Instant::now();
-        let r = run_tests(d.path(), Some("while :; do echo endless-line; done"), Duration::from_millis(800)).await.unwrap();
+        let r = run_command(d.path(), Some("while :; do echo endless-line; done"), Duration::from_millis(800)).await.unwrap();
         assert_eq!(r.status, "timeout");
         assert!(r.output.contains("endless-line") && r.output.len() < 5_000, "{}", r.output.len());
         assert!(started.elapsed() < Duration::from_secs(10));
         // The whole process group is killed, not only the shell.
         let pidfile = d.path().join("pid");
-        let r = run_tests(d.path(), Some(&format!("sleep 30 & echo $! > {}; wait", pidfile.display())), Duration::from_millis(500))
+        let r = run_command(d.path(), Some(&format!("sleep 30 & echo $! > {}; wait", pidfile.display())), Duration::from_millis(500))
             .await
             .unwrap();
         assert_eq!(r.status, "timeout");
@@ -2225,7 +2241,14 @@ mod tests {
         t.push(b"0123456789");
         t.push(b"ab");
         assert_eq!(t.buf.iter().copied().collect::<Vec<_>>(), b"456789ab");
-        assert_eq!(run_tests(d.path(), None, Duration::from_secs(1)).await.unwrap().status, "not_run");
+        assert_eq!(run_command(d.path(), None, Duration::from_secs(1)).await.unwrap().status, "not_run");
+        // A minimal environment (ADR-049 P6): only the listed variables, plus
+        // what the shell sets itself.
+        let r = run_command(d.path(), Some("env"), Duration::from_secs(10)).await.unwrap();
+        for line in r.output.lines().filter(|l| l.contains('=')) {
+            let key = line.split('=').next().unwrap();
+            assert!(COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&key), "{key} reached the command");
+        }
     }
 
     #[test]

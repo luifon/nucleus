@@ -49,6 +49,10 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
     for it in store::items(&ctx.db, run.id).await?.iter().filter(|i| i.state == ItemState::Building.as_str()) {
         follow_builder(ctx, run, it).await?;
     }
+    // The build check of every collected item (P6).
+    for it in store::items(&ctx.db, run.id).await?.iter().filter(|i| i.state == ItemState::Collected.as_str()) {
+        check_item(ctx, run, it).await?;
+    }
     let items = store::items(&ctx.db, run.id).await?;
     if let Some(f) = items.iter().find(|i| i.state == ItemState::Failed.as_str()) {
         let why = format!("item {} failed: {}", f.seq, f.error.as_deref().unwrap_or("no reason recorded"));
@@ -130,7 +134,15 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
         let wd = clones_dir(ctx)?;
         let mirror = git::mirror_path(&wd, &run.repo);
         let wt = item_clone(ctx, run, item)?;
-        git::prepare_clone_at(&mirror, &wt, &base, &item_base_ref(run, item)).await?;
+        // A further turn of the same item (after a failed build check or an
+        // ended task) continues in its clone, with the builder's work; a
+        // first turn, or a changed base, gets a fresh clone.
+        let reuse = item.base_sha.as_deref() == Some(base.as_str())
+            && item.clone_path.as_deref() == Some(wt.to_string_lossy().as_ref())
+            && wt.is_dir();
+        if !reuse {
+            git::prepare_clone_at(&mirror, &wt, &base, &item_base_ref(run, item)).await?;
+        }
         let ev = store::event(&ctx.db, run.event_id).await?;
         let repo = repo_cfg(ctx, run)?;
         let brief = briefs::builder_brief(run, &ev.body, item, deps, repo.test_command.as_deref())?;
@@ -179,12 +191,104 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
     Ok(true)
 }
 
+/// Run the build check of a collected item once (ADR-049 P6): claim it
+/// (compare-and-set, so two ticks never run it twice), run the repository's
+/// build command, and move the item by the item table: passed → `built`
+/// (`build_passed`); failed or timed out → `ready` for one more builder
+/// turn with the output while attempts remain (`build_failed_attempts_left`),
+/// else `failed` (`gave_up`). The item's `attempts` counts every builder
+/// turn that did not end in a built item, whatever ended it (a task that
+/// ended, a failed check), against the one limit `MAX_ITEM_ATTEMPTS`.
+async fn check_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
+    let timeout = check_timeout(ctx);
+    if let Some(claim) = item.current_task_id.as_deref() {
+        // Another tick runs the check; a claim older than the check can take
+        // is left by a crash and is given back.
+        if store::claim_age_secs(claim).is_some_and(|age| age > timeout.as_secs() as i64 + 60) {
+            store::release_item_claim(&ctx.db, item.id, claim).await?;
+        }
+        return Ok(());
+    }
+    let Some(claim) = store::claim_item_check(&ctx.db, item.id).await? else { return Ok(()) };
+    let res = match build_check(ctx, run, item, timeout).await {
+        Ok(r) => r,
+        Err(e) => {
+            store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            return Err(e);
+        }
+    };
+    // The output goes back to a session (the next builder turn): the
+    // credential filter of the outbound texts runs on it first.
+    let output = crate::secret_filter::CredentialRules::from_workspace(&ctx.ws).redact(&res.output).text;
+    let mut set = vec![
+        ("build_status", Val::from(res.status.to_string())),
+        ("build_output", Val::from(output)),
+        ("current_task_id", Val::Text(None)),
+    ];
+    let (ev, reason) = match res.status {
+        "passed" => (ItemEvent::BuildPassed, "the build check passed".to_string()),
+        // No build and no test command: allowed only for a one-item plan
+        // (ruling Q4); there is nothing to check.
+        "not_run" => (ItemEvent::BuildPassed, "no build or test command is configured; nothing to check".to_string()),
+        status => {
+            let attempts = item.attempts + 1;
+            set.push(("attempts", Val::from(attempts)));
+            set.push(("error", Val::from(format!("the build check {status}"))));
+            if attempts < MAX_ITEM_ATTEMPTS {
+                (ItemEvent::BuildFailedAttemptsLeft, format!("the build check {status}; attempt {attempts} of {MAX_ITEM_ATTEMPTS}"))
+            } else {
+                (ItemEvent::GaveUp, format!("the build check {status}; no attempt left"))
+            }
+        }
+    };
+    if !store::advance_item(&ctx.db, item.id, ItemState::Collected, ev, Who::Code, &reason, set).await? {
+        store::release_item_claim(&ctx.db, item.id, &claim).await?;
+    }
+    Ok(())
+}
+
+/// The build check's time limit: today's test-run limit (`[work]
+/// test_timeout_minutes`). Tests set a shorter one.
+fn check_timeout(ctx: &Ctx) -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = CHECK_TIMEOUT_MS.with(|c| c.get()) {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(ctx.cfg.test_timeout_minutes.max(1) as u64 * 60)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CHECK_TIMEOUT_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The build check of one item: the repository's `build_command`, else its
+/// `test_command` (ruling Q4), run in the item's clone. This is the one
+/// place where the check of an item on a node is added (P8, through P4's
+/// `run` endpoint); until then an item always has its clone on the control
+/// plane.
+async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration) -> Result<git::CommandRun> {
+    if let Some(node) = item.host.as_deref() {
+        bail!("item {} has its clone on node {node}; the build check on a node comes with package P8", item.seq);
+    }
+    let repo = repo_cfg(ctx, run)?;
+    let wt = PathBuf::from(item.clone_path.as_deref().context("a collected item has no clone")?);
+    git::run_command(&wt, repo.build_check_command(), timeout).await
+}
+
 /// Follow a building item's task: done → the import collects its commit
 /// (`collected`), or the item fails when the builder changed nothing or the
 /// import is refused; ended → `ready` again while attempts are left, else
 /// failed.
 async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
     let Some(id) = item.current_task_id.clone() else { return Ok(()) };
+    // Another tick collects it; a collection claim left by a crash goes back.
+    if let Some(age) = store::claim_age_secs(&id) {
+        if age > store::CLAIM_STALE_SECS {
+            store::return_collect_claim(&ctx.db, item.id, &id).await?;
+        }
+        return Ok(());
+    }
     let status = match tasks::get(&ctx.tasks_db, &id, &Scope::Operator).await {
         Ok(t) => Ok(t),
         Err(_) => Err(format!("the task {id} is missing from the ledger")),
@@ -213,6 +317,23 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
         store::advance_item(&ctx.db, item.id, ItemState::Building, ev, Who::Code, &reason, set).await?;
         return Ok(());
     }
+    // One tick collects: the task id becomes a claim first.
+    let Some(claim) = store::claim_item_collect(&ctx.db, item.id, &id).await? else { return Ok(()) };
+    match collect(ctx, run, item, &id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => store::return_collect_claim(&ctx.db, item.id, &claim).await,
+        Err(e) => {
+            store::return_collect_claim(&ctx.db, item.id, &claim).await?;
+            Err(e)
+        }
+    }
+}
+
+/// Import a done builder's clone and move the item (`collected`, or failed
+/// when nothing changed or the import was refused). False when the item
+/// moved meanwhile.
+async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<bool> {
+    let id = id.to_string();
     let wd = clones_dir(ctx)?;
     let mirror = git::mirror_path(&wd, &run.repo);
     let remote = remote_for(ctx, &run.repo)?;
@@ -236,7 +357,7 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
         let set = vec![("error", Val::from(clip(&why, 2_000))), ("current_task_id", Val::Text(None)), ("last_task_id", Val::from(id.clone()))];
         (why, set)
     };
-    match git::import_to(&mirror, &remote, &wt, &base, &target, &tag, &spec, &limits).await {
+    let moved = match git::import_to(&mirror, &remote, &wt, &base, &target, &tag, &spec, &limits).await {
         Ok(Some(sha)) => {
             store::advance_item(
                 &ctx.db,
@@ -252,21 +373,21 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
                     ("last_task_id", id.clone().into()),
                 ],
             )
-            .await?;
+            .await?
         }
         Ok(None) => {
             let (why, set) = give_up("the builder changed no file".into());
-            store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::GaveUp, Who::Code, &why, set).await?;
+            store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::GaveUp, Who::Code, &why, set).await?
         }
         Err(e) => match e.downcast_ref::<git::ImportRefused>() {
             Some(r) => {
                 let (why, set) = give_up(format!("the builder's work was not imported: {r}"));
-                store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::GaveUp, Who::Code, &why, set).await?;
+                store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::GaveUp, Who::Code, &why, set).await?
             }
             None => return Err(e),
         },
-    }
-    Ok(())
+    };
+    Ok(moved)
 }
 
 /// Cancel of the run: every running builder task is cancelled, every item
