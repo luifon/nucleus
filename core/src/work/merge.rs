@@ -34,36 +34,48 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     parts(&p, &s)
 }
 
-/// Whether an added line defines a Nucleus-style migration (ruling Q7): a
-/// `migrate::Migration` value (`Migration {` in Rust source).
-pub fn defines_migration(line: &str) -> bool {
-    let l = line.trim_start();
-    l.contains("Migration {") && (l.contains("migrate::Migration") || l.contains("version:"))
+/// Whether a Rust file defines or names a Nucleus-style migration (ruling
+/// Q7, review P10-03), by a rule that reads the whole file across lines:
+/// the type by the path it is written with (`migrate::Migration`, or
+/// `Migration` inside a `migrate::{…}` import), or a struct value
+/// `Migration {` with any whitespace or line breaks before the brace.
+pub fn defines_migration(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?s)migrate\s*::\s*Migration\b|migrate\s*::\s*\{[^}]*\bMigration\b|\bMigration\s*\{").unwrap()).is_match(text)
 }
 
-/// Why a run must be published as `branch`, decided by code from the diff
-/// `base..integration` (ruling Q7): a changed path that matches one of the
-/// repository's `install_paths`, or an added line in a `.rs` file that
-/// defines a migration. `None` when nothing forces it.
-pub async fn forced_branch(mirror: &Path, base: &str, integration: &str, install_paths: &[String], max_bytes: usize) -> Result<Option<String>> {
+/// Why a run must be published as `branch`, decided by code from the
+/// changed paths of `base..integration` (`--name-only -z`, ruling Q7): a
+/// path that matches `install_paths` or `migration_paths`, or a changed
+/// `.rs` file that, in its version at the base or at the integration
+/// commit, defines a migration ([`defines_migration`]). A file that cannot
+/// be read for this check forces branch. `None` when nothing forces it.
+pub async fn forced_branch(
+    mirror: &Path,
+    base: &str,
+    integration: &str,
+    install_paths: &[String],
+    migration_paths: &[String],
+) -> Result<Option<String>> {
     let files = super::git::changed_files(mirror, base, integration).await?;
     for f in &files {
         if let Some(p) = install_paths.iter().find(|p| glob_match(p, f)) {
             return Ok(Some(format!("the change touches {f}, which matches install_paths {p:?}")));
         }
+        if let Some(p) = migration_paths.iter().find(|p| glob_match(p, f)) {
+            return Ok(Some(format!("the change touches {f}, which matches migration_paths {p:?}")));
+        }
     }
-    let Some(diff) = super::git::diff_text(mirror, base, integration, max_bytes).await? else {
-        return Ok(Some(format!("the diff is larger than {max_bytes} bytes and could not be checked for migrations")));
-    };
-    let mut file = String::new();
-    for line in diff.lines() {
-        if let Some(p) = line.strip_prefix("+++ b/") {
-            file = p.to_string();
-        } else if line.starts_with("+++ ") {
-            file.clear();
-        } else if let Some(added) = line.strip_prefix('+') {
-            if file.ends_with(".rs") && defines_migration(added) {
-                return Ok(Some(format!("the change adds a database migration in {file}")));
+    for f in files.iter().filter(|f| f.ends_with(".rs")) {
+        for side in [base, integration] {
+            match super::git::file_at(mirror, side, f).await {
+                Ok(None) => {}
+                Ok(Some(bytes)) => {
+                    if defines_migration(&String::from_utf8_lossy(&bytes)) {
+                        return Ok(Some(format!("the change touches {f}, which defines a database migration")));
+                    }
+                }
+                Err(e) => return Ok(Some(format!("{f} could not be read for the migration check ({e:#})"))),
             }
         }
     }
@@ -121,11 +133,66 @@ mod tests {
         assert!(glob_match("*.md", "README.md") && !glob_match("*.md", "docs/a.md"));
     }
 
+    /// Review P10-04: every repository file this repository's installers
+    /// source or read is covered by the example's `install_paths`. The
+    /// install scripts are walked with the files they source (`.`/`source`
+    /// with `$WORKSPACE_ROOT/` or `$SCRIPT_DIR/`), and every
+    /// `$WORKSPACE_ROOT/<path>` they name; a path that is not in the
+    /// repository (`.env`, generated files) is runtime state.
     #[test]
-    fn migration_lines() {
+    fn the_installation_inputs_of_this_repository_are_listed() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let example = std::fs::read_to_string(repo.join("nucleus.toml.example")).unwrap();
+        let line = example.lines().find(|l| l.contains("install_paths = [")).unwrap();
+        let globs: Vec<String> =
+            line[line.find('[').unwrap() + 1..line.find(']').unwrap()].split(',').map(|g| g.trim().trim_matches('"').to_string()).filter(|g| !g.is_empty()).collect();
+        let mut todo: Vec<String> = Vec::new();
+        let mut stack = vec![repo.join("tools")];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().unwrap().to_string_lossy().starts_with("install") && p.extension().is_some_and(|x| x == "sh") {
+                    todo.push(p.strip_prefix(repo).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert!(todo.len() >= 5, "{todo:?}");
+        let re = regex::Regex::new(r#"\$(WORKSPACE_ROOT|SCRIPT_DIR)\}?/([A-Za-z0-9_./{}$-]+)"#).unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(rel) = todo.pop() {
+            if seen.contains(&rel) {
+                continue;
+            }
+            seen.push(rel.clone());
+            let text = std::fs::read_to_string(repo.join(&rel)).unwrap_or_default();
+            let dir = Path::new(&rel).parent().unwrap().to_string_lossy().into_owned();
+            for c in re.captures_iter(&text) {
+                let tail = c[2].trim_end_matches(['"', '.']);
+                if tail.contains('$') || tail.contains('{') {
+                    continue;
+                }
+                let path = if &c[1] == "SCRIPT_DIR" { format!("{dir}/{tail}") } else { tail.to_string() };
+                if !repo.join(&path).is_file() {
+                    continue;
+                }
+                assert!(globs.iter().any(|g| glob_match(g, &path)), "{rel} uses {path}, which install_paths {globs:?} does not cover");
+                if path.ends_with(".sh") {
+                    todo.push(path);
+                }
+            }
+        }
+        assert!(seen.iter().any(|s| s == "tools/deploy/instance-names.sh"), "{seen:?}");
+    }
+
+    #[test]
+    fn migration_definitions_across_lines() {
         assert!(defines_migration("    crate::migrate::Migration { version: 23, name: \"x\", step: S },"));
-        assert!(defines_migration("Migration { version: 2, name: \"y\", step: s }"));
-        assert!(!defines_migration("// a Migration is a value"));
-        assert!(!defines_migration("let m = Migration::new();"));
+        // Review P10-03: a definition written over several lines.
+        assert!(defines_migration("use crate::migrate::Migration;\nconst M: &[Migration] = &[\n    Migration {\n        version: 9,\n        name: \"x\",\n        step: S,\n    },\n];\n"));
+        assert!(defines_migration("const M: &[X] = &[\n    Migration\n    {\n        version: 9,\n    },\n];"));
+        assert!(defines_migration("use crate::migrate::{Step, Migration};\ntype M = Migration;"));
+        assert!(!defines_migration("// a migration is a value\nlet m = Migrations::new();"));
     }
 }

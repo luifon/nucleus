@@ -964,6 +964,28 @@ pub async fn abandon_join_intent(pool: &SqlitePool, run_id: i64, new: &str) -> R
     Ok(())
 }
 
+/// Store the push intent (review P10-01): only while the run is in
+/// publishing, `sha` is its integration commit, the stored test result and
+/// secrets result are about `sha` (tests passed or not run, secrets clean),
+/// and no other intent is outstanding. False: the run changed (a cancel, a
+/// rejoin, another tick) and nothing may be pushed.
+pub async fn claim_push_intent(pool: &SqlitePool, run_id: i64, sha: &str, target: &str) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE runs SET push_intent = ?2, push_target = ?3, updated_at = ?4
+          WHERE id = ?1 AND stage = 'publishing' AND machine = 'run_states' AND integration_sha = ?2
+            AND tested_sha = ?2 AND tests_status IN ('passed', 'not_run') AND secrets_sha = ?2 AND secrets_status = 'clean'
+            AND push_intent IS NULL",
+    )
+    .bind(run_id)
+    .bind(sha)
+    .bind(target)
+    .bind(crate::timestamp::now())
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// A rejoin intent (ADR-049 P10, ruling Q11).
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RejoinIntent {

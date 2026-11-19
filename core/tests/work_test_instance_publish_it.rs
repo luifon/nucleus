@@ -98,6 +98,7 @@ async fn result_modes_on_a_test_instance() {
         sandbox_read_paths: vec![],
         sandbox_network: false,
         allow_unsandboxed_commands: false,
+        migration_paths: vec![],
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {

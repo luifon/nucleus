@@ -1433,7 +1433,7 @@ async fn an_added_migration_forces_branch() {
     let integ = store::integration(&f.ctx.db, 1).await.unwrap();
     assert_eq!(run1(&f).await.run_state(), Some(RS::Finished));
     assert_eq!(integ.result_applied.as_deref(), Some("branch"));
-    assert!(integ.forced_reason.as_deref().unwrap().contains("adds a database migration in core/src/x/store.rs"), "{:?}", integ.forced_reason);
+    assert!(integ.forced_reason.as_deref().unwrap().contains("core/src/x/store.rs, which defines a database migration"), "{:?}", integ.forced_reason);
     assert_eq!(remote_ref(&f, "refs/heads/main"), main);
 }
 
@@ -1764,4 +1764,130 @@ async fn without_a_sandbox_the_build_check_fails_closed() {
     let a = items(&f).await.remove(0);
     assert_eq!(a.state, "failed");
     assert!(a.error.as_deref().unwrap().contains("sandbox-unavailable"), "{:?}", a.error);
+}
+
+// ── P10 fix round ──────────────────────────────────────────────────────
+
+/// A run in publishing whose three gates passed, before its publish step.
+async fn gated(f: &Fixture, mode: &str, files: &[(&str, Option<&[u8]>)]) -> Run {
+    reviewed(f, mode, files).await;
+    let snap = run1(f).await;
+    super::super::run::step_reviewing(&f.ctx, &snap).await.unwrap();
+    let integ = facts(f).await.integration_sha.unwrap();
+    sqlx::query("UPDATE runs SET secrets_sha = ?1, secrets_status = 'clean' WHERE id = 1").bind(&integ).execute(&f.ctx.db).await.unwrap();
+    let r = run1(f).await;
+    assert_eq!(r.run_state(), Some(RS::Publishing));
+    r
+}
+
+/// Review P10-01: a run cancelled after the tick read it is not pushed.
+#[tokio::test]
+async fn a_cancelled_snapshot_is_never_pushed() {
+    let f = fixture().await;
+    let snap = gated(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    cancel(&f.ctx, 1, "cli").await.unwrap();
+    super::super::run::step_publishing(&f.ctx, &snap).await.unwrap();
+    assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), None, "nothing was pushed");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Cancelled));
+}
+
+/// Review P10-03: a migration written over several lines forces branch.
+#[tokio::test]
+async fn a_multiline_migration_forces_branch() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
+    let file = b"use crate::migrate::Migration;\nconst M: &[Migration] = &[\n    Migration {\n        version: 9,\n        name: \"x\",\n        step: S,\n    },\n];\n";
+    reviewed(&f, "merge", &[("core/src/x/store.rs", Some(file))]).await;
+    tick(&f).await;
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!(integ.result_applied.as_deref(), Some("branch"));
+    assert!(integ.forced_reason.as_deref().unwrap().contains("defines a database migration"), "{:?}", integ.forced_reason);
+}
+
+/// Review P10-06: a live path whose link is changed after registration to
+/// point at this run's clone is resolved again: publishing is refused.
+#[tokio::test]
+async fn a_live_link_changed_after_start_is_resolved_again() {
+    let f = fixture().await;
+    let d = tempfile::tempdir().unwrap();
+    let old = d.path().join("old-live");
+    std::fs::create_dir_all(&old).unwrap();
+    let link = d.path().join("current");
+    std::os::unix::fs::symlink(&old, &link).unwrap();
+    crate::work::git::add_live_folders([link.clone()]);
+    reviewed(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    let clone = PathBuf::from(items(&f).await[0].clone_path.clone().unwrap());
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&clone, &link).unwrap();
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked), "{:?}", r.error);
+    assert!(r.error.as_deref().unwrap().starts_with("live-folder:"), "{:?}", r.error);
+    assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), None);
+}
+
+/// Review P10-07: a merge that succeeded before a stop, followed by another
+/// commit on the default branch, is recorded from its intent and never
+/// replayed; an intent whose outcome cannot be established blocks.
+#[tokio::test]
+async fn an_outstanding_merge_intent_is_settled_before_any_rejoin() {
+    for case in ["merged-then-moved", "uncertain"] {
+        let mut f = fixture().await;
+        f.ctx.cfg.repos[0].allow_merge = true;
+        f.ctx.cfg.repos[0].install_paths = vec!["tools/**".into()];
+        let snap = gated(&f, "merge", &[("a.txt", Some(b"a\n"))]).await;
+        let integ = facts(&f).await.integration_sha.unwrap();
+        let base = snap.base_sha.clone().unwrap();
+        let target = format!("{} refs/heads/main", f.remote.display());
+        assert!(store::claim_push_intent(&f.ctx.db, 1, &integ, &target).await.unwrap());
+        let m = mirror(&f);
+        if case == "merged-then-moved" {
+            // The merge push happened; then a person added a commit.
+            sh(&m, &format!("git --git-dir=. push -q '{}' {integ}:refs/heads/main", f.remote.display()));
+            let h = git_out(&f.remote, &["--git-dir=.", "commit-tree", &format!("{integ}^{{tree}}"), "-p", &integ, "-m", "person"]);
+            sh(&f.remote, &format!("git --git-dir=. update-ref refs/heads/main {h}"));
+            tick(&f).await;
+            let r = run1(&f).await;
+            assert_eq!(r.run_state(), Some(RS::Merged), "{:?}", r.error);
+            assert_eq!(store::integration(&f.ctx.db, 1).await.unwrap().merged_sha.as_deref(), Some(integ.as_str()));
+            assert_eq!(remote_ref(&f, "refs/heads/main"), Some(h), "the person's commit is left alone, nothing pushed again");
+        } else {
+            let other = git_out(&f.remote, &["--git-dir=.", "commit-tree", &format!("{base}^{{tree}}"), "-m", "unrelated"]);
+            sh(&f.remote, &format!("git --git-dir=. update-ref refs/heads/main {other}"));
+            tick(&f).await;
+            let r = run1(&f).await;
+            assert_eq!(r.run_state(), Some(RS::Blocked));
+            assert!(r.error.as_deref().unwrap().contains("publication-uncertain"), "{:?}", r.error);
+            assert_eq!(remote_ref(&f, "refs/heads/main"), Some(other));
+        }
+    }
+}
+
+/// Review P10-08: a dangling symbolic ref at the run branch's name in a
+/// local remote is found before the push; a server-side change of another
+/// ref during the push is found after it. The run is blocked, nothing is
+/// retried.
+#[tokio::test]
+async fn a_symbolic_target_or_an_unintended_ref_change_blocks_the_push() {
+    let f = fixture().await;
+    let _ = gated(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    sh(&f.remote, "git --git-dir=. symbolic-ref refs/heads/nucleus/run-1 refs/heads/release");
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("symbolic ref"), "{:?}", r.error);
+    assert_eq!(remote_ref(&f, "refs/heads/release"), None, "nothing was created through the link");
+
+    let g = fixture().await;
+    let _ = gated(&g, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    // A hook of the remote moves another ref while it receives the push.
+    let hook = g.remote.join("hooks/post-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ngit update-ref refs/heads/side refs/heads/main\n").unwrap();
+    sh(&g.remote, "chmod +x hooks/post-receive");
+    tick(&g).await;
+    let r = run1(&g).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("push-unverified") && r.error.as_deref().unwrap().contains("refs/heads/side"), "{:?}", r.error);
 }

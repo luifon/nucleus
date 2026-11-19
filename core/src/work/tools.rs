@@ -119,6 +119,9 @@ pub struct TestInstanceGuard {
     pub remotes: Vec<PathBuf>,
     /// The work clones folder, resolved.
     pub clones_dir: PathBuf,
+    /// The instance's workspace root, resolved: a scratch remote's git
+    /// folder and common folder must be strictly inside it (review P10-02).
+    pub workspace_root: PathBuf,
 }
 
 /// The git subcommands that talk to a remote and name it as their first
@@ -149,12 +152,98 @@ impl TestInstanceGuard {
         let Some(real) = crate::instance::resolve(Path::new(remote)) else {
             return Err(format!("git {sub} to {remote:?}: the path cannot be resolved"));
         };
-        if self.remotes.contains(&real) || (real != self.clones_dir && real.starts_with(&self.clones_dir)) {
+        if real != self.clones_dir && real.starts_with(&self.clones_dir) {
             Ok(())
+        } else if self.remotes.contains(&real) {
+            // The scratch repository, verified by git's own answers right
+            // before the command that names it (review P10-02).
+            let git = git_pin().map_err(|e| format!("{e:#}"))?;
+            verify_local_remote(&git.path, &real, &self.workspace_root).map_err(|why| format!("git {sub} to {remote:?}: {why}"))
         } else {
             Err(format!("git {sub} to {remote:?}: not the scratch repository of a work repository"))
         }
     }
+}
+
+/// A local remote (a test instance's scratch repository) is the repository
+/// it names and nothing else (review P10-02), by git's own answers:
+/// `git -C <remote> rev-parse --path-format=absolute --git-dir
+/// --git-common-dir` gives its git folder and common folder, which must be
+/// the same and strictly inside `workspace_root` (links resolved); it has no
+/// `commondir` file, no linked worktrees, no object alternates, no
+/// `include`/`includeIf` in its configuration (`git config --local
+/// --get-regexp ^include`), and no symbolic ref below `refs/heads`
+/// (`git for-each-ref --format=%(symref) refs/heads/`). `git` is the pinned
+/// executable, started with no global or system configuration.
+pub fn verify_local_remote(git: &Path, remote: &Path, workspace_root: &Path) -> std::result::Result<(), String> {
+    let run = |args: &[&str]| -> std::result::Result<(Option<i32>, String), String> {
+        let o = std::process::Command::new(git)
+            .arg("-C")
+            .arg(remote)
+            .args(args)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("git did not start: {e}"))?;
+        Ok((o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned()))
+    };
+    let (code, out) = run(&["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])?;
+    let lines: Vec<&str> = out.lines().collect();
+    let [gd, cd] = lines.as_slice() else { return Err(format!("not a git repository ({code:?})")) };
+    let ws = workspace_root.canonicalize().map_err(|e| format!("the workspace root: {e}"))?;
+    let (gd, cd) = (
+        Path::new(gd).canonicalize().map_err(|e| format!("its git folder: {e}"))?,
+        Path::new(cd).canonicalize().map_err(|e| format!("its common folder: {e}"))?,
+    );
+    if gd != cd || gd.join("commondir").exists() {
+        return Err("it is a linked worktree (its git folder is not its common folder)".into());
+    }
+    if gd == ws || !gd.starts_with(&ws) {
+        return Err(format!("its git folder {} is not strictly inside the workspace root", gd.display()));
+    }
+    if std::fs::read_dir(gd.join("worktrees")).map(|mut d| d.next().is_some()).unwrap_or(false) {
+        return Err("it has linked worktrees".into());
+    }
+    if gd.join("objects/info/alternates").exists() || gd.join("objects/info/http-alternates").exists() {
+        return Err("it borrows objects from another repository (alternates)".into());
+    }
+    let (code, out) = run(&["config", "--local", "--get-regexp", "^include"])?;
+    if code == Some(0) || !out.trim().is_empty() {
+        return Err("its configuration includes other files".into());
+    }
+    let (_, out) = run(&["for-each-ref", "--format=%(symref)", "refs/heads/"])?;
+    if out.lines().any(|l| !l.trim().is_empty()) {
+        return Err("it has a symbolic ref below refs/heads".into());
+    }
+    Ok(())
+}
+
+/// A local remote has no symbolic ref at `refs/heads/<branch>`, dangling
+/// or not (review P10-08): `git -C <remote> symbolic-ref -q
+/// refs/heads/<branch>` exits 0 for a symbolic ref (git-symbolic-ref(1):
+/// "Given one argument, reads which branch head the given symbolic ref
+/// refers to"; `-q` "Do not issue an error message if the <name> is not a
+/// symbolic ref but a detached HEAD; instead exit with non-zero status
+/// silently"). `for-each-ref` omits a dangling one, so the push target is
+/// read by name.
+pub fn check_target_not_symbolic(git: &Path, remote: &Path, branch: &str) -> std::result::Result<(), String> {
+    let o = std::process::Command::new(git)
+        .arg("-C")
+        .arg(remote)
+        .args(["symbolic-ref", "-q", &format!("refs/heads/{branch}")])
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git did not start: {e}"))?;
+    if o.status.success() {
+        return Err(format!("refs/heads/{branch} at the remote is a symbolic ref to {}", String::from_utf8_lossy(&o.stdout).trim()));
+    }
+    Ok(())
 }
 
 static GUARD: std::sync::OnceLock<TestInstanceGuard> = std::sync::OnceLock::new();
@@ -310,7 +399,9 @@ mod tests {
             std::fs::create_dir_all(root.join(p)).unwrap();
         }
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("ws/scratch/link")).unwrap();
-        let g = TestInstanceGuard { remotes: vec![root.join("ws/scratch/remote.git")], clones_dir: root.join("clones") };
+        // The scratch remote is a real repository (review P10-02 asks git).
+        std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(root.join("ws/scratch/remote.git")).status().unwrap();
+        let g = TestInstanceGuard { remotes: vec![root.join("ws/scratch/remote.git")], clones_dir: root.join("clones"), workspace_root: root.join("ws") };
         let p = |s: &str| root.join(s).to_string_lossy().into_owned();
         let (remote, mirror) = (p("ws/scratch/remote.git"), p("clones/acme__widget/mirror.git"));
         for ok in [
@@ -346,6 +437,36 @@ mod tests {
     /// Work starts git and gh only through [`Pin::start`] (ADR-049 P3): a
     /// new process spawn in `core/src/work` fails here until it is reviewed
     /// and listed.
+    #[test]
+    fn a_scratch_remote_must_be_the_repository_it_names() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("scratch")).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(ws.join("scratch/remote.git")).status().unwrap();
+        std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(root.join("external.git")).status().unwrap();
+        let git = git_pin().unwrap().path.clone();
+        assert_eq!(verify_local_remote(&git, &ws.join("scratch/remote.git"), &ws), Ok(()));
+        // A folder whose .git file points outside the workspace (review P10-02).
+        std::fs::create_dir_all(ws.join("scratch/pointer")).unwrap();
+        std::fs::write(ws.join("scratch/pointer/.git"), format!("gitdir: {}\n", root.join("external.git").display())).unwrap();
+        let e = verify_local_remote(&git, &ws.join("scratch/pointer"), &ws).unwrap_err();
+        assert!(e.contains("not strictly inside"), "{e}");
+        let g = TestInstanceGuard { remotes: vec![ws.join("scratch/pointer")], clones_dir: root.join("clones"), workspace_root: ws.clone() };
+        assert!(g.check_git(&["push", &ws.join("scratch/pointer").to_string_lossy(), "x:refs/heads/main"]).is_err());
+        // Alternates, includes and a symbolic ref below refs/heads.
+        let r = ws.join("scratch/remote.git");
+        std::fs::write(r.join("objects/info/alternates"), format!("{}/objects\n", root.join("external.git").display())).unwrap();
+        assert!(verify_local_remote(&git, &r, &ws).unwrap_err().contains("alternates"));
+        std::fs::remove_file(r.join("objects/info/alternates")).unwrap();
+        std::process::Command::new("git").arg("--git-dir").arg(&r).args(["config", "include.path", "/etc/elsewhere"]).status().unwrap();
+        assert!(verify_local_remote(&git, &r, &ws).unwrap_err().contains("includes"));
+        std::process::Command::new("git").arg("--git-dir").arg(&r).args(["config", "--unset", "include.path"]).status().unwrap();
+        assert_eq!(check_target_not_symbolic(&git, &r, "nucleus/run-1"), Ok(()));
+        std::process::Command::new("git").arg("--git-dir").arg(&r).args(["symbolic-ref", "refs/heads/nucleus/run-1", "refs/heads/release"]).status().unwrap();
+        assert!(check_target_not_symbolic(&git, &r, "nucleus/run-1").is_err(), "a dangling symbolic ref is found by name");
+    }
+
     #[test]
     fn work_starts_processes_only_at_the_listed_places() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/work");
@@ -423,6 +544,14 @@ mod tests {
                 "git.rs:Command::new(",
                 // The secret guard script (`bash`), not git or gh.
                 "publish.rs:Command::new(",
+                // The scratch remote's verification (review P10-02) and the
+                // push target's symbolic-ref check (review P10-08): the
+                // pinned git with fixed arguments, the configured scratch
+                // path and the code-owned run branch name.
+                "tools.rs:Command::new(",
+                "tools.rs:std::process::Command",
+                "tools.rs:Command::new(",
+                "tools.rs:std::process::Command",
                 // Pin::command (other features) and Pin::start (work).
                 "tools.rs:Command::new(",
                 "tools.rs:Command::new(",

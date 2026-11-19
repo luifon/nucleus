@@ -778,7 +778,7 @@ fn work_action(i: &Inputs) -> Action {
     let scratch = i.test
         && i.work_repos > 0
         && i.work_remotes.len() == i.work_repos
-        && i.work_remotes.iter().all(|r| scratch_repository(&i.workspace_root, r));
+        && i.work_remotes.iter().all(|r| scratch_git_repository(&i.workspace_root, r));
     let state = match (configured, scratch) {
         (false, _) => State::Off,
         (true, true) => State::Scratch,
@@ -798,6 +798,15 @@ fn work_action(i: &Inputs) -> Action {
 pub fn scratch_repository(workspace_root: &Path, repository: &str) -> bool {
     let r = repository.trim();
     r.starts_with('/') && !r.split('/').any(|c| c == "..") && inside(workspace_root, Path::new(r))
+}
+
+/// A work remote of a test instance: a [`scratch_repository`] whose git
+/// folder and common folder git's own answers place strictly inside the
+/// workspace root, with no links out (review P10-02,
+/// `work::tools::verify_local_remote`).
+pub fn scratch_git_repository(workspace_root: &Path, repository: &str) -> bool {
+    scratch_repository(workspace_root, repository)
+        && crate::work::tools::git_pin().is_ok_and(|g| crate::work::tools::verify_local_remote(&g.path, Path::new(repository.trim()), workspace_root).is_ok())
 }
 
 fn set(b: bool) -> &'static str {
@@ -1210,6 +1219,10 @@ mod tests {
         let other = root();
         std::fs::create_dir_all(d.path().join("scratch")).unwrap();
         std::os::unix::fs::symlink(other.path(), d.path().join("scratch/link")).unwrap();
+        // Work remotes are real repositories (review P10-02 asks git).
+        for r in ["scratch/remote-a.git", "scratch/remote-b.git"] {
+            std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(d.path().join(r)).status().unwrap();
+        }
         let state = |i: &Inputs| report(i).actions.iter().find(|a| a.name == "Work pipeline (GitHub)").unwrap().state;
         let scratch = |p: &str| d.path().join(p).to_string_lossy().into_owned();
         let mut i = passing(d.path());

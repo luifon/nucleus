@@ -3368,3 +3368,102 @@ Mac they run.
   `a_node_runs_no_git_inside_a_live_folder`.
 - **Builder runner.** A collected item on a node gets `builder_runner` from
   its task like a local one (the collection's shared record step).
+
+## Package P10, fix round
+
+Review of d0ce03c9: 8 high, each reproduced by the review. Each finding was
+confirmed against the code; each has a test that failed on the unfixed code.
+
+- **P10-01 (a cancel between the read and the push).** The cancel of a run
+  on the run state machine takes the run's lock, the one the tick's steps
+  hold (it waits up to a minute, else refuses with "cancel it again"). Every
+  push needs `store::claim_push_intent` to succeed: a compare-and-set that
+  stores the intent only while the run is in publishing, the commit is its
+  integration commit, the stored test result (`passed` or `not_run`) and the
+  secrets result (`clean`) are about that commit, and no intent is
+  outstanding. When it fails the step stops and nothing is pushed. Test:
+  `a_cancelled_snapshot_is_never_pushed`.
+- **P10-02 (a scratch remote that is a pointer).** A test instance's scratch
+  remote is accepted only when git's own answers place it: `git -C <remote>
+  rev-parse --path-format=absolute --git-dir --git-common-dir` gives the same
+  folder, strictly inside the workspace root (links resolved); no
+  `commondir`, no linked worktrees, no `objects/info/alternates`, no
+  `include`/`includeIf` (`git config --local --get-regexp ^include`), no
+  symbolic ref below `refs/heads`. Checked at the instance check, when the
+  pipeline context is built, and in the guarded start immediately before
+  every command that names the remote (`tools::verify_local_remote`). The
+  backup's scratch repository keeps the path rule (it is not a git
+  repository). Test: `a_scratch_remote_must_be_the_repository_it_names`.
+- **P10-03 (multi-line migrations).** A changed `.rs` file (from `diff
+  --name-only -z`) forces branch when, at the base or at the integration
+  commit, its whole text names the type by its path (`migrate::Migration`,
+  or `Migration` inside a `migrate::{…}` import) or holds a struct value
+  `Migration {` with any whitespace or line breaks before the brace;
+  `[[work.repos]] migration_paths` (new, optional) lists folders that hold
+  migrations; a file that cannot be read forces branch. Tests:
+  `migration_definitions_across_lines`, `a_multiline_migration_forces_branch`.
+- **P10-04 (installation inputs).** `allow_merge = true` with an empty
+  `install_paths` is refused at load. The example for this repository lists
+  `tools/**` (the job manifest, the unit and plist templates, the helpers
+  that generate installation names), `chores/deploy/**` (the unit
+  generator), `nucleus.toml.example` and `.env.example`. Test:
+  `the_installation_inputs_of_this_repository_are_listed` walks every
+  `tools/**/install*.sh`, the files they source (`.`/`source` with
+  `$WORKSPACE_ROOT/` or `$SCRIPT_DIR/`) and every repository file named as
+  `$WORKSPACE_ROOT/<path>`, and fails when one is not covered.
+- **P10-05 (the guard's view of git's folders).** The guarded start computes
+  what git would use (git(1)): the working folder; `--git-dir=` and
+  `--work-tree=` (relative paths resolved against the working folder);
+  `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
+  `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` set by the
+  caller (inherited `GIT_*` are removed before, asserted by the test); a
+  `.git` file's `gitdir:` and that folder's `commondir`; the destination of
+  `clone` and `init`. `-C` and the separate forms `--git-dir <p>`,
+  `--work-tree <p>` are refused (work does not use them). Test:
+  `the_guard_sees_every_way_into_a_live_folder`.
+- **P10-06 (a live link changed after start).** The configured live paths
+  are kept as given and resolved again at every check, with every target
+  each was seen to resolve to; a candidate is inside a live folder by path
+  prefix or by device and inode of it or one of its parents. Test:
+  `a_live_link_changed_after_start_is_resolved_again`.
+- **P10-07 (a merge after a stop, then another commit).** The intent stores
+  the commit and its target (the remote URL and the full ref,
+  `runs.push_target`, migration 24). Before any decision, an outstanding
+  intent is settled: the run branch holding the commit records the push; the
+  default branch, after a fetch, with the commit as its tip or an ancestor of
+  its tip records the merge with that commit (a later commit is left alone);
+  the target at its earlier value clears the intent; anything else blocks
+  the run as `publication-uncertain` and nothing is replayed. Test:
+  `an_outstanding_merge_intent_is_settled_before_any_rejoin`.
+- **P10-08 (symbolic refs at the remote).** Every push is `push_checked`:
+  for a local remote, `git -C <remote> symbolic-ref -q refs/heads/<branch>`
+  (git-symbolic-ref(1): "reads which branch head the given symbolic ref
+  refers to"; `-q`: "Do not issue an error message if the <name> is not a
+  symbolic ref but a detached HEAD; instead exit with non-zero status
+  silently") refuses a symbolic target, dangling or not (`for-each-ref`
+  omits a dangling one); for every remote the advertised branches (`git
+  ls-remote <url> refs/heads/*`) are read immediately before and after the
+  push: when another branch changed or the target does not hold the pushed
+  commit, the run is blocked with `push-unverified` listing the refs, and
+  nothing is retried. Test:
+  `a_symbolic_target_or_an_unintended_ref_change_blocks_the_push`.
+
+### What a client cannot verify on a network remote
+
+- A symbolic ref on the server, dangling or not: git does not advertise a
+  dangling one, and the push follows a symbolic ref on the receiving side.
+- Server-side hooks and rules that write other refs or rewrite the pushed
+  one: only their advertised result after the push is seen, and a change by
+  another client in the same moment looks the same.
+- Whether the lease compared the server's ref files: `--force-with-lease`
+  compares the advertised value.
+- What the server stores beyond the advertised branches (other ref
+  namespaces, replication to mirrors, deploy triggers on push).
+
+### Behaviour changes for a live instance
+
+- The lowest git stays 2.45.0; nothing here needs a newer one.
+- A repository with `allow_merge = true` must list `install_paths`.
+- A change to a Rust file that defines or names a migration is never merged
+  by code.
+- A cancel of a run waits for its running step (up to a minute).

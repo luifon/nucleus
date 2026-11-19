@@ -142,12 +142,18 @@ pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(
             if !crate::instance::scratch_repository(ws, &url) {
                 bail!("work cannot start in a test instance: the remote of {} is not a scratch repository inside the workspace root", r.repo);
             }
-            remotes.push(crate::instance::resolve(Path::new(&url)).context("resolving a scratch remote")?);
+            let real = crate::instance::resolve(Path::new(&url)).context("resolving a scratch remote")?;
+            let git = super::tools::git_pin()?;
+            if let Err(why) = super::tools::verify_local_remote(&git.path, &real, ws) {
+                bail!("work cannot start in a test instance: the scratch remote of {}: {why}", r.repo);
+            }
+            remotes.push(real);
         }
         let clones = work.clones_dir_path();
         std::fs::create_dir_all(&clones).with_context(|| format!("creating {}", clones.display()))?;
         let clones_dir = crate::instance::resolve(&clones).context("resolving the work clones folder")?;
-        super::tools::enter_test_instance(super::tools::TestInstanceGuard { remotes, clones_dir })?;
+        let workspace_root = crate::instance::resolve(ws).context("resolving the workspace root")?;
+        super::tools::enter_test_instance(super::tools::TestInstanceGuard { remotes, clones_dir, workspace_root })?;
     }
     // With the pipeline off no gh client exists at all, whether or not gh is
     // installed (review P2-01): nothing of the pipeline runs then.
@@ -2161,6 +2167,20 @@ async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Res
     pipeline_on(ctx)?;
     let run = store::run(&ctx.db, n).await?;
     if run.on_run_states() {
+        // The same per-run lock the tick's steps hold (review P10-01): a
+        // publishing step and a cancel never interleave.
+        let mut lock = None;
+        for _ in 0..60 {
+            if let Some(l) = try_lock(&ctx.ws, &run_lock_name(n))? {
+                lock = Some(l);
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let Some(_lock) = lock else {
+            return refuse(format!("#{n} is in a step that has not ended; cancel it again in a minute."));
+        };
+        let run = store::run(&ctx.db, n).await?;
         return run_states::cancel(ctx, &run, via, cause).await;
     }
     if run.stage().is_terminal() {

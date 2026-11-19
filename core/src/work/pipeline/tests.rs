@@ -156,6 +156,7 @@ async fn fixture() -> Fixture {
         sandbox_read_paths: vec![],
         sandbox_network: false,
         allow_unsandboxed_commands: false,
+        migration_paths: vec![],
     });
     let gh = Arc::new(FakeGh::default());
     let interp = Arc::new(FakeInterpreter::default());

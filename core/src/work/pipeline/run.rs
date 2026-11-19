@@ -1336,6 +1336,7 @@ pub(super) async fn step_publishing(ctx: &Ctx, run: &Run) -> Result<()> {
 #[derive(Debug, sqlx::FromRow)]
 struct Published {
     push_intent: Option<String>,
+    push_target: Option<String>,
     pushed_sha: Option<String>,
     rejoins: i64,
     result_mode: Option<String>,
@@ -1344,7 +1345,7 @@ struct Published {
 }
 
 async fn published(ctx: &Ctx, run: &Run) -> Result<Published> {
-    Ok(sqlx::query_as("SELECT push_intent, pushed_sha, rejoins, result_mode, result_applied, forced_reason FROM runs WHERE id = ?1")
+    Ok(sqlx::query_as("SELECT push_intent, push_target, pushed_sha, rejoins, result_mode, result_applied, forced_reason FROM runs WHERE id = ?1")
         .bind(run.id)
         .fetch_one(&ctx.db)
         .await?)
@@ -1387,7 +1388,7 @@ async fn decide_mode(ctx: &Ctx, run: &Run, mirror: &Path, facts: &store::GateFac
         return Ok(("branch".into(), Some("merge is not allowed for this repository (allow_merge = false)".into())));
     }
     let base = run.base_sha.clone().context("the run has no base commit")?;
-    if let Some(why) = merge::forced_branch(mirror, &base, integ, &repo.install_paths, ctx.cfg.scan_max_bytes).await? {
+    if let Some(why) = merge::forced_branch(mirror, &base, integ, &repo.install_paths, &repo.migration_paths).await? {
         return Ok(("branch".into(), Some(why)));
     }
     let g = gates_of(facts);
@@ -1481,6 +1482,13 @@ async fn publish(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<()> {
         Settled::Recorded => return Ok(()),
         Settled::Foreign(why) => return refuse_publish(ctx, run, &why).await,
     }
+    // An outstanding push intent is settled before any other decision
+    // (review P10-07): by its stored target and commit, never by contents.
+    match settle_push_intent(ctx, run, &mirror, &remote).await? {
+        Intent::None => {}
+        Intent::Merged => return Ok(()),
+        Intent::Uncertain(why) => return refuse_publish(ctx, run, &why).await,
+    }
     let (mode, reason) = decide_mode(ctx, run, &mirror, facts, &integ).await?;
     let p = published(ctx, run).await?;
     if p.result_applied.as_deref() != Some(mode.as_str()) || p.forced_reason != reason {
@@ -1510,7 +1518,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
         (Some(r), Some(done), _) if r == done && r == integ => None,
         (Some(r), _, Some(intent)) if r == intent && r == integ => {
             // A push made before a crash, recognized by its recorded id.
-            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", r.clone().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("branch", branch.clone().into())]).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", r.clone().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None)), ("branch", branch.clone().into())]).await?;
             None
         }
         (Some(r), Some(done), _) if r == done => Some(r.clone()),
@@ -1523,13 +1531,20 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
         if let Some(why) = gate_holds(ctx, run, mirror, integ, false).await? {
             return refuse_publish(ctx, run, &why).await;
         }
-        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", integ.to_string().into()), ("branch", branch.clone().into())]).await?;
-        // A crash after the push and before the next write: the next tick
-        // finds the remote at `push_intent` and records it.
-        if let Err(e) = git::push_leased(mirror, remote, integ, &branch, &lease).await {
-            return refuse_publish(ctx, run, &format!("pushing {branch} was refused: {}; nothing changed", clip(&format!("{e:#}"), 300))).await;
+        // The intent, by compare-and-set on the publishing state, the
+        // integration commit and the gate facts (review P10-01): when it
+        // fails, nothing is pushed.
+        let target = format!("{} refs/heads/{branch}", remote.url);
+        if !store::claim_push_intent(&ctx.db, run.id, integ, &target).await? {
+            return Ok(());
         }
-        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", integ.to_string().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None))]).await?;
+        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("branch", branch.clone().into())]).await?;
+        // A crash after the push and before the next write: the next tick
+        // settles the intent ([`settle_push_intent`]).
+        if let Err(e) = git::push_checked(mirror, remote, integ, &branch, &lease).await {
+            return refuse_publish(ctx, run, &format!("pushing {branch}: {}", clip(&format!("{e:#}"), 400))).await;
+        }
+        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", integ.to_string().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
         tracing::info!(run = run.id, branch, "work: run branch pushed");
     }
     if !draft_pr {
@@ -1572,25 +1587,26 @@ async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote
     if git::remote_head(mirror, remote).await? != default {
         return refuse_publish(ctx, run, &format!("the remote's default branch is no longer {default}; nothing was pushed")).await;
     }
-    let p = published(ctx, run).await?;
     let at = git::remote_branch(mirror, remote, &default).await?;
-    if at.as_deref() == Some(integ) && p.push_intent.as_deref() == Some(integ) {
-        // The merge push before a crash, recognized by its recorded id.
-        return record_merged(ctx, run, integ, &default).await;
-    }
     if at.as_deref() != Some(base.as_str()) {
         return rejoin_or_block(ctx, run, mirror, remote, integ, &base, at).await;
     }
     if let Some(why) = gate_holds(ctx, run, mirror, integ, true).await? {
         return refuse_publish(ctx, run, &why).await;
     }
-    store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", integ.to_string().into())]).await?;
-    if let Err(e) = git::push_leased(mirror, remote, integ, &default, &base).await {
+    let target = format!("{} refs/heads/{default}", remote.url);
+    if !store::claim_push_intent(&ctx.db, run.id, integ, &target).await? {
+        return Ok(());
+    }
+    if let Err(e) = git::push_checked(mirror, remote, integ, &default, &base).await {
+        if let Some(u) = e.downcast_ref::<git::PushUnverified>() {
+            return refuse_publish(ctx, run, &u.to_string()).await;
+        }
         // The lease refused: the default moved between the read and the
         // push. Nothing changed at the remote; ruling Q11.
         let now = git::remote_branch(mirror, remote, &default).await?;
         if now.as_deref() != Some(base.as_str()) && now.as_deref() != Some(integ) {
-            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None))]).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
             return rejoin_or_block(ctx, run, mirror, remote, integ, &base, now).await;
         }
         return Err(e);
@@ -1607,7 +1623,7 @@ async fn record_merged(ctx: &Ctx, run: &Run, integ: &str, default: &str) -> Resu
         RE::MergePushed,
         Who::Code,
         &why,
-        vec![("merged_sha", integ.to_string().into()), ("merged_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None))],
+        vec![("merged_sha", integ.to_string().into()), ("merged_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None))],
         None,
     )
     .await?;
@@ -1654,6 +1670,67 @@ async fn rejoin_or_block(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remo
     let why = format!("the default branch moved to {}; the joined work was rejoined onto it (rejoin {} of {})", short(&tip), p.rejoins + 1, ctx.cfg.max_fix_rounds);
     store::record_rejoin(&ctx.db, &intent, &why).await?;
     Ok(())
+}
+
+/// What settling an outstanding push intent found.
+enum Intent {
+    /// No intent (none, or the push did not happen and it was cleared; or a
+    /// branch push was recorded and publishing continues).
+    None,
+    /// The merge push happened: recorded, the run is merged.
+    Merged,
+    /// The outcome cannot be established: the run is blocked, nothing is
+    /// replayed.
+    Uncertain(String),
+}
+
+/// Settle the push intent a stopped step left (review P10-07), by its
+/// stored target (remote URL and full ref) and exact commit id:
+/// - the run branch: holding the intent's commit → the push is recorded;
+///   absent or at the commit this run pushed before → it did not happen;
+/// - the default branch: after a fetch, the intent's commit is its tip or
+///   an ancestor of its tip → the merge is recorded with that commit (a
+///   later commit on the default is left alone); the default still at the
+///   run's base → it did not happen;
+/// - anything else, or a target that no longer matches the configuration:
+///   "publication uncertain".
+async fn settle_push_intent(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote) -> Result<Intent> {
+    let p = published(ctx, run).await?;
+    let (Some(sha), Some(target)) = (p.push_intent.clone(), p.push_target.clone()) else { return Ok(Intent::None) };
+    let uncertain = |why: &str| Ok(Intent::Uncertain(format!("publication-uncertain: the push of {} to {target} {why}; nothing is pushed again", short(&sha))));
+    let Some((url, full)) = target.split_once(' ') else { return uncertain("has no readable target") };
+    let Some(branch) = full.strip_prefix("refs/heads/") else { return uncertain("has no branch target") };
+    if url != remote.url {
+        return uncertain("names another remote than the configured one");
+    }
+    let clear = || store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]);
+    if branch == git::run_branch(run.id) {
+        let at = git::remote_branch(mirror, remote, branch).await?;
+        if at.as_deref() == Some(sha.as_str()) {
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", sha.clone().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None)), ("branch", branch.to_string().into())]).await?;
+            return Ok(Intent::None);
+        }
+        if at.is_none() || at == p.pushed_sha {
+            clear().await?;
+            return Ok(Intent::None);
+        }
+        return uncertain("cannot be established: the branch holds another commit");
+    }
+    if Some(branch) == run.base_ref.as_deref() {
+        git::sync_mirror(&clones_dir(ctx)?, &run.repo, remote).await?;
+        let tip = join::read_ref(mirror, &format!("refs/heads/{branch}")).await?;
+        let Some(tip) = tip else { return uncertain("cannot be established: the default branch is gone") };
+        if tip == sha || git::is_ancestor(mirror, &sha, &tip).await? {
+            record_merged(ctx, run, &sha, branch).await?;
+            return Ok(Intent::Merged);
+        }
+        if run.base_sha.as_deref() == Some(tip.as_str()) {
+            clear().await?;
+            return Ok(Intent::None);
+        }
+        return uncertain("cannot be established: the default branch moved and does not contain it");
+    }
+    uncertain("names a ref this run does not publish to")
 }
 
 /// A crash between moving the integration ref for a rejoin and recording

@@ -412,7 +412,14 @@ max_runtime_hours = 12
 # test_command = "cargo test --workspace"   # run in the worktree with sh -c
 # # build_command = "cargo build --workspace"  # per-item build check; default: test_command;
 # #                                            # neither: plans with more than one item are refused
-# # install_paths = ["tools/jobs.toml", "tools/launchd/**"]  # a run that changes these is published as a branch
+# # Installation inputs: a run that changes one is published as a branch,
+# # never merged. Required when allow_merge = true. For this repository:
+# # every file the installers read or source (all of tools/: the job
+# # manifest, the unit and plist templates, the helpers that generate the
+# # installation names), the unit generator (chores/deploy) and the
+# # settings templates.
+# # install_paths = ["tools/**", "chores/deploy/**", "nucleus.toml.example", ".env.example"]
+# # migration_paths = []                     # folders holding migrations (Rust ones are found by content)
 # # allow_merge = false                      # true allows result mode merge for this repository
 # # default_branch = "main"                 # default: the remote's HEAD
 # # pr_issue_keyword = "Closes"             # or "Refs" to link without closing

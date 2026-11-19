@@ -1661,6 +1661,11 @@ pub struct WorkRepo {
     /// merged by code.
     #[serde(default)]
     pub allow_unsandboxed_commands: bool,
+    /// Globs of paths that hold this repository's database migrations
+    /// (review P10-03): a run that changes one is published as a branch,
+    /// besides the Rust rule for Nucleus-style migrations. Optional.
+    #[serde(default)]
+    pub migration_paths: Vec<String>,
 }
 
 impl WorkRepo {
@@ -2211,6 +2216,11 @@ impl WorkConfig {
     /// Settings that are refused at load.
     pub fn validate(&self) -> Result<()> {
         for r in &self.repos {
+            // A merge by code needs the repository's installation inputs
+            // listed (review P10-04).
+            if r.allow_merge && r.install_paths.is_empty() {
+                bail!("[[work.repos]] {}: allow_merge needs install_paths listing every file the installation reads", r.repo);
+            }
             for p in &r.live_paths {
                 if !(p.starts_with('/') || p.starts_with("~/")) {
                     bail!("[[work.repos]] {}: live_paths: {p:?} is not an absolute path or ~/…", r.repo);
@@ -3966,7 +3976,13 @@ mod work_run_settings_tests {
             sandbox_read_paths: vec![],
             sandbox_network: false,
             allow_unsandboxed_commands: false,
+            migration_paths: vec![],
         });
+        w.validate().unwrap();
+        // Review P10-04: allow_merge needs the installation inputs listed.
+        w.repos[0].allow_merge = true;
+        assert!(w.validate().unwrap_err().to_string().contains("install_paths"));
+        w.repos[0].install_paths = vec!["tools/**".into()];
         w.validate().unwrap();
         w.repos[0].env_pass.push("NPM_TOKEN".into());
         let e = w.validate().unwrap_err().to_string();
@@ -3992,6 +4008,7 @@ mod work_run_settings_tests {
             sandbox_read_paths: vec![],
             sandbox_network: false,
             allow_unsandboxed_commands: false,
+            migration_paths: vec![],
         };
         for b in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");

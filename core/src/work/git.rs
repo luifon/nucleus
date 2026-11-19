@@ -308,7 +308,7 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// right before), [`HARDENING`], no system or global configuration, no
 /// inherited `GIT_*` variable, then `env`.
 pub(super) fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
-    check_live_folders(cwd, pre, args)?;
+    check_live_folders(cwd, pre, args, env)?;
     let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
     // The environment, in this order (review P5-01): every inherited `GIT_*`
     // variable is removed first, then the final values are set, so an
@@ -466,25 +466,61 @@ pub fn check_clones_dir(clones_dir: &Path, workspace_root: &Path) -> Result<()> 
 
 /// Folders a live system runs from (ADR-049 P10): the workspace root, the
 /// generation folder (ADR-043) and every `[[work.repos]] live_paths` entry,
-/// registered when a pipeline context is built. The set only grows within a
+/// registered when a pipeline context is built. The configured path is
+/// kept as given and resolved again at every check (review P10-06), with
+/// every target it was seen to resolve to. The set only grows within a
 /// process.
-static LIVE_FOLDERS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+static LIVE_FOLDERS: std::sync::RwLock<Vec<(PathBuf, Vec<PathBuf>)>> = std::sync::RwLock::new(Vec::new());
 
 /// Register folders git must never run in ([`check_live_folders`]).
 pub fn add_live_folders(paths: impl IntoIterator<Item = PathBuf>) {
     let mut v = LIVE_FOLDERS.write().unwrap_or_else(|e| e.into_inner());
     for p in paths {
         let c = canonical_lenient(&p);
-        if !v.contains(&c) {
-            v.push(c);
+        match v.iter_mut().find(|(raw, _)| *raw == p) {
+            Some((_, seen)) if !seen.contains(&c) => seen.push(c),
+            Some(_) => {}
+            None => v.push((p, vec![c])),
         }
     }
 }
 
-/// Whether `p` (links resolved) is a registered live folder or inside one.
+/// The (device, inode) of an existing path.
+fn dev_ino(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The live folder `p` (links resolved) is or lies inside, resolving every
+/// registered live path again now (review P10-06): by path prefix against
+/// its current and every earlier-seen target, and by device and inode of
+/// `p` and each of its existing parents against the live folder's.
 pub fn in_live_folder(p: &Path) -> Option<PathBuf> {
     let c = canonical_lenient(p);
-    LIVE_FOLDERS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|l| c.starts_with(l)).cloned()
+    let mut ancestors: Vec<(u64, u64)> = Vec::new();
+    let mut a = Some(c.as_path());
+    while let Some(x) = a {
+        if let Some(di) = dev_ino(x) {
+            ancestors.push(di);
+        }
+        a = x.parent();
+    }
+    let mut v = LIVE_FOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    for (raw, seen) in v.iter_mut() {
+        let now = canonical_lenient(raw);
+        if !seen.contains(&now) {
+            seen.push(now.clone());
+        }
+        if seen.iter().any(|t| c.starts_with(t)) {
+            return Some(now);
+        }
+        if let Some(di) = dev_ino(&now) {
+            if ancestors.contains(&di) {
+                return Some(now);
+            }
+        }
+    }
+    None
 }
 
 /// A git command would run in a live folder (ADR-049 P10).
@@ -498,41 +534,87 @@ impl std::fmt::Display for LiveFolderRefused {
 }
 impl std::error::Error for LiveFolderRefused {}
 
-/// The guarded start's live-folder rule (ADR-049 P10): no git command runs
-/// in a live folder: its working folder, `--git-dir`, `--work-tree` and a
-/// clone's destination must be outside every registered live folder. The
-/// only exception is the reads the secret check makes in the workspace
-/// repository (`rev-parse`, `ls-tree`, and `config` with a `--get` form),
-/// which change nothing. A remote named as an argument (a URL, or a test
-/// instance's scratch repository) is not a folder git runs in; the
-/// test-instance guard decides it.
-fn check_live_folders(cwd: &Path, pre: &[String], args: &[&str]) -> Result<()> {
+/// The environment variables by which git selects a repository, a work
+/// tree or its object and index storage (git(1), "ENVIRONMENT VARIABLES",
+/// "The Git Repository"): checked by the live-folder rule when a caller
+/// sets one.
+const FOLDER_ENV: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+
+/// The guarded start's live-folder rule (ADR-049 P10, review P10-05): no
+/// git command runs in a live folder. The folders git would use are
+/// computed from everything that selects them (git(1)): the working folder;
+/// `--git-dir=<p>` and `--work-tree=<p>` (a relative path resolved against
+/// the working folder, as git does); the variables of [`FOLDER_ENV`] the
+/// caller sets (inherited `GIT_*` are removed before); a `.git` file in the
+/// working folder or work tree (its `gitdir:` and that folder's
+/// `commondir`); a clone's or init's destination. `-C` and the separate
+/// forms `--git-dir <p>`, `--work-tree <p>` are refused: work does not use
+/// them. Links are resolved. The only exception is the reads the secret
+/// check and the push checks make (`rev-parse`, `ls-tree`, `for-each-ref`,
+/// `symbolic-ref -q <name>`, `config` with a `--get` form), which change
+/// nothing. A remote named as an argument is not a folder git runs in; the
+/// test-instance guard checks it.
+fn check_live_folders(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<()> {
+    let refuse = |what: String| Err(anyhow::Error::new(LiveFolderRefused(what)));
+    let all: Vec<&str> = pre.iter().map(String::as_str).chain(args.iter().copied()).collect();
+    for (i, a) in all.iter().enumerate() {
+        if *a == "-C" || (*a == "--git-dir" || *a == "--work-tree") && all.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+            return refuse(format!("git option {a} with a separate value is not started by Nucleus"));
+        }
+    }
     let sub = args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or("");
-    let read_only = matches!(sub, "rev-parse" | "ls-tree")
+    let read_only = matches!(sub, "rev-parse" | "ls-tree" | "for-each-ref")
+        || (sub == "symbolic-ref" && args.contains(&"-q") && args.iter().filter(|a| !a.starts_with('-')).count() == 2)
         || (sub == "config" && args.iter().any(|a| matches!(*a, "--get" | "--get-all" | "--get-regexp")));
     if read_only {
         return Ok(());
     }
+    let at = |v: &str| {
+        let p = Path::new(v);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
     let mut places: Vec<PathBuf> = vec![cwd.to_path_buf()];
-    for p in pre {
+    for a in &all {
         for flag in ["--git-dir=", "--work-tree="] {
-            if let Some(v) = p.strip_prefix(flag) {
-                places.push(PathBuf::from(v));
+            if let Some(v) = a.strip_prefix(flag) {
+                places.push(at(v));
             }
         }
     }
-    if sub == "clone" {
-        if let Some(dst) = args.iter().rev().find(|a| !a.starts_with('-')) {
-            places.push(PathBuf::from(dst));
+    for (k, v) in env {
+        if FOLDER_ENV.contains(k) {
+            places.extend(v.split(':').filter(|x| !x.is_empty()).map(at));
         }
     }
+    if matches!(sub, "clone" | "init") {
+        let after: Vec<&&str> = args.iter().skip_while(|a| **a != sub).skip(1).collect();
+        if let Some(dst) = after.into_iter().rev().find(|a| !a.starts_with('-')) {
+            places.push(at(dst));
+        }
+    }
+    // A `.git` file redirects to another git folder (a linked worktree or a
+    // submodule): that folder and its common folder count too.
+    let mut more = Vec::new();
+    for p in &places {
+        if let Ok(t) = std::fs::read_to_string(p.join(".git")) {
+            if let Some(g) = t.lines().find_map(|l| l.strip_prefix("gitdir:")).map(|g| g.trim()) {
+                let gd = if Path::new(g).is_absolute() { PathBuf::from(g) } else { p.join(g) };
+                if let Ok(cd) = std::fs::read_to_string(gd.join("commondir")) {
+                    let cd = cd.trim();
+                    more.push(if Path::new(cd).is_absolute() { PathBuf::from(cd) } else { gd.join(cd) });
+                }
+                more.push(gd);
+            }
+        }
+    }
+    places.extend(more);
     for p in places {
         if let Some(live) = in_live_folder(&p) {
-            return Err(anyhow::Error::new(LiveFolderRefused(format!(
-                "git {sub} would run in {}, inside the live folder {}; Nucleus runs no git there",
-                p.display(),
-                live.display()
-            ))));
+            return refuse(format!("git {sub} would use {}, inside the live folder {}; Nucleus runs no git there", p.display(), live.display()));
         }
     }
     Ok(())
@@ -1890,6 +1972,94 @@ pub async fn push_leased(mirror: &Path, remote: &Remote, sha: &str, branch: &str
     Ok(())
 }
 
+/// A push whose result at the remote is not exactly the intended one
+/// (review P10-08): another ref changed, or the target does not hold the
+/// pushed commit. Lists the refs; the caller blocks the run and retries
+/// nothing.
+#[derive(Debug)]
+pub struct PushUnverified(pub String);
+
+impl std::fmt::Display for PushUnverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "push-unverified: {}", self.0)
+    }
+}
+impl std::error::Error for PushUnverified {}
+
+/// The bytes of `path` in commit `sha` in the mirror; `None` when the path
+/// is not a file there.
+pub async fn file_at(mirror: &Path, sha: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let (code, listing, err) = mirror_git_raw(mirror, &[], &["ls-tree", "-z", sha, "--", path], None).await?;
+    if code != Some(0) {
+        bail!("git ls-tree failed: {err}");
+    }
+    if listing.is_empty() {
+        return Ok(None);
+    }
+    let (code, blob, err) = mirror_git_raw(mirror, &[], &["cat-file", "blob", &format!("{sha}:{path}")], None).await?;
+    if code != Some(0) {
+        bail!("git cat-file failed: {err}");
+    }
+    Ok(Some(blob))
+}
+
+/// Whether `ancestor` is `descendant` or one of its ancestors, in the
+/// mirror (`merge-base --is-ancestor`).
+pub async fn is_ancestor(mirror: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let o = mirror_git(mirror, &[], &["merge-base", "--is-ancestor", ancestor, descendant], &[]).await?;
+    match o.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("git merge-base --is-ancestor failed: {}", o.stderr),
+    }
+}
+
+/// The branches the remote advertises (`git ls-remote <url> refs/heads/*`):
+/// name to commit.
+pub async fn remote_heads(mirror: &Path, remote: &Remote) -> Result<std::collections::BTreeMap<String, String>> {
+    reset_mirror(mirror, remote).await?;
+    let out = mirror_git(mirror, &remote.credential_args()?, &["ls-remote", &remote.url, "refs/heads/*"], &[]).await?;
+    if !out.ok {
+        bail!("reading the remote's branches failed: {}", out.stderr);
+    }
+    Ok(out.stdout.lines().filter_map(|l| l.split_once('\t')).map(|(sha, r)| (r.to_string(), sha.to_string())).collect())
+}
+
+/// [`push_leased`] with the checks of review P10-08. A local remote (a test
+/// instance's scratch repository) is read through git before the push: no
+/// symbolic ref at the target name ([`super::tools::check_target_not_symbolic`]).
+/// For every remote the advertised branches are read immediately before and
+/// immediately after the push: when a branch other than the target changed,
+/// or the target does not hold `sha`, the result is [`PushUnverified`]
+/// listing the refs. A client cannot see a dangling symbolic ref or a
+/// server-side hook of a network remote; these reads only show the
+/// advertised result.
+pub async fn push_checked(mirror: &Path, remote: &Remote, sha: &str, branch: &str, lease: &str) -> Result<()> {
+    if remote.url.starts_with('/') {
+        let git = super::tools::git_pin()?;
+        super::tools::check_target_not_symbolic(&git.path, Path::new(&remote.url), branch).map_err(|why| anyhow::Error::new(PushUnverified(why)))?;
+    }
+    let before = remote_heads(mirror, remote).await?;
+    push_leased(mirror, remote, sha, branch, lease).await?;
+    let after = remote_heads(mirror, remote).await?;
+    let target = format!("refs/heads/{branch}");
+    let mut changed: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|r| **r != target && before.get(*r) != after.get(*r))
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+    if after.get(&target).map(String::as_str) != Some(sha) {
+        changed.insert(0, format!("{target} does not hold the pushed commit"));
+    }
+    if !changed.is_empty() {
+        return Err(anyhow::Error::new(PushUnverified(format!("the remote changed beyond the intended ref: {}", changed.join(", ")))));
+    }
+    Ok(())
+}
+
 /// The branch an engineer's CLAUDE.md draft pull request lives on
 /// (ADR-042 §3.4).
 pub fn engineer_branch(profile: &str) -> String {
@@ -2348,6 +2518,36 @@ mod tests {
 
     fn remote_branches(root: &Path) -> String {
         out(&root.join("remote.git"), &["branch", "--list"])
+    }
+
+    /// Review P10-05: the guarded start computes the folders git would use:
+    /// `-C`, a relative `--git-dir=`, a caller's `GIT_DIR` and a `.git` file
+    /// that points into a live folder are refused; inherited `GIT_*` are
+    /// removed.
+    #[tokio::test]
+    async fn the_guard_sees_every_way_into_a_live_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        for dir in ["live", "safe", "linked"] {
+            std::process::Command::new("git").args(["init", "-q"]).arg(root.join(dir)).status().unwrap();
+        }
+        add_live_folders([root.join("live")]);
+        let safe = root.join("safe");
+        let live_s = root.join("live").to_string_lossy().into_owned();
+        let refused = |e: anyhow::Error| e.downcast_ref::<LiveFolderRefused>().is_some() || format!("{e:#}").contains("live-folder");
+        assert!(refused(git(&safe, &["-C", &live_s, "config", "x.y", "z"]).await.unwrap_err()));
+        assert!(refused(run(&safe, &["--git-dir=../live/.git".into()], &["config", "x.y", "z"], &[]).await.unwrap_err()));
+        assert!(refused(run(&safe, &[], &["config", "x.y", "z"], &[("GIT_DIR", &format!("{live_s}/.git"))]).await.unwrap_err()));
+        // A `.git` file that points into the live folder.
+        std::fs::remove_dir_all(root.join("linked/.git")).unwrap();
+        std::fs::write(root.join("linked/.git"), format!("gitdir: {live_s}/.git\n")).unwrap();
+        assert!(refused(git(&root.join("linked"), &["config", "x.y", "z"]).await.unwrap_err()));
+        assert!(std::fs::read_to_string(root.join("live/.git/config")).unwrap().find("[x]").is_none(), "the live repository was not written");
+        // Inherited GIT_DIR does not reach git.
+        std::env::set_var("GIT_WORK_TREE", &live_s);
+        let o = git(&safe, &["rev-parse", "--show-toplevel"]).await.unwrap();
+        assert_eq!(Path::new(o.stdout.trim()).canonicalize().unwrap(), safe);
+        std::env::remove_var("GIT_WORK_TREE");
     }
 
     /// Review P9-03: a background process of the command ends when the
