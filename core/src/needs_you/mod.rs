@@ -191,6 +191,9 @@ pub enum Pending {
     /// entry of its level can start (`level`: a level name of the closed
     /// list).
     WorkModelWait { item: i64, level: &'static str },
+    /// ADR-049 C5: a session of run `item` waits for the usage guard (one
+    /// line per run, not per item or tick; the run page shows the share).
+    WorkUsageWait { item: i64 },
     /// ADR-049 C2 (review C2-05): unlisted model `id` (`unlisted_models`)
     /// answered for an entry without `model`.
     UnlistedModel { id: i64 },
@@ -234,7 +237,7 @@ impl Pending {
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
-            Pending::WorkModelWait { .. } => Kind::WorkItem,
+            Pending::WorkModelWait { .. } | Pending::WorkUsageWait { .. } => Kind::WorkItem,
             Pending::UnlistedModel { .. } => Kind::Model,
             Pending::IntakeFailed { .. } => Kind::WorkItem,
         }
@@ -396,6 +399,12 @@ impl Pending {
                 item,
                 format!("no model of level {level} can start for it"),
                 format!("change the [models] entries of level {level}, or cancel #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::WorkUsageWait { item } => w(
+                item,
+                "waits for the weekly usage guard".into(),
+                format!("it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #{item}"),
                 format!("/work?item={item}"),
             ),
             Pending::IntakeFailed { id } => w(
@@ -733,6 +742,10 @@ mod tests {
             (
                 Pending::JobApplication { id: 3 },
                 "job application #3 · needs action → act on application #3",
+            ),
+            (
+                Pending::WorkUsageWait { item: 17 },
+                "work #17 · waits for the weekly usage guard → it starts when the share allowed now is above the usage; to start it sooner, raise [usage.guard], add an entry of another provider, or cancel #17",
             ),
         ]
     }

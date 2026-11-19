@@ -165,6 +165,21 @@ pub struct Provider {
     /// Sessions of this provider at a time; 0 = no limit beyond `[tasks]`.
     #[serde(default)]
     pub max_sessions: u32,
+    /// The usage guard protects this provider's weekly limit (ADR-049 §4.3,
+    /// C5): run tasks start on it only below the allowed share of
+    /// `[usage.guard]`. Unset: on for a `claude-code` provider (the
+    /// subscription the operator's own sessions use and the only one with a
+    /// reading), off otherwise. `true` on another runner is refused: no
+    /// reading of its limit exists.
+    #[serde(default)]
+    pub usage_guard: Option<bool>,
+}
+
+impl Provider {
+    /// Whether the usage guard protects this provider.
+    pub fn guarded(&self) -> bool {
+        self.usage_guard.unwrap_or_else(|| RunnerId::parse(&self.runner) == Some(RunnerId::ClaudeCode))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -220,6 +235,7 @@ pub enum TableError {
     NotMainVendor { level: String, provider: String },
     FallbackNotAllowed(String),
     DefaultNotAllowed { level: String, provider: String },
+    GuardWithoutReading(String),
 }
 
 impl std::fmt::Display for TableError {
@@ -242,6 +258,7 @@ impl std::fmt::Display for TableError {
             NotMainVendor { level, provider } => write!(f, "models-not-main-vendor: level {level} names the provider {provider}, which has main_vendor = false; lead and hard run only on a main vendor"),
             FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
             DefaultNotAllowed { level, provider } => write!(f, "models-default-not-allowed: level {level} has an entry of provider {provider} without `model` (the account's default model), and the provider does not state allow_default = true"),
+            GuardWithoutReading(p) => write!(f, "models-guard-without-reading: provider {p} states usage_guard = true, but only a claude-code provider has a reading of its weekly limit"),
         }
     }
 }
@@ -276,6 +293,9 @@ impl ModelsConfig {
                 return Err(TableError::ProviderTwice(p.name.clone()));
             }
             task_runner(p)?;
+            if p.usage_guard == Some(true) && RunnerId::parse(&p.runner) != Some(RunnerId::ClaudeCode) {
+                return Err(TableError::GuardWithoutReading(p.name.clone()));
+            }
             match &p.no_training {
                 None => return Err(TableError::NoTraining(p.name.clone())),
                 Some(n) if n.source.trim().is_empty() => return Err(TableError::NoTraining(p.name.clone())),
@@ -341,6 +361,12 @@ impl ModelsConfig {
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub sessions: HashMap<String, u32>,
+    /// The usage guard for this session (ADR-049 §4.3, C5): `Some` with a
+    /// verdict that holds skips every guarded provider (and the built-in
+    /// default, the operator's Claude Code account) as one at its session
+    /// limit is skipped. `None`: the session is not guarded (not a run
+    /// task, or a dispatch the guard lets continue).
+    pub guard: Option<crate::usage::guard::Verdict>,
 }
 
 /// The choice for one session of a level.
@@ -387,6 +413,10 @@ pub enum Chosen {
     /// Every entry of the level was skipped (its model could not start for
     /// this session): the session waits and a needs-you line says so.
     UsedUp,
+    /// No entry can start and at least one was passed over by the usage
+    /// guard (C5): the session waits; the text is the guard's code-owned
+    /// reason ("waiting for usage: …"), shown on the run page.
+    Held(String),
 }
 
 /// The key of an entry in a skip list: the provider (empty for the
@@ -402,9 +432,13 @@ pub fn skip_key(provider: Option<&str>, model: Option<&str>) -> (String, String)
 /// the program's default model. `table` must have passed
 /// [`ModelsConfig::validate`].
 pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String, String)]) -> Chosen {
+    let held = facts.guard.as_ref().filter(|v| v.holds());
     let Some(entry) = table.levels.iter().find(|l| l.level == level) else {
         if skip.contains(&skip_key(None, None)) {
             return Chosen::UsedUp;
+        }
+        if let Some(v) = held {
+            return Chosen::Held(v.text());
         }
         return Chosen::Use(Choice {
             provider: None,
@@ -416,6 +450,7 @@ pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String,
     };
     let mut passed: Vec<String> = Vec::new();
     let mut any_left = false;
+    let mut guarded: Option<String> = None;
     for (i, u) in entry.entries.iter().enumerate() {
         let Some(p) = table.providers.iter().find(|p| p.name == u.provider) else { continue };
         if skip.contains(&skip_key(Some(&p.name), u.model.as_deref())) {
@@ -428,14 +463,19 @@ pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String,
             passed.push(format!("{} at its session limit", p.name));
             continue;
         }
+        if let Some(v) = held.filter(|_| p.guarded()) {
+            passed.push(format!("{} held by the usage guard", p.name));
+            guarded = Some(v.text());
+            continue;
+        }
         let Some(runner) = RunnerId::parse(&p.runner) else { continue };
         let why = if i == 0 { format!("the first entry of level {level}") } else { format!("entry {i} of level {level}: {}", passed.join(", ")) };
         return Chosen::Use(Choice { provider: Some(p.name.clone()), runner, model: u.model.clone(), position: i, why });
     }
-    if any_left {
-        Chosen::Wait
-    } else {
-        Chosen::UsedUp
+    match (any_left, guarded) {
+        (true, Some(t)) => Chosen::Held(t),
+        (true, None) => Chosen::Wait,
+        (false, _) => Chosen::UsedUp,
     }
 }
 
@@ -475,6 +515,7 @@ pub fn choose_reviewer(table: &ModelsConfig, facts: &Facts, skip: &[(String, Str
                 return Chosen::Use(c);
             }
             Chosen::Wait => return Chosen::Wait,
+            Chosen::Held(t) => return Chosen::Held(t),
             Chosen::UsedUp => {}
         }
     }

@@ -243,6 +243,17 @@ describe("runner and model (ADR-049 C2)", () => {
   });
 });
 
+describe("the usage guard's wait (ADR-049 C5)", () => {
+  test("a waiting run shows the code-owned reason as plain text; a run that does not wait shows none", () => {
+    const waiting = fixtureRunView({ usage_wait: "waiting for usage: 80% used, 64% allowed now (reading 5 min old)", usage_wait_since: "2026-11-19T10:00:00Z" });
+    const html = render(<RunParts run={fixtureItem()} view={waiting} />);
+    expect(html).toContain("data-usage-wait");
+    expect(html).toContain("waiting for usage: 80% used, 64% allowed now (reading 5 min old)");
+    expect(html).toContain("since 2026-11-19T10:00:00Z");
+    expect(render(<RunParts run={fixtureItem()} view={fixtureRunView()} />)).not.toContain("data-usage-wait");
+  });
+});
+
 describe("conflicted paths are bounded (review P12-03)", () => {
   test("the page lists the paths it got and counts the rest", () => {
     const v = {

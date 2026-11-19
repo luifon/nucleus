@@ -39,4 +39,10 @@ reviews: Array<WorkReview>,
  * The lead's runner and model (ADR-049 C2); `None` before its first
  * turn or for a run from before the table.
  */
-lead_runner: string | null, lead_model: string | null, };
+lead_runner: string | null, lead_model: string | null,
+/**
+ * The usage guard holds a session of this run (ADR-049 C5): its
+ * code-owned reason ("waiting for usage: …", or "no recent reading"
+ * with the newest reading's age) and since when. `None`: not waiting.
+ */
+usage_wait: string | null, usage_wait_since: string | null, };

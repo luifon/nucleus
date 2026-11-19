@@ -107,7 +107,7 @@ fn choose_takes_the_first_free_entry_of_the_level() {
     let c = pick(&t, "simple", &none);
     assert_eq!((c.provider.as_deref(), c.model.as_deref(), c.position), (Some("anthropic-small"), Some("claude-haiku-4-5"), 0));
     // The low-cost provider runs one session: the next entry.
-    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into() };
+    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into(), ..Default::default() };
     let c = pick(&t, "simple", &full);
     assert_eq!((c.provider.as_deref(), c.model.as_deref(), c.position), (Some("anthropic"), Some("claude-sonnet-4-6"), 1));
     assert!(c.why.contains("anthropic-small at its session limit"), "{}", c.why);
@@ -473,6 +473,7 @@ fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
         allowed: vec!["m-codex".into()],
         allow_default: false,
         max_sessions: 1,
+        usage_guard: None,
     });
     t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
     assert_eq!(t.validate(), Ok(()));
@@ -490,9 +491,65 @@ fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
     let c = use_of(choose_reviewer(&t, &none, &[], &["claude-code".into(), "codex".into()]));
     assert!(c.why.contains("not independent"), "{}", c.why);
     // The other vendor is at its session limit: the review waits for it.
-    let full = Facts { sessions: [("other".to_string(), 1)].into() };
+    let full = Facts { sessions: [("other".to_string(), 1)].into(), ..Default::default() };
     assert_eq!(choose_reviewer(&t, &full, &[], &["claude-code".into()]), Chosen::Wait);
     // Its model could not start: the same vendor.
     let skip = vec![skip_key(Some("other"), Some("m-codex"))];
     assert!(use_of(choose_reviewer(&t, &none, &skip, &["claude-code".into()])).why.contains("not independent"));
+}
+
+/// ADR-049 C5: the usage guard in `choose`. Over the share or with no
+/// recent reading, a guarded provider is skipped like one at its session
+/// limit and the level's next entry is taken; with none left the session
+/// waits with the guard's reason. Open: unchanged. A provider marked
+/// `usage_guard = false` is never held; the built-in default is held.
+#[test]
+fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
+    use crate::usage::guard::Verdict;
+    let over = Verdict::Over { used: 80.0, allowed: 64.0, age_minutes: 5 };
+    let unknown = Verdict::Unknown { age_minutes: Some(90) };
+    let open = Verdict::Open { used: 20.0, allowed: 64.0 };
+    let with = |v: &Verdict| Facts { guard: Some(v.clone()), ..Default::default() };
+    // A table with a second, unguarded provider (a Codex account) on hard.
+    let mut t = table();
+    t.providers.push(Provider {
+        name: "other".into(),
+        runner: "codex".into(),
+        main_vendor: true,
+        no_training: Some(NoTraining { checked_on: "2026-11-20".into(), source: "https://example.com/terms".into() }),
+        allowed: vec!["m-codex".into()],
+        allow_default: false,
+        max_sessions: 0,
+        usage_guard: None,
+    });
+    t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
+    assert_eq!(t.validate(), Ok(()));
+    assert!(t.providers[0].guarded() && !t.providers[2].guarded(), "claude-code guarded by default, codex not");
+
+    assert_eq!(pick(&t, "hard", &with(&open)).provider.as_deref(), Some("anthropic"));
+    for v in [&over, &unknown] {
+        let c = pick(&t, "hard", &with(v));
+        assert_eq!((c.provider.as_deref(), c.position), (Some("other"), 2), "{v:?}");
+        assert!(c.why.contains("held by the usage guard"), "{}", c.why);
+    }
+    // Only guarded providers on the level: the session waits, named.
+    assert_eq!(choose(&t, "lead", &with(&over), &[]), Chosen::Held(over.text()));
+    assert_eq!(choose(&t, "simple", &with(&unknown), &[]), Chosen::Held(unknown.text()));
+    // Not guarded (no fact): unchanged.
+    assert_eq!(pick(&t, "lead", &Facts::default()).provider.as_deref(), Some("anthropic"));
+    // The operator turns the guard off for a provider.
+    let mut off = t.clone();
+    off.providers[0].usage_guard = Some(false);
+    assert_eq!(pick(&off, "lead", &with(&over)).provider.as_deref(), Some("anthropic"));
+    // The built-in default (no table) is the operator's Claude Code account.
+    assert_eq!(choose(&ModelsConfig::default(), "hard", &with(&over), &[]), Chosen::Held(over.text()));
+    // A provider at its session limit plus one held: still the guard's wait.
+    let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into(), guard: Some(over.clone()) };
+    assert_eq!(choose(&t, "simple", &full, &[]), Chosen::Held(over.text()));
+    // The reviewer's choice passes the guard's wait through.
+    assert_eq!(choose_reviewer(&table(), &with(&over), &[], &["claude-code".into()]), Chosen::Held(over.text()));
+    // usage_guard = true on a runner without a reading is refused.
+    let mut bad = t.clone();
+    bad.providers[2].usage_guard = Some(true);
+    assert!(bad.validate().unwrap_err().to_string().starts_with("models-guard-without-reading:"));
 }

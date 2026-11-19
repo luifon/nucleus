@@ -226,11 +226,20 @@ async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
         }
         None => None,
     };
+    // The usage guard's view of the same value (ADR-049 C5).
+    let now = chrono::Utc::now();
+    let guard = usage::guard::guard_at(root).map(|cfg| {
+        let r = usage::guard::reading(&cfg, latest.as_ref(), now);
+        (cfg.max_reading_age_minutes, usage::guard::verdict(&cfg, &r, now))
+    });
     if json {
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "latest": latest, "pending_files": pending }))?);
+        let g = match &guard {
+            Ok((max_age, v)) => serde_json::json!({ "holds": v.holds(), "text": v.text(), "max_reading_age_minutes": max_age }),
+            Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
+        };
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "latest": latest, "pending_files": pending, "guard": g }))?);
         return Ok(());
     }
-    let now = chrono::Utc::now();
     match latest {
         None => println!("no stored reading of the Claude weekly limit"),
         Some(r) => {
@@ -249,6 +258,15 @@ async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
             }
             println!("newest reading {age} ago ({})", r.read_at);
         }
+    }
+    match &guard {
+        Ok((max_age, usage::guard::Verdict::Unknown { age_minutes })) => {
+            let age = age_minutes.map(|a| format!("the newest is {}", usage::guard::age_words(a))).unwrap_or_else(|| "none stored".into());
+            println!("usage guard: no recent reading ({age}; it needs one at most {max_age} min old): run builders on the guarded provider wait");
+        }
+        Ok((_, v @ usage::guard::Verdict::Over { .. })) => println!("usage guard: {}", v.text()),
+        Ok((_, v)) => println!("usage guard: {}", v.text()),
+        Err(e) => println!("usage guard: [usage.guard] is refused: {e:#}"),
     }
     if pending > 0 {
         println!("{pending} reading file(s) wait for `nucleus usage refresh`");

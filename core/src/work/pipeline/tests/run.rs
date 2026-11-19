@@ -2518,3 +2518,143 @@ async fn only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_mod
     .await
     .expect("time limit");
 }
+
+// ── the usage guard (ADR-049 §4.3, C5) ─────────────────────────────────
+
+async fn task_count(f: &Fixture, kind: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE kind = ?1").bind(kind).fetch_one(&f.ctx.tasks_db).await.unwrap()
+}
+
+async fn usage_lines(f: &Fixture) -> usize {
+    waits(f).await.iter().filter(|p| matches!(p, crate::needs_you::Pending::WorkUsageWait { item: 1 })).count()
+}
+
+/// The period of every stored reading ends (its reset passes).
+async fn period_ends(f: &Fixture) {
+    let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+    sqlx::query("UPDATE limit_readings SET resets_at = ?1").bind(chrono::Utc::now().timestamp() - 60).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+/// Over the allowed share, a builder on the guarded provider waits: the
+/// item stays `ready`, no task, no attempt, one needs-you line for the run
+/// (not one per tick), the reason on the run page. A reading of the new
+/// period that is lower starts it on the next tick and ends the wait.
+#[tokio::test]
+async fn a_builder_waits_over_the_share_and_starts_after_a_lower_reading_of_the_new_period() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        // 80% used with 96 hours left: 64% allowed (30→70 line).
+        super::usage_reading(&f.ctx.ws, 80.0, 96).await;
+        tick(&f).await;
+        tick(&f).await;
+        let it = &items(&f).await[0];
+        assert_eq!((it.state.as_str(), it.attempts, it.current_task_id.as_deref()), ("ready", 0, None));
+        assert_eq!(task_count(&f, "work-build").await, 0);
+        let wait = store::usage_wait(&f.ctx.db, 1).await.unwrap().expect("the run waits");
+        assert!(wait.text.starts_with("waiting for usage: 80% used, 64% allowed now"), "{}", wait.text);
+        assert_eq!(usage_lines(&f).await, 1, "one line per run");
+        // A lower reading of the same period does not lower the share used.
+        super::usage_reading(&f.ctx.ws, 40.0, 96).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "ready");
+        // The period ends; the new period's reading is 20% (30% allowed at
+        // the start of the week).
+        period_ends(&f).await;
+        super::usage_reading(&f.ctx.ws, 20.0, 167).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "building");
+        assert_eq!(task_count(&f, "work-build").await, 1);
+        assert_eq!(store::usage_wait(&f.ctx.db, 1).await.unwrap(), None);
+        assert_eq!(usage_lines(&f).await, 0);
+    })
+    .await
+    .expect("time limit");
+}
+
+/// A run that is already going (approved plan, D5.3): over the share its
+/// builders wait, its reviewer starts.
+#[tokio::test]
+async fn a_run_already_going_keeps_its_reviewer_over_the_share() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        approved(&f, &plan(&[("a", "hard", &[]), ("b", "hard", &["a"])])).await;
+        tick(&f).await;
+        assert_eq!(states(&items(&f).await), [("a", "building"), ("b", "waiting")]);
+        super::usage_reading(&f.ctx.ws, 99.0, 96).await;
+        build(&f, "a", TaskStatus::Done).await;
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(states(&items(&f).await), [("a", "joined"), ("b", "ready")], "the next builder waits");
+        // Its builder may take the run's guarded provider only below the share.
+        period_ends(&f).await;
+        super::usage_reading(&f.ctx.ws, 10.0, 160).await;
+        tick(&f).await;
+        super::usage_reading(&f.ctx.ws, 99.0, 160).await;
+        build(&f, "b", TaskStatus::Done).await;
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+        assert_eq!(task_count(&f, "work-review").await, 1, "the reviewer of a run already going starts over the share");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// No recent reading (D5.2): the first lead turn of a new run starts (it
+/// produces a reading); the builders of the approved run wait, named.
+#[tokio::test]
+async fn with_no_reading_the_first_lead_turn_starts_and_builders_wait() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        sqlx::query("DELETE FROM limit_readings").execute(&pool).await.unwrap();
+        pool.close().await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        assert_eq!(task_count(&f, "work-lead").await, 1, "the first lead turn started without a reading");
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "ready");
+        assert_eq!(store::usage_wait(&f.ctx.db, 1).await.unwrap().unwrap().text, "waiting for usage: no reading yet");
+        // A reading older than max_reading_age_minutes (60) counts as none.
+        let pool = crate::usage::open(&f.ctx.ws).await.unwrap();
+        let old = chrono::Utc::now() - chrono::Duration::minutes(90);
+        sqlx::query("INSERT INTO limit_readings (provider, read_at, used_percent, resets_at) VALUES ('claude', ?1, 5, ?2)")
+            .bind(old.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .bind(chrono::Utc::now().timestamp() + 100 * 3600)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        tick(&f).await;
+        let text = store::usage_wait(&f.ctx.db, 1).await.unwrap().unwrap().text;
+        assert_eq!(text, "waiting for usage: no recent reading (the newest is 1h 30min old)");
+        super::usage_reading(&f.ctx.ws, 5.0, 100).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "building");
+    })
+    .await
+    .expect("time limit");
+}
+
+/// A second lead turn of a run not yet approved is guarded: over the share
+/// it waits (the run's first turn already ran).
+#[tokio::test]
+async fn a_lead_turn_before_approval_waits_over_the_share() {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let f = fixture().await;
+        start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+        tick(&f).await;
+        assert_eq!(task_count(&f, "work-lead").await, 1);
+        finish_current(&f, TaskStatus::Done, Some("A question: which file?"), None).await;
+        tick(&f).await;
+        super::usage_reading(&f.ctx.ws, 99.0, 96).await;
+        reply(&f.ctx, 1, "The README", "dashboard").await.unwrap();
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(task_count(&f, "work-lead").await, 1, "no second lead turn over the share");
+        assert!(store::usage_wait(&f.ctx.db, 1).await.unwrap().is_some());
+    })
+    .await
+    .expect("time limit");
+}

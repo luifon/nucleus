@@ -2720,7 +2720,8 @@ pub(super) async fn choose_session(
     .bind(crate::models::PROVIDER_LINK)
     .fetch_all(&ctx.tasks_db)
     .await?;
-    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect() };
+    let guard = session_guard(ctx, run_id, item_id, role).await?;
+    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect(), guard };
     let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
     // The reviewer is not the vendor that built, when the table allows it
     // (ADR-049 §3.3, C3): decided from the builders' recorded choices.
@@ -2733,7 +2734,18 @@ pub(super) async fn choose_session(
     match chosen {
         crate::models::Chosen::Use(c) => {
             store::clear_choice_wait(&ctx.db, run_id, item_id, role).await?;
+            if facts.guard.is_some() {
+                store::clear_usage_wait(&ctx.db, run_id).await?;
+            }
             Ok(Some(c))
+        }
+        crate::models::Chosen::Held(why) => {
+            // ADR-049 C5: the session waits (an item stays `ready`, no task,
+            // no attempt); one row per run carries the reason for the run
+            // page and one needs-you line. No WhatsApp notice.
+            tracing::info!(run = run_id, level, why, "work: the usage guard holds the session");
+            store::set_usage_wait(&ctx.db, run_id, &why).await?;
+            Ok(None)
         }
         crate::models::Chosen::Wait => {
             tracing::info!(level, "work: every provider of the level is at its session limit; the session waits");
@@ -2745,6 +2757,42 @@ pub(super) async fn choose_session(
             Ok(None)
         }
     }
+}
+
+/// The usage guard's fact for a run session (ADR-049 §4.3, C5). Only run
+/// sessions come here (ruling D5.4: the guard covers run tasks only). `None`
+/// (not guarded) for the dispatches of a run that is already going (ruling
+/// D5.3: it has an approved plan) that §4.3 lets continue: the lead's turns,
+/// the reviewer and a resolve item's builder. Builders of plan and fix items
+/// are guarded in every run. With no recent reading (ruling D5.2) the first
+/// lead turn of a run may start: its session produces a reading.
+async fn session_guard(
+    ctx: &Ctx,
+    run_id: i64,
+    item_id: Option<i64>,
+    role: store::ChoiceRole,
+) -> Result<Option<crate::usage::guard::Verdict>> {
+    let going = store::run(&ctx.db, run_id).await?.approved_version.is_some();
+    match role {
+        store::ChoiceRole::Reviewer => return Ok(None),
+        store::ChoiceRole::Lead if going => return Ok(None),
+        store::ChoiceRole::Builder => {
+            if let Some(id) = item_id {
+                if store::item(&ctx.db, id).await?.kind == "resolve" {
+                    return Ok(None);
+                }
+            }
+        }
+        store::ChoiceRole::Lead => {}
+    }
+    let (_, v) = crate::usage::guard::verdict_at(&ctx.ws, chrono::Utc::now()).await?;
+    if role == store::ChoiceRole::Lead
+        && matches!(v, crate::usage::guard::Verdict::Unknown { .. })
+        && !store::has_lead_choice(&ctx.db, run_id).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(v))
 }
 
 /// Whether run `run` was started for an intake arrival the model read

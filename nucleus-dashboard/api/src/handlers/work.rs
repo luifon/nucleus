@@ -148,6 +148,11 @@ struct WorkRunView {
     /// turn or for a run from before the table.
     lead_runner: Option<String>,
     lead_model: Option<String>,
+    /// The usage guard holds a session of this run (ADR-049 C5): its
+    /// code-owned reason ("waiting for usage: …", or "no recent reading"
+    /// with the newest reading's age) and since when. `None`: not waiting.
+    usage_wait: Option<String>,
+    usage_wait_since: Option<String>,
 }
 
 /// One item of a run.
@@ -509,6 +514,9 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
     // The runner and model of each item (ADR-049 C2).
     let sessions = store::item_sessions(pool, run.id).await?;
     let lead = store::lead_choice(pool, run.id).await?;
+    // Only while the run can still start a session (a finished run keeps
+    // no wait).
+    let usage_wait = if matches!(run.stage.as_str(), "planning" | "building" | "reviewing") { store::usage_wait(pool, run.id).await? } else { None };
     let view_items = items
         .iter()
         .map(|i| {
@@ -596,6 +604,8 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
         reviews,
         lead_runner: lead.as_ref().map(|l| l.0.clone()),
         lead_model: lead.map(|l| l.1),
+        usage_wait_since: usage_wait.as_ref().map(|w| w.since.clone()),
+        usage_wait: usage_wait.map(|w| w.text),
     })
 }
 
@@ -1424,6 +1434,48 @@ mod tests {
         let list: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
         assert_eq!(list[0]["id"], n);
         assert!(list[0].get("run").is_none() && list[0].get("source").is_some());
+    }
+
+    /// ADR-049 C5: the run page shows the usage guard's wait (code-owned
+    /// text and since when) while the run waits, and none once it ended.
+    #[tokio::test]
+    async fn the_detail_shows_the_usage_wait_of_a_waiting_run_only() {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+            let mut st = (*enabled_state(dir.path())).clone();
+            st.work.repos.push(nucleus_core::config::WorkRepo {
+                repo: "acme/widget".into(),
+                default_branch: None,
+                test_command: None,
+                build_command: None,
+                install_paths: vec![],
+                allow_merge: false,
+                pr_issue_keyword: "Closes".into(),
+                env_pass: vec![],
+                live_paths: vec![],
+                allow_binary_files: false,
+                requires: vec![],
+                sandbox_read_paths: vec![],
+                sandbox_network: false,
+                allow_unsandboxed_commands: false,
+                migration_paths: None,
+            });
+            let st = Arc::new(st);
+            let app = router(st.clone());
+            let c = ctx(&st).await.unwrap();
+            let n = planned_run(&c, "draft_pr").await;
+            let view = |app: Router| async move { get_detail(&app, n).await["run_view"].clone() };
+            assert!(view(app.clone()).await["usage_wait"].is_null());
+            store::set_usage_wait(&c.db, n, "waiting for usage: no reading yet").await.unwrap();
+            let v = view(app.clone()).await;
+            assert_eq!(v["usage_wait"], "waiting for usage: no reading yet");
+            assert!(v["usage_wait_since"].is_string());
+            pipeline::cancel(&c, n, "test").await.unwrap();
+            assert!(view(app).await["usage_wait"].is_null(), "an ended run shows no wait");
+        })
+        .await
+        .expect("time limit");
     }
 
     #[tokio::test]

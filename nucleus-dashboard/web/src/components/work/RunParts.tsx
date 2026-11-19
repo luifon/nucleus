@@ -44,6 +44,14 @@ export default function RunParts({ run, view }: { run: Pick<WorkRun, "plan_resul
         <div className={`mb-1.5 text-[10px] ${FAINT}`} data-lead>
           lead: runner {recordedLabel(view.lead_runner)} · model {recordedLabel(view.lead_model)}
         </div>
+        {view.usage_wait && (
+          // ADR-049 C5: the usage guard holds a session of this run (a
+          // code-owned text; no WhatsApp notice is sent for it).
+          <div className="mb-1.5 text-[10px] text-[var(--color-nucleus-accent)]" data-usage-wait>
+            {view.usage_wait}
+            {view.usage_wait_since && <span className={FAINT}> · since {view.usage_wait_since}</span>}
+          </div>
+        )}
         {items.length === 0 ? (
           <span className={FAINT}>no items yet</span>
         ) : (

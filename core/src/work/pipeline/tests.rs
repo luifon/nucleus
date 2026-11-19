@@ -218,7 +218,25 @@ async fn fixture() -> Fixture {
     ] {
         sqlx::query(ddl).execute(&ctx.wa).await.unwrap();
     }
+    // ADR-049 C5: a recent low reading of the weekly limit, so the usage
+    // guard lets run tasks start (with none, builders would wait, D5.2).
+    usage_reading(&ws, 0.0, 144).await;
     Fixture { remote: work.join("remote.git"), _dirs: (ws_dir, clones_dir), ctx, gh, interp }
+}
+
+/// Store a reading of the Claude weekly limit taken now: `used` percent,
+/// the reset `reset_hours` from now (usage.db, as `usage refresh` stores it).
+pub(super) async fn usage_reading(ws: &Path, used: f64, reset_hours: i64) {
+    let pool = crate::usage::open(ws).await.unwrap();
+    let now = chrono::Utc::now();
+    sqlx::query("INSERT INTO limit_readings (provider, read_at, used_percent, resets_at) VALUES ('claude', ?1, ?2, ?3)")
+        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .bind(used)
+        .bind(now.timestamp() + reset_hours * 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
 }
 
 /// The issue as GitHub returns it live: the issue, its timeline and its

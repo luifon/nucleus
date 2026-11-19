@@ -7617,3 +7617,70 @@ round, C1 with its fix round, C3) and carries the five commits of
   limits come from its logs through `usage refresh`, ADR-034) and no skill
   record (it loads no Claude Code skills). The guard of C5 counts only the
   Claude Code subscription's reading.
+
+## Package C5: the usage guard
+
+ADR-049 §4.3, rulings D5.1–D5.4. Code: `core/src/usage/guard.rs`, the
+guard fact in `models::choose` (`Facts::guard`, `Chosen::Held`), the
+decision per dispatch in `work::pipeline::session_guard`, the wait row in
+work.db `meta` (`usagewait:<run>`), `Pending::WorkUsageWait`, the run page
+(`WorkRunView.usage_wait`), `nucleus usage limits`.
+
+- **The function.** `allowed_share(hours_left)` over `[[usage.guard.point]]`
+  (`hours_left`, `share`), listed from the start of the week to the reset;
+  a straight line between points, the first point's share before it, the
+  last's after it. Two points with the same `hours_left` are a step. The
+  defaults quote §4.3 and D5.1: 168 h 30%, 84 h 70%, 12 h 95%, 12 h 100%.
+  Refused (named texts `usage-guard-*`): no points, a share outside 0–100 or
+  negative hours, hours that increase, a share that decreases over the week,
+  `max_reading_age_minutes = 0`. A refused table fails the dispatch, as a
+  refused `[models]` table does.
+- **The input** is `limits::current` (the highest share among the readings
+  whose reset is still ahead, with the newest reading's time), never the
+  newest reading. A lower reading in the same period does not lower the
+  share used; a new period starts when the stored reset passes. Older than
+  `max_reading_age_minutes` (default 60) or none: "no recent reading"
+  (D5.2), shown with the newest reading's age by `nucleus usage limits`,
+  its `--json` (`guard.text`), the run page and the log.
+- **In `choose`.** A provider is guarded by its table entry
+  (`usage_guard`, unset = on for `claude-code`, off otherwise; `true` on
+  another runner is refused, `models-guard-without-reading`, since no
+  reading of its limit exists). The built-in default (no level table) is
+  the operator's Claude Code account and is guarded. When the verdict holds
+  (over the share, or no recent reading), a guarded entry is passed over as
+  one at `max_sessions` is ("held by the usage guard" in `why`) and the
+  next entry is taken; with none left the result is `Held(<reason>)`.
+- **Which dispatches are guarded** (D5.3, D5.4): only run sessions (origin
+  `pipeline`); reminders, the bots, the learner and the operator's own
+  sessions never reach `choose_session`. A run is "already going" when it
+  has an approved plan. Not guarded: the lead turns of a run already going,
+  the reviewer, the builder of a resolve item. Guarded: the builders of plan
+  and fix items in every run, and the lead turns of a run not yet approved;
+  with no recent reading the first lead turn of a new run (no lead choice
+  recorded) starts, so a reading can be produced. Nothing running is
+  stopped.
+- **The wait.** An item that is held stays `ready` (a waiting lead turn
+  keeps the run in planning with no task); no task, no attempt. One `meta`
+  row per run keeps the reason and the first time; it is removed at the next
+  guarded dispatch of the run that starts. The needs-you list has one line
+  per run (`work #n · waits for the weekly usage guard`), not one per item
+  or tick. No WhatsApp notice: the run page shows the wait (the reason and
+  since when, as plain text). The text on the page is the one of the last
+  tick that held the run.
+- **Rare readings.** Today only sessions whose settings are protected
+  record a reading (no-tools sessions, and sandboxed ones whose program is
+  outside the writable folders); Codex sessions record none (see the join
+  section). On an instance where readings are rare, run builders on a
+  guarded provider wait until a reading at most 60 minutes old exists: a
+  table with an entry on an unguarded provider moves them there; raising
+  `max_reading_age_minutes` or setting `usage_guard = false` on the provider
+  turns the wait off for that instance.
+- **Changes for a live instance.** No migration (the wait rows use the
+  existing `meta` table). With no `[usage.guard]` the defaults apply, so a
+  live instance holds run builders on its Claude Code provider from the
+  first dispatch after the upgrade until a recent reading exists and the
+  share allows them. Check `nucleus usage limits` after the upgrade; set
+  `usage_guard = false` on the provider or a larger
+  `max_reading_age_minutes` if the instance has few readings. The dashboard
+  web build must be deployed for the run page line (`WorkRunView` has two new
+  fields).

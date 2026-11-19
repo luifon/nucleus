@@ -85,6 +85,10 @@ claude_code_fallback = "claude-opus-4-8"
 # `model` and start the account's default model, whatever it is; the model
 # that answers is recorded, and one outside `allowed` gives a needs-you line
 # once per model id. Without allow_default every entry names its model.
+# usage_guard: whether the usage guard ([usage.guard]) protects this
+# provider's weekly limit; unset = on for a claude-code provider (the
+# subscription your own sessions use), off for others. `true` is refused on a
+# runner without a reading of its limit (codex).
 [[models.provider]]
 name = "anthropic"
 runner = "claude-code"
@@ -634,6 +638,35 @@ max_runtime_hours = 12
 # output = 22.5
 # cache_read = 0.6
 # cache_write = 7.5
+
+# ADR-049 §4.3 usage guard: run tasks start on a guarded provider (see
+# usage_guard in [[models.provider]]) only while the week's usage is below the
+# share allowed at that time. ADR-049 §4.3: "30% at the start, 70% at half the
+# week, 95% at 12 hours before the reset, 100% after", a straight line between
+# points; ruling D5.1: a step from 95% to 100% at 12 hours before the reset
+# (two points with the same hours_left are a step). List the points from the
+# start of the week to the reset; a table whose share decreases over the week
+# is refused. Usage is the highest reading of the current period
+# (`nucleus usage limits`). A reading older than max_reading_age_minutes counts
+# as none (ruling D5.2): builders on a guarded provider then take the level's
+# next entry or wait; the first lead turn of a new run may start. A run with
+# an approved plan keeps its lead turns, its reviewer and its resolve items;
+# its builders are guarded. Your own sessions, reminders, the bots and the
+# nightly learner are never held. The defaults:
+# [usage.guard]
+# max_reading_age_minutes = 60
+# [[usage.guard.point]]
+# hours_left = 168
+# share = 30
+# [[usage.guard.point]]
+# hours_left = 84
+# share = 70
+# [[usage.guard.point]]
+# hours_left = 12
+# share = 95
+# [[usage.guard.point]]
+# hours_left = 12
+# share = 100
 
 # ADR-040 "ask me first" approvals. The PreToolUse hook
 # (tools/hooks/install-approvals-hook.sh) holds these actions until you answer:

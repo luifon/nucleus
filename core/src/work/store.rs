@@ -3341,3 +3341,76 @@ pub(crate) mod tests {
         assert_eq!(cached_collaborator(&pool, "acme/widget", "dev", 0).await.unwrap(), None);
     }
 }
+
+// ── The usage guard's wait (ADR-049 §4.3, C5) ───────────────────────────
+
+/// The `meta` key of run `run_id`'s usage wait: one row per run, whatever
+/// the number of its sessions held, so the needs-you list has one line per
+/// run and not one per tick or per item.
+fn usage_wait_key(run_id: i64) -> String {
+    format!("usagewait:{run_id}")
+}
+
+/// A run whose next session waits for the usage guard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageWait {
+    pub run_id: i64,
+    /// The guard's code-owned words ([`crate::usage::guard::Verdict::text`]).
+    pub text: String,
+    /// When the run started waiting (kept while it keeps waiting).
+    pub since: String,
+}
+
+/// Record that a session of `run_id` waits for the guard: the first time
+/// with the time now, later only the text changes.
+pub async fn set_usage_wait(pool: &SqlitePool, run_id: i64, text: &str) -> Result<()> {
+    let v = serde_json::json!({ "text": text, "since": crate::timestamp::now() }).to_string();
+    sqlx::query(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = json_set(meta.value, '$.text', ?3)",
+    )
+    .bind(usage_wait_key(run_id))
+    .bind(v)
+    .bind(text)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_usage_wait(pool: &SqlitePool, run_id: i64) -> Result<()> {
+    sqlx::query("DELETE FROM meta WHERE key = ?1").bind(usage_wait_key(run_id)).execute(pool).await?;
+    Ok(())
+}
+
+fn parse_usage_wait(run_id: i64, value: &str) -> Option<UsageWait> {
+    let v: serde_json::Value = serde_json::from_str(value).ok()?;
+    Some(UsageWait { run_id, text: v.get("text")?.as_str()?.to_string(), since: v.get("since")?.as_str()?.to_string() })
+}
+
+/// Run `run_id`'s usage wait, when it waits.
+pub async fn usage_wait(pool: &SqlitePool, run_id: i64) -> Result<Option<UsageWait>> {
+    Ok(meta(pool, &usage_wait_key(run_id)).await?.and_then(|v| parse_usage_wait(run_id, &v)))
+}
+
+/// The usage waits of runs that are not finished, oldest first.
+pub async fn usage_waits(pool: &SqlitePool) -> Result<Vec<UsageWait>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT m.key, m.value FROM meta m JOIN runs r ON m.key = 'usagewait:' || r.id
+          WHERE m.key LIKE 'usagewait:%' AND r.stage IN ('planning', 'building', 'reviewing')",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<UsageWait> = rows
+        .into_iter()
+        .filter_map(|(k, v)| parse_usage_wait(k.strip_prefix("usagewait:")?.parse().ok()?, &v))
+        .collect();
+    out.sort_by(|a, b| a.since.cmp(&b.since));
+    Ok(out)
+}
+
+/// Whether run `run_id` has had a lead session chosen (a first lead turn
+/// was dispatched).
+pub async fn has_lead_choice(pool: &SqlitePool, run_id: i64) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM level_choices WHERE run_id = ?1 AND role = 'lead'").bind(run_id).fetch_one(pool).await?;
+    Ok(n > 0)
+}

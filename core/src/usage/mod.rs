@@ -18,6 +18,7 @@
 //! `--full` converges on the same rows.
 
 pub mod attribution;
+pub mod guard;
 pub mod claude;
 pub mod codex;
 pub mod ingest;

@@ -74,6 +74,10 @@ impl Source for WorkRuns {
                 let level = crate::models::LEVELS.into_iter().find(|l| *l == w.level).unwrap_or("hard");
                 out.push(Entry::new(Pending::WorkModelWait { item: w.run_id, level }).since(w.since));
             }
+            // ADR-049 C5: runs waiting for the usage guard, one line each.
+            for u in store::usage_waits(&pool).await? {
+                out.push(Entry::new(Pending::WorkUsageWait { item: u.run_id }).since(u.since));
+            }
             for m in store::unlisted_models(&pool).await? {
                 out.push(Entry::new(Pending::UnlistedModel { id: m.id }).since(m.seen_at));
             }

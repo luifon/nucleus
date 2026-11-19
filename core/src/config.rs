@@ -463,6 +463,12 @@ pub struct UsageConfig {
     /// keyed by model id or model-id prefix. Merged over the built-in table.
     #[serde(default)]
     pub prices: std::collections::BTreeMap<String, ModelPrice>,
+    /// `[usage.guard]` (ADR-049 §4.3, C5): the share of the protected
+    /// provider's weekly limit runs may use, over the week. The pipeline
+    /// reads it at each dispatch (`usage::guard::guard_at`), refusing a
+    /// table that lowers the share as the week goes on.
+    #[serde(default)]
+    pub guard: crate::usage::guard::GuardConfig,
 }
 
 /// Price of one model in USD per million tokens. `cache_write_5m` and
@@ -512,6 +518,7 @@ impl Default for UsageConfig {
             codex_sessions_dir: default_codex_sessions_dir(),
             worktree_markers: default_worktree_markers(),
             prices: Default::default(),
+            guard: Default::default(),
         }
     }
 }
