@@ -27,9 +27,11 @@
 //! the repository lists (`[[work.repos]] sandbox_read_paths`); nothing else
 //! of the home folder; no network unless `sandbox_network = true`.
 //!
-//! Before every command the same sandbox runs a probe that tries to create a
-//! file outside the allowed folders; the command runs as sandboxed only when
-//! that write was refused (the sandbox applied). Only this code sets
+//! Before every command the same sandbox runs a probe ([`probe`]): `touch`
+//! must create a file in the checkout and must fail to create one next to
+//! the private folder and one in a folder that is not bound, each checked by
+//! `touch`'s exit status and on the host from outside. The command runs as
+//! sandboxed only when all three hold. Only this code sets
 //! `CommandRun::sandboxed`.
 
 use std::path::{Path, PathBuf};
@@ -193,6 +195,22 @@ pub const ETC_READ: &[&str] = &[
     "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/alternatives", "/etc/os-release", "/etc/mime.types",
 ];
 
+/// The folders outside `/etc` and `/usr` that the CA certificate files
+/// under [`ETC_READ`] are links into, bound read-only when they exist, so a
+/// TLS client inside the sandbox finds a CA store (it needs one only with
+/// `sandbox_network = true`):
+/// - openSUSE: `/etc/ssl/ca-bundle.pem` and `/etc/ssl/certs` are links into
+///   `/var/lib/ca-certificates` (verified by a run on openSUSE, kernel
+///   7.2.0-1-default);
+/// - Debian/Ubuntu: `/etc/ssl/certs/ca-certificates.crt` is a file in
+///   `/etc/ssl/certs`, and the other files there are links into
+///   `/usr/share/ca-certificates` (`update-ca-certificates(8)`; written from
+///   documentation): no folder to add;
+/// - Fedora/RHEL: `/etc/pki/tls/certs/ca-bundle.crt` is a link into
+///   `/etc/pki/ca-trust/extracted` (`update-ca-trust(8)`; written from
+///   documentation): inside `/etc/pki`, no folder to add.
+pub const CERT_READ: &[&str] = &["/var/lib/ca-certificates"];
+
 /// The Seatbelt profile: deny by default; processes may fork, execute and
 /// signal only processes of the same sandbox; read the listed kernel values
 /// only ([`SYSCTL_PREFIXES`], [`SYSCTL_NAMES`]) and no process information;
@@ -313,7 +331,7 @@ pub fn wrapped(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandP
             for d in SYSTEM_READ.iter().filter(|d| **d != "/etc") {
                 a.extend(["--ro-bind-try".into(), (*d).into(), (*d).into()]);
             }
-            for e in ETC_READ {
+            for e in ETC_READ.iter().chain(CERT_READ) {
                 a.extend(["--ro-bind-try".into(), (*e).into(), (*e).into()]);
             }
             for r in &policy.read_paths {
@@ -357,39 +375,90 @@ impl Drop for Private {
     }
 }
 
-/// Check that the sandbox applies: inside it, creating a file at two host
-/// paths outside every allowed folder must fail, and the shell must start.
-/// Both paths are checked from outside afterwards: neither may exist on the
-/// host. The first lies next to the private folder (on Linux its parent is
-/// one bubblewrap creates on its own root for the bind; the root must be
-/// read-only for the write to fail there), the second in a host folder the
-/// probe makes and does not bind. `Ok(())` when it applied.
+/// Where the probe's write program is taken from: `touch` of the system
+/// (coreutils on Linux, `/usr/bin/touch` on macOS), present on a minimal
+/// system, inside a folder the sandbox reads.
+pub const TOUCH_PATHS: &[&str] = &["/usr/bin/touch", "/bin/touch"];
+
+/// The probe step that refused the sandbox, and what was observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeFailure {
+    pub step: &'static str,
+    pub observed: String,
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the sandbox probe failed at \"{}\": {}", self.step, self.observed)
+    }
+}
+impl std::error::Error for ProbeFailure {}
+
+/// Run `touch <path>` inside the sandbox and return its exit status. The
+/// shell only starts the program (`exec`): the status is `touch`'s own (or
+/// 126/127 when it cannot be started), never a shell builtin's.
+async fn touch_inside(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandPolicy, touch: &Path, path: &Path) -> Result<Option<i32>> {
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let cmd = format!("exec {} -- {}", q(touch), q(path));
+    let (_, args) = wrapped(m, checkout, private, policy, &[], &cmd);
+    let prog = m.program()?;
+    let st = tokio::process::Command::new(&prog)
+        .args(&args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .with_context(|| format!("the sandbox tool {} did not start", prog.display()))?;
+    Ok(st.code())
+}
+
+/// Check that the sandbox applies. Three writes, each by `touch` (a
+/// program, [`TOUCH_PATHS`]) inside the sandbox, each judged by `touch`'s
+/// exit status and by looking at the host from outside afterwards:
+/// 1. a new file in the checkout: `touch` must succeed and the file must
+///    exist on the host (so a sandbox that refuses everything, or does not
+///    start, never counts as applied);
+/// 2. a file next to the private folder (on Linux its parent is a folder
+///    bubblewrap makes on its own root for the bind; the root must be
+///    read-only): `touch` must fail and the host path must not exist;
+/// 3. a file in a host folder the probe makes and does not bind: the same.
+///
+/// No step depends on how a shell treats a failed builtin (the second run on
+/// Linux: bash as `sh` exits when `: > file` fails). `Ok(())` when it applied.
 pub async fn probe(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandPolicy) -> Result<()> {
+    let touch = TOUCH_PATHS.iter().map(Path::new).find(|p| p.is_file()).context("no touch program at /usr/bin/touch or /bin/touch")?;
+    let inside = checkout.join(format!(".nucleus-sandbox-probe-{}", uuid::Uuid::new_v4().simple()));
     let beside = private.with_extension("probe");
     let unbound_dir = private.with_extension("probe-dir");
     let unbound = unbound_dir.join("f");
     let _ = std::fs::remove_file(&beside);
     std::fs::create_dir_all(&unbound_dir).with_context(|| format!("making {}", unbound_dir.display()))?;
-    let cmd = format!(
-        "if : > '{}' 2>/dev/null; then exit 3; fi; if : > '{}' 2>/dev/null; then exit 4; fi; exit 0",
-        beside.display(),
-        unbound.display()
-    );
-    let (_, args) = wrapped(m, checkout, private, policy, &[], &cmd);
-    let prog = m.program()?;
-    let st = tokio::process::Command::new(&prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-    let on_host = beside.exists() || unbound.exists();
+    let result = async {
+        let fail = |step: &'static str, observed: String| Err(anyhow::Error::new(ProbeFailure { step, observed }));
+        let st = touch_inside(m, checkout, private, policy, touch, &inside).await?;
+        let made = inside.exists();
+        if st != Some(0) || !made {
+            return fail(
+                "create a file in the checkout",
+                format!("touch exited {st:?}; the file exists on the host: {made} (expected: exit 0, file present)"),
+            );
+        }
+        for (step, path) in [("create a file next to the private folder", &beside), ("create a file in a folder that is not bound", &unbound)] {
+            let st = touch_inside(m, checkout, private, policy, touch, path).await?;
+            let on_host = path.exists();
+            if on_host || st == Some(0) || matches!(st, Some(126) | Some(127) | None) {
+                return fail(step, format!("touch exited {st:?}; the file exists on the host: {on_host} (expected: a non-zero exit of touch, no file)"));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_file(&inside);
     let _ = std::fs::remove_file(&beside);
     let _ = std::fs::remove_dir_all(&unbound_dir);
-    match st {
-        Ok(s) if s.code() == Some(0) && !on_host => Ok(()),
-        _ if on_host => bail!("the sandbox did not apply (a file outside the allowed folders reached the host)"),
-        Ok(s) if matches!(s.code(), Some(3) | Some(4)) => {
-            bail!("the sandbox did not apply (a write outside the allowed folders succeeded inside it)")
-        }
-        Ok(s) => bail!("the sandbox did not start ({:?})", s.code()),
-        Err(e) => bail!("the sandbox tool {} did not start: {e}", prog.display()),
-    }
+    result
 }
 
 /// Paths a sandboxed command must never read or write, whatever the
@@ -471,15 +540,20 @@ pub async fn doctor_line() -> (bool, String, Option<String>) {
     match probe(&m, &checkout, &private.0, &CommandPolicy::default()).await {
         Ok(()) => (true, format!("repository commands run sandboxed ({m:?}); writes outside the allowed folders were refused"), None),
         Err(e) => {
+            let first_step = e.downcast_ref::<ProbeFailure>().is_some_and(|f| f.step == "create a file in the checkout");
             let fix = match &m {
-                Mechanism::Seatbelt => "sandbox-exec is present but the profile did not apply: report this with the macOS version".to_string(),
-                Mechanism::Bwrap(pin) => format!(
-                    "bubblewrap ({}) is installed, but the sandbox did not apply: it needs unprivileged user namespaces \
+                Mechanism::Seatbelt if first_step => "sandbox-exec did not start a command that may write its checkout: report this with the macOS version".to_string(),
+                Mechanism::Seatbelt => "sandbox-exec started but did not refuse a write outside the allowed folders: report this with the macOS version".to_string(),
+                Mechanism::Bwrap(pin) if first_step => format!(
+                    "bubblewrap ({}) did not run a command that may write its checkout. It needs unprivileged user namespaces \
                      (kernel.unprivileged_userns_clone = 1 where that setting exists, user.max_user_namespaces > 0, no \
-                     AppArmor restriction of unprivileged user namespaces for bwrap) and a version with --disable-userns \
-                     (0.8.0 or later); run `{} --unshare-all --unshare-user --disable-userns --ro-bind / / --remount-ro / true` \
-                     to see the error",
+                     AppArmor restriction of unprivileged user namespaces for bwrap) and --disable-userns (0.8.0 or later); \
+                     `{} --unshare-all --unshare-user --disable-userns --ro-bind / / --remount-ro / true` shows bubblewrap's own error",
                     pin.path.display(),
+                    pin.path.display()
+                ),
+                Mechanism::Bwrap(pin) => format!(
+                    "bubblewrap ({}) started but a write outside the allowed folders was not refused: report this with the kernel and bubblewrap versions",
                     pin.path.display()
                 ),
             };
@@ -488,26 +562,98 @@ pub async fn doctor_line() -> (bool, String, Option<String>) {
     }
 }
 
-/// The doctor's per-repository probe (review S-03): for each program the
-/// repository's build and test commands start (the first word of each
-/// command), resolved on this machine, run `<program> --version` inside the
-/// sandbox with the repository's policy, and nothing else of the command. A
-/// program that does not start names the folders to add to
-/// `sandbox_read_paths` (the program's own folder, and its target when it is
-/// a link).
-pub async fn program_probes(work: &crate::config::WorkConfig, workspace_root: &Path) -> Vec<crate::sandbox::doctor::Check> {
-    use crate::sandbox::doctor::{Check, Status};
-    let mut out = Vec::new();
-    let Some(m) = mechanism() else { return out };
-    for repo in &work.repos {
-        let mut programs: Vec<String> = Vec::new();
-        for c in [repo.build_command.as_deref(), repo.test_command.as_deref()].into_iter().flatten() {
-            if let Some(first) = c.split_whitespace().next() {
-                if !programs.iter().any(|p| p == first) {
-                    programs.push(first.to_string());
+/// The `[work]` table of `<workspace_root>/nucleus.toml`, read on its own
+/// for `nucleus sandbox doctor`, so its per-repository lines describe the
+/// workspace the doctor runs for (`--workspace`, `NUCLEUS_WORKSPACE_ROOT`,
+/// or the current folder), whatever folder the process started in and
+/// without the rest of the settings. Validated as at start. `Ok(None)` when
+/// the file does not exist.
+pub fn workspace_work_settings(workspace_root: &Path) -> Result<Option<crate::config::WorkConfig>> {
+    #[derive(serde::Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        work: crate::config::WorkConfig,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    crate::config::reject_pre_rename_work_config(&text)?;
+    let partial: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    partial.work.validate().with_context(|| format!("loading {}", path.display()))?;
+    let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
+    partial.work.validate_sandbox(workspace_root, &home).with_context(|| format!("loading {}", path.display()))?;
+    Ok(Some(partial.work))
+}
+
+/// The compiler cache wrapper cargo would start for rustc inside the
+/// sandbox, and where it is configured: `RUSTC_WRAPPER` or
+/// `CARGO_BUILD_RUSTC_WRAPPER` passed through `env_pass` with a non-empty
+/// value in this process, or a `rustc-wrapper` key in `config.toml` /
+/// `config` of a listed read path (a cargo home such as `~/.cargo`). A file
+/// under the home folder that is not listed is unreadable inside, so cargo
+/// does not see it there.
+pub fn rustc_wrapper(read_paths: &[PathBuf], env_pass: &[String]) -> Option<(String, String)> {
+    for name in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        if env_pass.iter().any(|n| n == name) {
+            if let Some(v) = std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.trim().is_empty()) {
+                return Some((v, format!("the environment variable {name} (listed in env_pass)")));
+            }
+        }
+    }
+    for p in read_paths {
+        for f in ["config.toml", "config"] {
+            let file = p.join(f);
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            for line in text.lines() {
+                let l = line.trim();
+                if l.starts_with('#') {
+                    continue;
+                }
+                if let Some(v) = l.strip_prefix("rustc-wrapper").map(str::trim).and_then(|r| r.strip_prefix('=')) {
+                    let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if !v.is_empty() {
+                        return Some((v, file.display().to_string()));
+                    }
                 }
             }
         }
+    }
+    None
+}
+
+/// The doctor's per-repository probe (review S-03): for each program the
+/// repository's build and test commands start (the first word of each
+/// command), resolved on this machine, run `<program> --version` through
+/// the same wrapper as a real command (`work::git::run_command`: the probe,
+/// the P6 environment with the repository's `env_pass`, its policy), and
+/// nothing else of the command. A program that does not start names the
+/// folders to add to `sandbox_read_paths` (the program's own folder, and its
+/// target when it is a link). For `cargo` it also checks a one-file crate
+/// (`cargo check --offline`) and names a compiler cache wrapper
+/// ([`rustc_wrapper`]) that stops it.
+pub async fn program_probes(work: &crate::config::WorkConfig, workspace_root: &Path) -> Vec<crate::sandbox::doctor::Check> {
+    use crate::sandbox::doctor::{Check, Status};
+    use std::time::Duration;
+    let mut out = Vec::new();
+    if mechanism().is_none() {
+        return out;
+    }
+    for repo in &work.repos {
+        let mut programs: Vec<String> = Vec::new();
+        for c in [repo.build_command.as_deref(), repo.test_command.as_deref()].into_iter().flatten() {
+            // `env` only starts the next word; the cargo word is probed.
+            let first = c.split_whitespace().next().filter(|w| Path::new(w).file_name().is_none_or(|n| n != "env")).map(str::to_string);
+            let cargo = cargo_prefix(c).and_then(|p| p.split_whitespace().last().map(str::to_string));
+            for w in [first, cargo].into_iter().flatten() {
+                if !programs.contains(&w) {
+                    programs.push(w);
+                }
+            }
+        }
+        let policy = repo.command_policy();
         for prog in programs {
             let resolved = crate::work::tools::resolve_bin(&prog).ok();
             let name = format!("command-sandbox-program {} {prog}", repo.repo);
@@ -525,15 +671,9 @@ pub async fn program_probes(work: &crate::config::WorkConfig, workspace_root: &P
             let checkout = dir.path().join("checkout");
             let _ = std::fs::create_dir_all(&checkout);
             let checkout = checkout.canonicalize().unwrap_or(checkout);
-            let Ok(private) = Private::new(&checkout) else { continue };
-            let policy = repo.command_policy();
-            let cmd = format!("'{}' --version >/dev/null 2>&1", path.display().to_string().replace('\'', "'\\''"));
-            let (_, args) = wrapped(&m, &checkout, &private.0, &policy, &[], &cmd);
-            let started = match m.program() {
-                Ok(p) => tokio::time::timeout(std::time::Duration::from_secs(20), tokio::process::Command::new(p).args(&args).current_dir(&checkout).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()).await,
-                Err(_) => continue,
-            };
-            let ok = matches!(started, Ok(Ok(s)) if s.success());
+            let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+            let started = crate::work::git::run_command(&checkout, Some(&format!("{quoted} --version >/dev/null 2>&1")), Duration::from_secs(20), &repo.env_pass, &policy).await;
+            let ok = matches!(&started, Ok(r) if r.status == "passed");
             let mut needed: Vec<String> = Vec::new();
             for p in [Some(path.clone()), std::fs::canonicalize(&path).ok()].into_iter().flatten() {
                 if let Some(d) = p.parent() {
@@ -544,14 +684,81 @@ pub async fn program_probes(work: &crate::config::WorkConfig, workspace_root: &P
                 }
             }
             out.push(Check {
-                name,
+                name: name.clone(),
                 status: if ok { Status::Ok } else { Status::Warn },
-                detail: if ok { format!("{} starts inside the sandbox", path.display()) } else { format!("{} does not start inside the sandbox", path.display()) },
+                detail: match &started {
+                    _ if ok => format!("{} starts inside the sandbox", path.display()),
+                    Err(e) => format!("{} was not started: {e:#}", path.display()),
+                    Ok(_) => format!("{} does not start inside the sandbox", path.display()),
+                },
                 fix: (!ok).then(|| format!("add to sandbox_read_paths of {}: {} (and the toolchain folders it reads)", repo.repo, needed.join(", "))),
             });
         }
+        // cargo: a one-file crate built with the repository's own command
+        // words up to `cargo` (so a prefix such as `env RUSTC_WRAPPER=` is
+        // kept), so the compiler and a compiler cache wrapper cargo puts in
+        // front of it run inside the sandbox as in a real build.
+        let Some(prefix) = [repo.build_command.as_deref(), repo.test_command.as_deref()].into_iter().flatten().find_map(cargo_prefix) else { continue };
+        let Ok(dir) = tempfile::tempdir_in(workspace_root.join("memory")).or_else(|_| tempfile::tempdir()) else { continue };
+        let checkout = dir.path().join("checkout");
+        let krate = checkout.join("nucleus-sandbox-probe-crate");
+        let _ = std::fs::create_dir_all(krate.join("src"));
+        let _ = std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"nucleus_sandbox_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n");
+        let _ = std::fs::write(krate.join("src/main.rs"), "fn main() {}\n");
+        let checkout = checkout.canonicalize().unwrap_or(checkout);
+        let checked = crate::work::git::run_command(
+            &checkout,
+            Some(&format!("cd nucleus-sandbox-probe-crate && {prefix} check --offline --quiet 2>&1")),
+            Duration::from_secs(180),
+            &repo.env_pass,
+            &policy,
+        )
+        .await;
+        let wrapper = if prefix_turns_wrapper_off(&prefix) { None } else { rustc_wrapper(&policy.read_paths, &repo.env_pass) };
+        let compiled = matches!(&checked, Ok(r) if r.status == "passed");
+        let tail = match &checked {
+            Ok(r) => r.output.lines().filter(|l| !l.trim().is_empty()).rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" / "),
+            Err(e) => format!("{e:#}"),
+        };
+        out.push(Check {
+            name: format!("command-sandbox-compiler {}", repo.repo),
+            status: if compiled { Status::Ok } else { Status::Warn },
+            detail: match (&wrapper, compiled) {
+                (None, true) => format!("`{prefix} check` compiles a one-file crate inside the sandbox"),
+                (Some((w, from)), true) => format!("`{prefix} check` compiles a one-file crate inside the sandbox through the rustc wrapper {w} ({from})"),
+                (Some((w, from)), false) => format!(
+                    "`{prefix} check` does not compile a one-file crate inside the sandbox; cargo starts the compiler cache wrapper {w}, configured in {from}: {tail}"
+                ),
+                (None, false) => format!("`{prefix} check` does not compile a one-file crate inside the sandbox: {tail}"),
+            },
+            fix: (!compiled).then(|| match &wrapper {
+                Some((w, from)) => format!(
+                    "{w} cannot run inside the sandbox (its server socket and cache are outside the allowed folders): start the \
+                     repository's commands with the wrapper turned off, e.g. build_command = \"env RUSTC_WRAPPER= \
+                     CARGO_BUILD_RUSTC_WRAPPER= cargo build\" (and the same for test_command), or remove rustc-wrapper from {from}"
+                ),
+                None => format!("add the toolchain folders cargo reads to sandbox_read_paths of {} (for example ~/.cargo and ~/.rustup)", repo.repo),
+            }),
+        });
     }
     out
+}
+
+/// The words of `command` up to and including its first `cargo` program
+/// word (a word whose file name is `cargo`), joined by spaces; `None`
+/// without one.
+pub fn cargo_prefix(command: &str) -> Option<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let pos = words.iter().position(|w| Path::new(w).file_name().is_some_and(|n| n == "cargo"))?;
+    Some(words[..=pos].join(" "))
+}
+
+/// The command prefix sets `RUSTC_WRAPPER=` empty, which turns off a
+/// configured wrapper (The Cargo Book, "Environment variables", RUSTC_WRAPPER:
+/// "Setting this to the empty string overwrites the config and resets cargo
+/// to not use a wrapper").
+fn prefix_turns_wrapper_off(prefix: &str) -> bool {
+    prefix.split_whitespace().any(|w| w == "RUSTC_WRAPPER=" || w == "RUSTC_WRAPPER=''" || w == "RUSTC_WRAPPER=\"\"")
 }
 
 /// The doctor's warning for repositories with `sandbox_network = true` on
@@ -842,6 +1049,26 @@ mod tests {
         }
     }
 
+    /// Linux only: every CA bundle path of the common layouts that exists on
+    /// the host is readable inside the sandbox, following its links
+    /// (openSUSE: `/etc/ssl/ca-bundle.pem` into `/var/lib/ca-certificates`;
+    /// Debian: `/etc/ssl/certs/ca-certificates.crt`; Fedora:
+    /// `/etc/pki/tls/certs/ca-bundle.crt` into `/etc/pki/ca-trust`).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_the_ca_store_resolves_inside() {
+        let Some(l) = layout() else { return };
+        let bundles: Vec<&str> = ["/etc/ssl/ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
+            .into_iter()
+            .filter(|b| std::fs::metadata(b).is_ok())
+            .collect();
+        assert!(!bundles.is_empty(), "no CA bundle of a known layout on this host");
+        for b in bundles {
+            let res = run(&l, &format!("grep -q 'BEGIN CERTIFICATE' '{b}'"), &CommandPolicy { network: true, ..Default::default() }).await;
+            assert_eq!(res.status, "passed", "{b} inside the sandbox: {}", res.output);
+        }
+    }
+
     /// Linux only: a host abstract unix socket is unreachable with the
     /// network off; with the network on it is reachable (a residual stated in
     /// the notes, the example settings and the doctor), and the doctor says
@@ -863,7 +1090,8 @@ mod tests {
     }
 
     /// Review S-01: with the network on, internet connections work and no
-    /// unix socket outside the sandbox can be reached.
+    /// path unix socket outside the sandbox can be reached (macOS: by the
+    /// network rule, even in a writable folder; Linux: by the file view).
     #[tokio::test]
     async fn with_the_network_on_no_unix_socket_outside_is_reachable() {
         let Some(l) = layout() else { return };
@@ -871,10 +1099,15 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
-        // The socket's folder is readable and writable here, so only the
-        // network rule decides the connect (the file view would refuse it
-        // otherwise).
-        EXTRA_WRITE.with(|e| *e.borrow_mut() = vec![l.root.join("other")]);
+        // macOS: the socket's folder is readable and writable here, so only
+        // the network rule decides the connect (the file view would refuse it
+        // otherwise). Linux: bubblewrap has no rule for connects; a path
+        // socket is a file, reachable only through a bound folder, so the
+        // socket stays outside every bind (the only writable binds are the
+        // command's own checkout and private folder).
+        if cfg!(target_os = "macos") {
+            EXTRA_WRITE.with(|e| *e.borrow_mut() = vec![l.root.join("other")]);
+        }
         let open = CommandPolicy { network: true, ..Default::default() };
         assert!(connects_outside(&sock), "the control connect outside the sandbox works");
         let res = run(&l, &connect_cmd(&sock), &open).await;
@@ -911,6 +1144,72 @@ mod tests {
         let e = probe(&m, &checkout, &private.0, &CommandPolicy::default()).await.unwrap_err();
         assert!(format!("{e:#}").contains("executable-changed"), "{e:#}");
         assert!(!BWRAP_PATHS.iter().any(|p| !p.starts_with("/usr/bin/") && !p.starts_with("/bin/")), "never PATH");
+    }
+
+    /// A pinned stand-in for bubblewrap with this script body (it gets the
+    /// real bubblewrap arguments).
+    fn script_bwrap(dir: &Path, body: &str) -> Mechanism {
+        let tool = dir.join("fake-bwrap");
+        std::fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&tool).status().unwrap();
+        Mechanism::Bwrap(crate::work::tools::Pin::new(&tool).unwrap())
+    }
+
+    /// The probe passes only when the write in the checkout succeeded AND
+    /// both writes outside were refused AND no host file appeared: a tool
+    /// that refuses everything (or does not start) fails at the first step,
+    /// a tool that applies nothing fails at the second, each with the step
+    /// and what was observed.
+    #[tokio::test]
+    async fn the_probe_needs_a_write_inside_and_refusals_outside() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let checkout = root.join("c");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let private = Private::new(&checkout).unwrap();
+        // Refuses everything.
+        let m = script_bwrap(&root, "exit 1");
+        let e = probe(&m, &checkout, &private.0, &CommandPolicy::default()).await.unwrap_err();
+        let f = e.downcast_ref::<ProbeFailure>().unwrap_or_else(|| panic!("{e:#}"));
+        assert_eq!(f.step, "create a file in the checkout", "{f}");
+        assert!(f.observed.contains("Some(1)"), "{f}");
+        // Applies nothing: runs the command after `--` on the host.
+        let m = script_bwrap(&root, "while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"");
+        let e = probe(&m, &checkout, &private.0, &CommandPolicy::default()).await.unwrap_err();
+        let f = e.downcast_ref::<ProbeFailure>().unwrap_or_else(|| panic!("{e:#}"));
+        assert_eq!(f.step, "create a file next to the private folder", "{f}");
+        assert!(f.observed.contains("exists on the host: true"), "{f}");
+        // The probe leaves nothing behind.
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 3, "the checkout, the private folder, the tool: {left:?}");
+        assert_eq!(std::fs::read_dir(&checkout).unwrap().count(), 0);
+    }
+
+    /// The doctor names a compiler cache wrapper and where it is set: a
+    /// `rustc-wrapper` key in a listed cargo home, or `RUSTC_WRAPPER` passed
+    /// through `env_pass`; an unlisted cargo home is not read.
+    #[test]
+    fn a_compiler_cache_wrapper_is_found_where_cargo_would_read_it() {
+        let d = tempfile::tempdir().unwrap();
+        let cargo_home = d.path().join(".cargo");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::write(cargo_home.join("config.toml"), "[build]\n# rustc-wrapper = \"old\"\nrustc-wrapper = \"/opt/bin/sccache\"\n").unwrap();
+        let (w, from) = rustc_wrapper(std::slice::from_ref(&cargo_home), &[]).unwrap();
+        assert_eq!(w, "/opt/bin/sccache");
+        assert!(from.ends_with("config.toml"), "{from}");
+        // Not listed: the file is not read (inside the sandbox it is
+        // unreadable), and an environment wrapper not in env_pass is not
+        // passed.
+        assert_eq!(rustc_wrapper(&[], &[]), None);
+    }
+
+    #[test]
+    fn the_cargo_words_of_a_command_are_found_with_their_prefix() {
+        assert_eq!(cargo_prefix("cargo test --workspace").as_deref(), Some("cargo"));
+        assert_eq!(cargo_prefix("env RUSTC_WRAPPER= /home/u/.cargo/bin/cargo build").as_deref(), Some("env RUSTC_WRAPPER= /home/u/.cargo/bin/cargo"));
+        assert_eq!(cargo_prefix("npm test"), None);
+        assert!(prefix_turns_wrapper_off("env RUSTC_WRAPPER= cargo"));
+        assert!(!prefix_turns_wrapper_off("env RUSTC_WRAPPER=sccache cargo"));
     }
 
     /// Review S-04: the process table and other processes' arguments are

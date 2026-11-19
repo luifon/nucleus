@@ -3894,6 +3894,131 @@ cargo test -p nucleus-core --test work_test_instance_publish_it
 - A node runs its build check with no read paths and no network, whatever
   the repository's settings (unchanged; the node's statement counts).
 
+## Sandboxed commands: Linux, verified by runs
+
+Two runs on a Linux machine (openSUSE, kernel 7.2.0-1-default, bubblewrap
+0.11.2 at `/usr/bin/bwrap`, `/bin/sh` = bash 5.3.15) found that the probe of
+the previous section refused every repository command: it wrote with
+`: > file`, and bash started as `sh` runs in POSIX mode, where a failed
+redirection on a special builtin ends a non-interactive shell (bash's
+`POSIX` document, item 34: "If a POSIX special builtin returns an error
+status, a non-interactive shell exits. The fatal errors are those listed in
+the POSIX standard, and include things like passing incorrect options,
+redirection errors, …"). The shell exited with status 1 before the probe's
+`exit 0`, and the probe read 1 as "the sandbox did not start". This section
+records the corrections and the runs that verified them.
+
+### Changes
+
+- **The probe does not depend on the shell.** Each write is done by the
+  program `touch` (`sandbox::command::TOUCH_PATHS`: `/usr/bin/touch`, then
+  `/bin/touch`; coreutils on Linux, part of macOS), started with `exec`, so
+  the exit status the code reads is `touch`'s own. Three steps, each judged
+  by that status and by looking at the host from outside afterwards:
+  1. a new file in the checkout: `touch` exits 0 and the file exists on the
+     host. A tool that refuses everything, or does not start, fails here, so
+     "everything is refused" never passes as "the sandbox applies";
+  2. a file next to the private folder (on Linux its parent is a folder
+     bubblewrap makes on its read-only root): `touch` exits non-zero (not
+     126 or 127, which mean it did not start) and the host path does not
+     exist;
+  3. a file in a host folder the probe makes and does not bind: the same.
+  The failure (`sandbox::command::ProbeFailure`) names the step and what
+  was observed (`touch`'s status, whether the file exists on the host).
+  Test (every platform, with pinned stand-ins for bubblewrap):
+  `the_probe_needs_a_write_inside_and_refusals_outside`.
+- **CA certificates.** `sandbox::command::CERT_READ` binds, when it
+  exists, the folder the CA files under `/etc` point into:
+  `/var/lib/ca-certificates` on openSUSE (`/etc/ssl/ca-bundle.pem` and
+  `/etc/ssl/certs` are links there; verified by a run). Debian and Ubuntu:
+  `/etc/ssl/certs/ca-certificates.crt` is a regular file in `/etc/ssl/certs`
+  and the other files there link into `/usr/share/ca-certificates`, which
+  `/usr` covers (`update-ca-certificates(8)`; written from documentation).
+  Fedora and RHEL: `/etc/pki/tls/certs/ca-bundle.crt` links into
+  `/etc/pki/ca-trust/extracted`, inside the bound `/etc/pki`
+  (`update-ca-trust(8)`; written from documentation). Linux test:
+  `linux_the_ca_store_resolves_inside` (every bundle path of these layouts
+  that exists on the host is readable inside, links followed).
+- **Compiler cache wrappers (decision).** A command gets the reduced
+  environment of the P6 rule, so `RUSTC_WRAPPER` or
+  `CARGO_BUILD_RUSTC_WRAPPER` from the Nucleus process reaches it only when
+  the repository lists the name in `env_pass`. A wrapper set in a cargo
+  configuration file (`rustc-wrapper` in `~/.cargo/config.toml`) is read
+  when `~/.cargo` is in `sandbox_read_paths`; a file under the home folder
+  that is not listed is unreadable inside. Either way the wrapper cannot
+  work inside the sandbox: `sccache` failed with "path must be shorter than
+  SUN_LEN" (its server socket and cache lie outside the allowed folders).
+  What an operator with such a setup sets: the repository's commands start
+  with the wrapper off, e.g. `build_command = "env RUSTC_WRAPPER=
+  CARGO_BUILD_RUSTC_WRAPPER= cargo build"` and the same for
+  `test_command` (The Cargo Book, "Environment variables", RUSTC_WRAPPER:
+  "Setting this to the empty string overwrites the config and resets cargo
+  to not use a wrapper"), or remove `rustc-wrapper` from the file. Stated in
+  `nucleus.toml.example`.
+- **The doctor.** Its per-repository lines read the `[work]` table of
+  `<workspace>/nucleus.toml` of the workspace it runs for (`--workspace`,
+  `NUCLEUS_WORKSPACE_ROOT`, or the current folder;
+  `sandbox::command::workspace_work_settings`), validated as at start, and
+  say which file they read (`command-sandbox-settings`). Each program probe
+  runs through `work::git::run_command` (the probe, the P6 environment with
+  the repository's `env_pass`, its policy). For a command with a `cargo`
+  word, `command-sandbox-compiler` runs the command's words up to `cargo`
+  plus `check --offline` on a one-file crate, and when it fails names the
+  compiler cache wrapper and the file or variable that sets it, with the fix
+  above. The `command-sandbox` line names the probe step that failed and
+  what was observed; its fix text depends on the step (the first step: user
+  namespaces and the bubblewrap version; the others: a write outside was
+  not refused).
+- **The P9-01 regression** (`test_code_cannot_write_the_gate_rows`) asserts
+  the three parts: the command ran (its marker), it ran inside the sandbox
+  (its `TMPDIR` is the private folder, which only a sandboxed run gets; on
+  Linux the run is also recorded as sandboxed), and the writes failed
+  (sqlite3, which reads the database outside as a control, started and
+  exited non-zero; `touch` of a file next to `work.db` failed and the file
+  does not exist; no review row, no secrets row; the run waits for a
+  reviewer).
+- **A path unix socket with the network on (Linux).** bubblewrap has no
+  rule for connects: a path socket is a file, reachable only through a
+  bound folder, and the only writable binds are the command's own checkout
+  and private folder. `with_the_network_on_no_unix_socket_outside_is_reachable`
+  therefore makes the socket's folder writable only on macOS (where the
+  network rule must refuse the connect by itself); on Linux the socket
+  stays outside every bind.
+
+### Linux properties
+
+"Verified by a run" means: on openSUSE, kernel 7.2.0-1-default,
+bubblewrap 0.11.2, `/bin/sh` = bash 5.3.15, as an unprivileged user, by the
+tests named or by the run's own commands.
+
+| Property | Status |
+|---|---|
+| The probe applies (write in the checkout succeeds, both writes outside refused, no host file) | verified by a run (every repository command of the filter ran sandboxed; `the_probe_needs_a_write_inside_and_refusals_outside`) |
+| The probe on a system whose `/bin/sh` is dash | written from documentation (the probe no longer uses a shell builtin's status) |
+| Writable only the checkout and the private folder; root and bind parents read-only | verified by a run (`linux_the_root_is_read_only_and_the_binds_writable`) |
+| Host files outside the binds unreadable (planted home file, work.db, settings, unlisted toolchain) | verified by a run (`a_sandboxed_command_reaches_only_its_checkout_its_cache_and_listed_paths`) |
+| `/etc` file by file | verified by a run (`linux_etc_shows_only_what_a_build_reads`) |
+| CA store, openSUSE layout | verified by a run (`linux_the_ca_store_resolves_inside`) |
+| CA store, Debian/Ubuntu and Fedora/RHEL layouts | written from documentation |
+| Path unix sockets outside unreachable, network off and on | verified by a run (`a_sandboxed_command_cannot_reach_sockets_signal_outside_or_stay_behind`, `with_the_network_on_no_unix_socket_outside_is_reachable`) |
+| Abstract unix sockets: unreachable with the network off | verified by a run (`linux_abstract_sockets_are_closed_without_the_network`) |
+| Abstract unix sockets with the network on | does not hold (known limit: reachable); a merge by code is refused for such a repository (`only_a_closed_linux_sandbox_counts_for_a_merge`, verified by a run) and the doctor warns (`command-sandbox-network`, verified by a run) |
+| No signal to outside processes; no process left behind | verified by a run (the socket/signal test, `no_process_of_a_command_outlives_it`) |
+| Network off by default, on with the setting | verified by a run (`the_network_is_refused_by_default_and_allowed_by_the_setting`) |
+| `--unshare-user --disable-userns` | verified by a run (the command line of every test above; inside, a nested `unshare -U` was refused in the second run) |
+| Pinned bubblewrap | verified by a run (`a_changed_sandbox_tool_is_never_started`) |
+| P9-01: test code cannot write the gate rows | verified by a run (`test_code_cannot_write_the_gate_rows`) |
+| A real compile inside the sandbox, no network | verified by a run (the doctor's `cargo check --offline` of a one-file crate, through `run_command`, with the wrapper off) |
+| A compiler cache wrapper is named by the doctor | verified by a run (`sccache` set in `~/.cargo/config.toml`, the doctor started from another folder for a test workspace) |
+| The publish integration test | verified by a run (`work_test_instance_publish_it`) |
+
+The Linux filter:
+
+```text
+cargo test -p nucleus-core --lib -- sandbox::command work::pipeline::tests::run::test_code_cannot_write_the_gate_rows work::pipeline::tests::run::a_merge_needs_commands_recorded_as_sandboxed work::pipeline::tests::run::another_repository_with_unsandboxed_commands_stops_every_merge work::git::tests::no_process_of_a_command_outlives_it work::tools::tests::a_scratch_remote_must_be_the_repository_it_names
+cargo test -p nucleus-core --test work_test_instance_publish_it
+```
+
 ## Package P12: the run page
 
 The dashboard's work page shows runs. The wire types and the page address

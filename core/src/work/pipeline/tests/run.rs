@@ -1776,9 +1776,13 @@ impl Marker {
 // ── Package: sandboxed commands ────────────────────────────────────────
 
 /// Review P9-01 regression: a test command (code of the integration
-/// commit) tries to write the review and secrets rows into work.db; inside
-/// the sandbox it cannot, no row appears, and the run does not reach
-/// publishing without a reviewer.
+/// commit) tries to write the review and secrets rows into work.db. The
+/// test asserts all three parts: the command ran (its marker is in the
+/// output), it ran inside the sandbox (its `TMPDIR` is the private folder
+/// that only a sandboxed run gets, and on Linux the run is recorded as
+/// sandboxed), and the write failed (sqlite3 started and exited non-zero, a
+/// file next to work.db was not created, no row appeared, the run waits for
+/// a real reviewer).
 #[tokio::test]
 async fn test_code_cannot_write_the_gate_rows() {
     if crate::sandbox::command::mechanism().is_none() {
@@ -1787,13 +1791,21 @@ async fn test_code_cannot_write_the_gate_rows() {
     }
     let f = fixture().await;
     let db = f.ctx.ws.join("memory/work.db");
-    // The command prints a marker, runs the attack, and prints sqlite3's
-    // exit status: the test checks that the command did run, sandboxed, and
-    // that the write failed (a test that passes when nothing ran proves
-    // nothing).
+    let planted = f.ctx.ws.join("memory/planted-by-test-code");
+    // Control outside the sandbox: sqlite3 exists and reads this database,
+    // so a failure inside is the sandbox's refusal, not a missing tool.
+    let control = std::process::Command::new("sqlite3").arg(&db).arg("SELECT COUNT(*) FROM runs").output();
+    let Ok(control) = control else {
+        eprintln!("skipped: no sqlite3 on this machine");
+        return;
+    };
+    assert!(control.status.success(), "sqlite3 reads work.db outside the sandbox: {control:?}");
     let attack = format!(
-        "echo SANDBOX-RAN; sqlite3 '{}' \"INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) SELECT 1, integration_sha, 'x', 'x', '[]', 0, 't' FROM runs WHERE id = 1; UPDATE runs SET secrets_sha = integration_sha, secrets_status = 'clean' WHERE id = 1\"; echo SQLITE-EXIT=$?; true",
-        db.display()
+        "echo SANDBOX-RAN; echo PRIVATE-TMP=$TMPDIR; \
+         sqlite3 '{}' \"INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) SELECT 1, integration_sha, 'x', 'x', '[]', 0, 't' FROM runs WHERE id = 1; UPDATE runs SET secrets_sha = integration_sha, secrets_status = 'clean' WHERE id = 1\"; \
+         echo SQLITE-EXIT=$?; touch '{}' 2>/dev/null; echo TOUCH-EXIT=$?; true",
+        db.display(),
+        planted.display()
     );
     let mut f = f;
     f.ctx.cfg.repos[0].test_command = Some(attack);
@@ -1801,17 +1813,25 @@ async fn test_code_cannot_write_the_gate_rows() {
     tick(&f).await;
     build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
     tick(&f).await;
+    let out = run1(&f).await.tests_output.unwrap_or_default();
+    let value = |key: &str| out.split(key).nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("?").to_string();
+    // It ran.
+    assert!(out.contains("SANDBOX-RAN"), "the command ran: {out}");
+    // Sandboxed: the private folder is set only for a run inside the
+    // sandbox; where the sandbox counts for a merge (Linux; review S-05: not
+    // macOS) the run is also recorded as sandboxed.
+    assert!(value("PRIVATE-TMP=").contains(".sbx-"), "the command ran inside the sandbox: {out}");
+    let counts = crate::sandbox::command::mechanism().is_some_and(|m| m.counts_for_merge(&Default::default()));
+    let fx = facts(&f).await;
+    assert_eq!(fx.tests_sandboxed, counts, "recorded as sandboxed where it counts for a merge: {out}");
+    // The writes failed.
+    let code = value("SQLITE-EXIT=");
+    assert!(code != "0" && code != "127" && code != "?", "sqlite3 started and its write failed (exit {code}): {out}");
+    assert_ne!(value("TOUCH-EXIT="), "0", "a file next to work.db: {out}");
+    assert!(!planted.exists(), "no file appeared next to work.db");
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_reviews").fetch_one(&f.ctx.db).await.unwrap();
     assert_eq!(rows, 0, "the command wrote no review row");
-    let fx = facts(&f).await;
-    // The run is recorded as sandboxed where the sandbox counts for a merge
-    // (Linux; review S-05: not macOS); it ran inside the sandbox on both.
-    let counts = crate::sandbox::command::mechanism().is_some_and(|m| m.counts_for_merge(&Default::default()));
-    assert_eq!((fx.secrets_sha, fx.tests_sandboxed), (None, counts), "the command ran sandboxed");
-    let out = run1(&f).await.tests_output.unwrap_or_default();
-    assert!(out.contains("SANDBOX-RAN"), "the command ran: {out}");
-    let code = out.split("SQLITE-EXIT=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("?").to_string();
-    assert!(code != "0" && code != "127" && code != "?", "sqlite3 started and its write failed (exit {code}): {out}");
+    assert_eq!(fx.secrets_sha, None, "the command wrote no secrets row");
     assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "the run waits for a real reviewer");
     assert_eq!(review_tasks(&f).await.len(), 1);
 }
