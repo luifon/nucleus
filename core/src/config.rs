@@ -1803,6 +1803,39 @@ pub struct WorkTexts {
     /// WhatsApp group that were never interpreted (`{messages}`: short
     /// previews, quoted, separated by `; `).
     pub group_messages_dropped: String,
+    /// Runs on the run states (ADR-049 P3). Thread note when `nucleus work
+    /// start` created the run (`{n}`, `{repo}`).
+    pub run_started: String,
+    /// What a run in planning waits for: a plan to approve (`{version}`,
+    /// `{count}` items, `{mode}` the result mode). Follows `#{n}: `.
+    pub wait_run_plan: String,
+    /// What a run in building waits for (`{version}`).
+    pub wait_run_building: String,
+    /// The fixed question before a merge plan is approved through words
+    /// (`{n}`, `{version}`, `{link}`), whatever the input kind.
+    pub confirm_approve_merge_plan: String,
+    /// The option of a change request after the approval (`{n}`).
+    pub option_change_request: String,
+    /// Thread note: the lead's plan was refused and the lead is asked again
+    /// (`{reason}`, `{count}`, `{max}`).
+    pub run_plan_refused: String,
+    /// Thread note: refused again, no retry left; the run is blocked
+    /// (`{reason}`).
+    pub run_plan_refused_stopped: String,
+    /// Thread note: the operator approved (`{version}`, `{via}`, `{mode}`,
+    /// `{count}`).
+    pub run_plan_approved: String,
+    /// Thread note: code approved under the auto-start rule (`{version}`).
+    pub run_plan_approved_by_code: String,
+    /// Thread note: a change request withdrew the approved plan
+    /// (`{version}`).
+    pub run_change_requested: String,
+    /// The answer when a change request cannot apply because an item
+    /// started (`{n}`).
+    pub run_change_refused: String,
+    /// Thread note for the lead when the operator retried a run blocked in
+    /// planning (the lead's next turn reads it).
+    pub run_retried_planning: String,
 }
 
 impl Default for WorkTexts {
@@ -1919,6 +1952,36 @@ impl Default for WorkTexts {
             group_messages_dropped: "Issue-pipeline items no longer use WhatsApp groups, so these messages of yours from \
                                      an item's group were not handled: {messages}. If one of them was a decision or a \
                                      message for the agent, send it again here, starting with the item's #n."
+                .into(),
+            run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
+            wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
+            wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),
+            confirm_approve_merge_plan: "Approve plan v{version} of #{n} with result mode merge? Nucleus will merge the \
+                                         joined branch into the main branch once the tests, the review and the secrets \
+                                         check pass. Answer yes or no. {link}"
+                .into(),
+            option_change_request: "write what to change in #{n}: the approved plan goes back to the lead, and the new \
+                                    version needs your approval"
+                .into(),
+            run_plan_refused: "The lead's plan was refused: {reason}. The lead was asked for a corrected plan ({count} of {max})."
+                .into(),
+            run_plan_refused_stopped: "The lead's plan was refused again: {reason}. The run is blocked: retry it to let the \
+                                       lead try again, or cancel it."
+                .into(),
+            run_plan_approved: "✅ Plan v{version} approved via {via} (result mode {mode}, {count} item(s)). The items wait \
+                                for the build step."
+                .into(),
+            run_plan_approved_by_code: "✅ Plan v{version} approved by Nucleus: one simple item with a draft pull request \
+                                        and no risk criteria. The item waits for the build step."
+                .into(),
+            run_change_requested: "↩️ Change requested: plan v{version} was withdrawn. The lead plans again, and the new \
+                                   version needs your approval."
+                .into(),
+            run_retried_planning: "The operator retried the run: propose a corrected plan that follows every rule of the \
+                                   plan format."
+                .into(),
+            run_change_refused: "#{n}: an item of the approved plan has started, so the plan can no longer change; \
+                                 cancel the run to stop it."
                 .into(),
         }
     }

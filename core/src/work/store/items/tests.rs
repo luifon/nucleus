@@ -108,7 +108,7 @@ async fn every_run_of_every_old_state_becomes_a_run_with_one_item() {
     let pool = open(dir.path()).await.unwrap();
     assert!(schema_ready(&pool).await);
     let v: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&pool).await.unwrap();
-    assert_eq!(v, 17);
+    assert_eq!(v, SCHEMA_VERSION);
 
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('runs')").fetch_all(&pool).await.unwrap();
     assert!(!cols.iter().any(|c| c == "worktree" || c == "head_sha"), "{cols:?}");

@@ -49,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct WorkState {
     pub workspace_root: PathBuf,
     pub work: nucleus_core::config::WorkConfig,
@@ -61,6 +62,9 @@ pub struct WorkState {
     /// `[approvals]`: the work context carries it (ADR-040 answers share
     /// the interpreter path); the dashboard's item pages never use it.
     pub approvals: nucleus_core::config::ApprovalsConfig,
+    /// `[instance] test`: the work context enters the test-instance spawn
+    /// guard.
+    pub test_instance: bool,
 }
 
 pub fn router(state: Arc<WorkState>) -> Router {
@@ -317,12 +321,7 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         return Err(WorkError::Conflict("work is disabled ([work] enabled = false)".into()));
     }
     let ws = &s.workspace_root;
-    let need_gh = !s.work.repos.is_empty();
-    let tools = nucleus_core::work::tools::ToolPins::pin(&s.work.github.gh_bin, need_gh).map_err(WorkError::other)?;
-    let gh: Arc<dyn nucleus_core::work::github::GhRunner> = match &tools.gh {
-        Some(pin) => Arc::new(nucleus_core::work::github::GhCli { pin: pin.clone() }),
-        None => Arc::new(nucleus_core::work::github::NoGh),
-    };
+    let (tools, gh) = pipeline::work_tools(ws, &s.work, s.test_instance).map_err(WorkError::other)?;
     Ok(Ctx {
         ws: ws.clone(),
         cfg: s.work.clone(),
@@ -341,6 +340,7 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         // The dashboard decides items; the engineers' repository output
         // runs in `nucleus work tick`.
         agents: Default::default(),
+        test_instance: s.test_instance,
     })
 }
 
@@ -530,6 +530,7 @@ mod tests {
             public_url: None,
             interpreter: Arc::new(Rules::default()),
             approvals: Default::default(),
+            test_instance: false,
         })
     }
 
@@ -600,6 +601,7 @@ mod tests {
             public_url: None,
             interpreter,
             approvals: Default::default(),
+            test_instance: false,
         })
     }
 
@@ -896,6 +898,65 @@ mod tests {
             ])
         );
         assert!(body["item"].get("plan_refusals").is_none(), "internal columns stay off the wire");
+    }
+
+    /// A run `nucleus work start` created, in planning with plan v1 (the
+    /// lead's turn recorded in the store).
+    async fn planned_run(c: &Ctx, mode: &str) -> i64 {
+        use nucleus_core::work::run_state::{RunEvent, RunState, Who};
+        let r = pipeline::start_run(c, "acme/widget", "Add a health endpoint").await.unwrap();
+        assert!(store::advance_run(&c.db, r.id, RunState::Queued, RunEvent::Prepared, Who::Code, "test", vec![], None).await.unwrap());
+        assert!(store::claim_task_slot(&c.db, r.id, RunState::Planning, "lead-1").await.unwrap());
+        let json = format!(
+            r#"{{"result_mode":"{mode}","criteria":{{"change_size":"small","schema_impact":false,"security_impact":false,"public_api_impact":false,"confidence":0.9}},"items":[{{"key":"a","title":"T","goal":"G","level":"hard","depends_on":[]}}]}}"#
+        );
+        let turn = store::LeadTurn {
+            messages: vec![],
+            plan: Some((1, "Result mode: draft_pr", &json)),
+            set: vec![("current_task_id", store::Val::Text(None)), ("plan_version", 1i64.into()), ("plan_draft", "Result mode".into())],
+            refusal: None,
+        };
+        assert!(store::record_lead_turn(&c.db, r.id, "lead-1", turn).await.unwrap());
+        r.id
+    }
+
+    #[tokio::test]
+    async fn the_approve_route_approves_the_shown_version_of_a_run_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let mut st = (*enabled_state(dir.path())).clone();
+        st.work.repos.push(nucleus_core::config::WorkRepo {
+            repo: "acme/widget".into(),
+            default_branch: None,
+            test_command: None,
+            build_command: None,
+            install_paths: vec![],
+            allow_merge: false,
+            pr_issue_keyword: "Closes".into(),
+        });
+        let st = Arc::new(st);
+        let app = router(st.clone());
+        let c = ctx(&st).await.unwrap();
+        let n = planned_run(&c, "draft_pr").await;
+        let detail_req = axum::http::Request::get(format!("/detail?id={n}")).body(axum::body::Body::empty()).unwrap();
+        let res = app.clone().oneshot(detail_req).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!((body["item"]["machine"].as_str(), body["item"]["stage"].as_str()), (Some("run_states"), Some("planning")));
+        assert_eq!(body["item"]["plan_result_mode"].as_str(), Some("draft_pr"));
+        let approve = |v: i64| {
+            axum::http::Request::post("/approve-plan")
+                .header("content-type", "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .body(axum::body::Body::from(format!(r#"{{"id":{n},"version":{v}}}"#)))
+                .unwrap()
+        };
+        assert_eq!(app.clone().oneshot(approve(2)).await.unwrap().status(), StatusCode::CONFLICT, "not the shown version");
+        let res = app.clone().oneshot(approve(1)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!((body["stage"].as_str(), body["approved_via"].as_str()), (Some("building"), Some("dashboard")));
+        assert_eq!(store::items(&c.db, n).await.unwrap().len(), 1);
+        assert_eq!(app.oneshot(approve(1)).await.unwrap().status(), StatusCode::CONFLICT, "approved once");
     }
 
     #[tokio::test]

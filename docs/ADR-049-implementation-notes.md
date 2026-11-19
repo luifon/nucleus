@@ -1123,6 +1123,11 @@ and no `..` (`scratch_repository`, the rule of the scratch backup
 repository). Any other configuration with work is ON and refused in a test
 instance, as before; outside a test instance it is only printed.
 
+**Replaced in P3:** the condition `[work] enabled = false` is gone. A test
+instance may run the work pipeline with scratch repositories, because the
+work context enters a spawn guard that refuses every gh start and every git
+command to another remote (see "Package P3", "The test-instance guard").
+
 ### Decided beyond the plan and the rulings
 
 - The bridge for one-item runs of the old stages (confirmed by the
@@ -1165,3 +1170,157 @@ instance, as before; outside a test instance it is only printed.
 - Not done: the plan's acceptance on the test instance (`nucleus instance
   check` with a scratch remote shows `Work pipeline: scratch`; the migrated
   copy of the live work.db shows every old item as a run with one item).
+
+## Package P3: the lead's plan and its approval
+
+`nucleus work start --repo owner/repo --goal -` starts a run for the
+operator's goal. The lead, a read-only session with the repository
+engineer's profile, proposes a plan as data; code checks it; the operator
+approves it once, from the terminal, the dashboard or WhatsApp words (or
+code does, under the auto-start rule). The approval moves the run to
+building with its items in `waiting`. Nothing in P3 starts a builder, joins
+or publishes; P5 dispatches from building.
+
+### Which runs use the run states
+
+Migration 18 adds `runs.machine`: `issue_stages` for every existing run
+(the issue pipeline, ADR-036, unchanged) and `run_states` for runs `work
+start` creates. Until P11 moves the issue path, the two kinds live side by
+side: the tick, the operator actions (`approve_plan`, `cancel`, `retry`,
+`release`, `reply`), the interpreter's pending list, the WhatsApp
+discussion path, the needs-you source and the dashboard branch on
+`Run::on_run_states()`. The store's issue-stage writes (`advance_where`,
+`update_caused`, `record_turn`) add `machine = 'issue_stages'` to their
+`WHERE`, the bridge refuses a run on the run states, and every run-state
+write (`store/runs.rs`) adds `machine = 'run_states'`, so neither path can
+move the other's runs. `stage::RunState::terminal_sql()` includes the run
+states' `finished`.
+
+### The plan's data format
+
+The lead writes one JSON object between `===PLAN===` and `===END PLAN===`:
+
+```json
+{"result_mode": "draft_pr",
+ "criteria": {"change_size": "small", "schema_impact": false, "security_impact": false,
+              "public_api_impact": false, "confidence": 0.9},
+ "items": [{"key": "a", "title": "...", "goal": "...", "level": "hard", "depends_on": []},
+           {"key": "b", "title": "...", "goal": "...", "level": "simple", "depends_on": ["a"]}]}
+```
+
+- `result_mode`: `merge`, `branch` or `draft_pr`; `merge` only where the
+  repository has `allow_merge = true`.
+- `criteria`: the eval's risk criteria (`stage::Criteria`): change size
+  small/medium/large, schema, security and public-API impact, confidence
+  0 to 1. The auto-start rule reads them.
+- `items`, in plan order: 1 to `[work] max_items_per_run`; more than one
+  only when the repository has a build check (`build_command`, else
+  `test_command`; ruling Q4). `key`: 1 to 32 characters of a-z, 0-9 and
+  `-`, unique. `title`: one line, 1 to 120 characters. `goal`: the
+  builder's brief, 1 to 4 000 characters. `level`: `hard` or `simple`
+  (`lead` is refused, ruling Q12). `depends_on`: keys of the same plan, at
+  most 16, no repeat, not itself, no cycle.
+- Unknown keys anywhere are refused; the whole block is at most
+  `briefs::PLAN_LIMIT` (20 000) characters.
+
+A valid plan becomes the next version: `plan_versions.plan_json` holds the
+validated JSON, `plan_versions.text` and `runs.plan_draft` the text code
+renders from it (`planning::render`). The plan names no paths, so forcing
+result mode `branch` for a run that touches installation (`install_paths`)
+is decided by the package that knows the changed files (P10); P3 records
+`result_applied = result_mode`.
+
+### Where each rule is enforced
+
+| Rule | Where |
+|---|---|
+| The lead: engineer profile, read-only, read-only clone, code-owned title | `pipeline/run_states.rs` `start_lead_task` (`WorkerProfile::ReadOnly`, `engineer_agent`, title `Run #n — plan`), `step_queued` (`git::prepare_clone` without a branch) |
+| The plan is data that code checks; every limit | `planning.rs` `parse_plan`, `check` (with `store::check_plan` for keys, levels, count and cycles) |
+| An invalid plan never becomes a version; returned with the reason; bounded; then blocked | `run_states.rs` `finish_lead_turn` (no `plan_versions` row; a Nucleus note with the reason for the lead's next turn, `MAX_PLAN_RETRIES` = 2), `store::record_lead_turn` with `plan_refused` / `plan_refused_no_retry_left` |
+| No lead text as an option or command | `run_states.rs` `pending` (the interpreter's list: `wait_run_plan` with version, item count and result mode), web `boardFor` (approve plan vN, continue discussing, cancel; request a change, cancel) |
+| The interpreter gets no plan, issue or agent text | `decide::Request` unchanged; the P3 test asserts the exact request |
+| Approval bound to the shown version, no running turn | `store::approve_run_plan` (`WHERE stage = 'planning' AND plan_version = ?v AND current_task_id IS NULL`), `run_states::approve` |
+| One approval for the whole plan; items and dependencies in the same transaction | `store::approve_run_plan` → `insert_plan_items` |
+| Merge always needs the operator's explicit approval; fixed question on words | `planning::approved_by_code` (never for merge), `Pending::confirm_always` → `pipeline::decided`, `[work.texts] confirm_approve_merge_plan`; dashboard `approve_merge` second step (`mergeStep`) |
+| Auto-start (ruling Q5): one item, simple, draft_pr, no risk criterion | `planning::approved_by_code` (`stage::decide`, the issue pipeline's own rule), applied in `finish_lead_turn` with `Who::Code` |
+| After approval the lead cannot change items; a change request plans again (ruling Q10) | `store::request_change` (only while every item waits: the approved version's items are removed, the approval cleared, back to planning), `run_states::message` |
+| One short plan-ready notice with the link, no plan text | `finish_lead_turn` → existing `notice_plan_ready` through `run_messages.notice` and `flush_whatsapp` |
+| Nothing is dispatched | `run_states::step_run` does nothing in building |
+| Two processes never both start a lead turn | `store::claim_task_slot` (compare-and-set on `current_task_id IS NULL`) |
+
+### Changes to the P2 run table
+
+- `planning | plan_refused_no_retry_left | blocked | code`: a run whose
+  lead produced no valid plan would otherwise wait in planning and never
+  tell the operator, who hears of a run only through "plan ready",
+  "blocked" and "finished" (coordinator's ruling). `plan_refused` (code,
+  stays in planning) is the refusal with a retry left.
+- `blocked | retry` may return to `planning`; a retry returns to the state
+  the run was blocked in, never a later one. The retry adds a Nucleus note
+  for the lead's next turn.
+- `building | change_requested | planning | operator` (ruling Q10).
+
+The exhaustive and reachability tests in `run_state/tests.rs` list the new
+rows.
+
+### The test-instance guard
+
+A test instance may run the work pipeline when every `[[work.repos]]`
+remote is a scratch repository inside the workspace root (instance check,
+row `scratch`). `pipeline::work_tools` (used by `Ctx::open` and the
+dashboard's work context) enters `tools::TestInstanceGuard` for the
+process: `Pin::start`, the only function through which work starts git
+(`git::git_command`) and gh (`github::GhCli::run`), refuses every gh start
+(`TestInstanceRefused`) and every git `fetch`, `push`, `ls-remote`, `clone`
+or `pull` whose remote is not a scratch remote or a path inside the work
+clones folder (the mirror), and git `remote`, `submodule` and other network
+subcommands outright. Every start or refusal is logged (`spawn_log`). The
+one clone fetch that named the remote `origin` now names the mirror's path
+(same repository). On top of the guard, a test-instance tick skips the
+GitHub poll, admission, revert polls and engineer outputs, and steps only
+runs on the run states. `tools::tests::work_starts_processes_only_at_the_listed_places`
+fails when a new process command appears in `core/src/work`.
+
+### Other decisions
+
+- The goal is the operator's own text, so a run started from the terminal
+  gets no hidden-content check; the run table's `queued → held` row is not
+  used in P3.
+- A changed git or gh before the first fetch fails the run at once (the run
+  table has no blocked state before planning).
+- The lead's clone is `git::worktree_path(clones_dir, repo, n)` (the issue
+  pipeline's clone path); `runs` has no column for it. Cancel removes it.
+- A change request removes the withdrawn version's items (with their
+  dependencies and state logs); the version stays in `plan_versions`. It is
+  refused once an item has left `waiting`.
+- New texts follow `#n` without a noun ("#3: plan v2 is waiting …"), so
+  they do not say "item" for a run; the existing texts keep their wording
+  (P13).
+- The dashboard reads `machine` and `plan_result_mode` (new `WorkItem` and
+  `WorkListItem` fields; `npm run check:api` regenerated them). The web
+  stage union has the run states.
+
+### Tests
+
+- `nucleus-core` lib filtered to `work::`, `needs_you::`,
+  `checked_output::`, `agents::track_record`, `cmd::work`, `instance::`,
+  `work_run_settings`: 321 passed. New: 4 plan-format tests
+  (`planning/tests.rs`, every refusal), 8 run-state pipeline tests
+  (`pipeline/tests/run_states.rs`: work start, the lead's task and brief,
+  the plan as a version with one notice and no plan text, the terminal
+  approval bound to the version, nothing dispatched; refusals, the block
+  and the retry to planning; the auto-start rule and the plans it refuses;
+  WhatsApp words with the exact interpreter request and the merge question;
+  dashboard words; a change request after the approval; the task slot;
+  cancel and the needs-you entry), 2 guard tests (`tools.rs`), the updated
+  run-table and instance tests.
+- `core/tests/work_test_instance_it.rs` (separate process): a test
+  instance with a scratch repository and the pipeline on plans a started
+  run; the spawn log shows no gh start and git only against the scratch
+  remote and the clones folder; a direct gh call is refused.
+- `nucleus-dashboard` lib: 178 passed (new: the approve route on a run).
+- Web (`npm ci --ignore-scripts`, then vitest): 272 passed (new: the
+  planning and building boards, the merge step). `npm run check:api`:
+  WorkItem and WorkListItem regenerated.
+- WhatsApp bot `src/work.test.ts`: 18 passed (bot unchanged).
+- Not done: the plan's acceptance on the test instance.

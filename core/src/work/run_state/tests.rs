@@ -15,7 +15,9 @@ fn all_run_events() -> Vec<RunEvent> {
         E::LeadReplied,
         E::OperatorWrote,
         E::PlanRefused,
+        E::PlanRefusedNoRetryLeft,
         E::PlanApproved,
+        E::ChangeRequested,
         E::AllItemsJoined,
         E::ItemFailed,
         E::LeadBlocked,
@@ -45,7 +47,7 @@ fn all_run_events() -> Vec<RunEvent> {
     }
     // Every kind is covered (a new event must be added here).
     let kinds: HashSet<RunEventKind> = v.iter().map(|e| e.kind()).collect();
-    assert_eq!(kinds.len(), 31, "a run event kind is missing from the test list");
+    assert_eq!(kinds.len(), 33, "a run event kind is missing from the test list");
     v
 }
 
@@ -75,6 +77,8 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     add(&[Planning], E::LeadReplied, &[Who::Lead], Planning);
     add(&[Planning], E::OperatorWrote, op, Planning);
     add(&[Planning], E::PlanRefused, code, Planning);
+    add(&[Planning], E::PlanRefusedNoRetryLeft, code, Blocked);
+    add(&[Building], E::ChangeRequested, op, Planning);
     add(&[Planning], E::PlanApproved, &[Who::Operator, Who::Code], Building);
     add(&[Building], E::AllItemsJoined, code, Testing);
     add(&[Building], E::ItemFailed, code, Blocked);
@@ -103,7 +107,7 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     for s in stepping {
         add(&[Failed], E::Retry { stopped_in: s }, op, s);
     }
-    for s in [Building, Testing, Reviewing, Publishing] {
+    for s in [Planning, Building, Testing, Reviewing, Publishing] {
         add(&[Blocked], E::Retry { stopped_in: s }, op, s);
     }
     add(&stepping, E::StepFailed, code, Failed);
@@ -158,7 +162,8 @@ fn refusals_say_why() {
         run_transition(Held, &RunEvent::Released { held_in: Testing }, Who::Operator),
         Err(Refusal::BadState { state: "held", event: "released", named: "testing" })
     );
-    assert!(matches!(run_transition(Blocked, &RunEvent::Retry { stopped_in: Planning }, Who::Operator), Err(Refusal::BadState { .. })));
+    assert!(matches!(run_transition(Blocked, &RunEvent::Retry { stopped_in: Queued }, Who::Operator), Err(Refusal::BadState { .. })));
+    assert_eq!(run_transition(Blocked, &RunEvent::Retry { stopped_in: Planning }, Who::Operator), Ok(Planning));
     for t in RunState::ALL.into_iter().filter(|s| s.is_terminal() && *s != NotMerged) {
         for ev in all_run_events() {
             for who in Who::ALL {

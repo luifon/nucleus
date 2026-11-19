@@ -441,6 +441,30 @@ describe("decision board", () => {
     expect(b.kind === "board" && b.options[2].label).toBe("Cancel item");
   });
 
+  test("a run in planning (ADR-049): approve the shown version, continue discussing, cancel; merge asks once more", () => {
+    const run = (over: Partial<WorkItem>) => item({ machine: "run_states", stage: "planning", plan_version: 3, plan_draft: "Result mode: branch", ...over });
+    const b = boardFor(run({ plan_result_mode: "branch" }));
+    expect(keys(b)).toEqual(["approve", "discuss", "cancel"]);
+    expect(b.kind === "board" && b.options[0].label).toBe("Approve plan v3");
+    expect(b.kind === "board" && b.title).toBe("Plan v3 waits for your decision (result mode branch).");
+    const m = boardFor(run({ plan_result_mode: "merge" }));
+    expect(keys(m)).toEqual(["approve_merge", "discuss", "cancel"]);
+    expect(m.kind === "board" && m.options[0].label).toBe("Approve plan v3 (merge)");
+    expect(boardFor(run({ current_task_id: "t" }))).toMatchObject({ kind: "board" });
+    expect(keys(boardFor(run({ current_task_id: "t" })))).toEqual(["write"]);
+    expect(boardFor(run({ plan_version: 0, plan_draft: null }))).toEqual({ kind: "composer" });
+  });
+
+  test("a run in building: request a change, cancel; finished is closed", () => {
+    const b = boardFor(item({ machine: "run_states", stage: "building", plan_version: 3, approved_version: 3 }));
+    expect(keys(b)).toEqual(["write", "cancel"]);
+    expect(b.kind === "board" && b.options[0].label).toBe("Request a change");
+    expect(b.kind === "board" && b.title).toBe("Plan v3 is approved; its items wait for the build step.");
+    expect(boardFor(item({ machine: "run_states", stage: "finished" }))).toEqual({ kind: "closed" });
+    expect(stageLabel("planning")).toBe("Planning");
+    expect(stageLabel("building")).toBe("Building");
+  });
+
   test("refinement with no plan while the agent waits: the composer, no board", () => {
     expect(boardFor(item())).toEqual({ kind: "composer" });
   });

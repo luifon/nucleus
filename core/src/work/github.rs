@@ -46,7 +46,8 @@ impl GhRunner for NoGh {
 #[async_trait::async_trait]
 impl GhRunner for GhCli {
     async fn run(&self, args: &[String], cwd: Option<&Path>) -> Result<GhOut> {
-        let mut cmd = self.pin.command()?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmd = self.pin.start(super::tools::Tool::Gh, &refs)?;
         cmd.args(args).stdin(std::process::Stdio::null()).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
         if let Some(d) = cwd {
             cmd.current_dir(d);

@@ -14,6 +14,7 @@ import {
 import {
   boardFor,
   cancelStep,
+  mergeStep,
   findingKindLabel,
   findingPlace,
   moveHighlight,
@@ -48,7 +49,7 @@ const API_ACTIONS: BoardActions = {
   answer: answerQuestion,
 };
 
-type Step = "options" | "cancel";
+type Step = "options" | "cancel" | "merge";
 
 export default function DecisionBoard({
   item,
@@ -88,6 +89,8 @@ export default function DecisionBoard({
     ? { kind: "confirm", key: `q${question.id}`, ...questionStep(item.id, question) }
     : step === "cancel"
       ? { kind: "confirm", key: "cancel", ...cancelStep(item.id) }
+      : step === "merge"
+        ? { kind: "confirm", key: "merge", ...mergeStep(item.id, item.plan_version) }
       : board.kind === "board"
         ? { kind: "decision", key: `b${board.title}`, title: board.title, options: board.options }
         : { kind: "decision", key: "none", title: "", options: [] as BoardOption[] };
@@ -119,6 +122,9 @@ export default function DecisionBoard({
     switch (o.key) {
       case "approve":
         return void run(() => actions.approve(item.id, item.plan_version));
+      case "approve_merge":
+        setError(null);
+        return setStep("merge");
       case "release":
         return void run(() => actions.release(item.id, item.hold_hash ?? ""));
       case "retry":
@@ -136,6 +142,7 @@ export default function DecisionBoard({
       case "yes":
       case "no":
         if (question) return void run(async () => (await actions.answer(item.id, question.id, o.key === "yes")).item);
+        if (o.key === "yes" && step === "merge") return void run(() => actions.approve(item.id, item.plan_version));
         if (o.key === "yes") return void run(() => actions.cancel(item.id));
         setError(null);
         return setStep("options");
@@ -149,7 +156,7 @@ export default function DecisionBoard({
       if (o) select(o);
       return;
     }
-    if (e.key === "Escape" && step === "cancel" && !question) {
+    if (e.key === "Escape" && (step === "cancel" || step === "merge") && !question) {
       e.preventDefault();
       setStep("options");
       return;

@@ -23,7 +23,7 @@ export const STAGE_TRACK: readonly WorkStage[] = ["queued", "eval", "refinement"
 
 /** Finished: nothing changes any more. `stale` is finished (only a new
  *  label starts new work). */
-export const TERMINAL_STAGES: readonly WorkStage[] = ["merged", "not_merged", "closed", "cancelled", "stale"];
+export const TERMINAL_STAGES: readonly WorkStage[] = ["merged", "not_merged", "closed", "cancelled", "stale", "finished"];
 
 /** A stage as the operator reads it. */
 export function stageLabel(stage: string): string {
@@ -56,6 +56,18 @@ export function stageLabel(stage: string): string {
       return "Stale";
     case "closed":
       return "Closed";
+    case "planning":
+      return "Planning";
+    case "building":
+      return "Building";
+    case "testing":
+      return "Testing";
+    case "reviewing":
+      return "Reviewing";
+    case "publishing":
+      return "Publishing";
+    case "finished":
+      return "Finished";
     default:
       return stage;
   }
@@ -72,7 +84,7 @@ export function isWorking(item: Pick<WorkItem, "stage" | "current_task_id">): bo
   if (item.stage === "queued" || item.stage === "eval" || item.stage === "implementation" || item.stage === "pr") {
     return true;
   }
-  return item.stage === "refinement" && item.current_task_id !== null;
+  return (item.stage === "refinement" || item.stage === "planning") && item.current_task_id !== null;
 }
 
 /** Amber while work runs, red for a failure, green when closed with a PR,
@@ -528,7 +540,8 @@ export function workingStatus(item: Pick<WorkItem, "stage" | "plan_version">): s
 
 /** The board for an item, from its stage and data. */
 export function boardFor(
-  item: Pick<WorkItem, "id" | "stage" | "plan_version" | "plan_draft" | "current_task_id" | "hold_hash" | "failed_stage" | "pr_url">,
+  item: Pick<WorkItem, "id" | "stage" | "plan_version" | "plan_draft" | "current_task_id" | "hold_hash" | "failed_stage" | "pr_url"> &
+    Partial<Pick<WorkItem, "plan_result_mode" | "approved_version">>,
 ): Board {
   switch (item.stage) {
     case "closed":
@@ -536,7 +549,35 @@ export function boardFor(
     case "stale":
     case "merged":
     case "not_merged":
+    case "finished":
       return { kind: "closed" };
+    // A run on the run states (ADR-049): the lead's plan, approved once.
+    case "planning":
+      if (item.current_task_id) return { kind: "board", title: workingStatus(item), options: [WRITE] };
+      if (item.plan_version > 0 && item.plan_draft !== null) {
+        const merge = item.plan_result_mode === "merge";
+        return {
+          kind: "board",
+          title: `Plan v${item.plan_version} waits for your decision${item.plan_result_mode ? ` (result mode ${item.plan_result_mode})` : ""}.`,
+          options: [
+            merge
+              ? { key: "approve_merge", label: `Approve plan v${item.plan_version} (merge)`, hint: "asks once more: Nucleus merges into the main branch", tone: "accent" }
+              : { key: "approve", label: `Approve plan v${item.plan_version}`, hint: "the items wait for the build step", tone: "accent" },
+            DISCUSS,
+            CANCEL,
+          ],
+        };
+      }
+      return { kind: "composer" };
+    case "building":
+      return {
+        kind: "board",
+        title: `Plan v${item.approved_version ?? item.plan_version} is approved; its items wait for the build step.`,
+        options: [
+          { key: "write", label: "Request a change", hint: "the plan goes back to the lead; a new version needs your approval" },
+          CANCEL,
+        ],
+      };
     case "in_review": {
       const n = prNumber(item.pr_url);
       const open: BoardOption[] = item.pr_url
@@ -584,6 +625,18 @@ export function boardFor(
  *  board again (instead of the composer) when it does. */
 export function boardKey(item: Pick<WorkItem, "stage" | "plan_version" | "current_task_id" | "hold_hash">): string {
   return [item.stage, item.plan_version, item.current_task_id ?? "", item.hold_hash ?? ""].join("|");
+}
+
+/** The second step of "Approve plan vN (merge)": a fixed question, never
+ *  model text (ADR-049 P3). */
+export function mergeStep(id: number, version: number): { title: string; options: BoardOption[] } {
+  return {
+    title: `Approve plan v${version} of #${id} with result mode merge? Nucleus will merge the joined branch into the main branch once the tests, the review and the secrets check pass.`,
+    options: [
+      { key: "yes", label: "Yes, approve with merge", tone: "accent" },
+      { key: "no", label: "No, keep it" },
+    ],
+  };
 }
 
 /** The second step of "Cancel item". */

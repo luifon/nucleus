@@ -384,6 +384,17 @@ describe("decision board", () => {
     expect(buttons(html).some((t) => t.includes("No, keep it"))).toBe(true);
   });
 
+  test("Approve plan vN (merge) asks a fixed second step on the board", () => {
+    const run = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 2, plan_draft: "LEAD-PLAN-TEXT", plan_result_mode: "merge" });
+    const first = render(<DecisionBoard item={run} question={null} onWrite={noop} onChange={noop} />);
+    expect(options(first)).toEqual(["approve_merge", "discuss", "cancel"]);
+    const html = render(<DecisionBoard item={run} question={null} onWrite={noop} onChange={noop} initialStep="merge" />);
+    expect(html).toContain('data-board="confirm"');
+    expect(html).toContain("Approve plan v2 of #4 with result mode merge?");
+    expect(html).not.toContain("LEAD-PLAN-TEXT");
+    expect(options(html)).toEqual(["yes", "no"]);
+  });
+
   test("a question Nucleus asked after typed text is a Yes / No step, also over the composer", () => {
     const q = fixtureQuestion({ decision: "approve_plan", plan_version: 2, question: "Approve plan v2 of item #4? Answer yes or no." });
     const html = thread(withPlan, { question: q, initialMode: "composer" });

@@ -9,6 +9,8 @@ export function fixtureItem(over: Partial<WorkItem> = {}): WorkItem {
     repo: "acme/widget",
     title: "Fix typo",
     stage: "refinement",
+    machine: "issue_stages",
+    plan_result_mode: null,
     failed_stage: null,
     error: null,
     classification: "complex",

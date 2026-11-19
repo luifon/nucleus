@@ -49,6 +49,15 @@ enum Cmd {
         #[arg(long)]
         poll: bool,
     },
+    /// Start a run for a goal on a configured repository (ADR-049 §3): the
+    /// lead proposes a plan, which you approve once. `--goal -` reads stdin.
+    Start {
+        /// `owner/name` of a `[[work.repos]]` repository.
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        goal: String,
+    },
     /// Items, newest first (open ones unless --all).
     List {
         #[arg(long)]
@@ -476,6 +485,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             // copy (JSON or text) is fenced, because a session reads it.
             emit(render_show(&ctx.db, n, json, &ctx.cfg.label, hidden).await?);
             Ok(())
+        }
+        Cmd::Start { repo, goal } => {
+            let goal = if goal == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                goal
+            };
+            pipeline::start_run(&ctx, &repo, &goal).await.map(|r| println!("run #{} started on {}; the lead prepares a plan", r.id, r.repo))
         }
         Cmd::Reply { item, text } => {
             let text = if text == "-" {

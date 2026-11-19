@@ -14,6 +14,8 @@ use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
 
 mod items;
+mod runs;
+pub use runs::*;
 pub use items::{
     add_review, advance_item, check_plan, cleanup_candidates, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
@@ -439,6 +441,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 15, name: "confirmation epoch", step: crate::migrate::Step::Sql(SCHEMA_V15) },
     crate::migrate::Migration { version: 16, name: "items become runs", step: crate::migrate::Step::Sql(SCHEMA_V16) },
     crate::migrate::Migration { version: 17, name: "run data model", step: crate::migrate::Step::Rust(items::schema_v17) },
+    crate::migrate::Migration { version: 18, name: "run state machine", step: crate::migrate::Step::Sql(SCHEMA_V18) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -594,8 +597,14 @@ CREATE UNIQUE INDEX idx_runs_open_event ON runs(event_id) WHERE stage NOT IN ('c
 CREATE UNIQUE INDEX idx_runs_gate ON runs(event_id, gate_event_id) WHERE gate_event_id IS NOT NULL;
 CREATE INDEX idx_run_messages_run ON run_messages(run_id, id)";
 
+/// Which state machine drives a run (ADR-049 P3): `issue_stages` for every
+/// run that exists (the issue pipeline), `run_states` for the runs
+/// `nucleus work start` creates. Package P11 moves every run to the run
+/// states and removes the column.
+const SCHEMA_V18: &str = "ALTER TABLE runs ADD COLUMN machine TEXT NOT NULL DEFAULT 'issue_stages'";
+
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -957,9 +966,38 @@ pub struct Run {
     /// Refinement replies refused in a row for their plan's length.
     #[serde(skip)]
     pub plan_refusals: i64,
+    /// Which state machine drives the run: [`MACHINE_ISSUE_STAGES`] (the
+    /// issue pipeline's stages, ADR-036) or [`MACHINE_RUN_STATES`] (the run
+    /// states of ADR-049 §3, for runs `nucleus work start` creates).
+    pub machine: String,
+    /// The result mode of the latest plan version of a run on the run
+    /// states (`merge`, `branch`, `draft_pr`), from its validated plan;
+    /// `None` without one. The dashboard's decision board reads it.
+    pub plan_result_mode: Option<String>,
 }
 
+/// `runs.machine` of a run the issue pipeline's stages drive.
+pub const MACHINE_ISSUE_STAGES: &str = "issue_stages";
+/// `runs.machine` of a run the ADR-049 run states drive.
+pub const MACHINE_RUN_STATES: &str = "run_states";
+
 impl Run {
+    /// Whether the ADR-049 run states drive this run (its `stage` holds a
+    /// [`super::run_state::RunState`]).
+    pub fn on_run_states(&self) -> bool {
+        self.machine == MACHINE_RUN_STATES
+    }
+
+    /// The run state of a run on the run states; `None` for an issue
+    /// pipeline run or an unknown state.
+    pub fn run_state(&self) -> Option<super::run_state::RunState> {
+        if self.on_run_states() {
+            super::run_state::RunState::parse(&self.stage)
+        } else {
+            None
+        }
+    }
+
     pub fn stage(&self) -> RunState {
         RunState::parse(&self.stage).unwrap_or(RunState::Failed)
     }
@@ -1084,7 +1122,9 @@ const RUN_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, error
     surface, current_task_id, last_task_id, step_errors, \
     created_at, updated_at, closed_at, rev_title, rev_body, revision_hash, gate_event_id, label_event_id, \
     gate_actor, gate_at, stale_reason, base_sha, pushed_sha, hold_stage, hold_json, hold_hash, held_at, \
-    released_hash, released_at, released_via, plan_refused_chars, plan_refusals";
+    released_hash, released_at, released_via, plan_refused_chars, plan_refusals, machine, \
+    (SELECT json_extract(p.plan_json, '$.result_mode') FROM plan_versions p WHERE p.run_id = runs.id AND p.version = runs.plan_version) \
+    AS plan_result_mode";
 
 /// What a new run is bound to: the event's revision and the gate event.
 #[derive(Debug, Clone)]
@@ -1476,7 +1516,7 @@ async fn advance_where(
     let extra = set_clause(&set, 5)?;
     let guard_param = 5 + set.len();
     let sql = format!(
-        "UPDATE runs SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4{}",
+        "UPDATE runs SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4 AND machine = 'issue_stages'{}",
         if extra.is_empty() { "" } else { ", " },
         match guard {
             Some(Guard::Hold(_)) => format!(" AND hold_hash = ?{guard_param}"),
@@ -1576,7 +1616,10 @@ pub async fn update_caused(pool: &SqlitePool, id: i64, stage: RunState, set: Vec
     }
     let (set, item_set) = items::split_item_set(set);
     let extra = set_clause(&set, 4)?;
-    let sql = format!("UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = ?3", if extra.is_empty() { "" } else { ", " });
+    let sql = format!(
+        "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = ?3 AND machine = 'issue_stages'",
+        if extra.is_empty() { "" } else { ", " }
+    );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let q = sqlx::query(&sql).bind(id).bind(crate::timestamp::now()).bind(stage.as_str());
     let done = bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() == 1;
@@ -1696,7 +1739,7 @@ pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRe
     let (set, item_set) = items::split_item_set(turn.set);
     let extra = set_clause(&set, 4)?;
     let sql = format!(
-        "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = 'refinement' AND current_task_id = ?3",
+        "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = 'refinement' AND current_task_id = ?3 AND machine = 'issue_stages'",
         if extra.is_empty() { "" } else { ", " }
     );
     let now = crate::timestamp::now();
@@ -1756,7 +1799,8 @@ pub const OPERATOR_STAGES: [RunState; 4] = [RunState::Refinement, RunState::Held
 
 /// Every run in one of [`OPERATOR_STAGES`], oldest first, without a cap.
 pub async fn runs_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Run>> {
-    let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(",");
+    // `planning`: the run states' counterpart of refinement.
+    let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).chain(["'planning'".to_string()]).collect::<Vec<_>>().join(",");
     Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE stage IN ({stages}) ORDER BY id"))
         .fetch_all(pool)
         .await?)

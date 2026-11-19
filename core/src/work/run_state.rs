@@ -176,11 +176,18 @@ pub enum RunEvent {
     LeadReplied,
     /// The operator wrote in the run's thread.
     OperatorWrote,
-    /// The plan was refused (length, JSON) `MAX_PLAN_RETRIES` times.
+    /// A plan was refused (length, JSON, validation) and the lead is asked
+    /// again (at most `MAX_PLAN_RETRIES` times in a row).
     PlanRefused,
+    /// A plan was refused and no retry is left: the operator must act.
+    PlanRefusedNoRetryLeft,
     /// A plan version was approved (bound to the version, no running
     /// turn); the items are inserted in the same transaction.
     PlanApproved,
+    /// The operator asked for a change to the approved plan before any
+    /// item started (ruling Q10): the run plans again, and a new version
+    /// needs a new approval.
+    ChangeRequested,
     /// Every item is joined.
     AllItemsJoined,
     /// An item failed.
@@ -241,7 +248,9 @@ pub enum RunEventKind {
     LeadReplied,
     OperatorWrote,
     PlanRefused,
+    PlanRefusedNoRetryLeft,
     PlanApproved,
+    ChangeRequested,
     AllItemsJoined,
     ItemFailed,
     LeadBlocked,
@@ -279,7 +288,9 @@ impl RunEvent {
             E::LeadReplied => K::LeadReplied,
             E::OperatorWrote => K::OperatorWrote,
             E::PlanRefused => K::PlanRefused,
+            E::PlanRefusedNoRetryLeft => K::PlanRefusedNoRetryLeft,
             E::PlanApproved => K::PlanApproved,
+            E::ChangeRequested => K::ChangeRequested,
             E::AllItemsJoined => K::AllItemsJoined,
             E::ItemFailed => K::ItemFailed,
             E::LeadBlocked => K::LeadBlocked,
@@ -327,7 +338,9 @@ impl RunEventKind {
             K::LeadReplied => "lead_replied",
             K::OperatorWrote => "operator_wrote",
             K::PlanRefused => "plan_refused",
+            K::PlanRefusedNoRetryLeft => "plan_refused_no_retry_left",
             K::PlanApproved => "plan_approved",
+            K::ChangeRequested => "change_requested",
             K::AllItemsJoined => "all_items_joined",
             K::ItemFailed => "item_failed",
             K::LeadBlocked => "lead_blocked",
@@ -393,9 +406,13 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
     Row { from: &[S::Planning], event: RunEventKind::OperatorWrote, next: Next::To(S::Planning), who: OPERATOR,
           note: "the operator writes; the next lead turn reads it" },
     Row { from: &[S::Planning], event: RunEventKind::PlanRefused, next: Next::To(S::Planning), who: CODE,
-          note: "plan refused (length, JSON) MAX_PLAN_RETRIES times; waits for the operator" },
+          note: "plan refused (length, JSON, validation) with a retry left: the lead is asked again with the reason" },
+    Row { from: &[S::Planning], event: RunEventKind::PlanRefusedNoRetryLeft, next: Next::To(S::Blocked), who: CODE,
+          note: "plan refused and no retry left: blocked, so the operator is told (changed in P3)" },
     Row { from: &[S::Planning], event: RunEventKind::PlanApproved, next: Next::To(S::Building), who: OPERATOR_OR_CODE,
           note: "approve vN (bound to the version, no running turn); items inserted in the same transaction; code only under the auto-start rule" },
+    Row { from: &[S::Building], event: RunEventKind::ChangeRequested, next: Next::To(S::Planning), who: OPERATOR,
+          note: "a change to the approved plan while no item started: plan again, new approval (ruling Q10; added in P3)" },
     Row { from: &[S::Building], event: RunEventKind::AllItemsJoined, next: Next::To(S::Testing), who: CODE,
           note: "every item joined" },
     Row { from: &[S::Building], event: RunEventKind::ItemFailed, next: Next::To(S::Blocked), who: CODE,
@@ -440,8 +457,8 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
           note: "the issue text or a used comment changed" },
     Row { from: &[S::Failed], event: RunEventKind::Retry, next: Next::Named(STEPPING), who: OPERATOR,
           note: "back to the state it stopped in" },
-    Row { from: &[S::Blocked], event: RunEventKind::Retry, next: Next::Named(&[S::Building, S::Testing, S::Reviewing, S::Publishing]), who: OPERATOR,
-          note: "back to the state it stopped in; its failed items go back to ready" },
+    Row { from: &[S::Blocked], event: RunEventKind::Retry, next: Next::Named(&[S::Planning, S::Building, S::Testing, S::Reviewing, S::Publishing]), who: OPERATOR,
+          note: "back to the state it stopped in (planning since P3); its failed items go back to ready" },
     Row { from: STEPPING, event: RunEventKind::StepFailed, next: Next::To(S::Failed), who: CODE,
           note: "a step failed three times" },
 ];

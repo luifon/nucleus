@@ -153,7 +153,7 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// right before), [`HARDENING`], no system or global configuration, no
 /// inherited `GIT_*` variable, then `env`.
 fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
-    let mut cmd = super::tools::git_pin()?.command()?;
+    let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
         if k.starts_with("GIT_") {
@@ -458,7 +458,9 @@ pub async fn prepare_clone(mirror: &Path, wt: &Path, base_ref: &str, item: i64, 
     if let Some(b) = branch {
         let saved = mirror_git(mirror, &[], &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", item_ref(item))], &[]).await?;
         if saved.ok {
-            git_ok(wt, &["fetch", "--quiet", "--no-tags", "origin", &format!("+{}:refs/heads/{b}", item_ref(item))]).await?;
+            // The mirror by its path (the clone's origin), so the test-instance
+            // guard sees which repository the fetch reads.
+            git_ok(wt, &["fetch", "--quiet", "--no-tags", &mirror.to_string_lossy(), &format!("+{}:refs/heads/{b}", item_ref(item))]).await?;
             git_ok(wt, &["switch", "--quiet", b]).await?;
             restored = true;
         } else {

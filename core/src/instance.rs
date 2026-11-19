@@ -764,16 +764,18 @@ pub fn report(i: &Inputs) -> Report {
 /// A backup repository a test instance may use: an absolute local path (no
 /// `sftp:` or other remote form, no `..`) strictly inside the workspace
 /// root.
-/// The work pipeline. A test instance may list work repositories only with
-/// the pipeline off (`[work] enabled = false`: no tick, no GitHub poll) and
-/// every repository's remote a scratch repository inside the workspace root
-/// ([`scratch_repository`]): then it holds a repository's build and test
-/// commands for the run packages without any request to GitHub. Anything
-/// else with work configured is ON, as before.
+/// The work pipeline. A test instance may list work repositories, with the
+/// pipeline on or off, only when every repository's remote is a scratch
+/// repository inside the workspace root ([`scratch_repository`]). No request
+/// reaches GitHub then: the work context enters the test-instance spawn
+/// guard (`work::tools::TestInstanceGuard`), which refuses every start of
+/// gh and every git command that talks to another remote, and the tick
+/// reads no GitHub source (ADR-049 P3; this replaced P2's rule, which also
+/// required `[work] enabled = false`). Anything else with work configured
+/// is ON, as before.
 fn work_action(i: &Inputs) -> Action {
     let configured = i.work_enabled || i.work_repos > 0;
     let scratch = i.test
-        && !i.work_enabled
         && i.work_repos > 0
         && i.work_remotes.len() == i.work_repos
         && i.work_remotes.iter().all(|r| scratch_repository(&i.workspace_root, r));
@@ -784,10 +786,10 @@ fn work_action(i: &Inputs) -> Action {
     };
     let mut detail = format!("[work] enabled = {}, {} [[work.repos]]", i.work_enabled, i.work_repos);
     if scratch {
-        detail.push_str("; every remote is a local folder inside the workspace root and nothing polls GitHub");
+        detail.push_str("; every remote is a local folder inside the workspace root; gh is never started and git talks only to those remotes");
     } else if i.test && configured {
         detail.push_str(
-            "; a test instance allows work repositories only with [work] enabled = false and every remote a local folder inside the workspace root",
+            "; a test instance allows work only when every [[work.repos]] remote is a local folder inside the workspace root",
         );
     }
     Action { name: "Work pipeline (GitHub)", state, detail }
@@ -1203,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn instance_work_repositories_with_scratch_remotes_and_the_pipeline_off_are_allowed() {
+    fn instance_work_repositories_with_scratch_remotes_are_allowed() {
         let d = root();
         let other = root();
         std::fs::create_dir_all(d.path().join("scratch")).unwrap();
@@ -1215,11 +1217,14 @@ mod tests {
         i.work_remotes = vec![scratch("scratch/remote-a.git"), scratch("scratch/remote-b.git")];
         assert_eq!(state(&i), State::Scratch);
         assert!(report(&i).passes(), "{}", report(&i).render());
-        // The pipeline on: it would poll GitHub.
+        // The pipeline on: allowed too (the spawn guard keeps gh off).
         i.work_enabled = true;
-        assert_eq!(state(&i), State::On);
-        assert!(!report(&i).passes());
-        i.work_enabled = false;
+        assert_eq!(state(&i), State::Scratch);
+        assert!(report(&i).passes());
+        // On with no repository at all: nothing to check, ON as before.
+        let mut none = passing(d.path());
+        none.work_enabled = true;
+        assert_eq!(state(&none), State::On);
         // One remote that is not a scratch repository is enough to refuse.
         for r in [
             "https://github.com/acme/widget.git".to_string(),

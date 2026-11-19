@@ -94,11 +94,19 @@ impl RunState {
         matches!(self, RunState::Closed | RunState::Cancelled | RunState::Stale | RunState::Merged | RunState::NotMerged)
     }
 
-    /// The terminal stages as an SQL list: `('merged','not_merged',...)`.
+    /// The terminal stages as an SQL list: `('merged','not_merged',...)`,
+    /// together with the terminal states of the run states
+    /// ([`super::run_state::RunState`], ADR-049): a query over every run
+    /// leaves out the finished ones of both machines.
     pub fn terminal_sql() -> String {
-        let names: Vec<String> =
-            RunState::ALL.into_iter().filter(|s| s.is_terminal()).map(|s| format!("'{}'", s.as_str())).collect();
-        format!("({})", names.join(","))
+        let mut names: Vec<&str> = RunState::ALL.into_iter().filter(|s| s.is_terminal()).map(|s| s.as_str()).collect();
+        for s in super::run_state::RunState::ALL.into_iter().filter(|s| s.is_terminal()) {
+            if !names.contains(&s.as_str()) {
+                names.push(s.as_str());
+            }
+        }
+        let quoted: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+        format!("({})", quoted.join(","))
     }
 }
 
@@ -484,7 +492,8 @@ mod tests {
             }
         }
         assert!(!InReview.is_terminal());
-        assert_eq!(RunState::terminal_sql(), "('merged','not_merged','closed','cancelled','stale')");
+        // The run states' `finished` too (ADR-049 P3).
+        assert_eq!(RunState::terminal_sql(), "('merged','not_merged','closed','cancelled','stale','finished')");
     }
 
     fn eval_text(class: &str, conf: f64, size: &str, schema: bool) -> String {

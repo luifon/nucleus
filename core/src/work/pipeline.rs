@@ -21,6 +21,7 @@ use super::git;
 use super::github::{self, GhRunner, GithubIssues};
 use super::hidden;
 use super::publish::{self, SecretGuard, Verdict};
+use super::run_state;
 use super::stage::{self, RunState, RunEvent};
 use super::store::{self, Run, NewMessage, Val};
 use super::{clip, fill, fill_once, one_line};
@@ -80,6 +81,38 @@ pub struct Ctx {
     pub approvals: crate::config::ApprovalsConfig,
     /// `[agents]` (ADR-042): the limits of the engineers' repository output.
     pub agents: crate::config::AgentsConfig,
+    /// `[instance] test`: this process entered the test-instance spawn guard
+    /// ([`super::tools::TestInstanceGuard`]); the tick reads no GitHub source
+    /// and only runs `nucleus work start` created are stepped.
+    pub test_instance: bool,
+}
+
+/// The pinned tools and the gh client of a work context. In a test instance
+/// the process first enters the spawn guard: every repository's remote must
+/// be a scratch repository inside the workspace root, gh is never started,
+/// and git talks only to those remotes and the work clones folder.
+pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(super::tools::ToolPins, Arc<dyn GhRunner>)> {
+    if test_instance {
+        let mut remotes = Vec::new();
+        for r in &work.repos {
+            let url = work.github.remote_url.replace("{repo}", &r.repo);
+            if !crate::instance::scratch_repository(ws, &url) {
+                bail!("work cannot start in a test instance: the remote of {} is not a scratch repository inside the workspace root", r.repo);
+            }
+            remotes.push(crate::instance::resolve(Path::new(&url)).context("resolving a scratch remote")?);
+        }
+        let clones = work.clones_dir_path();
+        std::fs::create_dir_all(&clones).with_context(|| format!("creating {}", clones.display()))?;
+        let clones_dir = crate::instance::resolve(&clones).context("resolving the work clones folder")?;
+        super::tools::enter_test_instance(super::tools::TestInstanceGuard { remotes, clones_dir })?;
+    }
+    let need_gh = !test_instance && work.enabled && !work.repos.is_empty();
+    let tools = super::tools::ToolPins::pin(&work.github.gh_bin, need_gh)?;
+    let gh: Arc<dyn GhRunner> = match &tools.gh {
+        Some(pin) => Arc::new(github::GhCli { pin: pin.clone() }),
+        None => Arc::new(github::NoGh),
+    };
+    Ok((tools, gh))
 }
 
 impl Ctx {
@@ -93,12 +126,7 @@ impl Ctx {
     /// The production context: the configured `gh`, detached workers.
     pub async fn open(ws: &Path, settings: &Settings) -> Result<Ctx> {
         // Pinned first, before this process reads anything a worker wrote.
-        let need_gh = settings.work.enabled && !settings.work.repos.is_empty();
-        let tools = super::tools::ToolPins::pin(&settings.work.github.gh_bin, need_gh)?;
-        let gh: Arc<dyn GhRunner> = match &tools.gh {
-            Some(pin) => Arc::new(github::GhCli { pin: pin.clone() }),
-            None => Arc::new(github::NoGh),
-        };
+        let (tools, gh) = work_tools(ws, &settings.work, settings.instance.test)?;
         Ok(Ctx {
             ws: ws.to_path_buf(),
             cfg: settings.work.clone(),
@@ -115,6 +143,7 @@ impl Ctx {
             public_url: settings.public_urls.nucleus.clone(),
             approvals: settings.approvals.clone(),
             agents: settings.agents.clone(),
+            test_instance: settings.instance.test,
         })
     }
 }
@@ -217,7 +246,12 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     if !ctx.cfg.enabled {
         return Ok(r);
     }
-    if let Some(_l) = try_lock(&ctx.ws, "poll")? {
+    // A test instance has no GitHub source: its repositories are scratch
+    // repositories, and only runs `nucleus work start` created exist there.
+    // The spawn guard refuses every gh start anyway; this skips the steps
+    // that would try one.
+    let poll_lock = if ctx.test_instance { None } else { try_lock(&ctx.ws, "poll")? };
+    if let Some(_l) = poll_lock {
         poll_sources(ctx, force_poll, &mut r).await;
         if let Err(e) = admit_events(ctx, &mut r).await {
             r.errors.push(format!("admitting events: {e:#}"));
@@ -252,8 +286,21 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         // A step that changes the stage is followed at once by the next
         // stage's step (eval done → implementation task started), a few
         // times at most.
+        // A test instance steps only runs `nucleus work start` created; an
+        // issue run there (from a copied database) needs GitHub.
+        if ctx.test_instance && !store::run(&ctx.db, id).await?.on_run_states() {
+            continue;
+        }
         for _ in 0..4 {
             let run = store::run(&ctx.db, id).await?;
+            if run.on_run_states() {
+                run_states::step_run(ctx, &run, &mut r).await;
+                let after = store::run(&ctx.db, id).await?;
+                if after.stage == run.stage || after.run_state().is_none_or(|s| s.is_terminal() || s == run_state::RunState::Failed) {
+                    break;
+                }
+                continue;
+            }
             step_run(ctx, &run, &mut r).await;
             let after = store::run(&ctx.db, id).await?;
             if after.stage == run.stage || after.stage().is_terminal() || after.stage() == RunState::Failed {
@@ -261,6 +308,17 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             }
         }
         let run = store::run(&ctx.db, id).await?;
+        if run.on_run_states() {
+            if let Err(e) = flush_whatsapp(ctx, &run).await {
+                r.errors.push(format!("#{id} WhatsApp delivery: {e:#}"));
+            }
+            if run.run_state().is_some_and(|s| s.is_terminal()) {
+                if let Err(e) = run_states::cleanup(ctx, &run).await {
+                    r.errors.push(format!("#{id} cleanup: {e:#}"));
+                }
+            }
+            continue;
+        }
         if let Err(e) = record_work_log(ctx, &run).await {
             r.errors.push(format!("#{id} work log: {e:#}"));
         }
@@ -413,6 +471,52 @@ pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<(Event, Option<Run>
         tracing::info!(run = i.id, event = %ev.external_id, "work: new item");
     }
     Ok((ev, run))
+}
+
+/// Longest goal `nucleus work start` takes.
+pub const MAX_GOAL_CHARS: usize = 8_000;
+
+/// `nucleus work start` (ADR-049 P3): a run on the run states for the
+/// operator's goal on a configured repository, from his terminal. The goal
+/// becomes an operator event (source `terminal`) that the run is bound to;
+/// the run starts in `queued`, and the next tick makes the lead's clone.
+pub async fn start_run(ctx: &Ctx, repo: &str, goal: &str) -> Result<Run> {
+    let goal = goal.trim();
+    if goal.is_empty() {
+        return refuse("The goal is empty.".into());
+    }
+    if goal.chars().count() > MAX_GOAL_CHARS {
+        return refuse(format!("The goal is longer than {MAX_GOAL_CHARS} characters."));
+    }
+    let Some(cfg) = ctx.cfg.repo(repo) else {
+        return refuse(format!("{repo} is not a [[work.repos]] repository."));
+    };
+    let title = clip(goal.lines().next().unwrap_or(goal).trim(), 200);
+    let now = crate::timestamp::now();
+    let (ev, _, _) = store::upsert_event(
+        &ctx.db,
+        &NewEvent {
+            source: "terminal".into(),
+            external_id: format!("start:{}", random_hex(8)?),
+            project: Some(cfg.repo.clone()),
+            kind: "goal".into(),
+            title: title.clone(),
+            body: goal.to_string(),
+            author: Some("operator".into()),
+            labels: vec![],
+            url: None,
+            state: "open".into(),
+            created_at: Some(now.clone()),
+            updated_at: Some(now),
+            raw: serde_json::json!({}),
+            accepted: true,
+        },
+    )
+    .await?;
+    let run = store::create_started_run(&ctx.db, &store::NewStartedRun { event: &ev, repo: &cfg.repo, title: &title, goal }).await?;
+    note(ctx, run.id, &fill(&ctx.cfg.texts.run_started, &[("n", &run.id.to_string()), ("repo", &cfg.repo)]), None).await?;
+    tracing::info!(run = run.id, repo = %cfg.repo, "work: run started from the terminal");
+    Ok(run)
 }
 
 /// Create runs for GitHub events whose gate is open at the source. For
@@ -741,7 +845,7 @@ pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -
     let run = store::run(&ctx.db, n).await?;
     let origin = Origin::Dashboard { run: n };
     let scope = origin.scope();
-    let waiting = pending_for(ctx, &run).is_some_and(|p| p.waiting);
+    let waiting = pending_for(ctx, &run).await.is_some_and(|p| p.waiting);
     let question = store::open_confirmation(&ctx.db, &scope, "", &arrived_at, epoch(ctx)?).await?.is_some();
     let canvas = kind == ReplyKind::Canvas || decide::is_canvas_discussion(text);
     if canvas || !(waiting || question) {
@@ -1331,7 +1435,7 @@ async fn pending_decisions(ctx: &Ctx) -> Result<Vec<decide::Pending>> {
     let mut out = Vec::new();
     for id in store::active_run_ids(&ctx.db).await? {
         let Ok(run) = store::run(&ctx.db, id).await else { continue };
-        if let Some(p) = pending_for(ctx, &run) {
+        if let Some(p) = pending_for(ctx, &run).await {
             out.push(p);
         }
     }
@@ -1345,14 +1449,17 @@ async fn pending_list(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::Pending>
         Origin::Dm { .. } => pending_decisions(ctx).await,
         Origin::Dashboard { run } => {
             let it = store::run(&ctx.db, *run).await?;
-            Ok(pending_for(ctx, &it).into_iter().collect())
+            Ok(pending_for(ctx, &it).await.into_iter().collect())
         }
     }
 }
 
 /// What `run` waits for and the decisions it allows now; `None` for a
 /// closed run.
-fn pending_for(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
+async fn pending_for(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
+    if run.on_run_states() {
+        return run_states::pending(ctx, run).await;
+    }
     let t = &ctx.cfg.texts;
     let v = run.plan_version.to_string();
     let base = decide::Pending {
@@ -1364,6 +1471,7 @@ fn pending_for(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
         findings: 0,
         waiting: false,
         discussion: false,
+        confirm_always: false,
     };
     Some(match run.stage() {
         s if s.is_terminal() => return None,
@@ -1429,7 +1537,9 @@ async fn decided(
     keep_message(ctx, origin, run, text, msg_ref).await?;
     let named = origin.run() == Some(run);
     let waiting = pending.iter().filter(|p| p.waiting).count();
-    let confirm = decision != Decision::ApprovePlan || !typed || (!named && waiting > 1);
+    // A merge plan is always confirmed by the fixed question, whatever the
+    // input kind (ADR-049 P3).
+    let confirm = decision != Decision::ApprovePlan || !typed || (!named && waiting > 1) || p.confirm_always;
     if !confirm {
         return run_decision(ctx, origin, run, decision, p.plan_version, p.hold_hash.as_deref(), msg_ref).await;
     }
@@ -1532,6 +1642,28 @@ async fn discussed(
         return Ok(Outcome::Unclear { answer: body });
     };
     let entry = pending.iter().find(|p| p.run == n);
+    let target_run = store::run(&ctx.db, n).await?;
+    if target_run.on_run_states() {
+        // In planning the lead reads it; in building it is a change request.
+        return match run_states::message(ctx, &target_run, text, origin.via(), Some(msg_ref), Some(msg_ref)).await {
+            Ok(o) => {
+                if let Some(note) = &o.note {
+                    let options: Vec<decide::Pending> = entry.cloned().into_iter().collect();
+                    let body = paragraphs(&[Some(note), Some(&decide::options_text(t, &options))]);
+                    answer(ctx, origin, &body, msg_ref, true).await?;
+                }
+                store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
+                Ok(Outcome::Discussed { run: n, to_agent: o.reaches_agent, answer: o.note })
+            }
+            Err(e) if e.downcast_ref::<Refusal>().is_some() => {
+                let body = paragraphs(&[Some(&e.to_string()), Some(&decide::options_text(t, pending))]);
+                answer(ctx, origin, &body, msg_ref, true).await?;
+                store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&e.to_string())).await?;
+                Ok(Outcome::Refused { answer: body })
+            }
+            Err(e) => Err(e),
+        };
+    }
     let to_agent = entry.map(|p| p.discussion).unwrap_or(false);
     // The message first (kept once, by its reference), then the answer, so
     // the thread shows them in that order; the message is applied last, so
@@ -1779,6 +1911,9 @@ pub async fn approve_plan(ctx: &Ctx, n: i64, version: Option<u32>, via: &str) ->
 
 async fn approve_plan_caused(ctx: &Ctx, n: i64, version: Option<u32>, via: &str, cause: Option<&str>) -> Result<Run> {
     let run = store::run(&ctx.db, n).await?;
+    if run.on_run_states() {
+        return run_states::approve(ctx, &run, version, via, cause).await;
+    }
     let vars = run_vars(ctx, &run);
     if run.stage() != RunState::Refinement {
         return refuse(fill_vars(&ctx.cfg.texts.not_in_refinement, &vars));
@@ -1841,6 +1976,9 @@ pub struct ReplyOutcome {
 pub async fn reply(ctx: &Ctx, n: i64, text: &str, via: &str) -> Result<ReplyOutcome> {
     let text = reply_text(text)?;
     let run = store::run(&ctx.db, n).await?;
+    if run.on_run_states() {
+        return run_states::message(ctx, &run, text, via, None, None).await;
+    }
     let reaches_agent = match run.stage() {
         RunState::Refinement => true,
         RunState::Held => run.hold_stage.as_deref() == Some(RunState::Refinement.as_str()),
@@ -1876,6 +2014,9 @@ pub async fn cancel(ctx: &Ctx, n: i64, via: &str) -> Result<Run> {
 
 async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Result<Run> {
     let run = store::run(&ctx.db, n).await?;
+    if run.on_run_states() {
+        return run_states::cancel(ctx, &run, via, cause).await;
+    }
     if run.stage().is_terminal() {
         return refuse(format!("Item #{n} is already {}.", run.stage));
     }
@@ -1901,6 +2042,9 @@ async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Res
 /// Resume a failed or blocked run at the stage it stopped in.
 pub async fn retry(ctx: &Ctx, n: i64, via: &str) -> Result<Run> {
     let run = store::run(&ctx.db, n).await?;
+    if run.on_run_states() {
+        return run_states::retry(ctx, &run, via).await;
+    }
     if !matches!(run.stage(), RunState::Failed | RunState::Blocked) {
         return refuse(format!("Item #{n} has not failed and is not blocked (it is {}).", run.stage));
     }
@@ -1932,6 +2076,9 @@ pub async fn release(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str) -> Result
 
 async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause: Option<&str>) -> Result<Run> {
     let run = store::run(&ctx.db, n).await?;
+    if run.on_run_states() && run.run_state() != Some(run_state::RunState::Held) {
+        return refuse(format!("#{n} is not held (it is {}); there is nothing to release.", run.stage));
+    }
     if run.stage() != RunState::Held {
         return refuse(format!("Item #{n} is not held (it is {}); there is nothing to release.", run.stage));
     }
@@ -3618,7 +3765,10 @@ async fn flush_whatsapp(ctx: &Ctx, run: &Run) -> Result<()> {
         sent = true;
     }
     if sent && run.surface != "dm" {
-        store::update(&ctx.db, run.id, run.stage(), vec![("surface", "dm".into())]).await?;
+        match run.run_state() {
+            Some(s) => store::update_run_in(&ctx.db, run.id, s, vec![("surface", "dm".into())]).await?,
+            None => store::update(&ctx.db, run.id, run.stage(), vec![("surface", "dm".into())]).await?,
+        };
     }
     Ok(())
 }
@@ -3639,6 +3789,8 @@ async fn cleanup(ctx: &Ctx, run: &Run) -> Result<()> {
     }
     Ok(())
 }
+
+mod run_states;
 
 #[cfg(test)]
 mod tests;

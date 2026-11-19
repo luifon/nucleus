@@ -1,0 +1,572 @@
+//! The steps and operator actions of runs on the run states (ADR-049 §3,
+//! package P3): runs `nucleus work start` creates. A run moves queued →
+//! planning (the lead's read-only clone is made), the lead proposes a plan
+//! as data ([`crate::work::planning`]), and the operator approves it once
+//! (or code does, under the auto-start rule), which moves the run to
+//! building with its items in `waiting`. Nothing here starts a builder,
+//! joins or publishes: P5 dispatches from building.
+//!
+//! Every state change goes through `store::advance_run` (the run table) or
+//! the store's planning transactions. Operator decisions reach these
+//! functions from the CLI, the dashboard and the WhatsApp interpreter
+//! through the same `pipeline` entry points as the issue pipeline.
+
+use super::*;
+use crate::work::planning::{self, Plan, PlanRules, ResultMode};
+use crate::work::run_state::{RunEvent as RE, RunState as RS, Who};
+
+/// The lead's clone: the same place the issue pipeline clones a run into.
+pub(super) fn lead_clone(ctx: &Ctx, run: &Run) -> Result<PathBuf> {
+    Ok(git::worktree_path(&clones_dir(ctx)?, &run.repo, run.id))
+}
+
+fn state_of(run: &Run) -> Result<RS> {
+    run.run_state().with_context(|| format!("run #{} has an unknown state {:?}", run.id, run.stage))
+}
+
+/// One step of a run on the run states, with the issue pipeline's error
+/// policy: an error is retried at the next tick, the third in a row fails
+/// the run (`step_failed`).
+pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
+    let before = run.stage.clone();
+    let res = async {
+        match state_of(run)? {
+            RS::Queued => step_queued(ctx, run).await,
+            RS::Planning => {
+                step_planning(ctx, run).await?;
+                // A turn just ended: take the next step at once (a refused
+                // plan's retry turn starts now).
+                let now = store::run(&ctx.db, run.id).await?;
+                if run.current_task_id.is_some() && now.current_task_id.is_none() && now.run_state() == Some(RS::Planning) {
+                    step_planning(ctx, &now).await?;
+                }
+                Ok(())
+            }
+            // P5 dispatches the items of a building run; P3 starts nothing.
+            _ => Ok(()),
+        }
+    }
+    .await;
+    match res {
+        Ok(()) => {
+            if let Ok(now) = store::run(&ctx.db, run.id).await {
+                if run.step_errors > 0 && now.stage == before {
+                    let _ = store::update_run_in(&ctx.db, run.id, state_of(&now).unwrap_or(RS::Queued), vec![("step_errors", 0i64.into())]).await;
+                }
+                if now.stage != before {
+                    r.steps.push(format!("#{} {} → {}", run.id, before, now.stage));
+                }
+            }
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            r.errors.push(format!("#{} {}: {msg}", run.id, run.stage));
+            let Ok(from) = state_of(run) else { return };
+            let errors = run.step_errors + 1;
+            let fatal = e.downcast_ref::<Fatal>().is_some() || e.downcast_ref::<super::super::tools::ToolChanged>().is_some();
+            if fatal || errors >= MAX_STEP_ERRORS {
+                let _ = fail(ctx, run, from, &msg).await;
+            } else {
+                let _ = store::update_run_in(
+                    &ctx.db,
+                    run.id,
+                    from,
+                    vec![("step_errors", errors.into()), ("error", format!("attempt {errors}: {msg}").into())],
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<()> {
+    stop_task(ctx, run).await;
+    let mut set = vec![("error", Val::from(clip(error, 2_000))), ("current_task_id", Val::Text(None))];
+    if let Some(t) = &run.current_task_id {
+        set.push(("last_task_id", t.clone().into()));
+    }
+    if store::advance_run(&ctx.db, run.id, from, RE::StepFailed, Who::Code, error, set, None).await? {
+        let it = store::run(&ctx.db, run.id).await?;
+        let reason = notice_reason(ctx, error).await;
+        let failed_in = it.failed_stage.clone().unwrap_or_default();
+        let notice = notice(ctx, &ctx.cfg.texts.notice_failed, &it, &[("failed_in", &failed_in), ("reason", &reason)]).await;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_failed, &run_vars(ctx, &it)), Some(notice)).await?;
+    }
+    Ok(())
+}
+
+/// Queued: fetch the mirror and make the lead's read-only clone, then
+/// planning. The goal is the operator's own text: there is no issue text
+/// to check for hidden content.
+async fn step_queued(ctx: &Ctx, run: &Run) -> Result<()> {
+    let repo = repo_cfg(ctx, run)?;
+    let wd = clones_dir(ctx)?;
+    let remote = remote_for(ctx, &run.repo)?;
+    // A changed git or gh is not started; the run fails at once (the run
+    // table has no blocked state before planning).
+    ctx.tools.verify().map_err(|why| anyhow::Error::new(super::super::tools::ToolChanged(format!("{why} (checked before the fetch); nothing was run"))))?;
+    let mirror = git::sync_mirror(&wd, &run.repo, &remote).await?;
+    let base_ref = git::default_branch(&mirror, &remote, repo.default_branch.as_deref()).await?;
+    let wt = lead_clone(ctx, run)?;
+    let (base_sha, _) = git::prepare_clone(&mirror, &wt, &base_ref, run.id, None).await?;
+    store::advance_run(
+        &ctx.db,
+        run.id,
+        RS::Queued,
+        RE::Prepared,
+        Who::Code,
+        "mirror fetched, read-only clone made; the lead plans",
+        vec![("base_ref", base_ref.into()), ("base_sha", base_sha.into()), ("current_task_id", Val::Text(None))],
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// What a plan may contain for the run's repository.
+pub(super) fn plan_rules(ctx: &Ctx, run: &Run) -> Result<PlanRules> {
+    let repo = repo_cfg(ctx, run)?;
+    Ok(PlanRules {
+        max_items: ctx.cfg.max_items_per_run,
+        allow_merge: repo.allow_merge,
+        multi_item: repo.allows_multi_item_plans(),
+        max_chars: briefs::PLAN_LIMIT,
+    })
+}
+
+/// Planning: start a lead turn when a message waits for it, record a
+/// finished one.
+async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
+    match task_state(ctx, run).await? {
+        TaskState::Running => Ok(()),
+        TaskState::Done { id, result } => finish_lead_turn(ctx, run, &id, &result).await,
+        TaskState::Ended { id, why } => {
+            store::unread(&ctx.db, run.id, &id).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Planning, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
+            bail!("the lead's turn did not answer ({why})")
+        }
+        TaskState::None => {
+            let thread = store::messages(&ctx.db, run.id).await?;
+            let pending = store::pending_agent_message(&thread);
+            if store::refinement_waits_for_operator(&thread) {
+                return Ok(());
+            }
+            let ev = store::event(&ctx.db, run.event_id).await?;
+            let rules = plan_rules(ctx, run)?;
+            let lead = briefs::LeadRules {
+                max_items: rules.max_items,
+                modes: ResultMode::ALL
+                    .into_iter()
+                    .filter(|m| *m != ResultMode::Merge || rules.allow_merge)
+                    .map(ResultMode::as_str)
+                    .collect(),
+                multi_item: rules.multi_item,
+            };
+            let up_to = pending.unwrap_or(0);
+            let brief = match briefs::lead_brief(run, &ev.body, &thread, up_to, &lead) {
+                Ok(b) => b,
+                Err(e) => return block(ctx, run, RS::Planning, RE::PlanRefusedNoRetryLeft, &e.to_string()).await,
+            };
+            let task = start_lead_task(ctx, run, brief, &lead_clone(ctx, run)?).await?;
+            if up_to > 0 {
+                store::mark_read(&ctx.db, run.id, up_to, &task).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Block a run in `from` by `ev` (a code event that leads to blocked) and
+/// tell the operator through the existing blocked notice.
+async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> Result<()> {
+    if store::advance_run(&ctx.db, run.id, from, ev, Who::Code, why, vec![("error", why.into())], None).await? {
+        let it = store::run(&ctx.db, run.id).await?;
+        let notice = notice(ctx, &ctx.cfg.texts.notice_blocked, &it, &[("reason", &notice_reason(ctx, why).await)]).await;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_blocked, &run_vars(ctx, &it)), Some(notice)).await?;
+    }
+    Ok(())
+}
+
+/// The lead's task: a read-only session with the repository engineer's
+/// profile (ADR-042), in the lead's clone, as a child of the run's last
+/// task. Its title is code-owned.
+async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) -> Result<String> {
+    let ev = store::event(&ctx.db, run.event_id).await?;
+    let links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
+    let agent = engineer_agent(ctx, run).await?;
+    let task = tasks::create(
+        &ctx.tasks_db,
+        NewTask {
+            kind: "work-lead".into(),
+            title: format!("Run #{} — plan", run.id),
+            brief,
+            origin: "pipeline".into(),
+            origin_ref: Some(format!("work:{}", run.id)),
+            parent_id: run.last_task_id.clone(),
+            requested_by: "pipeline".into(),
+            links,
+            workdir: Some(workdir.to_path_buf()),
+            profile: WorkerProfile::ReadOnly,
+            agent,
+            host_pin: None,
+            requirements: Default::default(),
+        },
+        &Scope::Operator,
+    )
+    .await?;
+    if !store::claim_task_slot(&ctx.db, run.id, RS::Planning, &task.id).await? {
+        let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
+        bail!("run #{} left planning while its lead task was created", run.id);
+    }
+    store::add_lead_task(&ctx.db, run.id, &task.id).await?;
+    ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
+    tracing::info!(run = run.id, task = task.short_id(), "work: lead task started");
+    Ok(task.id)
+}
+
+/// Record a finished lead turn. A plan block is parsed and checked
+/// ([`planning::parse_plan`]): a valid plan becomes the next version (its
+/// code-rendered text and its JSON), with the plan-ready notice, and is
+/// approved at once when the auto-start rule holds; an invalid plan never
+/// becomes a version: the reason goes to the thread for the lead's next
+/// turn (at most `MAX_PLAN_RETRIES` in a row), then the run is blocked. A
+/// reply without a plan (a question) waits for the operator.
+async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Result<()> {
+    let t = &ctx.cfg.texts;
+    let next = run.plan_version + 1;
+    let label = stage::plan_label(next);
+    let (shown, block) = stage::split_plan(result, &label);
+    let reply_ref = format!("task:{task}");
+    let note_ref = format!("plan-refused:{task}");
+    let mut set = vec![("current_task_id", Val::Text(None)), ("last_task_id", task.to_string().into())];
+    let rules = plan_rules(ctx, run)?;
+    let parsed = block.as_deref().map(|b| planning::parse_plan(b, &rules));
+    let body = stage::replace_shown_plan(&shown, &label, "").trim().to_string();
+    let mut accepted: Option<(Plan, String, String)> = None;
+    let mut refusal = None;
+    let (notice, note_text, retry) = match parsed {
+        Some(Ok(plan)) => {
+            set.push(("plan_draft", planning::render(&plan).into()));
+            set.push(("plan_version", next.into()));
+            set.push(("plan_refused_chars", Val::Int(None)));
+            set.push(("plan_refusals", 0i64.into()));
+            let auto = planning::approved_by_code(&plan, ctx.cfg.min_confidence);
+            let n = (!auto).then_some(());
+            let notice = match n {
+                Some(()) => Some(super::notice(ctx, &t.notice_plan_ready, run, &[("version", &next.to_string())]).await),
+                None => None,
+            };
+            let text = planning::render(&plan);
+            let json = serde_json::to_string(&plan)?;
+            accepted = Some((plan, text, json));
+            (notice, None, false)
+        }
+        Some(Err(why)) => {
+            let refusals = run.plan_refusals + 1;
+            let retry = refusals <= MAX_PLAN_RETRIES;
+            set.push(("plan_refusals", refusals.into()));
+            let vars = [("reason", why.clone()), ("count", refusals.to_string()), ("max", MAX_PLAN_RETRIES.to_string())];
+            let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let text = fill(if retry { &t.run_plan_refused } else { &t.run_plan_refused_stopped }, &vars);
+            tracing::warn!(run = run.id, refusals, reason = %why, "work: the lead's plan was refused");
+            refusal = Some(if retry { (RE::PlanRefused, why) } else { (RE::PlanRefusedNoRetryLeft, why) });
+            (None, Some(text), retry)
+        }
+        None => {
+            set.push(("plan_refusals", 0i64.into()));
+            (question_notice(ctx, run, &shown).await?, None, false)
+        }
+    };
+    let carried = accepted.as_ref().map(|_| next);
+    let mut messages = vec![(
+        NewMessage { author: "agent", via: "pipeline", body: &body, external_ref: Some(&reply_ref), pending_agent: false, notice: notice.clone() },
+        carried,
+    )];
+    let blocked_notice = match &refusal {
+        Some((RE::PlanRefusedNoRetryLeft, why)) => {
+            Some(super::notice(ctx, &t.notice_blocked, run, &[("reason", &notice_reason(ctx, why).await)]).await)
+        }
+        _ => None,
+    };
+    if let Some(text) = &note_text {
+        messages.push((
+            NewMessage { author: "nucleus", via: "pipeline", body: text, external_ref: Some(&note_ref), pending_agent: retry, notice: blocked_notice },
+            None,
+        ));
+    }
+    let refusal_reason = refusal.as_ref().map(|(_, why)| format!("plan refused: {why}"));
+    let turn = store::LeadTurn {
+        messages,
+        plan: accepted.as_ref().map(|(_, text, json)| (next, text.as_str(), json.as_str())),
+        set,
+        refusal: refusal.as_ref().map(|(ev, _)| (*ev, refusal_reason.as_deref().unwrap_or_default())),
+    };
+    if !store::record_lead_turn(&ctx.db, run.id, task, turn).await? {
+        tracing::info!(run = run.id, task, "work: a lead reply arrived after the run moved on; not recorded");
+        return Ok(());
+    }
+    if let Some((plan, text, _)) = accepted {
+        if planning::approved_by_code(&plan, ctx.cfg.min_confidence) {
+            let run = store::run(&ctx.db, run.id).await?;
+            if approve_version(ctx, &run, next, &plan, &text, Who::Code, "the auto-start rule", None).await? {
+                note(ctx, run.id, &fill(&t.run_plan_approved_by_code, &[("version", &next.to_string())]), None).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The plan of version `version` of `run`, read back from its stored JSON
+/// and checked again against the repository's current rules.
+async fn stored_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<std::result::Result<(Plan, String), String>> {
+    let Some(json) = store::plan_json(&ctx.db, run.id, version).await? else {
+        return Ok(Err(format!("plan v{version} of #{} has no stored plan data", run.id)));
+    };
+    let plan: Plan = serde_json::from_str(&json).context("a stored plan is not the plan format")?;
+    if let Err(why) = planning::check(&plan, &plan_rules(ctx, run)?) {
+        return Ok(Err(format!("plan v{version} no longer fits this repository's settings: {why}")));
+    }
+    let text = planning::render(&plan);
+    Ok(Ok((plan, text)))
+}
+
+/// Approve `version` in the store; false when the run changed.
+#[allow(clippy::too_many_arguments)]
+async fn approve_version(
+    ctx: &Ctx,
+    run: &Run,
+    version: i64,
+    plan: &Plan,
+    text: &str,
+    who: Who,
+    via: &str,
+    cause: Option<&str>,
+) -> Result<bool> {
+    // The plan names no paths: forcing `branch` for a run that touches
+    // installation is decided by the package that knows the changed files.
+    let mode = plan.result_mode.as_str();
+    store::approve_run_plan(
+        &ctx.db,
+        run.id,
+        store::PlanApproval {
+            version,
+            who,
+            via,
+            cause,
+            result_mode: mode,
+            result_applied: mode,
+            text,
+            items: planning::new_items(plan),
+            max_items: ctx.cfg.max_items_per_run,
+        },
+    )
+    .await
+}
+
+/// The operator approves plan `version` (the latest when `None`) of a run
+/// in planning: bound to that version and to no running lead turn, in the
+/// statement that changes the state.
+pub(super) async fn approve(ctx: &Ctx, run: &Run, version: Option<u32>, via: &str, cause: Option<&str>) -> Result<Run> {
+    let n = run.id;
+    let vars = run_vars(ctx, run);
+    if run.run_state() != Some(RS::Planning) {
+        return refuse(fill_vars(&ctx.cfg.texts.not_in_refinement, &vars));
+    }
+    if run.current_task_id.is_some() {
+        return refuse(fill_vars(&ctx.cfg.texts.refinement_busy, &vars));
+    }
+    if run.plan_version == 0 {
+        return refuse(fill_vars(&ctx.cfg.texts.no_plan, &vars));
+    }
+    if let Some(v) = version {
+        if v as i64 != run.plan_version {
+            return refuse(format!("Plan v{v} is not the latest plan of #{n}; the latest is v{}.", run.plan_version));
+        }
+    }
+    let (plan, text) = match stored_plan(ctx, run, run.plan_version).await? {
+        Ok(p) => p,
+        Err(why) => return refuse(why),
+    };
+    if !approve_version(ctx, run, run.plan_version, &plan, &text, Who::Operator, via, cause).await? {
+        return refuse(format!("#{n} changed while approving (a new plan, or the lead started a reply); look at it again."));
+    }
+    let it = store::run(&ctx.db, n).await?;
+    let v = run.plan_version.to_string();
+    let count = plan.items.len().to_string();
+    note(
+        ctx,
+        n,
+        &fill(&ctx.cfg.texts.run_plan_approved, &[("version", &v), ("via", via), ("mode", plan.result_mode.as_str()), ("count", &count)]),
+        None,
+    )
+    .await?;
+    Ok(it)
+}
+
+pub(super) async fn cancel(ctx: &Ctx, run: &Run, via: &str, cause: Option<&str>) -> Result<Run> {
+    let n = run.id;
+    let from = state_of(run)?;
+    if from.is_terminal() {
+        return refuse(format!("#{n} is already {}.", run.stage));
+    }
+    stop_task(ctx, run).await;
+    let moved = store::advance_run(
+        &ctx.db,
+        n,
+        from,
+        RE::Cancel,
+        Who::Operator,
+        &format!("cancelled via {via}"),
+        vec![("current_task_id", Val::Text(None))],
+        cause,
+    )
+    .await?;
+    if !moved {
+        return refuse(format!("#{n} changed while cancelling; look at it again."));
+    }
+    let it = store::run(&ctx.db, n).await?;
+    note(ctx, n, &fill_vars(&ctx.cfg.texts.item_cancelled, &run_vars(ctx, &it)), None).await?;
+    if let Err(e) = cleanup(ctx, &it).await {
+        tracing::warn!(run = n, "work: removing the lead's clone failed: {e:#}");
+    }
+    Ok(it)
+}
+
+/// Retry a failed or blocked run: back to the state it stopped in, never a
+/// later one (the run table refuses any other).
+pub(super) async fn retry(ctx: &Ctx, run: &Run, via: &str) -> Result<Run> {
+    let n = run.id;
+    let from = state_of(run)?;
+    if !matches!(from, RS::Failed | RS::Blocked) {
+        return refuse(format!("#{n} has not failed and is not blocked (it is {}).", run.stage));
+    }
+    let Some(stopped_in) = run.failed_stage.as_deref().and_then(RS::parse) else {
+        return refuse(format!("#{n} has no record of the state it stopped in."));
+    };
+    store::advance_run(
+        &ctx.db,
+        n,
+        from,
+        RE::Retry { stopped_in },
+        Who::Operator,
+        &format!("retry via {via}"),
+        vec![("step_errors", 0i64.into()), ("plan_refusals", 0i64.into()), ("current_task_id", Val::Text(None))],
+        None,
+    )
+    .await?;
+    if stopped_in == RS::Planning {
+        store::add_message(
+            &ctx.db,
+            n,
+            NewMessage { author: "nucleus", via: "pipeline", body: &ctx.cfg.texts.run_retried_planning, external_ref: None, pending_agent: true, notice: None },
+        )
+        .await?;
+    }
+    store::run(&ctx.db, n).await
+}
+
+/// An operator message on a run on the run states: in planning the lead
+/// reads it at its next turn; in building it is a change request (ruling
+/// Q10): the approved plan is withdrawn and the run plans again; in any
+/// other state it is saved and no agent reads it.
+pub(super) async fn message(ctx: &Ctx, run: &Run, text: &str, via: &str, external_ref: Option<&str>, cause: Option<&str>) -> Result<ReplyOutcome> {
+    let n = run.id;
+    match run.run_state() {
+        Some(RS::Planning) => {
+            store::add_message(
+                &ctx.db,
+                n,
+                NewMessage { author: "operator", via, body: text, external_ref, pending_agent: true, notice: None },
+            )
+            .await?;
+            Ok(ReplyOutcome { run: store::run(&ctx.db, n).await?, reaches_agent: true, note: None })
+        }
+        Some(RS::Building) => {
+            let m = NewMessage { author: "operator", via, body: text, external_ref, pending_agent: true, notice: None };
+            match store::request_change(&ctx.db, n, via, &m, cause).await? {
+                Ok(()) => {
+                    let v = run.approved_version.unwrap_or(0).to_string();
+                    note(ctx, n, &fill(&ctx.cfg.texts.run_change_requested, &[("version", &v)]), None).await?;
+                    Ok(ReplyOutcome { run: store::run(&ctx.db, n).await?, reaches_agent: true, note: None })
+                }
+                Err(store::ChangeRefused::ItemStarted) => refuse(fill(&ctx.cfg.texts.run_change_refused, &[("n", &n.to_string())])),
+                Err(store::ChangeRefused::NotBuilding) => refuse(format!("#{n} changed; look at it again.")),
+            }
+        }
+        _ => {
+            store::add_message(
+                &ctx.db,
+                n,
+                NewMessage { author: "operator", via, body: text, external_ref, pending_agent: false, notice: None },
+            )
+            .await?;
+            let note = fill_vars(&ctx.cfg.texts.reply_saved_not_in_refinement, &run_vars(ctx, run));
+            Ok(ReplyOutcome { run: run.clone(), reaches_agent: false, note: Some(note) })
+        }
+    }
+}
+
+/// What a run on the run states waits for, and the decisions it allows,
+/// built by code from its state and its validated plan (never from lead
+/// text): planning with a plan waiting → approve plan vN (bound to vN),
+/// cancel, and discussion to the lead; a merge plan is always confirmed
+/// first. Building → cancel, and a message is a change request.
+pub(super) async fn pending(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
+    let t = &ctx.cfg.texts;
+    let state = run.run_state()?;
+    let base = decide::Pending {
+        run: run.id,
+        waits_for: String::new(),
+        allowed: vec![Decision::Cancel],
+        plan_version: None,
+        hold_hash: None,
+        findings: 0,
+        waiting: false,
+        discussion: false,
+        confirm_always: false,
+    };
+    let v = run.plan_version.to_string();
+    Some(match state {
+        s if s.is_terminal() => return None,
+        RS::Planning if run.current_task_id.is_some() => decide::Pending {
+            waits_for: if run.plan_version > 0 { fill(&t.wait_busy_plan, &[("version", &v)]) } else { t.wait_busy.clone() },
+            discussion: true,
+            ..base
+        },
+        RS::Planning if run.plan_version > 0 && run.plan_draft.is_some() => {
+            let json = store::plan_json(&ctx.db, run.id, run.plan_version).await.ok().flatten();
+            let plan = json.and_then(|j| serde_json::from_str::<Plan>(&j).ok());
+            match plan {
+                Some(p) => decide::Pending {
+                    waits_for: fill(
+                        &t.wait_run_plan,
+                        &[("version", &v), ("count", &p.items.len().to_string()), ("mode", p.result_mode.as_str())],
+                    ),
+                    allowed: vec![Decision::ApprovePlan, Decision::Cancel],
+                    plan_version: Some(run.plan_version),
+                    waiting: true,
+                    discussion: true,
+                    confirm_always: p.result_mode == ResultMode::Merge,
+                    ..base
+                },
+                None => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },
+            }
+        }
+        RS::Planning => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },
+        RS::Building => decide::Pending {
+            waits_for: fill(&t.wait_run_building, &[("version", &run.approved_version.unwrap_or(0).to_string())]),
+            discussion: true,
+            ..base
+        },
+        s => decide::Pending { waits_for: fill(&t.wait_stage, &[("stage", s.as_str())]), ..base },
+    })
+}
+
+/// Remove the lead's clone of a finished run.
+pub(super) async fn cleanup(ctx: &Ctx, run: &Run) -> Result<()> {
+    let wt = lead_clone(ctx, run)?;
+    if std::fs::symlink_metadata(&wt).is_ok() {
+        git::remove_clone(&wt)?;
+    }
+    Ok(())
+}

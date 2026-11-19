@@ -1,0 +1,253 @@
+//! Runs on the run states (ADR-049 P3): `nucleus work start`, the lead's
+//! plan as data, and its single approval from the terminal, the dashboard
+//! and WhatsApp words.
+
+use super::*;
+use crate::work::run_state::RunState as RS;
+
+const GOAL: &str = "Add a health endpoint\nIt answers 200 with the build version.";
+
+fn plan_reply(mode: &str, items: &[(&str, &str, &[&str])]) -> String {
+    let items: Vec<String> = items
+        .iter()
+        .map(|(k, level, deps)| {
+            let deps: Vec<String> = deps.iter().map(|d| format!("\"{d}\"")).collect();
+            format!(
+                r#"{{"key":"{k}","title":"LEAD-TITLE-{k}","goal":"LEAD-GOAL-{k}: change src/{k}.rs","level":"{level}","depends_on":[{}]}}"#,
+                deps.join(",")
+            )
+        })
+        .collect();
+    format!(
+        "Three parts.\n===PLAN===\n{{\"result_mode\":\"{mode}\",\"criteria\":{{\"change_size\":\"small\",\"schema_impact\":false,\
+         \"security_impact\":false,\"public_api_impact\":false,\"confidence\":0.9}},\"items\":[{}]}}\n===END PLAN===\nApprove?",
+        items.join(",")
+    )
+}
+
+fn three() -> String {
+    plan_reply("draft_pr", &[("a", "hard", &[]), ("b", "simple", &["a"]), ("c", "simple", &[])])
+}
+
+async fn start(f: &Fixture) -> Run {
+    let r = start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+    assert_eq!((r.id, r.stage.as_str(), r.machine.as_str()), (1, "queued", "run_states"));
+    r
+}
+
+/// Start a run and let the lead propose `reply`.
+async fn planned(f: &Fixture, reply: &str) -> Run {
+    start(f).await;
+    tick(f).await; // queued → planning; the lead's first turn starts
+    finish_current(f, TaskStatus::Done, Some(reply), None).await;
+    tick(f).await;
+    run1(f).await
+}
+
+async fn task_count(f: &Fixture) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM tasks").fetch_one(&f.ctx.tasks_db).await.unwrap()
+}
+
+#[tokio::test]
+async fn work_start_plans_with_a_read_only_lead_and_the_terminal_approves_the_latest_version_once() {
+    let f = fixture().await;
+    start(&f).await;
+    assert!(store::items(&f.ctx.db, 1).await.unwrap().is_empty(), "no item before an approval");
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!(it.run_state(), Some(RS::Planning));
+    assert!(it.base_sha.is_some() && it.base_ref.as_deref() == Some("main"));
+    let lead = tasks::get(&f.ctx.tasks_db, it.current_task_id.as_deref().unwrap(), &Scope::Operator).await.unwrap();
+    assert_eq!((lead.kind.as_str(), lead.title.as_str()), ("work-lead", "Run #1 — plan"));
+    assert_eq!(lead.profile, WorkerProfile::ReadOnly.as_str());
+    assert!(lead.brief.contains(GOAL) && lead.brief.contains("result_mode: one of branch, draft_pr"), "merge is not offered: {}", lead.brief);
+    assert_eq!(lead.workdir.as_deref(), Some(git::worktree_path(&f.ctx.cfg.clones_dir_path(), "acme/widget", 1).to_string_lossy().as_ref()));
+    let roles: Vec<(String, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT stage, role, item_id FROM run_tasks").fetch_all(&f.ctx.db).await.unwrap();
+    assert_eq!(roles, [("planning".to_string(), Some("lead".to_string()), None)]);
+
+    finish_current(&f, TaskStatus::Done, Some(&three()), None).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.run_state(), it.plan_version, it.current_task_id.as_deref()), (Some(RS::Planning), 1, None));
+    assert_eq!(it.plan_result_mode.as_deref(), Some("draft_pr"));
+    let json = store::plan_json(&f.ctx.db, 1, 1).await.unwrap().unwrap();
+    let plan: crate::work::planning::Plan = serde_json::from_str(&json).unwrap();
+    assert_eq!(plan.items.len(), 3);
+    assert!(it.plan_draft.as_deref().unwrap().starts_with("Result mode: draft_pr"));
+    // One short code-owned notice, with no plan text.
+    let out = outbound(&f).await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(out[0].1.contains("plan v1 is ready to approve") && !out[0].1.contains("LEAD-"), "{out:?}");
+
+    // An older or a wrong version is refused; the latest is approved once.
+    let e = approve_plan(&f.ctx, 1, Some(2), "cli").await.unwrap_err();
+    assert!(e.downcast_ref::<Refusal>().is_some() && e.to_string().contains("not the latest"), "{e}");
+    let it = approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    assert_eq!((it.run_state(), it.approved_version, it.approved_via.as_deref()), (Some(RS::Building), Some(1), Some("cli")));
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!((integ.result_mode.as_deref(), integ.result_applied.as_deref()), (Some("draft_pr"), Some("draft_pr")));
+    let items = store::items(&f.ctx.db, 1).await.unwrap();
+    assert_eq!(
+        items.iter().map(|i| (i.key.as_str(), i.state.as_str(), i.level.as_str(), i.plan_version)).collect::<Vec<_>>(),
+        [("a", "waiting", "hard", Some(1)), ("b", "waiting", "simple", Some(1)), ("c", "waiting", "simple", Some(1))]
+    );
+    assert_eq!(store::item_deps(&f.ctx.db, 1).await.unwrap(), [(items[1].id, items[0].id)]);
+    assert!(approve_plan(&f.ctx, 1, Some(1), "cli").await.is_err(), "approved once");
+
+    // P3 dispatches nothing: the run waits in building, no task starts.
+    let before = task_count(&f).await;
+    tick(&f).await;
+    tick(&f).await;
+    assert_eq!(task_count(&f).await, before);
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
+    assert!(store::items(&f.ctx.db, 1).await.unwrap().iter().all(|i| i.state == "waiting" && i.current_task_id.is_none()));
+}
+
+#[tokio::test]
+async fn an_invalid_plan_never_becomes_a_version_and_is_returned_to_the_lead_then_the_run_is_blocked() {
+    let f = fixture().await;
+    let it = planned(&f, &plan_reply("draft_pr", &[("a", "lead", &[])])).await;
+    assert_eq!((it.run_state(), it.plan_version, it.plan_refusals), (Some(RS::Planning), 0, 1));
+    assert!(store::plan_versions(&f.ctx.db, 1).await.unwrap().is_empty());
+    // The reason went to the thread, and the next turn (started at once)
+    // carries it.
+    let next = tasks::get(&f.ctx.tasks_db, it.current_task_id.as_deref().expect("a new lead turn"), &Scope::Operator).await.unwrap();
+    assert!(next.brief.contains("level lead; a plan item is hard or simple"), "{}", next.brief);
+    assert!(outbound(&f).await.is_empty(), "no notice while the lead retries");
+    // A cycle, then an unknown key: the third refusal blocks the run.
+    finish_current(&f, TaskStatus::Done, Some(&plan_reply("draft_pr", &[("a", "hard", &["b"]), ("b", "hard", &["a"])])), None).await;
+    tick(&f).await;
+    assert_eq!(run1(&f).await.plan_refusals, 2);
+    finish_current(&f, TaskStatus::Done, Some(&plan_reply("draft_pr", &[("a", "hard", &["z"])])), None).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.run_state(), it.failed_stage.as_deref(), it.plan_version), (Some(RS::Blocked), Some("planning"), 0));
+    assert!(it.error.as_deref().unwrap().contains("not in the plan"));
+    let out = outbound(&f).await;
+    assert!(out.len() == 1 && out[0].1.contains("is blocked"), "{out:?}");
+    // Retry returns to planning (never a later state), and the lead tries again.
+    let it = retry(&f.ctx, 1, "cli").await.unwrap();
+    assert_eq!((it.run_state(), it.plan_refusals), (Some(RS::Planning), 0));
+    tick(&f).await;
+    assert!(run1(&f).await.current_task_id.is_some());
+}
+
+#[tokio::test]
+async fn a_one_item_simple_draft_pr_plan_is_approved_by_code_and_nothing_else_is() {
+    let f = fixture().await;
+    let it = planned(&f, &plan_reply("draft_pr", &[("a", "simple", &[])])).await;
+    assert_eq!((it.run_state(), it.approved_version, it.approved_via.as_deref()), (Some(RS::Building), Some(1), Some("the auto-start rule")));
+    assert!(outbound(&f).await.is_empty(), "no plan-ready notice for a plan code approved");
+    let log = store::transitions(&f.ctx.db, 1).await.unwrap();
+    assert!(log.last().unwrap().reason.ends_with("(code)"), "{log:?}");
+    assert_eq!(store::items(&f.ctx.db, 1).await.unwrap().len(), 1);
+
+    // A hard item, or a merge plan (allowed for the repository), waits.
+    for (mode, level) in [("draft_pr", "hard"), ("merge", "simple"), ("branch", "simple")] {
+        let mut f = fixture().await;
+        f.ctx.cfg.repos[0].allow_merge = true;
+        let it = planned(&f, &plan_reply(mode, &[("a", level, &[])])).await;
+        assert_eq!((it.run_state(), it.approved_version), (Some(RS::Planning), None), "{mode} {level}");
+    }
+}
+
+#[tokio::test]
+async fn whatsapp_words_approve_the_listed_version_and_a_merge_plan_is_always_confirmed_first() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    planned(&f, &plan_reply("merge", &[("a", "simple", &[])])).await;
+    // A typed approval naming the run: the merge plan still asks the fixed question.
+    inbound(&f, 1, "m1", "approve").await;
+    tick(&f).await;
+    let r = f.interp.last();
+    // Exactly what the interpreter received: the message, the origin and
+    // code-built lines; no plan, goal or lead text.
+    assert_eq!(r.message, "approve");
+    assert_eq!(r.origin, "the operator's WhatsApp DM; the message is addressed to item #1");
+    assert_eq!(
+        r.pending,
+        ["item #1: plan v1 is waiting for your approval (1 item(s), result mode merge). Allowed decisions: approve_plan, cancel. \
+          Other messages about this item reach its refinement agent."]
+    );
+    assert_eq!(r.confirmation, None);
+    let all = format!("{r:?}");
+    assert!(!all.contains("LEAD-") && !all.contains("health endpoint"), "{all}");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Planning), "not approved before the question is answered");
+    let asked = outbound(&f).await.last().unwrap().1.clone();
+    assert!(asked.contains("with result mode merge") && asked.contains("Answer yes or no"), "{asked}");
+    inbound(&f, 1, "m2", "yes").await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.run_state(), it.approved_via.as_deref()), (Some(RS::Building), Some("whatsapp")));
+    assert_eq!(store::integration(&f.ctx.db, 1).await.unwrap().result_mode.as_deref(), Some("merge"));
+}
+
+#[tokio::test]
+async fn text_typed_on_the_dashboard_approves_the_pending_version() {
+    let f = fixture().await;
+    planned(&f, &three()).await;
+    let o = dashboard_message(&f.ctx, 1, "approve", ReplyKind::Text).await.unwrap();
+    assert!(matches!(o.outcome, Outcome::Decided { run: 1, decision: Decision::ApprovePlan }), "{:?}", o.outcome);
+    let it = run1(&f).await;
+    assert_eq!((it.run_state(), it.approved_via.as_deref()), (Some(RS::Building), Some("dashboard")));
+}
+
+#[tokio::test]
+async fn a_change_request_after_the_approval_returns_to_planning_and_needs_a_new_approval() {
+    let f = fixture().await;
+    planned(&f, &three()).await;
+    approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    let r = reply(&f.ctx, 1, "Split b into two items", "dashboard").await.unwrap();
+    assert!(r.reaches_agent);
+    let it = run1(&f).await;
+    assert_eq!((it.run_state(), it.approved_version, it.approved_plan.as_deref()), (Some(RS::Planning), None, None));
+    assert!(store::items(&f.ctx.db, 1).await.unwrap().is_empty(), "the withdrawn plan's items are removed");
+    assert_eq!(store::integration(&f.ctx.db, 1).await.unwrap().result_mode, None);
+    assert_eq!(store::plan_versions(&f.ctx.db, 1).await.unwrap().len(), 1, "the approved version stays on record");
+    // The old version cannot be approved again; the lead's next turn reads
+    // the request and its plan v2 needs a new approval.
+    tick(&f).await;
+    let lead = tasks::get(&f.ctx.tasks_db, run1(&f).await.current_task_id.as_deref().unwrap(), &Scope::Operator).await.unwrap();
+    assert!(lead.brief.contains("Split b into two items"));
+    assert!(approve_plan(&f.ctx, 1, Some(1), "cli").await.is_err());
+    finish_current(&f, TaskStatus::Done, Some(&plan_reply("branch", &[("a", "hard", &[]), ("b1", "simple", &["a"]), ("b2", "simple", &["a"])])), None).await;
+    tick(&f).await;
+    assert_eq!(run1(&f).await.plan_version, 2);
+    let it = approve_plan(&f.ctx, 1, Some(2), "dashboard").await.unwrap();
+    assert_eq!((it.run_state(), it.approved_version), (Some(RS::Building), Some(2)));
+    assert_eq!(store::items(&f.ctx.db, 1).await.unwrap().iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["a", "b1", "b2"]);
+    // Once an item left waiting, a change is refused.
+    let a = store::items(&f.ctx.db, 1).await.unwrap()[0].id;
+    store::advance_item(&f.ctx.db, a, crate::work::run_state::ItemState::Waiting, crate::work::run_state::ItemEvent::DependenciesJoined, crate::work::run_state::Who::Code, "test", vec![]).await.unwrap();
+    let e = reply(&f.ctx, 1, "one more change", "cli").await.unwrap_err();
+    assert!(e.to_string().contains("has started"), "{e}");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
+}
+
+#[tokio::test]
+async fn the_lead_task_slot_is_claimed_once() {
+    let f = fixture().await;
+    start(&f).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    // Another process that read the run before the first claim cannot
+    // claim the slot again.
+    assert!(!store::claim_task_slot(&f.ctx.db, 1, RS::Planning, "other-task").await.unwrap());
+    assert_eq!(run1(&f).await.current_task_id, it.current_task_id);
+}
+
+#[tokio::test]
+async fn cancel_and_the_needs_you_entry_of_a_run_on_the_run_states() {
+    let f = fixture().await;
+    let it = planned(&f, &three()).await;
+    assert_eq!(
+        crate::needs_you::sources::work_pending(&it, true),
+        Some(crate::needs_you::Pending::WorkPlan { item: 1, version: 1 })
+    );
+    let it = cancel(&f.ctx, 1, "cli").await.unwrap();
+    assert_eq!(it.run_state(), Some(RS::Cancelled));
+    assert!(cancel(&f.ctx, 1, "cli").await.is_err());
+    tick(&f).await;
+    assert!(!git::worktree_path(&f.ctx.cfg.clones_dir_path(), "acme/widget", 1).exists(), "the lead's clone is removed");
+}

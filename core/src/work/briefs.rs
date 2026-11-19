@@ -441,6 +441,90 @@ New messages to answer:\n{fresh}\n\
     }
 }
 
+/// What the lead may put in a plan for its repository (ADR-049 P3).
+#[derive(Debug, Clone)]
+pub struct LeadRules {
+    pub max_items: usize,
+    /// The result modes the repository allows.
+    pub modes: Vec<&'static str>,
+    /// Plans may have more than one item (the repository has a build check).
+    pub multi_item: bool,
+}
+
+/// The lead's brief (ADR-049 §3.2, package P3): the operator's goal for a
+/// run started from the terminal, the thread so far, and the plan format.
+/// The lead works in a read-only clone with the repository engineer's
+/// profile; its plan is data that code checks
+/// ([`super::planning::parse_plan`]).
+pub fn lead_brief(run: &Run, goal: &str, thread: &[RunMessage], new_up_to: i64, rules: &LeadRules) -> Result<String, BriefTooLong> {
+    let f = Fence::new();
+    let latest_v = (run.plan_version > 0).then_some(run.plan_version);
+    let mut history = String::new();
+    let mut fresh = String::new();
+    for m in thread {
+        let is_fresh = m.pending_agent == 1 && m.id <= new_up_to && matches!(m.author.as_str(), "operator" | "nucleus");
+        let body = history_body(m, latest_v);
+        let body = if is_fresh { body } else { clip(&body, HISTORY_MESSAGE_MAX) };
+        let entry = match (m.author.as_str(), m.via.as_str()) {
+            ("operator", via) => format!("[Operator (via {via}), {}]\n{body}\n\n", m.at),
+            ("agent", _) => format!("{}\n\n", f.wrap(&format!("your earlier reply, {}", m.at), &body)),
+            _ => format!("[Nucleus, {}]\n{body}\n\n", m.at),
+        };
+        if is_fresh {
+            fresh.push_str(&entry);
+        } else {
+            history.push_str(&entry);
+        }
+    }
+    let history = clip(&history, THREAD_MAX);
+    let latest = match run.plan_draft.as_deref().filter(|_| run.plan_version > 0) {
+        Some(p) => format!("Your latest plan (v{}, not approved yet), as Nucleus rendered it:\n{}", run.plan_version, f.wrap("latest plan", p)),
+        None => "No plan proposed yet.".into(),
+    };
+    let fresh = if fresh.is_empty() { "none: this is the first turn.\n".to_string() } else { fresh };
+    let multi = if rules.multi_item {
+        format!("1 to {} items", rules.max_items)
+    } else {
+        "exactly one item (this repository has no build command, so items cannot be built and joined separately)".to_string()
+    };
+    let brief = format!(
+        "[Nucleus run #{n} — plan on {repo}]\n\n\
+You are the lead of one run. Split the operator's goal into items that builders implement in separate \
+clones, in an order with dependencies, and propose the result of the run. Your working directory is a \
+read-only checkout of {repo} at its default branch; read the code you need. You change no file.\n\n\
+The operator's goal:\n{goal}\n\n\
+Your final message is shown to the operator. At most about 6 short lines of plain English, plus the plan \
+block. Ask a question instead of a plan when the goal is unclear. Never offer approving the plan or \
+cancelling the run as an option: those decisions come from Nucleus, not from you.\n\n\
+The plan is one JSON object between a line {PLAN_OPEN} and a line {PLAN_CLOSE}, nothing else inside:\n\
+{{\"result_mode\": \"draft_pr\", \"criteria\": {{\"change_size\": \"small\", \"schema_impact\": false, \
+\"security_impact\": false, \"public_api_impact\": false, \"confidence\": 0.9}}, \"items\": [{{\"key\": \"a\", \
+\"title\": \"...\", \"goal\": \"...\", \"level\": \"hard\", \"depends_on\": []}}]}}\n\
+- result_mode: one of {modes}. merge: Nucleus merges the joined result into the main branch; branch: the \
+joined branch stays unmerged; draft_pr: a draft pull request.\n\
+- criteria: the size of the whole change (small, medium, large), whether it touches a schema, security or a \
+public API, and your confidence (0 to 1).\n\
+- items: {multi}, in the order of the plan. key: 1 to 32 characters of a-z, 0-9 and -, unique. title: one \
+line, at most {title} characters. goal: the builder's whole brief for the item, at most {goal_max} \
+characters: what to change, where, the tests. level: hard (difficult or risky work) or simple (the rest). \
+depends_on: keys of items that must be joined before this one starts; no cycle.\n\
+- The whole plan is at most {limit} characters. It becomes plan v{next}. Nucleus checks it and refuses \
+a plan that breaks a rule, with the reason; then propose a corrected plan.\n\n\
+{latest}\n\n\
+Thread so far (oldest first):\n{history}\n\
+New messages to answer:\n{fresh}",
+        n = run.id,
+        repo = run.repo,
+        modes = rules.modes.join(", "),
+        title = super::planning::TITLE_MAX_CHARS,
+        goal_max = super::planning::GOAL_MAX_CHARS,
+        limit = PLAN_LIMIT,
+        next = run.plan_version + 1,
+        history = if history.is_empty() { "none\n".to_string() } else { history },
+    );
+    within_limit("lead", brief)
+}
+
 /// The implementation agent's brief. An approved plan is carried whole.
 pub fn implementation_brief(
     run: &Run,
@@ -931,6 +1015,8 @@ pub(crate) mod tests {
             released_via: None,
             plan_refused_chars: None,
             plan_refusals: 0,
+            machine: crate::work::store::MACHINE_ISSUE_STAGES.into(),
+            plan_result_mode: None,
         }
     }
 }

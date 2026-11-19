@@ -178,6 +178,7 @@ async fn fixture() -> Fixture {
         public_url: None,
         approvals: crate::config::ApprovalsConfig::default(),
         agents: crate::config::AgentsConfig::default(),
+        test_instance: false,
     };
     // A stand-in for tools/check-secrets.sh with the same interface: exit 2
     // and a `    - <category>:<value>` line for a hit. Like the real script
@@ -2579,6 +2580,7 @@ fn a_notice_carries_the_run_link_only_when_the_public_url_is_set() {
         findings: 0,
         waiting: true,
         discussion: false,
+        confirm_always: false,
     };
     let link = run_link(Some("https://dash.example.invalid"), 4);
     assert_eq!(
@@ -3451,6 +3453,7 @@ fn approval_answers_are_confirmed_when_runs_wait_or_numbers_clash() {
         findings: 0,
         waiting: true,
         discussion: false,
+        confirm_always: false,
     };
     let req = |n: i64| decide::ApprovalPending { request: n, agent: "tasks".into(), what: "run git push".into(), action_hash: "h".into(), dashboard_only: false };
     // One request alone, named: runs at once.
@@ -4216,3 +4219,5 @@ async fn a_revert_of_a_merged_pull_request_is_recorded_for_the_track_record() {
     // The poll time of a run no longer watched is removed (L8).
     assert!(store::meta(&f.ctx.db, "revertpoll:1").await.unwrap().is_none());
 }
+
+mod run_states;

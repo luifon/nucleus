@@ -68,6 +68,9 @@ pub struct Pending {
     /// A discussion message reaches the refinement agent (now, or after a
     /// release for a run held during refinement).
     pub discussion: bool,
+    /// An approval is always confirmed by a fixed question first, whatever
+    /// the input kind: a plan whose result mode is merge (ADR-049 P3).
+    pub confirm_always: bool,
 }
 
 /// One open approval request in the list of pending decisions (ADR-040
@@ -471,7 +474,8 @@ pub fn confirm_text(t: &WorkTexts, p: &Pending, decision: Decision, link: &str) 
     let text = match decision {
         Decision::ApprovePlan => {
             let v = p.plan_version.unwrap_or(0).to_string();
-            super::fill(&t.confirm_approve_plan, &[("n", &n), ("version", &v), ("link", link)])
+            let template = if p.confirm_always { &t.confirm_approve_merge_plan } else { &t.confirm_approve_plan };
+            super::fill(template, &[("n", &n), ("version", &v), ("link", link)])
         }
         Decision::Release => super::fill(&t.confirm_release, &[("n", &n), ("count", &p.findings.to_string()), ("link", link)]),
         Decision::Cancel => super::fill(&t.confirm_cancel, &[("n", &n), ("link", link)]),

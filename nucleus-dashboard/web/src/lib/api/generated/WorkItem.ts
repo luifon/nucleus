@@ -130,4 +130,16 @@ hold_hash: string | null, held_at: string | null,
  * The fingerprint the operator released: the item continues while the
  * hidden content it carries is exactly this.
  */
-released_hash: string | null, released_at: string | null, released_via: string | null, };
+released_hash: string | null, released_at: string | null, released_via: string | null,
+/**
+ * Which state machine drives the run: [`MACHINE_ISSUE_STAGES`] (the
+ * issue pipeline's stages, ADR-036) or [`MACHINE_RUN_STATES`] (the run
+ * states of ADR-049 §3, for runs `nucleus work start` creates).
+ */
+machine: string,
+/**
+ * The result mode of the latest plan version of a run on the run
+ * states (`merge`, `branch`, `draft_pr`), from its validated plan;
+ * `None` without one. The dashboard's decision board reads it.
+ */
+plan_result_mode: string | null, };

@@ -24,6 +24,18 @@ pub struct WorkRuns {
 /// read only in refinement.
 pub fn work_pending(run: &store::Run, waits_for_operator: bool) -> Option<Pending> {
     let n = run.id;
+    if run.on_run_states() {
+        // ADR-049 P3: planning is the run states' counterpart of refinement.
+        use crate::work::run_state::RunState as S;
+        return match run.run_state()? {
+            S::Planning if run.current_task_id.is_some() || !waits_for_operator => None,
+            S::Planning if run.plan_version > 0 && run.plan_draft.is_some() => Some(Pending::WorkPlan { item: n, version: run.plan_version }),
+            S::Planning => Some(Pending::WorkQuestion { item: n }),
+            S::Failed => Some(Pending::WorkStopped { item: n, stop: WorkStop::Failed }),
+            S::Blocked => Some(Pending::WorkStopped { item: n, stop: WorkStop::Blocked }),
+            _ => None,
+        };
+    }
     match run.stage() {
         RunState::Refinement if run.current_task_id.is_some() || !waits_for_operator => None,
         RunState::Refinement if run.plan_version > 0 && run.plan_draft.is_some() => {
@@ -63,7 +75,7 @@ impl Source for WorkRuns {
         let result = async {
             let mut out = Vec::new();
             for it in store::runs_in_operator_stages(&pool).await? {
-                let waits = it.stage() == RunState::Refinement
+                let waits = (it.stage == "refinement" || (it.on_run_states() && it.stage == "planning"))
                     && it.current_task_id.is_none()
                     && store::refinement_waits_for_operator(&store::messages(&pool, it.id).await?);
                 if let Some(p) = work_pending(&it, waits) {

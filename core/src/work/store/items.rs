@@ -689,6 +689,10 @@ pub(super) fn split_item_set(set: Vec<(&str, Val)>) -> (Vec<(&str, Val)>, ItemSe
 /// one item: it exists only for one-item runs driven by the old path. An
 /// error rolls back the caller's transaction with it.
 pub(super) async fn follow_old_stage_for_one_item_run(tx: &mut Tx<'_>, run_id: i64, item_set: &[(&'static str, Val)], reason: &str) -> Result<()> {
+    let machine: String = sqlx::query_scalar("SELECT machine FROM runs WHERE id = ?1").bind(run_id).fetch_one(&mut **tx).await?;
+    if machine != super::MACHINE_ISSUE_STAGES {
+        bail!("run #{run_id} is driven by the run states; only a run of the old stages follows them");
+    }
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM items WHERE run_id = ?1 ORDER BY seq").bind(run_id).fetch_all(&mut **tx).await?;
     let id = match ids.as_slice() {
         [] => insert_first_item(tx, run_id, None, None, reason).await?,

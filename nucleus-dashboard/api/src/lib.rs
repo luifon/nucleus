@@ -261,6 +261,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         tasks: settings.tasks.clone(),
         public_url: settings.public_urls.nucleus.clone(),
         approvals: settings.approvals.clone(),
+        test_instance: settings.instance.test,
         interpreter: Arc::new(nucleus_core::work::decide::SessionInterpreter {
             workspace_root: workspace_root.clone(),
             claude: settings.claude.clone(),
