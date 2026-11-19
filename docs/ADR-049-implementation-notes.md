@@ -3337,3 +3337,34 @@ write the review and secrets rows: nothing is written and the run waits for
 a real reviewer) and the fail-closed build check. Tests that need the
 sandbox tool are skipped with a stated reason where it is absent; on this
 Mac they run.
+
+### Rebase onto 7a11b69b (P10 and the P9 fix round)
+
+- **The run's lock.** P8's dispatch, collection, build check and clean-up
+  run only inside the tick's step of a run, which holds that run's lock
+  (`try_lock(run_lock_name(id))`), the same lock P10's publishing step runs
+  under; the runs the tick visits for node clones (`runs_with_node_clones`)
+  are stepped under it too. P8 does not touch the publishing step.
+- **"Ran sandboxed" (P9-01).** The node's run starts no sandbox; its answer
+  carries `CloneRan::sandboxed` from the node's `CommandRun::sandboxed`
+  (false today). The control plane does not take a node's `true`:
+  `remote::build_check` returns `CommandRun { sandboxed: false }` whatever
+  the node says, and the item's `build_sandboxed` is stored false, so a run
+  with an item built on a node is published as `branch`, never merged by
+  code, until the package "sandboxed commands" defines how a node's
+  sandbox is proven. Test: the two-node acceptance test reads
+  `build_sandboxed = 0` for both items.
+- **Files written into a clone or checkout on a node.** None: the node
+  makes clones and the build checkout with `git::prepare_clone_at` (a git
+  clone into a new folder), and writes its bundle and record files only into
+  its records folder (`create_new`, `O_NOFOLLOW`), outside every root. The
+  P9 rule (no-follow, create-only, a committed name blocks) has no node
+  write to apply to.
+- **Live folders on a node.** `nucleus node serve` registers its workspace
+  root, its generation folder and its `[[work.repos]] live_paths`
+  (`work::pipeline::register_live_folders`) before it serves, so every git
+  start of the clone routes (all through the guarded `git::git_command`)
+  refuses a folder inside one with `live-folder: …`. Test:
+  `a_node_runs_no_git_inside_a_live_folder`.
+- **Builder runner.** A collected item on a node gets `builder_runner` from
+  its task like a local one (the collection's shared record step).

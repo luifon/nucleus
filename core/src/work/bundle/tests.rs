@@ -983,3 +983,20 @@ async fn a_long_run_holds_no_connection_permit() {
 fn fresh_task() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
+
+/// P10's live-folder rule holds for the node's git starts: a clone made on
+/// a node whose clone root is inside a live folder is refused there.
+#[tokio::test]
+async fn a_node_runs_no_git_inside_a_live_folder() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let p = primary().await;
+        let n = node(true).await;
+        // This test's own folder only: the registration is per process.
+        git::add_live_folders(vec![n.root.clone()]);
+        let e = put_clone(&n.client, &fresh_task(), &p.mirror, REPO, &p.base, None).await.unwrap_err();
+        assert!(format!("{e:#}").contains("live-folder"), "{e:#}");
+        assert!(std::fs::read_dir(git::repo_dir(&n.root, REPO)).map(|d| d.filter_map(|e| e.ok()).all(|e| !e.file_name().to_string_lossy().starts_with("clone-"))).unwrap_or(true));
+    })
+    .await
+    .expect("time limit");
+}

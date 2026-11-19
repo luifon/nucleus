@@ -253,6 +253,13 @@ async fn a_two_item_run_builds_one_item_on_each_node_and_joins_as_built_locally(
         assert!(decide(&req("POST", format!("/v1/clones/{cid}/prepare"), &host), &facts).is_err());
         tick_until(&f, "both items joined", |its| in_state(its, ItemState::Joined)).await;
         let remote_tree = integration_tree(&f).await;
+        // P9-01's fact: a build check on a node is recorded as the node
+        // stated it (package "sandboxed commands"): true when the node's own
+        // wrapper started the sandbox and saw it apply, which on this test
+        // machine depends on its sandbox tool.
+        let expect = crate::sandbox::command::mechanism().is_some() as i64;
+        let sandboxed: Vec<i64> = sqlx::query_scalar("SELECT COALESCE(build_sandboxed, 0) FROM items WHERE run_id = 1").fetch_all(&f.ctx.db).await.unwrap();
+        assert_eq!(sandboxed, vec![expect, expect]);
         // The node clones are deleted after the join.
         for it in run_items(&f).await {
             assert!(!Path::new(it.clone_path.as_deref().unwrap()).exists(), "the clone of {} is still on its node", it.key);

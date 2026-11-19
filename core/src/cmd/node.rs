@@ -104,6 +104,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             // Clone roots, session roots, the records folder and the
             // workspace kept apart (ADR-049 P4 fix round).
             crate::node::clones::check_folders(&cfg, &ws)?;
+            // The live-folder rule of the guarded git start (ADR-049 P10)
+            // holds on a node too: its workspace root, its generation folder
+            // and its `[[work.repos]] live_paths` (P8, after the rebase onto
+            // P10).
+            crate::work::pipeline::register_live_folders(&ws, &settings.generations.dir_path(&ws), &settings.work);
             let identity: Arc<dyn identity::IdentityProvider> = Arc::from(identity::from_config(&cfg)?);
             let host = Arc::new(server::LiveHost::new(&settings, ws.clone()));
             let state = server::NodeState::new(cfg.clone(), ws, host, identity).with_approvals(settings.approvals.clone())

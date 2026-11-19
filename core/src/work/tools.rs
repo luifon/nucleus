@@ -350,7 +350,10 @@ mod tests {
     fn work_starts_processes_only_at_the_listed_places() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/work");
         let mut found = Vec::new();
+        // The work code's own folder, and the command sandbox it calls to
+        // run repository commands (package "sandboxed commands").
         let mut stack = vec![root.clone()];
+        let extra = [("../sandbox/command.rs", root.join("../sandbox/command.rs"))];
         while let Some(dir) = stack.pop() {
             for e in std::fs::read_dir(&dir).unwrap() {
                 let p = e.unwrap().path();
@@ -362,7 +365,15 @@ mod tests {
                 if !name.ends_with(".rs") || name.contains("tests") {
                     continue;
                 }
-                let text = std::fs::read_to_string(&p).unwrap();
+                scan(&name, &p, &mut found);
+            }
+        }
+        for (name, p) in &extra {
+            scan(name, p, &mut found);
+        }
+        fn scan(name: &str, p: &Path, found: &mut Vec<String>) {
+            {
+                let text = std::fs::read_to_string(p).unwrap();
                 // Test modules at the end of a file are not production code.
                 let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                 for (i, line) in code.lines().enumerate() {
@@ -397,7 +408,18 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                // The repository's own test command (`sh -c`), not git or gh.
+                // The sandbox's probe: the sandbox tool (`sandbox-exec` or
+                // `bwrap`) with a code-made profile or arguments and a fixed
+                // probe command; no agent text in its arguments.
+                "../sandbox/command.rs:Command::new(",
+                // The run's clean-up: `/usr/sbin/lsof -a -d cwd -u <uid>
+                // -Fpn` on macOS, fixed arguments and this process's user
+                // id; it reads working folders and passes nothing from an
+                // agent (review P9-03).
+                "../sandbox/command.rs:Command::new(",
+                "../sandbox/command.rs:std::process::Command",
+                // The repository's own test command (`sh -c`, or the
+                // sandbox tool around it), not git or gh.
                 "git.rs:Command::new(",
                 // The secret guard script (`bash`), not git or gh.
                 "publish.rs:Command::new(",
