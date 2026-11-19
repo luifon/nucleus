@@ -22,7 +22,8 @@
 //! | `POST /v1/clones` | reserve an item's clone; say which offered commits the node's mirror has |
 //! | `POST /v1/clones/{id}/bundle` | one part of the bundle of the clone's base |
 //! | `POST /v1/clones/{id}/prepare` | make the clone from the bundle, before any agent works in it |
-//! | `POST /v1/clones/{id}/run` | run the build or test command of the clone's repository from this node's own settings |
+//! | `POST /v1/clones/{id}/run` | start the build or test command of the clone's repository from this node's own settings, as a background job |
+//! | `GET /v1/clones/{id}/run` | the state and result of that run |
 //! | `POST /v1/clones/{id}/collect` | import the clone as one commit and keep its bundle |
 //! | `GET /v1/clones/{id}/bundle?offset=N` | one part of the collected commit's bundle |
 //! | `DELETE /v1/clones/{id}` | delete the clone this daemon made |
@@ -383,6 +384,11 @@ pub struct NodeState {
     /// The repositories of this node's own settings (`[[work.repos]]`):
     /// the only source of the commands a clone runs.
     pub(super) repo_commands: Vec<crate::config::WorkRepo>,
+    /// Runs of clones by clone id: `None` while running, then the result.
+    pub(super) runs: std::sync::Mutex<HashMap<String, Option<super::CloneRan>>>,
+    /// Runs at once (`[nodes] max_sessions`), apart from the connection
+    /// permits.
+    pub(super) run_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// One approval ask a hook waits on.
@@ -488,6 +494,7 @@ impl NodeState {
         let skew = cfg.clock_skew_secs;
         let state_dir = workspace_root.join("memory/node");
         let max_conn = cfg.max_connections.max(1);
+        let max_runs = (cfg.max_sessions as usize).max(1);
         let node = cfg.name.clone();
         Arc::new(Self {
             cfg,
@@ -509,6 +516,8 @@ impl NodeState {
             approvals: crate::config::ApprovalsConfig::default(),
             clone_locks: std::sync::Mutex::new(HashMap::new()),
             repo_commands: Vec::new(),
+            runs: std::sync::Mutex::new(HashMap::new()),
+            run_slots: Arc::new(tokio::sync::Semaphore::new(max_runs)),
         })
     }
 
@@ -533,11 +542,6 @@ impl NodeState {
         let mut s = Arc::try_unwrap(self).ok().expect("with_askers before the state is shared");
         s.askers = a;
         Arc::new(s)
-    }
-
-    /// Where the daemon keeps its records (`memory/node`).
-    pub(super) fn state_dir(&self) -> &Path {
-        &self.state_dir
     }
 
     /// The working directories of the sessions this daemon runs (known
@@ -1095,9 +1099,19 @@ async fn spawn_session(
             "this node's worker posture differs from the caller's ([claude] permission_mode / disallowed_tools); align the configurations",
         );
     }
-    let workdir = match resolve_workdir(req.workdir.as_deref(), &state.cfg.workdir_root_paths(), &state.workspace_root) {
-        Ok(w) => w,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    // A folder in a clone root must be exactly a prepared clone of this
+    // caller (its lock is held until the session is recorded); any other
+    // folder must be inside a session root (`[nodes] workdir_roots`).
+    let (workdir, _clone_guard) = match req.workdir.as_deref().map(Path::new) {
+        Some(p) => match super::clones::session_folder(&state, &caller, p).await {
+            Some(Ok((w, g))) => (w, Some(g)),
+            Some(Err(e)) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+            None => match resolve_workdir(req.workdir.as_deref(), &state.cfg.workdir_root_paths(), &state.workspace_root) {
+                Ok(w) => (w, None),
+                Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+            },
+        },
+        None => (state.workspace_root.clone(), None),
     };
     // Reserve a slot under the sessions lock, so two starts cannot both
     // take the last one.
@@ -1493,7 +1507,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/clones/{id}/bundle", post(super::clones::upload).get(super::clones::download))
         .route("/v1/clones/{id}/prepare", post(super::clones::prepare))
         .route("/v1/clones/{id}/collect", post(super::clones::collect))
-        .route("/v1/clones/{id}/run", post(super::clones::run))
+        .route("/v1/clones/{id}/run", post(super::clones::run).get(super::clones::run_status))
         .route("/v1/clones/{id}", axum::routing::delete(super::clones::delete))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1536,6 +1550,8 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    // The folder rules of the clone and session roots (fix round of P4).
+    super::clones::check_folders(&state.cfg, &state.workspace_root)?;
     state.reconcile().await;
     // Approvals of the workers (ADR-040 on ADR-047): without the socket
     // their actions that need the operator are refused, so a daemon that
@@ -1735,13 +1751,25 @@ pub(crate) mod tests {
         test_instance: bool,
         roots: Vec<String>,
     ) -> (Arc<NodeState>, Arc<FakeHost>) {
+        test_node_cfg(dir, ws, signer, max_sessions, test_instance, |c| c.workdir_roots = roots)
+    }
+
+    /// A test node whose settings `f` changes last.
+    pub fn test_node_cfg(
+        dir: &Path,
+        ws: &Path,
+        signer: &Signer,
+        max_sessions: u32,
+        test_instance: bool,
+        f: impl FnOnce(&mut NodesConfig),
+    ) -> (Arc<NodeState>, Arc<FakeHost>) {
         let mut cfg = NodesConfig::default();
         cfg.test_instance = test_instance;
         cfg.enabled = true;
         cfg.name = "homelab".into();
         cfg.max_sessions = max_sessions;
         cfg.callers = vec![test_caller(signer)];
-        cfg.workdir_roots = roots;
+        f(&mut cfg);
         let host = Arc::new(FakeHost::new(dir));
         (NodeState::new(cfg, ws.to_path_buf(), host.clone(), Arc::new(control_identity())).allow_any_peer(), host)
     }

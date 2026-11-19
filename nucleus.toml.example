@@ -607,8 +607,15 @@ enabled = false
 # bind = "100.64.0.10:7787"
 # Worker sessions this machine runs at once.
 # max_sessions = 4
-# A remote task's working directory must be inside one of these.
+# A remote task's working directory must be inside one of these (session
+# work that is not an item's clone).
 # workdir_roots = ["~/Development"]
+# Item clones this node makes for the work pipeline (ADR-049): the first
+# root is used. Keep it apart from workdir_roots, the workspace and the
+# records folder (none may contain another); the daemon refuses to start
+# otherwise. Both must be set for this node to keep clones.
+# clone_roots = ["~/nucleus-clones"]
+# clone_records_dir = "~/.nucleus-node/clone-records"
 # Executables probed on PATH for the capability report (missing = absent).
 # toolchains = ["cargo", "rustc", "node", "npm", "python3", "go", "git", "gh", "tmux", "claude"]
 # Declared capabilities: repos (reported when the path exists), logins,

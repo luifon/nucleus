@@ -24,7 +24,7 @@ use super::identity::IdentityProvider;
 use super::sign;
 use super::signer::{RequestSigner, SignRequest};
 use super::{AskRequest, Asked, ErrorBody, SpawnWorker, Spawned, Submitted, TranscriptChunk, TypeText};
-use super::{BundleChunk, CloneCollect, CloneCollected, CloneCreate, CloneCreated, ClonePrepare, ClonePrepared, CloneRan, CloneRun};
+use super::{BundleChunk, CloneCollect, CloneCollected, CloneCreate, CloneCreated, ClonePrepare, ClonePrepared, CloneRan, CloneRun, RunStatus};
 use crate::config::NodePeer;
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -378,10 +378,23 @@ impl NodeClient {
         self.call_some(reqwest::Method::GET, &Self::clone_path(id, &format!("/bundle?offset={offset}"))?, None, CALL_TIMEOUT).await
     }
 
-    /// Run the repository's configured command in the clone.
+    /// Run the clone's configured command: start the node's background run,
+    /// then read its state every 2 seconds until it ends (at most the time
+    /// limit plus a minute).
     pub async fn run_in_clone(&self, id: &str, req: &CloneRun) -> Result<CloneRan> {
-        let wait = Duration::from_secs(req.timeout_secs.saturating_add(60));
-        self.call_some(reqwest::Method::POST, &Self::clone_path(id, "/run")?, Some(serde_json::to_value(req)?), wait).await
+        let path = Self::clone_path(id, "/run")?;
+        let _: RunStatus = self.call_some(reqwest::Method::POST, &path, Some(serde_json::to_value(req)?), CALL_TIMEOUT).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(req.timeout_secs.saturating_add(60));
+        loop {
+            let st: RunStatus = self.call_some(reqwest::Method::GET, &path, None, POLL_TIMEOUT).await?;
+            if let (false, Some(r)) = (st.running, st.result) {
+                return Ok(r);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("node {}: the run did not end within its time limit", self.peer.name);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
 
     /// A signed POST of any JSON body (tests: requests the typed methods

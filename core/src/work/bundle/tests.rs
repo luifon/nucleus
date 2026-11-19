@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::node::client::tests::{client, start};
-use crate::node::server::tests::test_node_roots;
+use crate::node::server::tests::test_node_cfg;
 use crate::node::sign::Signer;
 use std::process::Command;
 use std::sync::Arc;
@@ -214,7 +214,7 @@ async fn forged_commits_are_refused_and_change_nothing() {
     let signed = raw.replacen("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n\n", 1);
     std::fs::write(f.git_dir.join("raw"), format!("{signed}\n")).unwrap();
     let with_sig = f.git("git hash-object -t commit -w --literally raw 2>/dev/null || git hash-object -t commit -w raw");
-    cases.push(("extra header", with_sig, None, "returned"));
+    cases.push(("extra header", with_sig, None, "header lines"));
 
     for (name, commit, bundle_base, want) in cases {
         let out = p.root.join(format!("{}.bundle", name.replace(' ', "-")));
@@ -302,6 +302,9 @@ struct Node {
     _d: tempfile::TempDir,
     root: PathBuf,
     ws: PathBuf,
+    records: PathBuf,
+    /// A session root (`[nodes] workdir_roots`), apart from the clone root.
+    sessions: PathBuf,
     state: Arc<crate::node::server::NodeState>,
     client: NodeClient,
     signer: Arc<Signer>,
@@ -315,17 +318,33 @@ async fn node(test_instance: bool) -> Node {
 /// [`node`] whose own settings give `acme/widget` the test command `cmd`
 /// (`None`: the node's settings name no repository).
 async fn node_cmd(test_instance: bool, cmd: Option<&str>) -> Node {
+    node_with(test_instance, cmd, |_| {}).await
+}
+
+/// [`node_cmd`] whose settings `f` changes last.
+async fn node_with(test_instance: bool, cmd: Option<&str>, f: impl FnOnce(&mut crate::config::NodesConfig)) -> Node {
     let d = tempfile::tempdir().unwrap();
     let base = d.path().canonicalize().unwrap();
-    let (root, ws) = (base.join("roots"), base.join("ws"));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::create_dir_all(&ws).unwrap();
+    let (root, ws, records, sessions) = (base.join("roots"), base.join("ws"), base.join("records"), base.join("sessions"));
+    for p in [&root, &ws, &sessions] {
+        std::fs::create_dir_all(p).unwrap();
+    }
     let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
-    let (state, _host) = test_node_roots(&ws, &ws, &signer, 4, test_instance, vec![root.to_string_lossy().into_owned()]);
+    let (r, rec, ses) = (root.to_string_lossy().into_owned(), records.to_string_lossy().into_owned(), sessions.to_string_lossy().into_owned());
+    let (state, _host) = test_node_cfg(&ws, &ws, &signer, 4, test_instance, |c| {
+        c.clone_roots = vec![r];
+        c.clone_records_dir = Some(rec);
+        c.workdir_roots = vec![ses];
+        f(c);
+    });
     let state = state.with_repo_commands(cmd.map(repo_cfg).into_iter().collect());
     let addr = start(state.clone()).await;
     let client = client(addr, signer.clone(), NODE_ID, "mac").with_instance(true);
-    Node { _d: d, root, ws, state, client, signer, addr }
+    Node { _d: d, root, ws, records, sessions, state, client, signer, addr }
+}
+
+fn record_files(n: &Node) -> usize {
+    std::fs::read_dir(&n.records).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".json")).count()).unwrap_or(0)
 }
 
 fn repo_cfg(cmd: &str) -> crate::config::WorkRepo {
@@ -369,7 +388,7 @@ async fn two_test_nodes_prepare_run_collect_verify_and_delete() {
         commits.push(commit);
         delete_clone(&n.client, &c).await.unwrap();
         assert!(!path.exists());
-        assert!(std::fs::read_dir(n.ws.join("memory/node/clones")).unwrap().next().is_none(), "the record is gone");
+        assert_eq!(record_files(n), 0, "the record is gone");
     }
     assert_ne!(commits[0], commits[1]);
 
@@ -524,6 +543,9 @@ async fn prepare_runs_once_and_a_working_session_blocks_the_clone() {
         .unwrap();
     assert!(format!("{:#}", run_in_clone(&n.client, &c, REPO, CommandKind::Tests, Duration::from_secs(5)).await.unwrap_err())
         .contains("works in this clone"));
+    // A session in the clone's repository folder or root cannot be started
+    // (H1), so a parent session never exists; the busy check covers one
+    // anyway (`the_busy_check_covers_parents_and_children`).
     assert!(collect_clone(&n.client, &p.mirror, &p.remote, &c, &s, &l, "refs/nucleus/run-1/item-a", None).await.is_err());
     assert!(delete_clone(&n.client, &c).await.is_err());
     n.client.close(&session.session_id).await.unwrap();
@@ -648,7 +670,7 @@ async fn every_clone_route_checks_the_caller_before_the_body() {
     assert!(as_live.create_clone(&req).await.is_err());
     assert!(live.client.create_clone(&req).await.is_err());
     for n in [&live, &test] {
-        assert!(!n.ws.join("memory/node/clones").exists(), "a clone record was written");
+        assert_eq!(record_files(n), 0, "a clone record was written");
     }
     // The same request from the matching kind is served.
     assert!(test.client.create_clone(&req).await.is_ok());
@@ -666,4 +688,290 @@ fn a_reserved_clone_answer_is_checked() {
     }
     let bad = crate::node::CloneCreated { clone_id: "../x".into(), ..ok };
     assert!(crate::node::client::check_clone_created("homelab", &bad).is_err());
+}
+
+// ── fix round of P4 ──────────────────────────────────────────────────────
+
+async fn spawn_in(n: &Node, dir: &Path) -> Result<crate::node::Spawned> {
+    n.client
+        .spawn_worker(&crate::node::SpawnWorker {
+            task_id: format!("{:032x}", rand_id()),
+            profile: "code".into(),
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            posture: crate::node::server::tests::FAKE_POSTURE.into(),
+        })
+        .await
+}
+
+fn rand_id() -> u128 {
+    uuid::Uuid::new_v4().as_u128()
+}
+
+/// H1: a session's folder in the clone root is exactly a prepared clone of
+/// the caller, never the mirror, the repository folder, the root, a folder
+/// inside a clone or a reserved clone; a session root works as before.
+#[tokio::test]
+async fn a_session_starts_only_at_a_prepared_clone_or_in_a_session_root() {
+    let p = primary().await;
+    let n = node(true).await;
+    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let repo_dir = git::repo_dir(&n.root, REPO);
+    let inside = PathBuf::from(&c.path).join("src");
+    for bad in [repo_dir.join("mirror.git"), repo_dir.clone(), n.root.clone(), inside] {
+        let e = spawn_in(&n, &bad).await.unwrap_err();
+        assert!(format!("{e:#}").contains("400"), "{}: {e:#}", bad.display());
+    }
+    // A reserved clone without its folder made yet.
+    let reserved = n.client.create_clone(&CloneCreate { repo: REPO.into(), base_sha: p.base.clone(), candidates: vec![] }).await.unwrap();
+    std::fs::create_dir_all(&reserved.path).unwrap();
+    assert!(spawn_in(&n, Path::new(&reserved.path)).await.is_err());
+    // The records folder and the workspace are outside every session root.
+    assert!(spawn_in(&n, &n.records).await.is_err());
+    // A session root and the prepared clone itself are accepted.
+    let ok = spawn_in(&n, &n.sessions).await.unwrap();
+    n.client.close(&ok.session_id).await.unwrap();
+    let ok = spawn_in(&n, Path::new(&c.path)).await.unwrap();
+    n.client.close(&ok.session_id).await.unwrap();
+}
+
+/// H1: the busy check holds for a session whose folder is the clone, is
+/// inside it, or contains it.
+#[test]
+fn the_busy_check_covers_parents_and_children() {
+    let clone = Path::new("/r/acme__widget/clone-x");
+    for w in ["/r/acme__widget/clone-x", "/r/acme__widget/clone-x/src", "/r/acme__widget", "/r"] {
+        assert!(crate::node::clones::overlaps(Path::new(w), clone), "{w}");
+    }
+    for w in ["/r/acme__widget/clone-y", "/r/acme__widget/clone-xy", "/s"] {
+        assert!(!crate::node::clones::overlaps(Path::new(w), clone), "{w}");
+    }
+}
+
+/// M2 and H1: the folder rules refused at start: a root that contains the
+/// workspace or the records folder, clone and session roots that contain
+/// one another, records inside the workspace, clone roots without records.
+#[tokio::test]
+async fn the_folder_rules_are_checked_at_start() {
+    let d = tempfile::tempdir().unwrap();
+    let b = d.path().canonicalize().unwrap();
+    let ws = b.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let cfg = |clone: Vec<String>, sess: Vec<String>, rec: Option<String>| {
+        let mut c = crate::config::NodesConfig::default();
+        c.clone_roots = clone;
+        c.workdir_roots = sess;
+        c.clone_records_dir = rec;
+        c
+    };
+    let ok = cfg(vec![s(b.join("clones"))], vec![s(b.join("dev"))], Some(s(b.join("records"))));
+    crate::node::clones::check_folders(&ok, &ws).unwrap();
+    for (name, bad) in [
+        ("clone root contains the workspace", cfg(vec![s(b.clone())], vec![], Some(s(b.join("..").join("records"))))),
+        ("session root contains the workspace", cfg(vec![], vec![s(b.clone())], None)),
+        ("clone root contains the records", cfg(vec![s(b.join("clones"))], vec![], Some(s(b.join("clones/records"))))),
+        ("session root contains the records", cfg(vec![s(b.join("clones"))], vec![s(b.join("dev"))], Some(s(b.join("dev/records"))))),
+        ("session root contains the clone root", cfg(vec![s(b.join("dev/clones"))], vec![s(b.join("dev"))], Some(s(b.join("records"))))),
+        ("clone root contains the session root", cfg(vec![s(b.join("clones"))], vec![s(b.join("clones/dev"))], Some(s(b.join("records"))))),
+        ("records in the workspace", cfg(vec![s(b.join("clones"))], vec![], Some(s(ws.join("records"))))),
+        ("clone roots without records", cfg(vec![s(b.join("clones"))], vec![], None)),
+    ] {
+        assert!(crate::node::clones::check_folders(&bad, &ws).is_err(), "{name}");
+    }
+    // The daemon refuses to serve with such settings.
+    let signer = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+    let (state, _) = test_node_cfg(&ws, &ws, &signer, 1, true, |c| {
+        c.clone_roots = vec![s(b.join("clones"))];
+        c.clone_records_dir = Some(s(b.join("clones/records")));
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Without the check the daemon would serve and never return: a time
+    // limit makes that a failure instead of a hang.
+    let served = tokio::time::timeout(Duration::from_secs(10), crate::node::server::serve(state, listener, std::future::pending())).await;
+    assert!(matches!(served, Ok(Err(_))), "the daemon did not refuse to start");
+}
+
+/// M2: a route never acts on a path from the record: a record edited to
+/// name another folder (with that folder's device and inode) makes delete
+/// refuse; the other folder stays.
+#[tokio::test]
+async fn an_edited_record_cannot_point_a_route_elsewhere() {
+    use std::os::unix::fs::MetadataExt;
+    let p = primary().await;
+    let n = node(true).await;
+    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let victim = n.root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+    let meta = std::fs::metadata(&victim).unwrap();
+    let rec_file = n.records.join(format!("{}.json", c.clone_id));
+    let mut rec: serde_json::Value = serde_json::from_slice(&std::fs::read(&rec_file).unwrap()).unwrap();
+    rec["path"] = serde_json::json!(victim.to_string_lossy());
+    rec["dev"] = serde_json::json!(meta.dev());
+    rec["ino"] = serde_json::json!(meta.ino());
+    std::fs::write(&rec_file, serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert!(delete_clone(&n.client, &c).await.is_err());
+    assert!(victim.join("keep.txt").is_file(), "delete removed a folder the record named");
+    assert!(PathBuf::from(&c.path).is_dir());
+    // The records folder is the daemon's own (0700).
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&n.records).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+/// M1: a bundle whose pack inflates past the limits (objects the commit
+/// does not need) or holds more objects than the limits allow is refused,
+/// and nothing enters the mirror.
+#[tokio::test]
+async fn a_pack_over_the_inflated_limits_is_refused() {
+    let p = primary().await;
+    let f = Forge::new(&p, "node.git");
+    let b = f.blob("new file");
+    let tree = f.tree_plus(&p.base, &format!("100644 blob {b}\tb.txt"));
+    let c = f.commit(&tree, &p.base, &spec().message);
+    let (s, l) = (spec(), limits());
+    let before = object_files(&p.mirror);
+    // 20 blobs of 900 KB of zeros: each under the per-file limit (1 MiB),
+    // 18 MB in all against a total of 8 MiB; the pack is a few KB.
+    let mut junk = Vec::new();
+    for i in 0..20 {
+        junk.push(f.git(&format!("head -c 900000 /dev/zero | tr '\\0' '{}' | git hash-object -w --stdin", (b'a' + i) as char)));
+    }
+    let pack_of = |extra: &[String], out: &Path| {
+        let mut ids = vec![c.clone(), tree.clone(), b.clone()];
+        ids.extend(extra.iter().cloned());
+        std::fs::write(f.git_dir.join("ids"), ids.join("\n") + "\n").unwrap();
+        f.git("git pack-objects --stdout < ids > pack.out");
+        let mut data = format!("# v2 git bundle\n-{} base\n{c} refs/nucleus/item-9\n\n", p.base).into_bytes();
+        data.extend(std::fs::read(f.git_dir.join("pack.out")).unwrap());
+        std::fs::write(out, data).unwrap();
+    };
+    let out = p.root.join("bomb.bundle");
+    pack_of(&junk, &out);
+    assert!(std::fs::metadata(&out).unwrap().len() < 1 << 20, "the test bundle is small");
+    let e = verify_and_install(&p.mirror, &p.remote, &out, &exp(&p, &c, &s, &l)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("inflate to more"), "{e:#}");
+    // More objects than the limits allow (max_files 3: at most 22).
+    let few = ImportLimits { max_files: 3, ..limits() };
+    let mut many = Vec::new();
+    for i in 0..30 {
+        many.push(f.blob(&format!("small {i}")));
+    }
+    let out = p.root.join("many.bundle");
+    pack_of(&many, &out);
+    let e = verify_and_install(&p.mirror, &p.remote, &out, &exp(&p, &c, &s, &few)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("objects, more than"), "{e:#}");
+    assert_eq!(object_files(&p.mirror), before);
+    assert!(!has_object(&p.mirror, &c) && !scratch_left(&p.mirror));
+}
+
+/// H2: the returned commit passes exactly the local import's tree rules
+/// (`git::check_tree_rules`): a case variant of `.gitmodules` at any depth,
+/// too many entries, a symlink over the per-file limit.
+#[tokio::test]
+async fn the_returned_tree_gets_the_local_import_rules() {
+    let p = primary().await;
+    let f = Forge::new(&p, "node.git");
+    let (s, l) = (spec(), limits());
+    let before = object_files(&p.mirror);
+    let modules = f.blob("[submodule \"x\"]\n\tpath = x\n\turl = https://example.invalid/x\n");
+    let nested = {
+        let sub = f.git(&format!("printf '100644 blob {modules}\\t.GitModules\\n' | git mktree"));
+        f.tree_plus(&p.base, &format!("040000 tree {sub}\tsub"))
+    };
+    let link = f.blob(&"x".repeat(64));
+    let cases = [
+        ("top-level case variant", f.tree_plus(&p.base, &format!("100644 blob {modules}\t.GITMODULES")), limits(), "case variant of .gitmodules"),
+        ("nested case variant", nested, limits(), "case variant of .gitmodules"),
+        ("entries", f.tree_plus(&p.base, &format!("100644 blob {link}\tb.txt")), ImportLimits { max_entries: 3, ..limits() }, "entries"),
+        ("symlink size", f.tree_plus(&p.base, &format!("120000 blob {link}\tlink")), ImportLimits { max_file_bytes: 32, ..limits() }, "per-file limit"),
+    ];
+    for (name, tree, lim, want) in cases {
+        let c = f.commit(&tree, &p.base, &s.message);
+        let out = p.root.join(format!("{}.bundle", name.replace(' ', "-")));
+        f.bundle(&[("refs/nucleus/item-9", &c)], &[&p.base], &out);
+        let e = verify_and_install(&p.mirror, &p.remote, &out, &exp(&p, &c, &s, &lim)).await.unwrap_err();
+        assert!(format!("{e:#}").contains(want), "{name}: {e:#}");
+        assert!(e.downcast_ref::<ImportRefused>().is_some(), "{name}");
+    }
+    let _ = l;
+    assert_eq!(object_files(&p.mirror), before);
+}
+
+/// H2: the tree rules on listings git itself would not write (a `.git`
+/// component in any case, a mode that is not a file, link, directory or
+/// submodule), checked directly on the shared function.
+#[test]
+fn the_shared_tree_rules_refuse_names_and_modes() {
+    let l = limits();
+    let oid = "a".repeat(40);
+    let rec = |mode: &str, kind: &str, size: &str, path: &str| format!("{mode} {kind} {oid} {size}\t{path}\0");
+    let base = format!("100644 blob {oid}\ta.txt\0");
+    let ok = rec("100644", "blob", "3", "a.txt");
+    git::check_tree_rules(ok.as_bytes(), base.as_bytes(), &l).unwrap();
+    for (path, mode) in [("x/.Git/config", "100644"), ("x/../y", "100644"), (".git", "100644"), ("dev", "020000"), ("sub/.gitModules", "100644")] {
+        let listing = format!("{ok}{}", rec(mode, "blob", "1", path));
+        assert!(git::check_tree_rules(listing.as_bytes(), base.as_bytes(), &l).is_err(), "{path} {mode}");
+    }
+}
+
+/// L1: the node's run uses the main branch's one rule for a command's
+/// environment (`git::run_command`: `git::COMMAND_ENV` plus the
+/// repository's `env_pass`), not the daemon's environment.
+#[tokio::test]
+async fn the_run_gets_the_command_environment_rule() {
+    let p = primary().await;
+    let n = node_cmd(true, Some("env")).await;
+    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let r = run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(r.status, "passed");
+    assert!(r.output.lines().any(|l| l.starts_with("PATH=")), "{}", r.output);
+    assert!(!r.output.contains("CARGO_MANIFEST_DIR"), "a variable of the daemon reached the command: {}", r.output);
+    for line in r.output.lines() {
+        let key = line.split('=').next().unwrap_or("");
+        assert!(git::COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&key), "{line}");
+    }
+    delete_clone(&n.client, &c).await.unwrap();
+}
+
+/// L2: when the ref is not at the expected old value, nothing is installed.
+#[tokio::test]
+async fn a_lost_compare_and_swap_installs_nothing() {
+    let p = primary().await;
+    let f = Forge::new(&p, "node.git");
+    let b = f.blob("new file");
+    let tree = f.tree_plus(&p.base, &format!("100644 blob {b}\tb.txt"));
+    let c = f.commit(&tree, &p.base, &spec().message);
+    let out = p.root.join("one.bundle");
+    f.bundle(&[("refs/nucleus/item-9", &c)], &[&p.base], &out);
+    sh(&p.mirror, &format!("git --git-dir=. update-ref refs/nucleus/run-1/item-a {}", p.base));
+    let before = object_files(&p.mirror);
+    let (s, l) = (spec(), limits());
+    let e = verify_and_install(&p.mirror, &p.remote, &out, &exp(&p, &c, &s, &l)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("moved"), "{e:#}");
+    assert_eq!(object_files(&p.mirror), before);
+    assert!(!has_object(&p.mirror, &c));
+}
+
+/// L3: a long run holds no connection permit: with one permit, other
+/// requests are served while the run goes on.
+#[tokio::test]
+async fn a_long_run_holds_no_connection_permit() {
+    let p = primary().await;
+    let n = node_with(true, Some("sleep 3"), |c| c.max_connections = 1).await;
+    let c = put_clone(&n.client, &p.mirror, REPO, &p.base, None).await.unwrap();
+    let path = format!("/v1/clones/{}/run", c.clone_id);
+    n.client.post_raw(&path, serde_json::json!({"repo": REPO, "kind": "build", "timeout_secs": 30})).await.unwrap();
+    n.client.health().await.unwrap();
+    // The clone is busy while it runs.
+    assert!(format!("{:#}", delete_clone(&n.client, &c).await.unwrap_err()).contains("run of this clone"));
+    let r = run_in_clone(&n.client, &c, REPO, CommandKind::Build, Duration::from_secs(1)).await;
+    assert!(r.is_err(), "a second run while one goes on is refused");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if delete_clone(&n.client, &c).await.is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the run did not end");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }

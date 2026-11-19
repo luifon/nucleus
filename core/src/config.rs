@@ -2362,10 +2362,23 @@ pub struct NodesConfig {
     /// tasks when the control plane places on itself).
     #[serde(default = "default_node_max_sessions")]
     pub max_sessions: u32,
-    /// Directories a remote task's working directory must be inside. Empty:
-    /// a remote task runs in this node's workspace root only.
+    /// Directories a remote task's working directory must be inside, for
+    /// session work that is not an item's clone. Empty: a remote task runs
+    /// in this node's workspace root only (or in a prepared clone).
     #[serde(default)]
     pub workdir_roots: Vec<String>,
+    /// Directories that hold the item clones this node makes (ADR-049
+    /// §3.2): the first one is used. Separate from `workdir_roots`; neither
+    /// may contain the other, the workspace root or `clone_records_dir`.
+    /// A session runs in a clone only at exactly a prepared clone's folder.
+    /// Empty: this node keeps no clones.
+    #[serde(default)]
+    pub clone_roots: Vec<String>,
+    /// Where the daemon keeps its clone records (the markers delete trusts):
+    /// outside every root and outside the workspace, created with owner-only
+    /// access. Unset: this node keeps no clones.
+    #[serde(default)]
+    pub clone_records_dir: Option<String>,
     /// Executables probed on PATH for the capability report. A missing one
     /// is absent from the report.
     #[serde(default = "default_node_toolchains")]
@@ -2587,6 +2600,14 @@ impl NodesConfig {
 
     pub fn workdir_root_paths(&self) -> Vec<PathBuf> {
         self.workdir_roots.iter().map(|r| expand_home(r)).collect()
+    }
+
+    pub fn clone_root_paths(&self) -> Vec<PathBuf> {
+        self.clone_roots.iter().map(|r| expand_home(r)).collect()
+    }
+
+    pub fn clone_records_path(&self) -> Option<PathBuf> {
+        self.clone_records_dir.as_deref().map(expand_home)
     }
 
     /// Every caller and peer names a full MagicDNS name and a login or tag.

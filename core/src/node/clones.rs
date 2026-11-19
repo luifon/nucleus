@@ -6,38 +6,57 @@
 //! checked before the body is read, then the signature. A clone belongs to
 //! the caller that reserved it; another caller gets 404.
 //!
-//! **Where a clone lives.** In the node's first `[nodes] workdir_roots`
-//! entry (canonical, outside the node's workspace root), with the layout
-//! of the control plane (`crate::work::git`): `<root>/<owner>__<name>/
-//! mirror.git` is the node's own mirror of the repository, fed only by
-//! bundles, and `<root>/<owner>__<name>/clone-<id>` is the clone. The path
-//! is derived from the clone id by the daemon, never taken from a request.
-//! Before each use the daemon checks that the path resolves to itself (no
-//! symlink in any component), lies inside the root, and (after prepare) is
-//! the directory it made, by device and inode.
+//! **Folders (fix round of P4).** Two separate settings: `[nodes]
+//! clone_roots` (the clones; the first is used) and `[nodes] workdir_roots`
+//! (other session work). `[nodes] clone_records_dir` holds the records.
+//! [`check_folders`] refuses, at the daemon's start and before every clone
+//! route, a configuration where a clone root and a session root contain
+//! one another, where any root contains the workspace root or the records
+//! folder, where the records folder is inside the workspace, or where a
+//! clone root is inside the workspace.
 //!
-//! **The marker.** Each clone has a record in `memory/node/clones/<id>.json`
-//! (mode 0600, outside the roots), written when it is reserved and
-//! completed at prepare with the directory's device and inode. Delete
-//! removes only the directory of that record, and only when it is still
-//! that directory; nothing is ever removed by a name pattern.
+//! **Where a clone lives.** `<root>/<owner>__<name>/mirror.git` is the
+//! node's own mirror of the repository, fed only by bundles, and
+//! `<root>/<owner>__<name>/clone-<id>` is the clone, with the layout of the
+//! control plane (`crate::work::git`). Every route recomputes the path from
+//! the configured root, the checked repository name and the id at the time
+//! of its action ([`clone_path`]), never from a request or a stored path,
+//! and checks that it resolves to itself (no symlink in any component),
+//! lies inside the root, and (after prepare) is the directory prepare made,
+//! by device and inode.
+//!
+//! **A session in a clone.** A worker session's folder inside a clone root
+//! must be exactly the folder of a prepared clone of the same caller
+//! ([`session_folder`]): never the mirror, the repository folder, the root,
+//! or a folder inside a clone. Collect, run and delete are refused while a
+//! session's folder is the clone, is inside it or contains it, and while a
+//! run of the clone is going on.
+//!
+//! **The marker.** Each clone has a record in `<clone_records_dir>/<id>.json`
+//! (the folder is created by the daemon with mode 0700, outside every root
+//! and outside the workspace, so no session of the node's work can write
+//! it), written when it is reserved and completed at prepare with the
+//! directory's device and inode. Delete removes only the recomputed folder
+//! of that record, and only when it is still that directory; nothing is
+//! removed by a name pattern.
 //!
 //! **Git.** Nucleus runs git in a clone only at prepare
 //! (`git::prepare_clone_at`), before any agent can work in it; prepare runs
 //! once per clone. Collect reads the clone only through `git::import` (the
 //! descriptor-relative, no-follow walk, the private snapshot and the import
-//! limits, which the control plane sends), into the node's mirror. Run
-//! names only the repository and the kind of command (build or tests); the
-//! command comes from this node's own settings (`[[work.repos]]`, on an
-//! installed node a root-owned file the workspace user cannot change), and
-//! a request carrying a command is refused. It runs with the rules of
-//! `git::run_command`: `sh -c` of that one configured string, no other
-//! argument, nothing from the request in it, its own process group, the
-//! session variables removed, a time limit. Collect, run and delete are refused while a session of this
-//! daemon works in the clone.
+//! limits, which the control plane sends), into the node's mirror.
+//!
+//! **Run.** The request names only the repository and the kind of command
+//! (build or tests); the command comes from this node's own settings
+//! (`[[work.repos]]`), and a request carrying a command is refused. It runs
+//! as a background job (the request returns at once, the caller polls
+//! `GET /v1/clones/{id}/run`), at most `[nodes] max_sessions` at once, with
+//! the rules of `git::run_command`: `sh -c` of that one configured string,
+//! no other argument, the environment of `git::COMMAND_ENV` plus the
+//! repository's `env_pass` names, its own process group, a time limit.
 
 use super::server::{err, write_private_json, CallerName, NodeState};
-use super::{BundleChunk, CloneCollect, CloneCollected, CloneCreate, CloneCreated, ClonePrepare, ClonePrepared, CloneRan, CloneRun};
+use super::{BundleChunk, CloneCollect, CloneCollected, CloneCreate, CloneCreated, ClonePrepare, ClonePrepared, CloneRan, CloneRun, RunStatus};
 use crate::work::bundle as wb;
 use crate::work::git::{self, CommitSpec, ImportRefused, Remote};
 use anyhow::{bail, Context, Result};
@@ -73,7 +92,8 @@ pub enum CloneState {
     Ready,
 }
 
-/// The marker of one clone (`memory/node/clones/<id>.json`).
+/// The marker of one clone (`<clone_records_dir>/<id>.json`). It holds no
+/// path: every route recomputes the clone's folder ([`clone_path`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneRecord {
     pub id: String,
@@ -81,8 +101,6 @@ pub struct CloneRecord {
     pub owner: String,
     pub repo: String,
     pub base_sha: String,
-    /// The clone's folder, derived from the id.
-    pub path: PathBuf,
     pub state: CloneState,
     /// Bytes of the base bundle received.
     pub received: u64,
@@ -133,24 +151,40 @@ impl From<anyhow::Error> for Refused {
 
 type Answer<T> = std::result::Result<T, Refused>;
 
-fn records_dir(state: &NodeState) -> PathBuf {
-    state.state_dir().join("clones")
+/// The records folder: `[nodes] clone_records_dir`, created by the daemon
+/// with mode 0700 (and set to it), a real directory of this user.
+fn records_dir(state: &NodeState) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let Some(dir) = state.cfg.clone_records_path() else {
+        bail!("this node has no [nodes] clone_records_dir; it keeps no clones");
+    };
+    if std::fs::symlink_metadata(&dir).is_err() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || meta.uid() != super::signer::current_uid() {
+        bail!("the clone records folder {} is not a directory of this user", dir.display());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
 }
 
-fn record_path(state: &NodeState, id: &str) -> PathBuf {
-    records_dir(state).join(format!("{id}.json"))
+fn record_path(state: &NodeState, id: &str) -> Result<PathBuf> {
+    Ok(records_dir(state)?.join(format!("{id}.json")))
 }
 
-fn in_bundle(state: &NodeState, id: &str) -> PathBuf {
-    records_dir(state).join(format!("{id}.in.bundle"))
+fn in_bundle(state: &NodeState, id: &str) -> Result<PathBuf> {
+    Ok(records_dir(state)?.join(format!("{id}.in.bundle")))
 }
 
-fn out_bundle(state: &NodeState, id: &str) -> PathBuf {
-    records_dir(state).join(format!("{id}.out.bundle"))
+fn out_bundle(state: &NodeState, id: &str) -> Result<PathBuf> {
+    Ok(records_dir(state)?.join(format!("{id}.out.bundle")))
 }
 
 fn save(state: &NodeState, rec: &CloneRecord) -> Result<()> {
-    write_private_json(&record_path(state, &rec.id), rec)
+    write_private_json(&record_path(state, &rec.id)?, rec)
 }
 
 /// The caller's own clone record, or 404.
@@ -159,16 +193,17 @@ fn load(state: &NodeState, caller: &str, id: &str) -> Answer<CloneRecord> {
     if !super::is_clone_id(id) {
         return Err(not_found());
     }
-    let bytes = std::fs::read(record_path(state, id)).map_err(|_| not_found())?;
+    let bytes = std::fs::read(record_path(state, id)?).map_err(|_| not_found())?;
     let rec: CloneRecord = serde_json::from_slice(&bytes).map_err(|e| Refused::from(anyhow::anyhow!("the clone record is unreadable: {e}")))?;
-    if rec.id != id || rec.owner != caller {
+    if rec.id != id || rec.owner != caller || git::check_repo_name(&rec.repo).is_err() {
         return Err(not_found());
     }
     Ok(rec)
 }
 
 fn all_records(state: &NodeState) -> Vec<CloneRecord> {
-    let Ok(rd) = std::fs::read_dir(records_dir(state)) else { return vec![] };
+    let Ok(dir) = records_dir(state) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     rd.flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
         .filter_map(|e| std::fs::read(e.path()).ok())
@@ -183,13 +218,76 @@ fn lock_of(state: &NodeState, key: &str) -> Arc<tokio::sync::Mutex<()>> {
     m.entry(key.to_string()).or_default().clone()
 }
 
-/// The folder the node keeps clones in: its first `[nodes] workdir_roots`
-/// entry, canonical, an existing directory outside the node's workspace
-/// root.
+/// `p` canonical where it exists (the rest appended).
+fn canon(p: &Path) -> PathBuf {
+    let mut existing = p.to_path_buf();
+    let mut rest = Vec::new();
+    while std::fs::symlink_metadata(&existing).is_err() {
+        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+            (Some(n), Some(parent)) => {
+                rest.push(n);
+                existing = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+    let mut out = existing.canonicalize().unwrap_or(existing);
+    for n in rest.into_iter().rev() {
+        out.push(n);
+    }
+    out
+}
+
+/// One of `a`, `b` contains the other (or they are equal).
+pub fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The folder rules of a node's settings (checked at the daemon's start and
+/// before every clone route). Pure apart from resolving symlinks.
+pub fn check_folders(cfg: &crate::config::NodesConfig, workspace_root: &Path) -> Result<()> {
+    let ws = canon(workspace_root);
+    let clone_roots: Vec<PathBuf> = cfg.clone_root_paths().iter().map(|p| canon(p)).collect();
+    let session_roots: Vec<PathBuf> = cfg.workdir_root_paths().iter().map(|p| canon(p)).collect();
+    let records = cfg.clone_records_path().map(|p| canon(&p));
+    for r in clone_roots.iter().chain(&session_roots) {
+        if !r.is_absolute() {
+            bail!("[nodes] root {} is not an absolute path", r.display());
+        }
+        if ws.starts_with(r) {
+            bail!("[nodes] root {} contains the workspace root {}; choose a folder that does not", r.display(), ws.display());
+        }
+        if let Some(rec) = &records {
+            if rec.starts_with(r) {
+                bail!("[nodes] root {} contains clone_records_dir {}; choose a folder outside every root", r.display(), rec.display());
+            }
+        }
+    }
+    for c in &clone_roots {
+        if let Some(s) = session_roots.iter().find(|s| overlaps(c, s)) {
+            bail!("[nodes] clone root {} and workdir root {} contain one another; keep them apart", c.display(), s.display());
+        }
+        if c.starts_with(&ws) {
+            bail!("[nodes] clone root {} is inside the workspace root; choose a folder outside it", c.display());
+        }
+    }
+    match &records {
+        Some(rec) if !rec.is_absolute() || rec.starts_with(&ws) => {
+            bail!("[nodes] clone_records_dir {} must be an absolute folder outside the workspace root", rec.display())
+        }
+        None if !clone_roots.is_empty() => bail!("[nodes] clone_roots needs [nodes] clone_records_dir"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The folder the node keeps clones in: its first `[nodes] clone_roots`
+/// entry, canonical, an existing directory, with the folder rules holding.
 pub fn clones_root(state: &NodeState) -> Result<PathBuf> {
-    let roots = state.cfg.workdir_root_paths();
+    check_folders(&state.cfg, &state.workspace_root)?;
+    let roots = state.cfg.clone_root_paths();
     let Some(first) = roots.first() else {
-        bail!("this node has no [nodes] workdir_roots; it keeps no clones");
+        bail!("this node has no [nodes] clone_roots; it keeps no clones");
     };
     let root = first.canonicalize().with_context(|| format!("the clone root {} does not exist", first.display()))?;
     if !root.is_dir() {
@@ -197,6 +295,16 @@ pub fn clones_root(state: &NodeState) -> Result<PathBuf> {
     }
     git::check_clones_dir(&root, &state.workspace_root)?;
     Ok(root)
+}
+
+/// The clone's folder, recomputed from the root, the checked repository name
+/// and the id.
+pub fn clone_path(root: &Path, rec: &CloneRecord) -> Result<PathBuf> {
+    git::check_repo_name(&rec.repo)?;
+    if !super::is_clone_id(&rec.id) {
+        bail!("not a clone id");
+    }
+    Ok(git::repo_dir(root, &rec.repo).join(format!("clone-{}", rec.id)))
 }
 
 /// The node's mirror of `repo`, and the remote it records (itself: the node
@@ -234,22 +342,69 @@ pub fn check_clone_path(path: &Path, root: &Path, dev_ino: Option<(u64, u64)>) -
     Ok(())
 }
 
-/// Refuse when a session of this daemon works in the clone.
-async fn not_busy(state: &NodeState, rec: &CloneRecord) -> Answer<()> {
-    if state.session_workdirs().await.iter().any(|w| w.starts_with(&rec.path)) {
+/// A run of the clone is going on.
+fn run_active(state: &NodeState, id: &str) -> bool {
+    state.runs.lock().unwrap().get(id).is_some_and(|j| j.is_none())
+}
+
+/// Refuse when a session of this daemon works in the clone (its folder is
+/// the clone, inside it, or contains it) or a run of it is going on.
+async fn not_busy(state: &NodeState, id: &str, path: &Path) -> Answer<()> {
+    if state.session_workdirs().await.iter().any(|w| overlaps(&canon(w), path)) {
         return Err(Refused::conflict("a worker session works in this clone"));
+    }
+    if run_active(state, id) {
+        return Err(Refused::conflict("a run of this clone is going on"));
     }
     Ok(())
 }
 
-/// The record's folder, checked against the path rule.
+/// The clone's folder, recomputed and checked against the path rule now.
 fn checked_ready(state: &NodeState, rec: &CloneRecord) -> Answer<PathBuf> {
     if rec.state != CloneState::Ready {
         return Err(Refused::conflict("the clone is not prepared"));
     }
     let root = clones_root(state)?;
-    check_clone_path(&rec.path, &root, Some((rec.dev, rec.ino))).map_err(|e| Refused(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
-    Ok(rec.path.clone())
+    let path = clone_path(&root, rec)?;
+    check_clone_path(&path, &root, Some((rec.dev, rec.ino))).map_err(|e| Refused(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    Ok(path)
+}
+
+/// The folder a worker session of `caller` may start in when it asked for
+/// `requested`: `None` when `requested` is not inside a clone root (the
+/// session-root rule applies, `server::resolve_workdir`); otherwise it must
+/// be exactly the folder of a prepared clone of `caller` that no run uses.
+/// The returned guard holds the clone's lock until the session is recorded,
+/// so a collect, run or delete cannot pass its busy check meanwhile.
+pub async fn session_folder(state: &NodeState, caller: &str, requested: &Path) -> Option<Result<(PathBuf, tokio::sync::OwnedMutexGuard<()>)>> {
+    let real = canon(requested);
+    let roots: Vec<PathBuf> = state.cfg.clone_root_paths().iter().map(|p| canon(p)).collect();
+    let root = roots.iter().find(|r| real.starts_with(r))?.clone();
+    let work = async {
+        let first = clones_root(state)?;
+        if root != first {
+            bail!("{} is in a clone root this node does not use", requested.display());
+        }
+        let rel: Vec<_> = real.strip_prefix(&root)?.components().collect();
+        let id = match rel.as_slice() {
+            [_, std::path::Component::Normal(leaf)] => leaf.to_string_lossy().strip_prefix("clone-").map(str::to_string),
+            _ => None,
+        };
+        let Some(id) = id.filter(|i| super::is_clone_id(i)) else {
+            bail!("a session in {} must start at exactly a prepared clone's folder", root.display());
+        };
+        let guard = lock_of(state, &format!("clone:{id}")).lock_owned().await;
+        let rec = load(state, caller, &id).map_err(|r| anyhow::anyhow!("{}", r.1))?;
+        let path = checked_ready(state, &rec).map_err(|r| anyhow::anyhow!("{}", r.1))?;
+        if path != real {
+            bail!("a session must start at exactly the clone's folder {}", path.display());
+        }
+        if run_active(state, &id) {
+            bail!("a run of this clone is going on");
+        }
+        Ok((path, guard))
+    };
+    Some(work.await)
 }
 
 fn reply<T: Serialize>(r: Answer<T>) -> Response {
@@ -284,7 +439,6 @@ async fn create_in(state: &NodeState, caller: &str, req: CloneCreate) -> Answer<
     if std::fs::symlink_metadata(&repo_dir).is_ok() && repo_dir.canonicalize().ok().as_deref() != Some(repo_dir.as_path()) {
         return Err(Refused(StatusCode::UNPROCESSABLE_ENTITY, format!("{} goes through a symlink; refused", repo_dir.display())));
     }
-    let path = repo_dir.join(format!("clone-{id}"));
     let (mirror, remote) = node_mirror(&root, &req.repo);
     let (has_base, have) = {
         let lock = lock_of(state, &format!("repo:{}", req.repo));
@@ -302,7 +456,6 @@ async fn create_in(state: &NodeState, caller: &str, req: CloneCreate) -> Answer<
         owner: caller.to_string(),
         repo: req.repo,
         base_sha: req.base_sha,
-        path: path.clone(),
         state: CloneState::Receiving,
         received: 0,
         dev: 0,
@@ -310,6 +463,7 @@ async fn create_in(state: &NodeState, caller: &str, req: CloneCreate) -> Answer<
         out_len: 0,
         created_unix: chrono::Utc::now().timestamp(),
     };
+    let path = clone_path(&root, &rec)?;
     save(state, &rec)?;
     tracing::info!(clone = %id, caller = %caller, "node: clone reserved");
     Ok(CloneCreated { clone_id: id, path: path.to_string_lossy().into_owned(), has_base, have })
@@ -321,8 +475,10 @@ fn sweep_reserved(state: &NodeState) {
     let now = chrono::Utc::now().timestamp();
     for rec in all_records(state) {
         if rec.state == CloneState::Receiving && now - rec.created_unix > RESERVED_MAX_AGE.as_secs() as i64 && super::is_clone_id(&rec.id) {
-            let _ = std::fs::remove_file(in_bundle(state, &rec.id));
-            let _ = std::fs::remove_file(record_path(state, &rec.id));
+            if let (Ok(b), Ok(r)) = (in_bundle(state, &rec.id), record_path(state, &rec.id)) {
+                let _ = std::fs::remove_file(b);
+                let _ = std::fs::remove_file(r);
+            }
         }
     }
 }
@@ -355,7 +511,7 @@ async fn upload_in(state: &NodeState, caller: &str, id: &str, chunk: BundleChunk
     if rec.received + data.len() as u64 > wb::MAX_BASE_BUNDLE_BYTES {
         return Err(Refused::bad("the bundle is larger than this node accepts"));
     }
-    let path = in_bundle(state, id);
+    let path = in_bundle(state, id)?;
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .create(rec.received == 0)
@@ -392,7 +548,7 @@ async fn prepare_in(state: &NodeState, caller: &str, id: &str, req: ClonePrepare
     if let Some(b) = &req.branch {
         git::check_branch_name(b).map_err(|e| Refused::bad(format!("{e:#}")))?;
     }
-    let bundle = in_bundle(state, id);
+    let bundle = in_bundle(state, id)?;
     if req.bundle_len != rec.received {
         return Err(Refused::bad(format!("{} bundle bytes were received, not {}", rec.received, req.bundle_len)));
     }
@@ -402,6 +558,7 @@ async fn prepare_in(state: &NodeState, caller: &str, id: &str, req: ClonePrepare
     let root = clones_root(state).map_err(|e| Refused::conflict(format!("{e:#}")))?;
     let (mirror, remote) = node_mirror(&root, &rec.repo);
     let repo_dir = git::repo_dir(&root, &rec.repo);
+    let path = clone_path(&root, &rec)?;
     let rlock = lock_of(state, &format!("repo:{}", rec.repo));
     let _rg = rlock.lock().await;
     std::fs::create_dir_all(&repo_dir).context("creating the repository folder")?;
@@ -419,9 +576,9 @@ async fn prepare_in(state: &NodeState, caller: &str, id: &str, req: ClonePrepare
     // The clone of an item, as the control plane makes one
     // (`git::prepare_clone_at`: detached at the base), then the requested
     // branch at the base; all before any agent works in it.
-    let made = match git::prepare_clone_at(&mirror, &rec.path, &rec.base_sha, &rec.base_ref()).await {
+    let made = match git::prepare_clone_at(&mirror, &path, &rec.base_sha, &rec.base_ref()).await {
         Ok(()) => match &req.branch {
-            Some(b) => match git::git(&rec.path, &["switch", "--quiet", "-c", b]).await {
+            Some(b) => match git::git(&path, &["switch", "--quiet", "-c", b]).await {
                 Ok(o) if o.ok => Ok(()),
                 Ok(o) => Err(anyhow::anyhow!("creating the branch failed: {}", o.stderr)),
                 Err(e) => Err(e),
@@ -430,17 +587,17 @@ async fn prepare_in(state: &NodeState, caller: &str, id: &str, req: ClonePrepare
         },
         Err(e) => Err(e),
     };
-    let checked = made.and_then(|_| check_clone_path(&rec.path, &root, None));
+    let checked = made.and_then(|_| check_clone_path(&path, &root, None));
     if let Err(e) = checked {
         // Only the folder this call made, at the derived path.
-        if std::fs::symlink_metadata(&rec.path).map(|m| m.is_dir()).unwrap_or(false) {
-            let _ = git::remove_clone(&rec.path);
+        if std::fs::symlink_metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+            let _ = git::remove_clone(&path);
         }
         return Err(Refused::from(e));
     }
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(&rec.path).context("reading the clone folder")?;
+        let meta = std::fs::symlink_metadata(&path).context("reading the clone folder")?;
         rec.dev = meta.dev();
         rec.ino = meta.ino();
     }
@@ -448,7 +605,7 @@ async fn prepare_in(state: &NodeState, caller: &str, id: &str, req: ClonePrepare
     save(state, &rec)?;
     let _ = std::fs::remove_file(&bundle);
     tracing::info!(clone = %id, caller = %caller, "node: clone prepared");
-    Ok(ClonePrepared { path: rec.path.to_string_lossy().into_owned(), base_sha: rec.base_sha })
+    Ok(ClonePrepared { path: path.to_string_lossy().into_owned(), base_sha: rec.base_sha })
 }
 
 pub async fn collect(
@@ -476,14 +633,14 @@ async fn collect_in(state: &NodeState, caller: &str, id: &str, req: CloneCollect
     let _g = lock.lock().await;
     let mut rec = load(state, caller, id)?;
     let path = checked_ready(state, &rec)?;
-    not_busy(state, &rec).await?;
+    not_busy(state, id, &path).await?;
     let root = clones_root(state)?;
     let (mirror, remote) = node_mirror(&root, &rec.repo);
     let rlock = lock_of(state, &format!("repo:{}", rec.repo));
     let _rg = rlock.lock().await;
     let spec = CommitSpec { author_name: req.author_name, author_email: req.author_email, message: req.message };
     let limits = wb::import_limits(&req.limits);
-    let out = out_bundle(state, id);
+    let out = out_bundle(state, id)?;
     let _ = std::fs::remove_file(&out);
     rec.out_len = 0;
     let imported = git::import(&mirror, &remote, &path, &rec.base_sha, rec.import_number(), &spec, &limits).await;
@@ -528,7 +685,7 @@ async fn download_in(state: &NodeState, caller: &str, id: &str, offset: u64) -> 
     if offset > rec.out_len {
         return Err(Refused::bad("the offset is past the bundle"));
     }
-    let mut f = std::fs::File::open(out_bundle(state, id)).context("opening the bundle")?;
+    let mut f = std::fs::File::open(out_bundle(state, id)?).context("opening the bundle")?;
     if f.metadata().context("reading the bundle")?.len() != rec.out_len {
         return Err(Refused::conflict("the bundle file does not match the record"));
     }
@@ -545,10 +702,16 @@ pub async fn run(
     AxPath(id): AxPath<String>,
     Json(req): Json<CloneRun>,
 ) -> Response {
-    reply(run_in(&state, &caller, &id, req).await)
+    match run_start(&state, &caller, &id, req).await {
+        Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
-async fn run_in(state: &NodeState, caller: &str, id: &str, req: CloneRun) -> Answer<CloneRan> {
+/// Start the run as a background job and answer at once: a long run holds
+/// no connection permit of the daemon. At most `[nodes] max_sessions` runs
+/// at once; the clone is busy until the run ends.
+async fn run_start(state: &Arc<NodeState>, caller: &str, id: &str, req: CloneRun) -> Answer<RunStatus> {
     if req.timeout_secs == 0 || req.timeout_secs > MAX_RUN_SECS {
         return Err(Refused::bad(format!("the time limit must be 1 to {MAX_RUN_SECS} seconds")));
     }
@@ -565,11 +728,40 @@ async fn run_in(state: &NodeState, caller: &str, id: &str, req: CloneRun) -> Ans
         return Err(Refused::conflict("the configured command is too long or has a NUL"));
     }
     let path = checked_ready(state, &rec)?;
-    not_busy(state, &rec).await?;
-    // The command's environment: the main rule of `git::run_command`
-    // (`git::COMMAND_ENV` and the repository's `env_pass`).
-    let r = git::run_command(&path, Some(&command), Duration::from_secs(req.timeout_secs), &env_pass).await?;
-    Ok(CloneRan { status: r.status.to_string(), output: r.output })
+    not_busy(state, id, &path).await?;
+    let Ok(slot) = state.run_slots.clone().try_acquire_owned() else {
+        return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "this node runs as many commands as it allows; try again later".into()));
+    };
+    state.runs.lock().unwrap().insert(id.to_string(), None);
+    let (st, key) = (state.clone(), id.to_string());
+    let timeout = Duration::from_secs(req.timeout_secs);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let ran = match git::run_command(&path, Some(&command), timeout, &env_pass).await {
+            Ok(r) => CloneRan { status: r.status.to_string(), output: r.output },
+            Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}") },
+        };
+        if let Some(j) = st.runs.lock().unwrap().get_mut(&key) {
+            *j = Some(ran);
+        }
+    });
+    Ok(RunStatus { running: true, result: None })
+}
+
+pub async fn run_status(
+    State(state): State<Arc<NodeState>>,
+    Extension(CallerName(caller)): Extension<CallerName>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let r = (|| {
+        load(&state, &caller, &id)?;
+        match state.runs.lock().unwrap().get(&id) {
+            None => Err(Refused(StatusCode::NOT_FOUND, "no run of this clone".into())),
+            Some(None) => Ok(RunStatus { running: true, result: None }),
+            Some(Some(r)) => Ok(RunStatus { running: false, result: Some(r.clone()) }),
+        }
+    })();
+    reply(r)
 }
 
 pub async fn delete(
@@ -587,13 +779,15 @@ async fn delete_in(state: &NodeState, caller: &str, id: &str) -> Answer<()> {
     let lock = lock_of(state, &format!("clone:{id}"));
     let _g = lock.lock().await;
     let rec = load(state, caller, id)?;
-    not_busy(state, &rec).await?;
     if rec.state == CloneState::Ready {
-        // Only the folder prepare made, and only when it is still that
-        // folder at the derived path; a symlink or another folder there is
+        // Only the folder prepare made, recomputed and checked now, and only
+        // when it is still that folder; a symlink or another folder there is
         // left alone and the delete is refused.
         let path = checked_ready(state, &rec)?;
+        not_busy(state, id, &path).await?;
         std::fs::remove_dir_all(&path).with_context(|| format!("removing {}", path.display()))?;
+    } else if run_active(state, id) {
+        return Err(Refused::conflict("a run of this clone is going on"));
     }
     if let Ok(root) = clones_root(state) {
         let (mirror, _) = node_mirror(&root, &rec.repo);
@@ -604,9 +798,10 @@ async fn delete_in(state: &NodeState, caller: &str, id: &str) -> Answer<()> {
             let _ = wb::set_ref(&mirror, &git::item_ref(rec.import_number()), None).await;
         }
     }
-    let _ = std::fs::remove_file(in_bundle(state, id));
-    let _ = std::fs::remove_file(out_bundle(state, id));
-    std::fs::remove_file(record_path(state, id)).context("removing the clone record")?;
+    let _ = std::fs::remove_file(in_bundle(state, id)?);
+    let _ = std::fs::remove_file(out_bundle(state, id)?);
+    std::fs::remove_file(record_path(state, id)?).context("removing the clone record")?;
+    state.runs.lock().unwrap().remove(id);
     tracing::info!(clone = %id, caller = %caller, "node: clone deleted");
     Ok(())
 }

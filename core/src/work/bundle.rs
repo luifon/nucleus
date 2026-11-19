@@ -13,17 +13,18 @@
 //!   ([`commit_bundle`]).
 //! - **Into the control plane's mirror.** The control plane trusts nothing
 //!   the node returns. [`verify_and_install`] reads the bundle's header
-//!   itself, unpacks the objects into a quarantine object directory (the
-//!   mirror's objects only as an alternate), and checks: exactly one ref and
-//!   one prerequisite, the prerequisite is the expected base, the commit has
-//!   exactly that one parent and only the tree, parent, author and committer
-//!   headers, the author, committer and message are the expected ones, the
-//!   tree is within the import limits, its submodule entries, `.gitmodules`
-//!   and `CLAUDE.local.md` files equal the base's, and every object the
-//!   commit needs is present. Only then are the objects the commit needs
-//!   (and no other object of the bundle) packed into the mirror and the ref
-//!   set, with a compare-and-swap on its old value. A failed check removes
-//!   the quarantine and changes nothing in the mirror.
+//!   itself (exactly one ref and one prerequisite, the expected base),
+//!   refuses a pack with more objects than the limits allow, indexes the
+//!   pack into a quarantine object folder (`index-pack --strict
+//!   --max-input-size`, no loose objects), reads every object's inflated
+//!   size from the index and refuses one over the limits, checks the commit
+//!   (one parent, only the tree, parent, author and committer headers, the
+//!   configured identity and message) and applies to its tree the same rules
+//!   as the local import (`git::check_tree_rules`). Only then, after the
+//!   ref's old value is compared, are the objects the commit needs packed
+//!   into the mirror and the ref set by compare-and-swap; the pack is
+//!   removed again when that fails. A failed check removes the quarantine
+//!   and changes nothing in the mirror.
 //!
 //! A clone runs only the build or test command of its repository from the
 //! node's own settings; the control plane names the kind, never the text.
@@ -349,22 +350,110 @@ pub async fn verify_and_install(mirror: &Path, remote: &Remote, bundle: &Path, e
     r
 }
 
+/// Most objects a returned pack may hold: the commit, and at most one tree
+/// and one blob per file within the limits.
+pub fn max_objects(l: &ImportLimits) -> u64 {
+    (l.max_files as u64).saturating_mul(2).saturating_add(16)
+}
+
+/// Read the object count from a pack's 12-byte header (`PACK`, version 2
+/// or 3, count).
+fn pack_object_count(head: &[u8]) -> Result<u64> {
+    if head.len() < 12 || &head[..4] != b"PACK" || !matches!(u32::from_be_bytes([head[4], head[5], head[6], head[7]]), 2 | 3) {
+        bail!("the returned bundle holds no git pack");
+    }
+    Ok(u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as u64)
+}
+
 async fn verify_in(mirror: &Path, bundle: &Path, h: &Header, exp: &Expected<'_>, q: &Path) -> Result<String> {
-    use std::io::{Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom};
+    use tokio::io::AsyncWriteExt;
     let objects = q.join("objects");
     let objects_s = objects.to_string_lossy().into_owned();
     let mirror_objects = mirror.join("objects").to_string_lossy().into_owned();
     let env = [("GIT_OBJECT_DIRECTORY", objects_s.as_str()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror_objects.as_str())];
     let gd = vec![format!("--git-dir={}", mirror.display())];
 
-    // Unpack into the quarantine only (fsck checks on every object).
+    // The object count, from the pack header, before git reads the pack.
     let mut pack = std::fs::File::open(bundle)?;
     pack.seek(SeekFrom::Start(h.pack_offset as u64))?;
-    let mut cmd = git::git_command(mirror, &gd, &["unpack-objects", "-q", "--strict"], &env)?;
-    cmd.stdin(std::process::Stdio::from(pack)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    let out = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await.context("git unpack-objects timed out")??;
+    let mut head = [0u8; 12];
+    (&mut pack).take(12).read_exact(&mut head).map_err(|_| anyhow::Error::new(ImportRefused("the returned bundle holds no git pack".into())))?;
+    let count = pack_object_count(&head).map_err(|e| anyhow::Error::new(ImportRefused(format!("{e:#}"))))?;
+    if count > max_objects(exp.limits) {
+        refuse!("the returned pack holds {count} objects, more than the import limits allow; nothing entered the mirror");
+    }
+    pack.seek(SeekFrom::Start(h.pack_offset as u64))?;
+
+    // Index the pack into the quarantine: git writes the pack itself (its
+    // compressed bytes, at most `--max-input-size`), not inflated loose
+    // objects; `--strict` runs fsck on every object; `--fix-thin` adds the
+    // delta bases from the mirror; objects above `core.bigFileThreshold`
+    // are streamed, not held in memory.
+    let big = format!("core.bigFileThreshold={}", exp.limits.max_file_bytes.max(1));
+    let max_input = format!("--max-input-size={}", max_commit_bundle_bytes(exp.limits));
+    let mut pre = gd.clone();
+    pre.extend(["-c".to_string(), big]);
+    let mut cmd = git::git_command(mirror, &pre, &["index-pack", "--stdin", "--fix-thin", "--strict", &max_input], &env)?;
+    cmd.stdin(std::process::Stdio::from(pack)).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await.context("git index-pack timed out")??;
     if !out.status.success() {
         refuse!("the returned objects failed git's checks: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let pack_hash = String::from_utf8_lossy(&out.stdout).split_whitespace().last().unwrap_or("").to_string();
+    let idx = objects.join("pack").join(format!("pack-{pack_hash}.idx"));
+    if !is_oid(&pack_hash) || !idx.is_file() {
+        bail!("git index-pack wrote no index");
+    }
+
+    // Every object's inflated size, from the index, before any other git
+    // command reads an object: blobs within the per-file and total limits,
+    // trees and the commit within the listing limit, no tag.
+    let idx_file = std::fs::File::open(&idx)?;
+    let mut cmd = git::git_command(mirror, &gd, &["show-index"], &env)?;
+    cmd.stdin(std::process::Stdio::from(idx_file)).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let listed = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await.context("git show-index timed out")??;
+    if !listed.status.success() {
+        bail!("git show-index failed: {}", String::from_utf8_lossy(&listed.stderr).trim());
+    }
+    let ids: Vec<String> =
+        String::from_utf8_lossy(&listed.stdout).lines().filter_map(|l| l.split_whitespace().nth(1)).filter(|o| is_oid(o)).map(str::to_string).collect();
+    if ids.len() as u64 > max_objects(exp.limits) {
+        refuse!("the returned pack holds more objects than the import limits allow; nothing entered the mirror");
+    }
+    let mut cmd = git::git_command(mirror, &gd, &["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], &env)?;
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("running git cat-file")?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let input = format!("{}\n", ids.join("\n"));
+    let writer = async move {
+        let r = stdin.write_all(input.as_bytes()).await;
+        drop(stdin);
+        r
+    };
+    let (w, sizes) = tokio::join!(writer, tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()));
+    w?;
+    let sizes = sizes.context("git cat-file timed out")??;
+    let (mut blobs, mut others) = (0u64, 0u64);
+    let other_cap = git::tree_listing_cap(exp.limits) as u64;
+    for line in String::from_utf8_lossy(&sizes.stdout).lines() {
+        let mut f = line.split(' ');
+        let (Some(_), Some(kind), Some(size)) = (f.next(), f.next(), f.next().and_then(|s| s.parse::<u64>().ok())) else {
+            bail!("unexpected git cat-file output");
+        };
+        match kind {
+            "blob" => {
+                if size > exp.limits.max_file_bytes {
+                    refuse!("a returned object is larger than the per-file limit of {} bytes; nothing entered the mirror", exp.limits.max_file_bytes);
+                }
+                blobs = blobs.saturating_add(size);
+            }
+            "tree" | "commit" => others = others.saturating_add(size),
+            _ => refuse!("the returned pack holds a {kind} object; nothing entered the mirror"),
+        }
+        if blobs > exp.limits.max_total_bytes || others > other_cap {
+            refuse!("the returned objects inflate to more than the import limits allow; nothing entered the mirror");
+        }
     }
 
     // The commit itself.
@@ -373,69 +462,50 @@ async fn verify_in(mirror: &Path, bundle: &Path, h: &Header, exp: &Expected<'_>,
     };
     let tree = check_commit(&raw, exp.base_sha, exp.spec)?;
 
-    // The tree: limits, submodules, .gitmodules, CLAUDE.local.md.
-    let cap = exp.limits.max_files.saturating_mul(1024).saturating_add(1 << 20);
-    let Some(new_listing) = git::run_capped(mirror, &gd, &["ls-tree", "-r", "-l", "-z", &tree], &env, cap).await? else {
+    // The tree: the same rules as the local import (`git::check_tree_rules`).
+    let cap = git::tree_listing_cap(exp.limits);
+    let Some(new_listing) = git::run_capped(mirror, &gd, &["ls-tree", "-r", "-t", "-l", "-z", &tree], &env, cap).await? else {
         refuse!("the returned tree lists more than the import limits allow; nothing entered the mirror");
     };
     let Some(base_listing) = git::run_capped(mirror, &gd, &["ls-tree", "-r", "-z", exp.base_sha], &env, cap.saturating_mul(2)).await? else {
         refuse!("the base tree lists more than the import limits allow; nothing entered the mirror");
     };
-    check_tree(&new_listing, &base_listing, exp.limits)?;
-    let modules = |t: String| {
-        let (gd, env) = (&gd, &env);
-        async move {
-            git::run(mirror, gd, &["rev-parse", "--verify", "--quiet", &format!("{t}:.gitmodules")], env)
-                .await
-                .map(|o| o.ok.then_some(o.stdout.trim().to_string()))
-        }
-    };
-    let base_links = git::gitlinks(&String::from_utf8_lossy(&base_listing), true);
-    let (base_mod, new_mod) = (modules(exp.base_sha.to_string()).await?, modules(tree.clone()).await?);
-    if (!base_links.is_empty() || base_mod.is_some() || new_mod.is_some()) && base_mod != new_mod {
-        refuse!("the returned commit modifies .gitmodules; Nucleus does not publish submodule changes");
-    }
+    git::check_tree_rules(&new_listing, &base_listing, exp.limits)?;
 
     // Every object the commit needs is present (in the quarantine or the
-    // mirror); objects of the bundle it does not need are dropped.
+    // mirror); only those enter the mirror.
     let Some(needed) = git::run_capped(mirror, &gd, &["rev-list", "--objects", exp.commit, &format!("^{}", exp.base_sha)], &env, cap.saturating_mul(2)).await?
     else {
         refuse!("the returned commit needs more objects than the import limits allow");
     };
-    let needed: std::collections::HashSet<String> = String::from_utf8_lossy(&needed)
-        .lines()
-        .filter_map(|l| l.split(' ').next())
-        .filter(|o| is_oid(o))
-        .map(str::to_string)
-        .collect();
-    drop_unneeded(&objects, &needed)?;
-    git::install_pack(mirror, &objects).await?;
+    let mut needed: Vec<String> =
+        String::from_utf8_lossy(&needed).lines().filter_map(|l| l.split(' ').next()).filter(|o| is_oid(o)).map(str::to_string).collect();
+    needed.sort();
+    needed.dedup();
+
+    // The ref's old value is checked before any object is installed, and
+    // the installed pack is removed again when the compare-and-swap fails.
+    let now = git::mirror_git(mirror, &[], &["rev-parse", "--verify", "--quiet", exp.target_ref], &[]).await?;
+    let current = now.ok.then(|| now.stdout.trim().to_string());
+    if current.as_deref() != exp.old {
+        bail!("{} moved while the commit was verified", exp.target_ref);
+    }
+    let installed = git::install_pack_of(mirror, &objects, &needed).await?;
     let zero = "0".repeat(exp.base_sha.len());
     let old = exp.old.unwrap_or(&zero);
-    let r = git::mirror_git(mirror, &[], &["update-ref", exp.target_ref, exp.commit, old], &[]).await?;
-    if !r.ok {
-        bail!("{} moved while the commit was verified: {}", exp.target_ref, r.stderr);
+    let r = git::mirror_git(mirror, &[], &["update-ref", exp.target_ref, exp.commit, old], &[]).await;
+    if !matches!(&r, Ok(o) if o.ok) {
+        // The index first: git ignores a pack without one.
+        for f in installed.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        let why = match r {
+            Ok(o) => o.stderr,
+            Err(e) => format!("{e:#}"),
+        };
+        bail!("{} moved while the commit was verified: {why}", exp.target_ref);
     }
     Ok(exp.commit.to_string())
-}
-
-/// Remove every loose object of the quarantine that is not in `needed`.
-fn drop_unneeded(objects: &Path, needed: &std::collections::HashSet<String>) -> Result<()> {
-    for d in std::fs::read_dir(objects)? {
-        let d = d?;
-        let dn = d.file_name().to_string_lossy().into_owned();
-        if dn.len() != 2 || !d.file_type()?.is_dir() {
-            continue;
-        }
-        for f in std::fs::read_dir(d.path())? {
-            let f = f?;
-            let id = format!("{dn}{}", f.file_name().to_string_lossy());
-            if !needed.contains(&id) {
-                std::fs::remove_file(f.path())?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Check a raw commit object: exactly the headers `tree`, one `parent`
@@ -470,62 +540,6 @@ pub fn check_commit(raw: &[u8], base_sha: &str, spec: &CommitSpec) -> Result<Str
         refuse!("the returned commit's message is not the code-owned message");
     }
     Ok(tree.to_string())
-}
-
-/// Check a tree listing (`ls-tree -r -l -z`) against the limits and the
-/// base listing (`ls-tree -r -z`): file count, each blob's size, the total,
-/// submodule entries equal to the base's, and every `CLAUDE.local.md` equal
-/// to the base's (none added, changed or removed). Pure.
-pub fn check_tree(listing: &[u8], base_listing: &[u8], limits: &ImportLimits) -> Result<()> {
-    struct Rec<'a> {
-        mode: &'a str,
-        oid: &'a str,
-        size: Option<u64>,
-        path: &'a [u8],
-    }
-    fn parse(listing: &[u8], with_size: bool) -> Result<Vec<Rec<'_>>> {
-        let mut out = Vec::new();
-        for rec in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-            let Some(tab) = rec.iter().position(|b| *b == b'\t') else { bail!("unexpected ls-tree record") };
-            let head = std::str::from_utf8(&rec[..tab]).context("unexpected ls-tree record")?;
-            let mut f = head.split_whitespace();
-            let (Some(mode), Some(_kind), Some(oid)) = (f.next(), f.next(), f.next()) else { bail!("unexpected ls-tree record") };
-            let size = if with_size { f.next().and_then(|s| s.parse::<u64>().ok()) } else { None };
-            out.push(Rec { mode, oid, size, path: &rec[tab + 1..] });
-        }
-        Ok(out)
-    }
-    let new = parse(listing, true)?;
-    let base = parse(base_listing, false)?;
-    let files = new.iter().filter(|r| r.mode != "160000").count();
-    if files > limits.max_files {
-        refuse!("the returned tree has more than {} files; nothing entered the mirror", limits.max_files);
-    }
-    let mut total: u64 = 0;
-    for r in new.iter().filter(|r| r.mode != "160000") {
-        let size = r.size.unwrap_or(0);
-        if size > limits.max_file_bytes {
-            refuse!("{} in the returned tree is larger than {} bytes; nothing entered the mirror", String::from_utf8_lossy(r.path), limits.max_file_bytes);
-        }
-        total = total.saturating_add(size);
-    }
-    if total > limits.max_total_bytes {
-        refuse!("the returned tree is larger than {} bytes in total; nothing entered the mirror", limits.max_total_bytes);
-    }
-    let pick = |v: &[Rec], f: &dyn Fn(&Rec) -> bool| -> Vec<(Vec<u8>, String, String)> {
-        let mut x: Vec<_> = v.iter().filter(|r| f(r)).map(|r| (r.path.to_vec(), r.mode.to_string(), r.oid.to_string())).collect();
-        x.sort();
-        x
-    };
-    let links = |r: &Rec| r.mode == "160000";
-    if pick(&new, &links) != pick(&base, &links) {
-        refuse!("the returned commit changes a submodule; Nucleus does not publish submodule changes");
-    }
-    let local = |r: &Rec| git::is_local_md(r.path);
-    if pick(&new, &local) != pick(&base, &local) {
-        refuse!("the returned commit changes a {}; it keeps the base version", git::LOCAL_MD);
-    }
-    Ok(())
 }
 
 // ── the control plane's calls of the node routes ─────────────────────────

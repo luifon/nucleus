@@ -256,6 +256,15 @@ pub fn configured_command(repos: &[crate::config::WorkRepo], repo: &str, kind: C
     cmd.map(|c| (c.to_string(), r.env_pass.clone()))
 }
 
+/// The state of a clone's run (`POST` starts it, `GET
+/// /v1/clones/{id}/run` reads it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunStatus {
+    pub running: bool,
+    #[serde(default)]
+    pub result: Option<CloneRan>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneRan {
     /// `passed`, `failed` or `timeout`.

@@ -847,7 +847,6 @@ async fn import_in(
     // directory on the same file system (the scratch directory).
     let ignore_case = super::snapshot::fs_ignores_case(scratch)?;
     let base = BaseTree::parse(&base_listing, ignore_case);
-    let base_links = gitlinks(&String::from_utf8_lossy(&base_listing), true);
 
     // Walk the clone ourselves (no git command reads it): descriptor-
     // relative, no-follow, one directory level at a time. Ignore files go
@@ -873,36 +872,20 @@ async fn import_in(
         bail!("git add failed: {}", out.stderr);
     }
     keep_base_local_md(mirror, &base_listing, &env).await?;
-    let staged = mirror_git(mirror, &pre, &["ls-files", "--stage", "-z"], &env).await?;
-    let staged_links = gitlinks(&staged.stdout, false);
-    for link in &staged_links {
-        match base_links.iter().find(|(p, _)| *p == link.0) {
-            None => refuse!("the change adds a submodule at {}; Nucleus does not publish submodule changes", link.0),
-            Some((_, sha)) if *sha != link.1 => {
-                refuse!("the change moves the submodule {} to another commit; Nucleus does not publish submodule changes", link.0)
-            }
-            Some(_) => {}
-        }
-    }
-    if let Some((p, _)) = base_links.iter().find(|(p, _)| !staged_links.iter().any(|(q, _)| q == p)) {
-        refuse!("the change deletes the submodule {p}; Nucleus does not publish submodule changes");
-    }
     let tree = mirror_git(mirror, &pre, &["write-tree"], &env).await?;
     if !tree.ok {
         bail!("git write-tree failed: {}", tree.stderr);
     }
     let tree = tree.stdout.trim().to_string();
-    // `.gitmodules` must stay byte-identical to the base when the base has
-    // submodules or either tree has the file (a changed URL is a submodule
-    // change).
-    let modules = |t: String| {
-        let env = &env;
-        async move { mirror_git(mirror, &[], &["rev-parse", "--verify", "--quiet", &format!("{t}:.gitmodules")], env).await.map(|o| o.ok.then_some(o.stdout.trim().to_string())) }
+    // The rules of every imported tree, the same function the control plane
+    // applies to a commit a node returns (`bundle::verify_and_install`):
+    // submodules, `.gitmodules`, `CLAUDE.local.md`, path names, modes and
+    // limits.
+    let Some(listing) = run_capped(mirror, &[format!("--git-dir={}", mirror.display())], &["ls-tree", "-r", "-t", "-l", "-z", &tree], &env, tree_listing_cap(limits)).await?
+    else {
+        refuse!("the imported tree lists more than the import limits allow; nothing was imported");
     };
-    let (base_mod, new_mod) = (modules(base_sha.to_string()).await?, modules(tree.clone()).await?);
-    if (!base_links.is_empty() || base_mod.is_some() || new_mod.is_some()) && base_mod != new_mod {
-        refuse!("the change modifies .gitmodules; Nucleus does not publish submodule changes");
-    }
+    check_tree_rules(&listing, &base_listing, limits)?;
     let base_tree = mirror_ok(mirror, &["rev-parse", &format!("{base_sha}^{{tree}}")]).await?;
     if tree == base_tree.trim() {
         return Ok(None);
@@ -923,6 +906,120 @@ async fn import_in(
     install_pack(mirror, &scratch.join("objects")).await?;
     mirror_ok(mirror, &["update-ref", target_ref, &sha]).await?;
     Ok(Some(sha))
+}
+
+/// Largest `ls-tree -r -t -l -z` output read for a tree within `limits`.
+pub fn tree_listing_cap(limits: &ImportLimits) -> usize {
+    limits.max_files.saturating_mul(2048).saturating_add(1 << 20)
+}
+
+/// The path-name rules of every imported path (`rel`: `/`-separated
+/// bytes): no empty, `.` or `..` component, no `.git` component in any
+/// letter case, and no letter-case variant of `.gitmodules`. Used by the
+/// walk, the snapshot copy and [`check_tree_rules`].
+pub fn check_path_name(rel: &[u8]) -> Result<()> {
+    let parts: Vec<&[u8]> = rel.split(|b| *b == b'/').collect();
+    if rel.is_empty() || parts.iter().any(|p| p.is_empty() || *p == b"." || *p == b".." || super::snapshot::is_dot_git(p)) {
+        refuse!("{} is not a path Nucleus imports; nothing was imported", String::from_utf8_lossy(rel));
+    }
+    let leaf = parts[parts.len() - 1];
+    if leaf.eq_ignore_ascii_case(b".gitmodules") && leaf != b".gitmodules" {
+        refuse!("{} is a case variant of .gitmodules; nothing was imported", String::from_utf8_lossy(rel));
+    }
+    Ok(())
+}
+
+/// The rules of an imported tree, applied by the local import to the tree
+/// it wrote and by the control plane to the tree of a commit a node
+/// returned (`super::bundle`). `listing` is `ls-tree -r -t -l -z` of the
+/// new tree, `base_listing` `ls-tree -r -z` of the base:
+///
+/// - every entry counts against `max_entries`, and every path passes
+///   [`check_path_name`];
+/// - modes: regular files (644, 755), symlinks, directories and submodule
+///   entries only;
+/// - files and symlinks (except `CLAUDE.local.md`, which keeps the base's)
+///   count against `max_files`, each length against `max_file_bytes`, the
+///   sum against `max_total_bytes`;
+/// - the submodule entries equal the base's (none added, moved or
+///   deleted);
+/// - `.gitmodules` equals the base's when the base has submodules or
+///   either tree has the file;
+/// - every `CLAUDE.local.md` (any letter case) equals the base's.
+pub fn check_tree_rules(listing: &[u8], base_listing: &[u8], limits: &ImportLimits) -> Result<()> {
+    struct Rec<'a> {
+        mode: &'a str,
+        oid: &'a str,
+        size: Option<u64>,
+        path: &'a [u8],
+    }
+    fn parse(listing: &[u8], with_size: bool) -> Result<Vec<Rec<'_>>> {
+        let mut out = Vec::new();
+        for rec in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = rec.iter().position(|b| *b == b'\t') else { bail!("unexpected ls-tree record") };
+            let head = std::str::from_utf8(&rec[..tab]).context("unexpected ls-tree record")?;
+            let mut f = head.split_whitespace();
+            let (Some(mode), Some(_kind), Some(oid)) = (f.next(), f.next(), f.next()) else { bail!("unexpected ls-tree record") };
+            let size = if with_size { f.next().and_then(|s| s.parse::<u64>().ok()) } else { None };
+            out.push(Rec { mode, oid, size, path: &rec[tab + 1..] });
+        }
+        Ok(out)
+    }
+    let new = parse(listing, true)?;
+    let base = parse(base_listing, false)?;
+    let mut entries = super::snapshot::EntryBudget { seen: 0, max: limits.max_entries };
+    let mut budget = super::snapshot::Budget { files: 0, bytes: 0 };
+    for r in &new {
+        entries.charge()?;
+        check_path_name(r.path)?;
+        match r.mode {
+            "040000" | "160000" => {}
+            "100644" | "100755" | "120000" => {
+                if !is_local_md(r.path) {
+                    budget.count_file(limits)?;
+                    let Some(size) = r.size else { bail!("ls-tree gave no size for {}", String::from_utf8_lossy(r.path)) };
+                    budget.add_known(size, r.path, limits)?;
+                }
+            }
+            _ => refuse!("{} is not a regular file or a symlink (a FIFO, socket or device); nothing was imported", String::from_utf8_lossy(r.path)),
+        }
+    }
+    let keyed = |v: &[Rec], f: &dyn Fn(&Rec) -> bool| -> Vec<(String, String)> {
+        let mut x: Vec<_> = v.iter().filter(|r| f(r)).map(|r| (String::from_utf8_lossy(r.path).into_owned(), r.oid.to_string())).collect();
+        x.sort();
+        x
+    };
+    let links = |r: &Rec| r.mode == "160000";
+    let (new_links, base_links) = (keyed(&new, &links), keyed(&base, &links));
+    for link in &new_links {
+        match base_links.iter().find(|(p, _)| *p == link.0) {
+            None => refuse!("the change adds a submodule at {}; Nucleus does not publish submodule changes", link.0),
+            Some((_, sha)) if *sha != link.1 => {
+                refuse!("the change moves the submodule {} to another commit; Nucleus does not publish submodule changes", link.0)
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((p, _)) = base_links.iter().find(|(p, _)| !new_links.iter().any(|(q, _)| q == p)) {
+        refuse!("the change deletes the submodule {p}; Nucleus does not publish submodule changes");
+    }
+    // `.gitmodules` stays byte-identical to the base when the base has
+    // submodules or either tree has the file (a changed URL is a submodule
+    // change).
+    let modules = |v: &[Rec]| v.iter().find(|r| r.path == b".gitmodules").map(|r| (r.mode.to_string(), r.oid.to_string()));
+    let (base_mod, new_mod) = (modules(&base), modules(&new));
+    if (!base_links.is_empty() || base_mod.is_some() || new_mod.is_some()) && base_mod != new_mod {
+        refuse!("the change modifies .gitmodules; Nucleus does not publish submodule changes");
+    }
+    let local = |v: &[Rec]| -> Vec<(Vec<u8>, String, String)> {
+        let mut x: Vec<_> = v.iter().filter(|r| is_local_md(r.path)).map(|r| (r.path.to_vec(), r.mode.to_string(), r.oid.to_string())).collect();
+        x.sort();
+        x
+    };
+    if local(&new) != local(&base) {
+        refuse!("the change modifies a {LOCAL_MD}; it keeps the base version");
+    }
+    Ok(())
 }
 
 /// Every loose object id in an object directory.
@@ -949,10 +1046,18 @@ fn loose_ids(objects: &Path) -> Result<Vec<String>> {
 /// by rename. Git ignores a pack without its index, so a crash leaves no
 /// half-visible objects.
 pub(super) async fn install_pack(mirror: &Path, objects: &Path) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
     let ids = loose_ids(objects)?;
+    install_pack_of(mirror, objects, &ids).await.map(|_| ())
+}
+
+/// Pack the objects `ids` (read from the object directory `objects`, the
+/// mirror's objects as an alternate) and install the pack in the mirror
+/// as [`install_pack`] does. Returns the installed files (empty for no
+/// ids), so a caller can remove them again.
+pub(super) async fn install_pack_of(mirror: &Path, objects: &Path, ids: &[String]) -> Result<Vec<PathBuf>> {
+    use tokio::io::AsyncWriteExt;
     if ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let out_dir = objects.join("nucleus-pack");
     std::fs::create_dir_all(&out_dir)?;
@@ -977,15 +1082,18 @@ pub(super) async fn install_pack(mirror: &Path, objects: &Path) -> Result<()> {
     let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let dest = mirror.join("objects/pack");
     std::fs::create_dir_all(&dest)?;
+    let mut installed = Vec::new();
     for ext in ["pack", "rev", "idx"] {
         let from = out_dir.join(format!("pack-{hash}.{ext}"));
         if from.exists() {
-            std::fs::rename(&from, dest.join(format!("pack-{hash}.{ext}"))).with_context(|| format!("installing pack-{hash}.{ext}"))?;
+            let to = dest.join(format!("pack-{hash}.{ext}"));
+            std::fs::rename(&from, &to).with_context(|| format!("installing pack-{hash}.{ext}"))?;
+            installed.push(to);
         } else if ext != "rev" {
             bail!("git pack-objects wrote no .{ext}");
         }
     }
-    Ok(())
+    Ok(installed)
 }
 
 /// The paths of the base tree: tracked files and links, their parent
@@ -1107,11 +1215,10 @@ async fn walk_clone(
                     let canon = join_rel(dir, b".gitignore");
                     super::snapshot::copy_ignore_file(&fd, &rel, &rules.join(std::ffi::OsStr::from_bytes(&canon)), limits.max_ignore_bytes, limits, budget)?;
                 }
-                // A `.gitmodules` that is not exactly the base's name would
-                // be read as `.gitmodules` on a case-insensitive checkout.
-                if name.eq_ignore_ascii_case(b".gitmodules") && name != b".gitmodules" {
-                    refuse!("{} is a case variant of .gitmodules; nothing was imported", String::from_utf8_lossy(&rel));
-                }
+                // The path-name rules of every imported tree (a case variant
+                // of `.gitmodules` would be read as `.gitmodules` on a
+                // case-insensitive checkout).
+                check_path_name(&rel)?;
                 let mut repo = false;
                 if kind == Kind::Dir {
                     std::fs::create_dir_all(rules.join(std::ffi::OsStr::from_bytes(&rel)))?;
@@ -1253,25 +1360,6 @@ pub async fn check_ignore(
         _ => bail!("git check-ignore failed: {}", String::from_utf8_lossy(&err).trim()),
     }
     Ok(buf.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect())
-}
-
-/// Submodule entries (mode 160000) of `ls-tree -r -z` (`tree` true) or
-/// `ls-files --stage -z` output: (path, commit).
-pub(super) fn gitlinks(out: &str, tree: bool) -> Vec<(String, String)> {
-    out.split('\0')
-        .filter_map(|rec| {
-            let (head, path) = rec.split_once('\t')?;
-            let mut f = head.split_whitespace();
-            let mode = f.next()?;
-            if mode != "160000" {
-                return None;
-            }
-            if tree {
-                f.next(); // "commit"
-            }
-            Some((path.to_string(), f.next()?.to_string()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

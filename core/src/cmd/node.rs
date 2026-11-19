@@ -101,6 +101,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 bail!("[nodes] tmux_session must differ from [tasks] tmux_session: the daemon ends unknown windows in its own session at start");
             }
             let ws = settings.workspace_root()?;
+            // Clone roots, session roots, the records folder and the
+            // workspace kept apart (ADR-049 P4 fix round).
+            crate::node::clones::check_folders(&cfg, &ws)?;
             let identity: Arc<dyn identity::IdentityProvider> = Arc::from(identity::from_config(&cfg)?);
             let host = Arc::new(server::LiveHost::new(&settings, ws.clone()));
             let state = server::NodeState::new(cfg.clone(), ws, host, identity).with_approvals(settings.approvals.clone())

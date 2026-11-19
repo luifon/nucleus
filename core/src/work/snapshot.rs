@@ -24,10 +24,34 @@ macro_rules! refuse {
     };
 }
 
-/// Bytes counted across one snapshot.
+/// Bytes counted across one snapshot (or one tree, `git::check_tree_rules`).
 pub struct Budget {
     pub files: usize,
     pub bytes: u64,
+}
+
+impl Budget {
+    /// Count one more file (or symlink) against `limits.max_files`.
+    pub fn count_file(&mut self, limits: &ImportLimits) -> Result<()> {
+        self.files += 1;
+        if self.files > limits.max_files {
+            refuse!("the clone has more than {} files; nothing was imported", limits.max_files);
+        }
+        Ok(())
+    }
+
+    /// Add a file's full length (known in advance: a symlink's target, a
+    /// blob's size) against the per-file and total limits.
+    pub fn add_known(&mut self, len: u64, name: &[u8], limits: &ImportLimits) -> Result<()> {
+        if len > limits.max_file_bytes {
+            refuse!("{} is longer than the per-file limit of {} bytes; nothing was imported", show(name), limits.max_file_bytes);
+        }
+        match self.bytes.checked_add(len) {
+            Some(t) if t <= limits.max_total_bytes => self.bytes = t,
+            _ => refuse!("the clone's files exceed the total limit; nothing was imported"),
+        }
+        Ok(())
+    }
 }
 
 fn show(p: &[u8]) -> String {
@@ -69,9 +93,7 @@ fn open_dir(parent: &OwnedFd, name: &[u8]) -> rustix::io::Result<OwnedFd> {
 pub fn copy_path(root: &OwnedFd, rel: &[u8], dest_root: &Path, limits: &ImportLimits, budget: &mut Budget, gitlink_dir: bool) -> Result<()> {
     let parts: Vec<&[u8]> = rel.split(|b| *b == b'/').filter(|p| !p.is_empty()).collect();
     let Some((leaf, dirs)) = parts.split_last() else { return Ok(()) };
-    if parts.iter().any(|p| *p == b"." || *p == b".." || is_dot_git(p)) {
-        refuse!("{} is not a path Nucleus imports; nothing was imported", show(rel));
-    }
+    super::git::check_path_name(&parts.join(&b'/'))?;
     let mut cur = open_dir(root, b".").context("opening the clone")?;
     let mut dest = dest_root.to_path_buf();
     for d in dirs {
@@ -92,25 +114,12 @@ pub fn copy_path(root: &OwnedFd, rel: &[u8], dest_root: &Path, limits: &ImportLi
         Err(rustix::io::Errno::NOENT) => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", show(rel))),
     };
-    let count = |budget: &mut Budget| -> Result<()> {
-        budget.files += 1;
-        if budget.files > limits.max_files {
-            refuse!("the clone has more than {} files; nothing was imported", limits.max_files);
-        }
-        Ok(())
-    };
+    let count = |budget: &mut Budget| -> Result<()> { budget.count_file(limits) };
     match FileType::from_raw_mode(st.st_mode) {
         FileType::Symlink => {
             count(budget)?;
             let link = rustix::fs::readlinkat(&cur, OsStr::from_bytes(leaf), Vec::new())?;
-            let len = link.as_bytes().len() as u64;
-            if len > limits.max_file_bytes {
-                refuse!("the symlink {} has a target longer than the per-file limit; nothing was imported", show(rel));
-            }
-            match budget.bytes.checked_add(len) {
-                Some(t) if t <= limits.max_total_bytes => budget.bytes = t,
-                _ => refuse!("the clone's files exceed the total limit; nothing was imported"),
-            }
+            budget.add_known(link.as_bytes().len() as u64, rel, limits)?;
             std::os::unix::fs::symlink(OsStr::from_bytes(link.as_bytes()), &target)?;
             Ok(())
         }
@@ -186,10 +195,22 @@ pub enum Kind {
 }
 
 /// The entry budget of one walk: every directory entry read counts,
-/// checked as it is read.
+/// checked as it is read (and every entry of a returned tree,
+/// `git::check_tree_rules`).
 pub struct EntryBudget {
     pub seen: usize,
     pub max: usize,
+}
+
+impl EntryBudget {
+    /// Count one more entry.
+    pub fn charge(&mut self) -> Result<()> {
+        self.seen += 1;
+        if self.seen > self.max {
+            refuse!("the clone has more than {} entries on disk; nothing was imported", self.max);
+        }
+        Ok(())
+    }
 }
 
 /// True when `name` is `.git`, in any letter case: git never reads or
@@ -211,10 +232,7 @@ pub fn read_entries(dir: &OwnedFd, budget: &mut EntryBudget) -> Result<Vec<(Vec<
     let mut d = rustix::fs::Dir::read_from(dir)?;
     while let Some(e) = d.read() {
         let e = e?;
-        budget.seen += 1;
-        if budget.seen > budget.max {
-            refuse!("the clone has more than {} entries on disk; nothing was imported", budget.max);
-        }
+        budget.charge()?;
         let name = e.file_name().to_bytes().to_vec();
         if name == b"." || name == b".." || name == b".git" {
             continue;

@@ -2210,7 +2210,7 @@ nodes (P8).
 |---|---|
 | `POST /v1/clones` | reserve a clone of `owner/name` at a base commit; the node chooses the id and the folder, and answers which of the offered commits (the base and its first-parent ancestors at distances 1, 2, 4, …) its own mirror already has |
 | `POST /v1/clones/{id}/bundle` | one part (128 KiB, base64) of the bundle of the base; parts arrive in order |
-| `POST /v1/clones/{id}/prepare` | check the bundle's length and SHA-256, fetch it into the node's mirror, make the clone with `git::prepare_clone`; once per clone |
+| `POST /v1/clones/{id}/prepare` | check the bundle's length and SHA-256, read it into the node's mirror (`index-pack`), make the clone with `git::prepare_clone_at`; once per clone |
 | `POST /v1/clones/{id}/run` | run the build or test command of the clone's repository, read from the node's own settings |
 | `POST /v1/clones/{id}/collect` | import the clone with `git::import` into the node's mirror as one commit on the base, with the identity, message and limits of the request, and keep a bundle of that one commit |
 | `GET /v1/clones/{id}/bundle?offset=N` | one part (4 MiB, base64) of the collected bundle |
@@ -2227,7 +2227,7 @@ the signature check and its body limit stay as they are.
 | Every clone route passes the tailnet peer, caller, machine and instance-kind checks before its body is read, then the signature check (a test node only with test peers, both directions). The routes are in the same router behind the same layer. | `core/src/node/server.rs` `router`, `auth_layer` → `pre_authenticate`, `check_instance`, `check_signature` |
 | A clone belongs to the caller that reserved it; another caller gets 404. | `core/src/node/clones.rs` `load` |
 | A clone lives only in the node's first `[nodes] workdir_roots` entry (canonical, outside the node's workspace root), at `<root>/<owner>__<name>/clone-<id>`, a path the daemon derives from the id. Before every use: the path resolves to itself (no symlink in any component), lies inside the root, and after prepare is the folder prepare made (device and inode). The repository folder must not be a symlink at reserve and prepare. | `core/src/node/clones.rs` `clones_root`, `check_clone_path`, `checked_ready`, `create_in`, `prepare_in` |
-| Git runs in a clone only at prepare, before any agent; prepare is refused once the clone exists. Collect reads the clone only through `git::import` (the same walk, snapshot, `.gitignore` handling and limits, no link followed, special files refused); the node writes no second walk. | `core/src/node/clones.rs` `prepare_in`, `collect_in`; `core/src/work/git.rs` `prepare_clone`, `import` |
+| Git runs in a clone only at prepare, before any agent; prepare is refused once the clone exists. Collect reads the clone only through `git::import` (the same walk, snapshot, `.gitignore` handling and limits, no link followed, special files refused); the node writes no second walk. | `core/src/node/clones.rs` `prepare_in`, `collect_in`; `core/src/work/git.rs` `prepare_clone_at`, `import` |
 | Collect, run and delete are refused while a session of the daemon works in the clone (sessions now record their working folder). | `core/src/node/clones.rs` `not_busy`; `core/src/node/server.rs` `Entry::workdir`, `SessionRecord::workdir` |
 | The control plane trusts nothing the node returns. The bundle's digest must match; its header is parsed by Nucleus (v2/v3, the mirror's object format, exactly one ref at the reported commit, exactly one prerequisite, the expected base); objects are unpacked with `--strict` into a quarantine object folder (the mirror's objects only as an alternate); the commit has exactly the headers tree, one parent (the base), author and committer (the configured identity) and the code-owned message; the tree is within `[work] import_max_*` (file count, each file, total); its submodule entries, `.gitmodules` and `CLAUDE.local.md` files equal the base's; every object the commit needs is present. Only then are those objects (no other object of the bundle) packed into the mirror, and the target ref is set by compare-and-swap. A failed check removes the quarantine and adds no object and no ref. | `core/src/work/bundle.rs` `collect_clone`, `verify_and_install`, `verify_in`, `parse_header`, `check_commit`, `check_tree`, `drop_unneeded` |
 | The command a clone runs is the node's own configured command: the request names only the repository (it must be the clone's) and the kind (`build` or `tests`); the node reads the command from its own `[[work.repos]]` and refuses when it has none; a request with any other field (a command text) is refused. It runs as `sh -c` of that one string with `git::run_command`'s rules (own process group, the environment of `git::COMMAND_ENV` plus the repository's `env_pass`, time limit, output tail); nothing from the request is in it. `build` is `WorkRepo::build_check_command`, `tests` is `test_command`. | `core/src/node/mod.rs` `CloneRun` (`deny_unknown_fields`), `configured_command`; `core/src/node/clones.rs` `run_in`; `core/src/node/server.rs` `NodeState::with_repo_commands`; `core/src/cmd/node.rs` (`serve`) |
@@ -2287,3 +2287,170 @@ refused); every clone route refused before its body for the other instance
 kind, an unknown caller and a bad signature. `core/src/tasks.rs`
 `a_remote_workdir_runs_on_its_node_in_that_folder`, and the changed
 `a_task_with_a_workdir_stays_on_this_machine`.
+
+## Package P4, fix round
+
+The review of 42c2e18b (2 high, 2 medium, 4 low). Every finding was
+confirmed against the code; none was wrong.
+
+### Two folder settings and the records folder (H1, M2)
+
+| Setting | Holds |
+|---|---|
+| `[nodes] clone_roots` | the item clones (the first entry is used): `<root>/<owner>__<name>/mirror.git` and `…/clone-<id>` |
+| `[nodes] workdir_roots` | other session work, as before |
+| `[nodes] clone_records_dir` | the clone records (the markers), created by the daemon with mode 0700; required when `clone_roots` is set |
+
+`clones::check_folders` refuses, at the daemon's start (`cmd/node.rs`,
+`server::serve`) and before every clone route (`clones::clones_root`): a
+clone root and a session root that contain one another (or are equal); any
+root that contains the workspace root or the records folder; a records
+folder inside the workspace; a clone root inside the workspace; clone roots
+without a records folder. Existing node settings whose `workdir_roots`
+contain the workspace root (for example `~`) are now refused at start.
+
+- A session's folder inside a clone root must be exactly the folder of a
+  prepared clone of the same caller, recomputed and checked with its device
+  and inode, and no run of it may be going on (`clones::session_folder`,
+  called by `server::spawn_session`; the clone's lock is held until the
+  session is recorded). The mirror, the repository folder, the root, a
+  folder inside a clone and a reserved clone are refused. Any other folder
+  must be inside a session root (`server::resolve_workdir`, unchanged).
+- The busy check of collect, run and delete refuses a session whose folder
+  is the clone, is inside it or contains it (`clones::overlaps`,
+  `clones::not_busy`), and a clone whose run is going on.
+- A record holds no path. Every route recomputes the clone's folder from the
+  configured root, the checked repository name and the id at the time of
+  its action (`clones::clone_path`, `clones::checked_ready`), then checks it
+  (no symlink, inside the root, device and inode).
+
+### The local import's rules on a returned commit (H2)
+
+The rules that can be checked on a tree are one function,
+`git::check_tree_rules`, with the path-name rule `git::check_path_name`
+and the limit counters `snapshot::Budget::count_file`, `Budget::add_known`
+and `snapshot::EntryBudget::charge`. The local import calls them on the tree
+it wrote (`git::import_in`; the walk and the snapshot copy call
+`check_path_name` and the counters too), and the control plane calls the
+same function on a returned commit's tree (`bundle::verify_in`). What the
+local path accepts did not change: the existing import tests pass
+unchanged.
+
+| Local import rule (CLAUDE.md Rule 14) | Local path | Returned commit |
+|---|---|---|
+| No link followed; symlinks stored as their target text | `snapshot::copy_path` (no-follow, `readlinkat`) | a tree holds a symlink only as a blob of mode 120000, which the control plane never checks out; its length counts against the per-file and total limits (`check_tree_rules`) |
+| Special files (FIFO, socket, device) refused | `walk_clone`, `snapshot::copy_path` | modes other than 100644, 100755, 120000, 040000, 160000 refused (`check_tree_rules`; also `index-pack --strict`) |
+| Hard links refused | `snapshot::copy_path` (`st_nlink > 1`) | not applicable: a tree has no hard links; a blob used at two paths is counted at each path |
+| Submodules: none added, moved or deleted | `check_tree_rules` (was the staged-index check) | `check_tree_rules` |
+| `.gitmodules` byte-identical to the base | `check_tree_rules` | `check_tree_rules` |
+| `.gitmodules` in any other letter case refused, at any depth | `walk_clone` → `check_path_name` | `check_tree_rules` → `check_path_name` (was missing: H2) |
+| `.git` in any letter case, `.`, `..`, empty components | `snapshot::read_entries`, `copy_path` → `check_path_name` | `check_tree_rules` → `check_path_name` (also `index-pack --strict`) |
+| Nested repositories refused | `walk_clone`, `copy_path` | covered by the `.git` name rule: a tree cannot hold a repository |
+| Ignore rules (`.gitignore`, `check-ignore --no-index`) | `walk_clone` | not applicable: they choose which files of a work tree are imported; a tree has only imported files, and the agent controls `.gitignore` in both cases |
+| `CLAUDE.local.md` keeps the base's version | `keep_base_local_md`, then `check_tree_rules` | `check_tree_rules` |
+| Entry limit (`import_max_entries`) | `snapshot::read_entries` → `EntryBudget::charge` | `check_tree_rules` → `EntryBudget::charge`, one per tree entry (was missing) |
+| File count, per-file and total bytes | `snapshot::copy_path`, `copy_limited` → `Budget` | `check_tree_rules` → `Budget::count_file`, `add_known`; before that, every object's size from the pack index (M1) |
+| Ignore-file limit (`import_max_ignore_bytes`) | `snapshot::copy_ignore_file` | not applicable (no ignore files are read) |
+
+### Inflated size and object count (M1)
+
+`bundle::verify_in` reads the object count from the pack header and refuses
+more than `bundle::max_objects` (two per file plus 16) before git reads the
+pack. The pack is then indexed into the quarantine with `git index-pack
+--stdin --fix-thin --strict --max-input-size=<limit>` and `-c
+core.bigFileThreshold=<import_max_file_bytes>`: git writes the pack itself
+(its compressed bytes) and an index, no loose objects. git's documentation:
+`--max-input-size=<size>` "Die, if the pack is larger than <size>"
+(git-index-pack(1)); `--strict` "Die, if the pack contains broken objects or
+links"; objects above `core.bigFileThreshold` "will generally be streamed
+when written … Commands that make use of this include … git-index-pack"
+(git-config(1)). git has no option for an inflated-size limit, so the size
+of every object is then read from the index (`git show-index`, `git cat-file
+--batch-check='%(objectname) %(objecttype) %(objectsize)'`) before any other
+git command reads an object: a blob over `import_max_file_bytes`, blobs over
+`import_max_total_bytes` in all, trees and the commit over the listing
+limit, or any tag object refuse the bundle; the quarantine is removed and
+nothing is installed. Residual: `--fix-thin` copies the delta bases the pack
+names from the mirror into the quarantine pack; that is bounded by the
+objects the mirror already holds.
+
+### Low findings
+
+- L1: the node's run route uses the main branch's rule for a command's
+  environment (`git::run_command`, package P6): `git::COMMAND_ENV` plus the
+  repository's `env_pass` names from the node's own settings. The command
+  still runs outside the worker sandbox, as the local test run does.
+- L2: the ref's current value is compared with the expected old value
+  before any object is installed; when the compare-and-swap itself then
+  fails, the installed pack files are removed again (index first)
+  (`bundle::verify_in`, `git::install_pack_of`).
+- L3: `POST /v1/clones/{id}/run` starts the run as a background job and
+  answers 202 at once; `GET /v1/clones/{id}/run` reads its state; the
+  client polls every 2 seconds (`NodeClient::run_in_clone`). At most
+  `[nodes] max_sessions` runs at once (`NodeState::run_slots`); the clone is
+  busy while it runs.
+- L4: the "extra header" case expects "header lines"; the busy check is
+  tested for a parent and a child folder.
+
+### Tests
+
+New in `core/src/work/bundle/tests.rs`:
+`a_session_starts_only_at_a_prepared_clone_or_in_a_session_root`,
+`the_busy_check_covers_parents_and_children` (H1);
+`the_returned_tree_gets_the_local_import_rules`,
+`the_shared_tree_rules_refuse_names_and_modes` (H2);
+`a_pack_over_the_inflated_limits_is_refused` (M1);
+`an_edited_record_cannot_point_a_route_elsewhere`,
+`the_folder_rules_are_checked_at_start` (M2);
+`the_run_gets_the_command_environment_rule` (L1),
+`a_lost_compare_and_swap_installs_nothing` (L2),
+`a_long_run_holds_no_connection_permit` (L3). The H1, H2, M1 and M2 start
+tests were each run once with their fix turned off and failed; the M2 start
+test first hung (the daemon served instead of refusing), so it now fails
+after a 10-second limit. `an_edited_record_cannot_point_a_route_elsewhere`
+was not run against the unfixed code: the record no longer has a path field,
+so the fix cannot be turned off by one change; its scenario is the review's
+proof against 42c2e18b.
+
+### Rebase onto d99ed479 (runner, P1–P7 and their fix rounds)
+
+P4 was rebased from bb0b84fd onto d99ed479. Where both lines did the same
+thing, the main branch's form was kept and P4 adapted:
+
+- **Command environment.** `git::run_tests` is P6's `git::run_command`; the
+  node's run route calls it with the repository's `env_pass` from the
+  node's own settings, so a command on a node gets the same environment as
+  on the control plane (`git::COMMAND_ENV` plus `env_pass`). P4's second
+  list `TEST_ENV_KEPT` is removed. `build` is
+  `WorkRepo::build_check_command`.
+- **Guarded git starts.** Every git command of `bundle.rs` and the node's
+  clone routes goes through `git::git_command`, so through `Pin::start`
+  (the test-instance guard) and the P5 fix-round settings: inherited
+  `GIT_*` removed, `GIT_NO_LAZY_FETCH=1`, `--no-lazy-fetch`, and
+  `git::LOCAL_ONLY` (every transport denied) for every command that is not
+  a network command. The node no longer fetches from the base bundle: its
+  pack is read with `git index-pack --stdin --fix-thin --strict` into the
+  node's mirror, a local command with `LOCAL_ONLY`, and the base is then
+  checked complete with `rev-list --objects`. The clone itself is
+  `git::prepare_clone_at` (P5), whose `clone` and `fetch` name the node's
+  mirror by its absolute path, as on the control plane; under a
+  test-instance guard such a path passes only inside the guard's clones
+  folder. The node daemon enters no guard today.
+- **Automatic maintenance.** `HARDENING` now also sets
+  `maintenance.auto=false` and `gc.auto=0`: the `fetch` inside
+  `prepare_clone_at` started git's automatic maintenance as a detached
+  process that kept writing in the new clone, so deleting a clone right
+  after it was made failed with "Directory not empty". This applies to
+  every work git command.
+- **Tree rules.** `git::check_tree_rules` is called by `import_in`, which
+  both `git::import` and P5's `git::import_to` use, so every builder
+  item's import and the resolve item's import (P7, `pipeline/run.rs`) pass
+  through it, as does a commit returned by a node. P7's clean join imports
+  nothing: it checks the merged tree's submodule entries and `.gitmodules`
+  against the run's base with `join::check_links` (kept as P7 wrote it).
+  Its inputs are the run's base and item commits that each passed the
+  import rules, and `merge-tree` adds no path name that neither side has,
+  so the name rules hold for the joined tree too.
+- **Names.** P4's clone and record code uses no run or item store types;
+  the node's import number and `refs/nucleus/base/<id>` are node-local
+  names and did not change.
