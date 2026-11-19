@@ -267,7 +267,7 @@ pub enum WorkerProfile {
     /// operator tasks).
     Agentic,
     /// Reads files only: no Bash, no file writes, no web access, no
-    /// subagents. The issue pipeline's eval and refinement agents.
+    /// subagents. The leads and reviewers of work runs.
     ReadOnly,
     /// Edits files and runs local commands in its working directory; no web
     /// tools and no commands that reach a remote (push, fetch, gh, curl…).

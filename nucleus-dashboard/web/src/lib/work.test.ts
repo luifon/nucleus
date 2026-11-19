@@ -58,9 +58,9 @@ const item = fixtureItem;
 
 describe("stage labels", () => {
   test("every stage has a plain label", () => {
-    const labels = ["queued", "eval", "refinement", "held", "implementation", "pr", "in_review", "merged", "not_merged", "blocked", "failed", "cancelled", "stale"].map(stageLabel);
+    const labels = ["queued", "planning", "held", "building", "testing", "reviewing", "publishing", "in_review", "merged", "not_merged", "blocked", "failed", "cancelled", "stale", "finished"].map(stageLabel);
     expect(labels).toEqual([
-      "Queued", "Evaluation", "Refinement", "Held", "Implementation", "Opening PR", "In review", "Merged", "Not merged", "Blocked", "Failed", "Cancelled", "Stale",
+      "Queued", "Planning", "Held", "Building", "Testing", "Reviewing", "Publishing", "In review", "Merged", "Not merged", "Blocked", "Failed", "Cancelled", "Stale", "Finished",
     ]);
   });
 
@@ -77,16 +77,16 @@ describe("next step", () => {
 
   test("the operator's turn, highlighted", () => {
     expect(step({ plan_version: 2, plan_draft: "x" })).toEqual({ text: "Your turn: approve plan v2 or reply", tone: "mine" });
-    expect(step({})).toEqual({ text: "Your turn: answer the agent's question", tone: "mine" });
+    expect(step({})).toEqual({ text: "Your turn: answer the lead's question", tone: "mine" });
     expect(step({ stage: "held" }).text).toBe("Your turn: review the hidden content, then release or cancel");
     expect(step({ stage: "in_review", pr_url: "https://example.invalid/acme/widget/pull/11" })).toEqual({ text: "Your turn: review PR #11", tone: "mine" });
     expect(step({ plan_version: 2, plan_draft: "x" }, null, { decision: "cancel" }).text).toContain("answer the question below");
   });
 
   test("working, with the time in the stage", () => {
-    expect(step({ stage: "eval" })).toEqual({ text: "Working: evaluation", tone: "working" });
-    expect(step({ stage: "implementation" }, "2026-09-26T11:47:00.000Z").text).toBe("Working: implementation, 13 min");
-    expect(step({ stage: "refinement", current_task_id: "t" }).text).toBe("Working: the agent is writing a reply");
+    expect(step({ stage: "queued" })).toEqual({ text: "Working: preparing", tone: "working" });
+    expect(step({ stage: "planning", current_task_id: "t" }).text).toContain("the lead is writing a plan");
+    expect(step({ stage: "building" }, "2026-09-26T11:47:00.000Z").text).toContain("13 min");
   });
 
   test("blocked, failed and finished", () => {
@@ -94,7 +94,7 @@ describe("next step", () => {
       text: "Blocked: the secret guard found pii-email — retry or cancel",
       tone: "down",
     });
-    expect(step({ stage: "failed", failed_stage: "pr", error: "tests failed" }).text).toBe("Failed in pr: tests failed — retry or cancel");
+    expect(step({ stage: "failed", failed_stage: "publishing", error: "tests failed" }).text).toBe("Failed in publishing: tests failed — retry or cancel");
     expect(step({ stage: "merged" })).toEqual({ text: "Merged", tone: "done" });
     expect(step({ stage: "not_merged" }).text).toBe("Not merged");
     expect(step({ stage: "cancelled" }).text).toBe("Cancelled");
@@ -102,12 +102,12 @@ describe("next step", () => {
 
   test("the stage start is the last transition to it", () => {
     const t = [
-      { to_stage: "refinement", at: "a" },
-      { to_stage: "implementation", at: "b" },
-      { to_stage: "refinement", at: "c" },
+      { to_stage: "planning", at: "a" },
+      { to_stage: "building", at: "b" },
+      { to_stage: "planning", at: "c" },
     ];
-    expect(stageSince(t, "refinement")).toBe("c");
-    expect(stageSince(t, "pr")).toBeNull();
+    expect(stageSince(t, "planning")).toBe("c");
+    expect(stageSince(t, "publishing")).toBeNull();
   });
 });
 
@@ -142,7 +142,7 @@ describe("compact thread entries", () => {
 describe("list filters", () => {
   const row = (id: number, stage: WorkItem["stage"], source = "github", repo = "acme/widget") => ({ ...item({ id, stage, repo }), source });
   const rows = [
-    row(1, "refinement"),
+    row(1, "planning"),
     row(2, "in_review"),
     row(3, "merged"),
     row(4, "not_merged"),
@@ -213,22 +213,22 @@ describe("plan approval", () => {
     expect(canApprovePlan(item())).toBe(false);
     expect(canApprovePlan(item({ plan_version: 2 }))).toBe(true);
     expect(canApprovePlan(item({ plan_version: 2, current_task_id: "abc" }))).toBe(false);
-    expect(canApprovePlan(item({ plan_version: 2, stage: "implementation" }))).toBe(false);
+    expect(canApprovePlan(item({ plan_version: 2, stage: "building" }))).toBe(false);
   });
   test("waiting text names the plan version", () => {
     expect(waitingOn(item({ plan_version: 3 }))).toBe("plan v3 waits for approval or a reply");
-    expect(waitingOn(item())).toBe("the agent asked for a reply");
+    expect(waitingOn(item())).toBe("the lead asked for a reply");
     expect(waitingOn(item({ current_task_id: "t" }))).toBeNull();
   });
 });
 
 describe("actions by stage", () => {
-  test("reply only during refinement", () => {
+  test("reply only in planning", () => {
     expect(canReply(item())).toBe(true);
-    expect(canReply(item({ stage: "pr" }))).toBe(false);
+    expect(canReply(item({ stage: "publishing" }))).toBe(false);
   });
   test("nothing waits for the operator once the pull request stage starts", () => {
-    expect(waitingOn(item({ stage: "pr", pr_url: "https://example.invalid/pull/1" }))).toBeNull();
+    expect(waitingOn(item({ stage: "publishing", pr_url: "https://example.invalid/pull/1" }))).toBeNull();
     expect(waitingOn(item({ stage: "closed", comment_state: "posted" }))).toBeNull();
   });
   test("retry for failed items, cancel for open ones", () => {
@@ -245,14 +245,15 @@ describe("display", () => {
     expect(stageKind(item({ stage: "failed" }))).toBe("down");
     expect(stageKind(item({ stage: "closed", pr_url: "https://example.invalid/pull/1" }))).toBe("ok");
     expect(stageKind(item({ stage: "closed" }))).toBe("idle");
-    expect(stageKind(item({ stage: "eval" }))).toBe("warn");
+    expect(stageKind(item({ stage: "planning", current_task_id: "t" }))).toBe("warn");
+    expect(stageKind(item({ stage: "building" }))).toBe("warn");
     expect(stageKind(item())).toBe("idle");
   });
   test("working items refresh", () => {
-    expect(isWorking(item({ stage: "eval" }))).toBe(true);
+    expect(isWorking(item({ stage: "building" }))).toBe(true);
     expect(isWorking(item())).toBe(false);
     expect(isWorking(item({ current_task_id: "t" }))).toBe(true);
-    expect(isWorking(item({ stage: "pr" }))).toBe(true);
+    expect(isWorking(item({ stage: "publishing" }))).toBe(true);
     expect(isWorking(item({ stage: "closed" }))).toBe(false);
   });
   test("labels", () => {
@@ -356,7 +357,7 @@ describe("item page", () => {
 
   test("the composer is open until the item is finished", () => {
     expect(canCompose(item())).toBe(true);
-    expect(canCompose(item({ stage: "implementation" }))).toBe(true);
+    expect(canCompose(item({ stage: "building" }))).toBe(true);
     expect(canCompose(item({ stage: "closed" }))).toBe(false);
   });
 
@@ -386,9 +387,9 @@ describe("item page", () => {
   test("a reply saved outside refinement carries the server's note", async () => {
     const note = "Saved. Item #4 is in implementation; the agent does not read it now.";
     const saved = await sendReply(4, "x", async () =>
-      fixtureReplyResult({ item: item({ stage: "implementation" }), reaches_agent: false, note }),
+      fixtureReplyResult({ item: item({ stage: "building" }), reaches_agent: false, note }),
     );
-    expect(saved).toEqual({ kind: "sent", item: item({ stage: "implementation" }), outcome: "discussion", note });
+    expect(saved).toEqual({ kind: "sent", item: item({ stage: "building" }), outcome: "discussion", note });
     const noNote = await sendReply(4, "x", async () => fixtureReplyResult({ reaches_agent: false, note: null }));
     expect(noNote.kind === "sent" && noNote.note).toBe("Saved in the thread. No agent reads it now.");
   });
@@ -443,7 +444,7 @@ describe("decision board", () => {
   });
 
   test("a run in planning (ADR-049): approve the shown version, continue discussing, cancel; merge asks once more", () => {
-    const run = (over: Partial<WorkItem>) => item({ machine: "run_states", stage: "planning", plan_version: 3, plan_draft: "Result mode: branch", ...over });
+    const run = (over: Partial<WorkItem>) => item({ stage: "planning", plan_version: 3, plan_draft: "Result mode: branch", ...over });
     const b = boardFor(run({ plan_result_mode: "branch" }));
     expect(keys(b)).toEqual(["approve", "discuss", "cancel"]);
     expect(b.kind === "board" && b.options[0].label).toBe("Approve plan v3");
@@ -457,11 +458,11 @@ describe("decision board", () => {
   });
 
   test("a run in building: request a change, cancel; finished is closed", () => {
-    const b = boardFor(item({ machine: "run_states", stage: "building", plan_version: 3, approved_version: 3 }));
+    const b = boardFor(item({ stage: "building", plan_version: 3, approved_version: 3 }));
     expect(keys(b)).toEqual(["write", "cancel"]);
     expect(b.kind === "board" && b.options[0].label).toBe("Request a change");
     expect(b.kind === "board" && b.title).toBe("Plan v3 is approved; its items wait for the build step.");
-    expect(boardFor(item({ machine: "run_states", stage: "finished" }))).toEqual({ kind: "closed" });
+    expect(boardFor(item({ stage: "finished" }))).toEqual({ kind: "closed" });
     expect(stageLabel("planning")).toBe("Planning");
     expect(stageLabel("building")).toBe("Building");
   });
@@ -478,18 +479,18 @@ describe("decision board", () => {
 
   test("failed or blocked: retry, cancel", () => {
     for (const stage of ["failed", "blocked"] as const) {
-      const b = boardFor(item({ stage, failed_stage: "pr" }));
+      const b = boardFor(item({ stage, failed_stage: "publishing" }));
       expect(keys(b)).toEqual(["retry", "cancel"]);
-      expect(b.kind === "board" && b.title).toContain("in pr");
+      expect(b.kind === "board" && b.title).toContain("in publishing");
     }
   });
 
   test("while an agent works: the status line and Write a message", () => {
     const cases: [Partial<WorkItem>, string][] = [
-      [{ stage: "eval" }, "evaluating"],
-      [{ stage: "refinement", current_task_id: "t", plan_version: 2, plan_draft: "x" }, "writing a reply (plan v2"],
-      [{ stage: "implementation" }, "implementing"],
-      [{ stage: "pr" }, "draft pull request"],
+      [{ stage: "planning", current_task_id: "t", plan_version: 2, plan_draft: "x" }, "writing a reply (plan v2"],
+      [{ stage: "testing" }, "runs the tests"],
+      [{ stage: "reviewing" }, "reviewer"],
+      [{ stage: "publishing" }, "publishes the result"],
       [{ stage: "queued" }, "preparing"],
     ];
     for (const [over, status] of cases) {
@@ -519,7 +520,7 @@ describe("decision board", () => {
     expect(boardKey(item({ plan_version: 1 }))).toBe(a);
     expect(boardKey(item({ plan_version: 2 }))).not.toBe(a);
     expect(boardKey(item({ plan_version: 1, current_task_id: "t" }))).not.toBe(a);
-    expect(boardKey(item({ stage: "implementation", plan_version: 1 }))).not.toBe(a);
+    expect(boardKey(item({ stage: "building", plan_version: 1 }))).not.toBe(a);
   });
 
   test("steps: cancel asks once more; a server question binds what it names", () => {
@@ -544,9 +545,9 @@ describe("decision board", () => {
   });
 
   test("the composer hint says what happens to a message in each stage", () => {
-    expect(composerHint("refinement")).toBeNull();
+    expect(composerHint("planning")).toBeNull();
     expect(composerHint("held")).toMatch(/decision in your own words/);
-    expect(composerHint("implementation")).toContain("the agent reads replies only during refinement");
+    expect(composerHint("building")).toContain("the lead reads replies only in planning");
   });
 });
 
@@ -574,7 +575,7 @@ describe("canvas questions in the thread", () => {
 describe("runs on the run states: next step and board choices (ADR-049 P3 review)", () => {
   test("P3-04: every run state has a next step", () => {
     const at = { now: Date.parse("2026-11-18T10:00:00Z"), since: null, question: null };
-    const base = item({ machine: "run_states" });
+    const base = item({});
     expect(nextStep({ ...base, stage: "planning", plan_version: 2, plan_draft: "x", current_task_id: null }, at).text).toBe("Your turn: approve plan v2 or reply");
     expect(nextStep({ ...base, stage: "planning", plan_version: 0, plan_draft: null, current_task_id: null }, at).text).toBe("Your turn: answer the lead's question");
     for (const stage of ["building", "testing", "reviewing", "publishing", "finished"] as const) {

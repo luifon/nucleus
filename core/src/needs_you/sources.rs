@@ -1,47 +1,33 @@
 //! The "what needs you" sources whose stores core owns (ADR-046): work
-//! items and their refinement questions (ADR-036), skill suggestions
+//! runs and their lead questions (ADR-036, ADR-049), skill suggestions
 //! (ADR-038), approval requests (ADR-040, ADR-041), and knowledge
 //! suggestions, monthly agent reviews and automatic edits (ADR-042). Each
 //! opens its store read-only and treats a store that does not exist yet as
 //! empty.
 
 use super::{AutoEditTarget, Entry, Pending, ReviewVerdict, Source, WorkStop};
-use crate::work::{hidden, stage::RunState, store};
+use crate::work::{hidden, run_state::RunState, store};
 use anyhow::Result;
 use std::path::PathBuf;
 
 /// ADR-036 work runs that wait for the operator: a plan to approve, a hold
-/// to release, a failed or blocked step to retry or cancel, and the
-/// refinement agent's question (reported as a session question). A run
-/// whose agent is running, that waits for the agent's next turn, or that is
-/// in a stage Nucleus advances on its own, waits for nobody.
+/// to release, a failed or blocked step to retry or cancel, and the lead's
+/// question (reported as a session question). A run whose agent is running,
+/// that waits for the lead's next turn, or that is in a state Nucleus
+/// advances on its own, waits for nobody.
 pub struct WorkRuns {
     pub workspace_root: PathBuf,
 }
 
 /// What `run` waits for from the operator, if anything. `waits_for_operator`
-/// is [`store::refinement_waits_for_operator`] of the run's thread; it is
-/// read only in refinement.
+/// is [`store::lead_waits_for_operator`] of the run's thread; it is read
+/// only in planning.
 pub fn work_pending(run: &store::Run, waits_for_operator: bool) -> Option<Pending> {
     let n = run.id;
-    if run.on_run_states() {
-        // ADR-049 P3: planning is the run states' counterpart of refinement.
-        use crate::work::run_state::RunState as S;
-        return match run.run_state()? {
-            S::Planning if run.current_task_id.is_some() || !waits_for_operator => None,
-            S::Planning if run.plan_version > 0 && run.plan_draft.is_some() => Some(Pending::WorkPlan { item: n, version: run.plan_version }),
-            S::Planning => Some(Pending::WorkQuestion { item: n }),
-            S::Failed => Some(Pending::WorkStopped { item: n, stop: WorkStop::Failed }),
-            S::Blocked => Some(Pending::WorkStopped { item: n, stop: WorkStop::Blocked }),
-            _ => None,
-        };
-    }
-    match run.stage() {
-        RunState::Refinement if run.current_task_id.is_some() || !waits_for_operator => None,
-        RunState::Refinement if run.plan_version > 0 && run.plan_draft.is_some() => {
-            Some(Pending::WorkPlan { item: n, version: run.plan_version })
-        }
-        RunState::Refinement => Some(Pending::WorkQuestion { item: n }),
+    match run.run_state()? {
+        RunState::Planning if run.current_task_id.is_some() || !waits_for_operator => None,
+        RunState::Planning if run.plan_version > 0 && run.plan_draft.is_some() => Some(Pending::WorkPlan { item: n, version: run.plan_version }),
+        RunState::Planning => Some(Pending::WorkQuestion { item: n }),
         RunState::Held => {
             let findings = run
                 .hold_json
@@ -75,9 +61,9 @@ impl Source for WorkRuns {
         let result = async {
             let mut out = Vec::new();
             for it in store::runs_in_operator_stages(&pool).await? {
-                let waits = (it.stage == "refinement" || (it.on_run_states() && it.stage == "planning"))
+                let waits = it.stage == "planning"
                     && it.current_task_id.is_none()
-                    && store::refinement_waits_for_operator(&store::messages(&pool, it.id).await?);
+                    && store::lead_waits_for_operator(&store::messages(&pool, it.id).await?);
                 if let Some(p) = work_pending(&it, waits) {
                     out.push(Entry::new(p).since(it.updated_at.clone()));
                 }
@@ -478,32 +464,32 @@ mod tests {
                 sqlx::query(sql).bind(id).execute(&pool).await.unwrap();
             }
         };
-        set(ids[0], "UPDATE runs SET stage='refinement', plan_version=2, plan_draft='PLAN-TEXT' WHERE id=?1").await;
+        set(ids[0], "UPDATE runs SET stage='planning', plan_version=2, plan_draft='PLAN-TEXT' WHERE id=?1").await;
         say(&pool, ids[0], "agent", false).await;
-        set(ids[1], "UPDATE runs SET stage='refinement', current_task_id='t-1' WHERE id=?1").await;
+        set(ids[1], "UPDATE runs SET stage='planning', current_task_id='t-1' WHERE id=?1").await;
         say(&pool, ids[1], "agent", false).await;
-        set(ids[2], "UPDATE runs SET stage='refinement' WHERE id=?1").await;
+        set(ids[2], "UPDATE runs SET stage='planning' WHERE id=?1").await;
         say(&pool, ids[2], "agent", false).await;
         set(ids[3], "UPDATE runs SET stage='held', hold_json='{\"findings\":[],\"sources\":[]}' WHERE id=?1").await;
         set(ids[4], "UPDATE runs SET stage='failed', error='MODEL-ERROR-TEXT' WHERE id=?1").await;
-        set(ids[5], "UPDATE runs SET stage='implementation' WHERE id=?1").await;
+        set(ids[5], "UPDATE runs SET stage='building' WHERE id=?1").await;
         set(ids[6], "UPDATE runs SET stage='cancelled' WHERE id=?1").await;
         set(ids[7], "UPDATE runs SET stage='blocked', error='MODEL-ERROR-TEXT' WHERE id=?1").await;
         // The agent asked, and the operator has answered; the turn that reads
         // the answer has not started yet (review M1, scenario A).
-        set(ids[8], "UPDATE runs SET stage='refinement' WHERE id=?1").await;
+        set(ids[8], "UPDATE runs SET stage='planning' WHERE id=?1").await;
         say(&pool, ids[8], "agent", false).await;
         say(&pool, ids[8], "operator", true).await;
         // Refinement opened, before the first turn: the agent asked nothing
         // (scenario B).
-        set(ids[9], "UPDATE runs SET stage='refinement' WHERE id=?1").await;
+        set(ids[9], "UPDATE runs SET stage='planning' WHERE id=?1").await;
         // A Nucleus note asks the agent to shorten a refused plan (scenario B).
-        set(ids[10], "UPDATE runs SET stage='refinement', plan_version=1, plan_draft='PLAN-TEXT' WHERE id=?1").await;
+        set(ids[10], "UPDATE runs SET stage='planning', plan_version=1, plan_draft='PLAN-TEXT' WHERE id=?1").await;
         say(&pool, ids[10], "agent", false).await;
         say(&pool, ids[10], "nucleus", true).await;
         // A plan to approve, but the operator wrote after it: the agent's turn
         // comes first, so the plan line waits too.
-        set(ids[11], "UPDATE runs SET stage='refinement', plan_version=1, plan_draft='PLAN-TEXT' WHERE id=?1").await;
+        set(ids[11], "UPDATE runs SET stage='planning', plan_version=1, plan_draft='PLAN-TEXT' WHERE id=?1").await;
         say(&pool, ids[11], "agent", false).await;
         say(&pool, ids[11], "operator", true).await;
         pool.close().await;

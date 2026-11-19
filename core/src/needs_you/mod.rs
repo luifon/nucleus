@@ -13,7 +13,7 @@
 //! message never carries it.
 //!
 //! Sources read the work items (ADR-036), the skill suggestions (ADR-038),
-//! the agent questions of work items in refinement, the approval requests
+//! the lead questions of work runs in planning, the approval requests
 //! (ADR-040, ADR-041 delete escalations included), the knowledge
 //! suggestions, monthly agent reviews and automatic edits of the last 24
 //! hours (ADR-042); the reminders crate adds the failed reminder fires
@@ -155,7 +155,7 @@ pub enum Pending {
     WorkHeld { item: i64, findings: usize },
     /// ADR-036: failed or blocked; waits for retry or cancel.
     WorkStopped { item: i64, stop: WorkStop },
-    /// The refinement agent of a work item asked and waits for the
+    /// The lead of a work run asked and waits for the
     /// operator's reply (ADR-036): a session's open question.
     WorkQuestion { item: i64 },
     /// ADR-038: a pending skill suggestion (`patch` for a patch of an
@@ -293,7 +293,7 @@ impl Pending {
             ),
             Pending::WorkQuestion { item } => w(
                 item,
-                "the refinement agent waits for your reply".into(),
+                "the lead waits for your reply".into(),
                 format!("answer on work item #{item}"),
                 format!("/work?item={item}"),
             ),
@@ -649,7 +649,7 @@ mod tests {
             ),
             (
                 Pending::WorkQuestion { item: 16 },
-                "question #16 · the refinement agent waits for your reply → answer on work item #16",
+                "question #16 · the lead waits for your reply → answer on work item #16",
             ),
             (
                 Pending::SkillSuggestion { id: 7, patch: false },

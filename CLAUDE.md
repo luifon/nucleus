@@ -616,7 +616,11 @@ JSON-parsed numbers.
 - In `memory/work.db` and the Rust code a work item is a run (ADR-049 §1.1):
   the `runs` and `run_*` tables, the `Run` and `RunState` types, and `#n` is
   the run's number. The texts, the dashboard, the WhatsApp bot and the names
-  on GitHub (`nucleus/item-<n>`, the markers) still say item.
+  on GitHub (the markers, and `nucleus/item-<n>` of pull requests opened
+  before ADR-049 P11) still say item. Every run, from an issue or from the
+  terminal, moves on the run states (`core/src/work/run_state.rs`):
+  queued → planning (the lead) → building (builders, one per item) →
+  testing → reviewing → publishing → in_review / finished / merged.
 - Sources become events through adapters (`core/src/work/event.rs`) or
   `nucleus events emit`; the store deduplicates by `(source, external_id)`.
   A new source is a new adapter, not a change to the core.
@@ -625,10 +629,13 @@ JSON-parsed numbers.
   never go in a committed file; examples use `owner/repo`, tests use
   `acme/widget`.
 - Agent steps are ADR-033 tasks (`origin = pipeline`) with a working
-  directory and a profile (`read-only` for eval and refinement, `code` for
-  implementation). Network steps — fetch, push, `gh pr create`,
+  directory and a profile (`read-only` for the lead and the reviewer,
+  `code` for builders). Network steps — fetch, push, `gh pr create`,
   `gh issue comment` — are Nucleus code in `core/src/work/`, never an
-  agent. Nucleus opens draft PRs only and never merges. After the draft PR
+  agent. An issue run is published in the result mode of its approved plan:
+  a draft PR (the default), a branch, or a merge only where the repository
+  allows it and every merge condition holds (ADR-049 P10); Nucleus never
+  runs `gh pr merge`. After the draft PR
   is open it posts one code-owned comment on the issue with the PR link
   (`[work.texts] pr_comment`), without approval, and the item goes to
   `in_review`. That comment must never carry model output or issue text.
@@ -640,8 +647,9 @@ JSON-parsed numbers.
   a reopened PR moves it back to `in_review`, a merge to `merged`.
 - Issue text and comments go into briefs only between the nonce data
   markers of `briefs::Fence`; only collaborator comments are included.
-- Before the clone and before every agent task (eval, each refinement turn,
-  implementation), `core/src/work/hidden.rs` scans the bound issue title,
+- Before the clone and before every agent task that carries issue text
+  (each lead turn, each builder, a resolve lead), `core/src/work/hidden.rs`
+  scans the bound issue title,
   body and used collaborator comments for content GitHub's page does not
   show. Markdown structure comes from comrak's GFM syntax tree (code,
   fences, tables, links, images, math, raw HTML nodes, in any container),
@@ -718,7 +726,7 @@ JSON-parsed numbers.
   Reports about unhandled operator messages are split into messages of at
   most 1 500 characters, at most 5, the rest counted. A `nucleus.toml`
   that still has `[intake]` or `work_dir` is refused at start. Plans live in `plan_versions` and the plan panel: a
-  refinement reply is stored without its plan, and Nucleus notes are one
+  lead reply is stored without its plan, and Nucleus notes are one
   short line plus collapsed `details`.
 - A plan reaches an agent whole or not at all: a proposed plan over
   `briefs::PLAN_LIMIT` never becomes a version (the agent is asked to
@@ -736,8 +744,8 @@ JSON-parsed numbers.
   same binding and confirmation rules (questions in scope `dashboard:<n>`,
   answered by words or `POST /work/api/answer`, ordered by stored times,
   never by WhatsApp timestamps). Otherwise it is discussion and no
-  interpreter starts. The refinement agent may ask questions as ADR-012
-  canvas blocks, never offering approve, release or cancel; a click on one
+  interpreter starts. A lead's reply is shown as literal text: a canvas
+  block in it is made inert, never an option; a click on an older one
   is discussion only, whatever its keys contain: the page sends it with
   `kind: "canvas"`, and as a second guard any text with a canvas-response
   tag (parsed by `decide::canvas_text` with a real JSON payload, or
@@ -762,15 +770,15 @@ JSON-parsed numbers.
   byte and file-count limits (`[work] import_max_*`), refuses hard links and
   special files, keeps base submodules and `.gitmodules` unchanged, and
   installs new objects as one pack. Before pushing, Nucleus reads the remote
-  item ref: a commit it already pushed is recorded, an unknown one blocks
-  the item. The first push only creates `nucleus/item-<n>`; later pushes
+  run branch: a commit it already pushed is recorded, an unknown one blocks
+  the run. The first push only creates `nucleus/run-<n>`; later pushes
   lease on the recorded commit. PR and comment lookups match only Nucleus's
-  own (the item branch in the configured repo, the authenticated account, a
+  own (the run branch in the configured repo, the authenticated account, a
   random per-comment marker). Do not add a git step that breaks this.
 - Nucleus reads the issue live (open, label added by a collaborator, no
-  edit since) before preparing and again right before every write: worker
-  start, push, PR creation (after the PR lookup) and comment (after the
-  comments lookup). The last read is the authorization point; a difference
+  edit since) before preparing and again right before every write: each
+  lead turn, each builder start, the reviewer, the push, PR creation (after
+  the PR lookup) and comment (after the comments lookup). The last read is the authorization point; a difference
   from the first read fails closed. Task titles and branch names are code-owned;
   issue text reaches a session only inside the data fence. The PR body is built from code-owned fields, and the
   diff and all public text pass `tools/check-secrets.sh` first.

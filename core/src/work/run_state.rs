@@ -4,11 +4,8 @@
 //! it. An event that no row allows, a state named in an event that its row
 //! does not accept, or an actor the row does not list, is an error.
 //!
-//! Until package P11 the issue pipeline still drives runs through the old
-//! stages ([`super::stage::RunState`]); these machines are used by the run
-//! driver of the later packages. The store keeps the item of a run that the
-//! old stages drive in step with them
-//! ([`super::store::follow_old_stage_for_one_item_run`]).
+//! Every run is on these machines: issue runs and runs started from the
+//! terminal alike (package P11 removed the issue pipeline's old stages).
 
 use std::fmt;
 
@@ -156,6 +153,12 @@ impl RunState {
             self,
             RunState::Cancelled | RunState::Closed | RunState::Stale | RunState::Merged | RunState::NotMerged | RunState::Finished
         )
+    }
+
+    /// The terminal states as an SQL list: `('cancelled','closed',...)`.
+    pub fn terminal_sql() -> String {
+        let quoted: Vec<String> = RunState::ALL.into_iter().filter(|s| s.is_terminal()).map(|s| format!("'{}'", s.as_str())).collect();
+        format!("({})", quoted.join(","))
     }
 }
 

@@ -110,7 +110,12 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
                 free -= 1;
                 node_free -= 1;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                // Held or stopped by its source: no further builder starts.
+                if store::run(&ctx.db, run.id).await?.run_state() != Some(RS::Building) {
+                    return Ok(());
+                }
+            }
             Err(e) if e.downcast_ref::<super::remote::WaitedTooLong>().is_some() => {
                 return run_states::block(ctx, run, RS::Building, RE::ItemFailed, &format!("{e:#}")).await;
             }
@@ -150,6 +155,10 @@ async fn clear_stale_claim(ctx: &Ctx, item: &store::Item, claim: &str) -> Result
 /// `claim:<claim>`), record it (`ready → building`) and launch it. False
 /// when another process claimed the item first.
 async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store::Item]) -> Result<bool> {
+    // Rule 14: the issue read live and the hidden-content check before the
+    // builder's brief is built; a second read right before its task starts.
+    let what = format!("item {}'s builder", item.seq);
+    let Some((goal, first)) = agent_source(ctx, run, &what).await? else { return Ok(false) };
     let Some(claim) = store::claim_item_slot(&ctx.db, item.id).await? else { return Ok(false) };
     // Where the item builds (P8): here, on a node, or later.
     let node = match super::remote::place_item(ctx, run, item).await {
@@ -212,10 +221,13 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 let all = store::items(&ctx.db, run.id).await?;
                 let joined: Vec<&store::Item> = all.iter().filter(|i| i.state == ItemState::Joined.as_str()).collect();
                 let evidence = resolve_evidence(&mirror, conflicted, c).await?;
-                briefs::resolve_brief(run, &ev.body, item, conflicted, &joined, &c.files, &evidence, repo.test_command.as_deref())?
+                briefs::resolve_brief(run, &goal, item, conflicted, &joined, &c.files, &evidence, repo.test_command.as_deref())?
             }
-            None => briefs::builder_brief(run, &ev.body, item, deps, repo.test_command.as_deref())?,
+            None => briefs::builder_brief(run, &goal, item, deps, repo.test_command.as_deref())?,
         };
+        if !source_unchanged(ctx, run, &what, &first).await? {
+            return anyhow::Ok(false);
+        }
         let agent = engineer_agent(ctx, run).await?;
         let task = tasks::create(
             &ctx.tasks_db,
@@ -270,15 +282,22 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
         }
         ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
         tracing::info!(run = run.id, item = item.seq, task = task.short_id(), level = %item.level, node = ?node, "work: builder started");
-        anyhow::Ok(())
+        anyhow::Ok(true)
     }
     .await;
-    if let Err(e) = started {
-        // Nothing was recorded: the claim goes back, the item stays ready.
-        store::release_item_claim(&ctx.db, item.id, &claim).await?;
-        return Err(e);
+    match started {
+        Ok(true) => Ok(true),
+        // The source changed before the start, or nothing was recorded: the
+        // claim goes back, the item stays ready.
+        Ok(false) => {
+            store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            Ok(false)
+        }
+        Err(e) => {
+            store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            Err(e)
+        }
     }
-    Ok(true)
 }
 
 /// Run the build check of a collected item once (ADR-049 P6): claim it
@@ -1229,19 +1248,22 @@ async fn review_refused(ctx: &Ctx, run: &Run, facts: &store::GateFacts, task: &s
 async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused: Option<&review::ReviewRefusal>) -> Result<()> {
     let integ = facts.integration_sha.clone().context("a run in reviewing has no integration commit")?;
     let base = run.base_sha.clone().context("the run has no base commit")?;
+    // The issue read live before the reviewer's brief, and again right
+    // before its task starts (Rule 14).
+    let Some((goal, first)) = review_source(ctx, run, "the review").await? else { return Ok(()) };
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Reviewing.as_str()).await? else { return Ok(()) };
     let started = async {
         let wd = clones_dir(ctx)?;
         let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
         let Some(diff) = git::diff_text(&mirror, &base, &integ, ctx.cfg.scan_max_bytes).await? else {
-            return Ok(Some(format!("the run's diff is larger than [work] scan_max_bytes ({} bytes); it cannot be reviewed", ctx.cfg.scan_max_bytes)));
+            return Ok(Some(Some(format!("the run's diff is larger than [work] scan_max_bytes ({} bytes); it cannot be reviewed", ctx.cfg.scan_max_bytes))));
         };
         // The joined work must not have an entry at the diff file's name, in
         // any letter case (review P9-02): Nucleus never writes into a tree an
         // agent's commit shaped through a name that commit chose.
         let root_names = join::ls_tree(&mirror, &integ).await?;
         if root_names.iter().any(|e| join::show_path(&e.path).split('/').next().is_some_and(|n| n.eq_ignore_ascii_case(briefs::REVIEW_DIFF_FILE))) {
-            return Ok(Some(format!("review-file-in-tree: the joined work has an entry named {} (any letter case); the review diff is not written", briefs::REVIEW_DIFF_FILE)));
+            return Ok(Some(Some(format!("review-file-in-tree: the joined work has an entry named {} (any letter case); the review diff is not written", briefs::REVIEW_DIFF_FILE))));
         }
         let dir = review_dir(&wd, run);
         git::prepare_clone_at(&mirror, &dir, &integ, &review_pin_ref(run)).await?;
@@ -1249,7 +1271,10 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
         let ev = store::event(&ctx.db, run.event_id).await?;
         let all = store::items(&ctx.db, run.id).await?;
         let items: Vec<&store::Item> = all.iter().collect();
-        let brief = briefs::review_brief(run, &ev.body, &items, &integ, refused)?;
+        let brief = briefs::review_brief(run, &goal, &items, &integ, refused)?;
+        if !source_unchanged(ctx, run, "the review", &first).await? {
+            return anyhow::Ok(Some(None));
+        }
         let agent = engineer_agent(ctx, run).await?;
         let task = tasks::create(
             &ctx.tasks_db,
@@ -1288,7 +1313,9 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
     .await;
     match started {
         Ok(None) => Ok(()),
-        Ok(Some(why)) => {
+        // The issue changed before the start: nothing was created.
+        Ok(Some(None)) => store::release_claim(&ctx.db, run.id, &claim).await,
+        Ok(Some(Some(why))) => {
             store::release_claim(&ctx.db, run.id, &claim).await?;
             run_states::block(ctx, run, RS::Reviewing, RE::ReviewInvalidNoRetry, &why).await
         }
@@ -1352,7 +1379,7 @@ async fn published(ctx: &Ctx, run: &Run) -> Result<Published> {
 }
 
 /// Block a run in publishing with a named reason.
-async fn refuse_publish(ctx: &Ctx, run: &Run, why: &str) -> Result<()> {
+pub(super) async fn refuse_publish(ctx: &Ctx, run: &Run, why: &str) -> Result<()> {
     run_states::block(ctx, run, RS::Publishing, RE::PublishRefused, why).await
 }
 
@@ -1426,10 +1453,12 @@ async fn independent_review(ctx: &Ctx, run: &Run, mirror: &Path, integ: &str) ->
     let Some(diff) = git::diff_text(mirror, &base, integ, ctx.cfg.scan_max_bytes).await? else {
         return Ok(Some(format!("the diff is larger than [work] scan_max_bytes ({} bytes)", ctx.cfg.scan_max_bytes)));
     };
-    let ev = store::event(&ctx.db, run.event_id).await?;
+    let Some((goal, _)) = review_source(ctx, run, "the independent review").await? else {
+        return Ok(Some("the issue changed or stopped the run before the independent review".into()));
+    };
     let all = store::items(&ctx.db, run.id).await?;
     let items: Vec<&store::Item> = all.iter().collect();
-    let (system, prompt) = briefs::merge_review_text(run, &ev.body, &items, &diff, integ);
+    let (system, prompt) = briefs::merge_review_text(run, &goal, &items, &diff, integ);
     use crate::skill_learner::auto_edit::ReviewerResult;
     let reply = match reviewer.review(&system, &prompt).await {
         ReviewerResult::Reply(t) => t,
@@ -1474,6 +1503,9 @@ async fn publish(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<()> {
     if let Some(why) = live_folder_problem(ctx, run).await? {
         return refuse_publish(ctx, run, &why).await;
     }
+    // The first of the publication's live reads of the issue (Rule 14);
+    // every write below reads it again and must see the same.
+    let first = first_read!(ctx, run, "the push");
     let wd = clones_dir(ctx)?;
     let remote = remote_for(ctx, &run.repo)?;
     let mirror = git::open_mirror(&wd, &run.repo, &remote).await?;
@@ -1498,8 +1530,8 @@ async fn publish(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<()> {
         }
     }
     match mode.as_str() {
-        "merge" => publish_merge(ctx, run, &mirror, &remote, &integ).await,
-        _ => publish_branch(ctx, run, &mirror, &remote, &integ, mode == "draft_pr").await,
+        "merge" => publish_merge(ctx, run, &mirror, &remote, &integ, &first).await,
+        _ => publish_branch(ctx, run, &mirror, &remote, &integ, mode == "draft_pr", &first).await,
     }
 }
 
@@ -1507,7 +1539,7 @@ async fn publish(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<()> {
 /// `nucleus/run-<r>` (the first push only creates; a later one is leased on
 /// the commit this run recorded), then, for `draft_pr`, the draft pull
 /// request (the issue path's `github::find_pr` / `create_draft_pr`).
-async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote, integ: &str, draft_pr: bool) -> Result<()> {
+async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote, integ: &str, draft_pr: bool, first: &Revision) -> Result<()> {
     let branch = git::run_branch(run.id);
     let remote_default = git::remote_head(mirror, remote).await?;
     git::check_run_push_target(&branch, run.id, &remote_default)?;
@@ -1539,6 +1571,11 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
             return Ok(());
         }
         store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("branch", branch.clone().into())]).await?;
+        // The last read before the push: the authorization point.
+        if !source_unchanged(ctx, run, "the push", first).await? {
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
+            return Ok(());
+        }
         // A crash after the push and before the next write: the next tick
         // settles the intent ([`settle_push_intent`]).
         if let Err(e) = git::push_checked(mirror, remote, integ, &branch, &lease).await {
@@ -1562,18 +1599,49 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
             let files = git::changed_files(mirror, &base, integ).await?;
             let title = publish::pr_title(run);
             let body = publish::pr_body(&publish::PrFacts { run, link: pr_link(run, &ev, repo), branch: &branch, files: &files, test_command: repo.test_command.as_deref() });
-            if let publish::Verdict::Hit(cats) = ctx.guard.scan(&format!("{title}\n{body}")).await {
+            // The issue's raw title as well: the pull request title is
+            // normalized (`@` becomes `＠`), and the guard reads what the
+            // text was before.
+            let raw_title = run.rev_title.as_deref().unwrap_or(&run.title);
+            if let publish::Verdict::Hit(cats) = ctx.guard.scan(&format!("{title}\n{body}\n{raw_title}")).await {
                 return refuse_publish(ctx, run, &format!("the secret guard found {} in the pull request text", cats.join(", "))).await;
+            }
+            if !source_unchanged(ctx, run, "the pull request", first).await? {
+                return Ok(());
             }
             if let Err(why) = ctx.tools.verify() {
                 return refuse_publish(ctx, run, &format!("{why} (checked before the pull request)")).await;
             }
             let base_ref = run.base_ref.clone().context("the run has no base branch")?;
-            github::create_draft_pr(&*ctx.gh, &run.repo, &branch, &base_ref, &title, &body).await?
+            let url = github::create_draft_pr(&*ctx.gh, &run.repo, &branch, &base_ref, &title, &body).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pr_url", url.clone().into()), ("pr_opened_at", crate::timestamp::now().into())]).await?;
+            url
         }
     };
+    if run.pr_url.as_deref() != Some(url.as_str()) {
+        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pr_url", url.clone().into())]).await?;
+    }
+    // The issue comment with the link, then in review.
+    let ev = store::event(&ctx.db, run.event_id).await?;
+    let now = store::run(&ctx.db, run.id).await?;
+    let Some(c) = post_issue_comment(ctx, &now, &ev, &url, first).await? else { return Ok(()) };
+    let mut set = c.set;
+    set.push(("pr_url", url.clone().into()));
     let why = format!("draft pull request {url} open on {branch}");
-    store::advance_run(&ctx.db, run.id, RS::Publishing, RE::DraftPrOpened, Who::Code, &why, vec![("pr_url", url.into()), ("pr_opened_at", crate::timestamp::now().into())], None).await?;
+    if store::advance_run(&ctx.db, run.id, RS::Publishing, RE::DraftPrOpened, Who::Code, &why, set, None).await? {
+        let it = store::run(&ctx.db, run.id).await?;
+        let tests = it.tests_status.clone().unwrap_or_else(|| "not_run".into());
+        let notice = notice(ctx, &ctx.cfg.texts.notice_pr_opened, &it, &[("pr_url", &url), ("tests", &tests)]).await;
+        note_once(
+            ctx,
+            run.id,
+            &fill_run(&ctx.cfg.texts.pr_opened, &run_vars(ctx, &it), &[("tests", &tests), ("pr_number", pr_number(&url))]),
+            &format!("pr:{url}"),
+            Some(notice),
+        )
+        .await?;
+        note(ctx, run.id, &c.note, None).await?;
+    }
     Ok(())
 }
 
@@ -1581,7 +1649,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
 /// must be the run's base the gates passed on, else the run rejoins onto
 /// the new tip; then a fast-forward push of exactly the integration commit,
 /// leased on that base. Never `gh pr merge`.
-async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote, integ: &str) -> Result<()> {
+async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote, integ: &str, first: &Revision) -> Result<()> {
     let default = run.base_ref.clone().context("the run has no base branch")?;
     let base = run.base_sha.clone().context("the run has no base commit")?;
     if git::remote_head(mirror, remote).await? != default {
@@ -1596,6 +1664,11 @@ async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote
     }
     let target = format!("{} refs/heads/{default}", remote.url);
     if !store::claim_push_intent(&ctx.db, run.id, integ, &target).await? {
+        return Ok(());
+    }
+    // The last read before the push: the authorization point.
+    if !source_unchanged(ctx, run, "the merge", first).await? {
+        store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
         return Ok(());
     }
     if let Err(e) = git::push_checked(mirror, remote, integ, &default, &base).await {

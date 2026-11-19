@@ -1,13 +1,11 @@
-//! Runs driven by the ADR-049 run states (package P3): the runs that
-//! `nucleus work start` creates. Every state change goes through
-//! [`crate::work::run_state::run_transition`], names who caused it, and is
-//! one `BEGIN IMMEDIATE` transaction whose `UPDATE` re-checks the state it
-//! moves from and the machine (`machine = 'run_states'`), so a function of
-//! the issue pipeline's stages never moves such a run and these never move
-//! an issue run.
+//! State changes of runs on the ADR-049 run states (packages P3, P11):
+//! every run, from an issue or from the terminal. Every state change goes
+//! through [`crate::work::run_state::run_transition`], names who caused it,
+//! and is one `BEGIN IMMEDIATE` transaction whose `UPDATE` re-checks the
+//! state it moves from.
 
 use super::items::{insert_plan_items, NewItem};
-use super::{bind_vals, insert_message, mark_applied, run, set_clause, NewMessage, Run, Val, MACHINE_RUN_STATES};
+use super::{bind_vals, insert_message, mark_applied, run, set_clause, NewMessage, Run, Val};
 use crate::work::event::Event;
 use crate::work::run_state::{run_transition, RunEvent, RunState, Who};
 use anyhow::{bail, Context, Result};
@@ -34,14 +32,13 @@ pub async fn create_started_run(pool: &SqlitePool, n: &NewStartedRun<'_>) -> Res
     let hash = crate::work::event::revision_hash(n.title, n.goal);
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let id = sqlx::query(
-        "INSERT INTO runs (event_id, repo, title, stage, machine, created_at, updated_at, rev_title, rev_body, revision_hash,
+        "INSERT INTO runs (event_id, repo, title, stage, created_at, updated_at, rev_title, rev_body, revision_hash,
                            gate_event_id, gate_actor, gate_at)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?5, ?6, ?7, ?8, ?9, 'operator', ?5)",
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?4, ?5, ?6, ?7, ?8, 'operator', ?4)",
     )
     .bind(n.event.id)
     .bind(n.repo)
     .bind(crate::work::clip(n.title, 200))
-    .bind(MACHINE_RUN_STATES)
     .bind(&now)
     .bind(n.title)
     .bind(n.goal)
@@ -100,20 +97,52 @@ pub async fn advance_run(
     ev: RunEvent,
     who: Who,
     reason: &str,
+    set: Vec<(&str, Val)>,
+    cause: Option<&str>,
+) -> Result<bool> {
+    advance_run_where(pool, id, from, ev, who, reason, set, cause, None).await
+}
+
+/// Release a held run (`ev` is [`RunEvent::Released`]) only while its
+/// `hold_hash` is still `hold`, the hold the operator reviewed: the check
+/// and the state change are one statement, so a release that races a new
+/// hold changes nothing and returns false.
+#[allow(clippy::too_many_arguments)]
+pub async fn release_run(pool: &SqlitePool, id: i64, ev: RunEvent, reason: &str, set: Vec<(&str, Val)>, cause: Option<&str>, hold: &str) -> Result<bool> {
+    advance_run_where(pool, id, RunState::Held, ev, Who::Operator, reason, set, cause, Some(hold)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn advance_run_where(
+    pool: &SqlitePool,
+    id: i64,
+    from: RunState,
+    ev: RunEvent,
+    who: Who,
+    reason: &str,
     mut set: Vec<(&str, Val)>,
     cause: Option<&str>,
+    hold: Option<&str>,
 ) -> Result<bool> {
     let to = run_transition(from, &ev, who)?;
     let now = crate::timestamp::now();
     implied(from, to, &ev, reason, &mut set, &now);
     let extra = set_clause(&set, 5)?;
+    let guard = match hold {
+        Some(_) => format!(" AND hold_hash = ?{}", 5 + set.len()),
+        None => String::new(),
+    };
     let sql = format!(
-        "UPDATE runs SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4 AND machine = 'run_states'",
+        "UPDATE runs SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4{guard}",
         if extra.is_empty() { "" } else { ", " }
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let q = sqlx::query(&sql).bind(id).bind(to.as_str()).bind(&now).bind(from.as_str());
-    let moved = bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() == 1;
+    let mut q = bind_vals(q, &set);
+    if let Some(h) = hold {
+        q = q.bind(h.to_string());
+    }
+    let moved = q.execute(&mut *tx).await?.rows_affected() == 1;
     if moved {
         log(&mut tx, id, Some(from), to, &format!("{reason} ({})", who.as_str()), &now).await?;
         mark_applied(&mut tx, cause).await?;
@@ -129,7 +158,7 @@ pub async fn update_run_in(pool: &SqlitePool, id: i64, state: RunState, set: Vec
     if extra.is_empty() {
         return Ok(true);
     }
-    let sql = format!("UPDATE runs SET updated_at = ?2, {extra} WHERE id = ?1 AND stage = ?3 AND machine = 'run_states'");
+    let sql = format!("UPDATE runs SET updated_at = ?2, {extra} WHERE id = ?1 AND stage = ?3");
     let q = sqlx::query(&sql).bind(id).bind(crate::timestamp::now()).bind(state.as_str());
     Ok(bind_vals(q, &set).execute(pool).await?.rows_affected() == 1)
 }
@@ -142,7 +171,7 @@ pub const CLAIM_STALE_SECS: i64 = 600;
 
 /// Claim run `id`'s task slot before a step creates its task: a
 /// compare-and-set that succeeds only while the run is in `stage` and has no
-/// current task, for either machine. Two processes can never both start a
+/// current task. Two processes can never both start a
 /// task for one run, whatever locks they hold: the one whose claim fails
 /// creates nothing. Returns the claim, which [`bind_claimed_task`] replaces
 /// with the task id.
@@ -231,7 +260,7 @@ pub async fn record_lead_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: L
     let extra = set_clause(&set, 5)?;
     let sql = format!(
         "UPDATE runs SET stage = ?4, updated_at = ?2{}{extra}
-          WHERE id = ?1 AND stage = 'planning' AND current_task_id = ?3 AND machine = 'run_states'",
+          WHERE id = ?1 AND stage = 'planning' AND current_task_id = ?3",
         if extra.is_empty() { "" } else { ", " }
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -299,7 +328,7 @@ pub async fn approve_run_plan(pool: &SqlitePool, id: i64, a: PlanApproval<'_>) -
     let moved = sqlx::query(
         "UPDATE runs SET stage = ?2, updated_at = ?3, approved_plan = ?4, approved_version = ?5, approved_at = ?3,
                          approved_via = ?6, result_mode = ?7, result_applied = ?8, current_task_id = NULL
-          WHERE id = ?1 AND stage = 'planning' AND machine = 'run_states' AND plan_version = ?5 AND current_task_id IS NULL
+          WHERE id = ?1 AND stage = 'planning' AND plan_version = ?5 AND current_task_id IS NULL
             AND plan_draft IS NOT NULL",
     )
     .bind(id)
@@ -353,7 +382,7 @@ pub async fn request_change(
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let state: Option<(String, Option<i64>)> =
-        sqlx::query_as("SELECT stage, approved_version FROM runs WHERE id = ?1 AND machine = 'run_states'")
+        sqlx::query_as("SELECT stage, approved_version FROM runs WHERE id = ?1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -381,7 +410,7 @@ pub async fn request_change(
     sqlx::query(
         "UPDATE runs SET stage = ?2, updated_at = ?3, approved_plan = NULL, approved_version = NULL, approved_at = NULL,
                          approved_via = NULL, result_mode = NULL, result_applied = NULL, plan_draft = NULL
-          WHERE id = ?1 AND stage = 'building' AND machine = 'run_states'",
+          WHERE id = ?1 AND stage = 'building'",
     )
     .bind(id)
     .bind(to.as_str())

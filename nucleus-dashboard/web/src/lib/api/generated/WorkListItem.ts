@@ -19,11 +19,12 @@ failed_stage: string | null, error: string | null,
  */
 classification: string | null,
 /**
- * [`super::stage::EvalResult`] as JSON.
+ * [`super::planning::EvalResult`] as JSON (runs created before
+ * migration 25; nothing writes it any more).
  */
 eval_json: string | null,
 /**
- * The latest plan the refinement agent proposed.
+ * The latest plan the lead proposed (rendered by code).
  */
 plan_draft: string | null, plan_version: number,
 /**
@@ -132,12 +133,6 @@ hold_hash: string | null, held_at: string | null,
  * hidden content it carries is exactly this.
  */
 released_hash: string | null, released_at: string | null, released_via: string | null,
-/**
- * Which state machine drives the run: [`MACHINE_ISSUE_STAGES`] (the
- * issue pipeline's stages, ADR-036) or [`MACHINE_RUN_STATES`] (the run
- * states of ADR-049 §3, for runs `nucleus work start` creates).
- */
-machine: string,
 /**
  * The result mode of the latest plan version of a run on the run
  * states (`merge`, `branch`, `draft_pr`), from its validated plan;

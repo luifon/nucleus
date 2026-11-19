@@ -1496,12 +1496,12 @@ pub struct WorkConfig {
     /// is the proof that someone accepted the issue.
     #[serde(default = "default_work_label")]
     pub label: String,
-    /// An eval that says "simple" with a confidence below this value is
-    /// treated as complex (it goes to refinement).
+    /// A plan whose confidence is below this value is never approved by
+    /// code (ruling Q5): it waits for the operator.
     #[serde(default = "default_work_min_confidence")]
     pub min_confidence: f64,
-    /// The repo's tests run by Nucleus after the implementation agent
-    /// finished are stopped after this many minutes.
+    /// The repo's tests, run by Nucleus on a run's joined work, are stopped
+    /// after this many minutes.
     #[serde(default = "default_work_test_timeout_minutes")]
     pub test_timeout_minutes: u32,
     /// An item that no machine can take (every candidate lacks a
@@ -1590,8 +1590,8 @@ pub struct WorkRepo {
     #[serde(default)]
     pub default_branch: Option<String>,
     /// Shell command that runs the repo's tests in a worktree
-    /// (`sh -c`). Given to the implementation agent, and run again by
-    /// Nucleus before the pull request. None: no test run.
+    /// (`sh -c`). Given to the builders, and run again by Nucleus on the
+    /// joined work before it is published. None: no test run.
     #[serde(default)]
     pub test_command: Option<String>,
     /// Shell command that checks that one item's commit builds, run before
@@ -1720,7 +1720,7 @@ pub struct WorkGithubConfig {
 }
 
 /// Operator-facing texts of the pipeline (`[work.texts]`), all written by
-/// code, never by a model. The thread texts (`refinement_opened` …
+/// code, never by a model. The thread texts (`pr_opened` …
 /// `comment_posted`, `item_*`) are Nucleus's messages in the item's thread on
 /// the dashboard; WhatsApp gets only the short `notice_*` texts. Placeholders: `{n}` item number, `{title}`,
 /// `{ref}` (`owner/name#12`), `{url}`, `{stage}`, `{version}` (a plan
@@ -1742,12 +1742,7 @@ pub struct WorkGithubConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WorkTexts {
-    pub refinement_opened: String,
-    pub simple_started: String,
-    pub plan_approved: String,
-    /// The draft PR is open (`{pr_url}`, `{pr_number}`, `{tests}`, and `{summary}`: the
-    /// implementation agent's final message, at most 600 characters, as it
-    /// wrote it).
+    /// The draft PR is open (`{pr_url}`, `{pr_number}`, `{tests}`).
     pub pr_opened: String,
     /// The pull request link was posted on the issue; the item is closed.
     pub comment_posted: String,
@@ -1775,26 +1770,24 @@ pub struct WorkTexts {
     pub item_held: String,
     /// The operator released a held item (`{via}`, `{stage}`).
     pub item_released: String,
-    /// A decision or a dashboard reply that needs refinement, for an item in
-    /// another stage (`{stage}`).
-    pub not_in_refinement: String,
-    /// Added after `not_in_refinement` when a WhatsApp message outside
-    /// refinement was kept in the thread.
+    /// A decision or a dashboard reply that needs planning, for a run in
+    /// another state (`{stage}`).
+    pub not_in_planning: String,
+    /// Added after `not_in_planning` when a WhatsApp message outside
+    /// planning was kept in the thread.
     pub message_saved: String,
     pub no_plan: String,
-    pub refinement_busy: String,
+    pub lead_busy: String,
     pub unknown_item: String,
-    /// What an item waits for: a plan approval (`{version}`).
-    pub wait_plan: String,
-    /// Refinement with no plan yet, waiting for the operator's reply.
+    /// Planning with no plan yet, waiting for the operator's reply.
     pub wait_reply: String,
-    /// Refinement while the agent writes its reply (no plan yet).
+    /// Planning while the lead writes its reply (no plan yet).
     pub wait_busy: String,
-    /// Refinement while the agent writes its reply, with plan `{version}`.
+    /// Planning while the lead writes its reply, with plan `{version}`.
     pub wait_busy_plan: String,
     /// Held for hidden content (`{count}` findings).
     pub wait_hold: String,
-    /// Any other open stage (`{stage}`): nothing waits for the operator.
+    /// Any other open state (`{stage}`): nothing waits for the operator.
     pub wait_stage: String,
     /// What approving the plan does (`{version}`).
     pub option_approve_plan: String,
@@ -1802,7 +1795,7 @@ pub struct WorkTexts {
     pub option_release: String,
     /// What cancelling does.
     pub option_cancel: String,
-    /// During refinement: any other message reaches the agent.
+    /// In planning: any other message reaches the lead.
     pub option_discuss: String,
     /// Starts the list of items and options.
     pub options_header: String,
@@ -1850,16 +1843,9 @@ pub struct WorkTexts {
     /// (`{pr_url}` only). Code-owned and posted without approval, so it
     /// must not take model output or issue text.
     pub pr_comment: String,
-    /// A refinement reply proposed a plan over the length limit; it did not
-    /// become a plan version and the agent is asked to shorten it
-    /// (`{chars}`, `{limit}`). A thread note, sent to the next refinement turn.
-    pub plan_too_long: String,
-    /// The same, after `{count}` refusals in a row: the agent is not asked
-    /// again until the operator writes (`{chars}`, `{limit}`, `{count}`).
-    pub plan_too_long_stopped: String,
-    /// A dashboard message outside refinement: saved, no agent reads it
+    /// A dashboard message outside planning: saved, no agent reads it
     /// (`{stage}`).
-    pub reply_saved_not_in_refinement: String,
+    pub reply_saved_not_in_planning: String,
 
     // ── WhatsApp notices (ADR-036, "WhatsApp gets short notices") ──────────
     //
@@ -1871,7 +1857,7 @@ pub struct WorkTexts {
     // `{link}` is the item's dashboard page (`NUCLEUS_PUBLIC_URL` +
     // `/work?item=<n>`), empty when NUCLEUS_PUBLIC_URL is unset; `{title}`
     // is the issue title on one line, at most 80 characters.
-    /// The refinement agent asks the operator something: a reply without a
+    /// The lead asks the operator something: a reply without a
     /// plan, at most once until he answers (`{preview}`: the first
     /// ~200 characters of the reply, cut at a word boundary, formatting
     /// removed, passed through the secret guard).
@@ -1937,15 +1923,7 @@ pub struct WorkTexts {
 impl Default for WorkTexts {
     fn default() -> Self {
         Self {
-            refinement_opened: "🧭 Item #{n} — {title} ({ref}) needs a plan before implementation \
-                                (eval: {classification}). {url}"
-                .into(),
-            simple_started: "🛠 Item #{n} — {title} ({ref}) was evaluated as simple; implementation \
-                             started. {url}"
-                .into(),
-            plan_approved: "✅ Plan v{version} approved; implementation started.".into(),
-            pr_opened: "📬 Draft PR #{pr_number} opened · tests {tests}\n{pr_url}\n\nThe agent's summary:\n{summary}"
-                .into(),
+            pr_opened: "📬 Draft PR #{pr_number} opened · tests {tests}\n{pr_url}".into(),
             comment_posted: "💬 PR link posted on the issue".into(),
             comment_skipped: "💬 The event's source has no reply channel, so no PR link was posted. Item #{n} waits for the review.".into(),
             pr_reopened: "▶️ Item #{n}: the pull request was reopened; it waits for the review again: {pr_url}".into(),
@@ -1970,30 +1948,29 @@ impl Default for WorkTexts {
                         --hidden`. Then tell me to release the item (the agent reads the content as data) or to cancel \
                         it. I ask you to confirm a release before it runs."
                 .into(),
-            item_released: "▶️ Item #{n} released via {via} (hold {code}); it continues in the {stage} stage. The \
+            item_released: "▶️ Item #{n} released via {via} (hold {code}); it continues in the {stage} state. The \
                             hidden content reaches the agent as data, marked as released by you."
                 .into(),
-            not_in_refinement: "Item #{n} is in the {stage} stage, not in refinement: no agent reads \
+            not_in_planning: "Item #{n} is in the {stage} state, not in planning: no agent reads \
                                 messages and no plan waits for approval."
                 .into(),
             message_saved: "Your message is saved in the item's thread.".into(),
             no_plan: "Item #{n} has no plan to approve yet.".into(),
-            refinement_busy: "The agent is still answering in item #{n}; approve after its reply \
+            lead_busy: "The lead is still answering in item #{n}; approve after its reply \
                               arrives, so you approve the plan you read."
                 .into(),
             unknown_item: "There is no open item #{n}.".into(),
-            wait_plan: "plan v{version} is waiting for your approval".into(),
-            wait_reply: "in refinement, the agent is waiting for your reply".into(),
-            wait_busy: "in refinement, the agent is writing a reply".into(),
-            wait_busy_plan: "in refinement, plan v{version} is proposed and the agent is writing a reply".into(),
+            wait_reply: "in planning, the lead is waiting for your reply".into(),
+            wait_busy: "in planning, the lead is writing a reply".into(),
+            wait_busy_plan: "in planning, plan v{version} is proposed and the lead is writing a reply".into(),
             wait_hold: "held for hidden content ({count} findings)".into(),
-            wait_stage: "in the {stage} stage, nothing is waiting for you".into(),
-            option_approve_plan: "approve plan v{version}: implementation starts from that plan".into(),
+            wait_stage: "in the {stage} state, nothing is waiting for you".into(),
+            option_approve_plan: "approve plan v{version}: the builders start from that plan".into(),
             option_release: "release it: the agent continues and reads the hidden content as data. Read the \
                              findings first on the dashboard or with `nucleus work show {n} --hidden`."
                 .into(),
             option_cancel: "cancel it: the item stops and nothing more is done for it".into(),
-            option_discuss: "write what should change: the refinement agent reads it and answers".into(),
+            option_discuss: "write what should change: the lead reads it and answers".into(),
             options_header: "What each item is waiting for:".into(),
             options_item: "Item #{n}: {waits_for}. You can:".into(),
             options_footer: "Answer in your own words.".into(),
@@ -2023,14 +2000,8 @@ impl Default for WorkTexts {
                 .into(),
             also_received: "Also received: '{preview}' — send it again after answering the question above.".into(),
             pr_comment: "Draft pull request: {pr_url}".into(),
-            plan_too_long: "The proposed plan has {chars} characters; the limit is {limit}. The agent was asked to \
-                            shorten it."
-                .into(),
-            plan_too_long_stopped: "The proposed plan has {chars} characters; the limit is {limit}. It was refused \
-                                    {count} times in a row, so the agent waits for your message before it tries again."
-                .into(),
-            reply_saved_not_in_refinement: "Your message is saved in item #{n}'s thread. The item is in the {stage} \
-                                            stage, not in refinement, so no agent reads it."
+            reply_saved_not_in_planning: "Your message is saved in item #{n}'s thread. The item is in the {stage} \
+                                            state, not in planning, so no agent reads it."
                 .into(),
             notice_agent_replied: "💬 Item #{n}: the agent asks: \"{preview}\" Answer on the dashboard. {link}".into(),
             notice_agent_replied_plain: "💬 Item #{n}: the agent has a question for you on the dashboard. {link}".into(),

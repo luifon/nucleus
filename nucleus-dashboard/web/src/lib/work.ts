@@ -18,8 +18,8 @@ import type {
 } from "@/lib/api/work";
 import { answeredIds, describeResponse, parseMessage, type CanvasBlockData, type ParsedResponse } from "@/lib/canvas";
 
-/** The stages in pipeline order, for the stage track. */
-export const STAGE_TRACK: readonly WorkStage[] = ["queued", "eval", "refinement", "implementation", "pr", "in_review", "merged"];
+/** The run states in order, for the stage track. */
+export const STAGE_TRACK: readonly WorkStage[] = ["queued", "planning", "building", "testing", "reviewing", "publishing", "in_review", "merged"];
 
 /** Finished: nothing changes any more. `stale` is finished (only a new
  *  label starts new work). */
@@ -30,16 +30,8 @@ export function stageLabel(stage: string): string {
   switch (stage) {
     case "queued":
       return "Queued";
-    case "eval":
-      return "Evaluation";
-    case "refinement":
-      return "Refinement";
     case "held":
       return "Held";
-    case "implementation":
-      return "Implementation";
-    case "pr":
-      return "Opening PR";
     case "in_review":
       return "In review";
     case "merged":
@@ -81,10 +73,10 @@ export function isOpenItem(stage: WorkStage): boolean {
 
 /** Stages where an agent or Nucleus is working and the list should refresh. */
 export function isWorking(item: Pick<WorkItem, "stage" | "current_task_id">): boolean {
-  if (item.stage === "queued" || item.stage === "eval" || item.stage === "implementation" || item.stage === "pr") {
+  if (item.stage === "queued" || item.stage === "building" || item.stage === "testing" || item.stage === "reviewing" || item.stage === "publishing") {
     return true;
   }
-  return (item.stage === "refinement" || item.stage === "planning") && item.current_task_id !== null;
+  return item.stage === "planning" && item.current_task_id !== null;
 }
 
 /** Amber while work runs, red for a failure, green when closed with a PR,
@@ -106,7 +98,7 @@ export function stageKind(item: Pick<WorkItem, "stage" | "pr_url" | "current_tas
       return "warn";
     case "held":
       return "warn";
-    case "refinement":
+    case "planning":
       return item.current_task_id ? "warn" : "idle";
     default:
       return "warn";
@@ -115,8 +107,8 @@ export function stageKind(item: Pick<WorkItem, "stage" | "pr_url" | "current_tas
 
 /** What the operator is expected to do next, or null. */
 export function waitingOn(item: WorkItem): string | null {
-  if (item.stage === "refinement" && !item.current_task_id) {
-    return item.plan_version > 0 ? `plan v${item.plan_version} waits for approval or a reply` : "the agent asked for a reply";
+  if (item.stage === "planning" && !item.current_task_id) {
+    return item.plan_version > 0 ? `plan v${item.plan_version} waits for approval or a reply` : "the lead asked for a reply";
   }
   if (item.stage === "failed") return "failed — retry or cancel";
   if (item.stage === "blocked") return "blocked by the secret guard — fix, then retry or cancel";
@@ -126,15 +118,15 @@ export function waitingOn(item: WorkItem): string | null {
   return null;
 }
 
-/** A plan can be approved during refinement, when one exists and no
- *  refinement turn is running (its reply may replace the plan). */
+/** A plan can be approved in planning, when one exists and no lead turn
+ *  is running (its reply may replace the plan). */
 export function canApprovePlan(item: Pick<WorkItem, "stage" | "plan_version" | "current_task_id">): boolean {
-  return item.stage === "refinement" && item.plan_version > 0 && item.current_task_id === null;
+  return item.stage === "planning" && item.plan_version > 0 && item.current_task_id === null;
 }
 
-/** The dashboard reply box is open during refinement only. */
+/** The dashboard reply box is open in planning only. */
 export function canReply(item: Pick<WorkItem, "stage">): boolean {
-  return item.stage === "refinement";
+  return item.stage === "planning";
 }
 
 export function canRetry(item: Pick<WorkItem, "stage">): boolean {
@@ -421,15 +413,15 @@ export function composerPlaceholder(coarsePointer: boolean): string {
   return coarsePointer ? "reply…" : "reply…  (Enter sends · Shift+Enter new line)";
 }
 
-/** The line above the composer: what happens to a message in this stage;
- *  null during refinement (the agent reads it, or Nucleus takes a decision
- *  written in words). */
+/** The line above the composer: what happens to a message in this state;
+ *  null in planning (the lead reads it, or Nucleus takes a decision written
+ *  in words). */
 export function composerHint(stage: WorkStage): string | null {
-  if (stage === "refinement") return null;
+  if (stage === "planning") return null;
   if (stage === "held") {
     return "Nucleus reads your message: a decision in your own words (release, cancel) is taken as on the board, with a confirmation first; anything else is saved in the thread.";
   }
-  return `saved in the thread; the agent reads replies only during refinement, and this item is in ${stage}`;
+  return `saved in the thread; the lead reads replies only in planning, and this item is in ${stage}`;
 }
 
 /** What a reply attempt ended in. `sent` carries what the server did
@@ -523,16 +515,18 @@ export function workingStatus(item: Pick<WorkItem, "stage" | "plan_version">): s
   switch (item.stage) {
     case "queued":
       return "Nucleus is preparing the item.";
-    case "eval":
-      return "The agent is evaluating the issue.";
-    case "refinement":
+    case "planning":
       return item.plan_version > 0
-        ? `The agent is writing a reply (plan v${item.plan_version} is proposed).`
-        : "The agent is writing a reply.";
-    case "implementation":
-      return "The agent is implementing the approved plan.";
-    case "pr":
-      return "Nucleus is running the tests and opening the draft pull request.";
+        ? `The lead is writing a reply (plan v${item.plan_version} is proposed).`
+        : "The lead is writing a reply.";
+    case "building":
+      return "The builders build the items of the approved plan.";
+    case "testing":
+      return "Nucleus runs the tests on the joined work.";
+    case "reviewing":
+      return "The reviewer reads the joined work.";
+    case "publishing":
+      return "Nucleus publishes the result.";
     default:
       return `The item is in ${item.stage}.`;
   }
@@ -585,20 +579,6 @@ export function boardFor(
         : [];
       return { kind: "board", title: "The draft PR waits for your review on GitHub.", options: [...open, WRITE] };
     }
-    case "refinement":
-      if (item.current_task_id) return { kind: "board", title: workingStatus(item), options: [WRITE] };
-      if (item.plan_version > 0 && item.plan_draft !== null) {
-        return {
-          kind: "board",
-          title: `Plan v${item.plan_version} waits for your decision.`,
-          options: [
-            { key: "approve", label: `Approve plan v${item.plan_version}`, hint: "implementation starts from this version", tone: "accent" },
-            DISCUSS,
-            CANCEL,
-          ],
-        };
-      }
-      return { kind: "composer" };
     case "held":
       return {
         kind: "board",
@@ -808,12 +788,6 @@ export function nextStep(
   const minutes = opts.since ? Math.floor((opts.now - Date.parse(opts.since)) / 60_000) : NaN;
   const took = Number.isFinite(minutes) && minutes >= 1 ? `, ${minutes} min` : "";
   switch (item.stage) {
-    case "refinement":
-      if (item.current_task_id) return { text: `Working: the agent is writing a reply${took}`, tone: "working" };
-      if (item.plan_version > 0 && item.plan_draft !== null) {
-        return { text: `Your turn: approve plan v${item.plan_version} or reply`, tone: "mine" };
-      }
-      return { text: "Your turn: answer the agent's question", tone: "mine" };
     case "held":
       return { text: "Your turn: review the hidden content, then release or cancel", tone: "mine" };
     case "in_review": {
@@ -822,12 +796,6 @@ export function nextStep(
     }
     case "queued":
       return { text: `Working: preparing${took}`, tone: "working" };
-    case "eval":
-      return { text: `Working: evaluation${took}`, tone: "working" };
-    case "implementation":
-      return { text: `Working: implementation${took}`, tone: "working" };
-    case "pr":
-      return { text: `Working: tests and the draft pull request${took}`, tone: "working" };
     case "blocked":
       return { text: `Blocked: ${oneLine(item.error ?? "a check stopped a publishing step")} — retry or cancel`, tone: "down" };
     case "failed":

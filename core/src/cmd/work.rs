@@ -22,7 +22,7 @@
 
 use crate::caller::{self, Caller, Role};
 use crate::work::pipeline::{self, Ctx, Refusal};
-use crate::work::stage::EvalResult;
+use crate::work::planning::EvalResult;
 use crate::work::store;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -75,7 +75,7 @@ enum Cmd {
         #[arg(long)]
         hidden: bool,
     },
-    /// Write in an item's thread (any stage; the refinement agent reads it
+    /// Write in an item's thread (any state; the lead reads it
     /// during refinement). `--text -` reads stdin.
     Reply {
         item: String,
@@ -507,7 +507,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let n = item_number(&item)?;
             pipeline::reply(&ctx, n, &text, via).await.map(|r| match r.note {
                 Some(note) => println!("{note}"),
-                None => println!("message added to item #{n}; the refinement agent reads it at its next turn"),
+                None => println!("message added to item #{n}; the lead reads it at its next turn"),
             })
         }
         Cmd::ApprovePlan { item, version } => {
@@ -559,13 +559,10 @@ mod tests {
         let out = render_show(&pool, 1, true, "nucleus", false).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).expect("show --json prints JSON");
         assert_eq!(v["item"]["id"], 1);
-        assert_eq!(v["items"][0]["key"], "item-1");
-        assert_eq!(v["items"][0]["state"], "waiting");
-        assert_eq!(v["integration"]["result_mode"], "draft_pr");
-        assert_eq!(v["item_transitions"]["1"][0]["to_state"], "waiting");
-        let text = render_show(&pool, 1, false, "nucleus", false).await.unwrap();
-        assert!(text.contains("run: result mode draft_pr; integration refs/nucleus/item-1 at -; tested -; fix rounds 0"), "{text}");
-        assert!(text.contains("items (1):\n  1. item-1 [waiting] hard plan — Issue 1\n     depends on: -; node: control plane; commit: -; build: -; attempts: 0"), "{text}");
+        // An admitted issue is a queued run; its items come with the
+        // approved plan (package P11).
+        assert_eq!(v["item"]["stage"], "queued");
+        assert_eq!(v["items"].as_array().map(Vec::len), Some(0));
         let text = render_show(&pool, 1, false, "nucleus", false).await.unwrap();
         assert!(text.starts_with("#1 queued"), "{text}");
     }

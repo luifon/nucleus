@@ -125,3 +125,44 @@ fn the_rendered_text_lists_every_item_in_order() {
          \n2. b [simple] Title b\n   depends on: a\n   Goal of b\n"
     );
 }
+
+#[test]
+fn plan_extraction() {
+    let (shown, plan) = split_plan("Here is the plan.\n===PLAN===\n1. a\n2. b\n===END PLAN===\nOK?", "plan v2");
+    assert_eq!(plan.as_deref(), Some("1. a\n2. b"));
+    assert!(shown.contains("── plan v2 ──") && shown.contains("── end of plan v2 ──") && !shown.contains("==="));
+    let (shown, plan) = split_plan("Two questions first.", "plan v1");
+    assert_eq!((shown.as_str(), plan), ("Two questions first.", None));
+    let (_, plan) = split_plan("===PLAN===\n\n===END PLAN===", "plan v1");
+    assert_eq!(plan, None, "an empty plan is not a plan");
+}
+
+#[test]
+fn a_shown_plan_is_found_and_replaced_as_split_plan_took_it() {
+    let reply = "Draft:\n===PLAN===\nold\n===END PLAN===\nBetter:\n===PLAN===\n1. a\n2. b\n===END PLAN===\nOK?";
+    let (shown, plan) = split_plan(reply, &plan_label(3));
+    assert_eq!(plan.as_deref(), Some("1. a\n2. b"));
+    assert_eq!(shown_plan(&shown, "plan v3"), plan.as_deref(), "the same text split_plan took");
+    let r = replace_shown_plan(&shown, "plan v3", "(plan v3, see the dashboard)");
+    assert!(r.ends_with("Better:\n(plan v3, see the dashboard)\nOK?"), "{r}");
+    assert!(r.contains("── plan v3 ──\nold\n"), "an earlier block is left as written: {r}");
+    assert_eq!(replace_shown_plan("no plan here", "plan v1", "x"), "no plan here");
+    assert_eq!(shown_plan("no plan here", "plan v1"), None);
+}
+
+/// Ruling Q5's risk criteria, each alone.
+#[test]
+fn each_risk_criterion_holds_alone() {
+    let ok = Criteria { change_size: "small".into(), schema_impact: false, security_impact: false, public_api_impact: false, confidence: 0.9 };
+    assert!(risk_reasons(&ok, 0.7).is_empty());
+    for (c, word) in [
+        (Criteria { schema_impact: true, ..ok.clone() }, "schema"),
+        (Criteria { security_impact: true, ..ok.clone() }, "security"),
+        (Criteria { public_api_impact: true, ..ok.clone() }, "public API"),
+        (Criteria { change_size: "large".into(), ..ok.clone() }, "large"),
+        (Criteria { confidence: 0.5, ..ok.clone() }, "confidence"),
+    ] {
+        let r = risk_reasons(&c, 0.7);
+        assert!(r.len() == 1 && r[0].contains(word), "{r:?}");
+    }
+}

@@ -11,7 +11,7 @@ import ItemThread from "./ItemThread";
 import PlanPanel, { type PlanFocus } from "./PlanPanel";
 
 // The item page (`/work?item=<n>`, ADR-036): where the operator reads
-// the plan, discusses it with the refinement agent and decides. The
+// the plan, discusses it with the lead and decides. The
 // detail is refetched every DETAIL_POLL_MS while the item is not finished,
 // and the page tells the server it is open (VIEWED_PING_MS), so no
 // WhatsApp notice goes out for the item while the operator is looking.

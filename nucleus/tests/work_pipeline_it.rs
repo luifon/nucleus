@@ -1,6 +1,7 @@
-//! The issue pipeline end to end (ADR-036) against a fake `gh` and a local
-//! git remote, with REAL tmux + claude sessions for the eval and the
-//! implementation agents. Opt-in (spends model turns, takes minutes):
+//! The issue pipeline end to end (ADR-036, on the run states of ADR-049
+//! since package P11) against a fake `gh` and a local git remote, with REAL
+//! tmux + claude sessions for the lead, the builder and the reviewer. Opt-in
+//! (spends model turns, takes minutes):
 //!
 //!   cargo test -p nucleus --test work_pipeline_it -- --ignored --nocapture
 //!
@@ -10,9 +11,11 @@
 //! comments, every call logged) and whose remote URL is a bare repository in
 //! a temporary directory. The workspace's `tools/check-secrets.sh` is a
 //! stand-in that finds nothing. The test
-//! drives `nucleus work tick` until the run is closed (draft PR open, its
-//! link posted on the issue without approval), and checks the ledger, the
-//! pushed branch, the gh calls, and that a non-collaborator's comment never
+//! drives `nucleus work tick` until the run is in review (a one-item run:
+//! draft PR open, its link posted on the issue without approval; when the
+//! lead's plan is not one code approves, the test approves it from the
+//! terminal as the operator would), and checks the ledger, the pushed
+//! branch, the gh calls, and that a non-collaborator's comment never
 //! reached an agent. Workers run in the `nucleus-test-work` tmux session, which the
 //! test removes.
 
@@ -92,7 +95,7 @@ case "$*" in
   "api user") echo '{{"login":"nucleus-it"}}' ;;
   "pr create"*) echo 'https://example.invalid/acme/widget/pull/1' ;;
   "issue comment"*) echo 'https://example.invalid/acme/widget/issues/1#issuecomment-1' ;;
-  "pr view"*) echo '{{"url":"https://example.invalid/acme/widget/pull/1","state":"OPEN","mergedAt":null,"author":{{"login":"nucleus-it"}},"headRefName":"nucleus/item-1"}}' ;;
+  "pr view"*) echo '{{"url":"https://example.invalid/acme/widget/pull/1","state":"OPEN","mergedAt":null,"author":{{"login":"nucleus-it"}},"headRefName":"nucleus/run-1"}}' ;;
   *) echo "fake gh: unexpected: $*" >&2; exit 1 ;;
 esac
 "#,
@@ -174,11 +177,18 @@ async fn issue_to_draft_pr_with_real_agents() {
     let db = nucleus_core::work::store::open(ws).await.unwrap();
 
     let started = Instant::now();
+    let mut approved_by_test = false;
     let run = loop {
         tick(ws);
         if let Ok(it) = nucleus_core::work::store::run(&db, 1).await {
-            if matches!(it.stage.as_str(), "failed" | "blocked" | "in_review" | "closed" | "cancelled" | "stale" | "refinement") {
+            if matches!(it.stage.as_str(), "failed" | "blocked" | "in_review" | "finished" | "merged" | "closed" | "cancelled" | "stale") {
                 break it;
+            }
+            // A plan that code does not approve waits for the operator.
+            if it.stage == "planning" && it.current_task_id.is_none() && it.plan_version > 0 && !approved_by_test {
+                let out = nucleus(ws, &["work", "approve-plan", "1", "--version", &it.plan_version.to_string()]);
+                assert!(out.status.success(), "approve-plan: {}", String::from_utf8_lossy(&out.stderr));
+                approved_by_test = true;
             }
         }
         assert!(started.elapsed() < Duration::from_secs(1500), "the pipeline did not close the item in time");
@@ -201,35 +211,41 @@ async fn issue_to_draft_pr_with_real_agents() {
         println!("[{} {}] {}", m.author, m.via, m.body.replace('\n', " "));
     }
     assert_eq!((run.stage.as_str(), run.comment_state.as_str()), ("in_review", "posted"), "item: {run:?}");
-    assert_eq!(run.classification.as_deref(), Some("simple"));
     assert_eq!(run.tests_status.as_deref(), Some("passed"));
+    let items = nucleus_core::work::store::items(&db, 1).await.unwrap();
+    assert_eq!(items.len(), 1, "a one-item run");
+    println!("plan approved by {}", if approved_by_test { "the test, as the operator" } else { "code (the auto-start rule)" });
     assert_eq!(run.pr_url.as_deref(), Some("https://example.invalid/acme/widget/pull/1"));
 
-    // Two agent stages, chained, with their profiles.
+    // The lead, the builder and the reviewer, with their profiles.
     let mut kinds = Vec::new();
-    let mut eval_brief = String::new();
-    for t in &run_tasks {
-        let task = nucleus_core::tasks::get(&tasks_db, &t.task_id, &nucleus_core::tasks::Scope::Operator).await.unwrap();
-        kinds.push((task.kind.clone(), task.profile.clone(), task.status.clone()));
-        if task.kind == "work-eval" {
-            eval_brief = task.brief.clone();
+    let mut lead_brief = String::new();
+    let mut builders = 0;
+    for task in nucleus_core::tasks::list(&tasks_db, false, 500, &nucleus_core::tasks::Scope::Operator).await.unwrap() {
+        if !task.kind.starts_with("work-") {
+            continue;
         }
+        if task.kind == "work-lead" && lead_brief.is_empty() {
+            lead_brief = task.brief.clone();
+        }
+        if task.kind == "work-build" {
+            builders += 1;
+        }
+        kinds.push((task.kind.clone(), task.profile.clone(), task.status.clone()));
         // Every agent prompt arrived as typed input.
         let transcript = std::fs::read_to_string(task.transcript_path.as_deref().unwrap()).unwrap();
         let prompt = transcript
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .find(|v| v["type"] == "user" && v["message"]["content"].as_str().map(|c| c.contains("Nucleus issue pipeline")).unwrap_or(false))
+            .find(|v| v["type"] == "user" && v["message"]["content"].as_str().map(|c| c.contains("[Nucleus run #1")).unwrap_or(false))
             .expect("the brief is a plain user prompt");
         assert_eq!(prompt["promptSource"], "typed");
     }
-    assert_eq!(
-        kinds,
-        vec![
-            ("work-eval".to_string(), "read-only".to_string(), "done".to_string()),
-            ("work-implement".to_string(), "code".to_string(), "done".to_string()),
-        ]
-    );
+    assert!(kinds.iter().any(|k| k.0 == "work-lead" && k.1 == "read-only" && k.2 == "done"), "{kinds:?}");
+    assert!(kinds.iter().any(|k| k.0 == "work-build" && k.1 == "code" && k.2 == "done"), "{kinds:?}");
+    assert!(kinds.iter().any(|k| k.0 == "work-review" && k.1 == "read-only" && k.2 == "done"), "{kinds:?}");
+    assert!(builders >= 1);
+    let eval_brief = lead_brief;
     assert!(eval_brief.contains("Only README.md needs to change."), "the collaborator's comment is in the brief");
     assert!(!eval_brief.contains("UNTRUSTED-MARKER"), "a non-collaborator's comment never reaches an agent");
     assert!(eval_brief.contains("1 other comment(s) left out"));
@@ -252,12 +268,11 @@ async fn issue_to_draft_pr_with_real_agents() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&files.stdout).trim(), "LICENSE\nREADME.md", "files on the branch");
-    assert!(run.worktree.is_none(), "the clone is removed when the item closes");
     assert!(ws.join("memory/logs/tasks/runs.jsonl").exists(), "the run-log stays in the workspace");
 
     let log = std::fs::read_to_string(&env.gh_log).unwrap();
     let create = log.lines().find(|l| l.starts_with("pr create")).expect("a PR was created");
-    assert!(create.contains("--draft") && create.contains("--head nucleus/item-1 "), "{create}");
+    assert!(create.contains("--draft") && create.contains("--head nucleus/run-1 "), "{create}");
     assert!(!log.contains("pr merge") && !log.contains("pr ready"), "never merged, never marked ready");
     // One comment with the PR link, posted after the PR, without approval.
     assert_eq!(log.lines().filter(|l| l.starts_with("issue comment 1")).count(), 1);

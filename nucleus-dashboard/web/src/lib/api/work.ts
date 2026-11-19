@@ -24,10 +24,8 @@ export type { WorkTransition } from "./generated/WorkTransition";
 export type { WorkPlanVersion } from "./generated/WorkPlanVersion";
 export type { WorkReplyKind } from "./generated/WorkReplyKind";
 
-/** UI-layer refinement of WorkItem.stage: the values core/src/work/stage.rs
- *  writes for issue-pipeline items, and the run states of
- *  core/src/work/run_state.rs for runs `nucleus work start` creates
- *  (`machine` = "run_states", ADR-049). */
+/** UI-layer refinement of WorkItem.stage: the run states of
+ *  core/src/work/run_state.rs (ADR-049), for every run. */
 export type WorkStage =
   | "planning"
   | "building"
@@ -36,10 +34,6 @@ export type WorkStage =
   | "publishing"
   | "finished"
   | "queued"
-  | "eval"
-  | "refinement"
-  | "implementation"
-  | "pr"
   | "in_review"
   | "merged"
   | "not_merged"
@@ -58,15 +52,11 @@ export type CommentState = "none" | "posted" | "skipped";
  *  is the operator's DM once it has one. */
 export type ThreadSurface = "none" | "dm";
 
-/** UI-layer refinement of WorkItem.machine. */
-export type WorkMachine = "issue_stages" | "run_states";
-
 /** UI-layer refinement of WorkItem.plan_result_mode (core/src/work/planning.rs). */
 export type ResultMode = "merge" | "branch" | "draft_pr";
 
-export type WorkItem = Omit<WorkItemWire, "stage" | "comment_state" | "surface" | "machine" | "plan_result_mode"> & {
+export type WorkItem = Omit<WorkItemWire, "stage" | "comment_state" | "surface" | "plan_result_mode"> & {
   stage: WorkStage;
-  machine: WorkMachine;
   plan_result_mode: ResultMode | null;
   comment_state: CommentState;
   surface: ThreadSurface;

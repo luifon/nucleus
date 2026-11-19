@@ -14,15 +14,15 @@
 //!            {"key": "b", "title": "…", "goal": "…", "level": "simple", "depends_on": ["a"]}]}
 //! ```
 //!
-//! The order of `items` is the order of the plan. `criteria` are the eval's
-//! risk criteria ([`Criteria`]); the auto-start rule reads them. The plan
+//! The order of `items` is the order of the plan. `criteria` are the risk
+//! criteria ([`Criteria`]) the issue pipeline's eval used; the auto-start
+//! rule reads them ([`risk_reasons`]). The plan
 //! names no paths: forcing result mode `branch` for a run that touches
 //! installation is decided by the package that knows the changed files
 //! (P10), not here. Titles and goals are lead text: they go to the dashboard
 //! and to builder briefs only, never into a task title, a branch name, a
 //! decision option or WhatsApp.
 
-use super::stage::{decide, Classification, Criteria};
 use super::store::NewItem;
 use serde::{Deserialize, Serialize};
 
@@ -266,14 +266,14 @@ pub fn new_items(plan: &Plan) -> Vec<NewItem<'_>> {
 }
 
 /// The auto-start rule (ruling Q5): a plan with one item, level simple,
-/// result mode draft_pr, and none of the eval's risk criteria (the issue
-/// pipeline's own rule, [`decide`]) is approved by code. Every other plan
+/// result mode draft_pr, and none of the risk criteria ([`risk_reasons`])
+/// is approved by code. Every other plan
 /// waits for the operator; a merge plan never starts by itself.
 pub fn approved_by_code(plan: &Plan, min_confidence: f64) -> bool {
     plan.result_mode == ResultMode::DraftPr
         && plan.items.len() == 1
         && plan.items[0].level == "simple"
-        && decide(Classification::Simple, &plan.criteria.as_criteria(), min_confidence).1.is_empty()
+        && risk_reasons(&plan.criteria.as_criteria(), min_confidence).is_empty()
 }
 
 /// The text of a plan version: rendered by code from the validated plan,
@@ -302,6 +302,124 @@ pub fn render(plan: &Plan) -> String {
         ));
     }
     out
+}
+
+// ── the plan markers ────────────────────────────────────────────────────
+
+pub const PLAN_OPEN: &str = "===PLAN===";
+pub const PLAN_CLOSE: &str = "===END PLAN===";
+
+/// The text between the last `open` line and the following `close` line.
+fn last_block<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.rfind(open)? + open.len();
+    let rest = &text[start..];
+    let end = rest.find(close)?;
+    Some(rest[..end].trim())
+}
+
+/// Split a lead reply into the text for the operator and the plan it
+/// proposes, if any. The plan markers are replaced by visible headings
+/// (`label` names the plan version).
+pub fn split_plan(reply: &str, label: &str) -> (String, Option<String>) {
+    let Some(plan) = last_block(reply, PLAN_OPEN, PLAN_CLOSE) else {
+        return (reply.trim().to_string(), None);
+    };
+    let plan = plan.to_string();
+    let (open, close) = shown_markers(label);
+    let shown = reply.replace(PLAN_OPEN, &open).replace(PLAN_CLOSE, &close);
+    (shown.trim().to_string(), (!plan.is_empty()).then_some(plan))
+}
+
+/// The label of plan version `v` in a shown reply: `plan v<v>`.
+pub fn plan_label(v: i64) -> String {
+    format!("plan v{v}")
+}
+
+/// The lines [`split_plan`] puts in place of the plan markers:
+/// `── <label> ──` and `── end of <label> ──`.
+pub fn shown_markers(label: &str) -> (String, String) {
+    (format!("── {label} ──"), format!("── end of {label} ──"))
+}
+
+/// Where the plan labelled `label` lies in a reply [`split_plan`] showed:
+/// from the last start line to the first end line after it.
+fn shown_plan_span(shown: &str, label: &str) -> Option<(usize, usize)> {
+    let (open, close) = shown_markers(label);
+    let start = shown.rfind(&open)?;
+    let end = start + shown[start..].find(&close)? + close.len();
+    Some((start, end))
+}
+
+/// The plan labelled `label` in a reply [`split_plan`] showed, trimmed.
+pub fn shown_plan<'a>(shown: &'a str, label: &str) -> Option<&'a str> {
+    let (start, end) = shown_plan_span(shown, label)?;
+    let (open, close) = shown_markers(label);
+    Some(shown[start + open.len()..end - close.len()].trim())
+}
+
+/// `shown` with the plan labelled `label`, markers included, replaced by
+/// `with`. Unchanged when the markers are not there.
+pub fn replace_shown_plan(shown: &str, label: &str, with: &str) -> String {
+    match shown_plan_span(shown, label) {
+        Some((start, end)) => format!("{}{with}{}", &shown[..start], &shown[end..]),
+        None => shown.to_string(),
+    }
+}
+
+// ── risk criteria ───────────────────────────────────────────────────────
+
+/// The risk criteria of a change: what a plan carries, and what the issue
+/// pipeline's eval reported for runs created before migration 25.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, rename = "WorkEvalCriteria")]
+pub struct Criteria {
+    /// `small` | `medium` | `large`.
+    pub change_size: String,
+    pub schema_impact: bool,
+    pub security_impact: bool,
+    pub public_api_impact: bool,
+    /// 0.0 – 1.0.
+    pub confidence: f64,
+}
+
+/// The eval of a run created before migration 25, as stored
+/// (`runs.eval_json`): shown by `nucleus work show` and the dashboard as
+/// the run's history. Nothing writes it any more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, rename = "WorkEval")]
+pub struct EvalResult {
+    /// What the eval agent said: `simple` | `complex` | `feature`.
+    pub classification: String,
+    /// What the pipeline did with it.
+    pub effective: String,
+    pub summary: String,
+    pub reasons: Vec<String>,
+    pub criteria: Criteria,
+    /// Why the pipeline raised a `simple` to `complex`; empty otherwise.
+    pub escalations: Vec<String>,
+}
+
+/// The risk criteria that hold for `c` (ruling Q5: a plan with any of them
+/// waits for the operator): a schema, security impact, a public API, a
+/// large change, a confidence below `min_confidence`. Empty when none holds.
+pub fn risk_reasons(c: &Criteria, min_confidence: f64) -> Vec<String> {
+    let mut why = Vec::new();
+    if c.schema_impact {
+        why.push("the change touches a schema".to_string());
+    }
+    if c.security_impact {
+        why.push("the change has security impact".to_string());
+    }
+    if c.public_api_impact {
+        why.push("the change touches a public API".to_string());
+    }
+    if c.change_size == "large" {
+        why.push("the change is large".to_string());
+    }
+    if c.confidence < min_confidence {
+        why.push(format!("the confidence {:.2} is below {:.2}", c.confidence, min_confidence));
+    }
+    why
 }
 
 #[cfg(test)]

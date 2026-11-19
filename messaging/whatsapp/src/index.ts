@@ -319,7 +319,7 @@ The operator asks about tasks in plain language; you pick the command:
 /** ADR-036: issue-pipeline items, DM only. */
 const WORK_CAPABILITY_PROMPT = `## Issue pipeline items (ADR-036)
 
-Issues labeled for Nucleus become pipeline items (#1, #2, …): an eval, a plan discussion with the operator for complex ones, an implementation in a worktree, a draft pull request. Each item's thread lives on the dashboard; the pipeline posts short notices about it in this DM, each naming the item ("Item #n …") with a link to its page. Replies to those notices, and messages that start with "#n", go to the pipeline, not to you.
+Issues labeled for Nucleus become pipeline items (#1, #2, …): a lead plans the work (a small plan starts at once; any other plan waits for the operator's approval), builders implement it, Nucleus tests and reviews it and opens a draft pull request. Each item's thread lives on the dashboard; the pipeline posts short notices about it in this DM, each naming the item ("Item #n …") with a link to its page. Replies to those notices, and messages that start with "#n", go to the pipeline, not to you.
 
 When the operator asks about items in plain language, read them:
 - ./target/release/nucleus work list — open items (add --all for closed ones)

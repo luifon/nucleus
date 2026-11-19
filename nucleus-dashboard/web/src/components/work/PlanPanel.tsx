@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import InlineConfirm from "@/components/InlineConfirm";
-import Markdown from "@/components/Markdown";
 import Select from "@/components/Select";
 import { approvePlan, type WorkItem, type WorkPlanVersion } from "@/lib/api";
 import { canApproveShown, planStatus } from "@/lib/work";
@@ -121,7 +120,7 @@ export default function PlanPanel({
       {approvable && confirm && (
         <InlineConfirm
           className="shrink-0 px-4 py-2 md:px-5"
-          message={`Approve plan v${shown.version}? The implementation agent starts from it. Refused if a newer version arrived.`}
+          message={`Approve plan v${shown.version}? The builders start from it. Refused if a newer version arrived.`}
           confirmLabel={busy ? "approving…" : `approve v${shown.version}`}
           busy={busy}
           onConfirm={() => void act(() => approvePlan(item.id, shown.version)).then((ok) => ok && setConfirm(false))}
@@ -131,14 +130,12 @@ export default function PlanPanel({
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-5">
         {view === "changes" && diff ? (
           <DiffView ops={diff} />
-        ) : item.machine === "run_states" ? (
+        ) : (
           // A run's plan: code-rendered from lead fields, shown literally,
           // never as Markdown (ADR-049 P3 review P3-07).
           <pre className="whitespace-pre-wrap break-words font-mono text-sm text-[var(--color-nucleus-text)]" data-literal-plan>
             {shown.text}
           </pre>
-        ) : (
-          <Markdown source={shown.text} />
         )}
       </div>
     </div>

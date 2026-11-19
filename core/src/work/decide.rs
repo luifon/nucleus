@@ -65,7 +65,7 @@ pub struct Pending {
     /// The run waits for the operator (a plan, a reply, a release). A
     /// run that is only listed because the message named it does not.
     pub waiting: bool,
-    /// A discussion message reaches the refinement agent (now, or after a
+    /// A discussion message reaches the lead (now, or after a
     /// release for a run held during refinement).
     pub discussion: bool,
     /// An approval is always confirmed by a fixed question first, whatever
@@ -172,7 +172,7 @@ pub fn dashboard_scope(n: i64) -> String {
 }
 
 /// One parsed canvas response (ADR-012): the operator's answer to a
-/// question the refinement agent asked as a canvas block.
+/// question the lead asked as a canvas block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasResponse {
     /// The tag's attributes (`v`, `id`, `type`), in order.
@@ -286,7 +286,7 @@ pub const MAX_QUESTION_CHARS: usize = 300;
 pub fn pending_line(p: &Pending) -> String {
     let allowed: Vec<&str> = p.allowed.iter().map(|d| d.as_str()).collect();
     let talk = if p.discussion {
-        "Other messages about this item reach its refinement agent."
+        "Other messages about this item reach its lead."
     } else {
         "No agent reads messages about this item now."
     };

@@ -2,16 +2,17 @@
 import type { WorkEvalCriteria } from "./WorkEvalCriteria";
 
 /**
- * The eval result as stored (`items.eval_json`).
+ * The eval of a run created before migration 25, as stored
+ * (`runs.eval_json`): shown by `nucleus work show` and the dashboard as
+ * the run's history. Nothing writes it any more.
  */
 export type WorkEval = {
 /**
- * What the agent said: `simple` | `complex` | `feature`.
+ * What the eval agent said: `simple` | `complex` | `feature`.
  */
 classification: string,
 /**
- * What the pipeline does: `simple` (straight to implementation) or the
- * agent's class, raised to `complex` by [`decide`].
+ * What the pipeline did with it.
  */
 effective: string, summary: string, reasons: Array<string>, criteria: WorkEvalCriteria,
 /**

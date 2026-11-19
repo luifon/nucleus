@@ -69,7 +69,7 @@ describe("actions shown per stage", () => {
     buttons(render(<ItemScreen detail={fixtureDetail(it, { plans, ...extra })} onChange={noop} />));
 
   test("refinement with a proposed plan: approve that version, cancel", () => {
-    const b = screen(fixtureItem({ stage: "refinement", plan_version: 2, plan_draft: "# Plan\n\nsecond" }));
+    const b = screen(fixtureItem({ stage: "planning", plan_version: 2, plan_draft: "# Plan\n\nsecond" }));
     expect(b).toContain("approve plan v2");
     expect(b).toContain("cancel");
     expect(b).not.toContain("retry");
@@ -78,7 +78,7 @@ describe("actions shown per stage", () => {
   });
 
   test("refinement while the agent is answering: no approval", () => {
-    const b = screen(fixtureItem({ stage: "refinement", plan_version: 2, current_task_id: "task-1" }));
+    const b = screen(fixtureItem({ stage: "planning", plan_version: 2, current_task_id: "task-1" }));
     expect(b.some((t) => t.startsWith("approve"))).toBe(false);
     expect(b).toContain("cancel");
   });
@@ -105,7 +105,7 @@ describe("actions shown per stage", () => {
 
   test("failed and blocked: retry and cancel", () => {
     for (const stage of ["failed", "blocked"] as const) {
-      const b = screen(fixtureItem({ stage, failed_stage: "implementation", error: "tests failed" }));
+      const b = screen(fixtureItem({ stage, failed_stage: "building", error: "tests failed" }));
       expect(b).toContain("retry");
       expect(b).toContain("cancel");
       expect(b.some((t) => t.startsWith("approve"))).toBe(false);
@@ -113,7 +113,7 @@ describe("actions shown per stage", () => {
   });
 
   test("implementation: cancel only", () => {
-    const b = screen(fixtureItem({ stage: "implementation", plan_version: 2, approved_version: 2, approved_plan: "x" }));
+    const b = screen(fixtureItem({ stage: "building", plan_version: 2, approved_version: 2, approved_plan: "x" }));
     expect(b).toContain("cancel");
     expect(b).not.toContain("retry");
     expect(b.some((t) => t.startsWith("approve"))).toBe(false);
@@ -138,24 +138,25 @@ describe("conversation", () => {
     fixtureMessage(4, { author: "operator", via: "whatsapp", body: "ok", pending_agent: 1 }),
   ];
 
-  test("oldest first; operator stamps name their source; agent Markdown is rendered; notes are muted", () => {
+  test("oldest first; operator stamps name their source; lead text is literal; notes are muted", () => {
     const html = render(<ItemThread item={fixtureItem()} messages={messages} visible onSent={noop} />);
     const order = [...html.matchAll(/data-author="(\w+)"/g)].map((m) => m[1]);
     expect(order).toEqual(["nucleus", "agent", "operator", "operator"]);
-    expect(html).toContain("<strong");
+    expect(html).not.toContain("<strong");
+    expect(html).toContain("**first**");
     expect(html).toContain(">dashboard<");
     expect(html).toContain(">whatsapp<");
     expect(html).toContain("not read by the agent yet");
   });
 
-  test("outside refinement the composer stays open, says no agent reads the reply, and shows the server's note", () => {
+  test("outside planning the composer stays open, says no agent reads the reply, and shows the server's note", () => {
     const notice = "Saved. Item #4 is in implementation; the agent does not read it now.";
-    const html = render(<Composer item={fixtureItem({ stage: "implementation" })} onSent={noop} initialNotice={notice} />);
+    const html = render(<Composer item={fixtureItem({ stage: "building" })} onSent={noop} initialNotice={notice} />);
     expect(html).toContain('role="status"');
     expect(html).toContain("Item #4 is in implementation; the agent does not read it now.");
     expect(buttons(html)).toContain("send");
-    const before = render(<Composer item={fixtureItem({ stage: "implementation" })} onSent={noop} />);
-    expect(before).toContain("the agent reads replies only during refinement");
+    const before = render(<Composer item={fixtureItem({ stage: "building" })} onSent={noop} />);
+    expect(before).toContain("the lead reads replies only in planning");
   });
 
   test("no UI text mentions WhatsApp groups", () => {
@@ -164,10 +165,10 @@ describe("conversation", () => {
     expect(html).toContain("WhatsApp DM, marked #4");
   });
 
-  test("during refinement the composer has no stage hint", () => {
+  test("in planning the composer has no stage hint", () => {
     const html = render(<Composer item={fixtureItem()} onSent={noop} />);
-    expect(html).not.toContain("the agent reads replies during refinement");
-    expect(html).toContain('aria-label="reply to the refinement agent"');
+    expect(html).not.toContain("the lead reads replies only in planning");
+    expect(html).toContain('aria-label="reply to the lead"');
   });
 });
 
@@ -220,8 +221,8 @@ describe("plain labels and the review links", () => {
     const html = render(<ItemScreen detail={fixtureDetail(review)} onChange={noop} />);
     expect(html).toMatch(/data-stage="in_review"[^>]*>In review</);
     expect(html).not.toContain("IN_REVIEW");
-    const row = render(<ItemRow item={fixtureItem({ stage: "pr" })} />);
-    expect(row).toMatch(/data-stage="pr"[^>]*>Opening PR</);
+    const row = render(<ItemRow item={fixtureItem({ stage: "publishing" })} />);
+    expect(row).toMatch(/data-stage="publishing"[^>]*>Publishing</);
   });
 
   test("an item in review offers its PR on GitHub first, in a new tab", () => {
@@ -243,7 +244,7 @@ describe("plain labels and the review links", () => {
 
 describe("the item page reads at a glance", () => {
   const plans = fixturePlans("# Plan\n\n1. PLAN-STEP-ONE", "# Plan\n\n1. PLAN-STEP-ONE\n2. PLAN-STEP-TWO");
-  const withPlan = fixtureItem({ stage: "refinement", plan_version: 2, plan_draft: "# Plan\n\n1. PLAN-STEP-ONE\n2. PLAN-STEP-TWO" });
+  const withPlan = fixtureItem({ stage: "planning", plan_version: 2, plan_draft: "# Plan\n\n1. PLAN-STEP-ONE\n2. PLAN-STEP-TWO" });
 
   test("the next-step line says whose turn it is, highlighted for the operator", () => {
     const html = render(<ItemScreen detail={fixtureDetail(withPlan, { plans })} onChange={noop} />);
@@ -253,16 +254,15 @@ describe("the item page reads at a glance", () => {
       <ItemScreen detail={fixtureDetail(fixtureItem({ stage: "in_review", pr_url: "https://example.invalid/acme/widget/pull/11" }), { plans })} onChange={noop} />,
     );
     expect(review).toContain("Your turn: review PR #11");
-    const working = render(<ItemScreen detail={fixtureDetail(fixtureItem({ stage: "eval" }))} onChange={noop} />);
+    const working = render(<ItemScreen detail={fixtureDetail(fixtureItem({ stage: "testing" }))} onChange={noop} />);
     expect(working).toContain('data-next-step="working"');
-    expect(working).toContain("Working: evaluation");
+    expect(working).toContain("Working: tests");
   });
 
   test("a plan never appears in the chat: a compact line with view and approve", () => {
     const messages = [
       fixtureMessage(1, { author: "agent", body: "Here is v1.", plan_version: 1 }),
-      // Stored before plans left the thread: the block collapses into the line.
-      fixtureMessage(2, { author: "agent", body: "v2.\n\n── plan v2 ──\n1. PLAN-STEP-ONE\n2. PLAN-STEP-TWO\n── end of plan v2 ──" }),
+      fixtureMessage(2, { author: "agent", body: "v2.", plan_version: 2 }),
     ];
     const html = render(
       <ItemThread item={withPlan} messages={messages} visible onSent={noop} onViewPlan={noop} onApprovePlan={noop} canApprove={(v) => v === 2} />,
@@ -280,7 +280,7 @@ describe("the item page reads at a glance", () => {
       fixtureMessage(1, { author: "nucleus", body: "📬 Draft PR #11 opened · tests passed", details: "https://example.invalid/pull/11\n\nSUMMARY-TEXT" }),
       fixtureMessage(2, { author: "nucleus", body: "✅ Plan v2 approved; implementation started." }),
     ];
-    const html = render(<ItemThread item={fixtureItem({ stage: "implementation" })} messages={messages} visible onSent={noop} />);
+    const html = render(<ItemThread item={fixtureItem({ stage: "building" })} messages={messages} visible onSent={noop} />);
     expect(html).toContain('data-note="pr"');
     // The PR number is a link to the PR, in a new tab.
     expect(html).toMatch(/Draft PR <a href="https:\/\/example\.invalid\/pull\/11" target="_blank" rel="noreferrer"[^>]*>#11<\/a> opened · tests passed/);
@@ -292,7 +292,7 @@ describe("the item page reads at a glance", () => {
 
 describe("list filters", () => {
   const rows = [
-    { ...fixtureItem({ id: 1, stage: "refinement" }), source: "github" },
+    { ...fixtureItem({ id: 1, stage: "planning" }), source: "github" },
     { ...fixtureItem({ id: 2, stage: "merged", repo: "acme/gadget" }), source: "github" },
   ];
 
@@ -318,7 +318,7 @@ describe("list filters", () => {
 
 describe("decision board", () => {
   const plans = fixturePlans("# Plan\n\nfirst", "# Plan\n\nsecond");
-  const withPlan = fixtureItem({ stage: "refinement", plan_version: 2, plan_draft: "# Plan\n\nsecond" });
+  const withPlan = fixtureItem({ stage: "planning", plan_version: 2, plan_draft: "# Plan\n\nsecond" });
   /** The board's options, in order. */
   const options = (html: string) => [...html.matchAll(/data-option="(\w+)"/g)].map((m) => m[1]);
   const thread = (it: WorkItem, extra: Partial<Parameters<typeof ItemThread>[0]> = {}) =>
@@ -355,10 +355,10 @@ describe("decision board", () => {
   });
 
   test("failed: retry and cancel; working: the status and Write a message; finished: nothing", () => {
-    expect(options(thread(fixtureItem({ stage: "failed", failed_stage: "pr" })))).toEqual(["retry", "cancel"]);
-    const working = thread(fixtureItem({ stage: "implementation" }));
+    expect(options(thread(fixtureItem({ stage: "failed", failed_stage: "publishing" })))).toEqual(["retry", "cancel"]);
+    const working = thread(fixtureItem({ stage: "testing" }));
     expect(options(working)).toEqual(["write"]);
-    expect(working).toContain("The agent is implementing the approved plan.");
+    expect(working).toContain("Nucleus runs the tests on the joined work.");
     expect(working).not.toContain("<textarea");
     const closed = thread(fixtureItem({ stage: "closed" }));
     expect(options(closed)).toEqual([]);
@@ -385,7 +385,7 @@ describe("decision board", () => {
   });
 
   test("Approve plan vN (merge) asks a fixed second step on the board", () => {
-    const run = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 2, plan_draft: "LEAD-PLAN-TEXT", plan_result_mode: "merge" });
+    const run = fixtureItem({ stage: "planning", plan_version: 2, plan_draft: "LEAD-PLAN-TEXT", plan_result_mode: "merge" });
     const first = render(<DecisionBoard item={run} question={null} onWrite={noop} onChange={noop} />);
     expect(options(first)).toEqual(["approve_merge", "discuss", "cancel"]);
     const html = render(<DecisionBoard item={run} question={null} onWrite={noop} onChange={noop} initialStep="merge" />);
@@ -396,7 +396,7 @@ describe("decision board", () => {
   });
 
   test("P5-05: choosing the merge approval opens the confirmation, and yes approves the shown version", async () => {
-    const run = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 2, plan_draft: "x", plan_result_mode: "merge" });
+    const run = fixtureItem({ stage: "planning", plan_version: 2, plan_draft: "x", plan_result_mode: "merge" });
     let step: "options" | "merge" | "cancel" = "options";
     const approved: [number, number | null][] = [];
     const actions = {
@@ -442,36 +442,8 @@ describe("decision board", () => {
   });
 });
 
-describe("canvas questions in agent replies", () => {
-  const block = `<canvas v="1" type="decision" id="fmt" title="Output format">{"options":[{"key":"j","label":"<b>JSON</b>"},{"key":"y","label":"YAML"}]}</canvas>`;
-  const agent = fixtureMessage(1, { author: "agent", body: `Which **format**?\n\n${block}\n\nThen I write the plan.` });
-  const answer = fixtureMessage(2, {
-    author: "operator",
-    via: "dashboard",
-    body: `<canvas-response v="1" id="fmt" type="decision">\n{"choice":"y"}\n</canvas-response>`,
-  });
-
-  test("a block renders as options with plain-text labels, around the Markdown text", () => {
-    const html = render(<ItemThread item={fixtureItem()} messages={[agent]} visible onSent={noop} />);
-    expect(html).toContain("<strong");
-    expect(html).toContain("Output format");
-    expect(html).toContain("&lt;b&gt;JSON&lt;/b&gt;");
-    expect(html).not.toContain("<b>JSON</b>");
-    expect(html).toContain("Then I write the plan.");
-    expect(html).not.toContain(">answered<");
-  });
-
-  test("a later operator response marks it answered and shows the chosen label", () => {
-    const html = render(<ItemThread item={fixtureItem()} messages={[agent, answer]} visible onSent={noop} />);
-    expect(html).toContain(">answered<");
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>YAML<\/button>/);
-    expect(html).toMatch(/✔ (<!-- -->)?Output format: YAML/);
-    expect(html).not.toContain("&lt;canvas-response");
-  });
-});
-
 describe("runs on the run states (ADR-049 P3 review)", () => {
-  const run = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 1, plan_draft: "Result mode: branch" });
+  const run = fixtureItem({ stage: "planning", plan_version: 1, plan_draft: "Result mode: branch" });
   const noAct = async () => true;
 
   test("P3-03: a lead's canvas block is shown as plain text, never as interactive options", () => {
@@ -482,13 +454,13 @@ describe("runs on the run states (ADR-049 P3 review)", () => {
     expect(html).toContain("data-literal");
     expect(html).not.toMatch(/<button[^>]*>[^<]*Approve my unvalidated plan/);
     expect(html).not.toContain("data-canvas");
-    // The same message on an issue item keeps today's canvas rendering.
-    const issue = render(<ItemThread item={fixtureItem({ stage: "refinement" })} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />);
-    expect(issue).not.toContain("data-literal");
+    // An issue run's lead is a lead too (ADR-049 P11): the same.
+    const issue = render(<ItemThread item={fixtureItem({ stage: "planning" })} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />);
+    expect(issue).toContain("data-literal");
   });
 
   test("P5-07: no marker form in a lead's text makes an interactive element", () => {
-    const fresh = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 0, plan_draft: null });
+    const fresh = fixtureItem({ stage: "planning", plan_version: 0, plan_draft: null });
     const forms = [
       // The old plan markers, with no accepted plan.
       "Here.\n── plan v999 ──\nHIDDEN-PLAN-TEXT\n── end of plan v999 ──",

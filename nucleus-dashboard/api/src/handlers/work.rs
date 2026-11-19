@@ -42,7 +42,7 @@ use axum::{
 use nucleus_core::work::decide::Interpreter;
 use nucleus_core::work::pipeline::{self, Ctx, DashboardOutcome, Outcome, Refusal};
 use nucleus_core::work::hidden::{Finding, Hold, Source};
-use nucleus_core::work::stage::EvalResult;
+use nucleus_core::work::planning::EvalResult;
 use nucleus_core::work::{store, Event, Run, RunMessage, RunTransition, PlanVersion};
 use nucleus_core::tasks::{self, Task};
 use serde::{Deserialize, Serialize};
@@ -294,7 +294,7 @@ async fn detail(State(s): State<Arc<WorkState>>, Query(q): Query<DetailQ>) -> Re
             }
         }
     }
-    let question = if item.stage().is_terminal() {
+    let question = if item.run_state().is_none_or(|st| st.is_terminal()) {
         None
     } else {
         pipeline::dashboard_question(&pool, &s.workspace_root, item.id).await.map_err(WorkError::other)?.map(|c| WorkQuestion {
@@ -706,7 +706,7 @@ mod tests {
         let _ = pipeline::tick(&c, false).await.unwrap();
         let hold_a = store::run(&c.db, d).await.unwrap().hold_hash.unwrap();
         let hold_b = "b".repeat(64);
-        assert!(store::update(&c.db, d, nucleus_core::work::RunState::Held, vec![("hold_hash", hold_b.clone().into())]).await.unwrap());
+        assert!(store::update_run_in(&c.db, d, nucleus_core::work::RunState::Held, vec![("hold_hash", hold_b.clone().into())]).await.unwrap());
         assert_eq!(post_release(&app, d, &hold_a).await, StatusCode::CONFLICT);
         assert_eq!(store::run(&c.db, d).await.unwrap().stage, "held");
     }
@@ -724,33 +724,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dashboard_message_is_saved_in_every_stage_and_reaches_the_agent_in_refinement() {
+    async fn a_dashboard_message_is_saved_in_every_state_and_reaches_the_lead_in_planning() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("memory")).unwrap();
         let st = enabled_state(dir.path());
         let app = router(st.clone());
         let c = ctx(&st).await.unwrap();
         let n = hidden_item(&c, "note-r").await;
-        for stage in ["queued", "eval", "refinement", "implementation", "pr", "in_review", "blocked", "failed", "closed", "merged", "not_merged", "cancelled", "stale"] {
+        // (In building a message is a change request of the approved plan;
+        // its own tests are in core.)
+        for stage in ["queued", "planning", "testing", "reviewing", "publishing", "in_review", "blocked", "failed", "closed", "merged", "not_merged", "cancelled", "stale", "finished"] {
             sqlx::query("UPDATE runs SET stage = ?2 WHERE id = ?1").bind(n).bind(stage).execute(&c.db).await.unwrap();
             let (status, body) = post_reply(&app, n, &format!("a note in {stage}")).await;
             assert_eq!(status, StatusCode::OK, "{stage}: {body}");
-            let reaches = stage == "refinement";
+            let reaches = stage == "planning";
             assert_eq!(body["reaches_agent"], reaches, "{stage}");
             assert_eq!(body["item"]["id"], n);
             if reaches {
                 assert!(body["note"].is_null());
             } else {
                 let note = body["note"].as_str().unwrap();
-                assert!(note.contains(&format!("in the {stage} stage, not in refinement")) && note.contains("saved"), "{note}");
+                assert!(note.contains(&format!("in the {stage} state, not in planning")) && note.contains("saved"), "{note}");
             }
             let m = store::messages(&c.db, n).await.unwrap().pop().unwrap();
             assert_eq!((m.author.as_str(), m.via.as_str(), m.body.as_str()), ("operator", "dashboard", format!("a note in {stage}").as_str()));
             assert_eq!(m.pending_agent, reaches as i64, "{stage}");
             assert_eq!(m.wa_state.as_deref(), Some("none"), "a dashboard message is not sent to WhatsApp");
         }
-        // Held while in refinement: the agent reads it after the release.
-        sqlx::query("UPDATE runs SET stage = 'held', hold_stage = 'refinement' WHERE id = ?1").bind(n).execute(&c.db).await.unwrap();
+        // Held while in planning: the lead reads it after the release.
+        sqlx::query("UPDATE runs SET stage = 'held', hold_stage = 'planning' WHERE id = ?1").bind(n).execute(&c.db).await.unwrap();
         let (_, body) = post_reply(&app, n, "after the release").await;
         assert_eq!(body["reaches_agent"], true);
         // An empty message is refused.
@@ -955,7 +957,7 @@ mod tests {
         let detail_req = axum::http::Request::get(format!("/detail?id={n}")).body(axum::body::Body::empty()).unwrap();
         let res = app.clone().oneshot(detail_req).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
-        assert_eq!((body["item"]["machine"].as_str(), body["item"]["stage"].as_str()), (Some("run_states"), Some("planning")));
+        assert_eq!(body["item"]["stage"].as_str(), Some("planning"));
         assert_eq!(body["item"]["plan_result_mode"].as_str(), Some("draft_pr"));
         let approve = |v: i64| {
             axum::http::Request::post("/approve-plan")

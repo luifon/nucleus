@@ -12,6 +12,31 @@ notices, whole plans"), amended with the dashboard's decision board and dashboar
 interpreter (2026-09-26, see "Amendment: the decision board"), renamed to work and amended with the stages after the draft PR, list filters, a readable item page and key-event WhatsApp notices (2026-09-26, see "Amendment: work items after the draft PR"); live verification pending (real `gh` against the configured repos, the interpreter on
 real messages, the one-time group leave on the live account).
 
+**Superseded in part by [[ADR-049]] package P11 (2026-11-19):** the issue
+pipeline's own stages are gone. An admitted issue is a run on the run states
+of ADR-049 §3 (`core/src/work/run_state.rs`), as a run started from the
+terminal is: queued → planning (the lead, a read-only session, proposes a
+plan as data) → building (one builder per item, `code` profile) → testing →
+reviewing → publishing → in_review (draft pull request and its issue
+comment), finished (branch) or merged (only where the repository allows it
+and every merge condition holds). The eval agent, the refinement agent, the
+implementation agent and the `pr` step, with `stage.rs`, `step_eval`,
+`step_refinement`, `step_implementation`, `step_pr`, `eval_brief`,
+`parse_eval`, the eval escalation and the per-item branch target, were
+removed; work.db migration 25 moved every run in those stages (see "ADR-049
+implementation notes", "Package P11"). What this ADR decides about events,
+the gate, the live reads before every write, the data fence, the
+hidden-content hold, operator decisions in plain words, notices and the
+pull request poll still holds, applied to the run states: the hidden-content
+check runs before every agent start that carries issue text (each lead
+turn, each builder), the issue is read live before each of them and before
+the push, the pull request and the comment, and a small plan (one item,
+level simple, draft pull request, none of the risk criteria) is approved by
+code, so a small labelled issue reaches a draft pull request without an
+operator step, as the eval's `simple` path did. The sections below that
+describe the eval, refinement and implementation stages are the history of
+the decision.
+
 **Builds on / changes:**
 - [[ADR-033]] — every agent step is a task in the task ledger (`origin =
   pipeline`); the ledger gains a per-task working directory and a tool
@@ -137,39 +162,35 @@ has no shell PATH, Rule 5). One adapter instance per configured repo.
 ### 3. Items and stages
 
 An item (a row of the `runs` table, named `items` before work.db version 16, ADR-049 P1; `#<n>`) belongs to one event and one configured
-repo. Its stage is one of:
+repo. Since ADR-049 P11 its state is one of the run states
+(`core/src/work/run_state.rs`, the only place that decides a state change,
+through `store::advance_run` in one `BEGIN IMMEDIATE` transaction that
+re-checks the state it moves from and logs it in `run_transitions`):
 
-| Stage | What happens |
+| State | What happens |
 |---|---|
-| `queued` | Nucleus fetches the repo into its mirror and creates the item's clone detached at the default branch |
-| `eval` | the eval agent runs (read-only) |
-| `refinement` | discussion with the operator until a plan is approved |
-| `implementation` | the implementation agent runs (`code` profile); then Nucleus commits what the agent left uncommitted, checks that the branch has commits, and runs the repo's tests |
-| `pr` | Nucleus pushes the branch, opens a draft PR and posts its link on the issue; then the item closes (the `review` stage with an approved comment was removed, see "Amendment: operator decisions in plain words") |
-| `closed`, `cancelled` | terminal; the item's group is left and its clone removed |
-| `stale` | terminal; the source changed after the gate was satisfied (finding 1); re-adding the label starts a new item |
-| `failed` | a step failed; `retry` resumes it |
-| `blocked` | the secret guard stopped a publishing step (finding 4); `retry` scans again, `cancel` stops it |
-| `held` | the issue text or a comment the item uses has content GitHub's page does not show; no agent runs until the operator releases or cancels the item (Amendment: the hidden-content hold) |
-
-`core/src/work/stage.rs::transition` is the only place that decides a
-stage change; it refuses events that do not apply (no skipping from `eval`
-to `pr`, no approval outside refinement, terminal stages never change). A
-failed eval is retried from `queued`; any other failed stage is retried in
-place. `store::advance` applies a transition in one `BEGIN IMMEDIATE`
-transaction whose `WHERE` re-checks the stage it moves from and logs the
-transition in `run_transitions`.
+| `queued` | for an issue: the issue read live and the hidden-content check; then Nucleus fetches the repo into its mirror and makes the lead's read-only clone |
+| `planning` | the lead proposes a plan as data; the operator approves one version (or code does, for a small plan) |
+| `building` | builders build the plan's items in their own clones; Nucleus collects, builds and joins them |
+| `testing`, `reviewing` | Nucleus runs the tests on the joined work; a reviewer reads it |
+| `publishing` | the secrets check, then the result mode: push the run branch `nucleus/run-<n>`, the draft PR and its link on the issue |
+| `in_review`, `not_merged`, `merged`, `finished` | as below; `finished` is a pushed branch |
+| `closed`, `cancelled`, `stale` | terminal |
+| `failed`, `blocked` | a step failed, or a check stopped the run; `retry` resumes it in the state it stopped in |
+| `held` | hidden content found before an agent start; no agent runs until the operator releases or cancels it |
 
 Conditions from the source stop an item at any time: the event closed (the
-issue was closed) closes it; the label removed cancels it at every stage,
-including `pr`; a changed title or body makes it `stale`. A
+issue was closed) closes it; the label removed cancels it in every state
+before publishing; a changed title or body makes it `stale`. In publishing
+the change blocks the run first (nothing more is published). A
 running stage task is cancelled in every case. An event has at most one
 open item (not closed, cancelled or stale) and at most one item per gate
 event; a new gate event (the label added again, or the issue reopened by a
 collaborator) starts a new item.
 
-Every agent step is a task in the ADR-033 ledger: kind `work-eval`,
-`work-refine` or `work-implement`, origin `pipeline` (the ledger only,
+Every agent step is a task in the ADR-033 ledger: kind `work-lead`,
+`work-build` or `work-review` (before P11: `work-eval`, `work-refine`,
+`work-implement`), origin `pipeline` (the ledger only,
 no delivery), requester `pipeline`, `origin_ref = work:<n>`, parent = the
 item's previous task, links `work=#<n>`, `event=…`, `issue=owner/name#12`.
 The ledger's concurrency limit, heartbeat, runtime limit, sweep and cancel

@@ -1122,6 +1122,12 @@ P11's acceptance includes the removal of the function, its callers and that
 test. `insert_first_item` and `item_state_for_old_stage` stay as long as
 migration 17 needs them.
 
+**Over since P11.** The two-representation period ended with package P11:
+the bridge, its callers and its test are gone, migration 17's derivation is
+SQL over the stage names that existed then, and every run's progress is its
+run state and its items' states. See "Package P11: the issue pipeline on
+runs".
+
 ### State machines (`core/src/work/run_state.rs`)
 
 Pure functions over two tables. Each row names who may cause it; an event
@@ -3467,3 +3473,212 @@ confirmed against the code; each has a test that failed on the unfixed code.
 - A change to a Rust file that defines or names a migration is never merged
   by code.
 - A cancel of a run waits for its running step (up to a minute).
+
+## Package P11: the issue pipeline on runs
+
+One mechanism: an admitted issue (`admit_one`) creates a run in `queued` on
+the run states, and the run takes the same steps as a run started from the
+terminal (`run_states::step_run`). The issue pipeline's own path is gone.
+After this package there is one representation of a run's progress: the run
+state (`runs.stage`) and its items' states; the two-representation period of
+the P2 section is over.
+
+### Removed
+
+- The old stage machine `core/src/work/stage.rs` (the enum with eval,
+  refinement, implementation and pr, its events and `transition`), and the
+  file. The plan-marker helpers (`split_plan`, `plan_label`,
+  `replace_shown_plan`, …) moved to `planning.rs`; `Criteria` and
+  `EvalResult` moved there too (the eval of a run created before migration
+  25 is still shown as its history; wire names `WorkEvalCriteria`,
+  `WorkEval` unchanged), and the eval escalation `decide` became
+  `planning::risk_reasons`, which the auto-start rule reads.
+- `step_eval`, `step_refinement`, `finish_refinement_turn`,
+  `step_implementation`, the old `step_queued`, `step_pr`, the old
+  `step_run`, `fail`, `block`, `block_because`, `tools_unchanged`,
+  `start_task`, `commit_spec`, the old `cleanup`; `eval_brief`,
+  `refinement_brief`, `implementation_brief`, `parse_eval`; the per-item
+  push target `git::push` and `git::check_push_target`
+  (`nucleus/item-<n>`).
+- The store's old-path writers: `advance`, `advance_caused`, `advance_where`,
+  `advance_if_hold`, `advance_if_plan`, `update`, `update_caused`,
+  `record_turn` and `TurnRecord`; the bridge
+  `follow_old_stage_for_one_item_run`, `item_state_for_old_stage`,
+  `OldProgress`, `insert_first_item`, `split_item_set`; the test that listed
+  the bridge's callers (its list was empty when it was removed with the
+  function).
+- The marker of two code paths: `runs.machine` (dropped by migration 25),
+  `Run::machine`, `on_run_states`, `MACHINE_ISSUE_STAGES`,
+  `MACHINE_RUN_STATES`, the `machine` field of the wire types `WorkItem` and
+  `WorkListItem` (the dashboard's two branches on it are gone; lead text is
+  literal for every run).
+- `[work.texts]` keys of the removed stages: `refinement_opened`,
+  `simple_started`, `plan_approved`, `plan_too_long`,
+  `plan_too_long_stopped`, `wait_plan` (an operator setting with one of
+  them is ignored: the texts table has defaults, no unknown-key refusal).
+  `not_in_refinement`, `refinement_busy` and
+  `reply_saved_not_in_refinement` are `not_in_planning`, `lead_busy` and
+  `reply_saved_not_in_planning`, and the default texts say planning and
+  the lead.
+
+`core/src/work/store/items/tests.rs::the_old_issue_stages_are_gone_from_the_code`
+searches the repository's Rust sources for these names, so a later change
+cannot bring one back.
+
+### The steps of an issue run
+
+- **Queued.** `agent_source`: the issue read live (`live_gate`, unchanged)
+  and the hidden-content check (`hold_check`, unchanged) before the clone;
+  then the mirror and the lead's read-only clone. Only a goal the operator
+  typed (`nucleus work start`, event source `terminal`) skips the check and
+  is carried outside the fence; an issue, and an event a script emitted with
+  `nucleus events emit --accept`, are checked and fenced, as the old path
+  did.
+- **Before every lead turn, every builder start and every resolve lead.**
+  `agent_source` (live read, hidden-content check), the brief, then
+  `source_unchanged` (the second live read, which must see the first one's
+  revision: the authorization point) right before the task is created. The
+  goal of an issue run is `briefs::Goal::Issue`: the bound title, body and
+  collaborator comments inside the data fence, after the released note when
+  the operator released hidden content; a typed goal is
+  `Goal::Operator`, outside the fence.
+- **The reviewer and the independent review of a merge.** `review_source`:
+  the live read, and the bound title and body inside the fence without the
+  comments. Reviewing and publishing cannot be held: the title and body
+  cannot change under a run (a change makes it stale), and their check ran
+  before every earlier agent start.
+- **Publishing.** The first live read at the start (`first_read!`), then
+  `source_unchanged` right before the push (branch and merge), before the
+  pull request (after the lookup) and before the issue comment (after the
+  comment lookup). The draft-PR path posts the code-owned comment
+  (`post_issue_comment`, the old marker `nucleus-work:item-<n>:comment:<op>`
+  and the legacy prefix) and moves to `in_review` with the comment recorded
+  in the same state change; a run with no reply channel records `skipped`.
+  The PR text scan reads the issue's raw title as well.
+- **Source changes.** Before every step of a run that is not in review or
+  finished, the stored event is checked (`stored_source_moved`): closed,
+  label removed or text changed stop the run (closed, cancelled, stale) in
+  any state before publishing, and cancel its current task. In publishing
+  the change blocks the run (`source-changed: …; nothing more is published`)
+  instead: the run table allows source stops only before publishing. A
+  blocked run is then stopped by the stored event as before.
+- **In review.** `step_in_review` on the run states: the pull request is
+  read at the poll interval and settled (merged, not_merged, reopened), by
+  `runs.branch`, so a pull request opened on `nucleus/item-<n>` before this
+  package is read and settled as before. A `not_merged` run is read for
+  `NOT_MERGED_WATCH_DAYS` after it closed.
+- **A lead turn that ended without an answer** fails the run in planning at
+  once (as a failed eval or refinement worker failed its stage); a retry
+  starts the next turn, which reads the same messages. Before, the run
+  states counted it as a step error that the next successful start reset, so
+  a lead that kept crashing never stopped.
+- **Text plans.** A plan version without plan data (written by the
+  refinement agent before migration 25) can be approved: it makes a run of
+  one item, result mode draft pull request, level hard, whose goal is the
+  plan's text whole (`run_states::text_plan`); it is never approved by code.
+
+### Rules kept, each with a test
+
+| Rule | Test |
+|---|---|
+| Issue text reaches a session only inside the data fence (lead, builder, resolve, review, merge review) | `briefs::tests::an_issue_goal_stays_inside_the_data_fence_in_every_brief`, `pipeline::tests::an_issue_title_reaches_workers_only_inside_the_fence`, the acceptance test |
+| The hidden-content check before the clone, before the lead's first turn and every later turn, before each builder; a hold stops the run before any agent runs; a release continues | `an_issue_with_an_html_comment_is_held_before_any_task_starts`, `a_new_comment_with_hidden_content_holds_a_run_in_planning`, `a_hidden_comment_holds_the_run_before_its_builder_starts`, `a_release_continues_to_planning_and_the_brief_says_so` |
+| The live read before every write, the last read is the authorization point | `the_live_issue_is_read_before_each_lead_turn`, `the_live_issue_is_read_before_a_builder_starts`, `the_live_issue_is_read_before_push_and_a_failed_read_never_pushes`, `a_change_during_the_scan_stops_the_pull_request`, `a_label_removed_after_the_push_stops_the_pull_request`, `the_comment_is_written_only_after_a_fresh_read_that_follows_the_lookup` |
+| Ruling 5: a small plan is approved by code; everything else waits | `simple_issue_goes_from_work_to_a_draft_pr_and_the_pr_link_on_the_issue`, `complex_issue_is_refined_in_the_dm_until_the_operator_approves_the_latest_plan`, `a_simple_plan_with_a_risk_criterion_waits_for_the_operator`, `planning::tests::each_risk_criterion_holds_alone` |
+| An issue run never ends in merge unless the repository allows it and every merge condition holds | `an_issue_run_merges_only_when_the_repository_and_every_condition_allow_it` |
+| Open pull requests on `nucleus/item-<n>` are read and settled | `an_open_pull_request_of_an_item_branch_is_still_settled` |
+
+### Migration 25
+
+One `BEGIN IMMEDIATE` transaction (`store/v25.rs`), for every run with
+`machine = 'issue_stages'`, by the stage it is in, or the stage a failed,
+blocked or held run stopped or was held in:
+
+| Old stage | Run state | Its item |
+|---|---|---|
+| queued | queued | removed (no item exists before an approved plan) |
+| eval | planning; the eval task is cancelled | removed |
+| refinement | planning; plan versions kept; a running turn is cancelled, the messages it read are unread again | removed |
+| implementation | building | kept: building with its task, or ready |
+| pr, pull request open | in_review (the comment step is not repeated; the transition says so) | kept, joined |
+| pr, no pull request | building; the integration commit cleared | built (its imported commit): joined again, then tests, review and publication on `nucleus/run-<n>` |
+| in_review, not_merged, merged, closed, cancelled, stale | unchanged | kept |
+
+A run that failed or was blocked while held is held again (a retry never
+passes a hold); a run blocked in `queued` becomes failed in `queued` (a
+blocked run resumes only in planning or later); a failed or blocked run
+whose pull request is open becomes `in_review`. An unknown stage fails the
+migration and changes nothing. The unique index of one open run per event
+is created again with `finished` among the closed states. `runs.machine`
+is dropped.
+
+**A task alive at migration time.** An eval task or a refinement turn
+(the run's `current_task_id` in those stages, a claim included) is written
+to the new table `migrated_tasks`; the next tick cancels it
+(`pipeline::cancel_migrated_tasks`, which follows a claim to the tasks
+created under it) and records `cancelled_at`, once. Its result is never
+read. An implementation task is not cancelled: it stays the item's builder
+task (migration 17 put it there), and when it ends the run driver collects
+its clone's work as that builder's turn, then builds, joins, tests, reviews
+and publishes it.
+
+Tests: `store::items::tests::every_old_stage_reaches_the_run_states_at_migration_25`
+(a database with runs in every old stage, held, blocked, failed, in review,
+not merged and stale ones included, with tasks, plan versions, a
+confirmation and a notice; every row checked; counts of messages, plan
+versions, confirmations and task records unchanged; run again after a lost
+version row: nothing changes), `migration_25_is_one_transaction`,
+`the_v25_targets_cover_every_old_stage`,
+`pipeline::tests::a_task_running_at_migration_25_is_cancelled_by_the_next_tick`.
+The migration-17 tests now stop at version 17.
+
+### Names that remain
+
+| Name | Why |
+|---|---|
+| Branch `nucleus/item-<n>` (`runs.branch` of runs published before P11) | the branches of pull requests open on GitHub; the poll reads them by `runs.branch` |
+| Comment marker `nucleus-work:item-<n>:comment:<op>` and the legacy `nucleus-intake:` prefix | they find comments already posted on GitHub; a retry must not post twice |
+| Lock file `memory/work-locks/item-<n>` (`run_lock_name`) | a process of the build before P11 that is in a tick during the upgrade takes the same file, so the two never step one run at once; that build cannot read the migrated database (its queries name `runs.machine`), so the name can change in a later package |
+| Mirror refs `refs/nucleus/item-<n>`, clone folders `item-<n>` | the imported commits of migrated runs live under them (a run joined again reads its built item's commit there); the lead's clone path keeps its name |
+| `runs.eval_json`, `runs.classification`, the wire `eval` field (`WorkEval`) | the history of runs created before migration 25; nothing writes them |
+| The `[work] min_confidence` setting | the auto-start rule reads it (ruling Q5) |
+| Wire and text names "item" (`WorkItem`, `/work?item=<n>`, `[work.texts]`, the CLI) | P12 and P13, as the P1 table says |
+| The dashboard's canvas rendering of agent replies (`ItemThread`, `CanvasBlock`) | no agent reply reaches it any more (lead text is literal for every run); the run page is package P12 |
+
+### Decisions beyond the plan and the rulings
+
+- The plan maps `pr` to `publishing`. The P9 gates need a review of the
+  integration commit, which a run of the old `pr` stage never had, and its
+  imported commit is not under the run's integration ref; such a run in
+  publishing would block at once. It goes to building with its item
+  `built`, so the run driver joins it, tests it, reviews it and publishes it
+  on `nucleus/run-<n>`; a `pr` run whose pull request is open goes to
+  `in_review`.
+- The plan's migration number (v18) is taken; the migration is 25.
+- `eval`, `refinement` and `queued` runs lose their synthetic item (no item
+  exists in planning on the run states, and approving inserts the items).
+- A source change found in publishing blocks the run instead of stopping it
+  (the run table allows source stops only before publishing); a blocked run
+  is then stopped by the stored event, as before.
+- The reviewer's brief carries the issue's title and body inside the fence,
+  without the comments, and the reviewing and publishing states are not
+  holdable (see above).
+- A crashed lead turn fails the run at once (see above).
+- The PR body scan reads the issue's raw title too (the old `step_pr` did;
+  P10's path did not).
+- In publishing the push now precedes the pull request text scan: a title
+  the guard refuses leaves the branch pushed and no pull request, where the
+  old `step_pr` scanned before the push. The branch holds only code; no
+  issue text is published.
+
+### Behaviour changes for a live instance
+
+- work.db moves to version 25 on the first start; a process of the build
+  before cannot read it (it names `runs.machine`).
+- Every in-flight issue run continues on the run states as the table says;
+  an eval or refinement task running at the upgrade is cancelled and its
+  reply is not read; the lead's first turn reads the messages instead.
+- An issue run now has a lead, builders and a reviewer, runs the tests in
+  the sandbox (the sandboxed-commands package), and publishes on
+  `nucleus/run-<n>`.
+- `[work.texts]` overrides of the removed or renamed keys are ignored.

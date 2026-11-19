@@ -1,10 +1,13 @@
-//! The steps and operator actions of runs on the run states (ADR-049 §3,
-//! package P3): runs `nucleus work start` creates. A run moves queued →
-//! planning (the lead's read-only clone is made), the lead proposes a plan
-//! as data ([`crate::work::planning`]), and the operator approves it once
-//! (or code does, under the auto-start rule), which moves the run to
-//! building with its items in `waiting`. Nothing here starts a builder,
-//! joins or publishes: P5 dispatches from building.
+//! The steps and operator actions of every run (ADR-049 §3, packages P3 and
+//! P11): runs from an issue and runs `nucleus work start` creates. A run
+//! moves queued → planning (the lead's read-only clone is made), the lead
+//! proposes a plan as data ([`crate::work::planning`]), and the operator
+//! approves it once (or code does, under the auto-start rule), which moves
+//! the run to building with its items in `waiting`; `run.rs` builds, joins,
+//! tests, reviews and publishes. For an issue run the hidden-content check
+//! runs before the clone and before every lead turn, after a live read of
+//! the issue ([`agent_source`]), and the lead's brief carries the issue
+//! only inside the data fence.
 //!
 //! Every state change goes through `store::advance_run` (the run table) or
 //! the store's planning transactions. Operator decisions reach these
@@ -15,7 +18,7 @@ use super::*;
 use crate::work::planning::{self, Plan, PlanRules, ResultMode};
 use crate::work::run_state::{RunEvent as RE, RunState as RS, Who};
 
-/// The lead's clone: the same place the issue pipeline clones a run into.
+/// The lead's clone (`<clones_dir>/<repo>/item-<n>`).
 pub(super) fn lead_clone(ctx: &Ctx, run: &Run) -> Result<PathBuf> {
     Ok(git::worktree_path(&clones_dir(ctx)?, &run.repo, run.id))
 }
@@ -30,7 +33,14 @@ fn state_of(run: &Run) -> Result<RS> {
 pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
     let before = run.stage.clone();
     let res = async {
-        match state_of(run)? {
+        let state = state_of(run)?;
+        // The source changed under the run (the stored event the last poll
+        // saw): closed, the label removed, the bound text edited. A run in
+        // review or finished is moved only by its pull request.
+        if !state.is_terminal() && state != RS::InReview && stored_source_moved(ctx, run).await? {
+            return Ok(());
+        }
+        match state {
             RS::Queued => step_queued(ctx, run).await,
             RS::Planning => {
                 step_planning(ctx, run).await?;
@@ -48,6 +58,10 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
             RS::Testing => super::run::step_testing(ctx, run).await,
             RS::Reviewing => super::run::step_reviewing(ctx, run).await,
             RS::Publishing => super::run::step_publishing(ctx, run).await,
+            // The pull request of a draft-pull-request run (and one closed
+            // without a merge, for 30 days) is read at the poll interval.
+            RS::InReview => step_in_review(ctx, run).await,
+            RS::NotMerged if not_merged_watched(run) => step_in_review(ctx, run).await,
             _ => Ok(()),
         }
     }
@@ -87,7 +101,7 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
     }
 }
 
-async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<()> {
+pub(super) async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<()> {
     stop_task(ctx, run).await;
     let mut set = vec![("error", Val::from(clip(error, 2_000))), ("current_task_id", Val::Text(None))];
     if let Some(t) = &run.current_task_id {
@@ -103,10 +117,14 @@ async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<()> {
     Ok(())
 }
 
-/// Queued: fetch the mirror and make the lead's read-only clone, then
-/// planning. The goal is the operator's own text: there is no issue text
-/// to check for hidden content.
+/// Queued: for an issue run, read the issue live and run the
+/// hidden-content check first (a hold stops the run before the clone and
+/// before any agent); then fetch the mirror and make the lead's read-only
+/// clone, then planning. A goal the operator typed has no issue text.
 pub(super) async fn step_queued(ctx: &Ctx, run: &Run) -> Result<()> {
+    if agent_source(ctx, run, "the clone").await?.is_none() {
+        return Ok(());
+    }
     let repo = repo_cfg(ctx, run)?;
     let wd = clones_dir(ctx)?;
     let remote = remote_for(ctx, &run.repo)?;
@@ -148,18 +166,25 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
     match task_state(ctx, run).await? {
         TaskState::Running => Ok(()),
         TaskState::Done { id, result } => finish_lead_turn(ctx, run, &id, &result).await,
+        // A lead turn that ended without an answer fails the run at once,
+        // as a failed eval or refinement worker did; a retry starts the next
+        // turn, which reads the same messages.
         TaskState::Ended { id, why } => {
             store::unread(&ctx.db, run.id, &id).await?;
             store::update_run_in(&ctx.db, run.id, RS::Planning, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
-            bail!("the lead's turn did not answer ({why})")
+            let now = store::run(&ctx.db, run.id).await?;
+            fail(ctx, &now, RS::Planning, &format!("the lead's turn did not answer ({why})")).await
         }
         TaskState::None => {
             let thread = store::messages(&ctx.db, run.id).await?;
             let pending = store::pending_agent_message(&thread);
-            if store::refinement_waits_for_operator(&thread) {
+            if store::lead_waits_for_operator(&thread) {
                 return Ok(());
             }
-            let ev = store::event(&ctx.db, run.event_id).await?;
+            // The issue read live, the hidden-content check, then the brief
+            // (the issue inside the fence), then a second read right
+            // before the task starts.
+            let Some((goal, first)) = agent_source(ctx, run, "the lead's turn").await? else { return Ok(()) };
             let rules = plan_rules(ctx, run)?;
             let lead = briefs::LeadRules {
                 max_items: rules.max_items,
@@ -171,10 +196,13 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
                 multi_item: rules.multi_item,
             };
             let up_to = pending.unwrap_or(0);
-            let brief = match briefs::lead_brief(run, &ev.body, &thread, up_to, &lead) {
+            let brief = match briefs::lead_brief(run, &goal, &thread, up_to, &lead) {
                 Ok(b) => b,
                 Err(e) => return block(ctx, run, RS::Planning, RE::PlanRefusedNoRetryLeft, &e.to_string()).await,
             };
+            if !source_unchanged(ctx, run, "the lead's turn", &first).await? {
+                return Ok(());
+            }
             let task = start_lead_task(ctx, run, brief, &lead_clone(ctx, run)?).await?;
             if up_to > 0 {
                 store::mark_read(&ctx.db, run.id, up_to, &task).await?;
@@ -252,8 +280,8 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
 async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Result<()> {
     let t = &ctx.cfg.texts;
     let next = run.plan_version + 1;
-    let label = stage::plan_label(next);
-    let (shown, block) = stage::split_plan(result, &label);
+    let label = planning::plan_label(next);
+    let (shown, block) = planning::split_plan(result, &label);
     let reply_ref = format!("task:{task}");
     let note_ref = format!("plan-refused:{task}");
     let mut set = vec![("current_task_id", Val::Text(None)), ("last_task_id", task.to_string().into())];
@@ -261,7 +289,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
     let parsed = block.as_deref().map(|b| planning::parse_plan(b, &rules));
     // Lead text never becomes interactive (review P3-03): option blocks are
     // removed and any other canvas markup made inert before storage.
-    let body = inert_lead_text(stage::replace_shown_plan(&shown, &label, "").trim());
+    let body = inert_lead_text(planning::replace_shown_plan(&shown, &label, "").trim());
     let mut accepted: Option<(Plan, String, String)> = None;
     let mut refusal = None;
     let (notice, note_text, retry) = match parsed {
@@ -379,7 +407,7 @@ pub(super) fn inert_lead_text(text: &str) -> String {
 /// and checked again against the repository's current rules.
 async fn stored_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<std::result::Result<(Plan, String), String>> {
     let Some(json) = store::plan_json(&ctx.db, run.id, version).await? else {
-        return Ok(Err(format!("plan v{version} of #{} has no stored plan data", run.id)));
+        return Ok(text_plan(ctx, run, version).await?.ok_or_else(|| format!("plan v{version} of #{} has no stored plan", run.id)));
     };
     let plan: Plan = serde_json::from_str(&json).context("a stored plan is not the plan format")?;
     if let Err(why) = planning::check(&plan, &plan_rules(ctx, run)?).map_err(|r| r.rule) {
@@ -387,6 +415,23 @@ async fn stored_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<std::result::
     }
     let text = planning::render(&plan);
     Ok(Ok((plan, text)))
+}
+
+/// A plan version written as text by the issue pipeline's refinement agent
+/// before migration 25 (no plan data): approved, it makes a run of one
+/// item, result mode draft pull request, whose goal is the plan's text
+/// whole (plan §2.4), at level hard, and never by the auto-start rule.
+async fn text_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<Option<(Plan, String)>> {
+    let text = store::plan_versions(&ctx.db, run.id).await?.into_iter().find(|p| p.version == version).map(|p| p.text);
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else { return Ok(None) };
+    let title: String = run.title.chars().filter(|c| !c.is_control()).take(planning::TITLE_MAX_CHARS).collect();
+    let plan = Plan {
+        result_mode: ResultMode::DraftPr,
+        criteria: planning::PlanCriteria { change_size: "medium".into(), schema_impact: false, security_impact: false, public_api_impact: false, confidence: 0.0 },
+        items: vec![planning::PlanItem { key: "item-1".into(), title, goal: text, level: "hard".into(), depends_on: vec![] }],
+    };
+    let rendered = planning::render(&plan);
+    Ok(Some((plan, rendered)))
 }
 
 /// Approve `version` in the store; false when the run changed.
@@ -429,10 +474,10 @@ pub(super) async fn approve(ctx: &Ctx, run: &Run, version: Option<u32>, via: &st
     let n = run.id;
     let vars = run_vars(ctx, run);
     if run.run_state() != Some(RS::Planning) {
-        return refuse(fill_vars(&ctx.cfg.texts.not_in_refinement, &vars));
+        return refuse(fill_vars(&ctx.cfg.texts.not_in_planning, &vars));
     }
     if run.current_task_id.is_some() {
-        return refuse(fill_vars(&ctx.cfg.texts.refinement_busy, &vars));
+        return refuse(fill_vars(&ctx.cfg.texts.lead_busy, &vars));
     }
     if run.plan_version == 0 || run.plan_draft.is_none() {
         return refuse(fill_vars(&ctx.cfg.texts.no_plan, &vars));
@@ -541,8 +586,10 @@ pub(super) async fn message(ctx: &Ctx, run: &Run, text: &str, via: &str, externa
     // discussion path included (review P3-06).
     pipeline_on(ctx)?;
     let n = run.id;
+    let held_in_planning = run.run_state() == Some(RS::Held) && run.hold_stage.as_deref() == Some(RS::Planning.as_str());
     match run.run_state() {
-        Some(RS::Planning) => {
+        // In planning, or held in planning: the lead reads it at its next turn.
+        Some(s) if s == RS::Planning || held_in_planning => {
             store::add_message(
                 &ctx.db,
                 n,
@@ -570,7 +617,7 @@ pub(super) async fn message(ctx: &Ctx, run: &Run, text: &str, via: &str, externa
                 NewMessage { author: "operator", via, body: text, external_ref, pending_agent: false, notice: None },
             )
             .await?;
-            let note = fill_vars(&ctx.cfg.texts.reply_saved_not_in_refinement, &run_vars(ctx, run));
+            let note = fill_vars(&ctx.cfg.texts.reply_saved_not_in_planning, &run_vars(ctx, run));
             Ok(ReplyOutcome { run: run.clone(), reaches_agent: false, note: Some(note) })
         }
     }
@@ -623,6 +670,23 @@ pub(super) async fn pending(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
             }
         }
         RS::Planning => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },
+        RS::Held => {
+            let findings = run
+                .hold_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<hidden::Hold>(j).ok())
+                .map(|h| h.findings.len())
+                .unwrap_or(0);
+            decide::Pending {
+                waits_for: fill(&t.wait_hold, &[("count", &findings.to_string())]),
+                allowed: vec![Decision::Release, Decision::Cancel],
+                hold_hash: run.hold_hash.clone(),
+                findings,
+                waiting: true,
+                discussion: run.hold_stage.as_deref() == Some(RS::Planning.as_str()),
+                ..base
+            }
+        }
         RS::Building => decide::Pending {
             waits_for: fill(&t.wait_run_building, &[("version", &run.approved_version.unwrap_or(0).to_string())]),
             discussion: true,

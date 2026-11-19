@@ -5,6 +5,6 @@
  */
 export type WorkPlanVersion = { version: number, text: string,
 /**
- * When the refinement agent proposed it.
+ * When the lead proposed it.
  */
 at: string, };

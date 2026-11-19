@@ -13,7 +13,7 @@ author: string,
  */
 via: string, body: string,
 /**
- * An operator message no refinement turn has read yet.
+ * An operator message no lead turn has read yet.
  */
 pending_agent: number, read_by_task: string | null,
 /**

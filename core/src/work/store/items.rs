@@ -1,21 +1,14 @@
 //! Runs and their items in work.db (ADR-049 §3, package P2): migration 17,
-//! the item, dependency, item-transition and review records, and the bridge
-//! that keeps the one item of a run in step while the old issue-pipeline
-//! stages drive that run.
-//!
-//! Between packages P2 and P11 progress has two representations: the run's
-//! old stage (`runs.stage`, [`OldStage`]), which the issue pipeline moves,
-//! and the item's state (`items.state`, [`ItemState`]), which
-//! [`follow_old_stage_for_one_item_run`] derives from it in the same
-//! transaction. The pipeline, the dashboard, the needs-you list and the
-//! WhatsApp notices read the run's stage; `nucleus work show` prints both.
+//! and the item, dependency, item-transition and review records. A run's
+//! progress has one representation: the run's state (`runs.stage`) and its
+//! items' states (`items.state`), both moved only through
+//! [`crate::work::run_state`].
 
 use super::{bind_vals, Val};
 use crate::work::run_state::{item_transition, ItemEvent, ItemState, Who};
-use crate::work::stage::RunState as OldStage;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 
 type Tx<'t> = sqlx::Transaction<'t, sqlx::Sqlite>;
@@ -35,11 +28,12 @@ type Tx<'t> = sqlx::Transaction<'t, sqlx::Sqlite>;
 ///   `run_messages.notice_kind`, `run_messages.notice_key` (one notice per
 ///   run, kind and key).
 ///
-/// Every existing run becomes a run with one item ([`insert_first_item`]),
-/// its state from the run's stage by [`item_state_for_old_stage`], logged in
-/// `item_transitions` with the reason `migrated: one-item run`. The run's
-/// tasks name that item and their role (eval and refinement: lead;
-/// implementation: builder).
+/// Every existing run becomes a run with one item, its state from the
+/// run's old stage ([`V17_ITEMS`], plan §2.4), logged in `item_transitions`
+/// with the reason `migrated: one-item run`. The run's tasks name that item
+/// and their role (eval and refinement: lead; implementation: builder).
+/// The mapping is SQL over the stage names that existed then: the old
+/// stages are gone from the code since migration 25 (package P11).
 pub(super) fn schema_v17(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
     Box::pin(async move {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -53,11 +47,25 @@ pub(super) fn schema_v17(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Re
         for stmt in SCHEMA_V17_DDL.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             sqlx::query(stmt).execute(&mut *tx).await.with_context(|| format!("v17: {stmt}"))?;
         }
-        let rows: Vec<(i64, Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT id, worktree, head_sha FROM runs ORDER BY id").fetch_all(&mut *tx).await?;
-        for (id, worktree, head_sha) in rows {
-            insert_first_item(&mut tx, id, worktree.as_deref(), head_sha.as_deref(), "migrated: one-item run").await?;
+        let now = crate::timestamp::now();
+        let unknown: Option<(i64, String)> = sqlx::query_as(&format!("SELECT id, stage FROM runs WHERE ({}) IS NULL LIMIT 1", v17_state("stage", "failed_stage", "hold_stage")))
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some((id, stage)) = unknown {
+            bail!("run #{id} has an unknown stage {stage:?}");
         }
+        sqlx::query(&V17_ITEMS.replace("{STATE}", &v17_state("stage", "failed_stage", "hold_stage"))).bind(&now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO item_transitions (item_id, at, from_state, to_state, who, reason)
+                     SELECT id, ?1, NULL, state, 'code', 'migrated: one-item run' FROM items")
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE runs SET result_mode = 'draft_pr', result_applied = 'draft_pr', integration_ref = 'refs/nucleus/item-' || id,
+                             integration_sha = head_sha, tested_sha = CASE WHEN tests_status IS NOT NULL THEN head_sha END",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE run_tasks SET item_id = (SELECT i.id FROM items i WHERE i.run_id = run_tasks.run_id AND i.seq = 1),
                                   role = CASE stage WHEN 'implementation' THEN 'builder' ELSE 'lead' END",
@@ -69,6 +77,57 @@ pub(super) fn schema_v17(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Re
         tx.commit().await?;
         Ok(())
     })
+}
+
+/// The one item of every run at migration 17 (`{STATE}` is [`v17_state`]).
+const V17_ITEMS: &str = "INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, plan_version, clone_path, base_sha,
+                       commit_ref, head_sha, build_status, join_sha, current_task_id, created_at, updated_at)
+SELECT id, 1, 'item-1', 'plan', title, COALESCE(approved_plan, ''),
+       CASE classification WHEN 'simple' THEN 'simple' ELSE 'hard' END,
+       {STATE}, approved_version, worktree, base_sha, 'refs/nucleus/item-' || id, head_sha, tests_status,
+       CASE WHEN ({STATE}) = 'joined' THEN head_sha END,
+       CASE WHEN stage = 'implementation' THEN current_task_id END, ?1, ?1
+  FROM runs ORDER BY id";
+
+/// The item state of a run at migration 17, from its old stage (plan §2.4):
+/// queued, eval and refinement → waiting; implementation with a task →
+/// building, without → ready; pr, in_review, merged, not_merged → joined;
+/// closed, cancelled, stale → joined when a commit was imported, else
+/// cancelled; failed and blocked by the stage they stopped in, held by the
+/// stage it was held in (no task runs for either). NULL for an unknown
+/// stage.
+fn v17_state(stage: &str, failed: &str, held: &str) -> String {
+    // A stage stopped in (no task runs for it); a stopped stage inside it is
+    // followed once more, as the code of migration 17 did.
+    let base = |col: &str| {
+        format!(
+            "CASE WHEN {col} IS NULL THEN 'waiting'
+                  WHEN {col} IN ('queued','eval','refinement') THEN 'waiting'
+                  WHEN {col} = 'implementation' THEN 'ready'
+                  WHEN {col} IN ('pr','in_review','merged','not_merged') THEN 'joined'
+                  WHEN {col} IN ('closed','cancelled','stale') THEN CASE WHEN head_sha IS NOT NULL THEN 'joined' ELSE 'cancelled' END
+                  ELSE 'waiting' END"
+        )
+    };
+    let inner = |col: &str| {
+        format!(
+            "CASE WHEN {col} IN ('failed','blocked') THEN {f} WHEN {col} = 'held' THEN {h} ELSE {b} END",
+            f = base(failed),
+            h = base(held),
+            b = base(col)
+        )
+    };
+    format!(
+        "CASE WHEN {stage} IN ('queued','eval','refinement') THEN 'waiting'
+              WHEN {stage} = 'implementation' THEN CASE WHEN current_task_id IS NOT NULL THEN 'building' ELSE 'ready' END
+              WHEN {stage} IN ('pr','in_review','merged','not_merged') THEN 'joined'
+              WHEN {stage} IN ('closed','cancelled','stale') THEN CASE WHEN head_sha IS NOT NULL THEN 'joined' ELSE 'cancelled' END
+              WHEN {stage} IN ('failed','blocked') THEN {f}
+              WHEN {stage} = 'held' THEN {h}
+              END",
+        f = inner(failed),
+        h = inner(held)
+    )
 }
 
 const SCHEMA_V17_DDL: &str = "
@@ -771,7 +830,7 @@ pub async fn start_fix_round(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let moved = sqlx::query(
         "UPDATE runs SET stage = ?3, fix_rounds = fix_rounds + 1, current_task_id = NULL, updated_at = ?5
-          WHERE id = ?1 AND stage = ?2 AND machine = 'run_states' AND fix_rounds = ?4",
+          WHERE id = ?1 AND stage = ?2 AND fix_rounds = ?4",
     )
     .bind(run_id)
     .bind(from.as_str())
@@ -972,7 +1031,7 @@ pub async fn abandon_join_intent(pool: &SqlitePool, run_id: i64, new: &str) -> R
 pub async fn claim_push_intent(pool: &SqlitePool, run_id: i64, sha: &str, target: &str) -> Result<bool> {
     Ok(sqlx::query(
         "UPDATE runs SET push_intent = ?2, push_target = ?3, updated_at = ?4
-          WHERE id = ?1 AND stage = 'publishing' AND machine = 'run_states' AND integration_sha = ?2
+          WHERE id = ?1 AND stage = 'publishing' AND integration_sha = ?2
             AND tested_sha = ?2 AND tests_status IN ('passed', 'not_run') AND secrets_sha = ?2 AND secrets_status = 'clean'
             AND push_intent IS NULL",
     )
@@ -1088,264 +1147,12 @@ pub async fn cleanup_candidates(pool: &SqlitePool) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar(&format!(
         "SELECT id FROM runs WHERE stage IN {}
             AND (EXISTS (SELECT 1 FROM items it WHERE it.run_id = runs.id AND it.clone_path IS NOT NULL)
-                 OR (runs.machine = 'run_states' AND runs.cleanup_state IS NULL)
+                 OR runs.cleanup_state IS NULL
                  OR EXISTS (SELECT 1 FROM run_messages m WHERE m.run_id = runs.id AND m.wa_state IS NULL))",
-        OldStage::terminal_sql()
+        crate::work::run_state::RunState::terminal_sql()
     ))
     .fetch_all(pool)
     .await?)
-}
-
-// ── one-item runs of the old stages (removed by P11) ────────────────────
-
-/// What of a run the old stages drive decides its one item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OldProgress {
-    pub stage: OldStage,
-    /// The stage a failed or blocked run stopped in.
-    pub failed_stage: Option<OldStage>,
-    /// The stage a held run was held in.
-    pub hold_stage: Option<OldStage>,
-    /// A task of the run runs (`current_task_id`).
-    pub has_task: bool,
-    /// Nucleus imported the run's commit (`head_sha`).
-    pub has_head: bool,
-}
-
-/// The state of the one item of a run that the old stages drive (plan
-/// §2.4): eval and refinement (and queued) → waiting; implementation with a
-/// task → building, without → ready; pr, in_review, merged, not_merged →
-/// joined; failed or blocked → by the stage it stopped in (no task runs for
-/// a stopped run); held → by the stage it was held in (a hold comes before
-/// an agent starts); closed, cancelled, stale → joined when a commit was
-/// imported, else cancelled. Total over the old stages: a new stage does
-/// not compile until it is mapped here.
-pub fn item_state_for_old_stage(p: OldProgress) -> ItemState {
-    fn by(stage: OldStage, p: &OldProgress, depth: u8) -> ItemState {
-        let stopped = |s: Option<OldStage>| match s {
-            Some(s) if depth < 2 => by(s, &OldProgress { has_task: false, ..*p }, depth + 1),
-            _ => ItemState::Waiting,
-        };
-        match stage {
-            OldStage::Queued | OldStage::Eval | OldStage::Refinement => ItemState::Waiting,
-            OldStage::Implementation if p.has_task => ItemState::Building,
-            OldStage::Implementation => ItemState::Ready,
-            OldStage::Pr | OldStage::InReview | OldStage::Merged | OldStage::NotMerged => ItemState::Joined,
-            OldStage::Failed | OldStage::Blocked => stopped(p.failed_stage),
-            OldStage::Held => stopped(p.hold_stage),
-            OldStage::Closed | OldStage::Cancelled | OldStage::Stale if p.has_head => ItemState::Joined,
-            OldStage::Closed | OldStage::Cancelled | OldStage::Stale => ItemState::Cancelled,
-        }
-    }
-    by(p.stage, &p, 0)
-}
-
-/// The run columns the one item is derived from.
-struct OldRun {
-    stage: OldStage,
-    failed_stage: Option<OldStage>,
-    hold_stage: Option<OldStage>,
-    current_task_id: Option<String>,
-    classification: Option<String>,
-    approved_plan: Option<String>,
-    approved_version: Option<i64>,
-    tests_status: Option<String>,
-    base_sha: Option<String>,
-    title: String,
-}
-
-async fn old_run(tx: &mut Tx<'_>, run_id: i64) -> Result<OldRun> {
-    let r = sqlx::query(
-        "SELECT stage, failed_stage, hold_stage, current_task_id, classification, approved_plan, approved_version,
-                tests_status, base_sha, title FROM runs WHERE id = ?1",
-    )
-    .bind(run_id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .with_context(|| format!("no run #{run_id}"))?;
-    let stage_of = |col: &str| -> Result<Option<OldStage>> {
-        Ok(r.try_get::<Option<String>, _>(col)?.as_deref().and_then(OldStage::parse))
-    };
-    Ok(OldRun {
-        stage: stage_of("stage")?.with_context(|| format!("run #{run_id} has an unknown stage"))?,
-        failed_stage: stage_of("failed_stage")?,
-        hold_stage: stage_of("hold_stage")?,
-        current_task_id: r.try_get("current_task_id")?,
-        classification: r.try_get("classification")?,
-        approved_plan: r.try_get("approved_plan")?,
-        approved_version: r.try_get("approved_version")?,
-        tests_status: r.try_get("tests_status")?,
-        base_sha: r.try_get("base_sha")?,
-        title: r.try_get("title")?,
-    })
-}
-
-/// The item fields derived from the run (plan §2.4).
-struct Derived {
-    state: ItemState,
-    level: &'static str,
-    goal: String,
-    current_task_id: Option<String>,
-    join_sha: Option<String>,
-}
-
-fn derive(r: &OldRun, head_sha: Option<&str>) -> Derived {
-    let state = item_state_for_old_stage(OldProgress {
-        stage: r.stage,
-        failed_stage: r.failed_stage,
-        hold_stage: r.hold_stage,
-        has_task: r.current_task_id.is_some(),
-        has_head: head_sha.is_some(),
-    });
-    Derived {
-        state,
-        level: if r.classification.as_deref() == Some("simple") { "simple" } else { "hard" },
-        goal: r.approved_plan.clone().unwrap_or_default(),
-        current_task_id: if r.stage == OldStage::Implementation { r.current_task_id.clone() } else { None },
-        join_sha: if state == ItemState::Joined { head_sha.map(str::to_string) } else { None },
-    }
-}
-
-/// Insert the one item of run `run_id` (seq 1, key `item-1`, kind `plan`)
-/// derived from the run, with its clone path and imported commit, and set
-/// the run's result mode (`draft_pr`, what the issue pipeline publishes) and
-/// integration ref (`refs/nucleus/item-<n>`, the ref the mirror already
-/// holds). Used by migration 17 and by the bridge for a new run.
-pub(super) async fn insert_first_item(tx: &mut Tx<'_>, run_id: i64, clone_path: Option<&str>, head_sha: Option<&str>, reason: &str) -> Result<i64> {
-    let r = old_run(tx, run_id).await?;
-    let d = derive(&r, head_sha);
-    let now = crate::timestamp::now();
-    let id = sqlx::query(
-        "INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, plan_version, clone_path, base_sha,
-                            commit_ref, head_sha, build_status, join_sha, current_task_id, created_at, updated_at)
-         VALUES (?1, 1, 'item-1', 'plan', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
-    )
-    .bind(run_id)
-    .bind(&r.title)
-    .bind(&d.goal)
-    .bind(d.level)
-    .bind(d.state.as_str())
-    .bind(r.approved_version)
-    .bind(clone_path)
-    .bind(&r.base_sha)
-    .bind(format!("refs/nucleus/item-{run_id}"))
-    .bind(head_sha)
-    .bind(&r.tests_status)
-    .bind(&d.join_sha)
-    .bind(&d.current_task_id)
-    .bind(&now)
-    .execute(&mut **tx)
-    .await?
-    .last_insert_rowid();
-    log_item(tx, id, None, d.state, Who::Code, reason, &now).await?;
-    sqlx::query(
-        "UPDATE runs SET result_mode = 'draft_pr', result_applied = 'draft_pr', integration_ref = ?2,
-                         integration_sha = ?3, tested_sha = CASE WHEN tests_status IS NOT NULL THEN ?3 END
-          WHERE id = ?1",
-    )
-    .bind(run_id)
-    .bind(format!("refs/nucleus/item-{run_id}"))
-    .bind(head_sha)
-    .execute(&mut **tx)
-    .await?;
-    Ok(id)
-}
-
-/// The run columns that the old stages write and that live on the item:
-/// `worktree` is `items.clone_path`, `head_sha` is `items.head_sha`.
-pub(super) const OLD_ITEM_COLUMNS: &[(&str, &str)] = &[("worktree", "clone_path"), ("head_sha", "head_sha")];
-
-/// Item columns to write, under their item names.
-pub(super) type ItemSet = Vec<(&'static str, Val)>;
-
-/// Split a run `set` list into the run's own columns and the ones that live
-/// on its item ([`OLD_ITEM_COLUMNS`]), the latter under their item names.
-pub(super) fn split_item_set(set: Vec<(&str, Val)>) -> (Vec<(&str, Val)>, ItemSet) {
-    let mut run = Vec::new();
-    let mut item = Vec::new();
-    for (col, v) in set {
-        match OLD_ITEM_COLUMNS.iter().find(|(old, _)| *old == col) {
-            Some((_, new)) => item.push((*new, v)),
-            None => run.push((col, v)),
-        }
-    }
-    (run, item)
-}
-
-/// THE BRIDGE between the old issue-pipeline stages and the run data model.
-/// Package P11 deletes this function, together with every call of it (a test
-/// lists them: `the_bridge_has_exactly_the_listed_callers`).
-///
-/// Called inside every transaction in which the old path writes a run
-/// (created, stage changed, columns set, a refinement turn recorded, a task
-/// recorded), after the run's own write: it creates the run's one item when
-/// it has none, writes `item_set` (`clone_path`, `head_sha`) to it, derives
-/// the item's state and fields from the run ([`item_state_for_old_stage`],
-/// plan §2.4), logs a state change in `item_transitions` (reason
-/// `one-item run: stage <stage>`, who `code`), sets the run's
-/// `integration_sha` and `tested_sha` from the item's commit, and names the
-/// item and the role on the run's tasks. Refused for a run with more than
-/// one item: it exists only for one-item runs driven by the old path. An
-/// error rolls back the caller's transaction with it.
-pub(super) async fn follow_old_stage_for_one_item_run(tx: &mut Tx<'_>, run_id: i64, item_set: &[(&'static str, Val)], reason: &str) -> Result<()> {
-    let machine: String = sqlx::query_scalar("SELECT machine FROM runs WHERE id = ?1").bind(run_id).fetch_one(&mut **tx).await?;
-    if machine != super::MACHINE_ISSUE_STAGES {
-        bail!("run #{run_id} is driven by the run states; only a run of the old stages follows them");
-    }
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM items WHERE run_id = ?1 ORDER BY seq").bind(run_id).fetch_all(&mut **tx).await?;
-    let id = match ids.as_slice() {
-        [] => insert_first_item(tx, run_id, None, None, reason).await?,
-        [one] => *one,
-        many => bail!("run #{run_id} has {} items; only a one-item run follows the old stages", many.len()),
-    };
-    for (col, v) in item_set {
-        let sql = format!("UPDATE items SET {col} = ?2 WHERE id = ?1");
-        let q = sqlx::query(&sql).bind(id);
-        let q = match v {
-            Val::Text(t) => q.bind(t.clone()),
-            Val::Int(n) => q.bind(*n),
-        };
-        q.execute(&mut **tx).await?;
-    }
-    let (state_before, head): (String, Option<String>) =
-        sqlx::query_as("SELECT state, head_sha FROM items WHERE id = ?1").bind(id).fetch_one(&mut **tx).await?;
-    let r = old_run(tx, run_id).await?;
-    let d = derive(&r, head.as_deref());
-    let now = crate::timestamp::now();
-    sqlx::query(
-        "UPDATE items SET state = ?2, level = ?3, goal = ?4, plan_version = ?5, base_sha = ?6, build_status = ?7,
-                          current_task_id = ?8, join_sha = ?9, updated_at = ?10 WHERE id = ?1",
-    )
-    .bind(id)
-    .bind(d.state.as_str())
-    .bind(d.level)
-    .bind(&d.goal)
-    .bind(r.approved_version)
-    .bind(&r.base_sha)
-    .bind(&r.tests_status)
-    .bind(&d.current_task_id)
-    .bind(&d.join_sha)
-    .bind(&now)
-    .execute(&mut **tx)
-    .await?;
-    let before = ItemState::parse(&state_before);
-    if before != Some(d.state) {
-        log_item(tx, id, before, d.state, Who::Code, &format!("one-item run: stage {}", r.stage.as_str()), &now).await?;
-    }
-    sqlx::query("UPDATE runs SET integration_sha = ?2, tested_sha = CASE WHEN tests_status IS NOT NULL THEN ?2 END WHERE id = ?1")
-        .bind(run_id)
-        .bind(&head)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(
-        "UPDATE run_tasks SET item_id = ?2, role = CASE stage WHEN 'implementation' THEN 'builder' ELSE 'lead' END
-          WHERE run_id = ?1 AND item_id IS NULL",
-    )
-    .bind(run_id)
-    .bind(id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

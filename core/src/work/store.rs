@@ -7,7 +7,7 @@
 //! and the dashboard) can never both move the same run.
 
 use super::event::{Event, NewEvent};
-use super::stage::{transition, RunState, RunEvent};
+use super::run_state::RunState;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 
 mod items;
 mod runs;
+pub mod v25;
 pub use runs::*;
 pub use items::{
     add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, add_independent_review, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, claim_push_intent, put_rejoin_intent, rejoin_intent, record_rejoin, RejoinIntent, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
-    item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
+    item_transitions, items, reviews, Item, ItemTransition, NewItem, RunIntegration,
     RunReview,
 };
 
@@ -335,7 +336,7 @@ fn schema_v7(pool: &SqlitePool) -> futures::future::BoxFuture<'_, Result<()>> {
         for (id, item_id, at, body) in replies {
             let Some(v) = carried_plan_version(&body) else { continue };
             sqlx::query("UPDATE item_messages SET plan_version = ?2 WHERE id = ?1").bind(id).bind(v).execute(&mut *tx).await?;
-            if let Some(text) = super::stage::shown_plan(&body, &super::stage::plan_label(v)).filter(|t| !t.is_empty()) {
+            if let Some(text) = super::planning::shown_plan(&body, &super::planning::plan_label(v)).filter(|t| !t.is_empty()) {
                 sqlx::query("INSERT OR IGNORE INTO plan_versions (item_id, version, text, proposed_at) VALUES (?1, ?2, ?3, ?4)")
                     .bind(item_id)
                     .bind(v)
@@ -377,7 +378,7 @@ fn carried_plan_version(body: &str) -> Option<i64> {
         let rest = &body[i + "── plan v".len()..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         let Ok(v) = digits.parse::<i64>() else { continue };
-        if rest[digits.len()..].starts_with(" ──") && super::stage::shown_plan(body, &super::stage::plan_label(v)).is_some() {
+        if rest[digits.len()..].starts_with(" ──") && super::planning::shown_plan(body, &super::planning::plan_label(v)).is_some() {
             found = Some(v);
         }
     }
@@ -448,6 +449,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 22, name: "result modes", step: crate::migrate::Step::Sql(SCHEMA_V22) },
     crate::migrate::Migration { version: 23, name: "sandboxed commands and builder runners", step: crate::migrate::Step::Sql(SCHEMA_V23) },
     crate::migrate::Migration { version: 24, name: "push intent target", step: crate::migrate::Step::Sql(SCHEMA_V24) },
+    crate::migrate::Migration { version: 25, name: "issue runs on the run states", step: crate::migrate::Step::Rust(v25::schema_v25) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -603,10 +605,10 @@ CREATE UNIQUE INDEX idx_runs_open_event ON runs(event_id) WHERE stage NOT IN ('c
 CREATE UNIQUE INDEX idx_runs_gate ON runs(event_id, gate_event_id) WHERE gate_event_id IS NOT NULL;
 CREATE INDEX idx_run_messages_run ON run_messages(run_id, id)";
 
-/// Which state machine drives a run (ADR-049 P3): `issue_stages` for every
-/// run that exists (the issue pipeline), `run_states` for the runs
-/// `nucleus work start` creates. Package P11 moves every run to the run
-/// states and removes the column.
+/// Which state machine drove a run (ADR-049 P3): `issue_stages` for the
+/// issue pipeline's runs, `run_states` for the runs `nucleus work start`
+/// created. Migration 25 (package P11) moves every run to the run states
+/// and drops the column.
 const SCHEMA_V18: &str = "ALTER TABLE runs ADD COLUMN machine TEXT NOT NULL DEFAULT 'issue_stages'";
 
 /// The schema version this code writes.
@@ -670,7 +672,7 @@ ALTER TABLE runs ADD COLUMN tests_sandboxed INTEGER NOT NULL DEFAULT 0;";
 /// settings or the applied mode after a restart.
 const SCHEMA_V24: &str = "ALTER TABLE runs ADD COLUMN push_target TEXT;";
 
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -942,9 +944,10 @@ pub struct Run {
     pub error: Option<String>,
     /// The effective class after the eval: `simple`, `complex`, `feature`.
     pub classification: Option<String>,
-    /// [`super::stage::EvalResult`] as JSON.
+    /// [`super::planning::EvalResult`] as JSON (runs created before
+    /// migration 25; nothing writes it any more).
     pub eval_json: Option<String>,
-    /// The latest plan the refinement agent proposed.
+    /// The latest plan the lead proposed (rendered by code).
     pub plan_draft: Option<String>,
     #[ts(type = "number")]
     pub plan_version: i64,
@@ -1025,47 +1028,23 @@ pub struct Run {
     pub released_via: Option<String>,
     /// The length of the latest proposed plan when it was refused for being
     /// longer than [`super::briefs::PLAN_LIMIT`]; `None` when the latest
-    /// reply was accepted. The next refinement brief says so. Not part of
+    /// reply was accepted. Not part of
     /// the dashboard's wire type (the thread shows the refusal).
     #[serde(skip)]
     pub plan_refused_chars: Option<i64>,
     /// Refinement replies refused in a row for their plan's length.
     #[serde(skip)]
     pub plan_refusals: i64,
-    /// Which state machine drives the run: [`MACHINE_ISSUE_STAGES`] (the
-    /// issue pipeline's stages, ADR-036) or [`MACHINE_RUN_STATES`] (the run
-    /// states of ADR-049 §3, for runs `nucleus work start` creates).
-    pub machine: String,
     /// The result mode of the latest plan version of a run on the run
     /// states (`merge`, `branch`, `draft_pr`), from its validated plan;
     /// `None` without one. The dashboard's decision board reads it.
     pub plan_result_mode: Option<String>,
 }
 
-/// `runs.machine` of a run the issue pipeline's stages drive.
-pub const MACHINE_ISSUE_STAGES: &str = "issue_stages";
-/// `runs.machine` of a run the ADR-049 run states drive.
-pub const MACHINE_RUN_STATES: &str = "run_states";
-
 impl Run {
-    /// Whether the ADR-049 run states drive this run (its `stage` holds a
-    /// [`super::run_state::RunState`]).
-    pub fn on_run_states(&self) -> bool {
-        self.machine == MACHINE_RUN_STATES
-    }
-
-    /// The run state of a run on the run states; `None` for an issue
-    /// pipeline run or an unknown state.
-    pub fn run_state(&self) -> Option<super::run_state::RunState> {
-        if self.on_run_states() {
-            super::run_state::RunState::parse(&self.stage)
-        } else {
-            None
-        }
-    }
-
-    pub fn stage(&self) -> RunState {
-        RunState::parse(&self.stage).unwrap_or(RunState::Failed)
+    /// The run's state; `None` for a stage this build does not know.
+    pub fn run_state(&self) -> Option<RunState> {
+        RunState::parse(&self.stage)
     }
 
     /// `#12`.
@@ -1090,7 +1069,7 @@ pub struct RunMessage {
     /// `whatsapp`, `dashboard`, `cli` or `pipeline`.
     pub via: String,
     pub body: String,
-    /// An operator message no refinement turn has read yet.
+    /// An operator message no lead turn has read yet.
     #[ts(type = "number")]
     pub pending_agent: i64,
     pub read_by_task: Option<String>,
@@ -1147,7 +1126,7 @@ pub struct PlanVersion {
     #[ts(type = "number")]
     pub version: i64,
     pub text: String,
-    /// When the refinement agent proposed it.
+    /// When the lead proposed it.
     pub at: String,
 }
 
@@ -1188,7 +1167,7 @@ const RUN_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, error
     surface, current_task_id, last_task_id, step_errors, \
     created_at, updated_at, closed_at, rev_title, rev_body, revision_hash, gate_event_id, label_event_id, \
     gate_actor, gate_at, stale_reason, base_sha, pushed_sha, hold_stage, hold_json, hold_hash, held_at, \
-    released_hash, released_at, released_via, plan_refused_chars, plan_refusals, machine, \
+    released_hash, released_at, released_via, plan_refused_chars, plan_refusals, \
     (SELECT json_extract(p.plan_json, '$.result_mode') FROM plan_versions p WHERE p.run_id = runs.id AND p.version = runs.plan_version) \
     AS plan_result_mode";
 
@@ -1250,8 +1229,6 @@ pub async fn create_run(pool: &SqlitePool, n: &NewRun<'_>) -> Result<Option<Run>
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-    // The run and its one item exist together or not at all.
-    items::follow_old_stage_for_one_item_run(&mut tx, id, &[], "the run was created").await?;
     tx.commit().await?;
     Ok(Some(run(pool, id).await?))
 }
@@ -1525,137 +1502,8 @@ fn bind_vals<'q>(
     q
 }
 
-/// Move run `id` from stage `from` by `ev` (see [`transition`]), setting
-/// `set` in the same statement and logging the transition, in one
-/// `BEGIN IMMEDIATE` transaction. Returns `false` when the run is no
-/// longer in `from` (another process moved it first).
-///
-/// Moving to `failed` or `blocked` records `from` as the failed stage; a retry clears
-/// the failure; a terminal stage records `closed_at`.
-pub async fn advance(pool: &SqlitePool, id: i64, from: RunState, ev: RunEvent, reason: &str, set: Vec<(&str, Val)>) -> Result<bool> {
-    advance_caused(pool, id, from, ev, reason, set, None).await
-}
-
-/// [`advance`] caused by operator message `cause` (an
-/// [`inbound_commands`] key): the message is marked `applied` in the same
-/// transaction, so a crash leaves both undone or both done.
-pub async fn advance_caused(
-    pool: &SqlitePool,
-    id: i64,
-    from: RunState,
-    ev: RunEvent,
-    reason: &str,
-    set: Vec<(&str, Val)>,
-    cause: Option<&str>,
-) -> Result<bool> {
-    advance_where(pool, id, from, ev, reason, set, cause, None).await
-}
-
-/// An extra condition a stage change checks in its own `UPDATE`.
-enum Guard<'a> {
-    /// The run's `hold_hash` is still this one.
-    Hold(&'a str),
-    /// The latest plan is still this version and no refinement turn runs.
-    Plan(i64),
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn advance_where(
-    pool: &SqlitePool,
-    id: i64,
-    from: RunState,
-    ev: RunEvent,
-    reason: &str,
-    mut set: Vec<(&str, Val)>,
-    cause: Option<&str>,
-    guard: Option<Guard<'_>>,
-) -> Result<bool> {
-    let to = transition(from, &ev)?;
-    let now = crate::timestamp::now();
-    if to == RunState::Failed || to == RunState::Blocked {
-        set.push(("failed_stage", from.as_str().into()));
-        if !set.iter().any(|(c, _)| *c == "error") {
-            set.push(("error", reason.into()));
-        }
-    }
-    if matches!(ev, RunEvent::Retry { .. }) {
-        set.push(("failed_stage", Val::Text(None)));
-        set.push(("error", Val::Text(None)));
-    }
-    if to.is_terminal() {
-        set.push(("closed_at", now.clone().into()));
-    }
-    let (set, item_set) = items::split_item_set(set);
-    let extra = set_clause(&set, 5)?;
-    let guard_param = 5 + set.len();
-    let sql = format!(
-        "UPDATE runs SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4 AND machine = 'issue_stages'{}",
-        if extra.is_empty() { "" } else { ", " },
-        match guard {
-            Some(Guard::Hold(_)) => format!(" AND hold_hash = ?{guard_param}"),
-            Some(Guard::Plan(_)) => format!(" AND plan_version = ?{guard_param} AND current_task_id IS NULL"),
-            None => String::new(),
-        }
-    );
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let q = sqlx::query(&sql).bind(id).bind(to.as_str()).bind(&now).bind(from.as_str());
-    let mut q = bind_vals(q, &set);
-    match guard {
-        Some(Guard::Hold(h)) => q = q.bind(h.to_string()),
-        Some(Guard::Plan(v)) => q = q.bind(v),
-        None => {}
-    }
-    let moved = q.execute(&mut *tx).await?.rows_affected() == 1;
-    if moved {
-        sqlx::query(
-            "INSERT INTO run_transitions (run_id, at, from_stage, to_stage, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(id)
-        .bind(&now)
-        .bind(from.as_str())
-        .bind(to.as_str())
-        .bind(reason)
-        .execute(&mut *tx)
-        .await?;
-        items::follow_old_stage_for_one_item_run(&mut tx, id, &item_set, reason).await?;
-        mark_applied(&mut tx, cause).await?;
-    }
-    tx.commit().await?;
-    Ok(moved)
-}
-
-/// Release a held run (`ev` is a [`RunEvent::Release`]) only while its
-/// `hold_hash` is still `hold`: the hold the operator reviewed. The check and
-/// the stage change are one statement in one transaction, so a release
-/// that races a new hold changes nothing and returns `false`.
-#[allow(clippy::too_many_arguments)]
-pub async fn advance_if_hold(
-    pool: &SqlitePool,
-    id: i64,
-    ev: RunEvent,
-    reason: &str,
-    set: Vec<(&str, Val)>,
-    cause: Option<&str>,
-    hold: &str,
-) -> Result<bool> {
-    advance_where(pool, id, RunState::Held, ev, reason, set, cause, Some(Guard::Hold(hold))).await
-}
-
-/// Approve plan `version` of a run in refinement only while it is still
-/// the latest plan and no refinement turn runs: the check and the stage
-/// change are one statement, so a plan that arrives after the operator's
-/// approval was read is never the one approved.
-pub async fn advance_if_plan(
-    pool: &SqlitePool,
-    id: i64,
-    reason: &str,
-    set: Vec<(&str, Val)>,
-    cause: Option<&str>,
-    version: i64,
-) -> Result<bool> {
-    advance_where(pool, id, RunState::Refinement, RunEvent::PlanApproved, reason, set, cause, Some(Guard::Plan(version))).await
-}
-
+/// Mark operator message `cause` applied (and the confirmation it answered
+/// settled) inside the caller's transaction.
 async fn mark_applied(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cause: Option<&str>) -> Result<()> {
     if let Some(c) = cause {
         let now = crate::timestamp::now();
@@ -1675,47 +1523,15 @@ async fn mark_applied(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cause: Optio
     Ok(())
 }
 
-/// Set columns of run `id` while it is in stage `stage`, without a stage
-/// change. Returns `false` when the run left that stage.
-pub async fn update(pool: &SqlitePool, id: i64, stage: RunState, set: Vec<(&str, Val)>) -> Result<bool> {
-    update_caused(pool, id, stage, set, None).await
-}
-
-/// [`update`] caused by operator message `cause`, marked `applied` in the
-/// same transaction when the update happens.
-pub async fn update_caused(pool: &SqlitePool, id: i64, stage: RunState, set: Vec<(&str, Val)>, cause: Option<&str>) -> Result<bool> {
-    if set.is_empty() {
-        return Ok(true);
-    }
-    let (set, item_set) = items::split_item_set(set);
-    let extra = set_clause(&set, 4)?;
-    let sql = format!(
-        "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = ?3 AND machine = 'issue_stages'",
-        if extra.is_empty() { "" } else { ", " }
-    );
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let q = sqlx::query(&sql).bind(id).bind(crate::timestamp::now()).bind(stage.as_str());
-    let done = bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() == 1;
-    if done {
-        items::follow_old_stage_for_one_item_run(&mut tx, id, &item_set, "run columns set").await?;
-        mark_applied(&mut tx, cause).await?;
-    }
-    tx.commit().await?;
-    Ok(done)
-}
-
 /// Record that `task_id` is a run's task for `stage`.
 pub async fn add_run_task(pool: &SqlitePool, run_id: i64, task_id: &str, stage: RunState) -> Result<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("INSERT OR IGNORE INTO run_tasks (run_id, task_id, stage, created_at) VALUES (?1, ?2, ?3, ?4)")
         .bind(run_id)
         .bind(task_id)
         .bind(stage.as_str())
         .bind(crate::timestamp::now())
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-    items::follow_old_stage_for_one_item_run(&mut tx, run_id, &[], "a task was recorded").await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1743,7 +1559,7 @@ pub struct NewMessage<'a> {
     /// Unique reference from the message's origin (a WhatsApp message id):
     /// a second insert with the same reference is ignored.
     pub external_ref: Option<&'a str>,
-    /// An operator message that the next refinement turn must read.
+    /// An operator message that the next lead turn must read.
     pub pending_agent: bool,
     /// The short notice sent to the operator's WhatsApp DM for this message;
     /// `None` sends nothing. The body itself never goes to WhatsApp.
@@ -1794,51 +1610,6 @@ async fn insert_message(
     Ok((res.rows_affected() == 1).then(|| res.last_insert_rowid()))
 }
 
-/// What a finished refinement turn records.
-pub struct TurnRecord<'a> {
-    /// Thread messages, each with the plan version it carries.
-    pub messages: Vec<(NewMessage<'a>, Option<i64>)>,
-    /// A plan accepted as a new version: `(version, text)`.
-    pub plan: Option<(i64, &'a str)>,
-    /// Run columns to set.
-    pub set: Vec<(&'a str, Val)>,
-}
-
-/// Record finished refinement turn `task_id` of run `id` in one
-/// transaction: the run's columns, its thread messages and an accepted
-/// plan version, only while the run is in refinement with that turn as its
-/// current task. Returns `false` (and records nothing) when it is not.
-pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRecord<'_>) -> Result<bool> {
-    let (set, item_set) = items::split_item_set(turn.set);
-    let extra = set_clause(&set, 4)?;
-    let sql = format!(
-        "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = 'refinement' AND current_task_id = ?3 AND machine = 'issue_stages'",
-        if extra.is_empty() { "" } else { ", " }
-    );
-    let now = crate::timestamp::now();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let q = sqlx::query(&sql).bind(id).bind(&now).bind(task_id);
-    if bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() != 1 {
-        tx.rollback().await?;
-        return Ok(false);
-    }
-    for (m, v) in &turn.messages {
-        insert_message(&mut tx, id, m, *v).await?;
-    }
-    if let Some((version, text)) = turn.plan {
-        sqlx::query("INSERT OR IGNORE INTO plan_versions (run_id, version, text, proposed_at) VALUES (?1, ?2, ?3, ?4)")
-            .bind(id)
-            .bind(version)
-            .bind(text)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-    }
-    items::follow_old_stage_for_one_item_run(&mut tx, id, &item_set, "refinement turn recorded").await?;
-    tx.commit().await?;
-    Ok(true)
-}
-
 /// Every accepted plan version of run `id`, oldest first.
 pub async fn plan_versions(pool: &SqlitePool, id: i64) -> Result<Vec<PlanVersion>> {
     Ok(sqlx::query_as("SELECT version, text, proposed_at AS at FROM plan_versions WHERE run_id = ?1 ORDER BY version")
@@ -1847,8 +1618,8 @@ pub async fn plan_versions(pool: &SqlitePool, id: i64) -> Result<Vec<PlanVersion
         .await?)
 }
 
-/// The newest message of `thread` that a refinement turn has still to read:
-/// an operator message, or a Nucleus note that asks the agent to shorten a
+/// The newest message of `thread` that a lead turn has still to read: an
+/// operator message, or a Nucleus note that asks the lead to correct a
 /// refused plan.
 pub fn pending_agent_message(thread: &[RunMessage]) -> Option<i64> {
     thread
@@ -1858,22 +1629,20 @@ pub fn pending_agent_message(thread: &[RunMessage]) -> Option<i64> {
         .max()
 }
 
-/// Whether a refinement run with no turn running waits for the operator
-/// (ADR-036): the agent has answered at least once and nothing waits for
-/// the agent. Otherwise the next work tick starts a refinement turn. The
-/// pipeline's refinement step and the "what needs you" view (ADR-046) both
-/// decide it here.
-pub fn refinement_waits_for_operator(thread: &[RunMessage]) -> bool {
+/// Whether a planning run with no turn running waits for the operator
+/// (ADR-036): the lead has answered at least once and nothing waits for
+/// the lead. Otherwise the next work tick starts a lead turn. The planning
+/// step and the "what needs you" view (ADR-046) both decide it here.
+pub fn lead_waits_for_operator(thread: &[RunMessage]) -> bool {
     pending_agent_message(thread).is_none() && thread.iter().any(|m| m.author == "agent")
 }
 
-/// The stages in which a run can wait for the operator (ADR-046).
-pub const OPERATOR_STAGES: [RunState; 4] = [RunState::Refinement, RunState::Held, RunState::Failed, RunState::Blocked];
+/// The states in which a run can wait for the operator (ADR-046).
+pub const OPERATOR_STAGES: [RunState; 4] = [RunState::Planning, RunState::Held, RunState::Failed, RunState::Blocked];
 
 /// Every run in one of [`OPERATOR_STAGES`], oldest first, without a cap.
 pub async fn runs_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Run>> {
-    // `planning`: the run states' counterpart of refinement.
-    let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).chain(["'planning'".to_string()]).collect::<Vec<_>>().join(",");
+    let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(",");
     Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE stage IN ({stages}) ORDER BY id"))
         .fetch_all(pool)
         .await?)
@@ -2442,32 +2211,31 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn one_run_per_event_and_guarded_stage_changes() {
+        use crate::work::run_state::{RunEvent as RE, Who};
         let (_d, pool) = temp_db().await;
         let (ev, _, _) = upsert_event(&pool, &issue(2, &["nucleus"], "open")).await.unwrap();
         let it = new_run(&pool, &ev, "labeled:1").await.unwrap();
-        assert_eq!((it.stage(), it.id), (RunState::Queued, 1));
+        assert_eq!((it.run_state(), it.id), (Some(RunState::Queued), 1));
         assert_eq!(it.revision_hash.as_deref(), Some(super::super::event::revision_hash("Issue 2", "body").as_str()));
         assert!(new_run(&pool, &ev, "labeled:1").await.is_none(), "one item per gate event");
         assert!(new_run(&pool, &ev, "labeled:2").await.is_none(), "one open item per event");
-        assert!(advance(&pool, it.id, RunState::Queued, RunEvent::EvalStarted, "eval", vec![]).await.unwrap());
+        assert!(advance_run(&pool, it.id, RunState::Queued, RE::Prepared, Who::Code, "cloned", vec![], None).await.unwrap());
         // A second process that read `queued` loses.
-        assert!(!advance(&pool, it.id, RunState::Queued, RunEvent::EvalStarted, "eval", vec![]).await.unwrap());
-        // Failing records the stage and the error; retry clears them.
-        assert!(advance(&pool, it.id, RunState::Eval, RunEvent::Failed, "boom", vec![]).await.unwrap());
+        assert!(!advance_run(&pool, it.id, RunState::Queued, RE::Prepared, Who::Code, "cloned", vec![], None).await.unwrap());
+        // Failing records the state and the error; retry clears them.
+        assert!(advance_run(&pool, it.id, RunState::Planning, RE::StepFailed, Who::Code, "boom", vec![], None).await.unwrap());
         let it = run(&pool, it.id).await.unwrap();
-        assert_eq!((it.stage(), it.failed_stage.as_deref(), it.error.as_deref()), (RunState::Failed, Some("eval"), Some("boom")));
-        assert!(advance(&pool, it.id, RunState::Failed, RunEvent::Retry { failed_in: RunState::Eval }, "retry", vec![])
-            .await
-            .unwrap());
+        assert_eq!((it.run_state(), it.failed_stage.as_deref(), it.error.as_deref()), (Some(RunState::Failed), Some("planning"), Some("boom")));
+        assert!(advance_run(&pool, it.id, RunState::Failed, RE::Retry { stopped_in: RunState::Planning }, Who::Operator, "retry", vec![], None).await.unwrap());
         let it = run(&pool, it.id).await.unwrap();
-        assert_eq!((it.stage(), it.failed_stage, it.error), (RunState::Queued, None, None));
+        assert_eq!((it.run_state(), it.failed_stage, it.error), (Some(RunState::Planning), None, None));
         // Unknown columns are refused; allowed ones set.
-        assert!(update(&pool, it.id, RunState::Queued, vec![("stage", "closed".into())]).await.is_err());
-        assert!(update(&pool, it.id, RunState::Queued, vec![("branch", "b".into())]).await.unwrap());
-        assert!(!update(&pool, it.id, RunState::Eval, vec![("branch", "c".into())]).await.unwrap());
-        assert!(advance(&pool, it.id, RunState::Queued, RunEvent::Cancel, "stop", vec![]).await.unwrap());
+        assert!(update_run_in(&pool, it.id, RunState::Planning, vec![("stage", "closed".into())]).await.is_err());
+        assert!(update_run_in(&pool, it.id, RunState::Planning, vec![("branch", "b".into())]).await.unwrap());
+        assert!(!update_run_in(&pool, it.id, RunState::Queued, vec![("branch", "c".into())]).await.unwrap());
+        assert!(advance_run(&pool, it.id, RunState::Planning, RE::Cancel, Who::Operator, "stop", vec![], None).await.unwrap());
         let it = run(&pool, it.id).await.unwrap();
-        assert!(it.closed_at.is_some() && it.stage() == RunState::Cancelled);
+        assert!(it.closed_at.is_some() && it.run_state() == Some(RunState::Cancelled));
         // A closed run lets a new gate event start a new run; the same
         // gate event never does.
         assert!(new_run(&pool, &ev, "labeled:1").await.is_none());
@@ -2477,7 +2245,7 @@ pub(crate) mod tests {
         assert_eq!(runs_for_event(&pool, ev.id).await.unwrap().len(), 2);
         let log = transitions(&pool, it.id).await.unwrap();
         let path: Vec<&str> = log.iter().map(|t| t.to_stage.as_str()).collect();
-        assert_eq!(path, ["queued", "eval", "failed", "queued", "cancelled"]);
+        assert_eq!(path, ["queued", "planning", "failed", "planning", "cancelled"]);
     }
 
     #[tokio::test]
@@ -2566,9 +2334,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
         }
-        pool.close().await;
-        let pool = open(dir.path()).await.unwrap();
-        assert!(schema_ready(&pool).await);
+        // The old stages as migration 9 left them; migration 25 moves them on
+        // (its own test).
+        crate::migrate::migrate_steps(&pool, &MIGRATIONS[..24]).await.unwrap();
         type Row = (String, String, Option<String>, Option<String>, Option<String>);
         let got: Vec<Row> =
             sqlx::query_as("SELECT stage, comment_state, failed_stage, comment_op, closed_at FROM runs ORDER BY id")
@@ -2601,10 +2369,6 @@ pub(crate) mod tests {
             log,
             [(1, "review".into(), "pr".into()), (2, "review".into(), "pr".into()), (3, "review".into(), "closed".into()), (4, "review".into(), "closed".into())]
         );
-        // A retry of the blocked run resumes in pr.
-        let it = run(&pool, 6).await.unwrap();
-        assert!(advance(&pool, 6, it.stage(), RunEvent::Retry { failed_in: RunState::Pr }, "retry", vec![]).await.unwrap());
-        assert_eq!(run(&pool, 6).await.unwrap().stage(), RunState::Pr);
     }
 
     /// Undo migration 17 on `pool` (the run data model): the clone path and
@@ -2736,17 +2500,19 @@ pub(crate) mod tests {
 
         // Rows: every number and value kept, read through the store.
         let r7 = run(&pool, 7).await.unwrap();
-        assert_eq!((r7.event_id, r7.stage(), r7.plan_version, r7.plan_draft.as_deref()), (1, RunState::Refinement, 2, Some("plan two")));
+        // Migration 25 moved it from refinement to planning, its plans kept.
+        assert_eq!((r7.event_id, r7.run_state(), r7.plan_version, r7.plan_draft.as_deref()), (1, Some(RunState::Planning), 2, Some("plan two")));
         assert_eq!(r7.tag(), "#7");
         let r12 = run(&pool, 12).await.unwrap();
-        assert_eq!((r12.stage(), r12.hold_hash.as_deref()), (RunState::InReview, Some("h")));
+        assert_eq!((r12.run_state(), r12.hold_hash.as_deref()), (Some(RunState::InReview), Some("h")));
         assert_eq!(list_runs(&pool, false, 10).await.unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [12, 7]);
         let m = messages(&pool, 7).await.unwrap();
         assert_eq!(m.iter().map(|m| (m.id, m.run_id, m.body.as_str())).collect::<Vec<_>>(), [(3, 7, "reply"), (4, 7, "ok")]);
         assert_eq!((m[0].wa_state.as_deref(), m[0].plan_version, m[1].details.as_deref(), m[1].wa_hold.as_deref()), (Some("queued"), Some(2), Some("d"), Some("viewed:refinement:2")));
         assert_eq!(pending_agent_message(&m), Some(4));
         let log = transitions(&pool, 7).await.unwrap();
-        assert_eq!(log.iter().map(|t| (t.id, t.run_id, t.to_stage.as_str())).collect::<Vec<_>>(), [(5, 7, "queued")]);
+        assert_eq!((log[0].id, log[0].run_id, log[0].to_stage.as_str()), (5, 7, "queued"));
+        assert_eq!(log.last().unwrap().to_stage, "planning", "migration 25's change is logged after the kept rows");
         assert_eq!(transitions(&pool, 12).await.unwrap()[0].reason, "pr opened");
         assert_eq!(bound_comments(&pool, 7).await.unwrap(), ["c1"]);
         assert_eq!(bind_comment(&pool, 7, "c1", "maintainer", "hash1").await.unwrap(), CommentBinding::Same);
@@ -2765,7 +2531,7 @@ pub(crate) mod tests {
         sqlx::query("UPDATE runs SET stage = 'cancelled' WHERE id = 7").execute(&pool).await.unwrap();
         let next = create_run(&pool, &new("labeled:9")).await.unwrap().expect("a new run once the old one ended");
         assert_eq!(next.id, 13);
-        assert!(advance(&pool, next.id, RunState::Queued, RunEvent::Cancel, "test", vec![]).await.unwrap());
+        assert!(advance_run(&pool, next.id, RunState::Queued, crate::work::run_state::RunEvent::Cancel, crate::work::run_state::Who::Operator, "test", vec![], None).await.unwrap());
         assert_eq!(transitions(&pool, 13).await.unwrap().last().unwrap().to_stage, "cancelled");
     }
 
@@ -2895,10 +2661,9 @@ pub(crate) mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        pool.close().await;
-
-        let pool = open(dir.path()).await.unwrap();
-        assert!(schema_ready(&pool).await);
+        // Up to migration 24: the plan step's names; migration 25 moves the
+        // stages on (its own test).
+        crate::migrate::migrate_steps(&pool, &MIGRATIONS[..24]).await.unwrap();
         let it = run(&pool, 1).await.unwrap();
         assert_eq!((it.surface.as_str(), it.plan_refused_chars, it.plan_refusals), ("dm", None, 0));
         let v1 = plan_versions(&pool, 1).await.unwrap();
@@ -2919,8 +2684,7 @@ pub(crate) mod tests {
         undo_v17(&pool).await;
         undo_v16(&pool).await;
         schema_v7(&pool).await.unwrap();
-        pool.close().await;
-        let pool = open(dir.path()).await.unwrap();
+        crate::migrate::migrate_steps(&pool, &MIGRATIONS[..24]).await.unwrap();
         assert_eq!(plan_versions(&pool, 1).await.unwrap(), v1);
     }
 

@@ -1,11 +1,10 @@
-//! Migration 17, the item records, the bridge for one-item runs of the old
-//! stages, and the checks the coordinator asked for (ADR-049 P2 notes).
+//! Migrations 17 and 25, the item records, and the checks the coordinator
+//! asked for (ADR-049 P2 and P11 notes).
 
 use super::super::tests::{issue, new_run, temp_db};
 use super::super::*;
 use super::*;
-use crate::work::run_state::{ItemEvent, ItemState, Who};
-use crate::work::stage::RunState as OldStage;
+use crate::work::run_state::{ItemEvent, ItemState, RunState, Who};
 use std::path::Path;
 
 // ── migration 17 ────────────────────────────────────────────────────────
@@ -104,11 +103,9 @@ async fn db_at_v16(dir: &Path) -> SqlitePool {
 async fn every_run_of_every_old_state_becomes_a_run_with_one_item() {
     let dir = tempfile::tempdir().unwrap();
     let pool = db_at_v16(dir.path()).await;
-    pool.close().await;
-    let pool = open(dir.path()).await.unwrap();
-    assert!(schema_ready(&pool).await);
+    crate::migrate::migrate_steps(&pool, &MIGRATIONS[..17]).await.unwrap();
     let v: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&pool).await.unwrap();
-    assert_eq!(v, SCHEMA_VERSION);
+    assert_eq!(v, 17);
 
     let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('runs')").fetch_all(&pool).await.unwrap();
     assert!(!cols.iter().any(|c| c == "worktree" || c == "head_sha"), "{cols:?}");
@@ -163,46 +160,224 @@ async fn every_run_of_every_old_state_becomes_a_run_with_one_item() {
 async fn migration_17_runs_once_even_when_the_version_row_was_lost() {
     let dir = tempfile::tempdir().unwrap();
     let pool = db_at_v16(dir.path()).await;
-    pool.close().await;
-    let pool = open(dir.path()).await.unwrap();
+    crate::migrate::migrate_steps(&pool, &MIGRATIONS[..17]).await.unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE version = 17").execute(&pool).await.unwrap();
-    pool.close().await;
-    let pool = open(dir.path()).await.unwrap();
+    crate::migrate::migrate_steps(&pool, &MIGRATIONS[..17]).await.unwrap();
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items").fetch_one(&pool).await.unwrap();
     assert_eq!(n, OLD_ROWS.len() as i64);
 }
 
-// ── the mapping ─────────────────────────────────────────────────────────
+// ── migration 25 (package P11) ──────────────────────────────────────────
 
-#[test]
-fn the_old_stage_mapping_is_total_and_lands_on_item_states() {
-    // A new old stage or a new item state fails here until it is mapped and
-    // this test is updated.
-    assert_eq!(OldStage::ALL.len(), 14);
-    assert_eq!(ItemState::ALL.len(), 9);
-    let stops: Vec<Option<OldStage>> = std::iter::once(None).chain(OldStage::ALL.into_iter().map(Some)).collect();
-    let mut produced = std::collections::BTreeSet::new();
-    for stage in OldStage::ALL {
-        for failed_stage in &stops {
-            for hold_stage in &stops {
-                for has_task in [false, true] {
-                    for has_head in [false, true] {
-                        let s = item_state_for_old_stage(OldProgress { stage, failed_stage: *failed_stage, hold_stage: *hold_stage, has_task, has_head });
-                        assert!(ItemState::ALL.contains(&s));
-                        produced.insert(s.as_str());
-                    }
-                }
-            }
+/// What migration 25 makes of each row of [`OLD_ROWS`], in order: (run
+/// state, stopped-in state, held-in state, the item's state or `None` when
+/// the item is removed, the run keeps a task).
+#[allow(clippy::type_complexity)]
+const V25: &[(&str, Option<&str>, Option<&str>, Option<&str>, bool)] = &[
+    ("queued", None, None, None, false),
+    ("planning", None, None, None, false),
+    ("planning", None, None, None, false),
+    ("planning", None, None, None, false),
+    ("building", None, None, Some("building"), false),
+    ("building", None, None, Some("ready"), false),
+    ("building", None, None, Some("built"), false),
+    ("in_review", None, None, Some("joined"), false),
+    ("merged", None, None, Some("joined"), false),
+    ("not_merged", None, None, Some("joined"), false),
+    ("held", None, Some("queued"), None, false),
+    ("held", None, Some("planning"), None, false),
+    ("held", None, Some("planning"), None, false),
+    ("held", None, Some("building"), Some("ready"), false),
+    ("failed", Some("queued"), None, None, false),
+    ("failed", Some("planning"), None, None, true),
+    ("failed", Some("planning"), None, None, false),
+    ("failed", Some("building"), None, Some("ready"), true),
+    ("failed", Some("building"), None, Some("built"), false),
+    ("held", None, Some("building"), Some("ready"), false),
+    ("failed", Some("queued"), None, None, false),
+    ("blocked", Some("planning"), None, None, false),
+    ("blocked", Some("building"), None, Some("ready"), false),
+    ("blocked", Some("building"), None, Some("built"), false),
+    ("closed", None, None, Some("cancelled"), false),
+    ("closed", None, None, Some("joined"), false),
+    ("cancelled", None, None, Some("cancelled"), false),
+    ("cancelled", None, None, Some("joined"), false),
+    ("stale", None, None, Some("cancelled"), false),
+    ("stale", None, None, Some("joined"), false),
+];
+
+/// Package P11: a database with runs in every old stage (held, blocked,
+/// failed, in review, not merged and stale ones included), with tasks, plan
+/// versions, confirmations and notices, migrates to the run states in one
+/// transaction, and every row is checked afterwards.
+#[tokio::test]
+async fn every_old_stage_reaches_the_run_states_at_migration_25() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db_at_v16(dir.path()).await;
+    crate::migrate::migrate_steps(&pool, &MIGRATIONS[..24]).await.unwrap();
+    // A pull request opened in the pr stage, and one of a run blocked there.
+    let n = OLD_ROWS.len() as i64;
+    for (id, stage, failed, comment) in [(n + 1, "pr", None, "none"), (n + 2, "blocked", Some("pr"), "posted")] {
+        sqlx::query(
+            "INSERT INTO events (id, source, external_id, kind, title, body, labels_json, state, raw_json, accepted, first_seen_at, last_seen_at)
+             VALUES (?1, 'github', 'acme/widget#' || ?1, 'issue', 't', 'b', '[]', 'open', '{}', 1, 't', 't')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, event_id, repo, title, stage, failed_stage, pr_url, comment_state, branch, base_sha, created_at, updated_at)
+             VALUES (?1, ?1, 'acme/widget', 'PR run', ?2, ?3, 'https://example.com/pull/' || ?1, ?4, 'nucleus/item-' || ?1, 'b', 't', 't')",
+        )
+        .bind(id)
+        .bind(stage)
+        .bind(failed)
+        .bind(comment)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, head_sha, join_sha, created_at, updated_at)
+                     VALUES (?1, 1, 'item-1', 'plan', 't', 'g', 'hard', 'joined', 'h', 'h', 't', 't')")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Run 3 (refinement, a turn running): two plan versions, a read
+    // message, a pending confirmation for v2 and a notice.
+    for v in [1, 2] {
+        sqlx::query("INSERT INTO plan_versions (run_id, version, text, proposed_at) VALUES (3, ?1, 'plan text v' || ?1, 't')").bind(v).execute(&pool).await.unwrap();
+    }
+    sqlx::query("UPDATE runs SET plan_version = 2, plan_draft = 'plan text v2' WHERE id = 3").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO run_messages (run_id, at, author, via, body, pending_agent, read_by_task) VALUES (3, 't', 'operator', 'whatsapp', 'smaller', 0, 't-ref')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO run_messages (run_id, at, author, via, body, notice, wa_state) VALUES (3, 't', 'nucleus', 'pipeline', 'note', 'NOTICE', 'queued')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO confirmations (scope, run_id, decision, plan_version, question, asked_by, state, created_at, expires_at)
+         VALUES ('dm', 3, 'approve_plan', 2, 'Approve plan v2 of item #3?', 'whatsapp', 'pending', 't', '9999')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM run_messages), (SELECT COUNT(*) FROM plan_versions), (SELECT COUNT(*) FROM confirmations),
+                (SELECT COUNT(*) FROM run_tasks)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    crate::migrate::migrate_steps(&pool, MIGRATIONS).await.unwrap();
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('runs')").fetch_all(&pool).await.unwrap();
+    assert!(!cols.iter().any(|c| c == "machine"), "the marker of two machines is gone");
+    let broken: Vec<(String, i64)> = sqlx::query_as("SELECT \"table\", rowid FROM pragma_foreign_key_check").fetch_all(&pool).await.unwrap();
+    assert!(broken.is_empty(), "{broken:?}");
+
+    for (i, ((old, _, _, task, ..), (state, failed, held, item, keeps_task))) in OLD_ROWS.iter().zip(V25).enumerate() {
+        let n = i as i64 + 1;
+        let ctx = format!("run {n} ({old})");
+        let r = run(&pool, n).await.unwrap();
+        assert_eq!(r.run_state().map(RunState::as_str), Some(*state), "{ctx}");
+        assert_eq!((r.failed_stage.as_deref(), r.hold_stage.as_deref()), (*failed, *held), "{ctx}");
+        let its = items(&pool, n).await.unwrap();
+        assert_eq!(its.first().map(|i| i.state.as_str()), *item, "{ctx}");
+        assert!(its.len() <= 1, "{ctx}");
+        // A lead turn of the old stages that was running is recorded to be
+        // cancelled; an implementation task stays the item's builder.
+        let recorded: Option<String> = sqlx::query_scalar("SELECT task_id FROM migrated_tasks WHERE run_id = ?1").bind(n).fetch_optional(&pool).await.unwrap();
+        let lead_turn = matches!(*old, "eval" | "refinement") && task.is_some();
+        assert_eq!(recorded.as_deref(), if lead_turn { *task } else { None }, "{ctx}");
+        assert_eq!(r.current_task_id.is_some(), *keeps_task, "{ctx}");
+        if *old == "implementation" {
+            assert_eq!(its[0].current_task_id.as_deref(), *task, "{ctx}: the builder's task is kept");
+        }
+        let integ = integration(&pool, n).await.unwrap();
+        if its.first().is_none_or(|i| i.state != "joined") {
+            assert_eq!(integ.integration_sha, None, "{ctx}: the integration ref starts again at the base");
+        }
+        if *state != *old {
+            let t = transitions(&pool, n).await.unwrap();
+            let last = t.last().unwrap();
+            assert_eq!((last.from_stage.as_deref(), last.to_stage.as_str()), (Some(*old), *state), "{ctx}");
+            assert!(last.reason.starts_with(v25::REASON), "{ctx}");
         }
     }
-    assert_eq!(produced.into_iter().collect::<Vec<_>>(), ["building", "cancelled", "joined", "ready", "waiting"]);
-    // Every stage of the old enum has a row in the migration test.
-    for s in OldStage::ALL {
-        assert!(OLD_ROWS.iter().any(|r| r.0 == s.as_str()), "no migration row for stage {}", s.as_str());
+    // The pull request of a pr-stage run is read and settled in review.
+    for id in [n + 1, n + 2] {
+        let r = run(&pool, id).await.unwrap();
+        assert_eq!((r.stage.as_str(), r.failed_stage.as_deref(), r.branch.as_deref()), ("in_review", None, Some(format!("nucleus/item-{id}").as_str())));
+        assert_eq!(items(&pool, id).await.unwrap()[0].state, "joined");
     }
+    let note = transitions(&pool, n + 1).await.unwrap().pop().unwrap().reason;
+    assert!(note.contains("the issue comment was not posted"), "{note}");
+    // Run 3: in planning, its plan versions kept (text plans), the message
+    // its cancelled turn read is unread again, the confirmation and the
+    // notice are kept.
+    let r = run(&pool, 3).await.unwrap();
+    assert_eq!((r.plan_version, r.plan_draft.as_deref(), r.last_task_id.as_deref()), (2, Some("plan text v2"), Some("t-ref")));
+    assert_eq!(plan_versions(&pool, 3).await.unwrap().len(), 2);
+    assert_eq!(plan_json(&pool, 3, 2).await.unwrap(), None, "a text plan");
+    let m: (i64, Option<String>) = sqlx::query_as("SELECT pending_agent, read_by_task FROM run_messages WHERE body = 'smaller'").fetch_one(&pool).await.unwrap();
+    assert_eq!(m, (1, None));
+    let after: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM run_messages), (SELECT COUNT(*) FROM plan_versions), (SELECT COUNT(*) FROM confirmations),
+                (SELECT COUNT(*) FROM run_tasks)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before, "no message, plan version, confirmation or task record is lost");
+    let c: (String, Option<i64>) = sqlx::query_as("SELECT state, plan_version FROM confirmations").fetch_one(&pool).await.unwrap();
+    assert_eq!(c, ("pending".into(), Some(2)));
+    // A task record of a removed item no longer names it.
+    let dangling: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_tasks WHERE item_id IS NOT NULL AND item_id NOT IN (SELECT id FROM items)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(dangling, 0);
+    // One open run per event: `finished` is closed.
+    let idx: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'idx_runs_open_event'").fetch_one(&pool).await.unwrap();
+    assert!(idx.contains("'finished'"), "{idx}");
+    // A second run of the step finds no marker and does nothing.
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 25").execute(&pool).await.unwrap();
+    crate::migrate::migrate_steps(&pool, MIGRATIONS).await.unwrap();
+    assert_eq!(run(&pool, 2).await.unwrap().stage, "planning");
 }
 
-// ── the bridge ──────────────────────────────────────────────────────────
+/// Migration 25 is one transaction: a failure in the middle leaves the
+/// database as it was.
+#[tokio::test]
+async fn migration_25_is_one_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db_at_v16(dir.path()).await;
+    crate::migrate::migrate_steps(&pool, &MIGRATIONS[..24]).await.unwrap();
+    sqlx::query("UPDATE runs SET stage = 'no-such-stage' WHERE id = 20").execute(&pool).await.unwrap();
+    assert!(crate::migrate::migrate_steps(&pool, MIGRATIONS).await.is_err());
+    let stages: Vec<String> = sqlx::query_scalar("SELECT stage FROM runs WHERE id IN (2, 5) ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(stages, ["eval", "implementation"], "nothing was changed");
+    let machine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = 'machine'").fetch_one(&pool).await.unwrap();
+    assert_eq!(machine, 1);
+}
+
+#[test]
+fn the_v25_targets_cover_every_old_stage() {
+    for s in ["queued", "eval", "refinement", "implementation", "pr", "in_review", "merged", "not_merged", "closed", "cancelled", "stale"] {
+        assert!(v25::target(s, None, None, false).is_ok(), "{s}");
+    }
+    for s in ["queued", "eval", "refinement", "implementation", "pr"] {
+        assert!(v25::target("failed", Some(s), None, false).is_ok(), "{s}");
+        assert!(v25::target("blocked", Some(s), None, true).is_ok(), "{s}");
+    }
+    assert_eq!(v25::target("blocked", Some("queued"), None, false).unwrap().stage, "failed", "a blocked run resumes only from planning on");
+    assert!(v25::target("held", None, Some("pr"), false).is_err());
+    assert!(v25::target("eval-ish", None, None, false).is_err());
+}
 
 fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
@@ -218,7 +393,7 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn workspace_sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
     let mut files = Vec::new();
-    for d in ["core/src", "nucleus/src", "nucleus/tests", "nucleus-dashboard/api/src", "chores"] {
+    for d in ["core/src", "core/tests", "nucleus/src", "nucleus/tests", "nucleus-dashboard/api/src", "chores"] {
         if root.join(d).exists() {
             rust_files(&root.join(d), &mut files);
         }
@@ -230,36 +405,58 @@ fn workspace_sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// P11 deletes the bridge: this list is every place that calls it, so none
-/// is left behind.
+/// Package P11 removed the issue pipeline's old stages and everything that
+/// kept them alive. This search runs in the repository's own tests, so a
+/// later change cannot bring a name back. SQL string literals in the
+/// migrations (the old stage names as data) are not names in the code.
 #[test]
-fn the_bridge_has_exactly_the_listed_callers() {
-    let name = "follow_old_stage_for_one_item_run(";
-    let mut callers = Vec::new();
+fn the_old_issue_stages_are_gone_from_the_code() {
+    let removed = [
+        "RunState::Eval",
+        "RunState::Refinement",
+        "RunState::Implementation",
+        "RunState::Pr ",
+        "RunState::Pr,",
+        "RunState::Pr)",
+        "RunState::Pr =",
+        "RunEvent::EvalStarted",
+        "RunEvent::EvalSimple",
+        "RunEvent::EvalNeedsPlan",
+        "RunEvent::ImplementationDone",
+        "work::stage",
+        "super::stage",
+        "fn step_eval",
+        "fn step_refinement",
+        "fn step_implementation",
+        "fn step_pr",
+        "fn finish_refinement_turn",
+        "fn eval_brief",
+        "fn refinement_brief",
+        "fn implementation_brief",
+        "fn parse_eval",
+        "fn check_push_target",
+        "follow_old_stage_for_one_item_run",
+        "item_state_for_old_stage",
+        "on_run_states",
+        "MACHINE_ISSUE_STAGES",
+        "MACHINE_RUN_STATES",
+        "advance_if_plan",
+        "record_turn(",
+    ];
+    let me = "core/src/work/store/items/tests.rs";
+    let mut found = Vec::new();
     for (path, text) in workspace_sources() {
-        if path.ends_with("store/items/tests.rs") {
+        if path == me {
             continue;
         }
-        for (at, _) in text.match_indices(name) {
-            let before = &text[..at];
-            if before.ends_with("fn ") {
-                continue; // the definition
+        for name in removed {
+            if text.contains(name) {
+                found.push(format!("{path}: {name}"));
             }
-            let f = before.rfind("fn ").map(|i| before[i + 3..].split(['(', '<']).next().unwrap().to_string()).unwrap_or_default();
-            callers.push(format!("{path}:{f}"));
         }
     }
-    callers.sort();
-    assert_eq!(
-        callers,
-        [
-            "core/src/work/store.rs:add_run_task",
-            "core/src/work/store.rs:advance_where",
-            "core/src/work/store.rs:create_run",
-            "core/src/work/store.rs:record_turn",
-            "core/src/work/store.rs:update_caused",
-        ]
-    );
+    assert!(found.is_empty(), "{found:#?}");
+    assert!(!Path::new(env!("CARGO_MANIFEST_DIR")).join("src/work/stage.rs").exists());
 }
 
 /// After migration 17 no code outside the store names `runs.worktree` or
@@ -277,84 +474,17 @@ fn no_sql_outside_the_store_names_the_moved_run_columns() {
     }
 }
 
+/// An admitted issue is a run on the run states in queued, with no item
+/// until a plan is approved (package P11).
 #[tokio::test]
-async fn a_run_and_its_item_are_created_together_or_not_at_all() {
+async fn an_admitted_issue_is_a_queued_run_without_items() {
     let (_d, pool) = temp_db().await;
     let (ev, _, _) = upsert_event(&pool, &issue(1, &["nucleus"], "open")).await.unwrap();
-    // A crash while the item is written: no run is left.
-    sqlx::query("CREATE TRIGGER no_item BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(&pool).await.unwrap();
     let nr = NewRun { event: &ev, repo: "acme/widget", rev_title: "t", rev_body: "b", gate_event_id: "g1", label_event_id: None, gate_actor: "a", gate_at: "t" };
-    assert!(create_run(&pool, &nr).await.is_err());
-    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs").fetch_one(&pool).await.unwrap();
-    assert_eq!(runs, 0, "no run without an item");
-    sqlx::query("DROP TRIGGER no_item").execute(&pool).await.unwrap();
-    // A crash while the run is written: no item is left.
-    sqlx::query("CREATE TRIGGER no_log BEFORE INSERT ON run_transitions BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(&pool).await.unwrap();
-    assert!(create_run(&pool, &nr).await.is_err());
-    let n: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM runs), (SELECT COUNT(*) FROM items)").fetch_one(&pool).await.unwrap();
-    assert_eq!(n, (0, 0), "no item without a run");
-    sqlx::query("DROP TRIGGER no_log").execute(&pool).await.unwrap();
     let r = create_run(&pool, &nr).await.unwrap().unwrap();
-    let its = items(&pool, r.id).await.unwrap();
-    assert_eq!((its.len(), its[0].state.as_str(), its[0].level.as_str()), (1, "waiting", "hard"));
-    assert_eq!(integration(&pool, r.id).await.unwrap().result_mode.as_deref(), Some("draft_pr"));
-}
-
-#[tokio::test]
-async fn the_item_follows_the_old_stages_in_the_same_transaction() {
-    let (_d, pool) = temp_db().await;
-    let (ev, _, _) = upsert_event(&pool, &issue(1, &["nucleus"], "open")).await.unwrap();
-    let r = new_run(&pool, &ev, "labeled:1").await.unwrap();
-    let state = |pool: SqlitePool| async move { items(&pool, 1).await.unwrap()[0].clone() };
-    assert!(advance(&pool, r.id, OldStage::Queued, crate::work::stage::RunEvent::EvalStarted, "eval", vec![("worktree", "/c/1".into())]).await.unwrap());
-    assert_eq!(run(&pool, 1).await.unwrap().worktree.as_deref(), Some("/c/1"), "the clone path is stored on the item and read through the run");
-    assert_eq!(state(pool.clone()).await.clone_path.as_deref(), Some("/c/1"));
-    add_run_task(&pool, 1, "t-eval", OldStage::Eval).await.unwrap();
-    assert!(advance(&pool, 1, OldStage::Eval, crate::work::stage::RunEvent::EvalSimple, "simple", vec![("classification", "simple".into()), ("current_task_id", "t-impl".into())]).await.unwrap());
-    let it = state(pool.clone()).await;
-    assert_eq!((it.state.as_str(), it.level.as_str(), it.current_task_id.as_deref()), ("building", "simple", Some("t-impl")));
-    assert!(update(&pool, 1, OldStage::Implementation, vec![("head_sha", "abc".into()), ("tests_status", "passed".into()), ("current_task_id", Val::Text(None))]).await.unwrap());
-    let it = state(pool.clone()).await;
-    assert_eq!((it.state.as_str(), it.head_sha.as_deref(), it.build_status.as_deref()), ("ready", Some("abc"), Some("passed")));
-    assert_eq!(integration(&pool, 1).await.unwrap().tested_sha.as_deref(), Some("abc"));
-    assert!(advance(&pool, 1, OldStage::Implementation, crate::work::stage::RunEvent::ImplementationDone, "done", vec![]).await.unwrap());
-    let it = state(pool.clone()).await;
-    assert_eq!((it.state.as_str(), it.join_sha.as_deref()), ("joined", Some("abc")));
-    let log: Vec<(Option<String>, String, String)> = item_transitions(&pool, it.id).await.unwrap().into_iter().map(|t| (t.from_state, t.to_state, t.reason)).collect();
-    assert_eq!(
-        log,
-        [
-            (None, "waiting".into(), "the run was created".into()),
-            (Some("waiting".into()), "building".into(), "one-item run: stage implementation".into()),
-            (Some("building".into()), "ready".into(), "one-item run: stage implementation".into()),
-            (Some("ready".into()), "joined".into(), "one-item run: stage pr".into()),
-        ]
-    );
-    let tasks: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as("SELECT task_id, item_id, role FROM run_tasks").fetch_all(&pool).await.unwrap();
-    assert_eq!(tasks, [("t-eval".into(), Some(it.id), Some("lead".into()))]);
-
-    // A failure of the derived change rolls the run's change back too.
-    sqlx::query("CREATE TRIGGER no_item_log BEFORE UPDATE ON items BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(&pool).await.unwrap();
-    assert!(advance(&pool, 1, OldStage::Pr, crate::work::stage::RunEvent::Cancel, "cancel", vec![]).await.is_err());
-    assert_eq!(run(&pool, 1).await.unwrap().stage, "pr", "the run's stage change was rolled back with the item's");
-    sqlx::query("DROP TRIGGER no_item_log").execute(&pool).await.unwrap();
-}
-
-#[tokio::test]
-async fn the_bridge_refuses_a_run_with_more_than_one_item() {
-    let (_d, pool) = temp_db().await;
-    let (ev, _, _) = upsert_event(&pool, &issue(1, &["nucleus"], "open")).await.unwrap();
-    let r = new_run(&pool, &ev, "labeled:1").await.unwrap();
-    sqlx::query("INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, created_at, updated_at) VALUES (?1, 2, 'b', 'plan', 't', 'g', 'hard', 'waiting', 't', 't')")
-        .bind(r.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let e = update(&pool, r.id, OldStage::Queued, vec![("error", "x".into())]).await.unwrap_err();
-    assert!(e.to_string().contains("only a one-item run"), "{e}");
-    assert_eq!(run(&pool, r.id).await.unwrap().error, None, "nothing was written");
-    // A run with several items exposes no single clone or commit.
-    assert_eq!(run(&pool, r.id).await.unwrap().worktree, None);
+    assert_eq!(r.run_state(), Some(RunState::Queued));
+    assert!(items(&pool, r.id).await.unwrap().is_empty());
+    assert!(create_run(&pool, &nr).await.unwrap().is_none(), "one open run per event");
 }
 
 // ── plan items, item transitions, reviews ───────────────────────────────

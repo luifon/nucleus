@@ -31,7 +31,7 @@ fn three() -> String {
 
 async fn start(f: &Fixture) -> Run {
     let r = start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
-    assert_eq!((r.id, r.stage.as_str(), r.machine.as_str()), (1, "queued", "run_states"));
+    assert_eq!((r.id, r.stage.as_str()), (1, "queued"));
     r
 }
 
@@ -165,7 +165,7 @@ async fn whatsapp_words_approve_the_listed_version_and_a_merge_plan_is_always_co
     assert_eq!(
         r.pending,
         ["item #1: plan v1 is waiting for your approval (1 item(s), result mode merge). Allowed decisions: approve_plan, cancel. \
-          Other messages about this item reach its refinement agent."]
+          Other messages about this item reach its lead."]
     );
     assert_eq!(r.confirmation, None);
     let all = format!("{r:?}");
@@ -261,29 +261,25 @@ pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
 
 /// Review P2-02: two processes stepping the same run without a shared lock
 /// (both read it with no current task) create and launch exactly one task,
-/// on the issue pipeline's eval step and on the lead's planning step.
+/// for an issue run's lead and for a run started from the terminal.
 #[tokio::test]
 async fn two_contexts_without_a_shared_lock_start_exactly_one_task() {
-    // The issue pipeline: a run in eval with no task yet.
+    // An issue run: admitted, cloned, in planning with no task yet.
     let f = fixture().await;
     accept(&f, 1).await;
     super::super::admit_events(&f.ctx, &mut TickReport::default()).await.unwrap();
-    super::super::step_queued(&f.ctx, &run1(&f).await).await.unwrap();
+    super::super::run_states::step_queued(&f.ctx, &run1(&f).await).await.unwrap();
     let snap = run1(&f).await;
-    assert_eq!((snap.stage(), snap.current_task_id.as_deref()), (RunState::Eval, None));
+    assert_eq!((snap.run_state(), snap.current_task_id.as_deref()), (Some(RS::Planning), None));
     let (la, lb) = (Arc::new(CountingLaunch::default()), Arc::new(CountingLaunch::default()));
     let (a, b) = (other_ctx(&f, la.clone()), other_ctx(&f, lb.clone()));
     let (mut ra, mut rb) = (TickReport::default(), TickReport::default());
-    tokio::join!(super::super::step_run(&a, &snap, &mut ra), super::super::step_run(&b, &snap, &mut rb));
+    tokio::join!(super::super::run_states::step_run(&a, &snap, &mut ra), super::super::run_states::step_run(&b, &snap, &mut rb));
     assert!(ra.errors.is_empty() && rb.errors.is_empty(), "{:?} {:?}", ra.errors, rb.errors);
     assert_eq!(task_count(&f).await, 1, "exactly one task is created");
     let launched = la.0.load(std::sync::atomic::Ordering::SeqCst) + lb.0.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(launched, 1, "and launched");
-    let it = run1(&f).await;
-    assert!(store::claim_age_secs(it.current_task_id.as_deref().unwrap()).is_none(), "the claim became the task id");
-    // The loser read the run before the claim: stepping again with that
-    // snapshot creates nothing.
-    super::super::step_run(&b, &snap, &mut rb).await;
+    super::super::run_states::step_run(&b, &snap, &mut rb).await;
     assert_eq!(task_count(&f).await, 1);
 
     // The run states: the lead's turn.

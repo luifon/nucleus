@@ -9,23 +9,25 @@
 //! its gate (GitHub: the issue carries the configured label).
 //!
 //! **Pipeline.** An accepted event on a configured repo becomes a *run*
-//! (`#<n>`). The run moves through stages ([`stage::RunState`]):
-//! `queued` → `eval` → (`refinement` →) `implementation` → `pr` → `closed`,
-//! or `failed` / `cancelled` (and `stale`, `blocked`, `held`). The operator's
-//! WhatsApp decisions are read in [`decide`]. Every agent step is a
-//! task in the ADR-033 ledger (`origin = pipeline`, parent links between the
-//! steps of one run): the eval agent and each refinement turn run
-//! read-only in a checkout of the repo, the implementation agent runs in a
-//! git worktree with the `code` profile. Nucleus code, not an agent, does
-//! every network step: clone and fetch, push, the draft pull request and
-//! the issue comment.
+//! (`#<n>`) on the run states ([`run_state::RunState`], ADR-049 §3):
+//! `queued` → `planning` → `building` → `testing` → `reviewing` →
+//! `publishing` → `in_review` / `finished` / `merged`, or `failed`,
+//! `blocked`, `held`, `cancelled`, `closed`, `stale`. A run started from the
+//! terminal moves the same way. The lead plans in a read-only clone, the
+//! operator approves the plan once (or code does, under the auto-start
+//! rule), builders build its items in their own clones, Nucleus joins,
+//! tests and reviews the joined work and publishes it in the approved
+//! result mode. The operator's WhatsApp decisions are read in [`decide`].
+//! Every agent step is a task in the ADR-033 ledger (`origin = pipeline`).
+//! Nucleus code, not an agent, does every network step: clone and fetch,
+//! push, the draft pull request and the issue comment.
 //!
 //! **Driver.** [`pipeline::tick`] (`nucleus work tick`, every minute from
 //! launchd, and on demand after an operator reply) polls the sources when
 //! their interval has passed, reads operator replies, and advances every
-//! open run by at most one step per stage. Ticks serialize on an advisory
-//! lock; every run change is one `BEGIN IMMEDIATE` transaction that
-//! re-checks the stage it moves from.
+//! open run a few steps at most. Ticks serialize on an advisory lock per
+//! run; every run change is one `BEGIN IMMEDIATE` transaction that
+//! re-checks the state it moves from.
 //!
 //! **Write ownership (ADR-020).** work.db is written only through this
 //! module, inside the `nucleus` binary (the CLI, the tick, the dashboard's
@@ -51,12 +53,11 @@ pub mod publish;
 pub mod review;
 pub mod run_state;
 pub mod snapshot;
-pub mod stage;
 pub mod store;
 pub mod tools;
 
 pub use event::{Event, NewEvent};
-pub use stage::RunState;
+pub use run_state::RunState;
 pub use store::{Run, RunMessage, RunTransition, PlanVersion};
 
 /// Relative to the workspace root.

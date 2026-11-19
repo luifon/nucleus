@@ -191,7 +191,7 @@ export default function ItemThread({
                   onApprovePlan={onApprovePlan}
                   canApprove={canApprove}
                   prUrl={item.pr_url}
-                  literalAgent={item.machine === "run_states"}
+                  literalAgent
                 />
               </li>
             ))}
@@ -455,7 +455,7 @@ export function Composer({
     const r = await sendReply(item.id, text, post);
     setSending(false);
     if (r.kind === "sent") {
-      // `note` says what Nucleus did with it, or null when the refinement
+      // `note` says what Nucleus did with it, or null when the
       // agent reads it.
       setDraft("");
       setNotice(r.note);
@@ -509,7 +509,7 @@ export function Composer({
           }}
           rows={2}
           autoFocus={autoFocus}
-          aria-label="reply to the refinement agent"
+          aria-label="reply to the lead"
           placeholder={composerPlaceholder(touch)}
           disabled={sending}
           // 16px below md: iOS zooms the page into smaller text fields.
