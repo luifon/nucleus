@@ -501,6 +501,63 @@ The item, as the lead planned it, as data:\n{item_data}\n\
     within_limit("builder", brief)
 }
 
+/// The brief of a `resolve` item's lead (ADR-049 §3.3, package P7), built
+/// by code. The clone holds the run's integration commit with the conflicted
+/// tree written into its files (conflict markers included). The conflicted
+/// item's and the joined items' titles and goals (lead text) and the
+/// conflicted paths (repository content) are data, inside the fence; the
+/// run's goal is the operator's own text.
+pub fn resolve_brief(
+    run: &Run,
+    run_goal: &str,
+    resolve: &super::store::Item,
+    conflicted: &super::store::Item,
+    joined: &[&super::store::Item],
+    files: &[String],
+    test_command: Option<&str>,
+) -> Result<String, BriefTooLong> {
+    let f = Fence::new();
+    let rules = data_rules(&f);
+    let last_build = match (resolve.build_status.as_deref(), resolve.build_output.as_deref()) {
+        (Some(status @ ("failed" | "timeout")), out) => format!(
+            "Your previous resolution did not pass the build check ({status}). Fix it; the check runs again when you \
+             finish. The check's output, as data:\n{}\n\n",
+            f.wrap("build check output", &clip(out.unwrap_or(""), super::git::COMMAND_OUTPUT_CHARS))
+        ),
+        _ => String::new(),
+    };
+    let tests = match test_command {
+        Some(t) => format!("Run the tests with `{t}` and fix failures your resolution causes."),
+        None => "No test command is configured; run the tests the repository documents, if any.".into(),
+    };
+    let joined_data: String = joined.iter().map(|j| format!("item {} (key {}): {}\ngoal:\n{}\n\n", j.seq, j.key, j.title, j.goal)).collect();
+    let brief = format!(
+        "[Nucleus run #{n} — resolve the join conflict of item {c} on {repo}]\n\n\
+You resolve a join conflict. Your working directory is a clone of {repo} at the run's joined work, with the \
+files of item {c} merged into it; the conflicted files contain conflict markers. Edit those files so that the \
+result keeps the goal of item {c} and the goals of the items already joined, remove every conflict marker, and \
+change nothing else. Nucleus collects every change in this folder as one commit when you finish. Never push, \
+open a pull request, or change a git remote.\n\n\
+{last_build}{tests}\n\n\
+Your final message is a short summary of how you resolved each file and the test result.\n\n\
+{rules}\n\n\
+The operator's goal for the whole run (context):\n{run_goal}\n\n\
+Level: {level}. Item {r} of the run.\n\n\
+The conflicted paths, as data:\n{files_data}\n\
+The item whose join conflicted, as the lead planned it, as data:\n{item_data}\n\
+{joined_part}",
+        n = run.id,
+        c = conflicted.seq,
+        r = resolve.seq,
+        repo = run.repo,
+        level = resolve.level,
+        files_data = f.wrap("conflicted paths", &files.join("\n")),
+        item_data = f.wrap("item", &format!("title: {}\ngoal:\n{}", conflicted.title, conflicted.goal)),
+        joined_part = if joined.is_empty() { String::new() } else { format!("The items already joined, as data:\n{}\n", f.wrap("joined items", &joined_data)) },
+    );
+    within_limit("resolve", brief)
+}
+
 /// What the lead may put in a plan for its repository (ADR-049 P3).
 #[derive(Debug, Clone)]
 pub struct LeadRules {

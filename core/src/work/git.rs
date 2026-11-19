@@ -34,6 +34,8 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct GitOut {
     pub ok: bool,
+    /// The exit code (`None` when a signal ended git).
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -331,6 +333,7 @@ pub(super) async fn run(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str,
         .context("running git")?;
     Ok(GitOut {
         ok: out.status.success(),
+        code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
         stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
     })
@@ -616,6 +619,29 @@ pub async fn prepare_clone_at(mirror: &Path, wt: &Path, base_sha: &str, base_ref
     }
     git_ok(wt, &["fetch", "--quiet", "--no-tags", &mirror.to_string_lossy(), &format!("+{base_ref}:refs/nucleus/base")]).await?;
     git_ok(wt, &["checkout", "--quiet", "--detach", base_sha]).await?;
+    Ok(())
+}
+
+/// Point the Nucleus ref `name` at `sha` in the mirror.
+pub async fn set_ref(mirror: &Path, name: &str, sha: &str) -> Result<()> {
+    if !name.starts_with("refs/nucleus/") || name.contains("..") {
+        bail!("{name:?} is not a Nucleus ref");
+    }
+    mirror_ok(mirror, &["update-ref", name, sha]).await?;
+    Ok(())
+}
+
+/// Write the tree of the mirror commit `conflict_ref` (a join's conflicted
+/// tree, ADR-049 §3.3) into the working files and index of a clone that
+/// [`prepare_clone_at`] just made, before any agent starts in it: the
+/// commit is fetched from the mirror and `read-tree -u --reset` writes its
+/// tree. HEAD stays at the clone's base.
+pub async fn write_tree_into_clone(mirror: &Path, wt: &Path, conflict_ref: &str) -> Result<()> {
+    if !conflict_ref.starts_with("refs/nucleus/") || conflict_ref.contains("..") {
+        bail!("{conflict_ref:?} is not a Nucleus ref");
+    }
+    git_ok(wt, &["fetch", "--quiet", "--no-tags", &mirror.to_string_lossy(), &format!("+{conflict_ref}:refs/nucleus/conflict")]).await?;
+    git_ok(wt, &["read-tree", "-u", "--reset", "refs/nucleus/conflict^{tree}"]).await?;
     Ok(())
 }
 

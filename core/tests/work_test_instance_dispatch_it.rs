@@ -1,6 +1,7 @@
-//! ADR-049 P5: a test instance with a scratch work repository dispatches the
-//! items of an approved plan: the two independent builders run at the same
-//! time, are collected and pass the build check, the dependent item waits for the joins of P7, no
+//! ADR-049 P5 and P7: a test instance with a scratch work repository
+//! dispatches the items of an approved plan: the two independent builders
+//! run at the same time, are collected, pass the build check and are joined;
+//! the dependent item is built on the integration commit and joined; no
 //! gh starts, and git talks only to the scratch remote and the clones
 //! folder. A separate test binary: the test-instance spawn guard is for the
 //! whole process.
@@ -128,12 +129,37 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
     tick().await;
     let items = store::items(&ctx.db, run.id).await.unwrap();
     let st: Vec<(&str, &str)> = items.iter().map(|i| (i.key.as_str(), i.state.as_str())).collect();
-    // The third waits for the joins of P7; its reaching collected is P7's acceptance.
-    assert_eq!(st, [("a", "built"), ("b", "built"), ("c", "waiting")], "both independent items pass the build check (the test command)");
+    // Both pass the build check (the test command) and are joined (P7); the
+    // third, which depends on both, starts on the integration commit.
+    assert_eq!(st, [("a", "joined"), ("b", "joined"), ("c", "building")], "both independent items are built and joined");
     let mirror = nucleus_core::work::git::mirror_path(&clones, "acme/widget");
+    let git_in_mirror = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("--git-dir=.").args(args).current_dir(&mirror).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
     for it in &items[..2] {
-        let out = std::process::Command::new("git").args(["--git-dir=.", "rev-parse", it.commit_ref.as_deref().unwrap()]).current_dir(&mirror).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), it.head_sha.as_deref().unwrap(), "each commit is in the mirror under its ref");
+        assert_eq!(git_in_mirror(&["rev-parse", it.commit_ref.as_deref().unwrap()]), it.head_sha.as_deref().unwrap(), "each commit is in the mirror under its ref");
+    }
+    let integ = store::integration(&ctx.db, run.id).await.unwrap().integration_sha.unwrap();
+    assert_eq!(items[2].base_sha.as_deref(), Some(integ.as_str()), "the dependent item starts on the integration commit");
+    let c_clone = std::path::Path::new(items[2].clone_path.as_deref().unwrap()).to_path_buf();
+    assert!(c_clone.join("a.txt").exists() && c_clone.join("b.txt").exists());
+    std::fs::write(c_clone.join("c.txt"), "c").unwrap();
+    finish(items[2].current_task_id.clone().unwrap(), "done".into()).await;
+    tick().await;
+    let items = store::items(&ctx.db, run.id).await.unwrap();
+    assert!(items.iter().all(|i| i.state == "joined"), "{:?}", items.iter().map(|i| &i.state).collect::<Vec<_>>());
+    let r = store::run(&ctx.db, run.id).await.unwrap();
+    assert_eq!(r.stage, "testing", "every item joined: the run goes to testing");
+    let head = store::integration(&ctx.db, run.id).await.unwrap().integration_sha.unwrap();
+    assert_eq!(git_in_mirror(&["rev-parse", &format!("refs/nucleus/run-{}", run.id)]), head);
+    let base = r.base_sha.unwrap();
+    let parents = git_in_mirror(&["log", "--format=%P", &format!("{base}..{head}")]);
+    assert_eq!(parents.lines().count(), 3, "one join commit per item");
+    assert!(parents.lines().all(|l| l.split(' ').count() == 1), "single parents: {parents}");
+    let files = git_in_mirror(&["ls-tree", "--name-only", &head]);
+    for f in ["a.txt", "b.txt", "c.txt"] {
+        assert!(files.lines().any(|l| l == f), "{f} in {files}");
     }
 
     let log = tools::spawn_log();

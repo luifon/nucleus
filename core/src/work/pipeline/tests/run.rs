@@ -89,21 +89,37 @@ async fn ready_items_start_in_plan_order_within_the_parallel_limit_and_are_colle
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let it = items(&f).await;
-    assert_eq!(states(&it), [("a", "built"), ("b", "building"), ("c", "waiting"), ("d", "building")]);
+    // Built, then joined in the same tick (P7): the run has one join commit.
+    assert_eq!(states(&it), [("a", "joined"), ("b", "building"), ("c", "waiting"), ("d", "building")]);
     let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
     assert_eq!(it[0].commit_ref.as_deref(), Some("refs/nucleus/run-1-items/a"));
     let sha = git_out(&mirror, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1-items/a"]);
     assert_eq!(it[0].head_sha.as_deref(), Some(sha.as_str()));
     assert_eq!(git_out(&mirror, &["--git-dir=.", "rev-parse", &format!("{sha}^")]), base, "one parent: the item's base");
     assert!(git_out(&mirror, &["--git-dir=.", "log", "-1", "--format=%B", &sha]).contains("Nucleus-Run: 1"));
-    // The dependent item waits for joins (P7).
+    // The dependent item waits until both its dependencies are joined, then
+    // starts on the integration commit, which contains them (P7).
     build(&f, "b", TaskStatus::Done).await;
     build(&f, "d", TaskStatus::Done).await;
     tick(&f).await;
+    let it = items(&f).await;
+    assert_eq!(states(&it), [("a", "joined"), ("b", "joined"), ("c", "building"), ("d", "joined")]);
+    assert_eq!(builder_tasks(&f).await.len(), 4);
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap().integration_sha.unwrap();
+    assert_eq!(it[2].base_sha.as_deref(), Some(integ.as_str()));
+    let c_clone = Path::new(it[2].clone_path.as_deref().unwrap());
+    assert!(c_clone.join("a.txt").exists() && c_clone.join("b.txt").exists(), "the dependent item's clone has both dependencies");
+    build(&f, "c", TaskStatus::Done).await;
     tick(&f).await;
-    assert_eq!(states(&items(&f).await), [("a", "built"), ("b", "built"), ("c", "waiting"), ("d", "built")]);
-    assert_eq!(builder_tasks(&f).await.len(), 3);
-    assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
+    assert!(items(&f).await.iter().all(|i| i.state == "joined"));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing), "every item joined: the run goes to testing");
+    // A linear history of one join commit per item, in join order.
+    let log = git_out(&mirror, &["--git-dir=.", "log", "--format=%P %s", "refs/nucleus/run-1"]);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 5, "{log}");
+    assert!(lines[..4].iter().all(|l| l.split(' ').take_while(|w| w.len() == 40).count() == 1), "single parents: {log}");
+    let subjects: Vec<&str> = lines[..4].iter().map(|l| l.split_once(' ').unwrap().1).collect();
+    assert_eq!(subjects, ["Join item 3 of run 1", "Join item 4 of run 1", "Join item 2 of run 1", "Join item 1 of run 1"]);
 }
 
 #[tokio::test]
@@ -240,9 +256,9 @@ async fn an_item_that_builds_goes_to_built() {
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let a = &items(&f).await[0];
-    assert_eq!((a.state.as_str(), a.build_status.as_deref(), a.attempts), ("built", Some("passed"), 0), "the build command, not the test command");
+    assert_eq!((a.state.as_str(), a.build_status.as_deref(), a.attempts), ("joined", Some("passed"), 0), "the build command, not the test command");
     let log = store::item_transitions(&f.ctx.db, a.id).await.unwrap();
-    assert_eq!(log.iter().map(|t| t.to_state.as_str()).collect::<Vec<_>>(), ["waiting", "ready", "building", "collected", "built"]);
+    assert_eq!(log.iter().map(|t| t.to_state.as_str()).collect::<Vec<_>>(), ["waiting", "ready", "building", "collected", "built", "joined"]);
 }
 
 #[tokio::test]
@@ -306,7 +322,7 @@ async fn with_no_build_and_no_test_command_one_item_builds_and_a_larger_plan_is_
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let a = &items(&f).await[0];
-    assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("built", Some("not_run")));
+    assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("joined", Some("not_run")));
     // Ruling Q4: a plan with more than one item is refused for this repository.
     let g = with_build(None, None).await;
     start_run(&g.ctx, "acme/widget", GOAL).await.unwrap();
@@ -338,7 +354,7 @@ async fn two_ticks_at_once_run_one_build_check() {
     assert_eq!(runs.lines().count(), 1, "the check ran once");
     assert_eq!(crate::work::git::IMPORTS.with(|c| c.get()), imports_before + 1, "one import (review P6-03)");
     let a = items(&f).await.remove(0);
-    assert_eq!(a.state, "built");
+    assert_eq!(a.state, "joined");
     let mirror = git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget");
     assert_eq!(git_out(&mirror, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1-items/a"]), a.head_sha.unwrap(), "one import: the ref is the recorded commit");
 }
@@ -362,7 +378,7 @@ async fn a_crash_after_the_cancel_transition_is_reconciled_by_the_next_tick() {
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let before = items(&f).await;
-    assert_eq!(states(&before), [("a", "built"), ("b", "building")]);
+    assert_eq!(states(&before), [("a", "joined"), ("b", "building")]);
     assert!(ref_exists(&f, "refs/nucleus/run-1-items/a") && ref_exists(&f, "refs/nucleus/run-1-bases/b"));
     let clones: Vec<PathBuf> = before.iter().filter_map(|i| i.clone_path.clone().map(PathBuf::from)).collect();
     assert_eq!(clones.len(), 2);
@@ -464,7 +480,7 @@ async fn a_blank_build_command_runs_the_test_command_as_the_check() {
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let a = &items(&f).await[0];
-    assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("built", Some("passed")));
+    assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("joined", Some("passed")));
     let clone = Path::new(a.clone_path.as_deref().unwrap());
     assert_eq!(std::fs::read_to_string(clone.join("check-ran.txt")).unwrap().trim(), "fallback-ran");
 }
@@ -489,4 +505,382 @@ async fn a_credential_in_build_output_is_redacted_before_storage_and_the_next_br
     let brief = &builder_tasks(&f).await[1].brief;
     assert!(brief.contains("VISIBLE-MARK"));
     assert!(!brief.contains(env_value) && !brief.contains(&shaped), "{brief}");
+}
+
+// ── P7: the join ───────────────────────────────────────────────────────
+
+/// Play the builder of `key` with these file changes (`None` deletes),
+/// then end its task.
+async fn build_files(f: &Fixture, key: &str, files: &[(&str, Option<&[u8]>)]) {
+    let it = items(f).await.into_iter().find(|i| i.key == key).unwrap();
+    let clone = PathBuf::from(it.clone_path.as_deref().unwrap());
+    for (path, content) in files {
+        let p = clone.join(path);
+        match content {
+            Some(c) => {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, c).unwrap();
+            }
+            None => std::fs::remove_file(&p).unwrap(),
+        }
+    }
+    tasks::finish_for_tests(&f.ctx.tasks_db, it.current_task_id.as_deref().unwrap(), TaskStatus::Done, Some("done"), None).await.unwrap();
+}
+
+fn mirror(f: &Fixture) -> PathBuf {
+    git::mirror_path(&f.ctx.cfg.clones_dir_path(), "acme/widget")
+}
+
+fn show(f: &Fixture, spec: &str) -> String {
+    git_out(&mirror(f), &["--git-dir=.", "show", spec])
+}
+
+async fn integ(f: &Fixture) -> String {
+    store::integration(&f.ctx.db, 1).await.unwrap().integration_sha.unwrap()
+}
+
+/// Acceptance: two items that change different files are joined into a
+/// linear branch of two commits whose tree has both changes.
+#[tokio::test]
+async fn two_items_on_different_files_join_into_a_linear_branch_of_two_commits() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    let base = run1(&f).await.base_sha.unwrap();
+    build_files(&f, "a", &[("a.txt", Some(b"from a\n"))]).await;
+    build_files(&f, "b", &[("b.txt", Some(b"from b\n"))]).await;
+    tick(&f).await;
+    assert_eq!(states(&items(&f).await), [("a", "joined"), ("b", "joined")]);
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+    let head = integ(&f).await;
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", "refs/nucleus/run-1"]), head);
+    let log = git_out(&mirror(&f), &["--git-dir=.", "log", "--format=%H %P", &format!("{base}..{head}")]);
+    let commits: Vec<Vec<&str>> = log.lines().map(|l| l.split(' ').collect()).collect();
+    assert_eq!(commits.len(), 2, "{log}");
+    assert!(commits.iter().all(|c| c.len() == 2), "single parent each: {log}");
+    assert_eq!(commits[1][1], base);
+    assert_eq!(show(&f, &format!("{head}:a.txt")), "from a");
+    assert_eq!(show(&f, &format!("{head}:b.txt")), "from b");
+    let its = items(&f).await;
+    assert_eq!(its[1].join_sha.as_deref(), Some(head.as_str()));
+    let msg = git_out(&mirror(&f), &["--git-dir=.", "log", "-1", "--format=%an <%ae>%n%B", &head]);
+    assert!(msg.contains("Join item 2 of run 1") && msg.contains("Nucleus-Run: 1"), "{msg}");
+}
+
+/// Acceptance: two items that change the same lines produce a resolve item
+/// (level lead, its clone holding the conflicted tree before it starts);
+/// the lead's resolution builds and is joined, and both items are joined.
+#[tokio::test]
+async fn a_same_line_conflict_makes_a_resolve_item_whose_resolution_builds_and_is_joined() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("shared.txt", Some(b"alpha\n"))]).await;
+    build_files(&f, "b", &[("shared.txt", Some(b"beta\n"))]).await;
+    tick(&f).await;
+    let its = items(&f).await;
+    assert_eq!(states(&its), [("a", "joined"), ("b", "conflict"), ("resolve_2", "building")]);
+    let after_a = integ(&f).await;
+    let rec: serde_json::Value = serde_json::from_str(its[1].conflict_json.as_deref().unwrap()).unwrap();
+    assert_eq!(rec["files"], serde_json::json!(["shared.txt"]));
+    assert_eq!(rec["integration_sha"], serde_json::json!(after_a));
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", "refs/nucleus/run-1"]), after_a, "no partial integration commit");
+    let r = &its[2];
+    assert_eq!((r.kind.as_str(), r.level.as_str(), r.base_sha.as_deref()), ("resolve", "lead", Some(after_a.as_str())));
+    let clone = Path::new(r.clone_path.as_deref().unwrap());
+    let text = std::fs::read_to_string(clone.join("shared.txt")).unwrap();
+    assert!(text.contains("<<<<<<<") && text.contains("alpha") && text.contains("beta"), "{text}");
+    assert_eq!(git_out(clone, &["rev-parse", "HEAD"]), after_a, "HEAD stays at the integration commit");
+    let task = builder_tasks(&f).await.into_iter().last().unwrap();
+    let links = tasks::links(&f.ctx.tasks_db, &task.id).await.unwrap();
+    assert!(links.iter().any(|l| l.rel == "level" && l.target == "lead"), "{links:?}");
+    assert!(task.brief.contains("resolve the join conflict of item 2"), "{}", task.brief);
+    assert!(super::only_inside_fences(&task.brief, "shared.txt"), "{}", task.brief);
+    assert!(super::only_inside_fences(&task.brief, "LEAD-GOAL-b"), "{}", task.brief);
+    // The lead resolves; the resolution is imported on the integration
+    // commit, passes the build check and is joined.
+    build_files(&f, "resolve_2", &[("shared.txt", Some(b"alpha and beta\n"))]).await;
+    tick(&f).await;
+    let its = items(&f).await;
+    assert_eq!(states(&its), [("a", "joined"), ("b", "joined"), ("resolve_2", "joined")]);
+    let head = integ(&f).await;
+    assert_eq!(its[1].join_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(its[2].join_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", &format!("{}^", its[2].head_sha.as_deref().unwrap())]), after_a, "the resolution's parent is the integration commit");
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", &format!("{head}^")]), after_a);
+    assert_eq!(show(&f, &format!("{head}:shared.txt")), "alpha and beta");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+    let log = store::item_transitions(&f.ctx.db, its[1].id).await.unwrap();
+    assert_eq!(log.last().map(|t| (t.to_state.as_str(), t.who.as_str())), Some(("joined", "lead")));
+}
+
+/// A resolution that still holds conflict markers is not joined.
+#[tokio::test]
+async fn a_resolution_with_conflict_markers_is_not_joined() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("README.md", Some(b"alpha\n"))]).await;
+    build_files(&f, "b", &[("README.md", Some(b"beta\n"))]).await;
+    tick(&f).await;
+    build_files(&f, "resolve_2", &[("other.txt", Some(b"x\n"))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("conflict markers in README.md"), "{:?}", r.error);
+}
+
+/// Acceptance (compare-and-swap): a concurrent second join of the same run
+/// cannot move the ref; the item is joined once.
+#[tokio::test]
+async fn a_concurrent_second_join_cannot_move_the_ref() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    let snap = run1(&f).await;
+    let other = super::run_states::other_ctx(&f, Arc::new(super::NoLaunch));
+    let (x, y) = tokio::join!(super::super::run::step_building(&f.ctx, &snap), super::super::run::step_building(&other, &snap));
+    x.unwrap();
+    y.unwrap();
+    let head = integ(&f).await;
+    let base = run1(&f).await.base_sha.unwrap();
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", "refs/nucleus/run-1"]), head);
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-list", "--count", &format!("{base}..{head}")]), "1", "one join commit");
+    assert_eq!(states(&items(&f).await), [("a", "joined")]);
+    // The swap itself: a stale expected value does not move the ref.
+    let stray = git_out(&mirror(&f), &["--git-dir=.", "commit-tree", &format!("{head}^{{tree}}"), "-p", &base, "-m", "stray"]);
+    assert!(!crate::work::join::move_ref(&mirror(&f), "refs/nucleus/run-1", &stray, &base).await.unwrap());
+    assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", "refs/nucleus/run-1"]), head);
+}
+
+/// Two items on a file the run already has (from a joined first item):
+/// `base_items` adds `doc.txt` with ten lines, then `a` and `b` change it.
+async fn on_shared_file(f: &Fixture, a: &[(&str, Option<&[u8]>)], b: &[(&str, Option<&[u8]>)]) {
+    approved(f, &plan(&[("s", "hard", &[]), ("a", "hard", &["s"]), ("b", "simple", &["s"])])).await;
+    tick(f).await;
+    let doc: String = (1..=10).map(|i| format!("line {i} of the shared document\n")).collect();
+    build_files(f, "s", &[("doc.txt", Some(doc.as_bytes())), ("pic.bin", Some(b"\x00\x01\x02base\x00"))]).await;
+    tick(f).await;
+    assert_eq!(states(&items(f).await)[..3], [("s", "joined"), ("a", "building"), ("b", "building")]);
+    build_files(f, "a", a).await;
+    build_files(f, "b", b).await;
+    tick(f).await;
+}
+
+fn edited_doc(line: usize, text: &str) -> Vec<u8> {
+    (1..=10).map(|i| if i == line { format!("{text}\n") } else { format!("line {i} of the shared document\n") }).collect::<String>().into_bytes()
+}
+
+#[tokio::test]
+async fn a_rename_against_an_edit_joins_cleanly_with_the_edit_in_the_renamed_file() {
+    let f = fixture().await;
+    let doc: String = (1..=10).map(|i| format!("line {i} of the shared document\n")).collect();
+    on_shared_file(&f, &[("doc.txt", None), ("renamed.txt", Some(doc.as_bytes()))], &[("doc.txt", Some(&edited_doc(5, "line five, edited")))]).await;
+    assert_eq!(states(&items(&f).await), [("s", "joined"), ("a", "joined"), ("b", "joined")]);
+    let head = integ(&f).await;
+    assert!(show(&f, &format!("{head}:renamed.txt")).contains("line five, edited"));
+    assert!(git_out(&mirror(&f), &["--git-dir=.", "ls-tree", "--name-only", &head]).lines().all(|l| l != "doc.txt"));
+}
+
+#[tokio::test]
+async fn a_delete_against_an_edit_is_a_conflict() {
+    let f = fixture().await;
+    on_shared_file(&f, &[("doc.txt", None)], &[("doc.txt", Some(&edited_doc(5, "line five, edited")))]).await;
+    let its = items(&f).await;
+    assert_eq!(states(&its), [("s", "joined"), ("a", "joined"), ("b", "conflict"), ("resolve_3", "building")]);
+    assert!(its[2].conflict_json.as_deref().unwrap().contains("doc.txt"));
+}
+
+#[tokio::test]
+async fn a_binary_file_changed_by_two_items_is_a_conflict() {
+    let f = fixture().await;
+    on_shared_file(&f, &[("pic.bin", Some(b"\x00\x01\x02from-a\x00"))], &[("pic.bin", Some(b"\x00\x01\x02from-b\x00"))]).await;
+    let its = items(&f).await;
+    assert_eq!(states(&its), [("s", "joined"), ("a", "joined"), ("b", "conflict"), ("resolve_3", "building")]);
+    assert!(its[2].conflict_json.as_deref().unwrap().contains("pic.bin"));
+}
+
+/// Make item `key` built with a commit made here (as an import never
+/// would), under its item ref.
+async fn force_built(f: &Fixture, key: &str, commit: &str) {
+    let it = items(f).await.into_iter().find(|i| i.key == key).unwrap();
+    sh(&mirror(f), &format!("git --git-dir=. update-ref refs/nucleus/run-1-items/{key} {commit}"));
+    sqlx::query("UPDATE items SET state = 'built', head_sha = ?2, commit_ref = ?3, current_task_id = NULL WHERE id = ?1")
+        .bind(it.id)
+        .bind(commit)
+        .bind(format!("refs/nucleus/run-1-items/{key}"))
+        .execute(&f.ctx.db)
+        .await
+        .unwrap();
+}
+
+/// A run of items `a` (built normally and joined) and `b` (building).
+async fn one_joined_one_building(f: &Fixture) -> (String, store::Item) {
+    approved(f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(f).await;
+    build_files(f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(f).await;
+    let b = items(f).await.remove(1);
+    assert_eq!(b.state, "building");
+    (integ(f).await, b)
+}
+
+#[tokio::test]
+async fn a_submodule_entry_in_the_joined_tree_blocks_the_run() {
+    let f = fixture().await;
+    let (_, b) = one_joined_one_building(&f).await;
+    let base = b.base_sha.clone().unwrap();
+    let m = mirror(&f);
+    let listing = git_out(&m, &["--git-dir=.", "ls-tree", &base]);
+    let tree = {
+        let entries = format!("{listing}\n160000 commit {base}\tvendorlib\n");
+        let o = std::process::Command::new("git").args(["--git-dir=.", "mktree"]).current_dir(&m).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        let mut o = o;
+        o.stdin.take().unwrap().write_all(entries.as_bytes()).unwrap();
+        String::from_utf8(o.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+    };
+    let commit = git_out(&m, &["--git-dir=.", "commit-tree", &tree, "-p", &base, "-m", "x"]);
+    force_built(&f, "b", &commit).await;
+    let before = integ(&f).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("submodule"), "{:?}", r.error);
+    assert_eq!(integ(&f).await, before);
+    assert_eq!(git_out(&m, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1"]), before);
+}
+
+#[tokio::test]
+async fn an_item_commit_that_does_not_descend_from_its_base_blocks_the_run() {
+    let f = fixture().await;
+    let (after_a, b) = one_joined_one_building(&f).await;
+    let base = b.base_sha.clone().unwrap();
+    let m = mirror(&f);
+    // Its parent is the integration commit, not its recorded base.
+    let commit = git_out(&m, &["--git-dir=.", "commit-tree", &format!("{base}^{{tree}}"), "-p", &after_a, "-m", "x"]);
+    force_built(&f, "b", &commit).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("recorded base as its only parent"), "{:?}", r.error);
+    assert_eq!(integ(&f).await, after_a);
+}
+
+#[tokio::test]
+async fn an_item_ref_that_points_elsewhere_blocks_the_run() {
+    let f = fixture().await;
+    let (after_a, b) = one_joined_one_building(&f).await;
+    let base = b.base_sha.clone().unwrap();
+    let m = mirror(&f);
+    let commit = git_out(&m, &["--git-dir=.", "commit-tree", &format!("{base}^{{tree}}"), "-p", &base, "-m", "x"]);
+    force_built(&f, "b", &commit).await;
+    sh(&m, &format!("git --git-dir=. update-ref refs/nucleus/run-1-items/b {after_a}"));
+    tick(&f).await;
+    assert!(run1(&f).await.error.as_deref().unwrap().contains("not the one under refs/nucleus/run-1-items/b"));
+}
+
+#[tokio::test]
+async fn git_older_than_2_40_is_refused_with_a_named_error() {
+    assert!(crate::work::join::check_version_text("git version 2.40.0").is_ok());
+    assert!(crate::work::join::check_version_text("git version 2.55.0 (Apple Git-150)").is_ok());
+    for old in ["git version 2.39.5", "git version 1.9.0", "unexpected"] {
+        let e = crate::work::join::check_version_text(old).unwrap_err();
+        assert!(e.downcast_ref::<crate::work::join::GitTooOld>().is_some(), "{old}");
+    }
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    crate::work::join::VERSION_TEXT.with(|t| *t.borrow_mut() = Some("git version 2.39.2".into()));
+    tick(&f).await;
+    crate::work::join::VERSION_TEXT.with(|t| *t.borrow_mut() = None);
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("git-too-old"), "{:?}", r.error);
+    assert_eq!(states(&items(&f).await), [("a", "built")]);
+}
+
+/// Crash points of one join. (1) After `commit-tree`, before the ref moves:
+/// the next tick joins again; the stray commit is never recorded. (2) After
+/// the ref moved, before work.db: the next tick records that commit and
+/// makes no second one. (3) A ref moved by something else blocks the run.
+#[tokio::test]
+async fn each_crash_point_of_a_join_is_continued_by_the_next_tick() {
+    use crate::work::join;
+    let f = fixture().await;
+    let (after_a, b) = one_joined_one_building(&f).await;
+    build_files(&f, "b", &[("b.txt", Some(b"b\n"))]).await;
+    // Collect and check b, without the join: run the build check step only
+    // by making the join wait for the moment (the version text refuses).
+    join::VERSION_TEXT.with(|t| *t.borrow_mut() = Some("git version 2.39.0".into()));
+    tick(&f).await;
+    join::VERSION_TEXT.with(|t| *t.borrow_mut() = None);
+    let b = items(&f).await.into_iter().find(|i| i.id == b.id).unwrap();
+    assert_eq!(b.state, "built");
+    super::super::run_states::retry(&f.ctx, &run1(&f).await, "cli").await.unwrap();
+    let m = mirror(&f);
+    let head = b.head_sha.clone().unwrap();
+    let base = b.base_sha.clone().unwrap();
+    let id = join::Identity { name: "T".into(), email: "t@example.invalid".into() };
+    let join::Merge::Clean(tree) = join::merge(&m, &base, &after_a, &head).await.unwrap() else { panic!("clean") };
+    // (1) a commit, no ref move.
+    let stray = join::commit(&m, &tree, &after_a, "stray", &id).await.unwrap();
+    // (2) a join commit and the ref moved, work.db not written.
+    let c = join::commit(&m, &tree, &after_a, &join::join_message(1, b.seq), &id).await.unwrap();
+    assert!(join::move_ref(&m, "refs/nucleus/run-1", &c, &after_a).await.unwrap());
+    tick(&f).await;
+    let b2 = items(&f).await.into_iter().find(|i| i.id == b.id).unwrap();
+    assert_eq!((b2.state.as_str(), b2.join_sha.as_deref()), ("joined", Some(c.as_str())));
+    assert_eq!(integ(&f).await, c);
+    assert_ne!(stray, c);
+    assert_eq!(git_out(&m, &["--git-dir=.", "rev-list", "--count", &format!("{after_a}..refs/nucleus/run-1")]), "1", "no second join commit");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+}
+
+#[tokio::test]
+async fn an_integration_ref_moved_by_something_else_blocks_the_run() {
+    let f = fixture().await;
+    let (after_a, b) = one_joined_one_building(&f).await;
+    build_files(&f, "b", &[("b.txt", Some(b"b\n"))]).await;
+    let m = mirror(&f);
+    let other = git_out(&m, &["--git-dir=.", "commit-tree", &format!("{after_a}^{{tree}}"), "-p", &after_a, "-m", "not a join"]);
+    sh(&m, &format!("git --git-dir=. update-ref refs/nucleus/run-1 {other}"));
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("does not point to the recorded integration commit"), "{:?}", r.error);
+    assert_eq!(items(&f).await.into_iter().find(|i| i.id == b.id).unwrap().state, "built");
+}
+
+/// A conflict whose record was lost (a crash after the conflict commit and
+/// its ref, before work.db): the next tick computes it again and records
+/// it, with the ref pointing to the recorded commit.
+#[tokio::test]
+async fn a_crash_before_a_conflict_is_recorded_is_continued_by_the_next_tick() {
+    use crate::work::join;
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("README.md", Some(b"alpha\n"))]).await;
+    tick(&f).await;
+    let after_a = integ(&f).await;
+    build_files(&f, "b", &[("README.md", Some(b"beta\n"))]).await;
+    join::VERSION_TEXT.with(|t| *t.borrow_mut() = Some("git version 2.39.0".into()));
+    tick(&f).await;
+    join::VERSION_TEXT.with(|t| *t.borrow_mut() = None);
+    super::super::run_states::retry(&f.ctx, &run1(&f).await, "cli").await.unwrap();
+    let b = items(&f).await.remove(1);
+    let m = mirror(&f);
+    let join::Merge::Conflict { tree, .. } = join::merge(&m, b.base_sha.as_deref().unwrap(), &after_a, b.head_sha.as_deref().unwrap()).await.unwrap() else { panic!("conflict") };
+    let id = join::Identity { name: "T".into(), email: "t@example.invalid".into() };
+    let early = join::commit(&m, &tree, &after_a, &join::conflict_message(1, 2), &id).await.unwrap();
+    git::set_ref(&m, "refs/nucleus/run-1-conflicts/b", &early).await.unwrap();
+    tick(&f).await;
+    let b = items(&f).await.remove(1);
+    assert_eq!(b.state, "conflict");
+    let rec: serde_json::Value = serde_json::from_str(b.conflict_json.as_deref().unwrap()).unwrap();
+    assert_eq!(git_out(&m, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1-conflicts/b"]), rec["commit"].as_str().unwrap());
+    assert_eq!(integ(&f).await, after_a);
 }

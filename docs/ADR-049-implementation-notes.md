@@ -2042,3 +2042,156 @@ file is part of the commit P9 tests.
   applies to the issue pipeline's test run.
 - A settings file with a refused `env_pass` name is refused at load.
 - A blank `build_command` now means the test command is the build check.
+
+## Package P7: the join
+
+The join of a run's built items (plan §3, rulings Q12 and Q13). The git
+steps are in `core/src/work/join.rs`; the driver step is `join_items` in
+`core/src/work/pipeline/run.rs`; the resolve brief is
+`briefs::resolve_brief`; the clone step that writes a conflicted tree is
+`git::write_tree_into_clone`.
+
+### Where git runs
+
+Every git command of the join runs in Nucleus's mirror through
+`git::mirror_git`, so through the pinned git, `Pin::start` and the P5
+fix-round settings (inherited `GIT_*` removed, `GIT_NO_LAZY_FETCH=1`,
+`--no-lazy-fetch`, and for a local command every transport denied on the
+command line). No join command talks to a remote. The only git commands in
+a clone are those of the resolve item's preparation, before its lead
+starts: `prepare_clone_at` (as for every item), then `fetch` from the mirror
+of the conflict commit and `read-tree -u --reset` of its tree (plan §3.3,
+§3.4). HEAD stays at the integration commit.
+
+### The commands of one join
+
+1. `git version`: at least 2.40, else the run is blocked with
+   `git-too-old: …` (`join::GitTooOld`).
+2. `git config --get-regexp '^(filter|diff|merge)\.[^.]+\.'`: the mirror
+   defines no driver (the import's check, applied again).
+3. `rev-parse -q --verify <item ref>^{commit}`, `rev-parse <head>^@`,
+   `merge-base --is-ancestor <base> <integration>`: the item's commit is the
+   one under this run's item ref (`refs/nucleus/run-<r>-items/<key>`, a name
+   code derives from the item row), its only parent is the item's recorded
+   base, and that base is in the run's integration history. A builder or a
+   lead chooses none of these values.
+4. `merge-tree --write-tree --name-only -z --no-messages
+   --merge-base=<base> <integration> <head>`.
+5. Clean: `ls-tree -r -z` of the tree and of the run's base, and
+   `rev-parse <x>:.gitmodules` of both: the submodule entries and
+   `.gitmodules` must be equal.
+6. `commit-tree <tree> -p <integration>` with the configured identity and
+   the code-owned message `Join item <seq> of run <r>` and the trailer
+   `Nucleus-Run: <r>`.
+7. `update-ref refs/nucleus/run-<r> <commit> <integration>`
+   (compare-and-swap), then one work.db transaction (`store::record_join`):
+   the run's `integration_sha` moves only while it is the old value, the
+   item moves `built → joined` with `join_sha`, and for a resolve item the
+   conflicted item moves `conflict → joined` with the same commit.
+
+The first join of a run records the integration ref at the run's base
+(`update-ref <ref> <base> ""`, create only) and `integration_sha = base`.
+The joined branch is linear: one single-parent commit per joined item, a
+resolve item's commit covering the conflicted item (ruling Q13). Items are
+joined in plan order among the built items; when every item is joined the
+run moves to testing (`all_items_joined`).
+
+### What git's documentation says (git 2.55.0, `git-merge-tree(1)`)
+
+- `--write-tree` "Performs a merge, but does not make any new commits and
+  does not read from or write to either the working tree or index."
+- Output: "For a successful merge, the output from git-merge-tree is simply
+  one line: <OID of toplevel tree>". For a conflict: "<OID of toplevel
+  tree> <Conflicted file info> <Informational messages>". The tree "represents
+  what would be checked out in the working tree at the end of git merge. If
+  there were conflicts, then files within this tree may have embedded
+  conflict markers."
+- `--name-only`: "just provide a list of filenames with conflicts"; `-z`:
+  "end each filename with a NUL character"; `--no-messages` omits the
+  informational messages.
+- Exit status: "For a successful, non-conflicted merge, the exit status is
+  0. When the merge has conflicts, the exit status is 1. If the merge is not
+  able to complete (or start) due to some kind of error, the exit status is
+  something other than 0 or 1 (and the output is unspecified)." Nucleus
+  accepts exit 0 or 1 only with a commit id as the first field and treats
+  every other result as an error.
+- `git-update-ref(1)`: with three arguments it stores the new value "after
+  verifying that the current value of the <ref> matches <old-oid>"; an empty
+  old value makes "sure that the ref you are creating does not exist".
+
+### A conflict
+
+A conflict never makes an integration commit. Nucleus writes the tree with
+conflict markers into a mirror commit (`Conflict of item <seq> of run <r>`,
+parent the integration commit) under
+`refs/nucleus/run-<r>-conflicts/<key>`, and in one transaction
+(`store::record_conflict`) moves the item `built → conflict` with
+`conflict_json` (paths, integration commit, tree, commit, ref) and inserts a
+`resolve` item: after the last item, `ready`, level `lead` (ruling Q12),
+depending on nothing, key `resolve_<seq>` (an underscore, which plan keys
+cannot have), code-owned title and goal. The resolve item's clone is made
+at the integration commit and gets the conflicted tree before its lead
+starts. Its brief (`resolve_brief`) gives the conflicted paths, the
+conflicted item's title and goal and the joined items' titles and goals
+inside the data fence. The lead's work is collected by the existing import
+with the integration commit as its parent, passes the build check, and is
+joined; a resolution whose conflicted paths still have a conflict marker
+line blocks the run. While an item is in conflict only resolve items are
+joined, so the integration commit stays the one the conflict was computed
+on.
+
+### Two ticks and crash points
+
+The production tick holds the run's lock. Without it, the compare-and-swap
+of the ref and the compare-and-set of `integration_sha` and the item state
+let one join win; when the work.db write loses after the ref moved, the ref
+is moved back (only while it still points to that commit). Crash points:
+
+- After `merge-tree` or `commit-tree`, before the ref moves: only objects in
+  the mirror; the next tick joins again with a new commit; the earlier one
+  is never referenced.
+- After the ref moved, before work.db: the next tick (`settle_ref`) finds
+  the ref one commit ahead of `integration_sha`; when that commit's only
+  parent is the recorded commit, its message is the join message of a built
+  item of this run, and the join computed again gives its tree, it is
+  recorded as that item's join; nothing else is created.
+- A ref that points anywhere else blocks the run ("does not point to the
+  recorded integration commit").
+- After the conflict commit and its ref, before work.db: the next tick
+  computes the conflict again, moves the conflict ref to the new commit and
+  records it.
+- After work.db: done.
+
+### Tests
+
+`pipeline/tests/run.rs` (14 new for P7): the three acceptance cases (two
+items on different files make a linear branch of two commits whose tree has
+both; a same-line conflict makes a resolve item whose resolution builds and
+is joined, with the conflicted tree in its clone before it starts; a
+concurrent second join cannot move the ref), a rename against an edit
+(clean, the edit in the renamed file), a delete against an edit (conflict),
+a binary file changed by two items (conflict), a submodule entry in the
+joined tree, an item commit whose parent is not its base, an item ref that
+points elsewhere, git older than 2.40, the crash points, a ref moved by
+something else, a conflict whose record was lost, and a resolution with
+conflict markers. The plan-order test now builds and joins the dependent
+item on the integration commit. `work_test_instance_dispatch_it`: the third
+item, which depends on the other two, is built on the integration commit
+and joined, the run goes to testing, no gh start.
+
+### Decided beyond the plan and the rulings
+
+- The integration ref is recorded at the first join step of the run (under
+  the run's lock), not in the approval transaction, at the run's base from
+  planning (P5's base choice); the approval stays a database transaction
+  with no git.
+- While an item is in conflict, only resolve items are joined.
+- A resolution that still has conflict marker lines in its conflicted paths
+  blocks the run.
+- Every joined item gets a join commit, a resolve item too (its tree is the
+  resolution's tree); the conflicted item has no commit of its own.
+- The item event `cannot_resolve` (the lead declares it cannot resolve) is
+  not reached: there is no code-owned way yet for a lead to declare it. A
+  resolve item that uses up its attempts fails and blocks the run.
+- The reconcile of a finished run (P5 fix round) also removes the conflict
+  refs; the integration ref is kept for publishing.

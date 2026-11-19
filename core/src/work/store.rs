@@ -17,7 +17,7 @@ mod items;
 mod runs;
 pub use runs::*;
 pub use items::{
-    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, item_cleaned, items_to_reconcile, mark_item_cleaned, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
+    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, item_cleaned, record_conflict, record_join, set_integration, items_to_reconcile, mark_item_cleaned, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
     RunReview,
 };

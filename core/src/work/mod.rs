@@ -40,6 +40,7 @@ pub mod event;
 pub mod git;
 pub mod github;
 pub mod hidden;
+pub mod join;
 pub mod levels;
 pub mod pipeline;
 pub mod planning;

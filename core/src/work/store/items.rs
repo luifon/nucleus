@@ -577,6 +577,123 @@ pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, 
 
 /// Runs in a terminal stage whose clone is to be removed or whose notices
 /// are still to be settled (the cleanup pass of the tick).
+/// Record the run's integration ref and its first commit (the run's base),
+/// once (ADR-049 §3.2). False when the run already has one.
+pub async fn set_integration(pool: &SqlitePool, run_id: i64, integration_ref: &str, sha: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE runs SET integration_ref = ?2, integration_sha = ?3 WHERE id = ?1 AND integration_sha IS NULL")
+        .bind(run_id)
+        .bind(integration_ref)
+        .bind(sha)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// Record the join of item `item_id` (ADR-049 §3.2), in one transaction:
+/// the run's integration commit moves from `old` to `new` (only while it is
+/// `old`), the item moves `built → joined` with `join_sha = new`, and, for a
+/// resolve item, the conflicted item it resolves moves `conflict → joined`
+/// with the same commit. False, with nothing changed, when any of them had
+/// moved meanwhile.
+pub async fn record_join(pool: &SqlitePool, run_id: i64, item_id: i64, old: &str, new: &str, resolves: Option<i64>) -> Result<bool> {
+    let joined = item_transition(ItemState::Built, ItemEvent::JoinedClean, Who::Code)?;
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let run_moved = sqlx::query("UPDATE runs SET integration_sha = ?3, updated_at = ?4 WHERE id = ?1 AND integration_sha = ?2")
+        .bind(run_id)
+        .bind(old)
+        .bind(new)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 1;
+    let item_moved = run_moved
+        && sqlx::query("UPDATE items SET state = ?2, join_sha = ?3, updated_at = ?4 WHERE id = ?1 AND run_id = ?5 AND state = 'built'")
+            .bind(item_id)
+            .bind(joined.as_str())
+            .bind(new)
+            .bind(&now)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+    if !item_moved {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    log_item(&mut tx, item_id, Some(ItemState::Built), joined, Who::Code, &format!("joined as {}", &new[..12.min(new.len())]), &now).await?;
+    if let Some(c) = resolves {
+        let to = item_transition(ItemState::Conflict, ItemEvent::ResolutionJoined, Who::Lead)?;
+        let moved = sqlx::query("UPDATE items SET state = ?2, join_sha = ?3, updated_at = ?4 WHERE id = ?1 AND run_id = ?5 AND state = 'conflict'")
+            .bind(c)
+            .bind(to.as_str())
+            .bind(new)
+            .bind(&now)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        if !moved {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        log_item(&mut tx, c, Some(ItemState::Conflict), to, Who::Lead, "the resolution was joined", &now).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Record a join conflict of item `item_id` (ADR-049 §3.3), in one
+/// transaction: the item moves `built → conflict` with `conflict_json`, and
+/// a `resolve` item is inserted after the last item, `ready`, level `lead`,
+/// depending on nothing, with a code-owned key, title and goal. Returns the
+/// resolve item's id; `None`, with nothing changed, when the item had moved.
+pub async fn record_conflict(pool: &SqlitePool, run_id: i64, item_id: i64, conflict_json: &str) -> Result<Option<i64>> {
+    let to = item_transition(ItemState::Built, ItemEvent::JoinConflict, Who::Code)?;
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<(i64, i64)> = sqlx::query_as("SELECT seq, plan_version FROM items WHERE id = ?1 AND run_id = ?2 AND state = 'built'")
+        .bind(item_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((seq, plan_version)) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    sqlx::query("UPDATE items SET state = ?2, conflict_json = ?3, updated_at = ?4 WHERE id = ?1")
+        .bind(item_id)
+        .bind(to.as_str())
+        .bind(conflict_json)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    log_item(&mut tx, item_id, Some(ItemState::Built), to, Who::Code, "merge-tree reported a conflict", &now).await?;
+    let next: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE run_id = ?1").bind(run_id).fetch_one(&mut *tx).await?;
+    let id = sqlx::query(
+        "INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, plan_version, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'resolve', ?4, ?5, 'lead', 'ready', ?6, ?7, ?7)",
+    )
+    .bind(run_id)
+    .bind(next)
+    // An underscore: plan keys are `[a-z0-9-]`, so no plan item has it.
+    .bind(format!("resolve_{seq}"))
+    .bind(format!("Resolve the join conflict of item {seq}"))
+    .bind(format!("Resolve the conflicted files of item {seq} so that the joined work keeps the goals of every item."))
+    .bind(plan_version)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
+    log_item(&mut tx, id, None, ItemState::Ready, Who::Code, &format!("created to resolve the conflict of item {seq}"), &now).await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
 /// The items of a finished run (on the run state machine) that are not yet
 /// reconciled (review P5-04).
 pub async fn items_to_reconcile(pool: &SqlitePool, run_id: i64) -> Result<Vec<Item>> {
