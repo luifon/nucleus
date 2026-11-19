@@ -624,3 +624,159 @@ the script (`--print-manifest`) and compared with the recorded
   only `.nucleus/` and is not part of the repository. Test (shell): "a test
   instance's Claude folder is ignored by git, and a force-staged login file
   is refused by the secret guard".
+
+## Package: runner
+
+Sessions start through one runner interface per language (ADR-049 §4.2).
+The runner id and the model are parameters of the start; no model table and
+no configuration key were added, and every caller passes the runner
+`claude-code` and no model, so today's model source (Claude Code's own
+configured default, with the fallback-model retry) is unchanged.
+
+### The interface
+
+Rust, `core/src/runner/mod.rs`: `RunnerId` (`claude-code`, `codex`),
+`Operation`, the trait `AgentRun`, and the named start failures
+`StartError`. `claude_session::SpawnOptions` and `PoolConfig` carry
+`runner` and `model`; `SpawnOptions::program` names a binary with the
+SHA-256 it must have right before the start (`None`: the runner's default).
+`Session::spawn` selects the implementation by `runner`; a `Session` holds
+one of the two implementations and keeps Nucleus's own bookkeeping (run-log,
+daily session, ADR-044 turn start). TypeScript,
+`messaging/whatsapp/src/claude_session.ts`: `RunnerId`, `AgentRun`,
+`Runner`, the table `RUNNERS`; `Session.spawn` looks the runner up there and
+`Session` is the Claude Code implementation.
+
+| Operation | Meaning | Claude Code | Codex (Rust only) |
+|---|---|---|---|
+| start | start the program with the session's options | tmux window, `claude` | `codex exec … -`, waits for stdin |
+| ready | wait until the first prompt can go in, or fail with a named reason | the start-screen table below | the process runs (hash checked before the start) |
+| submit | give the session its first prompt | typed, verified against the transcript | written to stdin, then stdin closed |
+| submit a further prompt | another prompt into the running session | yes | unsupported |
+| turn end | wait for the end of the turn | transcript `stop_reason` / quiet | process exit, bounded by `max_wait` (killed after it) |
+| read result | the final text of the turn | last assistant text | the `-o` file |
+| stop | stop the program | kill the window | kill the process |
+| resume | start again from an earlier session id | `--resume` | unsupported (`--ephemeral`) |
+| interrupt, compact | stop a turn, `/compact` | yes | unsupported |
+| window and transcript | for callers that follow them (task worker, node daemon, `run_one_shot`) | yes | unsupported |
+
+An unsupported operation is the error `RunnerError::Unsupported { runner,
+op }`. A pool refuses a runner without "submit a further prompt"; the task
+worker, the node daemon and `SessionProfile::run_one_shot` refuse a session
+without a window (`Session::require_window`). `Session::tmux_target` and
+`transcript_path` return `Option`.
+
+### Claude Code: no change for a live instance
+
+The argument vector, the start environment and the `tmux new-window`
+arguments of a live session are compared with copies of the code at
+bb0b84fd for representative options (deny and allow lists, an MCP allow
+entry, permission mode, persona, agent label, a caller's
+`CLAUDE_CONFIG_DIR`, no-tools, a state root, resume, a fallback model):
+Rust `live_session_arguments_and_environment_are_unchanged` (extended with
+`previous_new_window_args`), TypeScript "runner: a live session's
+arguments, environment and tmux new-window are byte-identical to before".
+Both compare for a process that has `USER` and `LOGNAME`, as launchd and
+systemd jobs have. What a live start does differently:
+
+- one more tmux command per start, `tmux show-environment -g` (read only),
+  and `tmux set-environment -g USER|LOGNAME` only when the server lacks them;
+- the bounded wait for the auto-mode notice, only when the configuration
+  folder's `.claude.json` does not record `hasSeenAutoModeEntryWarning:
+  true` and the mode is auto or unset;
+- a failing start screen fails at once instead of at the timeout.
+
+### Codex
+
+The conventions are the second reviewer's (`skill_learner::auto_edit`):
+`codex exec --sandbox <mode> --skip-git-repo-check --ephemeral
+--ignore-rules --color never [-m <model>] -C <working folder> -o <file> -`,
+the system prompt and the prompt on stdin as `"{system}\n\n{prompt}"`, the
+binary's hash checked immediately before the start. `CodexReviewer` now runs
+through this runner; its results and texts are unchanged (spawn failure →
+unreachable, timeout → unreachable, exit or empty answer → unreachable when
+the output names a limit, else failed, changed binary → failed). One
+difference: the `-o` file is in the run's own temporary folder, not inside
+the `-C` folder. Permission profile: the `code` write profile is
+`workspace-write`; every other profile and a no-tools session are
+`read-only` (agentic profiles write outside the working folder, which Codex
+cannot express). The run gets the session's `env` and the missing account
+variables. No run-log row is written (it needs a window and a transcript).
+Tests use a fake `codex` script; no real Codex run was started.
+
+### Start screens
+
+One table per language: `core/src/runner/start_screens.rs`,
+`messaging/whatsapp/src/start_screens.ts`, with shared fixtures in
+`core/testdata/start_screens.json`. Checked in this order, failing screens
+first, on every poll of the trust dismisser, the readiness wait and the
+notice wait:
+
+| Screen | Marker | Action | Source of the marker |
+|---|---|---|---|
+| not logged in | a line starting "Not logged in" that contains "Please run /login" | fail at once, `not-logged-in` | the macOS report; string table of Claude Code 2.1.327 |
+| login picker | a line starting "Select login method:" | fail at once, `login-picker` | string table 2.1.327 |
+| added directory confirmation | a line starting "Adding a new directory:" | fail at once, `added-folder-confirmation` | string table 2.1.327 (`AddedFolderTrustPrompt`, options "Yes, add it" / "No, leave it out") |
+| folder trust | "trust this folder" anywhere | answer as before: highlight "Yes", Enter once visible | existing rule |
+| resume from summary | "Resume from summary" anywhere | answer as before: `1` + Enter, at most twice, then `resume-from-summary-stuck` | existing rule |
+| auto-mode notice | "Auto mode lets Claude handle permission prompts automatically" anywhere | wait it out: until it rendered and the screen was still for 1 s; 8 s for it to appear, 15 s in all; no key | fourth-run evidence; string table 2.1.327 |
+| any other screen without the input prompt | — | fail at the readiness timeout, `not-ready`, with the first 8 lines (600 characters) of the screen | — |
+
+Line-start markers ignore a line's leading spaces and glyphs, so a resumed
+conversation that quotes "Not logged in · Please run /login" inside a
+sentence is not that screen. The auto-mode notice: in 2.1.327 Claude Code
+appends it as a notice message 800 ms after its screen starts, records
+`hasSeenAutoModeEntryWarning: true` in `.claude.json`, and takes no key, so
+it is waited out, not dismissed. That a prompt typed while it renders is lost
+is inferred from the evidence (the first fire's transcript holds only the
+notice, "typed input never appeared in the input row"), not reproduced.
+
+A failed start closes its window (or kills its process) before the error
+returns, so no prompt is typed into a waiting session. Operator messages
+show the named reason in code-owned English (`StartError::notice`, the
+TypeScript `StartError` message): the reminder fire's ⚠️ alert
+(`fire_failure_reason`, instead of the first 200 characters of the error
+chain), the task's error text (`failure_text`, the notice first), and in the
+bot every path that shows the error message (chat `submitFailed`, jobs,
+brain-dump planning).
+
+### Environment
+
+Every start sets `USER` and `LOGNAME` from the account database
+(`getpwuid_r`; TypeScript `os.userInfo()`) when the starting process lacks
+them, never over a value the caller set: in the session's start
+environment, in the environment of a tmux server the start creates, and
+with `tmux set-environment -g` in a server that lacks them. CLAUDE.md Rule 5
+documents it.
+
+### Tests
+
+Rust (24 new, 1 extended): `runner::tests` (2), `runner::account` (3),
+`runner::start_screens` (5, including the shared fixtures), `runner::codex`
+(5, fake binary: arguments and stdin, one prompt only, exit state, missing
+answer, timeout kill, changed or missing binary, resume refused, profile and
+model), `claude_session` (7: model parameter, USER rule, not logged in fails
+at once and closes the window, unknown screen fails at the timeout with its
+lines, added directory fails at once, the auto-mode notice waited out and not
+waited when recorded, a tmux server started without USER gets it and a later
+window carries it; the start-screen tests start a fake `claude` script in a
+real tmux window), `reminders` (1), `tasks` (1). TypeScript: `runner.test.ts`
+(11). Runs: `nucleus-core` lib filtered to `claude_session`, `runner`,
+`skill_learner::auto_edit`, `session_profile`, `tasks`, `node` (189 passed),
+`reminders` lib (67 passed), the workspace `cargo check --tests`, and the
+TypeScript suites `runner`, `claude_session`, `instance`, `chat_engine`,
+`jobs`, `model_fallback`, `braindump` (137 passed). The new tests were not
+run against the code with the changes reverted.
+
+### Not covered
+
+- An account picker: no such screen text was found in the binary or the
+  evidence, so it has no row; it fails at the timeout as `not-ready` with
+  its first lines.
+- The line order of the login picker and the added-directory fixtures is
+  assumed; the marker lines are the binary's strings.
+- No real Claude Code or Codex session was started; the screens were not
+  captured from a live window except those in the evidence.
+- The TypeScript bot has one implementation; its failure path of
+  `launchWindow` (window closed) is covered through `waitForTuiReady` and
+  the code path, the end-to-end window check only in Rust.

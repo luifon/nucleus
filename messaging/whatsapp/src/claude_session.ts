@@ -8,7 +8,7 @@
 import { spawn, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -16,10 +16,29 @@ import { randomUUID } from "node:crypto";
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
+import {
+  StartError,
+  autoModeNoticePossible,
+  classifyScreen,
+  failingScreen,
+  firstLines,
+  showsAutoModeNotice,
+} from "./start_screens.js";
 
 const execAsync = promisify(exec);
 
+/** The program a session runs in (ADR-049 §4.2). The bot has one
+ *  implementation, Claude Code; core (Rust) also has the second vendor's
+ *  one-shot runner. */
+export type RunnerId = "claude-code";
+
 export interface SpawnOptions {
+  /** Which runner starts the session; default "claude-code". */
+  runner?: RunnerId;
+  /** The model the session starts with (`--model`). Unset = the program's
+   *  configured default, which is what every caller passes today; the
+   *  fallback-model retry overrides it. */
+  model?: string;
   workspaceRoot: string;
   appendSystemPrompt?: string;
   permissionMode?: string;
@@ -127,8 +146,31 @@ export function withDatePreamble(message: string): string {
   return `[context: today is ${stamp}]\n\n${message}`;
 }
 
-/** A live tmux-hosted claude session. */
-export class Session {
+/** The runner interface (ADR-049 §4.2): what an implementation does for
+ *  one started session. Start and readiness are `Runner.start`; prompt
+ *  typing is `submit` (the chat engine then follows the transcript itself)
+ *  or `ask`, which also waits for the turn end and reads the result;
+ *  stopping is `close`. Mirror of core's `runner::AgentRun`. */
+export interface AgentRun {
+  readonly runner: RunnerId;
+  readonly sessionId: string;
+  submit(payload: string, opts: { marker: string }): Promise<SubmitResult>;
+  ask(message: string, opts?: AskOptions): Promise<string>;
+  isAlive(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+/** One runner: starts a session and returns it once it can take its first
+ *  prompt, or throws a StartError with the window closed. */
+export interface Runner {
+  readonly id: RunnerId;
+  start(opts: SpawnOptions): Promise<Session>;
+}
+
+/** A live tmux-hosted claude session: the Claude Code implementation of
+ *  the runner interface. */
+export class Session implements AgentRun {
+  readonly runner: RunnerId = "claude-code";
   constructor(
     public readonly sessionId: string,
     // Not readonly: `respawnOnFallback` relaunches the window and repoints
@@ -145,7 +187,18 @@ export class Session {
     private readonly spawnOpts?: SpawnOptions,
   ) {}
 
+  /** Start a session in the runner `opts.runner` names (default Claude
+   *  Code) and return it once it can take its first prompt. A failed start
+   *  throws a StartError (start_screens.ts) and leaves no window behind. */
   static async spawn(opts: SpawnOptions): Promise<Session> {
+    const id = opts.runner ?? "claude-code";
+    const runner = RUNNERS[id];
+    if (!runner) throw new Error(`unknown session runner: ${JSON.stringify(id)}`);
+    return runner.start(opts);
+  }
+
+  /** The Claude Code runner's start + readiness. */
+  static async startClaudeCode(opts: SpawnOptions): Promise<Session> {
     const resuming = !!opts.resumeSessionId;
     const sessionId = opts.resumeSessionId ?? randomUUID();
     const windowName = opts.windowName ?? sessionId.slice(0, 8);
@@ -401,6 +454,11 @@ export class Session {
   }
 }
 
+/** The runners, by id. One implementation in the bot. */
+export const RUNNERS: Record<RunnerId, Runner> = {
+  "claude-code": { id: "claude-code", start: (opts) => Session.startClaudeCode(opts) },
+};
+
 // ---- internals ----
 
 /** Claude Code's directory name for a working directory: every character
@@ -428,24 +486,49 @@ export const SESSION_VARS = [
 ];
 
 async function ensureTmuxSession(name: string): Promise<void> {
+  const account = accountName();
+  let exists = false;
   try {
     await execAsync(`tmux has-session -t ${shellQuote(name)}`);
-    return;
+    exists = true;
   } catch {
     // not there
   }
+  if (!exists) {
+    try {
+      // The server a new session may start inherits this environment and
+      // passes it to every window it opens; it must not carry a session's
+      // identity (proc_tree.ts). It does carry USER and LOGNAME (Rule 5),
+      // from the account database when this process lacks them.
+      const env = { ...process.env, ...missingAccountVars((k) => process.env[k], account) };
+      for (const k of SESSION_VARS) delete env[k];
+      await execAsync(`tmux new-session -d -s ${shellQuote(name)}`, { env });
+    } catch (e) {
+      // Two spawns that start together both see "no session" and both run
+      // new-session; the second fails with "duplicate session" (seen with two
+      // jobs at once, nucleus-whatsapp-jobs). The session exists either way.
+      if (!String((e as Error).message).includes("duplicate session")) throw e;
+    }
+  }
+  await ensureTmuxAccountEnv([], account);
+}
+
+/** A tmux server keeps the environment it started with: a server that an
+ *  earlier process without USER started gives every later window no USER
+ *  (seen on a real machine). Set the missing account variables in the
+ *  server's global environment so this and every later window carry them.
+ *  `server`: extra tmux arguments that select the server (none: default).
+ *  Best-effort. Mirror of core's ensure_tmux_account_env. */
+export async function ensureTmuxAccountEnv(server: string[], account: string | null): Promise<void> {
+  let listing: string;
   try {
-    // The server a new session may start inherits this environment and
-    // passes it to every window it opens; it must not carry a session's
-    // identity (proc_tree.ts).
-    const env = { ...process.env };
-    for (const k of SESSION_VARS) delete env[k];
-    await execAsync(`tmux new-session -d -s ${shellQuote(name)}`, { env });
-  } catch (e) {
-    // Two spawns that start together both see "no session" and both run
-    // new-session; the second fails with "duplicate session" (seen with two
-    // jobs at once, nucleus-whatsapp-jobs). The session exists either way.
-    if (!String((e as Error).message).includes("duplicate session")) throw e;
+    listing = (await tmux([...server, "show-environment", "-g"])).stdout;
+  } catch {
+    return;
+  }
+  for (const [k, v] of Object.entries(missingInTmuxListing(listing, account))) {
+    console.error(`whatsapp: tmux server lacks ${k}; setting it from the account database`);
+    await tmux([...server, "set-environment", "-g", k, v]).catch(() => {});
   }
 }
 
@@ -578,9 +661,12 @@ export function buildClaudeArgs(
   const args: string[] = resuming
     ? ["--resume", sessionId]
     : ["--session-id", sessionId];
-  // Fallback-model retry only: normal spawns pass no --model and inherit
-  // the operator's configured/default model.
-  if (modelOverride) args.push("--model", modelOverride);
+  // The session's model parameter (ADR-049 package "runner"), replaced by
+  // the fallback model on the fallback retry. Every caller passes none
+  // today, so normal spawns pass no --model and inherit the operator's
+  // configured/default model.
+  const model = modelOverride ?? opts.model;
+  if (model) args.push("--model", model);
   if (opts.permissionMode) args.push("--permission-mode", opts.permissionMode);
   if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
   // ADR-041 layer 2: off while `[sandbox] enabled` is false; throws (no
@@ -604,8 +690,61 @@ export function buildClaudeArgs(
   return args;
 }
 
-/** The start environment of a session's `claude` process (launchWindow). */
+/** The start environment of a session's `claude` process (launchWindow),
+ *  with USER and LOGNAME from the account database when this process lacks
+ *  them (CLAUDE.md Rule 5). */
 export function launchEnv(opts: SpawnOptions): Record<string, string> {
+  return launchEnvWith(opts, missingAccountVars((k) => process.env[k], accountName()));
+}
+
+/** launchEnv with the account variables this process lacks given: added
+ *  after everything else, never over a variable the caller set. */
+export function launchEnvWith(opts: SpawnOptions, account: Record<string, string>): Record<string, string> {
+  const env = launchEnvBase(opts);
+  for (const [k, v] of Object.entries(account)) if (env[k] === undefined) env[k] = v;
+  return env;
+}
+
+/** The account variables a session needs. */
+export const ACCOUNT_VARS = ["USER", "LOGNAME"] as const;
+
+/** The login name of this process's user id from the account database
+ *  (`os.userInfo()` reads getpwuid_r, not the environment); null when the
+ *  database has no entry. */
+export function accountName(): string | null {
+  try {
+    const name = os.userInfo().username;
+    return name ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The account variables `lookup` lacks (unset or empty), each with the
+ *  account name. Mirror of core's runner::account::missing_account_vars. */
+export function missingAccountVars(
+  lookup: (k: string) => string | undefined,
+  account: string | null,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!account) return out;
+  for (const v of ACCOUNT_VARS) {
+    const cur = lookup(v);
+    if (cur === undefined || cur === "") out[v] = account;
+  }
+  return out;
+}
+
+/** The account variables missing from a tmux server's global environment
+ *  (`tmux show-environment -g` output; `-NAME` marks a removed one). */
+export function missingInTmuxListing(listing: string, account: string | null): Record<string, string> {
+  return missingAccountVars((k) => {
+    for (const l of listing.split("\n")) if (l.startsWith(`${k}=`)) return l.slice(k.length + 1);
+    return undefined;
+  }, account);
+}
+
+function launchEnvBase(opts: SpawnOptions): Record<string, string> {
   const env: Record<string, string> = { ...(opts.env ?? {}) };
   if (opts.agentLabel && env.NUCLEUS_AGENT === undefined) env.NUCLEUS_AGENT = opts.agentLabel;
   // Every Nucleus session is marked in its `claude` start environment,
@@ -639,25 +778,11 @@ async function launchWindow(
   windowName: string,
   modelOverride: string | undefined,
 ): Promise<string | null> {
-  const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
-
   const env = launchEnv(opts);
-  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}claude ${args.map(shellQuote).join(" ")}`;
-
   // Target the window by its server-unique id (`@N`), never by
   // `session:name` — stale windows share chat-key names and tmux refuses
   // ambiguous matches (2026-06-11 DM outage). The name is cosmetic.
-  const { stdout: windowIdRaw } = await tmux([
-    "new-window",
-    "-t",
-    opts.tmuxSession,
-    "-n",
-    windowName,
-    "-P",
-    "-F",
-    "#{window_id}",
-    inner,
-  ]);
+  const { stdout: windowIdRaw } = await tmux(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env));
   const target = windowIdRaw.trim();
   if (!/^@\d+$/.test(target)) {
     throw new Error(`tmux new-window returned unexpected window id: ${JSON.stringify(target)}`);
@@ -666,15 +791,21 @@ async function launchWindow(
   try {
     await dismissTrustPrompt(target, 5_000);
     await waitForTuiReady(target, opts.readyTimeoutMs ?? 20_000);
+    // Extra beat for cursor positioning — also lets the model-unavailable
+    // banner finish rendering before we check.
+    await sleep(500);
+    // The first session in a configuration folder in auto mode gets a
+    // one-time notice appended after its start; a prompt typed while it
+    // renders was lost (test-instance fourth run). Wait it out, bounded.
+    if (autoModeNoticePossible(opts.permissionMode, readClaudeJson(env))) {
+      await waitOutAutoModeNotice(target, AUTO_NOTICE_APPEAR_MS, AUTO_NOTICE_SETTLE_MS, AUTO_NOTICE_MAX_MS);
+    }
   } catch (e) {
-    // Stuck on an undismissable prompt — kill so the next retry doesn't
-    // leak an orphan into the tmux session.
+    // Stuck on an undismissable or failing screen — kill so no prompt is
+    // typed into it and the next retry doesn't leak an orphan.
     await tmux(["kill-window", "-t", target]).catch(() => {});
     throw e;
   }
-  // Extra beat for cursor positioning — also lets the model-unavailable
-  // banner finish rendering before we check.
-  await sleep(500);
 
   const { stdout: pane } = await tmux(["capture-pane", "-t", target, "-p"]).catch(() => ({
     stdout: "",
@@ -685,6 +816,75 @@ async function launchWindow(
     return null;
   }
   return target;
+}
+
+/** The `tmux new-window` arguments that start `claude` for a session:
+ *  `cd <root> && env <vars> claude <args>`. */
+export function newWindowArgs(
+  opts: SpawnOptions,
+  sessionId: string,
+  resuming: boolean,
+  windowName: string,
+  modelOverride: string | undefined,
+  env: Record<string, string>,
+): string[] {
+  const args = buildClaudeArgs(opts, sessionId, resuming, modelOverride);
+  const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(env)}claude ${args.map(shellQuote).join(" ")}`;
+  return ["new-window", "-t", opts.tmuxSession, "-n", windowName, "-P", "-F", "#{window_id}", inner];
+}
+
+/** The session's `.claude.json` text ($CLAUDE_CONFIG_DIR/.claude.json with
+ *  the session's or this process's CLAUDE_CONFIG_DIR, else ~/.claude.json),
+ *  or null when unreadable. Read only. */
+function readClaudeJson(env: Record<string, string>): string | null {
+  const dir = env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR;
+  const file = dir ? path.join(dir, ".claude.json") : path.join(os.homedir(), ".claude.json");
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** How long the start waits for the auto-mode notice after the prompt
+ *  showed (Claude Code 2.1.327 appends it 800 ms after its screen starts),
+ *  how long the screen must then stay unchanged, and the whole bound. */
+const AUTO_NOTICE_APPEAR_MS = 8_000;
+const AUTO_NOTICE_SETTLE_MS = 1_000;
+const AUTO_NOTICE_MAX_MS = 15_000;
+
+/** Wait until the one-time auto-mode notice has rendered and the screen has
+ *  been unchanged for `settleMs` (true), or the notice did not appear within
+ *  `appearMs` (false). Ends at `maxMs` in any case. A failing start screen
+ *  throws its StartError. The notice takes no key; nothing is typed here.
+ *  Mirror of core's wait_out_auto_mode_notice. */
+export async function waitOutAutoModeNotice(
+  target: string,
+  appearMs: number,
+  settleMs: number,
+  maxMs: number,
+): Promise<boolean> {
+  const start = Date.now();
+  let seen = false;
+  let last = "";
+  let lastChange = Date.now();
+  for (;;) {
+    const { stdout: pane } = await tmux(["capture-pane", "-t", target, "-p"]).catch(() => ({ stdout: "", stderr: "" }));
+    const failing = failingScreen(pane);
+    if (failing) throw failing;
+    if (pane !== last) {
+      last = pane;
+      lastChange = Date.now();
+    }
+    if (!seen && showsAutoModeNotice(last)) {
+      seen = true;
+      lastChange = Date.now();
+    }
+    if (seen && Date.now() - lastChange >= settleMs) return true;
+    if (!seen && Date.now() - start >= appearMs) return false;
+    if (Date.now() - start >= maxMs) return seen;
+    await sleep(100);
+  }
 }
 
 /** True when a window with id `target` (`@N`) exists on the tmux server.
@@ -1313,7 +1513,11 @@ async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<vo
       stdout: "",
       stderr: "",
     }));
-    if (stdout.includes("trust this folder")) {
+    // A start screen that must fail ends the start at once, before any key
+    // is sent (start_screens.ts).
+    const failing = failingScreen(stdout);
+    if (failing) throw failing;
+    if (classifyScreen(stdout)?.action === "answer-trust") {
       // Claude Code 2.1.26x+ opens the picker with "❯ No, exit" highlighted;
       // a blind Enter exits claude. Move to "Yes" and press Enter only once
       // the screen SHOWS the highlight on "Yes": a Down sent while the
@@ -1348,18 +1552,26 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
   const start = Date.now();
   let resumeDismissAttempts = 0;
   const MAX_RESUME_DISMISSALS = 2;
+  let lastPane = "";
   while (Date.now() - start < timeoutMs) {
     const { stdout } = await tmux(["capture-pane", "-t", target, "-p"]).catch(() => ({
       stdout: "",
       stderr: "",
     }));
+    lastPane = stdout;
+    // A start screen that must fail (not logged in, the login picker, a
+    // directory confirmation without a rule) ends the start at once, also
+    // when it shows an input row: a prompt typed into it would wait forever.
+    const failing = failingScreen(stdout);
+    if (failing) throw failing;
     if (stdout.includes("❯") && (stdout.includes("auto mode") || stdout.includes("Try "))) {
       return;
     }
+    const action = classifyScreen(stdout)?.action;
     // A cold claude can take longer than dismissTrustPrompt's window to show
     // the trust picker; answer it here too (Down onto "Yes", then Enter once
     // the highlight is visibly there).
-    if (stdout.includes("trust this folder")) {
+    if (action === "answer-trust") {
       const row = stdout.split("\n").find((l) => l.trimStart().startsWith("❯")) ?? "";
       if (row.includes("No, exit")) {
         await tmux(["send-keys", "-t", target, "Down"]).catch(() => {});
@@ -1369,11 +1581,9 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
       await sleep(300);
       continue;
     }
-    if (stdout.includes("Resume from summary")) {
+    if (action === "answer-resume-from-summary") {
       if (resumeDismissAttempts >= MAX_RESUME_DISMISSALS) {
-        throw new Error(
-          `TUI blocked at interactive prompt: ResumeFromSummary (auto-dismiss failed after ${MAX_RESUME_DISMISSALS} attempts)`,
-        );
+        throw new StartError("resume-from-summary-stuck", String(MAX_RESUME_DISMISSALS));
       }
       resumeDismissAttempts += 1;
       await tmux(["send-keys", "-t", target, "1"]).catch(() => {});
@@ -1383,7 +1593,7 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
     }
     await sleep(200);
   }
-  throw new Error(`TUI did not become ready within ${timeoutMs}ms`);
+  throw new StartError("not-ready", firstLines(lastPane));
 }
 
 /** Poll `path` until its size stops changing for `settleMs`, then return that

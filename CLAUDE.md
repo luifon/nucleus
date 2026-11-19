@@ -114,6 +114,19 @@ template by hand (`cargo test -p deploy` fails on drift). Each machine's
 `NUCLEUS_MACHINE_ROLE` (`control` / `node`) decides which jobs its install
 script installs.
 
+`USER` and `LOGNAME`: launchd and systemd set `USER` for their jobs; a
+process started by hand from an environment without it does not have it.
+On macOS a Claude Code session without `USER` reports "Not logged in ·
+Please run /login" although the login exists, and a tmux server keeps the
+environment it started with, so windows opened later by a restarted daemon
+still lack it. Every session start therefore sets both from the operating
+system's account database (never from another variable) when they are
+missing: in the session's start environment, in the environment of a tmux
+server it starts, and with `tmux set-environment -g` in a server that was
+started earlier without them (`core/src/runner/account.rs`,
+`messaging/whatsapp/src/claude_session.ts` `ensureTmuxAccountEnv`). Do not
+add a plist or unit variable for them.
+
 ## Rule 6 — Outbound messages to shared audiences need explicit user authorization
 
 Both bots can technically send anywhere their accounts are authed for. Before

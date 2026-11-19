@@ -201,6 +201,10 @@ impl HostedSession for AdoptedSession {
 struct LiveSession {
     session: crate::claude_session::Session,
     ask: crate::claude_session::AskOptions,
+    /// The Claude Code run's window and transcript, read once at the start
+    /// (a worker session needs both; another runner is refused there).
+    tmux_target: String,
+    transcript_path: std::path::PathBuf,
 }
 
 #[async_trait]
@@ -209,10 +213,10 @@ impl HostedSession for LiveSession {
         self.session.session_id()
     }
     fn tmux_target(&self) -> &str {
-        self.session.tmux_target()
+        &self.tmux_target
     }
     fn transcript_path(&self) -> &Path {
-        self.session.transcript_path()
+        &self.transcript_path
     }
     async fn submit(&mut self, text: &str) -> Result<u64> {
         self.session.submit_typed(text).await
@@ -244,7 +248,14 @@ impl SessionHost for LiveHost {
             Some(&self.settings.nodes.name),
         );
         let (session, ask) = p.spawn().await?;
-        Ok(Box::new(LiveSession { session, ask }))
+        let (tmux_target, transcript_path) = match session.require_window() {
+            Ok((t, p)) => (t.to_string(), p.to_path_buf()),
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(e);
+            }
+        };
+        Ok(Box::new(LiveSession { session, ask, tmux_target, transcript_path }))
     }
 
     fn posture(&self, profile: crate::tasks::WorkerProfile) -> String {

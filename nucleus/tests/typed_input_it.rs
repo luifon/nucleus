@@ -48,6 +48,9 @@ fn user_records(transcript: &Path) -> Vec<serde_json::Value> {
 async fn ask_and_session_send_arrive_as_typed_prompts() {
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
+        runner: nucleus_core::runner::RunnerId::ClaudeCode,
+        model: None,
+        program: None,
         workspace_root: ws.clone(),
         append_system_prompt: Some("You are a test assistant. Reply briefly.".into()),
         permission_mode: Some(PermissionMode::Auto),
@@ -76,7 +79,7 @@ async fn ask_and_session_send_arrive_as_typed_prompts() {
         .expect("ask");
     assert!(reply.to_uppercase().contains("PONG"), "{reply}");
 
-    let transcript = session.transcript_path().to_path_buf();
+    let transcript = session.transcript_path().expect("a Claude Code session has a transcript").to_path_buf();
     let asked = user_records(&transcript)
         .into_iter()
         .find(|v| v["message"]["content"].as_str().unwrap().contains("Integration test; semicolons stay"))
@@ -140,6 +143,9 @@ async fn typing_time_64k() {
     const SESSION: &str = "nucleus-test-typing";
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
+        runner: nucleus_core::runner::RunnerId::ClaudeCode,
+        model: None,
+        program: None,
         workspace_root: ws.clone(),
         append_system_prompt: Some("You are a test assistant. Reply briefly.".into()),
         permission_mode: Some(PermissionMode::Auto),
@@ -172,7 +178,7 @@ async fn typing_time_64k() {
     println!("[it] 64 KiB typed prompt: {:?} ({:?})", elapsed, submitted.as_ref().err());
     submitted.expect("submit");
 
-    let transcript = session.transcript_path().to_path_buf();
+    let transcript = session.transcript_path().expect("a Claude Code session has a transcript").to_path_buf();
     let rec = user_records(&transcript)
         .into_iter()
         .find(|v| v["message"]["content"].as_str().unwrap().contains("END-MARKER"))

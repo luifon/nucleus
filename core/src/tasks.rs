@@ -1399,7 +1399,9 @@ pub async fn run_worker(
             (TaskStatus::Done, Some(text), None)
         }
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
-        Err(e) => (TaskStatus::Failed, None, Some(format!("{e:#}"))),
+        // A failed session start reports its named reason in code-owned
+        // English first (ADR-049 package "runner"), then the error chain.
+        Err(e) => (TaskStatus::Failed, None, Some(failure_text(&e))),
     };
     if finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await? {
         let t = get(&pool, &task.id, &Scope::Operator).await?;
@@ -1612,13 +1614,21 @@ async fn drive_session(
     // limit or a lost row stops the setup too, and the heartbeat continues.
     let setup = async {
         let (mut session, _ask) = profile.spawn().await?;
+        // The worker follows the session's window and transcript.
+        let (tmux_target, transcript_path) = match session.require_window() {
+            Ok((t, p)) => (t.to_string(), p.to_string_lossy().to_string()),
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(e);
+            }
+        };
         let recorded = sqlx::query(
             "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4 WHERE id = ?1",
         )
         .bind(&task.id)
         .bind(session.session_id())
-        .bind(session.tmux_target())
-        .bind(session.transcript_path().to_string_lossy().to_string())
+        .bind(tmux_target)
+        .bind(transcript_path)
         .execute(pool)
         .await;
         if let Err(e) = recorded {
@@ -1652,6 +1662,15 @@ async fn drive_session(
     let result = follow(workspace_root, pool, task, sup, &mut session, offset).await;
     let _ = session.close().await;
     result
+}
+
+/// A failed task's error text: a failed session start's named reason in
+/// code-owned English first (ADR-049 package "runner"), then the chain.
+fn failure_text(e: &anyhow::Error) -> String {
+    match crate::runner::start_failure_notice(e) {
+        Some(notice) => format!("{notice}\n{e:#}"),
+        None => format!("{e:#}"),
+    }
 }
 
 /// Adds the tool names of `new` to `failures`, each once (ADR-044).
@@ -2171,7 +2190,7 @@ async fn follow(
     session: &mut Session,
     mut offset: u64,
 ) -> Result<Outcome> {
-    let transcript: PathBuf = session.transcript_path().to_path_buf();
+    let transcript: PathBuf = session.require_window()?.1.to_path_buf();
     let identity = file_identity(&transcript).await;
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
@@ -4301,5 +4320,19 @@ mod tests {
         assert!(body.contains("cut at 6000 characters") && !body.contains("Dashboard:"), "{body}");
         t.status = "failed".into();
         assert!(digest_request_body(&t, None, &[]).ends_with("\nReason: boom"));
+    }
+}
+
+#[cfg(test)]
+mod start_failure_text_tests {
+    /// ADR-049 package "runner": the task's error starts with the named
+    /// reason of a failed session start.
+    #[test]
+    fn a_failed_start_is_named_first() {
+        let e = anyhow::Error::new(crate::runner::StartError::LoginPicker).context("spawning session (task)");
+        let t = super::failure_text(&e);
+        assert!(t.starts_with("The session did not start (login-picker): Claude Code shows its login method picker"), "{t}");
+        assert!(t.contains("spawning session (task)"));
+        assert_eq!(super::failure_text(&anyhow::anyhow!("boom")), "boom");
     }
 }

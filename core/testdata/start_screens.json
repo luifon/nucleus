@@ -1,0 +1,62 @@
+[
+  {
+    "name": "ready input prompt",
+    "screen": "❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)",
+    "expect": null,
+    "source": "core pane_model_error_detection test"
+  },
+  {
+    "name": "not logged in on a ready screen",
+    "screen": "❯ \n  Not logged in · Please run /login\n⏵⏵ auto mode on (shift+tab to cycle)",
+    "expect": "not-logged-in",
+    "source": "macOS session without USER (operator report); string table 2.1.327"
+  },
+  {
+    "name": "login method picker",
+    "screen": " Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.\n\n Select login method:\n\n ❯ 1. Claude account with subscription · Individual, Team, or Enterprise\n   2. Anthropic Console account · API usage billing",
+    "expect": "login-picker",
+    "source": "string table 2.1.327 (line order assumed)"
+  },
+  {
+    "name": "added directory confirmation",
+    "screen": " Adding a new directory:\n\n ❯ 1. Yes, add it\n   2. No, leave it out\n\n Esc to exit · To add it, press ↓ to Yes, then Enter",
+    "expect": "added-folder-confirmation",
+    "source": "string table 2.1.327 (AddedFolderTrustPrompt; line order assumed)"
+  },
+  {
+    "name": "folder trust screen",
+    "screen": " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit",
+    "expect": "folder-trust",
+    "source": "string table 2.1.327; existing rule"
+  },
+  {
+    "name": "resume from summary picker",
+    "screen": "❯ Resume from summary?\n  1. Resume from summary\n  2. Start fresh\n",
+    "expect": "resume-from-summary",
+    "source": "existing test wait_for_tui_ready_auto_dismisses_resume_picker"
+  },
+  {
+    "name": "resume picker of 2.1.327",
+    "screen": " Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.\n ❯ 1. Resume from summary (recommended)\n   2. Resume full session as-is",
+    "expect": "resume-from-summary",
+    "source": "string table 2.1.327"
+  },
+  {
+    "name": "auto mode notice after the start",
+    "screen": "Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call for risky actions and prompt injection before executing. Actions Claude identifies as safe are executed, while actions Claude identifies as risky are blocked and Claude may try a different approach. Ideal for long-running tasks. Claude can make mistakes that allow harmful commands to run, it's recommended to only use in isolated environments. Shift+Tab to change mode.\n\n❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)",
+    "expect": "auto-mode-notice",
+    "source": "test-instance evidence (fourth run); string table 2.1.327"
+  },
+  {
+    "name": "unknown picker",
+    "screen": "Choose the credential to use:\n  1. account-a\n  2. account-b\n",
+    "expect": null,
+    "source": "existing test wait_for_tui_ready_times_out_on_unknown_prompt (a stand-in screen, not Claude Code text)"
+  },
+  {
+    "name": "resumed conversation quoting failing screens",
+    "screen": "● The fire failed: the pane said \"Not logged in · Please run /login\".\n● Then it showed Select login method: in the window.\n❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)",
+    "expect": null,
+    "source": "constructed: history lines on --resume"
+  }
+]

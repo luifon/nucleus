@@ -48,6 +48,7 @@ pub mod ntfy;
 pub mod local_peer;
 pub mod proc_tree;
 pub mod runlog;
+pub mod runner;
 pub mod sandbox;
 pub mod secret_filter;
 pub mod credential_scan;

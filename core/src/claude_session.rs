@@ -26,6 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::process::Command;
 
 use crate::claude::PermissionMode;
+use crate::runner::start_screens::{self, ScreenAction};
+use crate::runner::{AgentRun, Operation, RunnerError, RunnerId, StartError, TurnMark, TurnWait};
+pub use crate::runner::Program;
 
 /// The claude binary Session spawns: `NUCLEUS_CLAUDE_BIN` if set (launchd
 /// plists set it per Rule 5 — launchd inherits no user PATH), else bare
@@ -208,19 +211,15 @@ pub async fn claude_version() -> Option<String> {
         .clone()
 }
 
-/// A live tmux-hosted claude session.
+/// A live agent session, started through the runner its options name
+/// (ADR-049 §4.2, [`crate::runner`]).
 ///
 /// Fields are private (ADR-020): tmux targets and transcript paths are
-/// implementation details of this process model — callers go through the
-/// read-only accessors so a future backend change isn't a breaking change.
+/// implementation details of the Claude Code runner — callers go through the
+/// read-only accessors so a backend change isn't a breaking change.
 pub struct Session {
-    session_id: String,
-    /// tmux target like `session:window`. Used as the `-t` value for every command.
-    tmux_target: String,
-    /// Path to the claude transcript file we tail.
-    transcript_path: PathBuf,
-    /// Byte offset into the transcript; we only read past this on each `ask`.
-    cursor: u64,
+    /// The runner's own state: the one interface's implementations.
+    run: Run,
     /// Run-log bookkeeping (ADR-016). Set when spawned with an `agent_label`;
     /// drives the `runs.jsonl` start/end rows. `None` = no run-log.
     agent_label: Option<String>,
@@ -230,9 +229,6 @@ pub struct Session {
     /// working directory): the `memory/logs/<agent>/` run-log and the
     /// daily-session record.
     workspace_root: PathBuf,
-    /// The config this session was spawned with, kept so `ask` can relaunch
-    /// the window on the fallback model without the caller's help.
-    spawn_opts: SpawnOptions,
     /// Daily-session continuity (ADR-029): set by
     /// `SessionProfile::daily_session`; the first successful `ask` records
     /// this session as the day's session for the key. Recording only after a
@@ -249,6 +245,32 @@ pub struct Session {
     last_turn: Option<(u64, chrono::DateTime<chrono::Utc>)>,
 }
 
+/// The implementations of the runner interface. A closed set: the runner
+/// id in [`SpawnOptions::runner`] selects one.
+enum Run {
+    ClaudeCode(ClaudeCodeRun),
+    Codex(crate::runner::codex::CodexRun),
+}
+
+impl Run {
+    fn agent(&mut self) -> &mut dyn AgentRun {
+        match self {
+            Run::ClaudeCode(r) => r,
+            Run::Codex(r) => r,
+        }
+    }
+    fn agent_ref(&self) -> &dyn AgentRun {
+        match self {
+            Run::ClaudeCode(r) => r,
+            Run::Codex(r) => r,
+        }
+    }
+}
+
+fn unsupported(runner: RunnerId, op: Operation) -> anyhow::Error {
+    anyhow::Error::new(RunnerError::Unsupported { runner, op })
+}
+
 /// What `Session::ask` persists on its first success when the spawn opted
 /// into daily-session continuity.
 #[derive(Clone)]
@@ -258,13 +280,24 @@ pub(crate) struct DailySessionRecord {
     pub recorded: bool,
 }
 
-/// Options for spawning a new claude session in tmux.
+/// Options for starting a session.
 ///
 /// `Clone` so a `Session` can keep its own spawn config and relaunch itself
 /// on the fallback model when the configured one dies mid-conversation
-/// (see `Session::respawn_on_fallback`).
+/// (see `ClaudeCodeRun::respawn_on_fallback`).
 #[derive(Clone)]
 pub struct SpawnOptions {
+    /// Which program the session runs in (ADR-049 §4.2). Every caller names
+    /// it; the session profiles pass [`RunnerId::ClaudeCode`].
+    pub runner: RunnerId,
+    /// The model the session starts with (`--model` / `-m`). `None` = the
+    /// program's configured default, which is what every caller passes
+    /// today; the Claude Code runner's fallback-model retry overrides it.
+    pub model: Option<String>,
+    /// The program's binary, with the SHA-256 it must have right before it
+    /// starts. `None` = the runner's default (`NUCLEUS_CLAUDE_BIN` or
+    /// `claude` on PATH; `codex` on PATH).
+    pub program: Option<Program>,
     /// CWD that claude is launched from. Determines auto-memory + .claude/ resolution.
     pub workspace_root: PathBuf,
     /// Optional persona / instructions prepended to the system prompt.
@@ -284,7 +317,7 @@ pub struct SpawnOptions {
     pub tmux_session: String,
     /// tmux window name. Defaults to the first 8 chars of the session UUID.
     pub window_name: Option<String>,
-    /// How long to wait for the transcript file to appear after launching claude.
+    /// How long to wait for the input prompt after launching claude.
     pub ready_timeout: Duration,
     /// If `Some(uuid)`, resume that existing claude session. If `None`, a
     /// fresh UUID is generated and a new session is started.
@@ -343,92 +376,78 @@ pub struct AskOptions {
     pub await_turn_complete: bool,
 }
 
-impl Session {
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
-    /// tmux `session:window` target — debugging/attach surface only.
-    pub fn tmux_target(&self) -> &str {
-        &self.tmux_target
-    }
-
-    pub fn transcript_path(&self) -> &Path {
-        &self.transcript_path
+impl AskOptions {
+    fn turn_wait(&self) -> TurnWait {
+        TurnWait {
+            max_wait: self.max_wait,
+            quiescent_window: self.quiescent_window,
+            await_turn_complete: self.await_turn_complete,
+        }
     }
 }
 
 impl Session {
-    /// Spawn `claude` interactively inside a tmux window, returning a handle
-    /// once the transcript file exists (i.e. claude has booted enough to
-    /// accept input).
+    pub fn session_id(&self) -> &str {
+        self.run.agent_ref().session_id()
+    }
+
+    /// The runner this session runs in.
+    pub fn runner(&self) -> RunnerId {
+        self.run.agent_ref().runner()
+    }
+
+    /// tmux `session:window` target — debugging/attach surface only. `None`
+    /// for a runner without a window (Codex).
+    pub fn tmux_target(&self) -> Option<&str> {
+        match &self.run {
+            Run::ClaudeCode(r) => Some(&r.tmux_target),
+            Run::Codex(_) => None,
+        }
+    }
+
+    /// The session's transcript file. `None` for a runner without one
+    /// (Codex runs with `--ephemeral`).
+    pub fn transcript_path(&self) -> Option<&Path> {
+        match &self.run {
+            Run::ClaudeCode(r) => Some(&r.transcript_path),
+            Run::Codex(_) => None,
+        }
+    }
+
+    /// The Claude Code run, or the named "unsupported" error for callers
+    /// that need its window and transcript (the task worker, the node
+    /// daemon, `SessionProfile::run_one_shot`).
+    pub fn require_window(&self) -> Result<(&str, &Path)> {
+        match &self.run {
+            Run::ClaudeCode(r) => Ok((&r.tmux_target, &r.transcript_path)),
+            Run::Codex(_) => Err(unsupported(RunnerId::Codex, Operation::Window)),
+        }
+    }
+}
+
+impl Session {
+    /// Start a session in the runner `opts.runner` names and return it once
+    /// it can take its first prompt. A start that fails returns a named
+    /// [`crate::runner::StartError`] in the error chain and leaves nothing
+    /// running.
     pub async fn spawn(opts: SpawnOptions) -> Result<Self> {
-        let (session_id, resuming) = match opts.resume_session_id.clone() {
-            Some(id) => (id, true),
-            None => (uuid::Uuid::new_v4().to_string(), false),
-        };
-        let window_name = opts
-            .window_name
-            .clone()
-            .unwrap_or_else(|| session_id.chars().take(8).collect());
-
-        ensure_tmux_session(&opts.tmux_session).await?;
-        let transcript_path = transcript_path_for(&opts.workspace_root, &session_id);
-
-        // Launch with the configured/default model first; if it boots into a
-        // fatal model-unavailable banner, retry ONCE with the fallback model
-        // (fable-5 incident 2026-06-13). Both attempts kill their window on
-        // any failure so retries can't leak windows.
-        let fb = fallback_model();
-        let target = match Self::launch_window(&opts, &session_id, resuming, &window_name, None)
-            .await?
-        {
-            Some(t) => t,
-            None => {
-                tracing::warn!(
-                    "session spawn: configured/default model unavailable — retrying with fallback model {fb}"
-                );
-                match Self::launch_window(&opts, &session_id, resuming, &window_name, Some(&fb))
-                    .await?
-                {
-                    Some(t) => t,
-                    None => anyhow::bail!(
-                        "session spawn: both the configured/default model and the fallback \
-                         model {fb} are unavailable (set NUCLEUS_CLAUDE_FALLBACK_MODEL to a \
-                         model you can use)"
-                    ),
-                }
-            }
-        };
-
-        // CRITICAL: when --resume'ing, the transcript file already has all
-        // the prior turns. If we start reading from offset 0, wait_for_assistant
-        // sees those as "current" content, marks haveAssistant=true on the
-        // first poll, then triggers the quiescent extractor after 3s of
-        // (silent) new-bytes-waiting — pulling the LAST historical assistant
-        // text instead of the response to the current ask. Pin the cursor to
-        // the file's current size at spawn time so we only ever consider
-        // content appended AFTER this Session was created.
-        let cursor = if resuming {
-            tokio::fs::metadata(&transcript_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0)
-        } else {
-            0
+        let run = match opts.runner {
+            RunnerId::ClaudeCode => Run::ClaudeCode(ClaudeCodeRun::start(&opts).await?),
+            RunnerId::Codex => Run::Codex(crate::runner::codex::CodexRun::start(&opts).await?),
         };
 
         // Run-log: append an in-flight row pointing at the transcript so the
         // raw output is recoverable after the window is killed (ADR-016).
         // Best-effort — never fail a spawn because the index couldn't write.
+        // A runner without a window and transcript writes no row.
         let run_id = uuid::Uuid::new_v4().to_string();
-        if let Some(agent) = &opts.agent_label {
+        if let (Some(agent), Run::ClaudeCode(r)) = (&opts.agent_label, &run) {
             let row = crate::runlog::RunRow {
                 run_id: run_id.clone(),
                 agent: agent.clone(),
-                session_id: session_id.clone(),
-                transcript_path: transcript_path.to_string_lossy().into_owned(),
-                tmux_target: target.clone(),
+                session_id: r.session_id.clone(),
+                transcript_path: r.transcript_path.to_string_lossy().into_owned(),
+                tmux_target: r.tmux_target.clone(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ended_at: None,
                 ok: None,
@@ -441,118 +460,29 @@ impl Session {
         }
 
         Ok(Self {
-            session_id,
-            tmux_target: target,
-            transcript_path,
-            cursor,
-            agent_label: opts.agent_label.clone(),
+            run,
+            agent_label: if matches!(opts.runner, RunnerId::ClaudeCode) { opts.agent_label.clone() } else { None },
             run_id,
             workspace_root: opts.state_root.clone().unwrap_or_else(|| opts.workspace_root.clone()),
-            spawn_opts: opts,
             daily: None,
             last_submit: None,
             last_turn: None,
         })
     }
 
-    /// Create one tmux window running `claude`, dismiss the trust prompt,
-    /// wait for the TUI, and check for a fatal model-unavailable banner.
-    /// Returns:
-    ///   `Ok(Some(target))` — ready, model usable
-    ///   `Ok(None)`         — model unavailable (window killed; caller may
-    ///                        retry with the fallback model)
-    ///   `Err(e)`           — hard spawn failure (window killed)
-    /// `model_override` passes `--model`; `None` uses the configured/default.
-    async fn launch_window(
-        opts: &SpawnOptions,
-        session_id: &str,
-        resuming: bool,
-        window_name: &str,
-        model_override: Option<&str>,
-    ) -> Result<Option<String>> {
-        let claude_args = build_claude_args(session_id, resuming, opts, model_override);
-        let env = session_env(opts)?;
-        let inner = format!(
-            "cd {} && {}{} {}",
-            shell_quote(&opts.workspace_root.to_string_lossy()),
-            env_prefix(&env)?,
-            shell_quote(&claude_bin()),
-            claude_args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
-        );
-
-        // Target the window by its server-unique id (`@N`), never by
-        // `session:name`. Window names aren't unique — a stale window left
-        // by a previous process (or a failed spawn) shares the chat-key
-        // name, and tmux refuses ambiguous name matches outright (`can't
-        // find window`). That made every capture/paste/kill fail and leaked
-        // one more duplicate per message (2026-06-11 WhatsApp DM outage).
-        // The name stays purely cosmetic, for `tmux attach` debuggability.
-        let out = Command::new("tmux")
-            .args([
-                "new-window",
-                "-t",
-                &opts.tmux_session,
-                "-n",
-                window_name,
-                "-P",
-                "-F",
-                "#{window_id}",
-                &inner,
-            ])
-            .output()
-            .await
-            .context("tmux new-window")?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "tmux new-window failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let target = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !(target.starts_with('@') && target[1..].chars().all(|c| c.is_ascii_digit())) {
-            anyhow::bail!("tmux new-window returned unexpected window id: {target:?}");
-        }
-
-        let kill = |t: String| async move {
-            let _ = Command::new("tmux").args(["kill-window", "-t", &t]).output().await;
-        };
-
-        // First-time visits to a cwd show a "trust this folder?" prompt that
-        // blocks claude from booting. Any readiness failure must kill the
-        // window we just created or repeated retries leak windows.
-        if let Err(e) = dismiss_trust_prompt_if_present(&target, Duration::from_secs(5)).await {
-            kill(target).await;
-            return Err(e);
-        }
-        // Claude only creates the transcript file when it gets its first
-        // message. Wait instead for the TUI to render the input prompt — at
-        // that point send-keys is safe.
-        if let Err(e) = wait_for_tui_ready(&target, opts.ready_timeout).await {
-            kill(target).await;
-            return Err(e);
-        }
-        // Small extra beat for cursor positioning — also lets the
-        // model-unavailable banner finish rendering before we check.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let pane = Command::new("tmux")
-            .args(["capture-pane", "-t", &target, "-p"])
-            .output()
-            .await
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        if pane_shows_model_error(&pane) {
-            kill(target).await;
-            return Ok(None);
-        }
-
-        Ok(Some(target))
-    }
-
-    /// Send a user message and wait for claude's next assistant reply. Blocks
+    /// Send a user message and wait for the session's next reply. Blocks
     /// for at most `opts.max_wait`.
-    /// Refuses a message over [`MAX_TYPED_PROMPT_BYTES`] before typing.
+    /// Claude Code: refuses a message over [`MAX_TYPED_PROMPT_BYTES`] before
+    /// typing. Codex: one ask per run (a second one is unsupported).
     pub async fn ask(&mut self, message: &str, opts: AskOptions) -> Result<String> {
+        if let Run::Codex(run) = &mut self.run {
+            let mark = run.submit(message, opts.quiescent_window).await?;
+            self.last_turn = Some((mark.offset, mark.started_at));
+            run.wait_turn_end(&mark, opts.turn_wait()).await?;
+            let reply = run.read_result().await?;
+            self.record_daily_session().await;
+            return Ok(reply);
+        }
         check_prompt_size(message)?;
         // A retry below belongs to the same turn: its start stays the first
         // attempt's.
@@ -586,7 +516,9 @@ impl Session {
                     "ask: {} — relaunching on fallback model {fb} and re-asking once",
                     kind.describe()
                 );
-                self.respawn_on_fallback(&fb).await?;
+                if let Run::ClaudeCode(run) = &mut self.run {
+                    run.respawn_on_fallback(&fb).await?;
+                }
             }
             InfraError::Api => {
                 // Transient. The window is fine — wait for the far side to
@@ -628,117 +560,28 @@ impl Session {
         if d.recorded {
             return;
         }
-        match crate::chore_state::set_daily_session(
-            &self.workspace_root,
-            &d.key,
-            &d.date,
-            &self.session_id,
-        )
-        .await
-        {
+        let session_id = self.run.agent_ref().session_id().to_string();
+        match crate::chore_state::set_daily_session(&self.workspace_root, &d.key, &d.date, &session_id).await {
             Ok(()) => d.recorded = true,
             Err(e) => tracing::warn!(key = %d.key, err = %e, "daily-session record failed"),
         }
     }
 
-    /// Kill this session's window and relaunch it on `model`, resuming the
-    /// same session id so a pooled chat keeps its history. Only `ask`'s
-    /// model-failure path calls this.
-    async fn respawn_on_fallback(&mut self, model: &str) -> Result<()> {
-        let _ = Command::new("tmux")
-            .args(["kill-window", "-t", &self.tmux_target])
-            .output()
-            .await;
-        let window_name = self
-            .spawn_opts
-            .window_name
-            .clone()
-            .unwrap_or_else(|| self.session_id.chars().take(8).collect());
-        // `--resume` on the same id: the transcript already holds the
-        // conversation, including the turn that just failed.
-        let target = Self::launch_window(
-            &self.spawn_opts,
-            &self.session_id,
-            true,
-            &window_name,
-            Some(model),
-        )
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!("respawn: fallback model {model} is unavailable at boot too")
-        })?;
-        self.tmux_target = target;
-        // Same reason as spawn's resuming branch — pin past the existing
-        // transcript so the retry can't read the failed turn back as its own
-        // reply.
-        self.cursor = tokio::fs::metadata(&self.transcript_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(self.cursor);
-        Ok(())
-    }
-
-    /// One send-and-wait round trip. `ask` wraps this with the model-failure
+    /// One send-and-wait round trip on the Claude Code runner, through the
+    /// runner interface's steps. `ask` wraps this with the model-failure
     /// retry; nothing else should call it.
     async fn ask_once(&mut self, message: &str, opts: &AskOptions) -> Result<String> {
-        // Wait for the transcript to be quiet for `quiescent_window` before
-        // snapshotting the cursor. Claude can keep writing after the
-        // previous `wait_for_assistant` returned (late tool outputs,
-        // continuation tokens), and without this settle the next ask reads
-        // from a stale offset and returns trailing content from the prior
-        // turn — the classic "one message late" symptom.
-        let from = wait_for_transcript_quiet(&self.transcript_path, opts.quiescent_window)
-            .await
-            .unwrap_or(self.cursor);
+        let Run::ClaudeCode(run) = &mut self.run else {
+            return Err(unsupported(RunnerId::Codex, Operation::Submit));
+        };
+        let mark = run.settle(opts.quiescent_window).await;
         if self.last_turn.is_none() {
-            self.last_turn = Some((from, chrono::Utc::now()));
+            self.last_turn = Some((mark.offset, mark.started_at));
         }
-        let payload = with_date_preamble(message);
-        // Size the transcript BEFORE sending: growth past this mark is proof
-        // claude accepted the message.
-        let pre_send_len = tokio::fs::metadata(&self.transcript_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        // Typed, not pasted (ADR-033): a paste reaches the model wrapped in
-        // `<pasted_content>`, which Claude Code treats as text the user may
-        // not have written.
-        let submitted = type_and_submit_verified(
-            &self.tmux_target,
-            &payload,
-            Some((self.transcript_path.as_path(), pre_send_len)),
-        )
-        .await;
-        if let Ok(outcome) = &submitted {
-            self.last_submit = Some(outcome.clone());
-        }
-        if let Err(e) = submitted {
-            // A wedged TUI (submit verified to have NOT landed after the full
-            // recovery ladder) is unrecoverable from outside: kill the window
-            // so is_alive() fails and pool callers respawn with --resume,
-            // and fail THIS turn loudly instead of timing out against a
-            // black hole (operator DMs silently piling up, 2026-07-18).
-            if format!("{e:#}").contains("input wedged") {
-                let _ = Command::new("tmux")
-                    .args(["kill-window", "-t", &self.tmux_target])
-                    .output()
-                    .await;
-            }
-            return Err(e);
-        }
-        let reply = wait_for_assistant(
-            &self.transcript_path,
-            from,
-            opts.max_wait,
-            opts.quiescent_window,
-            opts.await_turn_complete,
-        )
-        .await?;
-        self.cursor = tokio::fs::metadata(&self.transcript_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(self.cursor);
-        Ok(reply)
+        let outcome = run.type_prompt(&with_date_preamble(message)).await?;
+        self.last_submit = Some(outcome);
+        run.wait_turn_end(&mark, opts.turn_wait()).await?;
+        run.read_result().await
     }
 
     /// Type `message` (with the date preamble) as keyboard input and submit
@@ -746,38 +589,18 @@ impl Session {
     /// caller follows the transcript from the returned byte offset with a
     /// [`crate::turn_tracker::TurnTracker`]. Used by callers that need the
     /// whole turn (progress, background tasks, cancel) instead of one reply —
-    /// the ADR-033 task worker.
+    /// the ADR-033 task worker. Claude Code only.
     /// Refuses a message over [`MAX_TYPED_PROMPT_BYTES`] before typing.
     pub async fn submit_typed(&mut self, message: &str) -> Result<u64> {
+        let Run::ClaudeCode(run) = &mut self.run else {
+            return Err(unsupported(RunnerId::Codex, Operation::Window));
+        };
         check_prompt_size(message)?;
-        let from = wait_for_transcript_quiet(&self.transcript_path, Duration::from_secs(3))
-            .await
-            .unwrap_or(self.cursor);
-        let payload = with_date_preamble(message);
-        let pre_send_len = tokio::fs::metadata(&self.transcript_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let submitted = type_and_submit_verified(
-            &self.tmux_target,
-            &payload,
-            Some((self.transcript_path.as_path(), pre_send_len)),
-        )
-        .await;
-        if let Ok(outcome) = &submitted {
-            self.last_submit = Some(outcome.clone());
-        }
-        if let Err(e) = submitted {
-            if format!("{e:#}").contains("input wedged") {
-                let _ = Command::new("tmux")
-                    .args(["kill-window", "-t", &self.tmux_target])
-                    .output()
-                    .await;
-            }
-            return Err(e);
-        }
-        self.cursor = from;
-        Ok(from)
+        let mark = run.settle(Duration::from_secs(3)).await;
+        let outcome = run.type_prompt(&with_date_preamble(message)).await?;
+        self.last_submit = Some(outcome);
+        run.cursor = mark.offset;
+        Ok(mark.offset)
     }
 
     /// What the most recent typed submit observed: how the harness recorded
@@ -794,11 +617,13 @@ impl Session {
 
     /// The tool failures of the most recent `ask`'s turn that no later
     /// success of the same tool answered (ADR-044 §1). Empty before the
-    /// first ask or when the transcript cannot be read.
+    /// first ask, when the transcript cannot be read, and for a runner
+    /// without a transcript.
     /// Reads only the turn's part of the transcript, off the async worker.
     pub async fn last_turn_tool_failures(&self) -> Vec<String> {
         let Some((from, _)) = self.last_turn else { return Vec::new() };
-        crate::checked_output::failures::tool_failures_in_transcript_async(&self.transcript_path, from, None)
+        let Some(path) = self.transcript_path() else { return Vec::new() };
+        crate::checked_output::failures::tool_failures_in_transcript_async(path, from, None)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(err = %e, "reading the turn's tool failures failed");
@@ -806,65 +631,85 @@ impl Session {
             })
     }
 
+    /// Whether the most recent turn ended with a clean final reply: Claude
+    /// Code, the transcript ends on a text-only assistant message
+    /// ([`transcript_ends_with_clean_reply_async`]); Codex, the run exited
+    /// 0 with a non-empty last message.
+    pub async fn ended_clean(&self) -> bool {
+        match &self.run {
+            Run::ClaudeCode(r) => transcript_ends_with_clean_reply_async(&r.transcript_path).await,
+            Run::Codex(r) => r.ended_clean(),
+        }
+    }
+
     /// Send one Escape (stop the running turn or compaction) and wait until
     /// the transcript is quiet. Only one: a second Escape in a row opens
-    /// Claude Code's message-rewind list.
-    pub async fn interrupt(&mut self) {
-        let _ = send_keys(&self.tmux_target, "Escape").await;
-        self.cursor = wait_for_transcript_quiet(&self.transcript_path, Duration::from_secs(3))
+    /// Claude Code's message-rewind list. Claude Code only.
+    pub async fn interrupt(&mut self) -> Result<()> {
+        let Run::ClaudeCode(run) = &mut self.run else {
+            return Err(unsupported(RunnerId::Codex, Operation::Interrupt));
+        };
+        let _ = send_keys(&run.tmux_target, "Escape").await;
+        run.cursor = wait_for_transcript_quiet(&run.transcript_path, Duration::from_secs(3))
             .await
-            .unwrap_or(self.cursor);
+            .unwrap_or(run.cursor);
+        Ok(())
     }
 
     /// Type `/compact` into the session and wait until the transcript
     /// records its compact_boundary (the daily compaction, ADR-025). The
     /// command is typed as it is, without the date preamble. On timeout the
     /// call fails and the compaction may still run; the caller stops it with
-    /// [`Self::interrupt`]. The session id does not change.
+    /// [`Self::interrupt`]. The session id does not change. Claude Code only.
     pub async fn compact(&mut self, timeout: Duration) -> Result<()> {
+        let Run::ClaudeCode(run) = &mut self.run else {
+            return Err(unsupported(RunnerId::Codex, Operation::Compact));
+        };
         // The previous turn may still be writing its last records; a command
         // typed into a busy session is queued instead of run.
-        let from = wait_for_transcript_quiet(&self.transcript_path, Duration::from_secs(3))
+        let from = wait_for_transcript_quiet(&run.transcript_path, Duration::from_secs(3))
             .await
-            .unwrap_or(self.cursor);
+            .unwrap_or(run.cursor);
         let submitted = type_and_submit_verified(
-            &self.tmux_target,
+            &run.tmux_target,
             COMPACT_COMMAND,
-            Some((self.transcript_path.as_path(), from)),
+            Some((run.transcript_path.as_path(), from)),
         )
         .await;
         if let Err(e) = submitted {
             if format!("{e:#}").contains("input wedged") {
                 let _ = Command::new("tmux")
-                    .args(["kill-window", "-t", &self.tmux_target])
+                    .args(["kill-window", "-t", &run.tmux_target])
                     .output()
                     .await;
             }
             return Err(e).context("type /compact");
         }
-        if !wait_for_compaction(&self.transcript_path, from, timeout).await {
+        if !wait_for_compaction(&run.transcript_path, from, timeout).await {
             anyhow::bail!("/compact wrote no compact_boundary within {} s", timeout.as_secs());
         }
-        self.cursor = wait_for_transcript_quiet(&self.transcript_path, Duration::from_secs(3))
+        run.cursor = wait_for_transcript_quiet(&run.transcript_path, Duration::from_secs(3))
             .await
-            .unwrap_or(self.cursor);
+            .unwrap_or(run.cursor);
         Ok(())
     }
 
-    /// True while the underlying tmux window still exists. A window can die
-    /// without the pool noticing (claude crash, manual kill, `claude update`
-    /// swapping the binary, operator cleanup) — callers must check before
-    /// reusing a pooled session instead of timing out against a ghost.
+    /// True while the session's program still runs. Claude Code: the tmux
+    /// window exists. A window can die without the pool noticing (claude
+    /// crash, manual kill, `claude update` swapping the binary, operator
+    /// cleanup) — callers must check before reusing a pooled session instead
+    /// of timing out against a ghost.
     ///
     /// The check lists every window id on the server and looks for this one.
     /// `display-message -t <missing id>` cannot be used: tmux 3.7 exits 0 for
     /// a window that no longer exists, so a killed window read as alive
     /// (2026-11-07 WhatsApp DM outage).
     pub async fn is_alive(&self) -> bool {
-        window_exists(&self.tmux_target).await
+        self.run.agent_ref().is_alive().await
     }
 
-    /// Kill the tmux window (and the claude inside it).
+    /// Stop the session's program (Claude Code: kill the tmux window and the
+    /// claude inside it).
     ///
     /// Finalizes the run-log row (sets `ended_at`, `ok = true`) — `ok` means
     /// "closed cleanly", which is true on every explicit close. A run that
@@ -872,7 +717,7 @@ impl Session {
     /// reads as "ran, outcome unknown". Error-tracking proper is out of scope
     /// (ADR-016): for scheduled agents the launchd exit code carries it; for
     /// fires the diary + ⚠️ alert do.
-    pub async fn close(self) -> Result<()> {
+    pub async fn close(mut self) -> Result<()> {
         if let Some(agent) = &self.agent_label {
             if let Err(e) =
                 crate::runlog::record_end(&self.workspace_root, agent, &self.run_id, true)
@@ -880,12 +725,289 @@ impl Session {
                 tracing::warn!("run-log record_end failed for {agent}: {e:#}");
             }
         }
+        self.run.agent().stop().await;
+        Ok(())
+    }
+}
+
+/// The Claude Code implementation of the runner interface: `claude`
+/// (never `claude -p`, Rule 4) in a tmux window, prompts typed as keyboard
+/// input, replies read from the session transcript.
+pub struct ClaudeCodeRun {
+    session_id: String,
+    /// tmux window id (`@N`). Used as the `-t` value for every command.
+    tmux_target: String,
+    /// Path to the claude transcript file we tail.
+    transcript_path: PathBuf,
+    /// Byte offset into the transcript; we only read past this on each `ask`.
+    cursor: u64,
+    /// The options this run started with, kept to relaunch on the fallback
+    /// model.
+    opts: SpawnOptions,
+    /// The reply of the turn that ended last, until it is read.
+    last_reply: Option<String>,
+}
+
+impl ClaudeCodeRun {
+    /// Start + readiness: launch `claude` in a tmux window and return once
+    /// its input prompt shows. Launch with the configured/default model
+    /// first; if it boots into a fatal model-unavailable banner, retry ONCE
+    /// with the fallback model (fable-5 incident 2026-06-13). Both attempts
+    /// kill their window on any failure so retries can't leak windows.
+    async fn start(opts: &SpawnOptions) -> Result<Self> {
+        let (session_id, resuming) = match opts.resume_session_id.clone() {
+            Some(id) => (id, true),
+            None => (uuid::Uuid::new_v4().to_string(), false),
+        };
+        let window_name = opts
+            .window_name
+            .clone()
+            .unwrap_or_else(|| session_id.chars().take(8).collect());
+
+        ensure_tmux_session(&opts.tmux_session).await?;
+        let transcript_path = transcript_path_for(&opts.workspace_root, &session_id);
+
+        let fb = fallback_model();
+        let target = match launch_window(opts, &session_id, resuming, &window_name, None).await? {
+            Some(t) => t,
+            None => {
+                tracing::warn!(
+                    "session spawn: configured/default model unavailable — retrying with fallback model {fb}"
+                );
+                match launch_window(opts, &session_id, resuming, &window_name, Some(&fb)).await? {
+                    Some(t) => t,
+                    None => anyhow::bail!(
+                        "session spawn: both the configured/default model and the fallback \
+                         model {fb} are unavailable (set NUCLEUS_CLAUDE_FALLBACK_MODEL to a \
+                         model you can use)"
+                    ),
+                }
+            }
+        };
+
+        // CRITICAL: when --resume'ing, the transcript file already has all
+        // the prior turns. If we start reading from offset 0, wait_for_assistant
+        // sees those as "current" content, marks haveAssistant=true on the
+        // first poll, then triggers the quiescent extractor after 3s of
+        // (silent) new-bytes-waiting — pulling the LAST historical assistant
+        // text instead of the response to the current ask. Pin the cursor to
+        // the file's current size at spawn time so we only ever consider
+        // content appended AFTER this Session was created.
+        let cursor = if resuming {
+            tokio::fs::metadata(&transcript_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(Self { session_id, tmux_target: target, transcript_path, cursor, opts: opts.clone(), last_reply: None })
+    }
+
+    /// Wait for the transcript to be quiet for `settle` before snapshotting
+    /// the cursor. Claude can keep writing after the previous
+    /// `wait_for_assistant` returned (late tool outputs, continuation
+    /// tokens), and without this settle the next ask reads from a stale
+    /// offset and returns trailing content from the prior turn — the classic
+    /// "one message late" symptom.
+    async fn settle(&mut self, settle: Duration) -> TurnMark {
+        let offset = wait_for_transcript_quiet(&self.transcript_path, settle).await.unwrap_or(self.cursor);
+        TurnMark { offset, started_at: chrono::Utc::now() }
+    }
+
+    /// Type `payload` and submit it, verified against the transcript.
+    /// Typed, not pasted (ADR-033): a paste reaches the model wrapped in
+    /// `<pasted_content>`, which Claude Code treats as text the user may
+    /// not have written.
+    async fn type_prompt(&mut self, payload: &str) -> Result<SubmitOutcome> {
+        // Size the transcript BEFORE sending: growth past this mark is proof
+        // claude accepted the message.
+        let pre_send_len = tokio::fs::metadata(&self.transcript_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let submitted = type_and_submit_verified(
+            &self.tmux_target,
+            payload,
+            Some((self.transcript_path.as_path(), pre_send_len)),
+        )
+        .await;
+        if let Err(e) = &submitted {
+            // A wedged TUI (submit verified to have NOT landed after the full
+            // recovery ladder) is unrecoverable from outside: kill the window
+            // so is_alive() fails and pool callers respawn with --resume,
+            // and fail THIS turn loudly instead of timing out against a
+            // black hole (operator DMs silently piling up, 2026-07-18).
+            if format!("{e:#}").contains("input wedged") {
+                let _ = Command::new("tmux")
+                    .args(["kill-window", "-t", &self.tmux_target])
+                    .output()
+                    .await;
+            }
+        }
+        submitted
+    }
+
+    /// Kill this session's window and relaunch it on `model`, resuming the
+    /// same session id so a pooled chat keeps its history. Only `ask`'s
+    /// model-failure path calls this.
+    async fn respawn_on_fallback(&mut self, model: &str) -> Result<()> {
         let _ = Command::new("tmux")
             .args(["kill-window", "-t", &self.tmux_target])
             .output()
             .await;
+        let window_name = self
+            .opts
+            .window_name
+            .clone()
+            .unwrap_or_else(|| self.session_id.chars().take(8).collect());
+        // `--resume` on the same id: the transcript already holds the
+        // conversation, including the turn that just failed.
+        let target = launch_window(&self.opts, &self.session_id, true, &window_name, Some(model))
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("respawn: fallback model {model} is unavailable at boot too")
+            })?;
+        self.tmux_target = target;
+        // Same reason as spawn's resuming branch — pin past the existing
+        // transcript so the retry can't read the failed turn back as its own
+        // reply.
+        self.cursor = tokio::fs::metadata(&self.transcript_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(self.cursor);
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl AgentRun for ClaudeCodeRun {
+    fn runner(&self) -> RunnerId {
+        RunnerId::ClaudeCode
+    }
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    async fn submit(&mut self, prompt: &str, settle: Duration) -> Result<TurnMark> {
+        check_prompt_size(prompt)?;
+        let mark = self.settle(settle).await;
+        self.type_prompt(&with_date_preamble(prompt)).await?;
+        Ok(mark)
+    }
+    async fn wait_turn_end(&mut self, mark: &TurnMark, wait: TurnWait) -> Result<()> {
+        let reply = wait_for_assistant(
+            &self.transcript_path,
+            mark.offset,
+            wait.max_wait,
+            wait.quiescent_window,
+            wait.await_turn_complete,
+        )
+        .await?;
+        self.cursor = tokio::fs::metadata(&self.transcript_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(self.cursor);
+        self.last_reply = Some(reply);
+        Ok(())
+    }
+    async fn read_result(&mut self) -> Result<String> {
+        self.last_reply.take().ok_or_else(|| anyhow::anyhow!("no turn has ended since the last read"))
+    }
+    async fn is_alive(&self) -> bool {
+        window_exists(&self.tmux_target).await
+    }
+    async fn stop(&mut self) {
+        let _ = Command::new("tmux")
+            .args(["kill-window", "-t", &self.tmux_target])
+            .output()
+            .await;
+    }
+}
+
+/// Create one tmux window running `claude`, answer or refuse the start
+/// screens ([`crate::runner::start_screens`]), wait for the input prompt,
+/// wait out the one-time auto-mode notice, and check for a fatal
+/// model-unavailable banner.
+/// Returns:
+///   `Ok(Some(target))` — ready, model usable
+///   `Ok(None)`         — model unavailable (window killed; caller may
+///                        retry with the fallback model)
+///   `Err(e)`           — hard spawn failure (window killed); a screen the
+///                        table names is a [`crate::runner::StartError`]
+/// `model_override` passes `--model`; `None` uses `opts.model`.
+async fn launch_window(
+    opts: &SpawnOptions,
+    session_id: &str,
+    resuming: bool,
+    window_name: &str,
+    model_override: Option<&str>,
+) -> Result<Option<String>> {
+    let env = session_env(opts)?;
+    let bin = claude_program(opts)?;
+    // Target the window by its server-unique id (`@N`), never by
+    // `session:name`. Window names aren't unique — a stale window left
+    // by a previous process (or a failed spawn) shares the chat-key
+    // name, and tmux refuses ambiguous name matches outright (`can't
+    // find window`). That made every capture/paste/kill fail and leaked
+    // one more duplicate per message (2026-06-11 WhatsApp DM outage).
+    // The name stays purely cosmetic, for `tmux attach` debuggability.
+    let new_window = new_window_args(opts, session_id, resuming, window_name, model_override, &env, &bin)?;
+    let out = Command::new("tmux").args(&new_window).output().await.context("tmux new-window")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "tmux new-window failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let target = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !(target.starts_with('@') && target[1..].chars().all(|c| c.is_ascii_digit())) {
+        anyhow::bail!("tmux new-window returned unexpected window id: {target:?}");
+    }
+
+    let kill = |t: String| async move {
+        let _ = Command::new("tmux").args(["kill-window", "-t", &t]).output().await;
+    };
+
+    // First-time visits to a cwd show a "trust this folder?" prompt that
+    // blocks claude from booting. Any readiness failure must kill the
+    // window we just created or repeated retries leak windows.
+    if let Err(e) = dismiss_trust_prompt_if_present(&target, Duration::from_secs(5)).await {
+        kill(target).await;
+        return Err(e);
+    }
+    // Claude only creates the transcript file when it gets its first
+    // message. Wait instead for the TUI to render the input prompt — at
+    // that point send-keys is safe.
+    if let Err(e) = wait_for_tui_ready(&target, opts.ready_timeout).await {
+        kill(target).await;
+        return Err(e);
+    }
+    // Small extra beat for cursor positioning — also lets the
+    // model-unavailable banner finish rendering before we check.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The first session in a configuration folder in auto mode gets a
+    // one-time notice appended after its start; a prompt typed while it
+    // renders was lost (test-instance fourth run). Wait it out, bounded.
+    if crate::runner::start_screens::auto_mode_notice_possible(opts.permission_mode, read_claude_json(&env).as_deref()) {
+        if let Err(e) = wait_out_auto_mode_notice(&target, AUTO_NOTICE_APPEAR, AUTO_NOTICE_SETTLE, AUTO_NOTICE_MAX).await {
+            kill(target).await;
+            return Err(e);
+        }
+    }
+
+    let pane = Command::new("tmux")
+        .args(["capture-pane", "-t", &target, "-p"])
+        .output()
+        .await
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if pane_shows_model_error(&pane) {
+        kill(target).await;
+        return Ok(None);
+    }
+
+    Ok(Some(target))
 }
 
 // ---- pool ----
@@ -912,11 +1034,20 @@ pub struct PoolConfig {
     pub agent_label: Option<String>,
     /// The write sandbox every session of the pool gets (ADR-041 layer 2).
     pub sandbox: Option<crate::sandbox::SandboxSpec>,
+    /// The runner the pool's sessions start in (ADR-049 §4.2). A pool keeps
+    /// sessions across messages and compacts them, so it needs a runner
+    /// that has every operation (Claude Code).
+    pub runner: RunnerId,
+    /// The model the pool's sessions start with; `None` = the program's
+    /// configured default.
+    pub model: Option<String>,
 }
 
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
+            runner: RunnerId::ClaudeCode,
+            model: None,
             workspace_root: PathBuf::from("."),
             append_system_prompt: None,
             permission_mode: None,
@@ -1021,6 +1152,9 @@ impl SessionPool {
     /// How this pool spawns `chat_key`'s session (resuming `resume` when set).
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
+            runner: self.config.runner,
+            model: self.config.model.clone(),
+            program: None,
             workspace_root: self.config.workspace_root.clone(),
             append_system_prompt: self.config.append_system_prompt.clone(),
             permission_mode: self.config.permission_mode,
@@ -1047,6 +1181,11 @@ impl SessionPool {
         resume_session_id: Option<String>,
         ask_opts: AskOptions,
     ) -> Result<AskResult> {
+        // A pool keeps one session per chat across messages: its runner must
+        // take a further prompt into a running session.
+        if !self.config.runner.supports(Operation::SubmitFollowUp) {
+            return Err(unsupported(self.config.runner, Operation::SubmitFollowUp));
+        }
         let t0 = Instant::now();
         let mut resume_session_id = resume_session_id;
         let mut was_cold = false;
@@ -1291,7 +1430,7 @@ impl SessionPool {
         if result.is_err() {
             if let Some(session) = guard.session.as_mut() {
                 if session.is_alive().await {
-                    session.interrupt().await;
+                    let _ = session.interrupt().await;
                 }
             }
         }
@@ -1571,9 +1710,11 @@ pub(crate) fn build_claude_args(
     } else {
         vec!["--session-id".into(), session_id.into()]
     };
-    // Fallback-model retry only (fable-5 incident): normal spawns pass no
-    // --model and inherit the operator's configured/default model.
-    if let Some(model) = model_override {
+    // The session's model parameter (ADR-049 package "runner"), replaced
+    // by the fallback model on the fallback retry (fable-5 incident). Every
+    // caller passes `None` today, so normal spawns pass no --model and
+    // inherit the operator's configured/default model.
+    if let Some(model) = model_override.or(opts.model.as_deref()) {
         args.push("--model".into());
         args.push(model.into());
     }
@@ -1661,8 +1802,26 @@ pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> Pa
     crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
 }
 
-/// The start environment of a session's `claude` process.
+/// The start environment of a session's `claude` process, with `USER` and
+/// `LOGNAME` from the account database when this process lacks them
+/// ([`crate::runner::account`], CLAUDE.md Rule 5).
 pub(crate) fn session_env(opts: &SpawnOptions) -> Result<Vec<(String, String)>> {
+    session_env_with(opts, crate::runner::account::missing_in_process())
+}
+
+/// [`session_env`] with the account variables this process lacks given:
+/// added after everything else, never over a variable the caller set.
+pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String)>) -> Result<Vec<(String, String)>> {
+    let mut env = session_env_base(opts)?;
+    for (k, v) in account {
+        if !env.iter().any(|(e, _)| *e == k) {
+            env.push((k, v));
+        }
+    }
+    Ok(env)
+}
+
+fn session_env_base(opts: &SpawnOptions) -> Result<Vec<(String, String)>> {
     // Every session knows which registry agent it runs as; the operator
     // CLIs attribute its sends and scope its task access by it
     // (crate::agent_msg::ENV_AGENT, crate::caller).
@@ -1720,34 +1879,171 @@ fn window_listed(listing: &str, target: &str) -> bool {
 }
 
 async fn ensure_tmux_session(name: &str) -> Result<()> {
+    let account = crate::runner::account::account_name();
     let has = Command::new("tmux")
         .args(["has-session", "-t", name])
         .output()
         .await?;
-    if has.status.success() {
-        return Ok(());
+    if !has.status.success() {
+        // The server a new session may start inherits this process's
+        // environment and passes it to every window it opens; it must not carry
+        // a session's identity (crate::proc_tree::SESSION_VARS). It does carry
+        // USER and LOGNAME (Rule 5), from the account database when this
+        // process lacks them.
+        let mut cmd = Command::new("tmux");
+        cmd.args(["new-session", "-d", "-s", name]);
+        for var in crate::proc_tree::SESSION_VARS {
+            cmd.env_remove(var);
+        }
+        for (k, v) in crate::runner::account::missing_account_vars(|k| std::env::var(k).ok(), account.as_deref()) {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().await?;
+        // Two spawns that start at the same moment both see "no session" and
+        // both run new-session; the second fails with "duplicate session". The
+        // session exists either way, which is all this function promises.
+        if !out.status.success()
+            && !String::from_utf8_lossy(&out.stderr).contains("duplicate session")
+        {
+            anyhow::bail!(
+                "tmux new-session failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
     }
-    // The server a new session may start inherits this process's
-    // environment and passes it to every window it opens; it must not carry
-    // a session's identity (crate::proc_tree::SESSION_VARS).
-    let mut cmd = Command::new("tmux");
-    cmd.args(["new-session", "-d", "-s", name]);
-    for var in crate::proc_tree::SESSION_VARS {
-        cmd.env_remove(var);
-    }
-    let out = cmd.output().await?;
-    // Two spawns that start at the same moment both see "no session" and
-    // both run new-session; the second fails with "duplicate session". The
-    // session exists either way, which is all this function promises.
-    if !out.status.success()
-        && !String::from_utf8_lossy(&out.stderr).contains("duplicate session")
-    {
-        anyhow::bail!(
-            "tmux new-session failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    ensure_tmux_account_env(&[], account.as_deref()).await;
     Ok(())
+}
+
+/// A tmux server keeps the environment it started with: a server that an
+/// earlier process without USER started gives every later window no USER,
+/// whatever the process that opens the window has (seen on a real machine).
+/// Read the server's global environment and set the missing account
+/// variables in it, so this and every later window carry them. Best-effort:
+/// the window's own start environment also carries them when this process
+/// lacks them ([`session_env`]).
+/// `server`: extra tmux arguments that select the server (none: the default
+/// server, as every other tmux command here).
+async fn ensure_tmux_account_env(server: &[&str], account: Option<&str>) {
+    let Ok(out) = Command::new("tmux").args(server).args(["show-environment", "-g"]).output().await else { return };
+    if !out.status.success() {
+        return;
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for (k, v) in crate::runner::account::missing_in_tmux_listing(&listing, account) {
+        tracing::info!(var = %k, "tmux server lacks {k}; setting it from the account database");
+        let _ = Command::new("tmux").args(server).args(["set-environment", "-g", &k, &v]).output().await;
+    }
+}
+
+/// The `claude` binary a session starts: the options' program (hash checked
+/// right before the start) or [`claude_bin`].
+fn claude_program(opts: &SpawnOptions) -> Result<String> {
+    match &opts.program {
+        Some(p) => Ok(p.checked_path()?.to_string_lossy().into_owned()),
+        None => Ok(claude_bin()),
+    }
+}
+
+/// The `tmux new-window` arguments that start `claude` for a session: the
+/// shell command `cd <root> && env <vars> <claude> <args>`.
+pub(crate) fn new_window_args(
+    opts: &SpawnOptions,
+    session_id: &str,
+    resuming: bool,
+    window_name: &str,
+    model_override: Option<&str>,
+    env: &[(String, String)],
+    bin: &str,
+) -> Result<Vec<String>> {
+    let claude_args = build_claude_args(session_id, resuming, opts, model_override);
+    let inner = format!(
+        "cd {} && {}{} {}",
+        shell_quote(&opts.workspace_root.to_string_lossy()),
+        env_prefix(env)?,
+        shell_quote(bin),
+        claude_args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+    );
+    Ok(vec![
+        "new-window".into(),
+        "-t".into(),
+        opts.tmux_session.clone(),
+        "-n".into(),
+        window_name.into(),
+        "-P".into(),
+        "-F".into(),
+        "#{window_id}".into(),
+        inner,
+    ])
+}
+
+/// The text of the session's `.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`
+/// with the session's or this process's `CLAUDE_CONFIG_DIR`, else
+/// `~/.claude.json`), or `None` when it cannot be read. Read only.
+fn read_claude_json(env: &[(String, String)]) -> Option<String> {
+    let dir = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|v| !v.is_empty()));
+    let path = match dir {
+        Some(d) => PathBuf::from(d).join(".claude.json"),
+        None => PathBuf::from(std::env::var("HOME").ok()?).join(".claude.json"),
+    };
+    std::fs::read_to_string(path).ok()
+}
+
+/// How long the start waits for the one-time auto-mode notice to appear
+/// after the input prompt showed. Claude Code 2.1.327 appends it 800 ms
+/// after its screen starts, after loading two modules.
+const AUTO_NOTICE_APPEAR: Duration = Duration::from_secs(8);
+/// How long the screen must stay unchanged after the notice showed.
+const AUTO_NOTICE_SETTLE: Duration = Duration::from_secs(1);
+/// The whole wait's bound.
+const AUTO_NOTICE_MAX: Duration = Duration::from_secs(15);
+
+/// Wait until the one-time auto-mode notice has rendered and the screen has
+/// been unchanged for `settle`; return `Ok(true)`. `Ok(false)` when the
+/// notice did not appear within `appear` (nothing to wait for). The wait
+/// ends at `max` in any case. A failing start screen
+/// ([`crate::runner::start_screens::failing`]) ends it with its named error.
+/// The notice takes no key, and nothing is typed or pressed here.
+async fn wait_out_auto_mode_notice(target: &str, appear: Duration, settle: Duration, max: Duration) -> Result<bool> {
+    let start = Instant::now();
+    let mut seen = false;
+    let mut last = String::new();
+    let mut last_change = Instant::now();
+    loop {
+        let pane = Command::new("tmux")
+            .args(["capture-pane", "-t", target, "-p"])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if let Some(e) = crate::runner::start_screens::failing(&pane) {
+            return Err(e.into());
+        }
+        if pane != last {
+            last = pane;
+            last_change = Instant::now();
+        }
+        if !seen && crate::runner::start_screens::shows_auto_mode_notice(&last) {
+            seen = true;
+            last_change = Instant::now();
+        }
+        if seen && last_change.elapsed() >= settle {
+            return Ok(true);
+        }
+        if !seen && start.elapsed() >= appear {
+            return Ok(false);
+        }
+        if start.elapsed() >= max {
+            tracing::warn!(target, "the auto-mode notice screen did not settle within {max:?}; going on");
+            return Ok(seen);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn send_keys(target: &str, key: &str) -> Result<()> {
@@ -2465,7 +2761,12 @@ async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Res
             .output()
             .await?;
         let pane = String::from_utf8_lossy(&out.stdout);
-        if pane.contains("trust this folder") || pane.contains("trust this folder?") {
+        // A start screen that must fail ends the start at once, before any
+        // key is sent (crate::runner::start_screens).
+        if let Some(e) = start_screens::failing(&pane) {
+            return Err(e.into());
+        }
+        if start_screens::classify(&pane).map(|s| s.action) == Some(ScreenAction::AnswerTrust) {
             // Move the highlight onto the "Yes" row before confirming. The
             // default changed between CLI versions: 2.1.263 opens with
             // "❯ No, exit" highlighted, and a blind Enter there exits claude
@@ -2541,19 +2842,31 @@ async fn wait_for_input_settled(
 /// Three orphan tmux windows accumulated during one chat-session outage
 /// because the naive wait_for_tui_ready timed out on this picker without
 /// ever detecting it. Now: detect the picker, auto-dismiss with option 1
-/// (the default — "Resume from summary"), retry the readiness check. Any
-/// other recognized-but-unhandled prompt bails with a descriptive name
-/// so the caller can surface it instead of silently looping.
+/// (the default — "Resume from summary"), retry the readiness check. The
+/// screens and their actions are the table in
+/// [`crate::runner::start_screens`]: a screen that must fail ends the start
+/// at once with its named [`StartError`]; any other screen that keeps the
+/// prompt away fails at the timeout with [`StartError::NotReady`], which
+/// carries the screen's first lines.
 async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
     let start = Instant::now();
     let mut resume_dismiss_attempts: u8 = 0;
     const MAX_RESUME_DISMISSALS: u8 = 2;
+    let mut last_pane = String::new();
     while start.elapsed() < timeout {
         let out = Command::new("tmux")
             .args(["capture-pane", "-t", target, "-p"])
             .output()
             .await?;
-        let pane = String::from_utf8_lossy(&out.stdout);
+        let pane = String::from_utf8_lossy(&out.stdout).into_owned();
+
+        // A start screen that must fail (not logged in, the login picker, a
+        // directory confirmation without a rule) ends the start at once,
+        // also when the screen shows an input row: typing into it would
+        // leave the prompt waiting forever.
+        if let Some(e) = start_screens::failing(&pane) {
+            return Err(e.into());
+        }
 
         // Ready: input row + a marker that we're past boot. Status-line
         // text varies across versions ("auto mode on", "Try ..." hints).
@@ -2561,53 +2874,58 @@ async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
             return Ok(());
         }
 
-        // A cold claude can take longer than the trust-prompt dismisser's
-        // window to show the trust picker; answer it here too (Down onto
-        // "Yes", then Enter once the highlight is visibly there).
-        if pane.contains("trust this folder") {
-            let row = pane.lines().find(|l| l.trim_start().starts_with('❯')).unwrap_or("");
-            let key = if row.contains("No, exit") {
-                Some("Down")
-            } else if row.contains("Yes") {
-                Some("Enter")
-            } else {
-                None
-            };
-            if let Some(key) = key {
-                let _ = Command::new("tmux").args(["send-keys", "-t", target, key]).output().await;
+        match start_screens::classify(&pane).map(|s| s.action) {
+            // A cold claude can take longer than the trust-prompt dismisser's
+            // window to show the trust picker; answer it here too (Down onto
+            // "Yes", then Enter once the highlight is visibly there).
+            Some(ScreenAction::AnswerTrust) => {
+                let row = pane.lines().find(|l| l.trim_start().starts_with('❯')).unwrap_or("");
+                let key = if row.contains("No, exit") {
+                    Some("Down")
+                } else if row.contains("Yes") {
+                    Some("Enter")
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    let _ = Command::new("tmux").args(["send-keys", "-t", target, key]).output().await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                last_pane = pane;
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            continue;
-        }
-
-        // Resume-from-summary picker. Default option (1) is "Resume from
-        // summary" — what we want for long-lived chat sessions. Send "1"
-        // + Enter and let the next poll iteration see the real input row.
-        if pane.contains("Resume from summary") {
-            if resume_dismiss_attempts >= MAX_RESUME_DISMISSALS {
-                anyhow::bail!(
-                    "TUI blocked at interactive prompt: ResumeFromSummary (auto-dismiss failed after {} attempts)",
-                    MAX_RESUME_DISMISSALS
-                );
+            // Resume-from-summary picker. Default option (1) is "Resume from
+            // summary" — what we want for long-lived chat sessions. Send "1"
+            // + Enter and let the next poll iteration see the real input row.
+            Some(ScreenAction::AnswerResumeFromSummary) => {
+                if resume_dismiss_attempts >= MAX_RESUME_DISMISSALS {
+                    return Err(StartError::ResumePickerStuck { attempts: MAX_RESUME_DISMISSALS }.into());
+                }
+                resume_dismiss_attempts += 1;
+                let _ = Command::new("tmux")
+                    .args(["send-keys", "-t", target, "1"])
+                    .output()
+                    .await;
+                let _ = Command::new("tmux")
+                    .args(["send-keys", "-t", target, "Enter"])
+                    .output()
+                    .await;
+                // Settle delay before the next pane capture: dismissing
+                // the picker takes a beat to re-render the input row.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                last_pane = pane;
+                continue;
             }
-            resume_dismiss_attempts += 1;
-            let _ = Command::new("tmux")
-                .args(["send-keys", "-t", target, "1"])
-                .output()
-                .await;
-            let _ = Command::new("tmux")
-                .args(["send-keys", "-t", target, "Enter"])
-                .output()
-                .await;
-            // Settle delay before the next pane capture: dismissing
-            // the picker takes a beat to re-render the input row.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            continue;
+            _ => {}
         }
-
+        last_pane = pane;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    anyhow::bail!("TUI did not become ready within {:?}", timeout);
+    Err(StartError::NotReady {
+        waited: timeout,
+        screen: start_screens::first_lines(&last_pane, start_screens::SCREEN_LINES, start_screens::SCREEN_CHARS),
+    }
+    .into())
 }
 
 /// Poll the transcript file's size until it's been unchanged for
@@ -3231,6 +3549,9 @@ mod tests {
 
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
+            runner: RunnerId::ClaudeCode,
+            model: None,
+            program: None,
             workspace_root: workspace_root.to_path_buf(),
             append_system_prompt: None,
             permission_mode: None,
@@ -3482,9 +3803,75 @@ mod tests {
                     assert_eq!(build_claude_args("sid", resuming, c, model), previous_live_args("sid", resuming, c, model), "case {i}");
                 }
             }
-            assert_eq!(session_env(c).unwrap(), previous_live_env(c), "case {i}");
+            // A process that has USER and LOGNAME (launchd and systemd jobs)
+            // adds nothing.
+            assert_eq!(session_env_with(c, vec![]).unwrap(), previous_live_env(c), "case {i}");
+            // Package "runner": the tmux command that starts the window.
+            for resuming in [false, true] {
+                for model in [None, Some("claude-x")] {
+                    let env = session_env_with(c, vec![]).unwrap();
+                    let new = new_window_args(c, "sid", resuming, "win", model, &env, &claude_program(c).unwrap()).unwrap();
+                    assert_eq!(new, previous_new_window_args(c, "sid", resuming, "win", model), "case {i}");
+                }
+            }
         }
         assert!(session_env(&cases[1]).unwrap().contains(&("CLAUDE_CONFIG_DIR".into(), "/home/u/.claude-work".into())));
+    }
+
+    /// The `tmux new-window` arguments as launch_window built them before
+    /// package "runner" (copied from bb0b84fd).
+    fn previous_new_window_args(opts: &SpawnOptions, session_id: &str, resuming: bool, window_name: &str, model_override: Option<&str>) -> Vec<String> {
+        let claude_args = previous_live_args(session_id, resuming, opts, model_override);
+        let env = previous_live_env(opts);
+        let inner = format!(
+            "cd {} && {}{} {}",
+            shell_quote(&opts.workspace_root.to_string_lossy()),
+            env_prefix(&env).unwrap(),
+            shell_quote(&claude_bin()),
+            claude_args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+        );
+        ["new-window", "-t", &opts.tmux_session, "-n", window_name, "-P", "-F", "#{window_id}", &inner]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// Package "runner": the model parameter reaches `--model`; the fallback
+    /// retry's model replaces it.
+    #[test]
+    fn the_model_parameter_reaches_the_arguments() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut o = args_test_opts(ws.path(), vec![]);
+        o.model = Some("model-a".into());
+        let args = build_claude_args("sid", false, &o, None);
+        assert_eq!(&args[2..4], &["--model", "model-a"]);
+        let args = build_claude_args("sid", false, &o, Some("fallback-b"));
+        assert_eq!(&args[2..4], &["--model", "fallback-b"]);
+        assert_eq!(args.iter().filter(|a| *a == "--model").count(), 1);
+    }
+
+    /// Package "runner": a process without USER or LOGNAME gives the session
+    /// both, from the account database; a caller's value is kept.
+    #[test]
+    fn a_session_without_user_gets_it_from_the_account_database() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut o = args_test_opts(ws.path(), vec![]);
+        let account = crate::runner::account::missing_account_vars(|_| None, Some("acct"));
+        let env = session_env_with(&o, account.clone()).unwrap();
+        assert!(env.contains(&("USER".into(), "acct".into())));
+        assert!(env.contains(&("LOGNAME".into(), "acct".into())));
+        o.env = vec![("USER".into(), "caller".into())];
+        let env = session_env_with(&o, account).unwrap();
+        assert_eq!(env.iter().filter(|(k, _)| k == "USER").map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["caller"]);
+        // The real rule uses this process's environment and the database.
+        let real = session_env(&args_test_opts(ws.path(), vec![])).unwrap();
+        let name = crate::runner::account::account_name().unwrap();
+        for var in ["USER", "LOGNAME"] {
+            match std::env::var(var).ok().filter(|v| !v.is_empty()) {
+                Some(_) => assert!(!real.iter().any(|(k, _)| k == var)),
+                None => assert!(real.contains(&(var.to_string(), name.clone()))),
+            }
+        }
     }
 
     /// P2-10: the environment the launcher starts `claude` with carries the
@@ -3754,6 +4141,178 @@ mod tests {
             msg.contains("did not become ready"),
             "unexpected error message: {msg}"
         );
+    }
+
+    /// A fake `claude` for the start-screen tests: prints `first`, waits
+    /// `pause` seconds, prints `then`, and stays up. Never a real session.
+    fn fake_claude(dir: &Path, first: &str, pause: u32, then: &str) -> crate::runner::Program {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-claude");
+        let script = format!(
+            "#!/bin/sh\ncat <<'EOF1'\n{first}\nEOF1\nsleep {pause}\ncat <<'EOF2'\n{then}\nEOF2\nsleep 60\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::runner::Program { path, sha256: None }
+    }
+
+    fn fake_opts(ws: &Path, session: &str, program: crate::runner::Program) -> SpawnOptions {
+        let mut o = args_test_opts(ws, vec![]);
+        o.tmux_session = session.into();
+        o.program = Some(program);
+        o.ready_timeout = Duration::from_secs(2);
+        o
+    }
+
+    async fn window_count(session: &str) -> usize {
+        let out = Command::new("tmux").args(["list-windows", "-t", session, "-F", "#{window_id}"]).output().await.unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+
+    const READY_FRAME: &str = "❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)";
+
+    /// Package "runner": "not logged in" fails the start at once, with its
+    /// named error, before the readiness timeout, and closes the window.
+    #[tokio::test]
+    async fn not_logged_in_fails_the_start_at_once_and_closes_the_window() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let session = format!("nucleus-test-runner-nli-{}", std::process::id());
+        let screen = "❯ \n  Not logged in · Please run /login\n⏵⏵ auto mode on (shift+tab to cycle)";
+        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
+        o.ready_timeout = Duration::from_secs(30);
+        let t = Instant::now();
+        let e = Session::spawn(o).await.err().expect("the start must fail");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!(crate::runner::start_error(&e), Some(&StartError::NotLoggedIn), "{e:#}");
+        assert_eq!(window_count(&session).await, 1, "only the session's first window is left");
+        tmux_kill(&session).await;
+    }
+
+    /// Package "runner": a screen not in the table fails at the readiness
+    /// timeout with the screen's first lines, and the window is closed.
+    #[tokio::test]
+    async fn an_unknown_screen_fails_at_the_timeout_with_its_first_lines() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let session = format!("nucleus-test-runner-unk-{}", std::process::id());
+        let screen = "Choose the credential to use:\n  1. account-a\n  2. account-b";
+        let o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
+        let e = Session::spawn(o).await.err().expect("the start must fail");
+        match crate::runner::start_error(&e) {
+            Some(StartError::NotReady { screen, .. }) => {
+                assert!(screen.starts_with("Choose the credential to use: | 1. account-a | 2. account-b"), "{screen}")
+            }
+            other => panic!("{other:?} / {e:#}"),
+        }
+        assert_eq!(window_count(&session).await, 1);
+        tmux_kill(&session).await;
+    }
+
+    /// Package "runner": the added-directory confirmation fails at once.
+    #[tokio::test]
+    async fn the_added_directory_confirmation_fails_at_once() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let session = format!("nucleus-test-runner-add-{}", std::process::id());
+        let screen = " Adding a new directory:\n\n ❯ 1. Yes, add it\n   2. No, leave it out";
+        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
+        o.ready_timeout = Duration::from_secs(30);
+        let e = Session::spawn(o).await.err().expect("the start must fail");
+        assert_eq!(crate::runner::start_error(&e), Some(&StartError::AddedFolderConfirmation), "{e:#}");
+        assert_eq!(window_count(&session).await, 1);
+        tmux_kill(&session).await;
+    }
+
+    /// Package "runner": the one-time auto-mode notice takes no key. A start
+    /// that can still get it waits until the notice has rendered and the
+    /// screen is still; a configuration folder that recorded it does not wait.
+    #[tokio::test]
+    async fn the_auto_mode_notice_is_waited_out_without_a_key() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let notice = "Auto mode lets Claude handle permission prompts automatically \u{2014} Claude checks each tool call for risky actions and prompt injection before executing.";
+        for seen in [false, true] {
+            let ws = tempfile::tempdir().unwrap();
+            let conf = ws.path().join("conf");
+            std::fs::create_dir_all(&conf).unwrap();
+            if seen {
+                std::fs::write(conf.join(".claude.json"), "{\"hasSeenAutoModeEntryWarning\": true}").unwrap();
+            }
+            let session = format!("nucleus-test-runner-auto-{}-{seen}", std::process::id());
+            // The trust dismisser polls for up to 5 s on this frame, then the
+            // input prompt counts as ready; the notice comes after that.
+            let pause = if seen { 30 } else { 7 };
+            let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), READY_FRAME, pause, notice));
+            o.permission_mode = Some(PermissionMode::Auto);
+            o.env = vec![("CLAUDE_CONFIG_DIR".into(), conf.to_string_lossy().into_owned())];
+            let t = Instant::now();
+            let s = Session::spawn(o).await.expect("the start succeeds");
+            let took = t.elapsed();
+            let pane = pane_content(s.tmux_target().unwrap()).await;
+            if seen {
+                assert!(!pane.contains("Auto mode lets"), "no wait when the notice was recorded: {took:?}");
+            } else {
+                assert!(pane.contains("Auto mode lets"), "returned before the notice: {took:?}");
+                assert!(took >= Duration::from_secs(7), "{took:?}");
+            }
+            let _ = s.close().await;
+            tmux_kill(&session).await;
+        }
+    }
+
+    /// Package "runner": a tmux server started without USER and LOGNAME
+    /// gets both from the account database, and a window opened afterwards
+    /// carries them.
+    #[tokio::test]
+    async fn a_tmux_server_started_without_user_gets_it() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let sock = format!("nucleus-test-runner-env-{}", std::process::id());
+        let server = ["-L", sock.as_str(), "-f", "/dev/null"];
+        let out = Command::new("tmux")
+            .args(server)
+            .args(["new-session", "-d", "-s", "s", "sleep 60"])
+            .env_remove("USER")
+            .env_remove("LOGNAME")
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let show = |var: &'static str| {
+            let server = server;
+            async move {
+                let o = Command::new("tmux").args(server).args(["show-environment", "-g", var]).output().await.unwrap();
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            }
+        };
+        assert!(!show("USER").await.starts_with("USER="), "the test server must start without USER");
+        let account = crate::runner::account::account_name().unwrap();
+        ensure_tmux_account_env(&server, Some(&account)).await;
+        assert_eq!(show("USER").await, format!("USER={account}"));
+        assert_eq!(show("LOGNAME").await, format!("LOGNAME={account}"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("user");
+        let cmd = format!("printf '%s' \"$USER\" > '{}'; sleep 5", file.display());
+        Command::new("tmux").args(server).args(["new-window", "-t", "s", &cmd]).output().await.unwrap();
+        let mut got = String::new();
+        for _ in 0..50 {
+            got = std::fs::read_to_string(&file).unwrap_or_default();
+            if !got.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = Command::new("tmux").args(server).arg("kill-server").output().await;
+        assert_eq!(got, account);
     }
 
     /// Build a transcript JSONL with a realistic mix of entries — user

@@ -25,6 +25,9 @@ async fn main() -> Result<()> {
     // Dev REPL — full literals on purpose (Default is gone per ADR-020;
     // real call sites go through session_profile).
     let mut session = Session::spawn(SpawnOptions {
+        runner: nucleus_core::runner::RunnerId::ClaudeCode,
+        model: None,
+        program: None,
         workspace_root: workspace_root.clone(),
         append_system_prompt: None,
         permission_mode: Some(PermissionMode::Auto),
@@ -47,7 +50,7 @@ async fn main() -> Result<()> {
         t0.elapsed().as_secs_f64(),
         session.session_id()
     );
-    println!("transcript = {}", session.transcript_path().display());
+    println!("transcript = {}", session.transcript_path().map(|p| p.display().to_string()).unwrap_or_default());
     println!("watch live: tmux attach -t nucleus-test");
     println!();
     println!("type a message; blank line to send. Ctrl-D to exit.");

@@ -25,6 +25,7 @@ use crate::claude_session::{
     AskOptions, PoolConfig, Session, SpawnOptions, transcript_ends_with_clean_reply_async,
 };
 use crate::config::ClaudeConfig;
+use crate::runner::RunnerId;
 use crate::sandbox::{SandboxSpec, WriteProfile};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,9 @@ fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
 
 fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
     SpawnOptions {
+        runner: RunnerId::ClaudeCode,
+        model: None,
+        program: None,
         workspace_root: ctx.workspace_root.to_path_buf(),
         append_system_prompt: None,
         permission_mode: resolve_permission_mode(ctx.claude),
@@ -313,7 +317,14 @@ impl SessionProfile {
         let tool_failures = session.last_turn_tool_failures().await;
         // Capture before close(); the transcript persists after the tmux
         // window dies, so the caller can inspect how the session ended.
-        let transcript_path = session.transcript_path().to_path_buf();
+        // Profiles start Claude Code sessions, which have one.
+        let transcript_path = match session.require_window() {
+            Ok((_, t)) => t.to_path_buf(),
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(e);
+            }
+        };
         let _ = session.close().await;
         let reply = raw.with_context(|| format!("one-shot ask() failed ({label})"))?;
         let ended_clean = transcript_ends_with_clean_reply_async(&transcript_path).await;
@@ -363,6 +374,8 @@ pub fn interactive_pool(
             // Chat venues (Discord, the dashboard chat) write where skill
             // fires do.
             sandbox: Some(sandbox_spec(ctx, WriteProfile::Agentic)),
+            runner: RunnerId::ClaudeCode,
+            model: None,
         },
         AskOptions {
             max_wait: Duration::from_secs(180),

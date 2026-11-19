@@ -71,11 +71,12 @@ pub trait Reviewer: Send + Sync {
     async fn review(&self, system: &str, prompt: &str) -> ReviewerResult;
 }
 
-/// `codex exec` in a read-only sandbox, in an empty directory, with no
-/// session files kept and no execpolicy rules; the prompt goes on stdin and
-/// the last message is read from a file. The binary is the one the
-/// operator recorded ([`crate::agents::trust::check_reviewer`]); its hash is
-/// checked again immediately before every start.
+/// `codex exec` through the Codex runner ([`crate::runner::codex`]): a
+/// read-only sandbox, an empty directory, no session files kept and no
+/// execpolicy rules; the prompt goes on stdin and the last message is read
+/// from a file. The binary is the one the operator recorded
+/// ([`crate::agents::trust::check_reviewer`]); its hash is checked again
+/// immediately before every start.
 pub struct CodexReviewer {
     path: PathBuf,
     sha256: String,
@@ -104,51 +105,63 @@ impl Reviewer for CodexReviewer {
     fn name(&self) -> &'static str {
         "codex"
     }
+    /// One run of the Codex runner ([`crate::runner::codex`]): read-only,
+    /// in an empty directory, the binary's hash checked right before the
+    /// start, `{system}\n\n{prompt}` on stdin.
     async fn review(&self, system: &str, prompt: &str) -> ReviewerResult {
-        use tokio::io::AsyncWriteExt;
+        use crate::claude_session::{AskOptions, Session, SpawnOptions};
+        use crate::runner::codex::CodexRunError;
+        use crate::runner::{Program, RunnerId, StartError};
         let dir = match tempfile::tempdir() {
             Ok(d) => d,
             Err(e) => return ReviewerResult::Failed(format!("temporary directory: {e}")),
         };
-        let out_file = dir.path().join("last-message.txt");
-        match crate::agents::trust::hash_file(&self.path) {
-            Ok(h) if h == self.sha256 => {}
-            _ => return ReviewerResult::Failed(format!("{} changed since it was checked; it was not started", self.path.display())),
-        }
-        let mut cmd = tokio::process::Command::new(&self.path);
-        cmd.args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--ignore-rules", "--color", "never", "-C"])
-            .arg(dir.path())
-            .arg("-o")
-            .arg(&out_file)
-            .arg("-")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return ReviewerResult::Unreachable(format!("{} could not be started: {e}", self.path.display())),
+        let opts = SpawnOptions {
+            runner: RunnerId::Codex,
+            model: None,
+            program: Some(Program { path: self.path.clone(), sha256: Some(self.sha256.clone()) }),
+            workspace_root: dir.path().to_path_buf(),
+            append_system_prompt: Some(system.to_string()),
+            permission_mode: None,
+            disallowed_tools: vec![],
+            allowed_tools: vec![],
+            add_dirs: vec![],
+            tmux_session: String::new(),
+            window_name: None,
+            ready_timeout: self.timeout,
+            resume_session_id: None,
+            agent_label: None,
+            env: vec![],
+            state_root: None,
+            no_tools: true,
+            sandbox: None,
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(format!("{system}\n\n{prompt}").as_bytes()).await;
-        }
-        let out = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return ReviewerResult::Failed(format!("codex: {e}")),
-            Err(_) => return ReviewerResult::Unreachable(format!("codex did not answer within {} s", self.timeout.as_secs())),
+        let mut session = match Session::spawn(opts).await {
+            Ok(s) => s,
+            Err(e) => {
+                return match crate::runner::start_error(&e) {
+                    Some(StartError::ProgramNotStarted { detail }) => ReviewerResult::Unreachable(detail.clone()),
+                    Some(other) => ReviewerResult::Failed(other.to_string()),
+                    None => ReviewerResult::Failed(format!("{e:#}")),
+                };
+            }
         };
-        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        if !out.status.success() {
-            return if codex_unreachable(&text) {
-                ReviewerResult::Unreachable(format!("codex: {}", text.trim().chars().take(300).collect::<String>()))
-            } else {
-                ReviewerResult::Failed(format!("codex exited {}: {}", out.status, text.trim().chars().take(300).collect::<String>()))
-            };
-        }
-        match std::fs::read_to_string(&out_file) {
-            Ok(m) if !m.trim().is_empty() => ReviewerResult::Reply(m),
-            _ if codex_unreachable(&text) => ReviewerResult::Unreachable("codex gave no answer (limit)".into()),
-            _ => ReviewerResult::Failed("codex gave no answer".into()),
+        let asked = session
+            .ask(prompt, AskOptions { max_wait: self.timeout, quiescent_window: Duration::from_secs(1), await_turn_complete: true })
+            .await;
+        let _ = session.close().await;
+        match asked {
+            Ok(m) => ReviewerResult::Reply(m),
+            Err(e) => match e.downcast_ref::<CodexRunError>() {
+                Some(CodexRunError::TimedOut { .. }) => ReviewerResult::Unreachable(e.to_string()),
+                Some(CodexRunError::Exited { output, .. }) if codex_unreachable(output) => {
+                    ReviewerResult::Unreachable(format!("codex: {}", output.trim().chars().take(300).collect::<String>()))
+                }
+                Some(CodexRunError::NoAnswer { output }) if codex_unreachable(output) => {
+                    ReviewerResult::Unreachable("codex gave no answer (limit)".into())
+                }
+                _ => ReviewerResult::Failed(e.to_string()),
+            },
         }
     }
 }

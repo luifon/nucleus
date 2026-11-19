@@ -1080,6 +1080,10 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         err = %err,
                         "skill-fire failed"
                     );
+                    // A failed session start is reported by its named reason
+                    // in code-owned English (ADR-049 package "runner"), not
+                    // by the first 200 characters of the error chain.
+                    let alert_reason = fire_failure_reason(&e);
                     // Outer-error alert (ADR-008 failure handling layer 2),
                     // gated by `alert_on_this_attempt`: alert only the
                     // channels this failure exhausts; record every failure
@@ -1151,7 +1155,7 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                                     attempt,
                                     store::MAX_ATTEMPTS,
                                     streak,
-                                    truncate(&err, 200)
+                                    alert_reason
                                 ),
                             };
                             let alert_reminder = store::Reminder { body, ..reminder.clone() };
@@ -1720,6 +1724,13 @@ fn is_event_id_shape(s: &str) -> bool {
 
 /// Char-safe truncation with ellipsis. SQL text in list output should
 /// stay on one line; system_prompt values can be a paragraph.
+/// The reason a failed fire's ⚠️ alert shows: a failed session start's
+/// named reason in code-owned English (ADR-049 package "runner"), else the
+/// first 200 characters of the error chain.
+fn fire_failure_reason(e: &anyhow::Error) -> String {
+    nucleus_core::runner::start_failure_notice(e).unwrap_or_else(|| truncate(&format!("{e:#}"), 200))
+}
+
 fn truncate(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -2689,5 +2700,24 @@ mod changed_while_running_tests {
         store.record(6, commands::Kind::Fallback, cmd).await.unwrap();
         store.close().await;
         assert_eq!(run_recorded_fallback(d.path(), 6, Some(cmd)).await.as_deref(), Some("ok"));
+    }
+}
+
+#[cfg(test)]
+mod start_failure_alert_tests {
+    use super::*;
+
+    /// ADR-049 package "runner": a fire whose session did not start shows
+    /// the named reason, also when the error chain is longer than the alert's
+    /// 200 characters.
+    #[test]
+    fn a_failed_start_alert_names_its_reason() {
+        let e = anyhow::Error::new(nucleus_core::runner::StartError::NotLoggedIn)
+            .context("spawning one-shot session (reminders)")
+            .context(format!("fire session for reminder #7 {}", "x".repeat(300)));
+        let r = fire_failure_reason(&e);
+        assert!(r.starts_with("The session did not start (not-logged-in): Claude Code says it is not logged in"), "{r}");
+        let other = anyhow::anyhow!("{}", "y".repeat(300));
+        assert_eq!(fire_failure_reason(&other), truncate(&"y".repeat(300), 200));
     }
 }
