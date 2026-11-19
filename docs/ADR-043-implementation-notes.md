@@ -90,6 +90,19 @@ after the three adversarial reviews, and what is still open.
     the supervisor is started from `generations/supervisor/nucleus` with
     `--root` and `--dir`.
 
+Since ADR-049 package C1 (supervisor protocol 4), between steps 7 and 8 the
+install writes the journal in phase `preparing` with the list of loaded
+writer jobs, stops them, and waits until no process of
+`target/release/nucleus` runs except itself and the detached task workers
+(`[generations] install_wait_timeout`, default 5 minutes; when it passes,
+the jobs start again and nothing is installed). After the rename the
+journal moves to `restarting`, the listed jobs are started, and the journal
+is removed once all are loaded; step 11 restarts no job. A database that a
+newer build migrated is refused by every process built with the schema
+fence (`migrate::SchemaAhead`). Details, the recovery of each phase and the
+changes for a live instance: `ADR-049-implementation-notes.md`, "Package
+C1: the install stops and waits".
+
 A failure before the rename (steps 2–10 up to the rename, including a failed
 signature check of the copy) removes the generation and its snapshots and
 leaves `target/release/nucleus` unchanged. A failure after the rename leaves
@@ -98,7 +111,7 @@ finish, and the supervisor completes the remaining steps.
 
 ## Supervisor protocol (review r3 H1)
 
-`store::PROTOCOL` (3) names the formats of every file a supervisor reads
+`store::PROTOCOL` (3; 4 since ADR-049 package C1) names the formats of every file a supervisor reads
 and the recovery behavior that goes with them (workspace locks, journal
 phases, gate and writers lock, writer registry). `window.json` and
 `txn.json` carry a `protocol` field; `store::read_versioned` refuses a file

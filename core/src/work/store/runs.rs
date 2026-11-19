@@ -137,6 +137,9 @@ async fn advance_run_where(
         if extra.is_empty() { "" } else { ", " }
     );
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The schema fence (ADR-049 C1): no state change by an earlier build in
+    // a work.db that a newer build has migrated.
+    crate::migrate::fence_tx(&mut *tx, &super::SCHEMA).await?;
     let q = sqlx::query(&sql).bind(id).bind(to.as_str()).bind(&now).bind(from.as_str());
     let mut q = bind_vals(q, &set);
     if let Some(h) = hold {

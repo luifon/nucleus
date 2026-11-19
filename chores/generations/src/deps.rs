@@ -12,8 +12,10 @@
 //!   that a file is a stored generation's binary by its SHA-256;
 //!   [`systemd::SystemdServices`] manages the systemd user units; the boot is
 //!   identified by `/proc/sys/kernel/random/boot_id`.
-//! - Both: [`ChannelAlerter`] (WhatsApp DM through the outbound queue, ntfy)
-//!   and [`DetachedLauncher`] (the window supervisor as its own session).
+//! - Both: [`ChannelAlerter`] (WhatsApp DM through the outbound queue, ntfy),
+//!   [`DetachedLauncher`] (the window supervisor as its own session) and
+//!   [`ProcessTable`] (the processes of the installed binary an install
+//!   waits for, ADR-049 C1).
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -173,11 +175,120 @@ pub trait Launcher: Send + Sync {
     fn start_supervisor(&self, bin: &Path, layout: &Layout) -> Result<()>;
 }
 
+/// One running process, as the operating system's process table shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: i64,
+    /// Its command line (`ps -o command=` on macOS, `/proc/<pid>/cmdline`
+    /// on Linux), for messages and to recognise a task worker.
+    pub command: String,
+}
+
+impl std::fmt::Display for Proc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pid {} ({})", self.pid, self.command)
+    }
+}
+
+pub trait Processes: Send + Sync {
+    /// Every running process whose executable file is `bin`, read from the
+    /// process table: the executable's path as the kernel records it, not
+    /// the command line, so a relative or `PATH` invocation counts. A
+    /// process of a file that was already replaced at that path counts as
+    /// well where the kernel still reports the path (Linux marks it
+    /// ` (deleted)`).
+    fn of_binary(&self, bin: &Path) -> Result<Vec<Proc>>;
+}
+
+/// The operating system's process table: `proc_listallpids` and
+/// `proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux.
+pub struct ProcessTable;
+
+impl Processes for ProcessTable {
+    fn of_binary(&self, bin: &Path) -> Result<Vec<Proc>> {
+        let want = nucleus_core::config::physical_path(bin);
+        let mut out = Vec::new();
+        for (pid, exe) in executables()? {
+            let exe = exe.to_string_lossy();
+            let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+            if nucleus_core::config::physical_path(Path::new(exe)) == want || Path::new(exe) == want {
+                out.push(Proc { pid, command: command_line(pid) });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Every process the caller may inspect, with the path of its executable.
+#[cfg(target_os = "macos")]
+fn executables() -> Result<Vec<(i64, PathBuf)>> {
+    // SAFETY: a null buffer asks for the number of processes.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        bail!("proc_listallpids failed: {}", std::io::Error::last_os_error());
+    }
+    let mut pids: Vec<libc::c_int> = vec![0; n as usize + 64];
+    let bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
+    // SAFETY: the buffer holds `bytes` bytes.
+    let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if got <= 0 {
+        bail!("proc_listallpids failed: {}", std::io::Error::last_os_error());
+    }
+    pids.truncate(got as usize);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    for pid in pids.into_iter().filter(|p| *p > 0) {
+        // SAFETY: the buffer holds PROC_PIDPATHINFO_MAXSIZE bytes.
+        let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if len > 0 {
+            use std::os::unix::ffi::OsStrExt;
+            out.push((pid as i64, PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len as usize]))));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn executables() -> Result<Vec<(i64, PathBuf)>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").context("listing /proc")? {
+        let Ok(e) = e else { continue };
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else { continue };
+        // A process that ended meanwhile, or one of another user, is skipped.
+        if let Ok(exe) = std::fs::read_link(e.path().join("exe")) {
+            out.push((pid, exe));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn executables() -> Result<Vec<(i64, PathBuf)>> {
+    bail!("this operating system has no process table the install can read")
+}
+
+#[cfg(target_os = "linux")]
+fn command_line(pid: i64) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).split('\0').filter(|a| !a.is_empty()).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn command_line(pid: i64) -> String {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 pub struct Deps<'a> {
     pub verifier: &'a dyn Verifier,
     pub services: &'a dyn Services,
     pub alerter: &'a dyn Alerter,
     pub launcher: &'a dyn Launcher,
+    pub processes: &'a dyn Processes,
 }
 
 // ── commands with a deadline ───────────────────────────────────────────────
@@ -543,6 +654,35 @@ mod tests {
         assert!(!marker.exists(), "the descendant left behind by the check was killed with its group");
     }
 
+
+    /// ADR-049 C1: the process table finds a process by the path of its
+    /// executable, whatever its command line says, and only that one.
+    #[test]
+    fn the_process_table_finds_the_processes_of_one_executable() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("nucleus");
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let other = t.path().join("other");
+        std::fs::copy("/bin/sleep", &other).unwrap();
+        let mut child = Command::new(&bin).arg("30").spawn().unwrap();
+        let mut not_it = Command::new(&other).arg("30").spawn().unwrap();
+        let pid = child.id() as i64;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let found = loop {
+            let found = ProcessTable.of_binary(&bin).unwrap();
+            if !found.is_empty() || Instant::now() >= deadline {
+                break found;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let _ = child.kill();
+        let _ = not_it.kill();
+        let _ = child.wait();
+        let _ = not_it.wait();
+        assert_eq!(found.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![pid], "{found:?}");
+        assert!(found[0].command.contains("30"), "{found:?}");
+        assert!(ProcessTable.of_binary(&bin).unwrap().is_empty(), "an ended process is gone");
+    }
 
     #[test]
     fn the_boot_identifier_is_read_from_its_file() {

@@ -19,7 +19,7 @@
 //! change of a persisted format fails until the protocol number changes.
 
 use crate::deps::{ServiceState, run_with_timeout};
-use crate::install::InstallTxn;
+use crate::install::{InstallPhase, InstallTxn};
 use crate::reconcile::TableReport;
 use crate::rollback::{DbAction, Phase, RollbackTxn, Step};
 use crate::snapshot::{DbDiff, TableDiff};
@@ -195,12 +195,14 @@ pub fn samples(root: &Path, cfg: &GenerationsConfig) -> Vec<(String, Kind, serde
         rolled_back_at: Some("t".into()),
         absent_before: vec!["memory/b.db".into()],
     };
-    let install = InstallTxn {
+    let install = |phase: InstallPhase| InstallTxn {
         generation: 2,
         previous: Some(1),
         state_after: state.clone(),
         window: Some(w.clone()),
         supersedes: Some("w-1-1".into()),
+        phase,
+        stopped: vec!["p.job".into()],
     };
     let restore = DbAction::Restore { db: "memory/a.db".into(), snapshot: PathBuf::from("/s/memory/a.db"), ledger: vec![1] };
     let remove = DbAction::Remove { db: "memory/b.db".into() };
@@ -262,7 +264,9 @@ pub fn samples(root: &Path, cfg: &GenerationsConfig) -> Vec<(String, Kind, serde
     let v = |x: serde_json::Result<serde_json::Value>| x.expect("persisted types serialize");
     vec![
         ("window.json".into(), Kind::Window, v(serde_json::to_value(&w))),
-        ("txn-install.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Install(Box::new(install)))))),
+        ("txn-install.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Install(Box::new(install(InstallPhase::Applying))))))),
+        ("txn-install-preparing.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Install(Box::new(install(InstallPhase::Preparing))))))),
+        ("txn-install-restarting.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Install(Box::new(install(InstallPhase::Restarting))))))),
         ("txn-rollback-preparing.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Rollback(Box::new(rollback(Phase::Preparing))))))),
         ("txn-rollback-applying.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Rollback(Box::new(rollback(Phase::Applying))))))),
         ("txn-rollback-restarting.json".into(), Kind::Txn, v(serde_json::to_value(txn(Op::Rollback(Box::new(rollback(Phase::Restarting))))))),

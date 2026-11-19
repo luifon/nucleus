@@ -27,7 +27,9 @@ fn gated(path: &Path) -> Result<SqlitePoolOptions> {
 
 /// Open (or create) a SQLite DB at `path`. Parent dirs are created if needed.
 /// WAL mode + foreign keys on by default. A database under `<root>/memory/`
-/// is opened only while no restore holds that root (ADR-043 §4).
+/// is opened only while no restore holds that root (ADR-043 §4), and a
+/// registered database that a newer build migrated is refused before
+/// anything is written (`crate::migrate::fence_file`).
 ///
 /// `busy_timeout`: several independent processes share files under
 /// `memory/` (reminders-tick writes into whatsapp.db's outbound_queue while
@@ -38,6 +40,9 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // The schema fence (ADR-049 C1), before the connection that would
+    // create the write-ahead log.
+    crate::migrate::fence_file(path).await?;
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
@@ -53,6 +58,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
 /// empty foreign-owned DB and mask "not initialized". WAL reads from the
 /// same user work; busy_timeout absorbs the owner's writes.
 pub async fn open_read_only(path: &Path) -> Result<SqlitePool> {
+    crate::migrate::fence_file(path).await?;
     let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .read_only(true)
         .busy_timeout(std::time::Duration::from_secs(5));

@@ -508,6 +508,7 @@ pub async fn advance_item(
     let now = crate::timestamp::now();
     let sql = format!("UPDATE items SET state = ?2, updated_at = ?3{} WHERE id = ?1 AND state = ?4", parts.concat());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::migrate::fence_tx(&mut *tx, &super::SCHEMA).await?;
     let q = sqlx::query(&sql).bind(id).bind(to.as_str()).bind(&now).bind(from.as_str());
     let moved = bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() == 1;
     if moved {

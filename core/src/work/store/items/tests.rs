@@ -685,3 +685,35 @@ async fn a_sandboxed_fact_counts_only_under_the_current_proof_version() {
     sqlx::query("UPDATE items SET build_sandbox_rule = ?2 WHERE run_id = ?1").bind(r.id).bind(v).execute(&pool).await.unwrap();
     assert!(gate_facts(&pool, r.id).await.unwrap().builds_sandboxed);
 }
+
+/// ADR-049 C1: once a newer build has migrated work.db, a state change of
+/// a run or an item by this build is refused inside its own transaction
+/// and writes nothing.
+#[tokio::test]
+async fn c1_a_run_or_item_state_change_is_refused_in_a_newer_work_db() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let (_d, pool) = temp_db().await;
+        let (ev, _, _) = upsert_event(&pool, &issue(1, &["nucleus"], "open")).await.unwrap();
+        let r = new_run(&pool, &ev, "labeled:1").await.unwrap();
+        sqlx::query("DELETE FROM item_transitions").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM items").execute(&pool).await.unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let ids = insert_plan_items(&mut tx, r.id, 1, 8, &[it("a", "hard", &[])]).await.unwrap();
+        tx.commit().await.unwrap();
+        let logged = item_transitions(&pool, ids[0]).await.unwrap().len();
+        let newer = SCHEMA.versions().last().unwrap() + 1;
+        sqlx::query("INSERT INTO schema_migrations VALUES (?1, 'a newer build', 'now')").bind(newer).execute(&pool).await.unwrap();
+
+        let e = advance_item(&pool, ids[0], ItemState::Waiting, ItemEvent::DependenciesJoined, Who::Code, "deps", vec![]).await.unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::migrate::SchemaAhead>().unwrap().unknown, vec![newer]);
+        assert_eq!(item(&pool, ids[0]).await.unwrap().state, "waiting");
+        assert_eq!(item_transitions(&pool, ids[0]).await.unwrap().len(), logged, "no transition logged");
+
+        let from = r.run_state().unwrap();
+        let e = advance_run(&pool, r.id, from, crate::work::run_state::RunEvent::Cancel, Who::Operator, "cancel", vec![], None).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::migrate::SchemaAhead>().is_some(), "{e:#}");
+        assert_eq!(run(&pool, r.id).await.unwrap().run_state(), Some(from), "the run did not move");
+    })
+    .await
+    .expect("time limit");
+}

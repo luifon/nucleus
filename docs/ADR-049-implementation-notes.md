@@ -4926,3 +4926,293 @@ work.db migration 28 (`SCHEMA_VERSION` 28): `level_choices.outcome`,
 - work.db migration 28 runs at the first start.
 - The WhatsApp bot needs the built `nucleus` binary in its workspace for
   the fallback (`target/release/nucleus`, as for `instance check`).
+
+## Package C1: the install stops and waits
+
+Plan item g and package C1 of the capacity plan, with rulings D1.1 (the
+install stops every writer job, then starts them) and D1.2 (the schema
+fence). ADR-043 as amended by §3.5: the live Nucleus changes only through a
+generation install, and since this package that install does not replace
+the binary or let the new build migrate a database while an older process
+can still write.
+
+### The order of an install
+
+`generations install` (`chores/generations/src/install.rs` `install`), with
+`memory/generations.lock` held:
+
+1. Recovery of an earlier journal, the directory checks, the candidate's
+   `--version` and `schema-versions`, the space checks (unchanged).
+2. The candidate is stored as generation N (unchanged).
+3. `Services::writers` lists the loaded writer jobs: every Nucleus job
+   except the proxy and the window supervisor's (`deps::NOT_WRITERS`): the
+   interval and calendar jobs, the resident jobs, the WhatsApp bot and the
+   dashboard included (D1.1).
+4. When the rollback target answers `generations protocol` with this
+   build's protocol, `supervisor/nucleus` is set to the target's binary, so
+   the window supervisor job can complete the journal after a crash.
+5. The journal is written in its new phase `preparing`, with the list
+   (`InstallTxn.stopped`).
+6. `stop_writers` stops the listed jobs.
+7. The wait (`install::wait_for_binary`): the install reads the process
+   table every 250 ms until no process of `target/release/nucleus` runs
+   except itself and the detached task workers.
+8. The snapshots of the databases the build migrates (unchanged).
+9. The window baseline, the protocol probe of the rollback target, the
+   supervisor copy (unchanged).
+10. The journal moves to `applying` (with the window); `install::resume`:
+    the rename, `state.json`, the window, the rotation (unchanged), then the
+    journal moves to `restarting`, `start_writers` starts the listed jobs,
+    and the journal is removed once every one is loaded.
+11. The reserve, the lock released, the window supervisor started. The
+    install no longer calls `Services::restart`: every loaded writer job was
+    stopped and started, so each runs the new file once; a restart after
+    the start would count as a second start of a resident job in the
+    window's service check.
+
+A failure at steps 3–9 removes what the install created, starts the
+stopped jobs and removes the journal (`fail_preparing`); the message says
+"the installed binary is unchanged; the stopped jobs run again". When a
+job cannot be started, the journal stays and the next recovery starts it.
+
+The report (`install::Report`, printed by `generations install`) names the
+stopped jobs, the jobs started again, and the task workers of the previous
+build that kept running (`task <id>: pid <n> (<command>)`).
+
+### How a task worker is told apart
+
+A process is a task worker when its pid is the `runner_pid` that tasks.db
+records for a task in `queued` or `running`, and its command line contains
+`tasks run` and that task's id (the rule of `tasks::worker_alive`;
+`install::is_task_worker`). A pid alone, a command line alone, a folder or
+a name never makes a process a task worker: a recorded pid running another
+command, and a worker command whose pid tasks.db does not record, are both
+waited for (test `c1_the_wait_ends_at_its_time_limit_starts_the_jobs_and_changes_nothing`).
+tasks.db is read read-only with SQLite; a missing database, table or
+column records no worker.
+
+The process table is read by the executable's path as the kernel records
+it, never by the command line: `proc_listallpids` and `proc_pidpath` on
+macOS, `/proc/<pid>/exe` on Linux (a file already replaced at that path
+shows there with ` (deleted)` and counts) (`deps::ProcessTable`,
+`deps::Processes`, a new member `processes` of `Deps`). On macOS a process
+whose file was replaced by an earlier install may no longer report the
+path; such a process is not seen.
+
+### The time limit
+
+`[generations] install_wait_timeout`, default `5m` (a new key; documented
+in `nucleus.toml.example`). When it passes, the install starts the stopped
+jobs again, removes generation N, takes no snapshot, does not move the
+binary, and fails with `install::StillRunning`, which names each process
+still running (pid and command line). It never ends a process: the
+operator lets them finish, or stops them, and installs again.
+
+The wait does not depend on O8. It reads the process table itself after
+`stop_writers` returns, whatever the service manager did with a running
+process of a stopped job.
+
+### The schema fence (D1.2)
+
+`core/src/migrate.rs`:
+
+- `SchemaAhead` is the named error: the database (`memory/<name>.db`), the
+  versions this build does not know, and its last version.
+- `fence_file(path)`, called by `db::open` and `db::open_read_only`
+  before any connection, for a database of the running binary's registry
+  (`migrate::install_registry`, which every `nucleus` process installs at
+  start). When the database file has no `-wal` file, every committed page
+  is in the main file, and the ledger is read as an immutable file: no
+  lock, no `-wal` or `-shm` created, nothing written. When the `-wal` file
+  exists (another process has the database open), it is read through a
+  read-only connection that uses that log. Both `schema_migrations` and
+  `schema_migration_attempts` (an unfinished Rust step of a newer build)
+  count. A refusal is an error from the open; the command exits with it.
+- `fence_pool`, in `migrate::migrate` before the first migration: the same
+  check after the pool is open (a version committed between the first read
+  and the open, and processes without a registry).
+- `fence_tx`, inside the `BEGIN IMMEDIATE` transaction of the state-change
+  helpers: the ledger's versions above this build's last are read again,
+  and the change is refused (nothing written, the transaction rolled back).
+
+Functions changed in the stores (for joining with the other worker's
+commit; only the line after `BEGIN IMMEDIATE` in each, no migration):
+
+- `core/src/tasks.rs`: `finish_if` (behind `finish`, `request_cancel` and
+  the sweep's interruption) and `claim`; one test in its test module,
+  `c1_a_task_transition_is_refused_in_a_newer_tasks_db`.
+- `core/src/work/store/runs.rs`: `advance_run_where` (behind `advance_run`
+  and `release_run`).
+- `core/src/work/store/items.rs`: `advance_item`; one test appended to
+  `core/src/work/store/items/tests.rs`.
+
+What happens to a task worker of the previous build during an install that
+migrates tasks.db, when that worker was built with the fence: it keeps
+running its session; its `finish` is refused, so no result is written; it
+exits; the sweep marks the task `interrupted` once its heartbeat is stale;
+the run treats any ending other than `done` as a failed builder attempt and
+retries the item (`pipeline/run.rs`). Ruling D1.2 says "ends failed"; the
+task's status is `interrupted`, which the run handles as a failure. Its
+heartbeat is not fenced, so the session runs to its end before the result
+is refused.
+
+**A binary built before this commit has no fence.** A task worker, an
+interval job, or a command started by hand from such a build opens and
+writes a migrated database as before. The first install of this build (on
+the test instance and at the live move) therefore protects only through
+the stop and the wait: old task workers are not waited for and are not
+fenced. The fence protects every later install.
+
+### Supervisor protocol 4
+
+Ruled by the coordinator on 2026-11-19 (the plan's "must not change the
+window supervisor protocol" meant its code and the supervisor's behaviour;
+the plan had not seen that the journal format is pinned). `store::PROTOCOL`
+is 4. The install journal has `phase` (`preparing`, `applying`,
+`restarting`) and `stopped`; the settings have `install_wait_timeout`.
+`tests/protocol/4.txt` is the new manifest; `tests/protocol/3.txt` is
+unchanged (test `c1_the_protocol_3_manifest_is_unchanged` pins its
+SHA-256). `protocol.rs`'s own code is unchanged except `samples`, which
+must build the new journal fields and now has one install journal per phase
+(the manifest lists every phase value).
+
+A protocol-4 build that finds a protocol-3 journal or window applies the
+existing rule for another protocol (review r3 H1, `store::read_versioned`):
+it refuses to act on the file, leaves it unchanged, and names the binary
+that completes it (`<generations dir>/supervisor/nucleus generations
+supervise`, which the supervisor job runs). It never guesses which jobs a
+protocol-3 install stopped (a protocol-3 install stopped none). Test
+`c1_a_protocol_3_install_journal_is_left_to_the_binary_that_wrote_it`.
+
+Recovery of a protocol-4 install journal (`txn::recover`): `preparing` is
+undone (generation N and its snapshots removed, the listed jobs started,
+the journal removed; `InstallAbandoned`); `applying` is completed as
+before, or undone when the binary cannot move, and in both cases the listed
+jobs are started; `restarting` starts the listed jobs. The journal stays
+until every listed job is loaded.
+
+### Places where the plan was wrong or incomplete
+
+- §6 says the first install of C1's build "is itself an install by the old
+  installer". The install runs the candidate's code (`<copy> generations
+  install`); only the rollback target and the supervisor are the previous
+  build. What the previous build lacks is the fence and protocol 4.
+- "Must not change: the window supervisor protocol": not possible with the
+  journal list and the new setting (above).
+- D1.2 "ends failed": the task ends `interrupted` (above).
+- The plan's statements that exist as written: `Services::writers`,
+  `stop_writers`, `start_writers` (`deps.rs`, `deps/macos.rs`,
+  `deps/systemd.rs`), used only by the rollback, which journals the list
+  first; the journal `txn.json` and `install::resume`; the ledger table
+  `schema_migrations`; `launch_worker` with `setsid`. On Linux
+  `stop_writers` already waits until a unit is no longer active,
+  `deactivating` included; on macOS until the job is unloaded.
+
+### Decisions beyond the plan and the rulings
+
+- The time limit's default is 5 minutes (the plan left it to the
+  coordinator).
+- The fence also counts `schema_migration_attempts` rows.
+- The fence also applies to `db::open_read_only`.
+- The install restarts no job after the start (above).
+- The test fake keeps the existing rollback tests' event lists free of an
+  install's stop and start (`Root::try_install` clears them;
+  `install_recorded` keeps them).
+
+### O8: checks for an operator (not run)
+
+The code does not depend on the answer. These checks record whether a stop
+returns before the job's running process has ended.
+
+macOS (needs a temporary launchd job; the operator present):
+
+1. Write `~/Library/LaunchAgents/o8.probe.plist` with `Label` `o8.probe`,
+   `ProgramArguments` `["/bin/sh", "-c", "echo $$ > /tmp/o8.pid; exec sleep 120"]`,
+   `StartInterval` 3600 and `RunAtLoad` true.
+2. `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/o8.probe.plist`;
+   wait until `/tmp/o8.pid` exists and `ps -p $(cat /tmp/o8.pid)` shows the
+   process.
+3. `launchctl bootout gui/$(id -u)/o8.probe; ps -p $(cat /tmp/o8.pid);
+   launchctl print gui/$(id -u)/o8.probe` in one line, then `ps -p` once a
+   second until the process is gone. Record whether the process ran when
+   `bootout` returned, and for how long after.
+4. Remove the plist and `/tmp/o8.pid`.
+
+Linux (the test instance's user manager):
+
+1. `systemd-run --user --unit=o8-probe --on-active=1s /bin/sh -c 'echo $$ > /tmp/o8.pid; exec sleep 120'`
+   (a transient timer and service, as the interval jobs are).
+2. Wait until `/tmp/o8.pid` exists and `systemctl --user is-active
+   o8-probe.service` prints `active`.
+3. `systemctl --user stop o8-probe.timer o8-probe.service; ps -p $(cat /tmp/o8.pid);
+   systemctl --user is-active o8-probe.service` in one line, then `ps -p`
+   once a second until the process is gone. Record the same two facts.
+4. `rm /tmp/o8.pid`.
+
+### Tests
+
+Every new test has a time limit (`within` in `flow_it.rs`,
+`tokio::time::timeout` in core).
+
+- `chores/generations/tests/flow_it.rs`, with the fake service layer
+  extended by a process table (each process reported for a set number of
+  reads), a hook at the window baseline and a watched path:
+  `c1_an_install_stops_the_writers_and_waits_before_the_snapshot_and_the_binary`
+  (order stop → reads while an interval run lasts → snapshot → rename →
+  one start; the task worker is not waited for and is reported),
+  `c1_the_wait_ends_at_its_time_limit_starts_the_jobs_and_changes_nothing`,
+  `c1_a_crash_in_each_install_phase_is_completed_and_the_jobs_run_again`
+  (after the stop, after the snapshot, before the rename, a failed start),
+  `c1_a_protocol_3_install_journal_is_left_to_the_binary_that_wrote_it`,
+  `c1_the_protocol_3_manifest_is_unchanged`. Changed: the rotation test
+  asserts no restart and the jobs loaded again.
+- `chores/generations/src/deps.rs`:
+  `the_process_table_finds_the_processes_of_one_executable` (the real
+  process table, two copies of one program at two paths).
+- `core/src/migrate.rs`: the fence refuses a newer database without writing
+  or creating a log file; it reads a version that is only in the log;
+  `migrate` and a transaction refuse an unknown version or an unfinished
+  Rust step of one.
+- `core/src/tasks.rs`, `core/src/work/store/items/tests.rs`: the transition
+  refusals above.
+- `nucleus/src/schemas.rs`:
+  `c1_a_store_refuses_a_database_a_newer_build_migrated` (with the
+  registry installed: `tasks::open` and `tasks::open_read_only` fail with
+  `SchemaAhead`, tasks.db unchanged, no log file created).
+
+### Changes for a live instance
+
+- An install stops every Nucleus job but the supervisor's (the WhatsApp
+  bot and the dashboard included) for its duration (seconds; up to
+  `install_wait_timeout` when a process of the binary still runs), and
+  starts them after the binary moved. An install whose wait times out
+  changes nothing and names the processes.
+- A Nucleus process refuses a database with a migration it does not know
+  (`schema fence: …`), at open and at a task, run or item state change.
+- Settings: `[generations] install_wait_timeout` (optional, default `5m`).
+  No migration.
+- Supervisor protocol 4. The first install of this build over a generation
+  of protocol 3 has no window: the rollback target cannot read protocol-4
+  files, so the install is refused unless it runs without a window
+  (`NUCLEUS_INSTALL_WITHOUT_WINDOW=1 tools/build.sh`, or `generations
+  install --without-window`). For that one install the operator has no
+  check window and no automatic rollback; a rollback is his own `nucleus
+  rollback`. The next install has a window again.
+- The live system has no generation installed today: the ADR-043 notes say
+  "implemented 2026-11-12, not installed on the live system"
+  (`docs/ADR-043-implementation-notes.md`, line 3), and the ADR's status
+  says the first install with a window follows one install without a
+  window. Its first install is without a window in any case.
+- The test instance: if it has generations of protocol 3, its first install
+  of this build runs without a window, as above.
+- Binaries built before this commit have no fence (above).
+
+Runs, all in a target folder of this checkout only
+(`~/nucleus-wt-target-c1`): `nucleus-core` library 1 464 of 1 468 in the
+full run (the 4 others were tmux start tests over their 2-second limits
+while another folder's tests ran; `claude_session::` alone: 58 passed) and
+its 7 integration binaries; `generations` 39 unit and 52 flow tests;
+`nucleus` 4 unit tests and its integration binaries (`generations_it` 4).
+The invariant tests in `nucleus-core` (spawn-site list, run-state tables,
+instance markers, start-screen fixtures, old stage names) are in the
+library run.

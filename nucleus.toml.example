@@ -684,7 +684,12 @@ max_runtime_hours = 12
 # that restores snapshots stops the Nucleus launchd jobs first (with
 # `restart_services`) and, in every case, waits up to `writer_stop_timeout`
 # until no process has a database of the workspace open; when that does not
-# happen it changes nothing and is tried again. The signature check
+# happen it changes nothing and is tried again. An install stops every
+# Nucleus job (but the supervisor's) before its snapshots and starts them
+# after the binary moved; it waits up to `install_wait_timeout` until no other
+# process of target/release/nucleus runs except the task workers, and when
+# that does not happen it starts the jobs again and changes nothing. The
+# signature check
 # compares the designated requirement (identifier and leaf certificate hash)
 # with NUCLEUS_CODESIGN_REQUIREMENT, or with the one pinned at the first check.
 # [generations]
@@ -699,6 +704,7 @@ max_runtime_hours = 12
 # rehearse_max_bytes = 536870912
 # chain_max_generations = 4
 # writer_stop_timeout = "60s"
+# install_wait_timeout = "5m"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

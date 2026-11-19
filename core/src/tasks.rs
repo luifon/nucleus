@@ -983,6 +983,9 @@ async fn finish_if(
 ) -> Result<bool> {
     debug_assert!(status.is_terminal());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The schema fence (ADR-049 C1): a worker of an earlier build does not
+    // end a task in a tasks.db that a newer build has migrated.
+    crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
     let done = sqlx::query(
         "UPDATE tasks SET status = ?2, finished_at = ?3, result = COALESCE(?4, result),
                           error = COALESCE(?5, error)
@@ -1064,6 +1067,7 @@ enum Claim {
 /// slot.
 async fn claim(pool: &SqlitePool, id: &str, pid: u32, cap: i64) -> Result<Claim> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::migrate::fence_tx(&mut *tx, &SCHEMA).await?;
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?1")
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -3481,6 +3485,33 @@ mod tests {
         assert!(choice_links(&pool, &other.id).await.unwrap().is_empty());
         let mine = create_dispatched(&pool, mk("pipeline", "pipeline", vec![]), &choice).await.unwrap();
         assert_eq!(choice_links(&pool, &mine.id).await.unwrap().len(), 2);
+    }
+
+    /// ADR-049 C1: a worker of an earlier build neither claims nor ends a
+    /// task once a newer build has migrated tasks.db; the task keeps its
+    /// state for the sweep.
+    #[tokio::test]
+    async fn c1_a_task_transition_is_refused_in_a_newer_tasks_db() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (_d, pool) = temp_pool().await;
+            let queued = create(&pool, new_task("queued"), &Scope::Operator).await.unwrap();
+            let running = create(&pool, new_task("running"), &Scope::Operator).await.unwrap();
+            assert!(matches!(claim(&pool, &running.id, 1, 5).await.unwrap(), Claim::Claimed));
+            let newer = SCHEMA.versions().last().unwrap() + 1;
+            sqlx::query("INSERT INTO schema_migrations VALUES (?1, 'a newer build', 'now')").bind(newer).execute(&pool).await.unwrap();
+            let e = match claim(&pool, &queued.id, 1, 5).await {
+                Err(e) => e,
+                Ok(_) => panic!("the claim was not refused"),
+            };
+            assert_eq!(e.downcast_ref::<crate::migrate::SchemaAhead>().unwrap().unknown, vec![newer]);
+            let e = finish(&pool, &running.id, TaskStatus::Done, Some("result"), None).await.unwrap_err();
+            assert!(e.downcast_ref::<crate::migrate::SchemaAhead>().is_some(), "{e:#}");
+            assert_eq!(get(&pool, &queued.id, &Scope::Operator).await.unwrap().status, "queued");
+            let r = get(&pool, &running.id, &Scope::Operator).await.unwrap();
+            assert_eq!((r.status.as_str(), r.result), ("running", None), "no result written");
+        })
+        .await
+        .expect("time limit");
     }
 
     // ── nodes (ADR-047) ──

@@ -112,4 +112,37 @@ mod tests {
             pool.close().await;
         }
     }
+
+    /// ADR-049 C1: with the registry installed (as in every `nucleus`
+    /// process), a store refuses a database that a newer build migrated,
+    /// before it opens a connection: the open fails with the named error,
+    /// the file is unchanged and no write-ahead log is created. The same for
+    /// a read-only open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_a_store_refuses_a_database_a_newer_build_migrated() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            nucleus_core::migrate::install_registry(ALL);
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            std::fs::create_dir_all(root.join("memory")).unwrap();
+            nucleus_core::tasks::open(root).await.unwrap().close().await;
+            let path = root.join(nucleus_core::tasks::TASKS_DB_PATH);
+            let newer = nucleus_core::tasks::SCHEMA.versions().last().unwrap() + 1;
+            // The newer build's migration, written outside this build's stores.
+            let p = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path)).await.unwrap();
+            sqlx::query("INSERT INTO schema_migrations VALUES (?1, 'a newer build', 'now')").bind(newer).execute(&p).await.unwrap();
+            p.close().await;
+            let side = |s: &str| root.join(format!("{}{s}", nucleus_core::tasks::TASKS_DB_PATH)).exists();
+            assert!(!side("-wal") && !side("-shm"));
+            let before = std::fs::read(&path).unwrap();
+            for e in [nucleus_core::tasks::open(root).await.unwrap_err(), nucleus_core::tasks::open_read_only(root).await.unwrap_err()] {
+                let ahead = e.downcast_ref::<nucleus_core::migrate::SchemaAhead>().unwrap_or_else(|| panic!("not the named error: {e:#}"));
+                assert_eq!((ahead.db.as_str(), ahead.unknown.clone()), (nucleus_core::tasks::TASKS_DB_PATH, vec![newer]));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before, "tasks.db is unchanged");
+            assert!(!side("-wal") && !side("-shm"), "no log file was created");
+        })
+        .await
+        .expect("time limit");
+    }
 }

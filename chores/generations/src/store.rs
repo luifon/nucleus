@@ -70,7 +70,13 @@ pub const FORMAT: u32 = 1;
 /// Changing a persisted format changes the format manifest that
 /// `protocol::tests` pins per protocol; the test then requires a new
 /// number.
-pub const PROTOCOL: u32 = 3;
+///
+/// Protocol 4 (ADR-049 C1): the install journal has a phase (`preparing`,
+/// `applying`, `restarting`) and the list of writer jobs the install
+/// stopped, and the settings have `install_wait_timeout`. A protocol-4
+/// supervisor undoes an install interrupted while it prepared and starts
+/// the jobs an install stopped.
+pub const PROTOCOL: u32 = 4;
 
 /// Generations kept (ADR-043 §6).
 pub const KEEP: usize = 3;

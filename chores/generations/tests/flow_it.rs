@@ -6,7 +6,7 @@
 //! protocol` the way a real build does. No code signing (`NoVerify`), no
 //! launchd (`Recording` services), no messages (`Recording` alerter).
 
-use generations::deps::{Alerter, Deps, Launcher, ServiceState, Services, Verifier};
+use generations::deps::{Alerter, Deps, Launcher, Proc, Processes, ServiceState, Services, Verifier};
 use generations::store::{self, Layout};
 use generations::window::{Decision, Status, Window};
 use generations::{install, supervisor};
@@ -49,6 +49,29 @@ struct Recording {
     /// Signature checks to let pass before `on_verify` runs.
     verify_skip: Mutex<u32>,
     root: Mutex<Option<PathBuf>>,
+    /// Processes of the installed binary (ADR-049 C1): each is reported by
+    /// that many more reads of the process table (`u32::MAX`: always).
+    procs: Mutex<Vec<(Proc, u32)>>,
+    /// Run once at the next `health` call (the window's baseline, after the
+    /// snapshots), to inject a crash there.
+    on_health: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// A path whose existence each read of the process table records in
+    /// the events (`procs n=<count> watched=<bool>`).
+    watch: Mutex<Option<PathBuf>>,
+}
+impl Processes for Recording {
+    fn of_binary(&self, _: &Path) -> anyhow::Result<Vec<Proc>> {
+        let mut procs = self.procs.lock().unwrap();
+        let now: Vec<Proc> = procs.iter().filter(|(_, n)| *n > 0).map(|(p, _)| p.clone()).collect();
+        for (_, n) in procs.iter_mut() {
+            if *n != u32::MAX {
+                *n = n.saturating_sub(1);
+            }
+        }
+        let watched = self.watch.lock().unwrap().as_ref().is_some_and(|w| w.exists());
+        self.events.lock().unwrap().push(format!("procs n={} watched={watched}", now.len()));
+        Ok(now)
+    }
 }
 impl Alerter for Recording {
     fn alert(&self, key: &str, text: &str) {
@@ -102,6 +125,10 @@ impl Services for Recording {
         Ok(self.boot.lock().unwrap().clone().unwrap_or_else(|| "boot-1".into()))
     }
     fn health(&self, _: &Path) -> anyhow::Result<Vec<ServiceState>> {
+        let f = self.on_health.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
         let mut h = self.health.lock().unwrap();
         Ok(if h.len() > 1 { h.remove(0) } else { h.first().cloned().unwrap_or_default() })
     }
@@ -137,7 +164,7 @@ impl Recording {
         self.loaded.lock().unwrap().clone().unwrap_or_else(|| vec!["p.discord".into(), "p.reminders-tick".into()])
     }
     fn deps(&self) -> Deps<'_> {
-        Deps { verifier: self, services: self, alerter: self, launcher: self }
+        Deps { verifier: self, services: self, alerter: self, launcher: self, processes: self }
     }
     fn alert_keys(&self) -> Vec<String> {
         self.alerts.lock().unwrap().iter().map(|(k, _)| k.split(':').nth(1).unwrap_or("").to_string()).collect()
@@ -238,7 +265,15 @@ impl Root {
     fn install(&self, rec: &Recording, bin: &Path) -> install::Report {
         self.try_install(rec, bin).unwrap()
     }
+    /// An install; its stop and start of the writer jobs (ADR-049 C1) are
+    /// not kept in the events, which the tests of the rollback read.
     fn try_install(&self, rec: &Recording, bin: &Path) -> anyhow::Result<install::Report> {
+        let r = self.install_recorded(rec, bin);
+        rec.events.lock().unwrap().clear();
+        r
+    }
+    /// An install that keeps its events.
+    fn install_recorded(&self, rec: &Recording, bin: &Path) -> anyhow::Result<install::Report> {
         *rec.root.lock().unwrap() = Some(self.root.clone());
         install::install(&self.layout(), &self.cfg(), &rec.deps(), &install::Args { binary: bin.to_path_buf(), ..Default::default() })
     }
@@ -307,7 +342,8 @@ fn generations_rotate_and_target_release_holds_only_the_binary() {
         .collect();
     assert_eq!(entries, vec!["nucleus".to_string()]);
     assert!(r.installed_text().contains("build b4"));
-    assert_eq!(*rec.restarts.lock().unwrap(), 4, "services restart after every install");
+    assert_eq!(*rec.restarts.lock().unwrap(), 0, "an install restarts no job: it stopped and started every writer (ADR-049 C1)");
+    assert_eq!(rec.loaded().len(), 2, "the writer jobs run again after every install");
 }
 
 #[test]
@@ -1829,4 +1865,237 @@ fn r3_h1_an_older_journal_or_window_is_left_to_the_binary_that_wrote_it() {
     assert!(format!("{e:#}").contains("protocol 2 or earlier"), "{e:#}");
     assert_eq!(std::fs::read(l.txn_path()).unwrap(), journal, "the journal is unchanged");
     assert!(r.installed_text().contains("build good"));
+}
+
+// ── ADR-049 C1: the install stops and waits for writers ─────────────────
+
+/// Run `f` on its own thread and fail when it takes longer than `secs`.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(p)) => std::panic::resume_unwind(p),
+        Err(_) => panic!("the test did not finish within {secs}s"),
+    }
+}
+
+impl Root {
+    /// A tasks.db with the columns the install reads: `(id, status,
+    /// runner_pid)` rows.
+    fn tasks_db(&self, rows: &[(&str, &str, i64)]) {
+        let c = Connection::open(self.root.join("memory/tasks.db")).unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL, runner_pid INTEGER)").unwrap();
+        for (id, status, pid) in rows {
+            c.execute("INSERT INTO tasks VALUES (?1, ?2, ?3)", rusqlite::params![id, status, pid]).unwrap();
+        }
+    }
+}
+
+fn proc(pid: i64, command: &str) -> Proc {
+    Proc { pid, command: command.into() }
+}
+
+fn pos(ev: &[String], prefix: &str) -> usize {
+    ev.iter().position(|e| e.starts_with(prefix)).unwrap_or_else(|| panic!("no {prefix:?} in {ev:?}"))
+}
+
+/// The order of an install: the journal lists the writer jobs, they are
+/// stopped, the install waits while another process of the installed binary
+/// runs (an interval job's run), the task worker that tasks.db records is
+/// not waited for, then the snapshot, the binary, and the jobs start again
+/// once; no restart.
+#[test]
+fn c1_an_install_stops_the_writers_and_waits_before_the_snapshot_and_the_binary() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.make_db("a.db", &[1]);
+        r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
+        r.tasks_db(&[("t-old", "running", 4242), ("t-done", "done", 4343)]);
+        *rec.watch.lock().unwrap() = Some(r.layout().snapshot_dir(1, 2));
+        *rec.procs.lock().unwrap() = vec![
+            (proc(777, "/w/target/release/nucleus work tick"), 3),
+            (proc(4242, "/w/target/release/nucleus tasks run t-old --workspace-root /w"), u32::MAX),
+        ];
+        let rep = r.install_recorded(&rec, &r.build("next", &[("memory/a.db", &[1, 2])], PASS)).unwrap();
+        let ev = rec.events();
+        let stop = pos(&ev, "stop p.discord,p.reminders-tick");
+        let reads: Vec<&String> = ev.iter().filter(|e| e.starts_with("procs")).collect();
+        assert_eq!(
+            reads,
+            ["procs n=2 watched=false", "procs n=2 watched=false", "procs n=2 watched=false", "procs n=1 watched=false"],
+            "the install read the process table until only the task worker ran, before any snapshot: {ev:?}"
+        );
+        assert!(stop < pos(&ev, "procs"), "{ev:?}");
+        let verify = pos(&ev, "verify gate=false stopped=true");
+        let start = pos(&ev, "start p.discord,p.reminders-tick");
+        assert!(ev.iter().rposition(|e| e.starts_with("procs")).unwrap() < verify && verify < start, "{ev:?}");
+        assert_eq!(ev.iter().filter(|e| e.starts_with("start")).count(), 1, "{ev:?}");
+        assert_eq!(*rec.restarts.lock().unwrap(), 0, "no restart after the start");
+        assert_eq!(rep.snapshots, vec!["memory/a.db".to_string()]);
+        assert!(r.layout().snapshot_dir(1, 2).join("memory/a.db").exists());
+        assert_eq!(rep.stopped, vec!["p.discord".to_string(), "p.reminders-tick".to_string()]);
+        assert_eq!(rep.started.as_ref().unwrap(), &rep.stopped);
+        assert_eq!(rep.task_workers.len(), 1, "{:?}", rep.task_workers);
+        assert!(rep.task_workers[0].contains("task t-old") && rep.task_workers[0].contains("pid 4242"), "{:?}", rep.task_workers);
+        assert!(r.installed_text().contains("build next"));
+        assert!(!r.layout().txn_path().exists() && rec.loaded().len() == 2);
+    });
+}
+
+/// The wait's time limit: a process of the installed binary that does not
+/// end (a pid tasks.db records but with another command, and a worker
+/// command whose pid tasks.db does not record) keeps the install from
+/// going on. At the limit the install starts the jobs again, changes
+/// nothing, ends no process and names both.
+#[test]
+fn c1_the_wait_ends_at_its_time_limit_starts_the_jobs_and_changes_nothing() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.add_setting("install_wait_timeout = \"1s\"");
+        r.make_db("a.db", &[1]);
+        r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
+        r.tasks_db(&[("t-1", "running", 501)]);
+        *rec.procs.lock().unwrap() = vec![
+            (proc(501, "/w/target/release/nucleus vault-check"), u32::MAX),
+            (proc(502, "/w/target/release/nucleus tasks run t-1 --workspace-root /w"), u32::MAX),
+        ];
+        let started = Instant::now();
+        let e = r.install_recorded(&rec, &r.build("next", &[("memory/a.db", &[1, 2])], PASS)).unwrap_err();
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "{took:?}");
+        assert!(e.downcast_ref::<install::StillRunning>().is_some(), "{e:#}");
+        let msg = format!("{e:#}");
+        assert!(msg.contains("pid 501") && msg.contains("pid 502") && msg.contains("install_wait_timeout"), "{msg}");
+        assert!(msg.contains("the stopped jobs run again"), "{msg}");
+        assert!(r.installed_text().contains("build good"), "the binary did not move");
+        assert_eq!(r.layout().generations().unwrap(), vec![1], "the candidate's generation is removed");
+        assert!(!r.layout().snapshot_dir(1, 2).exists(), "no snapshot");
+        assert_eq!(generations::schema::ledger(&r.db("a.db")).unwrap(), vec![1]);
+        assert!(!r.layout().txn_path().exists());
+        let ev = rec.events();
+        assert!(pos(&ev, "stop ") < pos(&ev, "start p.discord,p.reminders-tick"), "{ev:?}");
+        assert!(!ev.iter().any(|e| e.starts_with("verify")), "{ev:?}");
+        assert_eq!(rec.loaded().len(), 2, "the jobs run again");
+        assert_eq!(rec.procs.lock().unwrap().len(), 2, "no process was ended");
+    });
+}
+
+/// A crash in each phase of the new journal: while preparing (right after
+/// the stop, and after the snapshot), while applying (before the rename),
+/// and while restarting (a start that fails). Each is completed or undone
+/// by the next recovery, and the stopped jobs run again.
+#[test]
+fn c1_a_crash_in_each_install_phase_is_completed_and_the_jobs_run_again() {
+    within(120, || {
+        // Preparing, right after the jobs stopped: recovery undoes it.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.make_db("a.db", &[1]);
+        r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
+        *rec.on_stop.lock().unwrap() = Some(Box::new(|| panic!("crash after the stop")));
+        let b = r.build("next", &[("memory/a.db", &[1, 2])], PASS);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.install_recorded(&rec, &b))).is_err());
+        assert_eq!(r.txn_phase().as_deref(), Some("preparing"));
+        assert!(rec.loaded().is_empty(), "the crash left the jobs stopped");
+        let v: serde_json::Value = store::read_json(&r.layout().txn_path()).unwrap().unwrap();
+        assert_eq!(v["op"]["stopped"], serde_json::json!(["p.discord", "p.reminders-tick"]), "the journal lists them");
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallAbandoned { generation: 2, .. }));
+        assert_eq!(rec.loaded().len(), 2);
+        assert!(r.installed_text().contains("build good") && r.layout().generations().unwrap() == vec![1]);
+        assert!(!r.layout().txn_path().exists());
+
+        // Preparing, after the snapshot: the window supervisor undoes it and
+        // removes the snapshot.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.make_db("a.db", &[1]);
+        r.install(&rec, &r.build("good", &[("memory/a.db", &[1])], PASS));
+        *rec.on_health.lock().unwrap() = Some(Box::new(|| panic!("crash after the snapshot")));
+        let b = r.build("next", &[("memory/a.db", &[1, 2])], PASS);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.install_recorded(&rec, &b))).is_err());
+        assert_eq!(r.txn_phase().as_deref(), Some("preparing"));
+        assert!(r.layout().snapshot_dir(1, 2).exists());
+        r.supervise(&rec);
+        assert!(!r.layout().snapshot_dir(1, 2).exists() && r.layout().generations().unwrap() == vec![1]);
+        assert_eq!(rec.loaded().len(), 2);
+        assert!(!r.layout().txn_path().exists());
+
+        // Applying, before the rename: recovery completes the install and
+        // starts the jobs.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.install(&rec, &r.build("good", &[], PASS));
+        rec.on_verify(|| panic!("crash before the rename"));
+        let b = r.build("candidate", &[], PASS);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.install_recorded(&rec, &b))).is_err());
+        assert_eq!(r.txn_phase().as_deref(), Some("applying"));
+        assert!(rec.loaded().is_empty());
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
+        assert!(r.installed_text().contains("build candidate") && r.window().is_open());
+        assert_eq!(rec.loaded().len(), 2);
+        assert!(!r.layout().txn_path().exists());
+
+        // Restarting: a start that fails keeps the journal; the next
+        // recovery starts the jobs and removes it.
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.install(&rec, &r.build("good", &[], PASS));
+        *rec.fail_starts.lock().unwrap() = 1;
+        let rep = r.install_recorded(&rec, &r.build("candidate", &[], PASS)).unwrap();
+        assert!(rep.started.is_err());
+        assert_eq!(r.txn_phase().as_deref(), Some("restarting"));
+        assert!(r.installed_text().contains("build candidate"));
+        assert!(matches!(r.recover(&rec), generations::txn::Recovered::InstallCompleted { generation: 2 }));
+        assert_eq!(rec.loaded().len(), 2);
+        assert!(!r.layout().txn_path().exists());
+    });
+}
+
+/// Condition of the protocol change: an install journal of protocol 3 (an
+/// interrupted install of the earlier build) is left to the binary that
+/// wrote it, as every older journal is (review r3 H1); this build neither
+/// completes it nor guesses which jobs it stopped.
+#[test]
+fn c1_a_protocol_3_install_journal_is_left_to_the_binary_that_wrote_it() {
+    within(60, || {
+        let r = Root::new("1h");
+        let rec = Recording::default();
+        r.install(&rec, &r.build("good", &[], PASS));
+        let l = r.layout();
+        let mut old = generations::protocol::samples(&r.root, &r.cfg()).into_iter().find(|s| s.0 == "txn-install.json").unwrap().2;
+        old["protocol"] = serde_json::json!(3);
+        let op = old["op"].as_object_mut().unwrap();
+        op.remove("phase");
+        op.remove("stopped");
+        store::write_json(&l.txn_path(), &old).unwrap();
+        let journal = std::fs::read(l.txn_path()).unwrap();
+        let e = r.try_install(&rec, &r.build("next", &[], PASS)).unwrap_err();
+        assert!(format!("{e:#}").contains("supervisor protocol 3") && format!("{e:#}").contains("supervisor/nucleus generations supervise"), "{e:#}");
+        let e = {
+            let _lock = store::FileLock::acquire(&l.lock_path()).unwrap();
+            generations::txn::recover(&l, &rec.deps()).unwrap_err()
+        };
+        assert!(format!("{e:#}").contains("supervisor protocol 3"), "{e:#}");
+        assert_eq!(std::fs::read(l.txn_path()).unwrap(), journal, "the journal is unchanged");
+        assert!(r.installed_text().contains("build good"));
+        assert!(!rec.events().iter().any(|e| e.starts_with("stop") || e.starts_with("start")), "no job was stopped or started");
+    });
+}
+
+/// The pinned format history is not edited: the protocol 3 manifest stays
+/// as it was written, next to the current one.
+#[test]
+fn c1_the_protocol_3_manifest_is_unchanged() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/protocol");
+    let three = std::fs::read(dir.join("3.txt")).unwrap();
+    use sha2::Digest;
+    let hex: String = sha2::Sha256::digest(&three).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "5f0355d732f0f16cedc5b086c6f5276d488bc0e07abc77f13894c84744c8c12b");
+    assert!(dir.join(format!("{}.txt", store::PROTOCOL)).exists());
+    assert_eq!(store::PROTOCOL, 4);
 }

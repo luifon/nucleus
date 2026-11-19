@@ -16,6 +16,7 @@
 use anyhow::{Context, Result, anyhow};
 use futures::future::BoxFuture;
 use sqlx::SqlitePool;
+use std::path::Path;
 
 /// One migration step.
 pub enum Step {
@@ -111,10 +112,160 @@ pub fn check_in(all: &[&Schema], schema: &Schema) -> Result<()> {
 
 /// Apply every unapplied migration of `schema`; returns how many ran. The
 /// only entry point for a database of the workspace: the schema must be
-/// the registered one ([`check_registered`]).
+/// the registered one ([`check_registered`]), and a database that a newer
+/// build has migrated is refused before anything is written
+/// ([`SchemaAhead`], the schema fence).
 pub async fn migrate(pool: &SqlitePool, schema: &Schema) -> Result<usize> {
     check_registered(schema)?;
+    fence_pool(pool, schema).await?;
     migrate_steps(pool, schema.migrations).await
+}
+
+// ── the schema fence (ADR-049 C1) ──────────────────────────────────────────
+//
+// An install stops every writer job and waits for every process of the
+// installed binary except the detached task workers before the new build
+// migrates a database. A process of an older build that still runs, or one
+// started by hand from an older file, must not act on a schema it does not
+// know: it refuses to open such a database ([`fence_file`], before the
+// connection that would create the write-ahead log, and [`migrate`]), and a
+// state change of the task and work stores refuses inside its own
+// transaction ([`fence_tx`]). Binaries built before this fence do none of
+// this.
+
+/// A database holds migration versions this build does not know: a newer
+/// build migrated it. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaAhead {
+    /// Path relative to the workspace root (`memory/tasks.db`).
+    pub db: String,
+    /// The versions in the ledger (or in [`ATTEMPTS_TABLE`]) that this
+    /// build does not have.
+    pub unknown: Vec<i64>,
+    /// This build's last version for the database.
+    pub known_last: i64,
+}
+
+impl std::fmt::Display for SchemaAhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "schema fence: {} holds migration version(s) {} that this build does not know (its last is {}); a newer build migrated it. This process refuses to use it and wrote nothing to it",
+            self.db,
+            self.unknown.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "),
+            self.known_last
+        )
+    }
+}
+
+impl std::error::Error for SchemaAhead {}
+
+/// The versions of `found` that `schema` does not have, sorted.
+fn unknown_of(schema: &Schema, found: impl IntoIterator<Item = i64>) -> Vec<i64> {
+    let known = schema.versions();
+    let mut out: Vec<i64> = found.into_iter().filter(|v| !known.contains(v)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn ahead(schema: &Schema, unknown: Vec<i64>) -> Result<()> {
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::Error::new(SchemaAhead {
+        db: schema.db.to_string(),
+        unknown,
+        known_last: schema.versions().last().copied().unwrap_or(0),
+    }))
+}
+
+/// The versions recorded in the ledger and in [`ATTEMPTS_TABLE`] of the
+/// database behind `conn`; a table that does not exist holds none.
+async fn recorded_versions(conn: &mut sqlx::SqliteConnection) -> Result<Vec<i64>> {
+    let tables: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', ?1)")
+        .bind(ATTEMPTS_TABLE)
+        .fetch_all(&mut *conn)
+        .await
+        .context("reading the database's table list")?;
+    let mut out = Vec::new();
+    for t in tables {
+        let v: Vec<i64> = sqlx::query_scalar(&format!("SELECT version FROM {t}")).fetch_all(&mut *conn).await.with_context(|| format!("reading {t}"))?;
+        out.extend(v);
+    }
+    Ok(out)
+}
+
+/// The fence after the pool is open: refuse a database whose ledger or
+/// unfinished Rust steps hold a version `schema` does not know.
+pub async fn fence_pool(pool: &SqlitePool, schema: &Schema) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let found = recorded_versions(&mut conn).await?;
+    ahead(schema, unknown_of(schema, found))
+}
+
+/// The registered schema of the database at `path` (a file directly in
+/// `<root>/memory/`), when this process installed a registry.
+fn registered_for(path: &Path) -> Option<&'static Schema> {
+    let all = REGISTRY.get()?;
+    crate::restore_gate::root_of_db(path)?;
+    let rel = Path::new("memory").join(path.file_name()?);
+    all.iter().copied().find(|s| Path::new(s.db) == rel)
+}
+
+/// The fence before a database is opened (`crate::db::open` and
+/// `open_read_only`): a registered database that exists is read without
+/// writing, and refused when it holds a version this build does not know.
+///
+/// The read writes nothing and creates no file. When the database has no
+/// write-ahead log file, every committed page is in the main file, and it is
+/// read as an immutable file (no lock, no `-wal` or `-shm` created). When
+/// the log file exists (another process has it open, or one ended without a
+/// checkpoint), it is read through a read-only connection, which uses the
+/// existing log. A version committed between this read and the open is
+/// still refused by [`migrate`] and by [`fence_tx`].
+pub async fn fence_file(path: &Path) -> Result<()> {
+    let Some(schema) = registered_for(path) else { return Ok(()) };
+    fence_file_as(path, schema).await
+}
+
+/// [`fence_file`] against a given schema (tests of a single crate have no
+/// registry).
+pub async fn fence_file_as(path: &Path, schema: &Schema) -> Result<()> {
+    use sqlx::ConnectOptions;
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let has_wal = Path::new(&wal).exists();
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(!has_wal)
+        .create_if_missing(false)
+        .foreign_keys(false)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let mut conn = opts.connect().await.with_context(|| format!("reading the migration ledger of {}", path.display()))?;
+    let found = recorded_versions(&mut conn).await;
+    let _ = sqlx::Connection::close(conn).await;
+    ahead(schema, unknown_of(schema, found.with_context(|| format!("reading the migration ledger of {}", path.display()))?))
+}
+
+/// The fence inside a state change's own `BEGIN IMMEDIATE` transaction:
+/// refuse when the ledger's highest version is above this build's last
+/// version for `schema`. A process admitted before an install (a detached
+/// task worker of the previous build) changes no state of a database the
+/// new build has migrated since; its task ends without a result and the
+/// sweep marks it interrupted.
+pub async fn fence_tx(conn: &mut sqlx::SqliteConnection, schema: &Schema) -> Result<()> {
+    let known_last = schema.versions().last().copied().unwrap_or(0);
+    let above: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations WHERE version > ?1 ORDER BY version")
+        .bind(known_last)
+        .fetch_all(&mut *conn)
+        .await
+        .context("reading the migration ledger in the transaction")?;
+    ahead(schema, above)
 }
 
 /// Apply all unapplied migrations in order; returns how many ran. Without
@@ -392,6 +543,161 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    // ── the schema fence (ADR-049 C1) ──
+
+    static FENCE_MIGRATIONS: [Migration; 2] = [
+        Migration { version: 1, name: "t", step: Step::Sql("CREATE TABLE t (id INTEGER PRIMARY KEY)") },
+        Migration { version: 2, name: "u", step: Step::Sql("ALTER TABLE t ADD COLUMN u TEXT") },
+    ];
+    static FENCE_SCHEMA: Schema = Schema { db: "memory/fence.db", migrations: &FENCE_MIGRATIONS };
+
+    /// A database in WAL mode migrated by a "newer build" (versions 1–3),
+    /// closed so that its log is checkpointed and removed.
+    async fn newer_db(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("fence.db");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = SqlitePool::connect_with(opts).await.unwrap();
+        migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
+        migrate_steps(&pool, &[Migration { version: 3, name: "newer", step: Step::Sql("ALTER TABLE t ADD COLUMN v TEXT") }])
+            .await
+            .unwrap();
+        pool.close().await;
+        closed(&path).await;
+        path
+    }
+
+    /// Wait until the last connection's close has removed the log files
+    /// (SQLite checkpoints and deletes them at the last close).
+    async fn closed(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sidecars(path) != (false, false) {
+            assert!(std::time::Instant::now() < deadline, "the log files of {} stayed after the close", path.display());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    fn sidecars(path: &Path) -> (bool, bool) {
+        let side = |s: &str| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(s);
+            Path::new(&p).exists()
+        };
+        (side("-wal"), side("-shm"))
+    }
+
+    /// The fence refuses a database that holds a version this build does
+    /// not know before anything is written: the file is unchanged and no
+    /// write-ahead log or shared-memory file is created.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_the_fence_refuses_a_newer_database_without_writing_or_creating_a_log() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let t = tempfile::tempdir().unwrap();
+            let path = newer_db(t.path()).await;
+            assert_eq!(sidecars(&path), (false, false), "the newer build closed it cleanly");
+            let before = std::fs::read(&path).unwrap();
+            let e = fence_file_as(&path, &FENCE_SCHEMA).await.unwrap_err();
+            let ahead = e.downcast_ref::<SchemaAhead>().expect("the named error");
+            assert_eq!((ahead.unknown.clone(), ahead.known_last, ahead.db.as_str()), (vec![3], 2, "memory/fence.db"));
+            assert!(e.to_string().contains("schema fence") && e.to_string().contains("wrote nothing"), "{e}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "the database file is unchanged");
+            assert_eq!(sidecars(&path), (false, false), "no -wal and no -shm file was created");
+
+            // A database this build knows passes.
+            let known = t.path().join("known.db");
+            let pool = SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(&known).create_if_missing(true).journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+            )
+            .await
+            .unwrap();
+            migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
+            pool.close().await;
+            closed(&known).await;
+            fence_file_as(&known, &FENCE_SCHEMA).await.unwrap();
+            assert_eq!(sidecars(&known), (false, false), "the fence created no file");
+            // A database that does not exist yet passes (it is created new).
+            fence_file_as(&t.path().join("absent.db"), &FENCE_SCHEMA).await.unwrap();
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// While another process has the database open (its log file exists),
+    /// the fence reads through that log: a version committed only in the
+    /// log is seen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c1_the_fence_reads_a_version_that_is_only_in_the_log() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let t = tempfile::tempdir().unwrap();
+            let path = t.path().join("fence.db");
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .pragma("wal_autocheckpoint", "0");
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
+            fence_file_as(&path, &FENCE_SCHEMA).await.unwrap();
+            migrate_steps(&pool, &[Migration { version: 3, name: "newer", step: Step::Sql("ALTER TABLE t ADD COLUMN v TEXT") }])
+                .await
+                .unwrap();
+            assert!(sidecars(&path).0, "the newer build keeps it open");
+            let e = fence_file_as(&path, &FENCE_SCHEMA).await.unwrap_err();
+            assert_eq!(e.downcast_ref::<SchemaAhead>().unwrap().unknown, vec![3]);
+            pool.close().await;
+        })
+        .await
+        .expect("time limit");
+    }
+
+    /// The fence in `migrate` (after the pool is open) and in a state
+    /// change's transaction: an unknown version, or an unfinished Rust step
+    /// of one, refuses; nothing is migrated or written.
+    #[tokio::test]
+    async fn c1_migrate_and_a_transaction_refuse_an_unknown_version() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let pool = mem_pool().await;
+            migrate_steps(&pool, &FENCE_MIGRATIONS[..1]).await.unwrap();
+            sqlx::query("INSERT INTO schema_migrations VALUES (7, 'newer', 'now')").execute(&pool).await.unwrap();
+            let e = fence_pool(&pool, &FENCE_SCHEMA).await.unwrap_err();
+            assert_eq!(e.downcast_ref::<SchemaAhead>().unwrap().unknown, vec![7]);
+            assert!(migrate_steps(&pool, &FENCE_MIGRATIONS).await.is_ok(), "the runner without the fence would apply version 2");
+            let pool = mem_pool().await;
+            migrate_steps(&pool, &FENCE_MIGRATIONS[..1]).await.unwrap();
+            sqlx::query("INSERT INTO schema_migrations VALUES (7, 'newer', 'now')").execute(&pool).await.unwrap();
+            let e = migrate(&pool, &FENCE_SCHEMA).await.unwrap_err();
+            assert!(e.downcast_ref::<SchemaAhead>().is_some(), "{e:#}");
+            let ledger: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version").fetch_all(&pool).await.unwrap();
+            assert_eq!(ledger, vec![1, 7], "version 2 was not applied");
+
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let e = fence_tx(&mut *tx, &FENCE_SCHEMA).await.unwrap_err();
+            assert_eq!(e.downcast_ref::<SchemaAhead>().unwrap().unknown, vec![7]);
+            tx.rollback().await.unwrap();
+
+            // An unfinished Rust step of an unknown version counts as well.
+            let pool = mem_pool().await;
+            migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE {ATTEMPTS_TABLE} (version INTEGER PRIMARY KEY, name TEXT NOT NULL, started_at TEXT NOT NULL)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO {ATTEMPTS_TABLE} VALUES (5, 'newer rust step', 'now')")).execute(&pool).await.unwrap();
+            assert_eq!(fence_pool(&pool, &FENCE_SCHEMA).await.unwrap_err().downcast_ref::<SchemaAhead>().unwrap().unknown, vec![5]);
+            // The known versions pass.
+            let pool = mem_pool().await;
+            migrate_steps(&pool, &FENCE_MIGRATIONS).await.unwrap();
+            fence_pool(&pool, &FENCE_SCHEMA).await.unwrap();
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            fence_tx(&mut *tx, &FENCE_SCHEMA).await.unwrap();
+            tx.rollback().await.unwrap();
+        })
+        .await
+        .expect("time limit");
     }
 
     #[tokio::test]

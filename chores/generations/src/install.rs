@@ -19,6 +19,11 @@
 //!    a later rollback (M7, M2);
 //! 6. stores the candidate as generation N, with the registered databases
 //!    that do not exist yet (`absent_before`, H6);
+//! 6a. (ADR-049 C1) writes the journal in its preparing phase with the list
+//!    of loaded writer jobs, stops them, and waits until no process of the
+//!    installed binary runs except itself and the detached task workers
+//!    ([`wait_for_binary`], at most `[generations] install_wait_timeout`).
+//!    A failure up to the rename starts the jobs again and changes nothing;
 //! 7. snapshots every database whose ledger lacks a version of the
 //!    candidate, into the previous generation's directory;
 //! 8. has the rollback target read the exact window, journal, settings and
@@ -28,21 +33,22 @@
 //!    operator asked for `--without-window`; then copies the target's
 //!    binary to `supervisor/nucleus`, and records the services' state as
 //!    the window's baseline before anything is restarted (review M1);
-//! 9. writes the journal (H1), then [`resume`]: moves a copy of generation
-//!    N over `target/release/nucleus` by one rename of a verified copy,
-//!    writes `state.json` and the window, removes generations beyond
-//!    [`store::KEEP`], and removes the journal.
+//! 9. moves the journal to its applying phase (H1), then [`resume`]: moves
+//!    a copy of generation N over `target/release/nucleus` by one rename of
+//!    a verified copy, writes `state.json` and the window, removes
+//!    generations beyond [`store::KEEP`], starts the stopped jobs (phase
+//!    restarting) and removes the journal once every one is loaded.
 //!
-//! Any failure before the rename leaves `target/release/nucleus` unchanged
-//! and removes what the install created. A failure after the rename leaves
+//! Any failure before the rename leaves `target/release/nucleus` unchanged,
+//! removes what the install created and starts the stopped jobs. A failure after the rename leaves
 //! the journal; the window supervisor (started from the target's binary)
 //! completes the remaining steps. Once the journal is removed, the space a
 //! rollback of the whole chain needs (every action its records allow, at
 //! the snapshots' sizes, review r3 M1) is allocated as reserve files,
 //! resized in place so a failure never leaves less than before (review
 //! M2).
-//! After the lock is released the install restarts the services and starts
-//! the window supervisor.
+//! After the lock is released the install starts the window supervisor.
+//! It restarts no job: every loaded writer job was stopped and started.
 
 use crate::deps::{Deps, run_with_timeout};
 use crate::schema::{self, SchemaVersions};
@@ -96,7 +102,14 @@ pub struct Report {
     /// Why no window runs, when none does.
     pub no_window: Option<String>,
     pub removed: Vec<u64>,
-    pub restarted: Result<Vec<String>, String>,
+    /// The writer jobs stopped for the install (ADR-049 C1).
+    pub stopped: Vec<String>,
+    /// The stopped jobs started again; an error leaves the journal, and the
+    /// window supervisor or the next install starts them.
+    pub started: Result<Vec<String>, String>,
+    /// Task workers of the previous build that were running during the
+    /// install (`task <id>: pid <n> (<command>)`); they kept running.
+    pub task_workers: Vec<String>,
     pub supervisor: Result<(), String>,
     /// The space reserve for a rollback of the window: Ok when it holds
     /// the whole rollback (review r3 M1).
@@ -115,6 +128,28 @@ pub struct InstallTxn {
     pub window: Option<Window>,
     /// The id of the open window this install supersedes.
     pub supersedes: Option<String>,
+    /// Where the install is (ADR-049 C1); decides what a recovery does.
+    pub phase: InstallPhase,
+    /// The writer jobs the install stops (`Services::writers`), written
+    /// before the first is stopped and started again before the journal is
+    /// removed.
+    pub stopped: Vec<String>,
+}
+
+/// The phase of an install journal (supervisor protocol 4).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallPhase {
+    /// The writer jobs are being stopped, the install waits for the other
+    /// processes of the binary, the snapshots are taken. The binary has not
+    /// moved: a recovery undoes the install and starts the jobs.
+    Preparing,
+    /// The binary moves and the records are written: a recovery completes
+    /// them, or undoes the install when the binary cannot move.
+    Applying,
+    /// Everything is written; the stopped jobs are being started. The
+    /// journal goes once every one is loaded again.
+    Restarting,
 }
 
 /// The candidate's binary was not moved into place: the install can be
@@ -192,7 +227,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                 window: None,
                 no_window: Some(format!("the build is identical to the installed generation {p}; nothing was installed")),
                 removed: Vec::new(),
-                restarted: Ok(Vec::new()),
+                stopped: Vec::new(),
+                started: Ok(Vec::new()),
+                task_workers: Vec::new(),
                 supervisor: Ok(()),
                 reserve: Ok(()),
             });
@@ -298,6 +335,62 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         let _ = std::fs::remove_dir_all(l.gen_dir(n));
     };
 
+    let mut state_after = state.clone();
+    state_after.last_number = n;
+    state_after.installed = Some(n);
+    if state_after.known_good.is_none() && target.is_none() {
+        // The very first generation has nothing to be checked against.
+        state_after.known_good = Some(n);
+    }
+
+    // ADR-049 C1: every writer job stops, and every other process of the
+    // installed binary ends (task workers excepted), before the snapshots,
+    // the binary and the migrations. The list goes into the journal before
+    // the first job is stopped, so a crash at any later point starts them
+    // again.
+    let stopped = match deps.services.writers(&l.installed_bin()) {
+        Ok(v) => v,
+        Err(e) => {
+            undo(l);
+            return Err(e.context("listing the writer jobs to stop; the installed binary is unchanged"));
+        }
+    };
+    // The supervisor that would complete this journal after a crash runs
+    // `supervisor/nucleus`: the rollback target's binary, when it speaks
+    // this build's supervisor protocol. An older target cannot read the
+    // journal; then the next install or rollback completes it.
+    if let Some(t) = target {
+        if speaks_protocol(l, t) {
+            if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
+                undo(l);
+                return Err(e.context("preparing the window supervisor; the installed binary is unchanged"));
+            }
+        }
+    }
+    let mut it = InstallTxn {
+        generation: n,
+        previous,
+        state_after: state_after.clone(),
+        window: None,
+        supersedes: open.map(|w| w.id.clone()),
+        phase: InstallPhase::Preparing,
+        stopped: stopped.clone(),
+    };
+    let mut t = txn::new(l, format!("i-{n}"), cfg.clone(), Op::Install(Box::new(it.clone())));
+    if let Err(e) = txn::save(l, &t) {
+        undo(l);
+        let _ = txn::finish(l);
+        return Err(e.context("writing the install journal; the installed binary is unchanged"));
+    }
+    let fail = |e: anyhow::Error, it: &InstallTxn| fail_preparing(l, deps, it, &undo, e);
+    if let Err(e) = deps.services.stop_writers(&stopped) {
+        return Err(fail(e.context("stopping the writer jobs"), &it));
+    }
+    let task_workers = match cfg.install_wait().and_then(|limit| wait_for_binary(l, deps, limit)) {
+        Ok(w) => w,
+        Err(e) => return Err(fail(e, &it)),
+    };
+
     // Snapshots, stored with the generation installed before.
     let mut snapshot_dbs = Vec::new();
     if !changes.is_empty() {
@@ -308,13 +401,11 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                     snapshot_dbs = r.databases.clone();
                     record.snapshots = Some(r);
                     if let Err(e) = store::write_json(&l.gen_record(n), &record) {
-                        undo(l);
-                        return Err(e);
+                        return Err(fail(e, &it));
                     }
                 }
                 Err(e) => {
-                    undo(l);
-                    return Err(e.context("snapshot before the install failed; the installed binary is unchanged"));
+                    return Err(fail(e.context("snapshot before the install failed"), &it));
                 }
             },
             None => eprintln!(
@@ -325,22 +416,15 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
 
     // The window, and the supervisor copy it needs, before the rename.
-    let mut state_after = state.clone();
-    state_after.last_number = n;
-    state_after.installed = Some(n);
-    if state_after.known_good.is_none() && target.is_none() {
-        // The very first generation has nothing to be checked against.
-        state_after.known_good = Some(n);
-    }
     let mut no_window = None;
     let mut new_window = None;
     let mut window_rec = None;
-    if let Some(t) = target {
-        let mut w = Window::new(n, t, chain.clone(), chrono::Utc::now().timestamp(), cfg.window()?.as_secs(), cfg.interval()?.as_secs());
+    if let Some(tg) = target {
+        let mut w = Window::new(n, tg, chain.clone(), chrono::Utc::now().timestamp(), cfg.window()?.as_secs(), cfg.interval()?.as_secs());
         w.settings = Some(cfg.clone());
-        // The services' state before the install restarts anything: a job
-        // that fails between the restart and the supervisor's first look
-        // counts (review M1).
+        // The services' state before the install starts anything again: a
+        // job that fails between the start and the supervisor's first look
+        // counts (review M1). The writer jobs are stopped at this point.
         if let (Ok(states), Ok(boot)) = (deps.services.health(&l.installed_bin()), deps.services.boot_id()) {
             w.service_baseline = Some(states);
             w.service_boot = Some(boot);
@@ -348,26 +432,17 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         // Review r3 H1: the target must read the exact files this install
         // writes (the window, the journal, the settings, the records) and
         // speak this build's supervisor protocol.
-        let probe_journal = txn::new(
-            l,
-            format!("i-{n}"),
-            cfg.clone(),
-            Op::Install(Box::new(InstallTxn {
-                generation: n,
-                previous,
-                state_after: state_after.clone(),
-                window: Some(w.clone()),
-                supersedes: open.map(|o| o.id.clone()),
-            })),
-        );
+        let mut probe_it = it.clone();
+        probe_it.window = Some(w.clone());
+        probe_it.phase = InstallPhase::Applying;
+        let probe_journal = txn::new(l, format!("i-{n}"), cfg.clone(), Op::Install(Box::new(probe_it)));
         let accepted = crate::protocol::install_probe(cfg, &w, &probe_journal, &state_after, &record, &l.root)
             .map_err(|e| format!("{e:#}"))
-            .and_then(|files| crate::protocol::target_accepts(l, t, &files));
+            .and_then(|files| crate::protocol::target_accepts(l, tg, &files));
         match accepted {
             Ok(()) => {
-                if let Err(e) = crate::rollback::prepare_supervisor(l, t) {
-                    undo(l);
-                    return Err(e.context("preparing the window supervisor; the installed binary is unchanged"));
+                if let Err(e) = crate::rollback::prepare_supervisor(l, tg) {
+                    return Err(fail(e.context("preparing the window supervisor"), &it));
                 }
                 new_window = Some(w.clone());
             }
@@ -376,10 +451,12 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
                 no_window = Some(format!("{why}; installed without a window as asked (--without-window)"));
             }
             Err(why) => {
-                undo(l);
-                return Err(anyhow::Error::new(NoSupervisor(format!(
-                    "{why}, so no check window could roll this build back: nothing was installed. To install it without a window and without automatic rollback, run the install again with --without-window (tools/build.sh: NUCLEUS_INSTALL_WITHOUT_WINDOW=1)"
-                ))));
+                return Err(fail(
+                    anyhow::Error::new(NoSupervisor(format!(
+                        "{why}, so no check window could roll this build back: nothing was installed. To install it without a window and without automatic rollback, run the install again with --without-window (tools/build.sh: NUCLEUS_INSTALL_WITHOUT_WINDOW=1)"
+                    ))),
+                    &it,
+                ));
             }
         }
         window_rec = Some(w);
@@ -387,36 +464,33 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         no_window = Some("this is the first generation; there is nothing to roll back to".to_string());
     }
 
-    // The journal, then the steps.
-    let it = InstallTxn {
-        generation: n,
-        previous,
-        state_after,
-        window: window_rec,
-        supersedes: open.map(|w| w.id.clone()),
-    };
-    let t = txn::new(l, format!("i-{n}"), cfg.clone(), Op::Install(Box::new(it.clone())));
+    // The journal moves to its applying phase, then the steps.
+    it.window = window_rec;
+    it.phase = InstallPhase::Applying;
+    t.op = Op::Install(Box::new(it.clone()));
     if let Err(e) = txn::save(l, &t) {
-        undo(l);
-        let _ = txn::finish(l);
-        return Err(e.context("writing the install journal; the installed binary is unchanged"));
+        return Err(fail(e.context("writing the install journal"), &it));
     }
-    let removed = match resume(l, deps, &t, &it) {
-        Ok(removed) => removed,
+    let resumed = match resume(l, deps, &t, &it) {
+        Ok(r) => r,
         Err(e) => {
-        if e.downcast_ref::<NotMoved>().is_some() {
-            abandon(l, &it)?;
-            return Err(e.context("the installed binary is unchanged"));
-        }
-        drop(lock);
-        let started = new_window.as_ref().map(|_| deps.launcher.start_supervisor(&l.supervisor_bin(), l));
-        return Err(e.context(format!(
-            "generation {n} is installed but the install did not finish; the window supervisor completes it from the journal{}",
-            match started {
-                Some(Err(se)) => format!(" (starting it failed: {se:#}; {} starts it within a minute)", crate::deps::SUPERVISOR_JOB),
-                _ => String::new(),
+            if e.downcast_ref::<NotMoved>().is_some() {
+                let undone = abandon(l, deps, &it);
+                return Err(match undone {
+                    Ok(()) => e.context("the installed binary is unchanged and the stopped jobs run again"),
+                    Err(u) => e.context(format!("the installed binary is unchanged; starting the stopped jobs again failed ({u:#}), and the next recovery starts them")),
+                });
             }
-        )));
+            drop(lock);
+            let started = new_window.as_ref().map(|_| deps.launcher.start_supervisor(&l.supervisor_bin(), l));
+            return Err(e.context(format!(
+                "generation {n} is installed but the install did not finish; the window supervisor completes it from the journal and starts the stopped jobs ({}){}",
+                stopped.join(", "),
+                match started {
+                    Some(Err(se)) => format!(" (starting it failed: {se:#}; {} starts it within a minute)", crate::deps::SUPERVISOR_JOB),
+                    _ => String::new(),
+                }
+            )));
         }
     };
     // The space a rollback of the window needs, allocated now (review M2):
@@ -443,7 +517,9 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
     }
     drop(lock);
 
-    let restarted = deps.services.restart(&l.installed_bin()).map_err(|e| format!("{e:#}"));
+    // The resident jobs are not restarted here: every loaded writer job was
+    // stopped and started again from the journal, so each runs the new file
+    // once (a second start would count twice in the window's service check).
     let supervisor = match &new_window {
         Some(_) => deps.launcher.start_supervisor(&l.supervisor_bin(), l).map_err(|e| format!("{e:#}")),
         None => Ok(()),
@@ -457,17 +533,53 @@ pub fn install(l: &Layout, cfg: &GenerationsConfig, deps: &Deps, args: &Args) ->
         snapshots: snapshot_dbs,
         window: new_window,
         no_window,
-        removed,
-        restarted,
+        removed: resumed.removed,
+        stopped,
+        started: resumed.started,
+        task_workers,
         supervisor,
         reserve: reserve_result,
     })
 }
 
-/// The steps of an install whose journal is written. Every step can be
-/// repeated. A [`NotMoved`] error means the candidate is not in place and
-/// the install can be undone ([`abandon`]).
-pub fn resume(l: &Layout, deps: &Deps, _t: &Txn, it: &InstallTxn) -> Result<Vec<u64>> {
+/// What [`resume`] did.
+#[derive(Debug)]
+pub struct Resumed {
+    /// Generations removed by the rotation.
+    pub removed: Vec<u64>,
+    /// The stopped jobs started again; an error leaves the journal, and the
+    /// next recovery starts them.
+    pub started: Result<Vec<String>, String>,
+}
+
+/// The steps of an install whose journal is in its applying or restarting
+/// phase. Every step can be repeated. A [`NotMoved`] error means the
+/// candidate is not in place and the install can be undone ([`abandon`]).
+/// The journal is removed only once every stopped job is loaded again.
+pub fn resume(l: &Layout, deps: &Deps, t: &Txn, it: &InstallTxn) -> Result<Resumed> {
+    let mut removed = Vec::new();
+    match it.phase {
+        InstallPhase::Preparing => bail!("the install of generation {} was interrupted before its binary moved; it is undone, not resumed", it.generation),
+        InstallPhase::Applying => {
+            removed = apply(l, deps, it)?;
+            let mut next = it.clone();
+            next.phase = InstallPhase::Restarting;
+            let mut t = t.clone();
+            t.op = Op::Install(Box::new(next));
+            txn::save(l, &t)?;
+        }
+        InstallPhase::Restarting => {}
+    }
+    let started = deps.services.start_writers(&it.stopped).map_err(|e| format!("{e:#}"));
+    if started.is_ok() {
+        txn::finish(l)?;
+    }
+    Ok(Resumed { removed, started })
+}
+
+/// The binary, the records and the rotation of an install (its applying
+/// phase).
+fn apply(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<Vec<u64>> {
     let n = it.generation;
     let want = store::load_record(l, n).map_err(|e| anyhow::Error::new(NotMoved(format!("{e:#}"))))?.sha256;
     let installed = store::sha256_file(&l.installed_bin()).ok();
@@ -508,18 +620,129 @@ pub fn resume(l: &Layout, deps: &Deps, _t: &Txn, it: &InstallTxn) -> Result<Vec<
         }
     }
     let w = store::load_window(l)?;
-    let removed = rotate(l, &it.state_after, w.as_ref())?;
-    txn::finish(l)?;
-    Ok(removed)
+    rotate(l, &it.state_after, w.as_ref())
+}
+
+/// A failure while the install prepares (jobs stopped, nothing moved):
+/// remove what it created, start the stopped jobs, remove the journal. When
+/// a job cannot be started the journal stays, and the next recovery starts
+/// it ([`abort_preparing`]).
+fn fail_preparing(l: &Layout, deps: &Deps, it: &InstallTxn, undo: &dyn Fn(&Layout), e: anyhow::Error) -> anyhow::Error {
+    undo(l);
+    match deps.services.start_writers(&it.stopped) {
+        Ok(_) => match txn::finish(l) {
+            Ok(()) => e.context("the installed binary is unchanged; the stopped jobs run again"),
+            Err(f) => e.context(format!("the installed binary is unchanged; the stopped jobs run again; removing the journal failed ({f:#}), the next recovery removes it")),
+        },
+        Err(se) => e.context(format!(
+            "the installed binary is unchanged; starting the stopped jobs again failed ({se:#}): the journal keeps them, and the next install, rollback or window supervisor starts them"
+        )),
+    }
+}
+
+/// Recovery of an install interrupted while it prepared (ADR-049 C1): the
+/// binary never moved, so the install is undone and the jobs it stopped are
+/// started again. The journal stays when a job cannot be started.
+pub fn abort_preparing(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<()> {
+    abandon(l, deps, it)
+}
+
+/// The rollback target answers `generations protocol` with this build's
+/// supervisor protocol.
+fn speaks_protocol(l: &Layout, target: u64) -> bool {
+    run_with_timeout(&l.gen_bin(target), &["generations".into(), "protocol".into()], &l.root, Duration::from_secs(10))
+        .is_ok_and(|o| o.ok && o.stdout.trim() == store::PROTOCOL.to_string())
+}
+
+/// Processes of the installed binary were still running when the install's
+/// wait ended (ADR-049 C1). Nothing was ended.
+#[derive(Debug)]
+pub struct StillRunning(pub String);
+impl std::fmt::Display for StillRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StillRunning {}
+
+/// How often the wait reads the process table.
+const WAIT_STEP: Duration = Duration::from_millis(250);
+
+/// Wait until no process of the installed binary runs except this one and
+/// the detached task workers, at most `limit`. Returns the task workers
+/// that were running (they keep running; the schema fence stops their
+/// state changes in a database the new build migrates).
+///
+/// A process is a task worker when its pid is the `runner_pid` that
+/// tasks.db records for a queued or running task, and its command line is
+/// that task's worker command (`tasks run <task id>`), the rule of
+/// `nucleus_core::tasks::worker_alive`. A pid alone, or a command line
+/// alone, does not make a process a task worker.
+pub fn wait_for_binary(l: &Layout, deps: &Deps, limit: Duration) -> Result<Vec<String>> {
+    let own = std::process::id() as i64;
+    let started = std::time::Instant::now();
+    loop {
+        let procs = deps.processes.of_binary(&l.installed_bin()).context("reading the process table")?;
+        let workers = recorded_workers(&l.root)?;
+        let mut task = Vec::new();
+        let mut others = Vec::new();
+        for p in procs.into_iter().filter(|p| p.pid != own) {
+            match workers.iter().find(|(id, pid)| is_task_worker(&p, id, *pid)) {
+                Some((id, _)) => task.push(format!("task {id}: {p}")),
+                None => others.push(p),
+            }
+        }
+        if others.is_empty() {
+            return Ok(task);
+        }
+        if started.elapsed() >= limit {
+            return Err(anyhow::Error::new(StillRunning(format!(
+                "after {}s ([generations] install_wait_timeout) these processes of {} were still running: {}. The install ends no process; let them finish (or stop them yourself) and install again",
+                limit.as_secs(),
+                l.installed_bin().display(),
+                others.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("; ")
+            ))));
+        }
+        std::thread::sleep(WAIT_STEP);
+    }
+}
+
+/// The task worker rule (see [`wait_for_binary`]).
+pub fn is_task_worker(p: &crate::deps::Proc, task_id: &str, runner_pid: i64) -> bool {
+    p.pid == runner_pid && p.command.contains("tasks run") && p.command.contains(task_id)
+}
+
+/// The workers tasks.db records: `(task id, runner_pid)` of every queued or
+/// running task. Read without writing; no tasks.db means none.
+fn recorded_workers(root: &Path) -> Result<Vec<(String, i64)>> {
+    use rusqlite::{Connection, OpenFlags};
+    let path = root.join(nucleus_core::tasks::TASKS_DB_PATH);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("opening {} to read its task workers", path.display()))?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    // A layout without the table or the column records no worker.
+    let has: bool = c.query_row("SELECT count(*) FROM pragma_table_info('tasks') WHERE name IN ('id', 'status', 'runner_pid')", [], |r| r.get::<_, i64>(0))? == 3;
+    if !has {
+        return Ok(Vec::new());
+    }
+    let mut st = c.prepare("SELECT id, runner_pid FROM tasks WHERE status IN ('queued','running') AND runner_pid IS NOT NULL")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// Undo an install whose candidate was never moved into place: remove its
-/// generation, its snapshots and the journal. The window file is unchanged.
-pub fn abandon(l: &Layout, it: &InstallTxn) -> Result<()> {
+/// generation and its snapshots, start the writer jobs it stopped, and
+/// remove the journal. The window file is unchanged. When a job cannot be
+/// started the journal stays, and every recovery tries again.
+pub fn abandon(l: &Layout, deps: &Deps, it: &InstallTxn) -> Result<()> {
     if let Some(p) = it.previous {
         let _ = std::fs::remove_dir_all(l.snapshot_dir(p, it.generation));
     }
     let _ = std::fs::remove_dir_all(l.gen_dir(it.generation));
+    deps.services.start_writers(&it.stopped).context("starting the jobs the install stopped")?;
     txn::finish(l)
 }
 

@@ -642,6 +642,13 @@ pub struct GenerationsConfig {
     /// is tried again. Default `60s`.
     #[serde(default = "default_writer_stop_timeout")]
     pub writer_stop_timeout: String,
+    /// Longest wait, during an install, after the writer jobs are stopped,
+    /// for every other process of the installed binary to end (task
+    /// workers excepted, ADR-049 C1). When it passes, the install starts the
+    /// jobs again, changes nothing and names the processes that were still
+    /// running; it never ends a process. Default `5m`.
+    #[serde(default = "default_install_wait_timeout")]
+    pub install_wait_timeout: String,
 }
 
 impl Default for GenerationsConfig {
@@ -658,6 +665,7 @@ impl Default for GenerationsConfig {
             rehearse_max_bytes: default_rehearse_max_bytes(),
             chain_max_generations: default_chain_max_generations(),
             writer_stop_timeout: default_writer_stop_timeout(),
+            install_wait_timeout: default_install_wait_timeout(),
         }
     }
 }
@@ -685,12 +693,16 @@ impl GenerationsConfig {
     pub fn writer_stop(&self) -> Result<std::time::Duration> {
         parse_duration(&self.writer_stop_timeout).context("[generations] writer_stop_timeout")
     }
+    pub fn install_wait(&self) -> Result<std::time::Duration> {
+        parse_duration(&self.install_wait_timeout).context("[generations] install_wait_timeout")
+    }
     /// Every value parsed and checked, so a bad table fails at load.
     pub fn validate(&self, workspace_root: &Path) -> Result<()> {
         let window = self.window()?;
         let interval = self.interval()?;
         self.timeout()?;
         self.writer_stop()?;
+        self.install_wait()?;
         if interval > window {
             bail!("[generations] check_interval ({}) is longer than check_window ({})", self.check_interval, self.check_window);
         }
@@ -780,6 +792,9 @@ fn default_generations_dir() -> String {
 }
 fn default_writer_stop_timeout() -> String {
     "60s".to_string()
+}
+fn default_install_wait_timeout() -> String {
+    "5m".to_string()
 }
 fn default_check_window() -> String {
     "30m".to_string()

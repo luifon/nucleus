@@ -91,7 +91,8 @@ pub enum Recovered {
     /// its window is open.
     InstallCompleted { generation: u64 },
     /// An interrupted install was undone: its binary had not been moved into
-    /// place, and could not be.
+    /// place, and could not be, or it was interrupted while it prepared.
+    /// The jobs it stopped run again.
     InstallAbandoned { generation: u64, why: String },
     /// An interrupted rollback was completed.
     RollbackCompleted(Box<crate::rollback::Report>, String),
@@ -120,11 +121,30 @@ pub fn recover(l: &Layout, deps: &Deps) -> Result<Recovered> {
         );
     }
     match t.op.clone() {
+        // ADR-049 C1: the binary never moved; the install is undone and the
+        // jobs it stopped run again.
+        Op::Install(i) if i.phase == crate::install::InstallPhase::Preparing => {
+            crate::install::abort_preparing(l, deps, &i)
+                .with_context(|| format!("undoing the interrupted install of generation {}", i.generation))?;
+            Ok(Recovered::InstallAbandoned {
+                generation: i.generation,
+                why: "the install was interrupted before its binary moved; the jobs it stopped run again".into(),
+            })
+        }
         Op::Install(i) => match crate::install::resume(l, deps, &t, &i) {
-            Ok(_) => Ok(Recovered::InstallCompleted { generation: i.generation }),
+            Ok(r) => {
+                if l.txn_path().exists() {
+                    bail!(
+                        "generation {} is installed, but the jobs the install stopped could not all be started: {}",
+                        i.generation,
+                        r.started.err().unwrap_or_default()
+                    );
+                }
+                Ok(Recovered::InstallCompleted { generation: i.generation })
+            }
             Err(e) if e.downcast_ref::<crate::install::NotMoved>().is_some() => {
                 let why = format!("{e:#}");
-                crate::install::abandon(l, &i)?;
+                crate::install::abandon(l, deps, &i)?;
                 Ok(Recovered::InstallAbandoned { generation: i.generation, why })
             }
             Err(e) => Err(e.context(format!("completing the interrupted install of generation {}", i.generation))),

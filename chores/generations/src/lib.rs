@@ -204,7 +204,13 @@ impl Production {
         })
     }
     fn deps(&self) -> Deps<'_> {
-        Deps { verifier: self.verifier.as_ref(), services: self.services.as_ref(), alerter: &self.alerter, launcher: &self.launcher }
+        Deps {
+            verifier: self.verifier.as_ref(),
+            services: self.services.as_ref(),
+            alerter: &self.alerter,
+            launcher: &self.launcher,
+            processes: &deps::ProcessTable,
+        }
     }
 }
 
@@ -296,10 +302,19 @@ fn print_install(l: &Layout, r: &install::Report) {
     if !r.removed.is_empty() {
         println!("removed generations: {:?}", r.removed);
     }
-    match &r.restarted {
-        Ok(v) if !v.is_empty() => println!("restarted: {}", v.join(", ")),
+    if !r.stopped.is_empty() {
+        println!("stopped for the install: {}", r.stopped.join(", "));
+    }
+    match &r.started {
+        Ok(v) if !v.is_empty() => println!("started again: {}", v.join(", ")),
         Ok(_) => {}
-        Err(e) => eprintln!("restarting the services failed: {e}"),
+        Err(e) => eprintln!("starting the stopped jobs again failed: {e}; the window supervisor or the next install starts them"),
+    }
+    if !r.task_workers.is_empty() {
+        println!(
+            "task workers of the previous build that kept running (a state change they make in a database this build migrated is refused): {}",
+            r.task_workers.join("; ")
+        );
     }
     if let Err(e) = &r.reserve {
         eprintln!("the space reserve for a rollback is incomplete: {e}");

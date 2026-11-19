@@ -231,7 +231,7 @@ fn r3_l2_the_real_target_completes_an_interrupted_install_and_rolls_back() {
     let l = generations::store::Layout::new(root, &cfg.dir_path(root));
     let alerter = generations::deps::ChannelAlerter { root: root.clone(), log: l.alerts_log(), channels: vec![] };
     let verifier = ObstructStateAtRename(l.state_path());
-    let deps = generations::deps::Deps { verifier: &verifier, services: &generations::deps::NoRestart, alerter: &alerter, launcher: &NoLaunch };
+    let deps = generations::deps::Deps { verifier: &verifier, services: &generations::deps::NoRestart, alerter: &alerter, launcher: &NoLaunch, processes: &generations::deps::ProcessTable };
     let e = generations::install::install(&l, &cfg, &deps, &generations::install::Args { binary: cand.clone(), ..Default::default() }).unwrap_err();
     assert!(format!("{e:#}").contains("did not finish"), "{e:#}");
     assert!(l.txn_path().exists(), "the journal waits");
