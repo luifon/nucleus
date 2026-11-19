@@ -412,7 +412,10 @@ pub struct NewTask {
     pub requested_by: String,
     pub links: Vec<(String, String)>,
     /// Working directory of the worker session (`None`: the workspace root).
-    /// Must be an existing absolute directory.
+    /// Must be an existing absolute directory, unless `host_pin` names
+    /// another node: then it is a folder on that node (an item's clone made
+    /// there, ADR-049 §3.2), the task runs only on that node, and the node
+    /// checks the folder against its `[nodes] workdir_roots`.
     pub workdir: Option<PathBuf>,
     pub profile: WorkerProfile,
     /// The agent profile the worker runs as (ADR-042). Set only by
@@ -756,12 +759,18 @@ fn validate(t: &mut NewTask) -> Result<()> {
         ("whatsapp-dm", Some(r)) => Some(crate::whatsapp_queue::canonical_dm_chat(&r)?),
         (_, r) => r.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
     };
+    t.host_pin = t.host_pin.take().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
     if let Some(dir) = &t.workdir {
-        if !dir.is_absolute() || !dir.is_dir() {
+        // A working directory with a pin may be a folder on the pinned node
+        // (checked there, and here again when the pin turns out to be this
+        // machine); without a pin it is on this machine and must exist.
+        if !dir.is_absolute() || (t.host_pin.is_none() && !dir.is_dir()) {
             bail!("the task's working directory {} is not an existing absolute directory", dir.display());
         }
+        if dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("the task's working directory {} contains ..", dir.display());
+        }
     }
-    t.host_pin = t.host_pin.take().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
     if let Some(h) = &t.host_pin {
         if !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || h.len() > 64 {
             bail!("node name {h:?} is not valid (letters, digits, - and _)");
@@ -1735,9 +1744,16 @@ async fn place_task(
             .as_deref()
             .and_then(|j| serde_json::from_str::<crate::node::placement::Requirements>(j).ok())
             .is_some_and(|r| !r.only_control_plane());
-    let wants_peers = cfg.enabled && task.workdir.is_none() && !cfg.peers.is_empty() && opts_out;
+    let wants_peers = cfg.enabled && (task.workdir.is_none() || remote_workdir(cfg, task)) && !cfg.peers.is_empty() && opts_out;
     let clients = if wants_peers { crate::node::client::clients(settings) } else { Ok(Vec::new()) };
     place_with(cfg, pool, task, clients).await
+}
+
+/// The task's working directory is a folder on another node: it has a
+/// working directory and a pin to a node that is not this machine
+/// (ADR-049 §3.2: an item's clone made on that node).
+pub fn remote_workdir(cfg: &crate::config::NodesConfig, task: &Task) -> bool {
+    task.workdir.is_some() && task.host_pin.as_deref().is_some_and(|p| p != cfg.name)
 }
 
 /// This machine's report, as the control plane: it alone holds the
@@ -1780,10 +1796,10 @@ async fn place_with(
     }
     let local = cfg.name.clone();
     let pin = task.host_pin.as_deref();
-    if task.workdir.is_some() {
-        if let Some(pin) = pin.filter(|p| *p != local) {
-            bail!("the task's working directory is on this machine ({local}); it cannot run on {pin}");
-        }
+    // A working directory on another node: the task runs there or not at
+    // all (the general path below with the pin; a pin never falls back to
+    // another machine).
+    if task.workdir.is_some() && !remote_workdir(cfg, task) {
         // Its requirements still hold (review L4): this machine must meet them.
         if !reqs.is_empty() {
             let missing = reqs.missing(&local_report(cfg, pool, task).await?);
@@ -1914,10 +1930,13 @@ async fn drive_remote(
         tokio::fs::create_dir_all(dir).await?;
     }
     let brief = worker_message(task);
+    // A task with a working directory reaches a node only when that folder
+    // is on the node (`remote_workdir`); the node checks it against its
+    // `[nodes] workdir_roots`.
     let req = crate::node::SpawnWorker {
         task_id: task.id.clone(),
         profile: task.profile.clone(),
-        workdir: None,
+        workdir: task.workdir.clone(),
         posture,
     };
     let setup = async {
@@ -3190,11 +3209,77 @@ mod tests {
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.unwrap().is_none());
         assert_eq!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
+        // With a pin to another node the folder is on that node (ADR-049
+        // §3.2): with that node unreachable the task runs nowhere, never
+        // here.
         let mut nt = new_task("pipeline pinned away");
         nt.workdir = Some(d.path().to_path_buf());
         nt.host_pin = Some("homelab".into());
         let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         assert!(place_with(&nodes_cfg(true), &pool, &t, Ok(vec![])).await.is_err());
+        assert_ne!(get(&pool, &t.id, &Scope::Operator).await.unwrap().host.as_deref(), Some("mac"));
+    }
+
+    /// ADR-049 §3.2 (runs package P4): a task whose working directory is a
+    /// folder on a node (an item's clone there) is created without a local
+    /// folder, placed on that node only, and started there in that folder;
+    /// the node refuses a folder outside its `[nodes] workdir_roots`.
+    #[tokio::test]
+    async fn a_remote_workdir_runs_on_its_node_in_that_folder() {
+        use crate::node::sign::Signer;
+        let (d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let base = node_dir.path().canonicalize().unwrap();
+        let roots = base.join("roots");
+        let clone = roots.join("acme__widget/clone-x");
+        std::fs::create_dir_all(&clone).unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node_roots(&base, &base, &signer, 2, false, vec![roots.to_string_lossy().into_owned()]);
+        let addr = crate::node::client::tests::start(state).await;
+        let client = || crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+
+        // No local folder needed, but the path must be absolute, without `..`.
+        for bad in [PathBuf::from("relative/clone"), base.join("roots/../etc")] {
+            let mut nt = new_task("remote clone");
+            nt.workdir = Some(bad);
+            nt.host_pin = Some("homelab".into());
+            assert!(create(&pool, nt, &Scope::Operator).await.is_err());
+        }
+        // Without a pin a missing folder is refused, as before.
+        let mut nt = new_task("local");
+        nt.workdir = Some(base.join("no-such-folder"));
+        assert!(create(&pool, nt, &Scope::Operator).await.is_err());
+
+        let mut nt = new_task("remote clone");
+        nt.workdir = Some(clone.clone());
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(remote_workdir(&nodes_cfg(true), &t));
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("on the node");
+        assert_eq!(c.node(), "homelab");
+        let t = get(&pool, &t.id, &Scope::Operator).await.unwrap();
+        assert_eq!(t.host.as_deref(), Some("homelab"));
+        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
+        let outcome = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture.clone(), &RemoteApprovals::default()).await.unwrap();
+        assert!(matches!(outcome, Outcome::Done { .. }));
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A folder outside the node's roots: the node refuses the start.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut nt = new_task("remote outside");
+        nt.workdir = Some(outside);
+        nt.host_pin = Some("homelab".into());
+        let t = create(&pool, nt, &Scope::Operator).await.unwrap();
+        assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
+        let c = place_with(&nodes_cfg(true), &pool, &t, Ok(vec![client()])).await.unwrap().expect("on the node");
+        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+        let r = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await;
+        assert!(r.is_err() || !matches!(r, Ok(Outcome::Done { .. })), "a start outside the roots must not run");
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

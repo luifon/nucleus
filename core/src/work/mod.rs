@@ -34,6 +34,7 @@
 //! `work_inbound`.
 
 pub mod briefs;
+pub mod bundle;
 pub mod decide;
 pub mod engineer_pr;
 pub mod event;

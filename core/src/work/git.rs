@@ -70,6 +70,14 @@ pub const HARDENING: &[&str] = &[
     "core.excludesFile=/dev/null",
     "-c",
     "advice.detachedHead=false",
+    // No automatic maintenance (`git maintenance run --auto`, `gc --auto`),
+    // which fetch and other commands start as a detached process that keeps
+    // writing in the repository after the command returned (a clone could
+    // not be deleted while it ran).
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
 ];
 
 /// The git subcommands that talk to a remote; every other command runs with
@@ -266,7 +274,7 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// The one way work builds a git process: the pinned git (hash checked
 /// right before), [`HARDENING`], no system or global configuration, no
 /// inherited `GIT_*` variable, then `env`.
-fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
+pub(super) fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
     let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
     // The environment, in this order (review P5-01): every inherited `GIT_*`
     // variable is removed first, then the final values are set, so an
@@ -940,7 +948,7 @@ fn loose_ids(objects: &Path) -> Result<Vec<String>> {
 /// pack in the mirror: the `.pack` (and `.rev`) first, the `.idx` last, each
 /// by rename. Git ignores a pack without its index, so a crash leaves no
 /// half-visible objects.
-async fn install_pack(mirror: &Path, objects: &Path) -> Result<()> {
+pub(super) async fn install_pack(mirror: &Path, objects: &Path) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let ids = loose_ids(objects)?;
     if ids.is_empty() {
@@ -1249,7 +1257,7 @@ pub async fn check_ignore(
 
 /// Submodule entries (mode 160000) of `ls-tree -r -z` (`tree` true) or
 /// `ls-files --stage -z` output: (path, commit).
-fn gitlinks(out: &str, tree: bool) -> Vec<(String, String)> {
+pub(super) fn gitlinks(out: &str, tree: bool) -> Vec<(String, String)> {
     out.split('\0')
         .filter_map(|rec| {
             let (head, path) = rec.split_once('\t')?;
@@ -1286,7 +1294,7 @@ fn walk_files(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// Run git and read at most `max_bytes` of its output; `None` when the
 /// output is longer (the process is stopped). A failure is an error.
-async fn run_capped(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], max_bytes: usize) -> Result<Option<Vec<u8>>> {
+pub(super) async fn run_capped(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], max_bytes: usize) -> Result<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt;
     let mut cmd = git_command(cwd, pre, args, env)?;
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());

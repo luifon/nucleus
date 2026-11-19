@@ -24,6 +24,7 @@ use super::identity::IdentityProvider;
 use super::sign;
 use super::signer::{RequestSigner, SignRequest};
 use super::{AskRequest, Asked, ErrorBody, SpawnWorker, Spawned, Submitted, TranscriptChunk, TypeText};
+use super::{BundleChunk, CloneCollect, CloneCollected, CloneCreate, CloneCreated, ClonePrepare, ClonePrepared, CloneRan, CloneRun};
 use crate::config::NodePeer;
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -329,6 +330,73 @@ impl NodeClient {
             self.call(reqwest::Method::DELETE, &format!("/v1/sessions/{session}"), None, Duration::from_secs(30)).await?;
         Ok(())
     }
+
+    // ── clones (ADR-049 §3.2, package P4) ──────────────────────────────
+
+    fn clone_path(id: &str, rest: &str) -> Result<String> {
+        if !super::is_clone_id(id) {
+            bail!("not a clone id");
+        }
+        Ok(format!("/v1/clones/{id}{rest}"))
+    }
+
+    /// Reserve a clone (`POST /v1/clones`).
+    pub async fn create_clone(&self, req: &CloneCreate) -> Result<CloneCreated> {
+        let c: CloneCreated =
+            self.call_some(reqwest::Method::POST, "/v1/clones", Some(serde_json::to_value(req)?), CALL_TIMEOUT).await?;
+        check_clone_created(&self.peer.name, &c)?;
+        Ok(c)
+    }
+
+    /// Send one part of the base bundle.
+    pub async fn upload_chunk(&self, id: &str, offset: u64, data_b64: &str) -> Result<()> {
+        let _: Option<serde_json::Value> = self
+            .call(
+                reqwest::Method::POST,
+                &Self::clone_path(id, "/bundle")?,
+                Some(serde_json::to_value(BundleChunk { offset, data: data_b64.to_string(), last: false })?),
+                CALL_TIMEOUT,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Make the clone from the received bundle.
+    pub async fn prepare_clone(&self, id: &str, req: &ClonePrepare) -> Result<ClonePrepared> {
+        self.call_some(reqwest::Method::POST, &Self::clone_path(id, "/prepare")?, Some(serde_json::to_value(req)?), Duration::from_secs(900))
+            .await
+    }
+
+    /// Import the clone into the node's mirror and keep its bundle.
+    pub async fn collect_clone(&self, id: &str, req: &CloneCollect) -> Result<CloneCollected> {
+        self.call_some(reqwest::Method::POST, &Self::clone_path(id, "/collect")?, Some(serde_json::to_value(req)?), Duration::from_secs(1800))
+            .await
+    }
+
+    /// One part of the collected bundle, from `offset`.
+    pub async fn download_chunk(&self, id: &str, offset: u64) -> Result<BundleChunk> {
+        self.call_some(reqwest::Method::GET, &Self::clone_path(id, &format!("/bundle?offset={offset}"))?, None, CALL_TIMEOUT).await
+    }
+
+    /// Run the repository's configured command in the clone.
+    pub async fn run_in_clone(&self, id: &str, req: &CloneRun) -> Result<CloneRan> {
+        let wait = Duration::from_secs(req.timeout_secs.saturating_add(60));
+        self.call_some(reqwest::Method::POST, &Self::clone_path(id, "/run")?, Some(serde_json::to_value(req)?), wait).await
+    }
+
+    /// A signed POST of any JSON body (tests: requests the typed methods
+    /// cannot form).
+    #[cfg(test)]
+    pub(crate) async fn post_raw(&self, path: &str, body: serde_json::Value) -> Result<Option<serde_json::Value>> {
+        self.call(reqwest::Method::POST, path, Some(body), CALL_TIMEOUT).await
+    }
+
+    /// Delete the clone (`DELETE /v1/clones/{id}`).
+    pub async fn delete_clone(&self, id: &str) -> Result<()> {
+        let _: Option<serde_json::Value> =
+            self.call(reqwest::Method::DELETE, &Self::clone_path(id, "")?, None, Duration::from_secs(300)).await?;
+        Ok(())
+    }
 }
 
 /// ADR-049 §6 step 2: a node's report must state the instance kind of this
@@ -357,6 +425,25 @@ pub fn check_spawned(node: &str, s: &Spawned) -> Result<()> {
     }
     if s.transcript_path.len() > 4096 || s.transcript_path.chars().any(char::is_control) {
         bail!("node {node} answered an unusable transcript path");
+    }
+    Ok(())
+}
+
+/// What a node says it reserved must look like a clone before it is used
+/// in a URL or as a working directory: a clone id and an absolute path
+/// without `..` that ends in `clone-<id>`.
+pub fn check_clone_created(node: &str, c: &CloneCreated) -> Result<()> {
+    if !super::is_clone_id(&c.clone_id) {
+        bail!("node {node} answered a clone id that is not one");
+    }
+    let p = std::path::Path::new(&c.path);
+    let ok = p.is_absolute()
+        && c.path.len() <= 4096
+        && !c.path.chars().any(char::is_control)
+        && p.components().all(|x| !matches!(x, std::path::Component::ParentDir))
+        && p.file_name().is_some_and(|n| n.to_string_lossy() == format!("clone-{}", c.clone_id));
+    if !ok {
+        bail!("node {node} answered an unusable clone path");
     }
     Ok(())
 }

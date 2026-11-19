@@ -2195,3 +2195,95 @@ and joined, the run goes to testing, no gh start.
   resolve item that uses up its attempts fails and blocks the run.
 - The reconcile of a finished run (P5 fix round) also removes the conflict
   refs; the integration ref is kept for publishing.
+
+## Package P4: node clones
+
+An item's clone can be made on a node, its work collected back into the
+control plane's mirror, and the clone deleted (§3.2, step 3). Nothing in
+this package pushes, opens a pull request, comments or merges, and nothing
+calls the routes yet: the run driver uses them in the package for items on
+nodes (P8).
+
+### Routes of the node daemon
+
+| Route | Does |
+|---|---|
+| `POST /v1/clones` | reserve a clone of `owner/name` at a base commit; the node chooses the id and the folder, and answers which of the offered commits (the base and its first-parent ancestors at distances 1, 2, 4, …) its own mirror already has |
+| `POST /v1/clones/{id}/bundle` | one part (128 KiB, base64) of the bundle of the base; parts arrive in order |
+| `POST /v1/clones/{id}/prepare` | check the bundle's length and SHA-256, fetch it into the node's mirror, make the clone with `git::prepare_clone`; once per clone |
+| `POST /v1/clones/{id}/run` | run the build or test command of the clone's repository, read from the node's own settings |
+| `POST /v1/clones/{id}/collect` | import the clone with `git::import` into the node's mirror as one commit on the base, with the identity, message and limits of the request, and keep a bundle of that one commit |
+| `GET /v1/clones/{id}/bundle?offset=N` | one part (4 MiB, base64) of the collected bundle |
+| `DELETE /v1/clones/{id}` | delete the clone of this record |
+
+Bundles travel in parts because a request body is limited to
+`server::MAX_BODY_BYTES` and an answer to `client::MAX_RESPONSE_BYTES`;
+the signature check and its body limit stay as they are.
+
+### Where each rule is enforced
+
+| Rule | File and function |
+|---|---|
+| Every clone route passes the tailnet peer, caller, machine and instance-kind checks before its body is read, then the signature check (a test node only with test peers, both directions). The routes are in the same router behind the same layer. | `core/src/node/server.rs` `router`, `auth_layer` → `pre_authenticate`, `check_instance`, `check_signature` |
+| A clone belongs to the caller that reserved it; another caller gets 404. | `core/src/node/clones.rs` `load` |
+| A clone lives only in the node's first `[nodes] workdir_roots` entry (canonical, outside the node's workspace root), at `<root>/<owner>__<name>/clone-<id>`, a path the daemon derives from the id. Before every use: the path resolves to itself (no symlink in any component), lies inside the root, and after prepare is the folder prepare made (device and inode). The repository folder must not be a symlink at reserve and prepare. | `core/src/node/clones.rs` `clones_root`, `check_clone_path`, `checked_ready`, `create_in`, `prepare_in` |
+| Git runs in a clone only at prepare, before any agent; prepare is refused once the clone exists. Collect reads the clone only through `git::import` (the same walk, snapshot, `.gitignore` handling and limits, no link followed, special files refused); the node writes no second walk. | `core/src/node/clones.rs` `prepare_in`, `collect_in`; `core/src/work/git.rs` `prepare_clone`, `import` |
+| Collect, run and delete are refused while a session of the daemon works in the clone (sessions now record their working folder). | `core/src/node/clones.rs` `not_busy`; `core/src/node/server.rs` `Entry::workdir`, `SessionRecord::workdir` |
+| The control plane trusts nothing the node returns. The bundle's digest must match; its header is parsed by Nucleus (v2/v3, the mirror's object format, exactly one ref at the reported commit, exactly one prerequisite, the expected base); objects are unpacked with `--strict` into a quarantine object folder (the mirror's objects only as an alternate); the commit has exactly the headers tree, one parent (the base), author and committer (the configured identity) and the code-owned message; the tree is within `[work] import_max_*` (file count, each file, total); its submodule entries, `.gitmodules` and `CLAUDE.local.md` files equal the base's; every object the commit needs is present. Only then are those objects (no other object of the bundle) packed into the mirror, and the target ref is set by compare-and-swap. A failed check removes the quarantine and adds no object and no ref. | `core/src/work/bundle.rs` `collect_clone`, `verify_and_install`, `verify_in`, `parse_header`, `check_commit`, `check_tree`, `drop_unneeded` |
+| The command a clone runs is the node's own configured command: the request names only the repository (it must be the clone's) and the kind (`build` or `tests`); the node reads the command from its own `[[work.repos]]` and refuses when it has none; a request with any other field (a command text) is refused. It runs as `sh -c` of that one string with `git::run_command`'s rules (own process group, the environment of `git::COMMAND_ENV` plus the repository's `env_pass`, time limit, output tail); nothing from the request is in it. `build` is `WorkRepo::build_check_command`, `tests` is `test_command`. | `core/src/node/mod.rs` `CloneRun` (`deny_unknown_fields`), `configured_command`; `core/src/node/clones.rs` `run_in`; `core/src/node/server.rs` `NodeState::with_repo_commands`; `core/src/cmd/node.rs` (`serve`) |
+| Delete removes only the folder of the clone's record (the marker in `memory/node/clones/<id>.json`, mode 0600, outside the roots, completed at prepare with device and inode), and only while it is still that folder; a symlink or another folder at the path is left and the delete refused. Nothing is removed by a name pattern. | `core/src/node/clones.rs` `delete_in`, `CloneRecord` |
+| A task may have a working folder on a node: a working directory with a pin to another node. It is created without a local folder (absolute, no `..`), placed on that node only (never here), and started there with that folder, which the node checks against its roots. | `core/src/tasks.rs` `validate`, `remote_workdir`, `place_task`, `place_with`, `drive_remote` |
+
+### Every node that builds needs the repository's commands
+
+`build` reads `WorkRepo::build_check_command` (`build_command`, else
+`test_command`, ruling Q4), `tests` reads `test_command`, and the command
+gets the repository's `env_pass` names. So every node that builds or tests
+a repository needs that repository's `[[work.repos]]` entry with these
+commands in its own `nucleus.toml`; on an installed node that file is a
+root-owned copy the workspace user cannot change. A node without it refuses
+the run. In a test instance the entry must name a scratch remote (the P2
+instance check, "Instance check" above), or the node's instance check fails.
+
+### Open: the signer broker
+
+The broker (`core/src/node/signer.rs`) is unchanged: it signs only the routes
+of a task's own worker, so it refuses every clone route, and in production no
+clone request can be signed yet. The callers of the clone routes are the
+pipeline's tick (P8), which the broker, running as another OS user, cannot
+tell from an agent session. The candidate for P8: a clone request names a
+task, and the broker signs it only when tasks.db holds that task with
+origin `pipeline`, placed on the target node and not finished (a delete also
+when finished). Its residual: a process of the workspace user can have clone
+requests signed for a live pipeline task without forging tasks.db, one step
+less than the ADR-047 residual (which needs a forged running task row). With
+the command read from the node's settings, such a request can at most start
+the configured build or test command in a clone the node prepared.
+
+### Other decisions
+
+- The node keeps its own mirror per repository next to its clones (the
+  control plane's layout), fed only by bundles; its recorded remote is
+  itself and it never fetches from a network.
+- `git.rs` changed in visibility only: `git_command`, `run`, `mirror_git`,
+  `mirror_ok`, `run_capped`, `gitlinks` and `install_pack` are `pub(super)`
+  so `work/bundle.rs` reuses them.
+- The node keeps at most 64 clones; a reserved clone never prepared is
+  removed after 6 hours; a base bundle is at most 4 GiB; a collected bundle
+  is read only up to `import_max_total_bytes` plus 64 MiB.
+
+### Tests
+
+`core/src/work/bundle/tests.rs` (12): the two-daemon integration test of a
+test instance (prepare from a bundle, a thin bundle on a second base, run,
+collect, verify, delete, the remote unchanged); forged commits (second
+commit, other parent, identity, message, submodule, `CLAUDE.local.md`, extra
+header, extra ref, extra objects, limits, malformed bytes) refused with the
+mirror unchanged; the node's import (hooks and git config never run, links
+stored, FIFO refused, limits); paths through links; delete of its own clone
+only; prepare once and a working session blocking the clone; the configured
+command only (command text, unknown kind, other repository, no command
+refused); every clone route refused before its body for the other instance
+kind, an unknown caller and a bad signature. `core/src/tasks.rs`
+`a_remote_workdir_runs_on_its_node_in_that_folder`, and the changed
+`a_task_with_a_workdir_stays_on_this_machine`.

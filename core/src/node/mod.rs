@@ -18,6 +18,13 @@
 //! Everything is behind `[nodes] enabled` (default false): with it off no
 //! task gets a host and the daemon refuses to start.
 //!
+//! - [`clones`]: an item's clone on a node (ADR-049 §3.2, runs package
+//!   P4): the control plane sends a git bundle of the base, the node makes
+//!   the clone inside `[nodes] workdir_roots`, runs the repository's
+//!   configured command in it, collects the agent's work with the same
+//!   import walk as the control plane and returns it as a bundle, which
+//!   the control plane verifies before any object enters its mirror
+//!   (`crate::work::bundle`).
 //! - [`signer`]: the signer broker. The control plane's signing key is held
 //!   by `nucleus node signer`, running as its own OS user; it signs only the
 //!   task worker's own requests (review M1). The workspace user's sessions
@@ -26,6 +33,7 @@
 
 pub mod capabilities;
 pub mod client;
+pub mod clones;
 pub mod identity;
 pub mod placement;
 pub mod server;
@@ -115,4 +123,148 @@ pub fn is_task_id(id: &str) -> bool {
 /// Is `id` a Claude session id (a UUID)?
 pub fn is_session_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
+}
+
+// ── clones (ADR-049 §3.2, package P4) ───────────────────────────────────
+
+/// Reserve a clone on the node (`POST /v1/clones`). The node answers which
+/// of `candidates` (commits of the control plane's mirror) its own mirror of
+/// the repository already has, so the bundle of the base can leave them out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneCreate {
+    /// `owner/name`.
+    pub repo: String,
+    /// The commit the clone starts from.
+    pub base_sha: String,
+    /// Commits the node's mirror may have (prerequisites of the bundle).
+    #[serde(default)]
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneCreated {
+    /// 32 lowercase hex characters, chosen by the node.
+    pub clone_id: String,
+    /// Where the clone will be (the working directory of its tasks).
+    pub path: String,
+    /// The node's mirror already holds `base_sha`: no bundle is needed.
+    pub has_base: bool,
+    /// The candidates the node's mirror holds.
+    pub have: Vec<String>,
+}
+
+/// One part of a bundle (`POST /v1/clones/{id}/bundle` upward,
+/// `GET /v1/clones/{id}/bundle?offset=N` downward). `data` is base64.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleChunk {
+    pub offset: u64,
+    pub data: String,
+    /// Downward only: this part ends the bundle.
+    #[serde(default)]
+    pub last: bool,
+}
+
+/// Make the clone from the uploaded bundle (`POST /v1/clones/{id}/prepare`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClonePrepare {
+    /// Length and SHA-256 of the uploaded bundle (0 and empty when the node
+    /// already had the base).
+    pub bundle_len: u64,
+    #[serde(default)]
+    pub bundle_sha256: String,
+    /// A branch to create at the base in the clone.
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClonePrepared {
+    pub path: String,
+    pub base_sha: String,
+}
+
+/// The import limits (`[work] import_max_*` of the control plane).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloneLimits {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_ignore_bytes: u64,
+    pub max_entries: usize,
+}
+
+/// Collect the clone (`POST /v1/clones/{id}/collect`): the node imports the
+/// clone's file tree into its own mirror as one commit on the base, with
+/// this identity and message, and keeps a bundle of that one commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneCollect {
+    pub author_name: String,
+    pub author_email: String,
+    pub message: String,
+    pub limits: CloneLimits,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneCollected {
+    /// The commit, or `None` when the clone's tree equals the base.
+    pub commit: Option<String>,
+    pub bundle_len: u64,
+    #[serde(default)]
+    pub bundle_sha256: String,
+    /// The import refused the clone (a limit, a file type, a submodule
+    /// change): retrying cannot fix it.
+    #[serde(default)]
+    pub refused: Option<String>,
+}
+
+/// Run a command of the clone's repository in the clone
+/// (`POST /v1/clones/{id}/run`), with the rules of the control plane's
+/// test run (`crate::work::git::run_command`). The request names only the
+/// repository and the kind of command; the node reads the command from its
+/// own settings (`[[work.repos]]`) and refuses when it has none. A request
+/// that carries any other field (a command text) is refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneRun {
+    /// `owner/name`: must be the clone's repository.
+    pub repo: String,
+    pub kind: CommandKind,
+    pub timeout_secs: u64,
+}
+
+/// Which configured command of a repository a clone runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandKind {
+    /// The build check before a join (ADR-049 §3.2).
+    Build,
+    /// The repository's tests.
+    Tests,
+}
+
+/// The command of `kind` for `repo` in `repos` (a node's own
+/// `[[work.repos]]`), with that repository's `env_pass` names. `build` is
+/// `WorkRepo::build_check_command` (`build_command`, else `test_command`,
+/// runs ruling Q4); `tests` is `test_command`. `None`: the node has no
+/// such command.
+pub fn configured_command(repos: &[crate::config::WorkRepo], repo: &str, kind: CommandKind) -> Option<(String, Vec<String>)> {
+    let r = repos.iter().find(|r| r.repo == repo)?;
+    let cmd = match kind {
+        CommandKind::Build => r.build_check_command(),
+        CommandKind::Tests => r.test_command.as_deref().map(str::trim).filter(|c| !c.is_empty()),
+    };
+    cmd.map(|c| (c.to_string(), r.env_pass.clone()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneRan {
+    /// `passed`, `failed` or `timeout`.
+    pub status: String,
+    /// The end of the output.
+    pub output: String,
+}
+
+/// Is `id` a clone id (32 lowercase hex characters)?
+pub fn is_clone_id(id: &str) -> bool {
+    is_task_id(id)
 }

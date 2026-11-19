@@ -19,6 +19,16 @@
 //! | `DELETE /v1/sessions/{id}` | close the session |
 //! | `GET /v1/sessions/{id}/approvals` | approval asks of the session's hook, waiting for the control plane |
 //! | `POST /v1/sessions/{id}/approvals/{ask}` | the control plane's answer to one ask |
+//! | `POST /v1/clones` | reserve an item's clone; say which offered commits the node's mirror has |
+//! | `POST /v1/clones/{id}/bundle` | one part of the bundle of the clone's base |
+//! | `POST /v1/clones/{id}/prepare` | make the clone from the bundle, before any agent works in it |
+//! | `POST /v1/clones/{id}/run` | run the build or test command of the clone's repository from this node's own settings |
+//! | `POST /v1/clones/{id}/collect` | import the clone as one commit and keep its bundle |
+//! | `GET /v1/clones/{id}/bundle?offset=N` | one part of the collected commit's bundle |
+//! | `DELETE /v1/clones/{id}` | delete the clone this daemon made |
+//!
+//! The clone routes are in [`super::clones`]; they pass the same checks as
+//! every other route before their body is read.
 //!
 //! **Approvals (ADR-040 on ADR-047).** The hook of a worker session asks
 //! the daemon on a local socket (`memory/node/approvals.sock`, see
@@ -105,6 +115,11 @@ pub struct SessionRecord {
     pub transcript_path: PathBuf,
     /// Inode of the transcript once it existed (0: unknown).
     pub ino: u64,
+    /// The session's working directory (`None`: unknown, a record of an
+    /// older build). A clone a session works in is not collected, run in or
+    /// deleted (`super::clones`).
+    #[serde(default)]
+    pub workdir: Option<PathBuf>,
 }
 
 /// Starts worker sessions.
@@ -328,6 +343,8 @@ struct Entry {
     /// Inode of the transcript when the session started (0: not yet there).
     ino: std::sync::Mutex<u64>,
     last_seen: std::sync::Mutex<Instant>,
+    /// The session's working directory (`None`: unknown).
+    workdir: Option<PathBuf>,
 }
 
 pub struct NodeState {
@@ -361,6 +378,11 @@ pub struct NodeState {
     /// The node's approval scope: the daemon resolves its workers' calls
     /// with it, as their hook does.
     approvals: crate::config::ApprovalsConfig,
+    /// One lock per clone and per repository mirror (`super::clones`).
+    pub(super) clone_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The repositories of this node's own settings (`[[work.repos]]`):
+    /// the only source of the commands a clone runs.
+    pub(super) repo_commands: Vec<crate::config::WorkRepo>,
 }
 
 /// One approval ask a hook waits on.
@@ -485,6 +507,8 @@ impl NodeState {
             asks: std::sync::Mutex::new(HashMap::new()),
             askers: Arc::new(ProcTreeAskers::live(node)),
             approvals: crate::config::ApprovalsConfig::default(),
+            clone_locks: std::sync::Mutex::new(HashMap::new()),
+            repo_commands: Vec::new(),
         })
     }
 
@@ -495,12 +519,31 @@ impl NodeState {
         Arc::new(s)
     }
 
+    /// Take the commands clones may run from these repositories (this
+    /// node's own `[[work.repos]]`).
+    pub fn with_repo_commands(self: Arc<Self>, repos: Vec<crate::config::WorkRepo>) -> Arc<Self> {
+        let mut s = Arc::try_unwrap(self).ok().expect("with_repo_commands before the state is shared");
+        s.repo_commands = repos;
+        Arc::new(s)
+    }
+
     /// Identify askers with `a` (tests: a fixed table).
     #[cfg(test)]
     pub(crate) fn with_askers(self: Arc<Self>, a: Arc<dyn AskerLookup>) -> Arc<Self> {
         let mut s = Arc::try_unwrap(self).ok().expect("with_askers before the state is shared");
         s.askers = a;
         Arc::new(s)
+    }
+
+    /// Where the daemon keeps its records (`memory/node`).
+    pub(super) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// The working directories of the sessions this daemon runs (known
+    /// ones only).
+    pub(super) async fn session_workdirs(&self) -> Vec<PathBuf> {
+        self.sessions.lock().await.values().filter_map(|e| e.workdir.clone()).collect()
     }
 
     /// Asks of session `sid` still waiting for an answer.
@@ -620,6 +663,7 @@ impl NodeState {
                     tmux_target: e.tmux_target.clone(),
                     transcript_path: e.transcript.clone(),
                     ino: *e.ino.lock().unwrap(),
+                    workdir: e.workdir.clone(),
                 })
                 .collect();
             v.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -664,6 +708,7 @@ impl NodeState {
                             ino: std::sync::Mutex::new(rec.ino),
                             session: Mutex::new(Some(session)),
                             last_seen: std::sync::Mutex::new(Instant::now()),
+                            workdir: rec.workdir.clone(),
                         }),
                     );
                     out.push(Reconciled {
@@ -744,6 +789,7 @@ impl NodeState {
                         tmux_target: e.tmux_target.clone(),
                         transcript_path: e.transcript.clone(),
                         ino: 0,
+                        workdir: e.workdir.clone(),
                     };
                     self.host.end(&rec).await;
                 }
@@ -928,7 +974,7 @@ async fn auth_layer(
 
 // ── handlers ────────────────────────────────────────────────────────────
 
-fn err(code: StatusCode, msg: impl Into<String>) -> Response {
+pub(super) fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
@@ -1087,6 +1133,7 @@ async fn spawn_session(
             transcript,
             ino: std::sync::Mutex::new(ino),
             last_seen: std::sync::Mutex::new(Instant::now()),
+            workdir: Some(workdir.clone()),
         }),
     );
     state.save_records().await;
@@ -1442,6 +1489,12 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/sessions/{id}", axum::routing::delete(close))
         .route("/v1/sessions/{id}/approvals", get(list_asks))
         .route("/v1/sessions/{id}/approvals/{ask}", post(answer_ask))
+        .route("/v1/clones", post(super::clones::create))
+        .route("/v1/clones/{id}/bundle", post(super::clones::upload).get(super::clones::download))
+        .route("/v1/clones/{id}/prepare", post(super::clones::prepare))
+        .route("/v1/clones/{id}/collect", post(super::clones::collect))
+        .route("/v1/clones/{id}/run", post(super::clones::run))
+        .route("/v1/clones/{id}", axum::routing::delete(super::clones::delete))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -1460,7 +1513,7 @@ pub fn check_bind(bind: Option<&str>) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-fn write_private_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
+pub(super) fn write_private_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(d) = path.parent() {
@@ -1668,14 +1721,29 @@ pub(crate) mod tests {
 
     /// [`test_node`] of a test instance (`test_instance`) or a live one.
     pub fn test_node_of(dir: &Path, signer: &Signer, max_sessions: u32, test_instance: bool) -> (Arc<NodeState>, Arc<FakeHost>) {
+        test_node_roots(dir, dir, signer, max_sessions, test_instance, vec![])
+    }
+
+    /// [`test_node_of`] with its workspace root `ws` (records under
+    /// `ws/memory/node`), fake transcripts in `dir`, and `[nodes]
+    /// workdir_roots`.
+    pub fn test_node_roots(
+        dir: &Path,
+        ws: &Path,
+        signer: &Signer,
+        max_sessions: u32,
+        test_instance: bool,
+        roots: Vec<String>,
+    ) -> (Arc<NodeState>, Arc<FakeHost>) {
         let mut cfg = NodesConfig::default();
         cfg.test_instance = test_instance;
         cfg.enabled = true;
         cfg.name = "homelab".into();
         cfg.max_sessions = max_sessions;
         cfg.callers = vec![test_caller(signer)];
+        cfg.workdir_roots = roots;
         let host = Arc::new(FakeHost::new(dir));
-        (NodeState::new(cfg, dir.to_path_buf(), host.clone(), Arc::new(control_identity())).allow_any_peer(), host)
+        (NodeState::new(cfg, ws.to_path_buf(), host.clone(), Arc::new(control_identity())).allow_any_peer(), host)
     }
 
     pub const OPERATOR_LOGIN: &str = "op@example.com";
@@ -1770,6 +1838,7 @@ pub(crate) mod tests {
                 transcript: dir.path().join("x"),
                 ino: std::sync::Mutex::new(0),
                 last_seen: std::sync::Mutex::new(Instant::now() - Duration::from_secs(3600)),
+                workdir: None,
             }),
         );
         assert_eq!(state.reap_orphans().await, 1);
@@ -1785,6 +1854,7 @@ pub(crate) mod tests {
             tmux_target: target.into(),
             transcript_path: dir.join(format!("{sid}.jsonl")),
             ino: 0,
+            workdir: None,
         }
     }
 

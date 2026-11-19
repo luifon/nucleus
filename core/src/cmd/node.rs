@@ -103,7 +103,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let ws = settings.workspace_root()?;
             let identity: Arc<dyn identity::IdentityProvider> = Arc::from(identity::from_config(&cfg)?);
             let host = Arc::new(server::LiveHost::new(&settings, ws.clone()));
-            let state = server::NodeState::new(cfg.clone(), ws, host, identity).with_approvals(settings.approvals.clone());
+            let state = server::NodeState::new(cfg.clone(), ws, host, identity).with_approvals(settings.approvals.clone())
+                // The commands a clone may run come from this node's own
+                // settings (`[[work.repos]]`), never from a request.
+                .with_repo_commands(settings.work.repos.clone());
             let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("binding {bind}"))?;
             tracing::info!(node = %cfg.name, %bind, callers = cfg.callers.len(), "node daemon listening");
             server::serve(state, listener, shutdown_signal()).await
