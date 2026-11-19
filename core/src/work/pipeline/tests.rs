@@ -145,6 +145,9 @@ async fn fixture() -> Fixture {
         repo: "acme/widget".into(),
         default_branch: None,
         test_command: Some("test -f README.md".into()),
+        build_command: None,
+        install_paths: vec![],
+        allow_merge: false,
         pr_issue_keyword: "Closes".into(),
     });
     let gh = Arc::new(FakeGh::default());
@@ -525,6 +528,7 @@ async fn a_closed_run_with_a_pull_request_is_migrated_to_review_and_settled_by_t
     // As a version before the review stages left it (and so before the
     // rename of version 16).
     sqlx::query("UPDATE runs SET stage = 'closed', closed_at = 't' WHERE id = 1").execute(&f.ctx.db).await.unwrap();
+    store::tests::undo_v17(&f.ctx.db).await;
     store::tests::undo_v16(&f.ctx.db).await;
     sqlx::query("DELETE FROM schema_migrations WHERE version = 9").execute(&f.ctx.db).await.unwrap();
     drop(store::open(&f.ctx.ws).await.unwrap());

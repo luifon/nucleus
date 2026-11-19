@@ -193,12 +193,22 @@ async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hid
     let msgs = store::messages(db, n).await?;
     let tasks = store::run_tasks(db, n).await?;
     let log = store::transitions(db, n).await?;
+    let integ = store::integration(db, n).await?;
+    let parts = store::items(db, n).await?;
+    let deps = store::item_deps(db, n).await?;
     if json {
+        let mut item_log = serde_json::Map::new();
+        for p in &parts {
+            item_log.insert(p.id.to_string(), serde_json::to_value(store::item_transitions(db, p.id).await?)?);
+        }
+        // `item` is the run (its key is kept for compatibility, ADR-049 P1);
+        // `items` are its parts.
         writeln!(
             out,
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "item": it, "event": ev, "messages": msgs, "tasks": tasks, "transitions": log
+                "item": it, "event": ev, "messages": msgs, "tasks": tasks, "transitions": log,
+                "integration": integ, "items": parts, "item_deps": deps, "item_transitions": item_log
             }))?
         )?;
         return Ok(out);
@@ -290,6 +300,7 @@ async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hid
         writeln!(out, "pull request link on the issue: {}", it.comment_state)?;
     }
     writeln!(out, "WhatsApp thread: {}", it.surface)?;
+    out.push_str(&render_run_parts(&integ, &parts, &deps));
     writeln!(out, "\nthread (last 15):")?;
     for m in msgs.iter().rev().take(15).collect::<Vec<_>>().into_iter().rev() {
         writeln!(out, "  [{} {} via {}] {}", m.at, m.author, m.via, crate::work::clip(&m.body, 300).replace('\n', " "))?;
@@ -303,6 +314,58 @@ async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hid
         writeln!(out, "  {} {} → {} ({})", t.at, t.from_stage.as_deref().unwrap_or("-"), t.to_stage, t.reason)?;
     }
     Ok(out)
+}
+
+/// The run's result mode, integration branch and items, for `work show`.
+fn render_run_parts(integ: &store::RunIntegration, parts: &[store::Item], deps: &[(i64, i64)]) -> String {
+    let short = |s: &Option<String>| s.as_deref().map(|h| h[..12.min(h.len())].to_string()).unwrap_or_else(|| "-".into());
+    let mut out = String::new();
+    let mode = match (&integ.result_mode, &integ.result_applied) {
+        (Some(m), Some(a)) if m == a => m.clone(),
+        (Some(m), Some(a)) => format!("{m} (applied: {a}{})", integ.forced_reason.as_deref().map(|r| format!(", {r}")).unwrap_or_default()),
+        (Some(m), None) => m.clone(),
+        (None, _) => "-".into(),
+    };
+    let _ = writeln!(
+        out,
+        "run: result mode {mode}; integration {} at {}; tested {}; fix rounds {}",
+        integ.integration_ref.as_deref().unwrap_or("-"),
+        short(&integ.integration_sha),
+        short(&integ.tested_sha),
+        integ.fix_rounds
+    );
+    if let Some(m) = &integ.merged_sha {
+        let _ = writeln!(out, "merged: {} at {}", short(&Some(m.clone())), integ.merged_at.as_deref().unwrap_or("?"));
+    }
+    let _ = writeln!(out, "\nitems ({}):", parts.len());
+    let key_of: std::collections::HashMap<i64, &str> = parts.iter().map(|p| (p.id, p.key.as_str())).collect();
+    for p in parts {
+        let on: Vec<&str> = deps.iter().filter(|(i, _)| *i == p.id).filter_map(|(_, d)| key_of.get(d).copied()).collect();
+        let _ = writeln!(
+            out,
+            "  {}. {} [{}] {} {} — {}",
+            p.seq,
+            p.key,
+            p.state,
+            p.level,
+            p.kind,
+            crate::work::clip(&p.title, 120).replace('\n', " ")
+        );
+        let _ = writeln!(
+            out,
+            "     depends on: {}; node: {}; commit: {}; build: {}; attempts: {}{}",
+            if on.is_empty() { "-".to_string() } else { on.join(", ") },
+            p.host.as_deref().unwrap_or("control plane"),
+            short(&p.head_sha),
+            p.build_status.as_deref().unwrap_or("-"),
+            p.attempts,
+            p.current_task_id.as_deref().map(|t| format!("; task {}", &t[..8.min(t.len())])).unwrap_or_default()
+        );
+        if let Some(e) = &p.error {
+            let _ = writeln!(out, "     error: {}", crate::work::clip(e, 200).replace('\n', " "));
+        }
+    }
+    out
 }
 
 /// `list` / `show` output for a chat session: a code-owned line, then the
@@ -477,6 +540,13 @@ mod tests {
         let out = render_show(&pool, 1, true, "nucleus", false).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).expect("show --json prints JSON");
         assert_eq!(v["item"]["id"], 1);
+        assert_eq!(v["items"][0]["key"], "item-1");
+        assert_eq!(v["items"][0]["state"], "waiting");
+        assert_eq!(v["integration"]["result_mode"], "draft_pr");
+        assert_eq!(v["item_transitions"]["1"][0]["to_state"], "waiting");
+        let text = render_show(&pool, 1, false, "nucleus", false).await.unwrap();
+        assert!(text.contains("run: result mode draft_pr; integration refs/nucleus/item-1 at -; tested -; fix rounds 0"), "{text}");
+        assert!(text.contains("items (1):\n  1. item-1 [waiting] hard plan — Issue 1\n     depends on: -; node: control plane; commit: -; build: -; attempts: 0"), "{text}");
         let text = render_show(&pool, 1, false, "nucleus", false).await.unwrap();
         assert!(text.starts_with("#1 queued"), "{text}");
     }

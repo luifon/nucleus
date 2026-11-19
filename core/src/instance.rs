@@ -508,6 +508,9 @@ pub struct Inputs {
     pub ntfy: bool,
     pub work_enabled: bool,
     pub work_repos: usize,
+    /// The remote URL of each `[[work.repos]]` entry (`[work.github]
+    /// remote_url` with `{repo}` replaced).
+    pub work_remotes: Vec<String>,
     /// Engineers whose repository output is `draft-pr`; Err when the
     /// registry cannot be read.
     pub engineer_draft_prs: std::result::Result<usize, String>,
@@ -554,6 +557,7 @@ impl Default for Inputs {
             ntfy: false,
             work_enabled: false,
             work_repos: 0,
+            work_remotes: Vec::new(),
             engineer_draft_prs: Ok(0),
             nodes_enabled: false,
             vault_sync_enabled: false,
@@ -615,12 +619,7 @@ pub fn report(i: &Inputs) -> Report {
         state: on_off(i.ntfy),
         detail: format!("NUCLEUS_NTFY_URL/_TOPIC/_TOKEN {}", if i.ntfy { "all set" } else { "not all set" }),
     });
-    let work_on = i.work_enabled || i.work_repos > 0;
-    actions.push(Action {
-        name: "Work pipeline (GitHub)",
-        state: on_off(work_on),
-        detail: format!("[work] enabled = {}, {} [[work.repos]]", i.work_enabled, i.work_repos),
-    });
+    actions.push(work_action(i));
     let (eng_state, eng_detail) = match &i.engineer_draft_prs {
         Ok(0) => (State::Off, "no engineer has output = \"draft-pr\"".to_string()),
         Ok(n) => (State::On, format!("{n} engineer(s) with output = \"draft-pr\"")),
@@ -765,6 +764,35 @@ pub fn report(i: &Inputs) -> Report {
 /// A backup repository a test instance may use: an absolute local path (no
 /// `sftp:` or other remote form, no `..`) strictly inside the workspace
 /// root.
+/// The work pipeline. A test instance may list work repositories only with
+/// the pipeline off (`[work] enabled = false`: no tick, no GitHub poll) and
+/// every repository's remote a scratch repository inside the workspace root
+/// ([`scratch_repository`]): then it holds a repository's build and test
+/// commands for the run packages without any request to GitHub. Anything
+/// else with work configured is ON, as before.
+fn work_action(i: &Inputs) -> Action {
+    let configured = i.work_enabled || i.work_repos > 0;
+    let scratch = i.test
+        && !i.work_enabled
+        && i.work_repos > 0
+        && i.work_remotes.len() == i.work_repos
+        && i.work_remotes.iter().all(|r| scratch_repository(&i.workspace_root, r));
+    let state = match (configured, scratch) {
+        (false, _) => State::Off,
+        (true, true) => State::Scratch,
+        (true, false) => State::On,
+    };
+    let mut detail = format!("[work] enabled = {}, {} [[work.repos]]", i.work_enabled, i.work_repos);
+    if scratch {
+        detail.push_str("; every remote is a local folder inside the workspace root and nothing polls GitHub");
+    } else if i.test && configured {
+        detail.push_str(
+            "; a test instance allows work repositories only with [work] enabled = false and every remote a local folder inside the workspace root",
+        );
+    }
+    Action { name: "Work pipeline (GitHub)", state, detail }
+}
+
 pub fn scratch_repository(workspace_root: &Path, repository: &str) -> bool {
     let r = repository.trim();
     r.starts_with('/') && !r.split('/').any(|c| c == "..") && inside(workspace_root, Path::new(r))
@@ -859,6 +887,7 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         ntfy: settings.ntfy.is_some(),
         work_enabled: settings.work.enabled,
         work_repos: settings.work.repos.len(),
+        work_remotes: settings.work.repos.iter().map(|r| settings.work.github.remote_url.replace("{repo}", &r.repo)).collect(),
         engineer_draft_prs: engineer_draft_prs(&root, settings),
         nodes_enabled: settings.nodes.enabled,
         vault_sync_enabled: settings.vault_sync.enabled,
@@ -1171,6 +1200,46 @@ mod tests {
             i.test = false;
             assert!(report(&i).passes(), "{name}: not a test instance");
         }
+    }
+
+    #[test]
+    fn instance_work_repositories_with_scratch_remotes_and_the_pipeline_off_are_allowed() {
+        let d = root();
+        let other = root();
+        std::fs::create_dir_all(d.path().join("scratch")).unwrap();
+        std::os::unix::fs::symlink(other.path(), d.path().join("scratch/link")).unwrap();
+        let state = |i: &Inputs| report(i).actions.iter().find(|a| a.name == "Work pipeline (GitHub)").unwrap().state;
+        let scratch = |p: &str| d.path().join(p).to_string_lossy().into_owned();
+        let mut i = passing(d.path());
+        i.work_repos = 2;
+        i.work_remotes = vec![scratch("scratch/remote-a.git"), scratch("scratch/remote-b.git")];
+        assert_eq!(state(&i), State::Scratch);
+        assert!(report(&i).passes(), "{}", report(&i).render());
+        // The pipeline on: it would poll GitHub.
+        i.work_enabled = true;
+        assert_eq!(state(&i), State::On);
+        assert!(!report(&i).passes());
+        i.work_enabled = false;
+        // One remote that is not a scratch repository is enough to refuse.
+        for r in [
+            "https://github.com/acme/widget.git".to_string(),
+            other.path().join("remote.git").to_string_lossy().into_owned(),
+            scratch("scratch/../../remote.git"),
+            scratch("scratch/link/remote.git"),
+            "scratch/remote.git".to_string(),
+            d.path().to_string_lossy().into_owned(),
+        ] {
+            i.work_remotes = vec![scratch("scratch/remote-a.git"), r.clone()];
+            assert_eq!(state(&i), State::On, "{r}");
+            assert!(!report(&i).passes(), "{r}");
+        }
+        // A remote for every repository.
+        i.work_remotes = vec![scratch("scratch/remote-a.git")];
+        assert_eq!(state(&i), State::On);
+        // Outside a test instance work repositories are ON (and only printed).
+        i.work_remotes = vec![scratch("scratch/remote-a.git"), scratch("scratch/remote-b.git")];
+        i.test = false;
+        assert_eq!(state(&i), State::On);
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub mod github;
 pub mod hidden;
 pub mod pipeline;
 pub mod publish;
+pub mod run_state;
 pub mod snapshot;
 pub mod stage;
 pub mod store;

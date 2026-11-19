@@ -401,10 +401,19 @@ max_runtime_hours = 12
 # # dashboard, or telling the bot on WhatsApp, which asks you to confirm) or
 # # cancel it.
 # hidden_content_hold = true
+# # Runs (ADR-049 §3): most items in one plan, items of one run building at
+# # the same time, and fix rounds after failed tests or a high finding.
+# max_items_per_run = 8
+# max_parallel_items = 3
+# max_fix_rounds = 2
 #
 # [[work.repos]]
 # repo = "owner/repo"
 # test_command = "cargo test --workspace"   # run in the worktree with sh -c
+# # build_command = "cargo build --workspace"  # per-item build check; default: test_command;
+# #                                            # neither: plans with more than one item are refused
+# # install_paths = ["tools/jobs.toml", "tools/launchd/**"]  # a run that changes these is published as a branch
+# # allow_merge = false                      # true allows result mode merge for this repository
 # # default_branch = "main"                 # default: the remote's HEAD
 # # pr_issue_keyword = "Closes"             # or "Refs" to link without closing
 #

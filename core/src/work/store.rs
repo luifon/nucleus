@@ -13,6 +13,13 @@ use serde::Serialize;
 use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
 
+mod items;
+pub use items::{
+    add_review, advance_item, check_plan, cleanup_candidates, insert_plan_items, integration, item, item_deps,
+    item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
+    RunReview,
+};
+
 /// The whole work.db schema. One version: the feature was never deployed
 /// before its review rounds, so the intermediate versions were collapsed.
 ///
@@ -431,6 +438,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 14, name: "action times", step: crate::migrate::Step::Sql(SCHEMA_V14) },
     crate::migrate::Migration { version: 15, name: "confirmation epoch", step: crate::migrate::Step::Sql(SCHEMA_V15) },
     crate::migrate::Migration { version: 16, name: "items become runs", step: crate::migrate::Step::Sql(SCHEMA_V16) },
+    crate::migrate::Migration { version: 17, name: "run data model", step: crate::migrate::Step::Rust(items::schema_v17) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -587,14 +595,14 @@ CREATE UNIQUE INDEX idx_runs_gate ON runs(event_id, gate_event_id) WHERE gate_ev
 CREATE INDEX idx_run_messages_run ON run_messages(run_id, id)";
 
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
 /// An empty file, or a database a writer is still creating, is not ready.
 pub async fn schema_ready(pool: &SqlitePool) -> bool {
     let tables: i64 = match sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', 'events', 'runs', 'run_messages', 'run_transitions', 'run_tasks')",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', 'events', 'runs', 'run_messages', 'run_transitions', 'run_tasks', 'items')",
     )
     .fetch_one(pool)
     .await
@@ -602,7 +610,7 @@ pub async fn schema_ready(pool: &SqlitePool) -> bool {
         Ok(n) => n,
         Err(_) => return false,
     };
-    if tables != 6 {
+    if tables != 7 {
         return false;
     }
     matches!(
@@ -1068,8 +1076,11 @@ pub struct RunTask {
 }
 
 const RUN_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, error, classification, eval_json, \
-    plan_draft, plan_version, approved_plan, approved_version, approved_at, approved_via, branch, worktree, \
-    base_ref, impl_summary, head_sha, tests_status, tests_output, pr_url, comment_state, comment_url, comment_op, \
+    plan_draft, plan_version, approved_plan, approved_version, approved_at, approved_via, branch, \
+    (SELECT it.clone_path FROM items it WHERE it.run_id = runs.id AND (SELECT COUNT(*) FROM items c WHERE c.run_id = runs.id) = 1) AS worktree, \
+    base_ref, impl_summary, \
+    (SELECT it.head_sha FROM items it WHERE it.run_id = runs.id AND (SELECT COUNT(*) FROM items c WHERE c.run_id = runs.id) = 1) AS head_sha, \
+    tests_status, tests_output, pr_url, comment_state, comment_url, comment_op, \
     surface, current_task_id, last_task_id, step_errors, \
     created_at, updated_at, closed_at, rev_title, rev_body, revision_hash, gate_event_id, label_event_id, \
     gate_actor, gate_at, stale_reason, base_sha, pushed_sha, hold_stage, hold_json, hold_hash, held_at, \
@@ -1133,6 +1144,8 @@ pub async fn create_run(pool: &SqlitePool, n: &NewRun<'_>) -> Result<Option<Run>
         .bind(&now)
         .execute(&mut *tx)
         .await?;
+    // The run and its one item exist together or not at all.
+    items::follow_old_stage_for_one_item_run(&mut tx, id, &[], "the run was created").await?;
     tx.commit().await?;
     Ok(Some(run(pool, id).await?))
 }
@@ -1344,10 +1357,8 @@ const SETTABLE: &[&str] = &[
     "approved_at",
     "approved_via",
     "branch",
-    "worktree",
     "base_ref",
     "impl_summary",
-    "head_sha",
     "tests_status",
     "tests_output",
     "pr_url",
@@ -1461,6 +1472,7 @@ async fn advance_where(
     if to.is_terminal() {
         set.push(("closed_at", now.clone().into()));
     }
+    let (set, item_set) = items::split_item_set(set);
     let extra = set_clause(&set, 5)?;
     let guard_param = 5 + set.len();
     let sql = format!(
@@ -1492,6 +1504,7 @@ async fn advance_where(
         .bind(reason)
         .execute(&mut *tx)
         .await?;
+        items::follow_old_stage_for_one_item_run(&mut tx, id, &item_set, reason).await?;
         mark_applied(&mut tx, cause).await?;
     }
     tx.commit().await?;
@@ -1558,15 +1571,17 @@ pub async fn update(pool: &SqlitePool, id: i64, stage: RunState, set: Vec<(&str,
 /// [`update`] caused by operator message `cause`, marked `applied` in the
 /// same transaction when the update happens.
 pub async fn update_caused(pool: &SqlitePool, id: i64, stage: RunState, set: Vec<(&str, Val)>, cause: Option<&str>) -> Result<bool> {
-    let extra = set_clause(&set, 4)?;
-    if extra.is_empty() {
+    if set.is_empty() {
         return Ok(true);
     }
-    let sql = format!("UPDATE runs SET updated_at = ?2, {extra} WHERE id = ?1 AND stage = ?3");
+    let (set, item_set) = items::split_item_set(set);
+    let extra = set_clause(&set, 4)?;
+    let sql = format!("UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = ?3", if extra.is_empty() { "" } else { ", " });
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let q = sqlx::query(&sql).bind(id).bind(crate::timestamp::now()).bind(stage.as_str());
     let done = bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() == 1;
     if done {
+        items::follow_old_stage_for_one_item_run(&mut tx, id, &item_set, "run columns set").await?;
         mark_applied(&mut tx, cause).await?;
     }
     tx.commit().await?;
@@ -1575,13 +1590,16 @@ pub async fn update_caused(pool: &SqlitePool, id: i64, stage: RunState, set: Vec
 
 /// Record that `task_id` is a run's task for `stage`.
 pub async fn add_run_task(pool: &SqlitePool, run_id: i64, task_id: &str, stage: RunState) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("INSERT OR IGNORE INTO run_tasks (run_id, task_id, stage, created_at) VALUES (?1, ?2, ?3, ?4)")
         .bind(run_id)
         .bind(task_id)
         .bind(stage.as_str())
         .bind(crate::timestamp::now())
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    items::follow_old_stage_for_one_item_run(&mut tx, run_id, &[], "a task was recorded").await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1675,7 +1693,8 @@ pub struct TurnRecord<'a> {
 /// plan version, only while the run is in refinement with that turn as its
 /// current task. Returns `false` (and records nothing) when it is not.
 pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRecord<'_>) -> Result<bool> {
-    let extra = set_clause(&turn.set, 4)?;
+    let (set, item_set) = items::split_item_set(turn.set);
+    let extra = set_clause(&set, 4)?;
     let sql = format!(
         "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = 'refinement' AND current_task_id = ?3",
         if extra.is_empty() { "" } else { ", " }
@@ -1683,7 +1702,7 @@ pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRe
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let q = sqlx::query(&sql).bind(id).bind(&now).bind(task_id);
-    if bind_vals(q, &turn.set).execute(&mut *tx).await?.rows_affected() != 1 {
+    if bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() != 1 {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -1699,6 +1718,7 @@ pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRe
             .execute(&mut *tx)
             .await?;
     }
+    items::follow_old_stage_for_one_item_run(&mut tx, id, &item_set, "refinement turn recorded").await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -2456,6 +2476,40 @@ pub(crate) mod tests {
         assert_eq!(run(&pool, 6).await.unwrap().stage(), RunState::Pr);
     }
 
+    /// Undo migration 17 on `pool` (the run data model): the clone path and
+    /// the imported commit go back to `runs`, the new tables and columns are
+    /// dropped, and the ledger forgets version 17.
+    pub(crate) async fn undo_v17(pool: &SqlitePool) {
+        let sql = "
+            ALTER TABLE runs ADD COLUMN worktree TEXT;
+            ALTER TABLE runs ADD COLUMN head_sha TEXT;
+            UPDATE runs SET worktree = (SELECT clone_path FROM items i WHERE i.run_id = runs.id AND i.seq = 1),
+                            head_sha = (SELECT head_sha FROM items i WHERE i.run_id = runs.id AND i.seq = 1);
+            DROP INDEX idx_run_notice;
+            ALTER TABLE run_messages DROP COLUMN notice_kind;
+            ALTER TABLE run_messages DROP COLUMN notice_key;
+            ALTER TABLE plan_versions DROP COLUMN plan_json;
+            ALTER TABLE run_tasks DROP COLUMN item_id;
+            ALTER TABLE run_tasks DROP COLUMN role;
+            DROP TABLE run_reviews;
+            DROP TABLE item_transitions;
+            DROP TABLE item_deps;
+            DROP TABLE items;
+            ALTER TABLE runs DROP COLUMN result_mode;
+            ALTER TABLE runs DROP COLUMN result_applied;
+            ALTER TABLE runs DROP COLUMN forced_reason;
+            ALTER TABLE runs DROP COLUMN integration_ref;
+            ALTER TABLE runs DROP COLUMN integration_sha;
+            ALTER TABLE runs DROP COLUMN tested_sha;
+            ALTER TABLE runs DROP COLUMN fix_rounds;
+            ALTER TABLE runs DROP COLUMN merged_sha;
+            ALTER TABLE runs DROP COLUMN merged_at;
+            DELETE FROM schema_migrations WHERE version = 17";
+        for stmt in sql.split(';') {
+            sqlx::query(stmt).execute(pool).await.unwrap();
+        }
+    }
+
     /// Undo migration 16 on `pool`: the tables, columns and indexes take
     /// their version-15 names again and the ledger forgets version 16, so a
     /// test can re-run an earlier migration as the code before the rename
@@ -2521,12 +2575,9 @@ pub(crate) mod tests {
         for stmt in fixture.split(';') {
             sqlx::query(stmt).execute(&pool).await.unwrap();
         }
-        pool.close().await;
-
-        let pool = open(dir.path()).await.unwrap();
-        assert!(schema_ready(&pool).await);
-        let v: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&pool).await.unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
+        // Version 16 alone: the names (migration 17 adds a new `items`
+        // table, the parts of a run).
+        crate::migrate::migrate_steps(&pool, &MIGRATIONS[..16]).await.unwrap();
 
         // Names: the old tables, columns and indexes are gone.
         let names: Vec<String> =
@@ -2547,6 +2598,9 @@ pub(crate) mod tests {
         }
         let broken: Vec<(String, i64)> = sqlx::query_as("SELECT \"table\", rowid FROM pragma_foreign_key_check").fetch_all(&pool).await.unwrap();
         assert!(broken.is_empty(), "{broken:?}");
+        pool.close().await;
+        let pool = open(dir.path()).await.unwrap();
+        assert!(schema_ready(&pool).await);
 
         // Rows: every number and value kept, read through the store.
         let r7 = run(&pool, 7).await.unwrap();
@@ -2730,6 +2784,7 @@ pub(crate) mod tests {
         assert_eq!(v2, [PlanVersion { version: 1, text: "approved text".into(), at: "2026-09-23T09:00:00.000Z".into() }]);
         // Running the plan step again (on the names it was written for)
         // changes nothing.
+        undo_v17(&pool).await;
         undo_v16(&pool).await;
         schema_v7(&pool).await.unwrap();
         pool.close().await;

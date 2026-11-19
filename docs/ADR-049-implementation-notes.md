@@ -904,3 +904,241 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
   migrated on the test instance and `nucleus work list --all --json`
   compared before and after) belongs to the acceptance test on the test
   instance.
+
+## Package P2: the run data model
+
+The schema for runs and their items, the two state machines as code, the
+read output of `nucleus work show`, the run settings, and the instance-check
+rule for scratch work repositories. Nothing in P2 dispatches, starts a
+session, joins or publishes: `git.rs`, `github.rs` and `publish.rs` are
+unchanged, and the only change in `pipeline.rs` moves one cleanup query into
+the store (it named `runs.worktree`).
+
+### Migration 17 ("run data model")
+
+A Rust step (`core/src/work/store/items.rs`, `schema_v17`), one transaction;
+a second run after a crash before the version row finds the new columns and
+does nothing.
+
+- `runs`: new `result_mode`, `result_applied`, `forced_reason`,
+  `integration_ref`, `integration_sha`, `tested_sha`, `fix_rounds`,
+  `merged_sha`, `merged_at`; `worktree` and `head_sha` move to the item
+  (`items.clone_path`, `items.head_sha`) and are dropped.
+- New tables: `items` (plan §2.2; `kind` and `level` checked), `item_deps`,
+  `item_transitions` (with a `who` column: code, lead or operator),
+  `run_reviews` (with a `runner` column, ruling Q16).
+- `run_tasks.item_id`, `run_tasks.role`, `plan_versions.plan_json`,
+  `run_messages.notice_kind`, `run_messages.notice_key` and the unique index
+  `idx_run_notice` (one notice per run, kind and key).
+
+Every existing run gets one item: seq 1, key `item-1`, kind `plan`, the
+run's title, `goal` = the approved plan (empty when none), level `simple`
+for an eval class simple and `hard` otherwise, `plan_version` = the approved
+version, no host (the control plane), its clone path, base and imported
+commit, `commit_ref` = `refs/nucleus/item-<n>` (the ref the mirror holds),
+`build_status` = the run's `tests_status`, `join_sha` = the commit when the
+item is joined, the run's task when the stage is implementation. The run
+gets `result_mode` = `result_applied` = `draft_pr`, `integration_ref` =
+`refs/nucleus/item-<n>`, `integration_sha` = the imported commit,
+`tested_sha` = that commit when tests ran. The run's tasks name the item,
+role `lead` (eval, refinement) or `builder` (implementation). Each item's
+first transition is logged with the reason `migrated: one-item run`.
+
+Item state from the old stage (`item_state_for_old_stage`, total over the
+old stages; a new stage does not compile until it is mapped):
+
+| Old stage | Item state |
+|---|---|
+| queued, eval, refinement | waiting |
+| implementation with a task / without | building / ready |
+| pr, in_review, merged, not_merged | joined |
+| failed, blocked | by the stage it stopped in, with no task (a stopped run runs none) |
+| held | by the stage it was held in (a hold comes before an agent starts) |
+| closed, cancelled, stale | joined when a commit was imported, else cancelled |
+
+### Two representations of progress until P11
+
+Between P2 and P11 the issue pipeline still moves runs through the old
+stages (`stage::RunState`), and each run has exactly one item whose state is
+derived from the stage. The derivation is one store function,
+`follow_old_stage_for_one_item_run` (`core/src/work/store/items.rs`), called
+in the same transaction as every write of the old path to a run:
+`create_run` (the run and its item exist together or not at all),
+`advance_where` (every stage change), `update_caused`, `record_turn` and
+`add_run_task`. It writes the clone path and commit to the item, derives
+the item's state and fields, logs a state change in `item_transitions`
+(reason `one-item run: stage <stage>`), sets the run's `integration_sha`
+and `tested_sha`, and names the item and role on the run's tasks. It
+refuses a run with more than one item, and its error rolls back the run's
+change. It does not use the item state machine: the events of that machine
+(build check, join) never happen in the old path.
+
+Who reads which: the pipeline, the dashboard, the needs-you list, the
+checked-output check and the WhatsApp notices read the run's stage;
+`nucleus work show` prints the stage and the items with their states. The
+run reads `worktree` and `head_sha` through its one item (a run with more
+than one item shows neither).
+
+**P11 deletes the bridge function and every call of it.** The test
+`the_bridge_has_exactly_the_listed_callers` lists the five callers;
+P11's acceptance includes the removal of the function, its callers and that
+test. `insert_first_item` and `item_state_for_old_stage` stay as long as
+migration 17 needs them.
+
+### State machines (`core/src/work/run_state.rs`)
+
+Pure functions over two tables. Each row names who may cause it; an event
+no row allows, a state named in an event that the row does not accept, or
+an actor the row does not list, is an error (`Refusal`), never a silent
+no-op.
+
+Runs: queued, planning, building, testing, reviewing, publishing,
+in_review, held, blocked, failed, cancelled, closed, stale, merged,
+not_merged, finished. Terminal: cancelled, closed, stale, merged, finished,
+and not_merged (which still follows its pull request).
+
+| From | Event | To | Who |
+|---|---|---|---|
+| queued | prepared (hidden check passed, mirror fetched, read-only clone made) | planning | code |
+| queued, planning, building | hidden_found | held | code |
+| held | released (bound to the hold hash) | the state it was held in (queued, planning, building) | operator |
+| planning | plan_proposed (valid plan vN) | planning | lead |
+| planning | lead_replied (question or text) | planning | lead |
+| planning | operator_wrote | planning | operator |
+| planning | plan_refused (MAX_PLAN_RETRIES times) | planning | code |
+| planning | plan_approved (bound to the version; items inserted in the same transaction) | building | operator, or code under the auto-start rule (Q5) |
+| building | all_items_joined | testing | code |
+| building | item_failed | blocked | code |
+| building | lead_blocked | blocked | lead |
+| testing | tests_passed | reviewing | code |
+| testing | tests_failed_round_left (a fix item is added) | building | code |
+| testing | tests_failed_no_round | blocked | code |
+| reviewing | review_clean | publishing | code |
+| reviewing | review_high_round_left (a fix item is added) | building | code |
+| reviewing | review_high_no_round | blocked | code |
+| publishing | secrets_found | blocked | code |
+| publishing | default_branch_moved (mode merge; rejoin) | building | code |
+| publishing | branch_pushed (mode branch) | finished | code |
+| publishing | draft_pr_opened (mode draft_pr) | in_review | code |
+| publishing | merge_pushed (mode merge) | merged | code |
+| in_review, not_merged | pr_merged | merged | code |
+| in_review | pr_closed | not_merged | code |
+| not_merged | pr_reopened | in_review | code |
+| every state that is not terminal | cancel | cancelled | operator |
+| queued, planning, building, testing, reviewing, held, blocked, failed | source_closed / label_removed / text_changed | closed / cancelled / stale | code |
+| failed | retry | the state it stopped in (queued, planning, building, testing, reviewing, publishing) | operator |
+| blocked | retry (its failed items back to ready) | the state it stopped in (building, testing, reviewing, publishing) | operator |
+| queued, planning, building, testing, reviewing, publishing | step_failed (3 times) | failed | code |
+
+Items: waiting, ready, building, collected, built, joined, conflict,
+failed, cancelled. Terminal: cancelled.
+
+| From | Event | To | Who |
+|---|---|---|---|
+| waiting | dependencies_joined (and the run building) | ready | code |
+| ready | builder_started (clone prepared on the chosen node) | building | code |
+| building | task_done (commit imported into the mirror) | collected | code |
+| building | task_ended_attempts_left | ready | code |
+| building, collected | gave_up (attempts used up, or import refused) | failed | code |
+| collected | build_passed | built | code |
+| collected | build_failed_attempts_left (next turn gets the output) | ready | code |
+| built | joined_clean (merge-tree clean, ref moved by compare-and-swap) | joined | code |
+| built | join_conflict | conflict | code |
+| conflict | resolution_joined (code checks that it builds and moves the ref) | joined | lead |
+| conflict | cannot_resolve | failed | lead |
+| every state but cancelled | run_cancelled | cancelled | operator |
+| failed | run_retried (attempts reset) | ready | operator |
+
+Tests: `every_run_state_event_and_actor_is_a_listed_transition_or_a_refusal`
+and the item counterpart enumerate every (state, event with every named
+state, actor) and compare the allowed set with the plan's transitions
+written out in the test, independently of the tables; the reachability tests
+walk both machines from queued and from waiting and check that every state
+and every row's starting states can be reached; `each_state_and_event_has_at_most_one_row`;
+`refusals_say_why`.
+
+### Store functions
+
+`items`, `item`, `item_deps`, `item_transitions`, `integration` (the new run
+columns), `insert_plan_items` (in the caller's transaction: refused when the
+run has items, a key is not `[a-z0-9-]{1,32}` or repeats, a level is not
+hard or simple, the plan is longer than `max_items_per_run`, or a
+dependency is unknown, the item itself, or makes a cycle), `check_plan`,
+`advance_item` (through the item table, guarded on the old state, logged
+with its actor), `add_review`, `reviews`, `cleanup_candidates`.
+
+### `nucleus work show <n>`
+
+After the run's own lines (unchanged), it prints the run's result mode
+(and the applied one with its reason when code forced another), the
+integration ref and commit, the tested commit and the fix rounds, then each
+item: seq, key, state, level, kind, title, its dependencies (by key), node
+(`control plane` when none), commit, build status, attempts, running task
+and error. `--json` adds `integration`, `items`, `item_deps` and
+`item_transitions` (by item id); `item` still holds the run (P1).
+`nucleus work list` is unchanged: one line per run.
+
+### Settings
+
+`[work] max_items_per_run` (default 8; the plan gives no number),
+`max_parallel_items` (3, ruling Q14), `max_fix_rounds` (2, Q8);
+`[[work.repos]] build_command` (the per-item build check; absent: the test
+command; both absent: `allows_multi_item_plans()` is false, so plans with
+more than one item are refused for that repository, Q4), `install_paths`
+(default empty: the plan's Q7 defaults name this repository's files, and a
+committed default would apply them to every repository), `allow_merge`
+(default false). P2 reads them; their use comes in later packages.
+
+### Instance check
+
+"Work pipeline (GitHub)" is `scratch` (allowed) in a test instance when
+`[work] enabled = false` (the work tick returns at once, so nothing polls
+GitHub) and every `[[work.repos]]` entry's remote (`[work.github]
+remote_url` with `{repo}` replaced) is a scratch repository: an absolute
+local path strictly inside the workspace root, with links resolved first
+and no `..` (`scratch_repository`, the rule of the scratch backup
+repository). Any other configuration with work is ON and refused in a test
+instance, as before; outside a test instance it is only printed.
+
+### Decided beyond the plan and the rulings
+
+- The bridge for one-item runs of the old stages (confirmed by the
+  coordinator with its conditions).
+- A failed or blocked run that stopped in implementation maps to `ready`,
+  not `building`: no task runs for a stopped run.
+- Source events (issue closed, label removed, text changed) apply to
+  blocked and failed runs too, as the issue pipeline does today; never to
+  publishing or in_review. Label removed leads to cancelled.
+- `step_failed` applies only in the states in which a step runs (not held,
+  blocked, failed or in_review: a poll failure in review never fails a run,
+  Rule 14).
+- Retry targets: a failed run returns to any state a step runs in; a
+  blocked run to building, testing, reviewing or publishing (the states
+  that block).
+- The item row `failed → ready` on `run_retried` comes from the plan's text
+  under its item table. `resolution_joined` is caused by the lead (code
+  checks the build and moves the ref).
+- The new state machine's types are `run_state::RunState`,
+  `run_state::RunEvent`, `run_state::ItemState`, `run_state::ItemEvent`;
+  `stage::RunState` still names the old stages until P11.
+
+### Tests
+
+- `nucleus-core` lib filtered to `work::`, `needs_you::`,
+  `checked_output::`, `agents::track_record`, `cmd::work`, `instance::`,
+  `work_run_settings`: 341 passed. New: 7 state machine tests, 10 store
+  tests (`every_run_of_every_old_state_becomes_a_run_with_one_item` from a
+  version-16 database made by the real migrations with 30 runs covering
+  every old stage, stopped-in stage, hold stage, task and commit
+  combination the old code produces; the repeat of migration 17; the
+  mapping's totality; the bridge's callers; no SQL outside the store on the
+  moved columns; a crash on either side of run creation; the item following
+  the stages and rolling back with the run; the refusal for two items;
+  plan checks; plan items, dependencies, transitions and reviews), 1
+  instance test, 1 settings test, the extended `show_json_is_valid_json`.
+- `nucleus-dashboard` lib: 177 passed; `npm run check:api`: no diff.
+- `generations` lib filtered to `reconcile`: 5 passed. `nucleus` bin
+  filtered to `schemas`: 2 passed; `work_pipeline_it` compiles.
+- Not done: the plan's acceptance on the test instance (`nucleus instance
+  check` with a scratch remote shows `Work pipeline: scratch`; the migrated
+  copy of the live work.db shows every old item as a run with one item).

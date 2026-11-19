@@ -1531,12 +1531,38 @@ pub struct WorkConfig {
     /// operator releases or cancels it (ADR-036, "The hidden-content hold").
     #[serde(default = "default_true_bool")]
     pub hidden_content_hold: bool,
+    /// Most items the lead's plan of one run may have (ADR-049 §3); a
+    /// longer plan is refused like a plan over its length limit.
+    #[serde(default = "default_work_max_items_per_run")]
+    pub max_items_per_run: usize,
+    /// Most items of one run that build at the same time, on top of each
+    /// node's `max_sessions` (ruling Q14).
+    #[serde(default = "default_work_max_parallel_items")]
+    pub max_parallel_items: usize,
+    /// Fix rounds a run may take after failed tests or a high review
+    /// finding before it is blocked (plan Q8).
+    #[serde(default = "default_work_max_fix_rounds")]
+    pub max_fix_rounds: u32,
     #[serde(default)]
     pub repos: Vec<WorkRepo>,
     #[serde(default)]
     pub github: WorkGithubConfig,
     #[serde(default)]
     pub texts: WorkTexts,
+}
+
+impl WorkRepo {
+    /// The command of the per-item build check: `build_command`, else
+    /// `test_command`, else none.
+    pub fn build_check_command(&self) -> Option<&str> {
+        self.build_command.as_deref().or(self.test_command.as_deref()).map(str::trim).filter(|c| !c.is_empty())
+    }
+
+    /// Whether a plan with more than one item can be accepted: only when a
+    /// build check exists (plan Q4).
+    pub fn allows_multi_item_plans(&self) -> bool {
+        self.build_check_command().is_some()
+    }
 }
 
 /// One repository the pipeline works on (`[[work.repos]]`).
@@ -1552,6 +1578,23 @@ pub struct WorkRepo {
     /// Nucleus before the pull request. None: no test run.
     #[serde(default)]
     pub test_command: Option<String>,
+    /// Shell command that checks that one item's commit builds, run before
+    /// the item is joined (ADR-049 §3.2). None: `test_command` is used for
+    /// the build check; both None: a plan with more than one item is
+    /// refused for this repository (plan Q4). Read here; used by the run
+    /// driver of a later package.
+    #[serde(default)]
+    pub build_command: Option<String>,
+    /// Globs of paths whose change makes a run touch installation (the job
+    /// manifest, generated units, install scripts); such a run is published
+    /// as a branch, never merged (ADR-049 §3.4, plan Q7). Empty by default:
+    /// each repository names its own.
+    #[serde(default)]
+    pub install_paths: Vec<String>,
+    /// Whether a run of this repository may end in result mode `merge`.
+    /// Default false: the operator allows it per repository.
+    #[serde(default)]
+    pub allow_merge: bool,
     /// Keyword that links the pull request to the issue in the PR body
     /// (`Closes` closes the issue when the PR is merged; `Refs` only links).
     #[serde(default = "default_work_issue_keyword")]
@@ -1914,6 +1957,18 @@ fn default_work_import_max_ignore_bytes() -> u64 {
 fn default_work_import_max_entries() -> usize {
     1_000_000
 }
+
+fn default_work_max_items_per_run() -> usize {
+    8
+}
+
+fn default_work_max_parallel_items() -> usize {
+    3
+}
+
+fn default_work_max_fix_rounds() -> u32 {
+    2
+}
 fn default_work_scan_max_bytes() -> usize {
     16 * 1024 * 1024
 }
@@ -1953,6 +2008,9 @@ impl Default for WorkConfig {
             import_max_entries: default_work_import_max_entries(),
             scan_max_bytes: default_work_scan_max_bytes(),
             hidden_content_hold: true,
+            max_items_per_run: default_work_max_items_per_run(),
+            max_parallel_items: default_work_max_parallel_items(),
+            max_fix_rounds: default_work_max_fix_rounds(),
             repos: vec![],
             github: WorkGithubConfig::default(),
             texts: WorkTexts::default(),
@@ -3622,5 +3680,38 @@ mod machine_role_tests {
         assert_eq!(machine_role_from(None, t.path()).as_deref(), Some(NODE_ROLE));
         assert_eq!(machine_role_from(Some(" control ".into()), t.path()).as_deref(), Some("control"));
         assert_eq!(machine_role_from(Some(" ".into()), t.path()).as_deref(), Some(NODE_ROLE));
+    }
+}
+
+#[cfg(test)]
+mod work_run_settings_tests {
+    use super::*;
+
+    #[test]
+    fn run_settings_default_and_parse() {
+        let w = WorkConfig::default();
+        assert_eq!((w.max_items_per_run, w.max_parallel_items, w.max_fix_rounds), (8, 3, 2));
+        let w: WorkConfig = toml::from_str(
+            r#"
+            max_items_per_run = 4
+            [[repos]]
+            repo = "acme/widget"
+            build_command = "make build"
+            test_command = "make test"
+            install_paths = ["tools/jobs.toml"]
+            allow_merge = true
+            [[repos]]
+            repo = "acme/other"
+            test_command = "make test"
+            [[repos]]
+            repo = "acme/bare"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(w.max_items_per_run, 4);
+        let [a, b, c] = &w.repos[..] else { panic!() };
+        assert_eq!((a.build_check_command(), a.allow_merge, a.install_paths.as_slice()), (Some("make build"), true, &["tools/jobs.toml".to_string()][..]));
+        assert_eq!((b.build_check_command(), b.allow_merge, b.allows_multi_item_plans()), (Some("make test"), false, true));
+        assert_eq!((c.build_check_command(), c.allows_multi_item_plans()), (None, false));
     }
 }

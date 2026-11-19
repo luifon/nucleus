@@ -236,7 +236,7 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         }
     }
     let mut ids: Vec<i64> = store::active_run_ids(&ctx.db).await?;
-    ids.extend(cleanup_candidates(&ctx.db).await?);
+    ids.extend(store::cleanup_candidates(&ctx.db).await?);
     // A PR closed without a merge is read again for a while (reopened or
     // merged later).
     ids.extend(store::not_merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
@@ -3621,17 +3621,6 @@ async fn flush_whatsapp(ctx: &Ctx, run: &Run) -> Result<()> {
         store::update(&ctx.db, run.id, run.stage(), vec![("surface", "dm".into())]).await?;
     }
     Ok(())
-}
-
-async fn cleanup_candidates(db: &SqlitePool) -> Result<Vec<i64>> {
-    Ok(sqlx::query_scalar(&format!(
-        "SELECT id FROM runs WHERE stage IN {}
-            AND (worktree IS NOT NULL
-                 OR EXISTS (SELECT 1 FROM run_messages m WHERE m.run_id = runs.id AND m.wa_state IS NULL))",
-        RunState::terminal_sql()
-    ))
-    .fetch_all(db)
-    .await?)
 }
 
 /// A finished run, or one in review: remove its clone.
