@@ -289,6 +289,12 @@ pub struct SpawnOptions {
     /// program's configured default, which is what every caller passes
     /// today; the Claude Code runner's fallback-model retry overrides it.
     pub model: Option<String>,
+    /// The runner and model are a run task's recorded choice (ADR-049 C2,
+    /// review C2-01): the session never changes its model by itself. A
+    /// model-unavailable start or turn ends it with
+    /// [`crate::models::MODEL_UNAVAILABLE`]; `[models] claude_code_fallback`
+    /// applies only to sessions without a level.
+    pub recorded_choice: bool,
     /// The program's binary, with the SHA-256 it must have right before it
     /// starts. `None` = the runner's default (`NUCLEUS_CLAUDE_BIN` or
     /// `claude` on PATH; `codex` on PATH).
@@ -509,6 +515,9 @@ impl Session {
                 let Run::ClaudeCode(run) = &mut self.run else {
                     anyhow::bail!("ask: {} — no reply was produced", kind.describe());
                 };
+                if run.opts.recorded_choice {
+                    anyhow::bail!("{}", crate::models::unavailable_text(run.opts.model.as_deref()));
+                }
                 let Some(fb) = fallback_model(run.opts.state_root.as_deref().unwrap_or(&run.opts.workspace_root)) else {
                     anyhow::bail!(
                         "ask: {} — no reply was produced, and no fallback model is set ([models] claude_code_fallback)",
@@ -770,6 +779,7 @@ impl ClaudeCodeRun {
 
         let target = match launch_window(opts, &session_id, resuming, &window_name, None).await? {
             Some(t) => t,
+            None if opts.recorded_choice => anyhow::bail!("{}", crate::models::unavailable_text(opts.model.as_deref())),
             None => {
                 let Some(fb) = fallback_model(opts.state_root.as_deref().unwrap_or(&opts.workspace_root)) else {
                     anyhow::bail!(
@@ -1164,6 +1174,7 @@ impl SessionPool {
     /// How this pool spawns `chat_key`'s session (resuming `resume` when set).
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
+            recorded_choice: false,
             runner: self.config.runner,
             model: self.config.model.clone(),
             program: None,
@@ -3558,6 +3569,7 @@ mod tests {
 
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
+            recorded_choice: false,
             runner: RunnerId::ClaudeCode,
             model: None,
             program: None,
@@ -4196,6 +4208,35 @@ mod tests {
     }
 
     const READY_FRAME: &str = "❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)";
+
+    /// Review C2-01: a session that starts a run task's recorded choice
+    /// never relaunches on the fallback model: a model-unavailable start
+    /// ends with the named reason, also when a fallback is set. A session
+    /// without a level relaunches on the fallback (and here fails again).
+    #[tokio::test]
+    async fn a_recorded_choice_is_not_relaunched_on_the_fallback_model() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("nucleus.toml"),
+            "[models]\nclaude_code_fallback = \"fb\"\n[[models.provider]]\nname = \"p\"\nrunner = \"claude-code\"\nallowed = [\"fb\", \"m-a\"]\n\
+             no_training = { checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }\n",
+        )
+        .unwrap();
+        let screen = format!("{READY_FRAME}\n  Claude Fable 5 is currently unavailable. Please use Opus 4.8 or another available model.");
+        for (recorded, want) in [(true, crate::models::MODEL_UNAVAILABLE), (false, "session spawn: both the configured/default model and the fallback")] {
+            let session = format!("nucleus-test-runner-rc{}-{}", recorded as u8, std::process::id());
+            let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), &screen, 0, ""));
+            o.model = Some("m-a".into());
+            o.recorded_choice = recorded;
+            o.ready_timeout = Duration::from_secs(20);
+            let e = Session::spawn(o).await.err().expect("the start must fail");
+            let _ = Command::new("tmux").args(["kill-session", "-t", &session]).output().await;
+            assert!(format!("{e:#}").contains(want), "recorded {recorded}: {e:#}");
+        }
+    }
 
     /// Package "runner": "not logged in" fails the start at once, with its
     /// named error, before the readiness timeout, and closes the window.

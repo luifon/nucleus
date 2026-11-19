@@ -93,8 +93,14 @@ fn requirements(ctx: &Ctx, run: &Run) -> Result<Requirements> {
 }
 
 /// Where `item` builds now.
-pub(super) async fn place_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<Place> {
+pub(super) async fn place_item(ctx: &Ctx, run: &Run, item: &store::Item, choice: &crate::models::Choice) -> Result<Place> {
     if ctx.nodes.clients.is_empty() || !ctx.nodes.cfg.enabled || item.kind == "resolve" {
+        return Ok(Place::Local);
+    }
+    // A node starts Claude Code with the program's default model only, until
+    // package C3 carries the choice to node sessions (review C2-04): any
+    // other choice runs on the control plane.
+    if !node_starts(choice) {
         return Ok(Place::Local);
     }
     let reqs = requirements(ctx, run)?;
@@ -551,4 +557,10 @@ mod tests {
         // No node answered and the control plane is full: wait.
         assert!(matches!(choose(&none, &full_local, &[], &[], None, &["a".into()]), Place::Wait(_)));
     }
+}
+
+/// Whether a node can start `choice` (review C2-04): Claude Code with the
+/// program's default model.
+pub(super) fn node_starts(choice: &crate::models::Choice) -> bool {
+    choice.runner == crate::runner::RunnerId::ClaudeCode && choice.model.is_none()
 }

@@ -72,6 +72,7 @@ fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
 
 fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
     SpawnOptions {
+        recorded_choice: false,
         runner: RunnerId::ClaudeCode,
         model: None,
         program: None,
@@ -245,6 +246,7 @@ impl SessionProfile {
     pub fn runner_and_model(mut self, runner: crate::runner::RunnerId, model: Option<String>) -> Self {
         self.spawn.runner = runner;
         self.spawn.model = model;
+        self.spawn.recorded_choice = true;
         self
     }
 

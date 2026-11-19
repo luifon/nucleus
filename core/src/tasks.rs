@@ -805,7 +805,38 @@ fn validate(t: &mut NewTask) -> Result<()> {
 /// in one transaction. `scope` is the caller's: a parent task is looked up
 /// among the tasks the caller may see. Does not start a worker; see
 /// [`launch_worker`].
-pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<Task> {
+/// The task links only the run dispatcher writes (review C2-03): a
+/// session's level, runner, model and provider. [`create`] refuses them
+/// from every caller; [`create_dispatched`] writes them.
+pub const CHOICE_LINKS: [&str; 4] =
+    [crate::work::levels::LEVEL_LINK, crate::models::RUNNER_LINK, crate::models::MODEL_LINK, crate::models::PROVIDER_LINK];
+
+/// Create a task. Refuses the links of [`CHOICE_LINKS`] (named error
+/// `task-link-reserved`).
+pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task> {
+    if let Some((rel, _)) = t.links.iter().find(|(r, _)| CHOICE_LINKS.contains(&r.as_str())) {
+        bail!("task-link-reserved: the link {rel} records a run session's choice and is written only by the run dispatcher");
+    }
+    create_with(pool, t, scope, &[]).await
+}
+
+/// The run dispatcher's task (ADR-049 C2): a pipeline task with the level
+/// and the choice recorded in its links (`choice` from
+/// [`crate::models::Choice::links`]).
+pub(crate) async fn create_dispatched(pool: &SqlitePool, t: NewTask, choice: &[(String, String)]) -> Result<Task> {
+    if t.origin != "pipeline" || t.requested_by != "pipeline" {
+        bail!("a dispatched task is a pipeline task");
+    }
+    if let Some((rel, _)) = choice.iter().find(|(r, _)| !CHOICE_LINKS.contains(&r.as_str())) {
+        bail!("{rel} is not a choice link");
+    }
+    if let Some((rel, _)) = t.links.iter().find(|(r, _)| CHOICE_LINKS.contains(&r.as_str())) {
+        bail!("task-link-reserved: the link {rel} goes in the choice");
+    }
+    create_with(pool, t, &Scope::Operator, choice).await
+}
+
+async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &[(String, String)]) -> Result<Task> {
     // ADR-036: a task from the operator's DM in LID form is accepted when
     // the LID is in WHATSAPP_OPERATOR_LIDS or the bot verified it through
     // the live mapping recently (whatsapp.db next to tasks.db).
@@ -845,7 +876,7 @@ pub async fn create(pool: &SqlitePool, mut t: NewTask, scope: &Scope) -> Result<
     .bind(if t.requirements.is_empty() { None } else { Some(serde_json::to_string(&t.requirements)?) })
     .execute(&mut *tx)
     .await?;
-    for (rel, target) in &t.links {
+    for (rel, target) in t.links.iter().chain(choice) {
         sqlx::query(
             "INSERT OR IGNORE INTO task_links (task_id, rel, target, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1620,41 +1651,65 @@ pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
 /// named reason, never started on another runner. Other tasks keep
 /// `profile`.
 async fn with_recorded_choice(pool: &SqlitePool, task_id: &str, profile: SessionProfile) -> Result<SessionProfile> {
-    let links: Vec<(String, String)> = sqlx::query_as(
-        "SELECT rel, target FROM task_links WHERE task_id = ?1 AND rel IN (?2, ?3, ?4)",
-    )
-    .bind(task_id)
-    .bind(crate::work::levels::LEVEL_LINK)
-    .bind(crate::models::RUNNER_LINK)
-    .bind(crate::models::MODEL_LINK)
-    .fetch_all(pool)
-    .await?;
+    let links = choice_links(pool, task_id).await?;
     Ok(match crate::models::recorded(&links)? {
         Some((runner, model)) => profile.runner_and_model(runner, model),
         None => profile,
     })
 }
 
+/// The choice links of task `task_id`, read only for a pipeline task (the
+/// dispatcher's; review C2-03).
+async fn choice_links(pool: &SqlitePool, task_id: &str) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT l.rel, l.target FROM task_links l JOIN tasks t ON t.id = l.task_id
+          WHERE l.task_id = ?1 AND t.origin = 'pipeline' AND t.requested_by = 'pipeline' AND l.rel IN (?2, ?3, ?4)",
+    )
+    .bind(task_id)
+    .bind(crate::work::levels::LEVEL_LINK)
+    .bind(crate::models::RUNNER_LINK)
+    .bind(crate::models::MODEL_LINK)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Why a node cannot start task `task_id` as recorded (ADR-049 C2): a
 /// recorded runner other than Claude Code, or a model other than the
 /// program's default; `None` when it can.
 async fn node_cannot_start(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
-    let links: Vec<(String, String)> = sqlx::query_as("SELECT rel, target FROM task_links WHERE task_id = ?1 AND rel IN (?2, ?3, ?4)")
-        .bind(task_id)
-        .bind(crate::work::levels::LEVEL_LINK)
-        .bind(crate::models::RUNNER_LINK)
-        .bind(crate::models::MODEL_LINK)
-        .fetch_all(pool)
-        .await?;
+    let links = choice_links(pool, task_id).await?;
     Ok(match crate::models::recorded(&links)? {
         None | Some((crate::runner::RunnerId::ClaudeCode, None)) => None,
         Some((runner, model)) => Some(format!(
-            "task-choice-on-node: the task records the runner {} and the model {}, which a node cannot start in this build \
+            "{}: the task records the runner {} and the model {}, which a node cannot start in this build \
              (a node starts Claude Code with the program's default model); it is not started on another runner or model",
+            crate::models::CHOICE_ON_NODE,
             runner.as_str(),
             model.as_deref().unwrap_or(crate::models::DEFAULT_MODEL)
         )),
     })
+}
+
+/// What a session start records in the task's row (review C2-08, M3): the
+/// runner, the model (`default` for the program's default), and whether
+/// they are a run task's recorded choice.
+fn start_record(profile: &SessionProfile) -> (&'static str, String, bool) {
+    let o = profile.spawn_options();
+    (o.runner.as_str(), o.model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into()), o.recorded_choice)
+}
+
+/// Read the model that answered from a transcript part (review C2-08, M4):
+/// record it once in `tasks.answered_model`; `Ok(None)` when the part names
+/// none yet. For a recorded choice (`requested`) another model ends the
+/// task at its start (review C2-01).
+async fn note_answered(pool: &SqlitePool, task_id: &str, chunk: &str, requested: Option<&str>) -> Result<Option<Option<Outcome>>> {
+    let Some(m) = answered_model(chunk) else { return Ok(None) };
+    sqlx::query("UPDATE tasks SET answered_model = ?2 WHERE id = ?1 AND answered_model IS NULL")
+        .bind(task_id)
+        .bind(&m)
+        .execute(pool)
+        .await?;
+    Ok(Some(requested.filter(|r| !crate::models::answered_matches(r, &m)).map(|r| Outcome::Failed(crate::models::differs_text(r, &m)))))
 }
 
 /// The model named by the first assistant record in `chunk` (a transcript
@@ -1702,8 +1757,7 @@ async fn drive_session(
 
     // The runner this session starts with, recorded with the session
     // (review P9-06).
-    let runner = profile.spawn_options().runner.as_str();
-    let model = profile.spawn_options().model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into());
+    let (runner, model, profile_recorded) = start_record(&profile);
     // Spawn and type the brief under supervision: a cancel, the runtime
     // limit or a lost row stops the setup too, and the heartbeat continues.
     let setup = async {
@@ -1755,7 +1809,10 @@ async fn drive_session(
         }
     };
 
-    let result = follow(workspace_root, pool, task, sup, &mut session, offset).await;
+    // A recorded choice's model is checked against the model that answers
+    // (review C2-01).
+    let requested = profile_recorded.then_some(model.as_str());
+    let result = follow(workspace_root, pool, task, sup, &mut session, offset, requested).await;
     let _ = session.close().await;
     result
 }
@@ -2365,6 +2422,7 @@ async fn follow(
     sup: &mut Supervisor,
     session: &mut Session,
     mut offset: u64,
+    requested: Option<&str>,
 ) -> Result<Outcome> {
     let transcript: PathBuf = session.require_window()?.1.to_path_buf();
     let identity = file_identity(&transcript).await;
@@ -2378,13 +2436,11 @@ async fn follow(
             Read::Data(chunk, end) => {
                 offset = end;
                 if !answered {
-                    if let Some(m) = answered_model(&chunk) {
-                        sqlx::query("UPDATE tasks SET answered_model = ?2 WHERE id = ?1 AND answered_model IS NULL")
-                            .bind(&task.id)
-                            .bind(&m)
-                            .execute(pool)
-                            .await?;
+                    if let Some(ended) = note_answered(pool, &task.id, &chunk, requested).await? {
                         answered = true;
+                        if let Some(o) = ended {
+                            return Ok(o);
+                        }
                     }
                 }
                 for ev in tracker.feed(&chunk) {
@@ -3307,12 +3363,13 @@ mod tests {
         };
         use crate::models::{MODEL_LINK, RUNNER_LINK};
         use crate::work::levels::LEVEL_LINK;
-        let chosen = create(&pool, mk(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "model-of-hard")]), &Scope::Operator).await.unwrap();
-        let default = create(&pool, mk(vec![(LEVEL_LINK, "simple"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "default")]), &Scope::Operator).await.unwrap();
-        let level_only = create(&pool, mk(vec![(LEVEL_LINK, "hard")]), &Scope::Operator).await.unwrap();
+        let links = |l: Vec<(&str, &str)>| l.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let chosen = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "model-of-hard")])).await.unwrap();
+        let default = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "simple"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "default")])).await.unwrap();
+        let level_only = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard")])).await.unwrap();
         let without = create(&pool, mk(vec![]), &Scope::Operator).await.unwrap();
-        let unknown = create(&pool, mk(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "a-runner-of-a-later-build"), (MODEL_LINK, "m")]), &Scope::Operator).await.unwrap();
-        let no_tasks = create(&pool, mk(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "codex"), (MODEL_LINK, "m")]), &Scope::Operator).await.unwrap();
+        let unknown = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "a-runner-of-a-later-build"), (MODEL_LINK, "m")])).await.unwrap();
+        let no_tasks = create_dispatched(&pool, mk(vec![]), &links(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "codex"), (MODEL_LINK, "m")])).await.unwrap();
         let ws = std::path::PathBuf::from("/tmp/ws");
         let claude = crate::config::ClaudeConfig {
             binary: "claude".into(),
@@ -3328,6 +3385,8 @@ mod tests {
         };
         let s = start(chosen.id.clone()).await.unwrap();
         assert_eq!((s.runner, s.model.as_deref()), (crate::runner::RunnerId::ClaudeCode, Some("model-of-hard")));
+        assert!(s.recorded_choice, "a recorded choice never falls back to another model (review C2-01)");
+        assert!(!start(without.id.clone()).await.unwrap().recorded_choice);
         let s = start(default.id.clone()).await.unwrap();
         assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
         let s = start(level_only.id.clone()).await.unwrap();
@@ -3347,6 +3406,81 @@ mod tests {
             Some("m-1")
         );
         assert_eq!(answered_model("{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\"}}\n"), None);
+    }
+
+    /// Review C2-08 (M3, M4): the start records the recorded model; the
+    /// answered model is written once, and another model than the recorded
+    /// one ends the task with the named reason.
+    #[tokio::test]
+    async fn the_start_records_the_model_and_the_answer_is_checked_against_it() {
+        let (_d, pool) = temp_pool().await;
+        let mut nt = new_task("build");
+        nt.origin = "pipeline".into();
+        nt.requested_by = "pipeline".into();
+        let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "m-hard".to_string())];
+        let t = create_dispatched(&pool, nt, &choice).await.unwrap();
+        let ws = std::path::PathBuf::from("/tmp/ws");
+        let claude = crate::config::ClaudeConfig { binary: "claude".into(), permission_mode: "auto".into(), disallowed_tools: vec![], sandbox: Default::default() };
+        let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
+        let p = with_recorded_choice(&pool, &t.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap();
+        assert_eq!(start_record(&p), ("claude-code", "m-hard".to_string(), true));
+        assert_eq!(start_record(&SessionProfile::one_shot_utility(&ctx)), ("claude-code", "default".to_string(), false));
+        let line = |m: &str| format!("{{\"type\":\"assistant\",\"message\":{{\"model\":\"{m}\",\"content\":[]}}}}\n");
+        assert!(note_answered(&pool, &t.id, "{\"type\":\"user\"}\n", Some("m-hard")).await.unwrap().is_none());
+        assert!(matches!(note_answered(&pool, &t.id, &line("m-hard"), Some("m-hard")).await.unwrap(), Some(None)));
+        let read = |pool: SqlitePool, id: String| async move {
+            sqlx::query_scalar::<_, Option<String>>("SELECT answered_model FROM tasks WHERE id = ?1").bind(id).fetch_one(&pool).await.unwrap()
+        };
+        assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"));
+        match note_answered(&pool, &t.id, &line("m-other"), Some("m-hard")).await.unwrap() {
+            Some(Some(Outcome::Failed(why))) => assert!(why.starts_with(crate::models::MODEL_DIFFERS), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(read(pool.clone(), t.id.clone()).await.as_deref(), Some("m-hard"), "written once");
+        assert!(matches!(note_answered(&pool, &t.id, &line("m-other"), None).await.unwrap(), Some(None)), "no recorded choice: no check");
+    }
+
+    /// Review C2-03: the choice links are the dispatcher's. `create` (the
+    /// path of `nucleus tasks start` for every caller) refuses each of them
+    /// with a named error, and links written into another task's rows are
+    /// not read as a choice.
+    #[tokio::test]
+    async fn only_the_dispatcher_records_a_choice() {
+        let (_d, pool) = temp_pool().await;
+        let mk = |origin: &str, by: &str, links: Vec<(String, String)>| NewTask {
+            kind: "general".into(),
+            title: "t".into(),
+            brief: "b".into(),
+            origin: origin.into(),
+            origin_ref: None,
+            parent_id: None,
+            requested_by: by.into(),
+            links,
+            workdir: None,
+            profile: WorkerProfile::ReadOnly,
+            agent: None,
+            host_pin: None,
+            requirements: Default::default(),
+        };
+        for rel in CHOICE_LINKS {
+            for (origin, by) in [("cli", "operator"), ("whatsapp-dm", "model"), ("pipeline", "pipeline")] {
+                let e = create(&pool, mk(origin, by, vec![(rel.to_string(), "x".to_string())]), &Scope::Operator).await.unwrap_err();
+                assert!(e.to_string().starts_with("task-link-reserved:"), "{rel}: {e}");
+            }
+        }
+        let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "some-model".to_string())];
+        assert!(create_dispatched(&pool, mk("cli", "operator", vec![]), &choice).await.is_err(), "only a pipeline task");
+        // A task whose rows carry choice links without being the
+        // dispatcher's: not read.
+        let other = create(&pool, mk("cli", "operator", vec![]), &Scope::Operator).await.unwrap();
+        sqlx::query("INSERT INTO task_links (task_id, rel, target, created_at) VALUES (?1, 'model', 'some-model', 't'), (?1, 'runner', 'claude-code', 't')")
+            .bind(&other.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(choice_links(&pool, &other.id).await.unwrap().is_empty());
+        let mine = create_dispatched(&pool, mk("pipeline", "pipeline", vec![]), &choice).await.unwrap();
+        assert_eq!(choice_links(&pool, &mine.id).await.unwrap().len(), 2);
     }
 
     // ── nodes (ADR-047) ──
@@ -3415,6 +3549,30 @@ mod tests {
         assert!(!set_queued_remote(&pool, &unpinned.id, "homelab", None).await.unwrap(), "a task without the pin");
         assert!(matches!(claim(&pool, &t.id, 1, 5).await.unwrap(), Claim::Claimed));
         assert!(!set_queued_remote(&pool, &t.id, "homelab", None).await.unwrap(), "a task no longer queued");
+    }
+
+    /// Review C2-08 (M6): `drive_remote` refuses a task whose recorded
+    /// choice a node cannot start before it asks the node for anything.
+    #[tokio::test]
+    async fn a_node_is_never_asked_to_start_a_recorded_model() {
+        use crate::node::sign::Signer;
+        let (d, pool) = temp_pool().await;
+        let node_dir = tempfile::tempdir().unwrap();
+        let base = node_dir.path().canonicalize().unwrap();
+        let signer = std::sync::Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = crate::node::server::tests::test_node_roots(&base, &base, &signer, 2, false, vec![]);
+        let addr = crate::node::client::tests::start(state).await;
+        let c = crate::node::client::tests::client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let mut nt = new_task("build");
+        nt.origin = "pipeline".into();
+        nt.requested_by = "pipeline".into();
+        let choice = vec![("runner".to_string(), "claude-code".to_string()), ("model".to_string(), "m-hard".to_string())];
+        let t = create_dispatched(&pool, nt, &choice).await.unwrap();
+        let mut sup = Supervisor::new(&cfg(), &t.id, 1);
+        let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
+        let e = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap_err();
+        assert!(e.to_string().starts_with(crate::models::CHOICE_ON_NODE), "{e:#}");
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// ADR-049 §3.2 (runs package P4): a task whose working directory is a

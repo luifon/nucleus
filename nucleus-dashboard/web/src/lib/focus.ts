@@ -78,6 +78,7 @@ export function rowFocus(param: string | null, ids: readonly number[] | null): R
 export const NEEDS_YOU_PARAMS = [
   { param: "backup", kind: "backup" },
   { param: "application", kind: "job_application" },
+  { param: "model", kind: "model" },
 ] as const;
 
 export type NeedsYouFocus = { kind: (typeof NEEDS_YOU_PARAMS)[number]["kind"]; param: string };

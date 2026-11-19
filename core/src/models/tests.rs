@@ -13,6 +13,7 @@ runner = "claude-code"
 main_vendor = true
 no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }
 allowed = ["claude-opus-4-8", "claude-sonnet-4-6"]
+allow_default = true
 
 [[provider]]
 name = "anthropic-small"
@@ -88,38 +89,45 @@ fn every_rule_refuses_with_its_named_text() {
     assert_eq!(t.validate(), Ok(()));
 }
 
+fn pick(t: &ModelsConfig, level: &str, facts: &Facts) -> Choice {
+    match choose(t, level, facts, &[]) {
+        Chosen::Use(c) => c,
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn choose_takes_the_first_free_entry_of_the_level() {
     let t = table();
     let none = Facts::default();
-    let c = choose(&t, "hard", &none).unwrap();
+    let c = pick(&t, "hard", &none);
     assert_eq!((c.provider.as_deref(), c.runner, c.model.as_deref(), c.position), (Some("anthropic"), RunnerId::ClaudeCode, Some("claude-opus-4-8"), 0));
-    let c = choose(&t, "simple", &none).unwrap();
+    let c = pick(&t, "simple", &none);
     assert_eq!((c.provider.as_deref(), c.model.as_deref(), c.position), (Some("anthropic-small"), Some("claude-haiku-4-5"), 0));
     // The low-cost provider runs one session: the next entry.
     let full = Facts { sessions: [("anthropic-small".to_string(), 1)].into() };
-    let c = choose(&t, "simple", &full).unwrap();
+    let c = pick(&t, "simple", &full);
     assert_eq!((c.provider.as_deref(), c.model.as_deref(), c.position), (Some("anthropic"), Some("claude-sonnet-4-6"), 1));
     assert!(c.why.contains("anthropic-small at its session limit"), "{}", c.why);
     // Every entry full: wait.
     let mut one = t.clone();
     one.levels[2].entries.truncate(1);
-    assert_eq!(choose(&one, "simple", &full), None);
+    assert_eq!(choose(&one, "simple", &full, &[]), Chosen::Wait);
     // The entry without a model: the program's default.
     let mut d = t.clone();
     d.levels[1].entries.remove(0);
-    let c = choose(&d, "hard", &none).unwrap();
+    let c = pick(&d, "hard", &none);
     assert_eq!((c.model_label().to_string(), c.model), ("default".to_string(), None));
     // No table: today's behaviour for every level.
     for l in LEVELS {
-        let c = choose(&ModelsConfig::default(), l, &none).unwrap();
+        let c = pick(&ModelsConfig::default(), l, &none);
         assert_eq!((c.provider, c.runner, c.model, c.position), (None, RunnerId::ClaudeCode, None, 0));
     }
 }
 
 #[test]
 fn a_choice_is_recorded_in_links_and_read_back_exactly() {
-    let c = choose(&table(), "simple", &Facts::default()).unwrap();
+    let c = pick(&table(), "simple", &Facts::default());
     let links = c.links("simple");
     assert_eq!(
         links,
@@ -131,7 +139,7 @@ fn a_choice_is_recorded_in_links_and_read_back_exactly() {
         ]
     );
     assert_eq!(recorded(&links), Ok(Some((RunnerId::ClaudeCode, Some("claude-haiku-4-5".to_string())))));
-    let d = choose(&ModelsConfig::default(), "hard", &Facts::default()).unwrap();
+    let d = pick(&ModelsConfig::default(), "hard", &Facts::default());
     assert_eq!(recorded(&d.links("hard")), Ok(Some((RunnerId::ClaudeCode, None))));
     assert_eq!(recorded(&[]), Ok(None));
     let l = |r: &str| vec![("runner".to_string(), r.to_string()), ("model".to_string(), "m".to_string())];
@@ -165,15 +173,150 @@ fn the_example_table_is_valid() {
 /// `#[cfg(test)]` on, where its test module is), and the usage pricing
 /// table (`core/src/usage/pricing.rs`), whose rows are prices per model as
 /// the vendors publish them, not a choice of model.
+/// A model id: a full id of a vendor, or a Claude Code alias given to
+/// `--model` (review C2-06).
+fn model_id() -> regex::Regex {
+    regex::Regex::new(
+        r"(claude-(opus|sonnet|haiku|fable)-[0-9]|claude-[0-9]([.-][0-9])*-(opus|sonnet|haiku|instant)|claude-[0-9]\.[0-9]|gpt-[0-9]|gemini-[0-9]|codex-mini|\bo[0-9]-(mini|pro)\b|--model[ =](opus|sonnet|haiku|fable)\b|^(opus|sonnet|haiku|fable)$)",
+    )
+    .unwrap()
+}
+
+/// The names C2 removed (rule 9 of the plan: a return would be a defect).
+fn removed_names() -> regex::Regex {
+    regex::Regex::new(r"session_for_level|NUCLEUS_CLAUDE_FALLBACK_MODEL").unwrap()
+}
+
+/// Whether `attrs` hold a `#[cfg(...)]` that names `test` without `not`.
+fn is_test_cfg(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") && {
+            let t = a.meta.require_list().map(|l| l.tokens.to_string()).unwrap_or_default();
+            t.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "test") && !t.contains("not")
+        }
+    })
+}
+
+/// Removes every item, impl item and trait item marked `#[cfg(test)]`, at
+/// any depth (the item the attribute applies to, not the rest of the file).
+struct DropTests;
+
+impl syn::visit_mut::VisitMut for DropTests {
+    fn visit_file_mut(&mut self, f: &mut syn::File) {
+        f.items.retain(|i| !is_test_cfg(item_attrs(i)));
+        syn::visit_mut::visit_file_mut(self, f);
+    }
+    fn visit_item_mod_mut(&mut self, m: &mut syn::ItemMod) {
+        if let Some((_, items)) = &mut m.content {
+            items.retain(|i| !is_test_cfg(item_attrs(i)));
+        }
+        syn::visit_mut::visit_item_mod_mut(self, m);
+    }
+    fn visit_item_impl_mut(&mut self, i: &mut syn::ItemImpl) {
+        i.items.retain(|x| match x {
+            syn::ImplItem::Fn(f) => !is_test_cfg(&f.attrs),
+            syn::ImplItem::Const(c) => !is_test_cfg(&c.attrs),
+            syn::ImplItem::Type(t) => !is_test_cfg(&t.attrs),
+            _ => true,
+        });
+        syn::visit_mut::visit_item_impl_mut(self, i);
+    }
+    fn visit_block_mut(&mut self, b: &mut syn::Block) {
+        b.stmts.retain(|s| !matches!(s, syn::Stmt::Item(i) if is_test_cfg(item_attrs(i))));
+        syn::visit_mut::visit_block_mut(self, b);
+    }
+}
+
+fn item_attrs(i: &syn::Item) -> &[syn::Attribute] {
+    use syn::Item::*;
+    match i {
+        Const(x) => &x.attrs,
+        Enum(x) => &x.attrs,
+        ExternCrate(x) => &x.attrs,
+        Fn(x) => &x.attrs,
+        ForeignMod(x) => &x.attrs,
+        Impl(x) => &x.attrs,
+        Macro(x) => &x.attrs,
+        Mod(x) => &x.attrs,
+        Static(x) => &x.attrs,
+        Struct(x) => &x.attrs,
+        Trait(x) => &x.attrs,
+        TraitAlias(x) => &x.attrs,
+        Type(x) => &x.attrs,
+        Union(x) => &x.attrs,
+        Use(x) => &x.attrs,
+        _ => &[],
+    }
+}
+
+/// The model ids and removed names in the production code of one Rust
+/// source text: every string literal (doc comments included, macro
+/// arguments included) and identifier outside the test items.
+fn rust_findings(text: &str) -> Result<Vec<String>, String> {
+    let mut f = syn::parse_file(text).map_err(|e| format!("not parsed: {e}"))?;
+    syn::visit_mut::VisitMut::visit_file_mut(&mut DropTests, &mut f);
+    let (id, removed) = (model_id(), removed_names());
+    let mut out = Vec::new();
+    fn walk(ts: proc_macro2::TokenStream, id: &regex::Regex, removed: &regex::Regex, out: &mut Vec<String>) {
+        for t in ts {
+            match t {
+                proc_macro2::TokenTree::Group(g) => walk(g.stream(), id, removed, out),
+                proc_macro2::TokenTree::Literal(l) => {
+                    let s = l.to_string();
+                    let inner = s.trim_start_matches(['r', 'b', '#']).trim_end_matches('#').trim_matches('"');
+                    if inner.lines().any(|x| id.is_match(x.trim())) || removed.is_match(inner) {
+                        out.push(s);
+                    }
+                }
+                proc_macro2::TokenTree::Ident(i) => {
+                    if removed.is_match(&i.to_string()) {
+                        out.push(i.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(quote::ToTokens::into_token_stream(f), &id, &removed, &mut out);
+    Ok(out)
+}
+
+/// The model ids in a text file that is not Rust (TypeScript, scripts,
+/// templates). `nucleus.toml.example` is read outside its `[models]`
+/// tables, which are the table's own documentation.
+fn text_findings(rel: &str, text: &str) -> Vec<String> {
+    let (id, removed) = (model_id(), removed_names());
+    let mut in_models = false;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if rel == "nucleus.toml.example" {
+            let t = line.trim_start_matches(['#', ' ']);
+            if t.starts_with('[') {
+                in_models = t.starts_with("[models") || t.starts_with("[[models");
+            }
+            if in_models {
+                continue;
+            }
+        }
+        if id.is_match(line) || removed.is_match(line) {
+            out.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+        }
+    }
+    out
+}
+
+/// The repository-wide rule (review C2-06): no production source outside
+/// the pricing table names a model. Rust files are parsed and only their
+/// `#[cfg(test)]` items are left out; TypeScript, shell and JavaScript
+/// scripts, `*.example` templates and `tools/jobs.toml` are read whole,
+/// except test files.
 #[test]
 fn no_source_outside_the_table_names_a_model() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let id = regex::Regex::new(r"(claude-(opus|sonnet|haiku|fable)-[0-9]|gpt-[0-9]|gemini-[0-9]|codex-mini|\bo[0-9]-(mini|pro)\b)").unwrap();
-    let exempt = ["core/src/models.rs", "core/src/usage/pricing.rs"];
-    // The names C2 removed (rule 9 of the plan: a return would be a defect).
-    let removed = regex::Regex::new(r"session_for_level|NUCLEUS_CLAUDE_FALLBACK_MODEL").unwrap();
-    let skip_dirs = ["target", "node_modules", ".git", "dist", "generated", ".nucleus", "memory"];
+    let exempt = ["core/src/usage/pricing.rs"];
+    let skip_dirs = ["target", "node_modules", ".git", "dist", "generated", ".nucleus", "memory", "docs"];
     let mut found = Vec::new();
+    let mut scanned = 0;
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -188,19 +331,123 @@ fn no_source_outside_the_table_names_a_model() {
                 continue;
             }
             let rel = p.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+            if name == "tests.rs" || name.contains(".test.") || name.ends_with(".d.ts") || exempt.contains(&rel.as_str()) {
+                continue;
+            }
             let rust = name.ends_with(".rs");
-            let ts = name.ends_with(".ts") || name.ends_with(".tsx");
-            if !(rust || ts) || name == "tests.rs" || name.contains(".test.") || name.ends_with(".d.ts") || exempt.contains(&rel.as_str()) {
+            let text_kind = [".ts", ".tsx", ".sh", ".mjs", ".js", ".cjs", ".example"].iter().any(|x| name.ends_with(x)) || rel == "tools/jobs.toml";
+            if !(rust || text_kind) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            let code = if rust { text.split("#[cfg(test)]").next().unwrap_or("") } else { text.as_str() };
-            for (n, line) in code.lines().enumerate() {
-                if id.is_match(line) || removed.is_match(line) {
-                    found.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+            scanned += 1;
+            if rust {
+                match rust_findings(&text) {
+                    Ok(f) => found.extend(f.into_iter().map(|x| format!("{rel}: {x}"))),
+                    Err(e) => found.push(format!("{rel}: {e}")),
                 }
+            } else {
+                found.extend(text_findings(&rel, &text));
             }
         }
     }
+    assert!(scanned > 100, "the scan read {scanned} files");
     assert!(found.is_empty(), "a model id outside the table:\n{}", found.join("\n"));
+}
+
+/// The scan's own cases: the reviewer's mutation M1 (a model id in
+/// production code after a `#[cfg(test)]` helper) is found; test items are
+/// left out by structure; aliases after `--model` count.
+#[test]
+fn the_scan_reads_production_code_after_a_test_helper() {
+    let src = r#"
+        fn a() {}
+        #[cfg(test)]
+        pub(crate) fn helper() -> &'static str { "claude-opus-4-8" }
+        #[cfg(test)]
+        mod tests { #[test] fn t() { let _ = "claude-sonnet-4-6"; } }
+        impl X {
+            #[cfg(test)]
+            fn only_in_tests() { let _ = "gpt-5"; }
+            fn drive_session() { let _m1 = "claude-opus-4-8"; }
+        }
+        fn args() -> Vec<String> { vec!["--model".into(), format!("{}", "opus")] }
+        /// Mentions claude-3-5-sonnet in a doc comment.
+        fn documented() {}
+    "#;
+    let f = rust_findings(src).unwrap();
+    assert_eq!(f.len(), 3, "{f:?}");
+    assert!(f[0].contains("claude-opus-4-8") && f[1] == "\"opus\"" && f[2].contains("claude-3"), "{f:?}");
+    assert_eq!(text_findings("x.sh", "claude --model sonnet -p hi\n").len(), 1);
+    assert!(text_findings("nucleus.toml.example", "# [[models.provider]]\n# allowed = [\"claude-opus-4-8\"]\n# [other]\n").is_empty());
+}
+
+/// Review C2-01: an entry whose model could not start for this session is
+/// skipped; the next entry is chosen with its position; with none left the
+/// session waits (used up), which is not the same as a full provider.
+#[test]
+fn a_model_that_could_not_start_is_skipped_until_the_list_is_used_up() {
+    let t = table();
+    let none = Facts::default();
+    let skip = vec![skip_key(Some("anthropic"), Some("claude-opus-4-8"))];
+    let Chosen::Use(c) = choose(&t, "hard", &none, &skip) else { panic!() };
+    assert_eq!((c.model, c.position), (None, 1));
+    assert!(c.why.contains("claude-opus-4-8 could not start"), "{}", c.why);
+    let both = vec![skip[0].clone(), skip_key(Some("anthropic"), None)];
+    assert_eq!(choose(&t, "hard", &none, &both), Chosen::UsedUp);
+    // The built-in default (no level table) is one entry.
+    assert_eq!(choose(&ModelsConfig::default(), "lead", &none, &[skip_key(None, None)]), Chosen::UsedUp);
+}
+
+#[test]
+fn a_refusal_is_read_from_the_error_text_by_its_code_owned_prefix() {
+    assert_eq!(ChoiceRefusal::of(&unavailable_text(Some("m"))), Some(ChoiceRefusal::Unavailable));
+    assert_eq!(ChoiceRefusal::of(&format!("A notice line\n{}", differs_text("a", "b"))), Some(ChoiceRefusal::Unavailable));
+    assert_eq!(ChoiceRefusal::of("task-choice-on-node: …"), Some(ChoiceRefusal::OnNode));
+    assert_eq!(ChoiceRefusal::of("the session said task-model-unavailable somewhere"), None);
+    assert!(answered_matches("default", "anything"));
+    assert!(answered_matches("claude-opus-4-8[1m]", "claude-opus-4-8"));
+    assert!(!answered_matches("claude-opus-4-8", "claude-sonnet-4-6"));
+}
+
+/// Review C2-05: an entry without `model` needs the provider's
+/// `allow_default = true`.
+#[test]
+fn an_entry_without_a_model_needs_allow_default() {
+    let mut t = table();
+    t.providers[0].allow_default = false;
+    let e = t.validate().unwrap_err();
+    assert!(e.to_string().starts_with("models-default-not-allowed:"), "{e}");
+    assert_eq!(allowed_of(&table(), "anthropic-small"), Some(&["claude-haiku-4-5".to_string()][..]));
+}
+
+/// Review C2-07: whether every entry of a level is of a main vendor.
+#[test]
+fn code_may_approve_only_levels_on_main_vendors() {
+    let t = table();
+    assert!(level_on_main_vendors(&t, "hard"));
+    assert!(!level_on_main_vendors(&t, "simple"), "simple names anthropic-small (main_vendor = false)");
+    assert!(level_on_main_vendors(&ModelsConfig::default(), "simple"));
+}
+
+/// Review C2-02: the bot's fallback comes from `nucleus models fallback`,
+/// which gives no fallback for a table that breaks a rule.
+#[test]
+fn the_fallback_report_gives_no_fallback_for_a_refused_table() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("nucleus.toml"),
+        "[models]\nclaude_code_fallback = \"m\"\n[[models.provider]]\nname = \"p\"\nrunner = \"claude-code\"\nallowed = [\"m\"]\n",
+    )
+    .unwrap();
+    let r = fallback_report(d.path());
+    assert_eq!(r.fallback, None);
+    assert!(r.refused.as_deref().unwrap().starts_with("models-no-training:"), "{r:?}");
+    std::fs::write(
+        d.path().join("nucleus.toml"),
+        "[models]\nclaude_code_fallback = \"m\"\n[[models.provider]]\nname = \"p\"\nrunner = \"claude-code\"\nallowed = [\"m\"]\n\
+         no_training = { checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }\n",
+    )
+    .unwrap();
+    assert_eq!(fallback_report(d.path()), FallbackReport { fallback: Some("m".into()), refused: None });
 }

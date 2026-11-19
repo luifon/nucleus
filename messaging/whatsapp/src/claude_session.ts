@@ -5,7 +5,7 @@
 // keyboard input (ADR-033), tail the session transcript JSONL for assistant
 // turns. No TUI scraping.
 
-import { spawn, exec } from "node:child_process";
+import { spawn, spawnSync, exec } from "node:child_process";
 import { promisify } from "node:util";
 import { promises as fs } from "node:fs";
 import { mkdirSync, readFileSync, statSync } from "node:fs";
@@ -16,7 +16,6 @@ import { randomUUID } from "node:crypto";
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
-import { parse as parseTomlStrict } from "smol-toml";
 import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
 
 const execAsync = promisify(exec);
@@ -548,25 +547,64 @@ export async function ensureTmuxAccountEnv(server: string[], account: string | n
 
 /** The Claude Code runner's fallback model for sessions of the workspace at
  *  `workspaceRoot` (fable-5 incident 2026-06-13): `[models]
- *  claude_code_fallback` in its nucleus.toml, the one table of models
- *  (ADR-049 C2; core's `models::claude_code_fallback`). Only a model listed
- *  in the `allowed` of a claude-code provider counts. null: no fallback
- *  retry (no file, no key, a model not allowed, an unreadable file). */
-export function fallbackModel(workspaceRoot: string): string | null {
-  let parsed: Record<string, unknown>;
+ *  claude_code_fallback`, read through `nucleus models fallback` (review
+ *  C2-02), which reports the model only when the whole table passes every
+ *  rule of core's `models` (the no-training record included). The bot never
+ *  parses `[models]` itself, so there is one implementation of the rules.
+ *  The answer is kept until nucleus.toml changes (its size or mtime). null:
+ *  no fallback retry (no binary, a refused table with its named refusal
+ *  logged, no key). */
+export function fallbackModel(workspaceRoot: string, nucleusBin: string | null = findNucleusBinIn(workspaceRoot)): string | null {
+  let stamp = "absent";
   try {
-    parsed = parseTomlStrict(readFileSync(path.join(workspaceRoot, "nucleus.toml"), "utf-8")) as Record<string, unknown>;
+    const st = statSync(path.join(workspaceRoot, "nucleus.toml"));
+    stamp = `${st.size}:${st.mtimeMs}`;
   } catch {
+    // No file: the binary reports no fallback.
+  }
+  const key = `${workspaceRoot}\u0000${nucleusBin ?? ""}\u0000${stamp}`;
+  const cached = fallbackCache.get(key);
+  if (cached !== undefined) return cached;
+  const value = readFallback(workspaceRoot, nucleusBin);
+  fallbackCache.set(key, value);
+  return value;
+}
+
+const fallbackCache = new Map<string, string | null>();
+
+function findNucleusBinIn(workspaceRoot: string): string | null {
+  for (const p of ["target/release/nucleus", "target/debug/nucleus"]) {
+    const full = path.join(workspaceRoot, p);
+    try {
+      if (statSync(full).isFile()) return full;
+    } catch {
+      // try the next
+    }
+  }
+  return null;
+}
+
+function readFallback(workspaceRoot: string, nucleusBin: string | null): string | null {
+  if (!nucleusBin) {
+    console.error("whatsapp: no fallback model: the nucleus binary is not built (target/release/nucleus)");
     return null;
   }
-  const models = parsed.models as Record<string, unknown> | undefined;
-  const fb = models?.claude_code_fallback;
-  if (typeof fb !== "string" || fb.trim() === "") return null;
-  const providers = Array.isArray(models?.provider) ? (models!.provider as Record<string, unknown>[]) : [];
-  const allowed = providers.some(
-    (p) => p?.runner === "claude-code" && Array.isArray(p.allowed) && (p.allowed as unknown[]).includes(fb),
-  );
-  return allowed ? fb : null;
+  const r = spawnSync(nucleusBin, ["models", "fallback"], { cwd: workspaceRoot, encoding: "utf8", timeout: 15_000 });
+  if (r.error || r.status !== 0) {
+    console.error(`whatsapp: no fallback model: nucleus models fallback failed (${r.error?.message ?? `exit ${r.status}`})`);
+    return null;
+  }
+  try {
+    const v = JSON.parse(r.stdout.trim()) as { fallback?: unknown; refused?: unknown };
+    if (typeof v.refused === "string") {
+      console.error(`whatsapp: no fallback model: the table of models is refused: ${v.refused}`);
+      return null;
+    }
+    return typeof v.fallback === "string" && v.fallback.trim() !== "" ? v.fallback : null;
+  } catch {
+    console.error("whatsapp: no fallback model: nucleus models fallback printed no JSON");
+    return null;
+  }
 }
 
 /** True if the pane shows a fatal model-unavailable banner — booted but

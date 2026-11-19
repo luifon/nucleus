@@ -68,6 +68,15 @@ impl Source for WorkRuns {
                     out.push(Entry::new(p).since(it.updated_at.clone()));
                 }
             }
+            // ADR-049 C2 fix round: sessions with no model left, and models
+            // outside the allowed lists (both tables exist from work.db 28).
+            for w in store::choice_waits(&pool).await? {
+                let level = crate::models::LEVELS.into_iter().find(|l| *l == w.level).unwrap_or("hard");
+                out.push(Entry::new(Pending::WorkModelWait { item: w.run_id, level }).since(w.since));
+            }
+            for m in store::unlisted_models(&pool).await? {
+                out.push(Entry::new(Pending::UnlistedModel { id: m.id }).since(m.seen_at));
+            }
             anyhow::Ok(out)
         }
         .await;

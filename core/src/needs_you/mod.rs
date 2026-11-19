@@ -66,6 +66,9 @@ pub enum Kind {
     FailedFire,
     /// Job applications that need action.
     JobApplication,
+    /// ADR-049 C2: a model that answered for an entry without `model` and
+    /// is not in its provider's `allowed` list.
+    Model,
 }
 
 impl Kind {
@@ -84,6 +87,7 @@ impl Kind {
             Kind::Backup => "backup",
             Kind::FailedFire => "reminder",
             Kind::JobApplication => "job application",
+            Kind::Model => "model",
         }
     }
 }
@@ -181,6 +185,13 @@ pub enum Pending {
     FailedFire { reminder: i64, failures: i64, paused: bool, one_shot: bool },
     /// A job application that needs action.
     JobApplication { id: i64 },
+    /// ADR-049 C2 (review C2-01): a session of run `item` waits because no
+    /// entry of its level can start (`level`: a level name of the closed
+    /// list).
+    WorkModelWait { item: i64, level: &'static str },
+    /// ADR-049 C2 (review C2-05): unlisted model `id` (`unlisted_models`)
+    /// answered for an entry without `model`.
+    UnlistedModel { id: i64 },
 }
 
 /// A line's code-written parts.
@@ -218,6 +229,8 @@ impl Pending {
             Pending::OffsiteBackup { .. } => Kind::Backup,
             Pending::FailedFire { .. } => Kind::FailedFire,
             Pending::JobApplication { .. } => Kind::JobApplication,
+            Pending::WorkModelWait { .. } => Kind::WorkItem,
+            Pending::UnlistedModel { .. } => Kind::Model,
         }
     }
 
@@ -370,6 +383,18 @@ impl Pending {
                 "needs action".into(),
                 format!("act on application #{id}"),
                 format!("/needs-you?application={id}"),
+            ),
+            Pending::WorkModelWait { item, level } => w(
+                item,
+                format!("no model of level {level} can start for it"),
+                format!("change the [models] entries of level {level}, or cancel #{item}"),
+                format!("/work?item={item}"),
+            ),
+            Pending::UnlistedModel { id } => w(
+                id,
+                "a model outside its provider's allowed list answered".into(),
+                format!("add it to allowed or name the model in the level (nucleus models show lists #{id})"),
+                format!("/needs-you?model={id}"),
             ),
         }
     }

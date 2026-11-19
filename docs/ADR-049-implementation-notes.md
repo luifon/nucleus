@@ -4782,3 +4782,147 @@ refused at start (ADR-036), so the texts are in `[work.texts]`.
   C13 may move it.
 - An engineer's `task` kind has no session that fits (an engineer changes
   a repository only through a run); load refuses it.
+
+## Package C2, fix round
+
+The review of 7a722aa8 and 08f7df63 (2 high, 5 medium, 4 low). Every
+finding was confirmed against the code; none was wrong. One mutation build
+reverted every high and medium fix and the four guards of C2-08 at once:
+each test named below failed, and passes with the fix.
+
+### C2-01 (high): a recorded choice never changes its model by itself
+
+- `SpawnOptions::recorded_choice` (set by `SessionProfile::runner_and_model`,
+  so only by `tasks::with_recorded_choice`): a model-unavailable start or
+  turn ends the session with `task-model-unavailable:` instead of relaunching
+  on `claude_code_fallback`. The fallback applies only to sessions without a
+  level (bots, fires, interpreters, learners).
+- The worker records the model that answered (`tasks.answered_model`); for a
+  recorded model another answering model ends the task at its start with
+  `task-model-differs:` (`models::answered_matches`: a `[…]` context suffix
+  on the recorded id is ignored; `default` matches any model).
+- The pipeline reads the reason (`models::ChoiceRefusal::of`, by the
+  code-owned prefix at the start of a line of the task's error) in
+  `task_state` and `follow_builder`: the task is not an answer, not a failed
+  run and not an attempt of the item. The `level_choices` row gets
+  `outcome = unavailable`; the next dispatch (`choose_session`) skips every
+  (provider, model) of that session slot (a builder's item; a run's lead or
+  reviewer) marked unavailable and records the next entry as a new row with
+  its position, under every rule of the table. With no entry left
+  (`models::Chosen::UsedUp`) the session waits and `choice_waits` holds it;
+  the needs-you line `work #n · no model of level L can start for it` says
+  so until a choice is made (after the operator changes `[models]`).
+- The page shows the model that started (`store::started_model`: the model
+  that answered once known, with `(requested X)` when it differs).
+- Tests: `claude_session::tests::a_recorded_choice_is_not_relaunched_on_the_fallback_model`,
+  `work::pipeline::tests::run::a_model_that_cannot_start_is_replaced_by_the_next_entry_without_losing_an_attempt`,
+  `models::tests::a_model_that_could_not_start_is_skipped_until_the_list_is_used_up`.
+
+### C2-02 (high): one implementation of the table's rules
+
+`nucleus models fallback` prints `{"fallback": …, "refused": …}` for the
+`nucleus.toml` of the current folder: the model only when `models::table_at`
+passes every rule. The WhatsApp bot runs it in its workspace root
+(`fallbackModel` in `messaging/whatsapp/src/claude_session.ts`) and keeps
+the answer until `nucleus.toml` changes size or modification time; a refused
+table gives no fallback and logs the named refusal; no binary gives no
+fallback. Chosen over a value the installer writes because the command
+always reads the current file with the Rust rules, and nothing can go stale
+between an install and a settings change. The bot no longer parses
+`[models]`. Tests: `models::tests::the_fallback_report_gives_no_fallback_for_a_refused_table`,
+the bot's `a table the Rust rules refuse gives the bot no fallback`.
+
+### C2-03 (medium): the choice links are the dispatcher's
+
+`tasks::create` (the path of `nucleus tasks start` for every caller)
+refuses the links `level`, `runner`, `model`, `provider`
+(`task-link-reserved:`). The dispatcher writes them with
+`tasks::create_dispatched` (pipeline tasks only). The worker reads them only
+for a task with `origin = pipeline` and `requested_by = pipeline`, so the
+session counts of `choose_session` see only dispatcher-written choices.
+Intake's tasks (C11) no longer carry a level link; their level stays in
+intake.db. Test: `tasks::tests::only_the_dispatcher_records_a_choice`.
+
+### C2-04 (medium): placement takes the choice into account
+
+`remote::place_item` gets the choice; any choice other than Claude Code with
+the default model is placed on the control plane (`remote::node_starts`). A
+task refused with `task-choice-on-node:` is not an attempt and leaves no
+avoided node. Nodes start only the default until package C3 carries the
+choice to node sessions. Test:
+`work::pipeline::tests::remote::a_builder_with_a_pinned_model_is_built_on_the_control_plane`.
+
+### C2-05 (medium): the account's default model
+
+An entry without `model` is accepted only when its provider states
+`allow_default = true` (`models-default-not-allowed:`). The model that
+answers is recorded; one outside the provider's `allowed` list is written to
+`unlisted_models` once per model id and shown as the needs-you line
+`model #id`; `nucleus models show` lists them. The example file sets
+`allow_default = true` with its comment. Tests:
+`models::tests::an_entry_without_a_model_needs_allow_default`,
+`work::pipeline::tests::run::the_answered_default_model_is_recorded_shown_and_checked_against_allowed`.
+
+### C2-06 (medium): the scan reads all production code
+
+Rust files are parsed with `syn` (a dev-dependency of core); only items,
+impl items and statements' items marked `#[cfg(test)]` are left out, at any
+depth, and every string literal (doc comments and macro arguments included)
+and identifier of the rest is checked. TypeScript, `.sh`, `.mjs`, `.js`,
+`.cjs`, `*.example` (`nucleus.toml.example` outside its `[models]` tables)
+and `tools/jobs.toml` are read whole, except test files. The pattern adds
+`claude-3-5-sonnet`-style ids and the aliases after `--model`. Exempt: test
+files, test items, `core/src/usage/pricing.rs`. The `.env.example` note that
+named the removed variable is reworded. Tests:
+`models::tests::no_source_outside_the_table_names_a_model` (failed with M1),
+`models::tests::the_scan_reads_production_code_after_a_test_helper`.
+
+### C2-07 (medium): code approval and the level
+
+`planning::approved_by_code` also requires that every entry of each item's
+level is of a main-vendor provider (`models::level_on_main_vendors`; no
+level table counts as one); otherwise the plan waits for the operator. A
+level is the lead's proposal from the text it read, issue text included; the
+plan the operator approves shows it. Test:
+`work::pipeline::tests::run::code_does_not_approve_a_plan_whose_level_may_run_on_a_provider_that_is_not_a_main_vendor`.
+
+### Low findings
+
+- C2-08: the guards are in testable functions: `tasks::start_record` (M3),
+  `tasks::note_answered` (M4), the exact reason per stop event in
+  `every_stop_notice_is_a_fixed_text_without_output_or_error_text` (M5), and
+  `tasks::tests::a_node_is_never_asked_to_start_a_recorded_model` (M6, a
+  fake node that counts spawns). M3 and M4 share
+  `the_start_records_the_model_and_the_answer_is_checked_against_it`.
+- C2-09: the page and `work show` show the started model as above
+  (`level_choices.answered_model`, copied while the task runs).
+- C2-10: the live list below.
+- C2-11: `conflict_view` in the dashboard handler, with
+  `the_conflict_list_is_capped_in_count_and_length`.
+
+### Schema
+
+work.db migration 28 (`SCHEMA_VERSION` 28): `level_choices.outcome`,
+`level_choices.answered_model`, an index on `level_choices.task_id`,
+`choice_waits`, `unlisted_models`.
+
+### Changes for a live instance
+
+- A `[models]` table that breaks a rule makes `Settings::load` fail: the
+  work tick, every task worker, reminder fires and the bots that load Rust
+  settings stop until it is fixed (`nucleus instance check` names the rule).
+  The WhatsApp bot then has no fallback model.
+- Without `claude_code_fallback`, a session without a level whose model is
+  unavailable is not restarted on another model: Rust sessions (the Discord
+  bot, reminder fires, interpreters, learners) fail at the start with "no
+  fallback model is set", and the WhatsApp chat engine drops its session
+  instead of relaunching it.
+- Run sessions never use the fallback: a run task whose model cannot start
+  ends, and the next entry of its level is used; list the entries a level
+  may use in order.
+- Every entry without `model` needs `allow_default = true` on its provider;
+  a table without it is refused at load (the committed example sets it).
+- `nucleus tasks start --link level|runner|model|provider` is refused.
+- work.db migration 28 runs at the first start.
+- The WhatsApp bot needs the built `nucleus` binary in its workspace for
+  the fallback (`target/release/nucleus`, as for `instance check`).

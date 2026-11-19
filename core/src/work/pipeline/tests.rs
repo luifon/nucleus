@@ -4492,6 +4492,12 @@ async fn every_stop_notice_is_a_fixed_text_without_output_or_error_text() {
     assert!(rows.iter().all(|(_, b)| !b.contains("Reply approve") && !b.contains("sandbox-exec")), "{rows:?}");
     assert_eq!(run1(&f).await.error.as_deref(), Some(why), "the detail stays in the stored reason");
     assert_fixed(&f, 1).await;
+    // The reason is the kind of the stop event, not any fixed text (review
+    // C2-08, mutation M5).
+    let reasons = &f.ctx.cfg.texts.notice_reasons;
+    let plan_refused = crate::work::notice::StopReason::PlanRefused.text(reasons);
+    assert_ne!(plan_refused, crate::work::notice::StopReason::StepFailed.text(reasons));
+    assert!(rows.iter().any(|(_, b)| b.contains(plan_refused)), "{rows:?}");
 
     // A step failure with git's error text and a builder's file name.
     let f = fixture().await;
@@ -4501,6 +4507,8 @@ async fn every_stop_notice_is_a_fixed_text_without_output_or_error_text() {
     super::run_states::fail(&f.ctx, &it, RunState::Planning, "git: fatal: bad object in evil-name.txt").await.unwrap();
     tick(&f).await;
     assert!(outbound(&f).await.iter().all(|(_, b)| !b.contains("git") && !b.contains("evil-name")));
+    let step_failed = crate::work::notice::StopReason::StepFailed.text(&f.ctx.cfg.texts.notice_reasons);
+    assert!(outbound(&f).await.iter().any(|(_, b)| b.contains(step_failed)));
     assert_fixed(&f, 1).await;
 
     // A hold.

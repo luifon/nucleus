@@ -616,3 +616,30 @@ fn a_node_statement_counts_only_under_the_current_proof_version() {
     let old: crate::node::CloneRan = serde_json::from_str(r#"{"status":"passed","output":"","sandboxed":true}"#).unwrap();
     assert!(!super::super::remote::statement_counts(&old));
 }
+
+/// Review C2-04: a node starts only the default choice, so a builder whose
+/// choice names a model is never placed on a node; no attempt is lost.
+#[tokio::test]
+async fn a_builder_with_a_pinned_model_is_built_on_the_control_plane() {
+    tokio::time::timeout(Duration::from_secs(600), async {
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (na, nb) = (node("nodea", &signer).await, node("nodeb", &signer).await);
+        let f = with_nodes(&[&na, &nb], &signer).await;
+        std::fs::write(
+            f.ctx.ws.join("nucleus.toml"),
+            "[models]\n[[models.provider]]\nname = \"main\"\nrunner = \"claude-code\"\nmain_vendor = true\nallow_default = true\n\
+             no_training = { checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }\nallowed = [\"m-hard\"]\n\
+             [[models.level]]\nlevel = \"lead\"\nuse = [{ provider = \"main\" }]\n\
+             [[models.level]]\nlevel = \"hard\"\nuse = [{ provider = \"main\", model = \"m-hard\", reason = \"t\", review_on = \"2027-01-01\" }]\n\
+             [[models.level]]\nlevel = \"simple\"\nuse = [{ provider = \"main\" }]\n",
+        )
+        .unwrap();
+        approved_run(&f).await;
+        tick_until(&f, "both items building", |its| in_state(its, ItemState::Building)).await;
+        for it in run_items(&f).await {
+            assert_eq!((it.host.as_deref(), it.attempts), (None, 0), "item {} on the control plane", it.key);
+        }
+    })
+    .await
+    .unwrap();
+}

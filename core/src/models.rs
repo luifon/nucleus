@@ -32,6 +32,77 @@ pub const PROVIDER_LINK: &str = "provider";
 /// The model link's value for the program's default model.
 pub const DEFAULT_MODEL: &str = "default";
 
+/// A run task's recorded model could not start (review C2-01): the task
+/// ends with this reason, the item does not lose an attempt, and the
+/// dispatcher chooses the level's next entry.
+pub const MODEL_UNAVAILABLE: &str = "task-model-unavailable";
+/// The model that answered is not the recorded one (review C2-01),
+/// detected at the start: handled as [`MODEL_UNAVAILABLE`].
+pub const MODEL_DIFFERS: &str = "task-model-differs";
+/// A node cannot start the recorded choice (review C2-04): not an attempt.
+pub const CHOICE_ON_NODE: &str = "task-choice-on-node";
+
+/// The error text of [`MODEL_UNAVAILABLE`].
+pub fn unavailable_text(model: Option<&str>) -> String {
+    format!(
+        "{MODEL_UNAVAILABLE}: the recorded model {} is unavailable; the task is not started on another model (the dispatcher \
+         chooses the level's next entry)",
+        model.unwrap_or(DEFAULT_MODEL)
+    )
+}
+
+/// The error text of [`MODEL_DIFFERS`].
+pub fn differs_text(requested: &str, answered: &str) -> String {
+    format!("{MODEL_DIFFERS}: the task records the model {requested}, and the model {answered} answered; the task is ended")
+}
+
+/// Why a run task ended without being an attempt of its item: its recorded
+/// choice could not start as recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceRefusal {
+    /// The model could not start, or another model answered: the choice
+    /// is skipped for this session's next dispatch.
+    Unavailable,
+    /// A node cannot start it: the next dispatch runs on the control plane.
+    OnNode,
+}
+
+impl ChoiceRefusal {
+    /// The refusal a task's error text names (a line that starts with one
+    /// of the code-owned prefixes).
+    pub fn of(error: &str) -> Option<ChoiceRefusal> {
+        error.lines().find_map(|l| {
+            let l = l.trim_start();
+            if l.starts_with(MODEL_UNAVAILABLE) || l.starts_with(MODEL_DIFFERS) {
+                Some(ChoiceRefusal::Unavailable)
+            } else if l.starts_with(CHOICE_ON_NODE) {
+                Some(ChoiceRefusal::OnNode)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChoiceRefusal::Unavailable => "unavailable",
+            ChoiceRefusal::OnNode => "on_node",
+        }
+    }
+}
+
+/// Whether the model that answered is the recorded one. A recorded
+/// `default` matches any model (the account's default is not known in
+/// advance); a context suffix such as `[1m]` on the recorded id is not
+/// part of the id the transcript names.
+pub fn answered_matches(recorded: &str, answered: &str) -> bool {
+    if recorded == DEFAULT_MODEL {
+        return true;
+    }
+    let base = recorded.split('[').next().unwrap_or(recorded).trim();
+    base == answered.trim()
+}
+
 /// `[models]` in `nucleus.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +135,13 @@ pub struct Provider {
     /// The models of this provider the table may name.
     #[serde(default)]
     pub allowed: Vec<String>,
+    /// An entry of this provider may leave out `model` and start the
+    /// account's default model (review C2-05): the operator's statement
+    /// that whatever model that account defaults to is allowed. The model
+    /// that answered is recorded; one outside `allowed` gives a needs-you
+    /// line once per model id.
+    #[serde(default)]
+    pub allow_default: bool,
     /// Sessions of this provider at a time; 0 = no limit beyond `[tasks]`.
     #[serde(default)]
     pub max_sessions: u32,
@@ -121,6 +199,7 @@ pub enum TableError {
     PinWithoutReason { level: String, model: String },
     NotMainVendor { level: String, provider: String },
     FallbackNotAllowed(String),
+    DefaultNotAllowed { level: String, provider: String },
 }
 
 impl std::fmt::Display for TableError {
@@ -142,6 +221,7 @@ impl std::fmt::Display for TableError {
             PinWithoutReason { level, model } => write!(f, "models-pin-without-reason: level {level} names the model {model} without both `reason` and `review_on`"),
             NotMainVendor { level, provider } => write!(f, "models-not-main-vendor: level {level} names the provider {provider}, which has main_vendor = false; lead and hard run only on a main vendor"),
             FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
+            DefaultNotAllowed { level, provider } => write!(f, "models-default-not-allowed: level {level} has an entry of provider {provider} without `model` (the account's default model), and the provider does not state allow_default = true"),
         }
     }
 }
@@ -207,6 +287,9 @@ impl ModelsConfig {
                         .ok_or_else(|| TableError::ProviderUnknown { level: level.into(), provider: u.provider.clone() })?;
                     if matches!(level, "lead" | "hard") && !p.main_vendor {
                         return Err(TableError::NotMainVendor { level: level.into(), provider: p.name.clone() });
+                    }
+                    if u.model.is_none() && !p.allow_default {
+                        return Err(TableError::DefaultNotAllowed { level: level.into(), provider: p.name.clone() });
                     }
                     if let Some(m) = &u.model {
                         if !p.allowed.contains(m) {
@@ -274,14 +357,36 @@ impl Choice {
     }
 }
 
-/// The choice for a session of `level`: the level's first entry whose
-/// provider has a free session (`max_sessions`), else the next; `None`
-/// when every entry's provider is at its limit (the caller waits). A table
-/// without levels gives today's behaviour: Claude Code, the program's
-/// default model. `table` must have passed [`ModelsConfig::validate`].
-pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts) -> Option<Choice> {
+/// The result of [`choose`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chosen {
+    Use(Choice),
+    /// Every entry not skipped has its provider at `max_sessions`: the
+    /// session waits for a later tick.
+    Wait,
+    /// Every entry of the level was skipped (its model could not start for
+    /// this session): the session waits and a needs-you line says so.
+    UsedUp,
+}
+
+/// The key of an entry in a skip list: the provider (empty for the
+/// built-in default) and the model label.
+pub fn skip_key(provider: Option<&str>, model: Option<&str>) -> (String, String) {
+    (provider.unwrap_or_default().to_string(), model.unwrap_or(DEFAULT_MODEL).to_string())
+}
+
+/// The choice for a session of `level`: the level's first entry that is not
+/// in `skip` (entries whose model could not start for this session, review
+/// C2-01) and whose provider has a free session (`max_sessions`), else the
+/// next. A table without levels gives the built-in default: Claude Code,
+/// the program's default model. `table` must have passed
+/// [`ModelsConfig::validate`].
+pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts, skip: &[(String, String)]) -> Chosen {
     let Some(entry) = table.levels.iter().find(|l| l.level == level) else {
-        return Some(Choice {
+        if skip.contains(&skip_key(None, None)) {
+            return Chosen::UsedUp;
+        }
+        return Chosen::Use(Choice {
             provider: None,
             runner: RunnerId::ClaudeCode,
             model: None,
@@ -289,23 +394,44 @@ pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts) -> Option<Choice
             why: "no [[models.level]] table: Claude Code with the program's default model".into(),
         });
     };
-    let mut full: Vec<&str> = Vec::new();
+    let mut passed: Vec<String> = Vec::new();
+    let mut any_left = false;
     for (i, u) in entry.entries.iter().enumerate() {
-        let p = table.providers.iter().find(|p| p.name == u.provider)?;
-        let running = facts.sessions.get(&p.name).copied().unwrap_or(0);
-        if p.max_sessions > 0 && running >= p.max_sessions {
-            full.push(p.name.as_str());
+        let Some(p) = table.providers.iter().find(|p| p.name == u.provider) else { continue };
+        if skip.contains(&skip_key(Some(&p.name), u.model.as_deref())) {
+            passed.push(format!("{} could not start", u.model.as_deref().unwrap_or(DEFAULT_MODEL)));
             continue;
         }
-        let runner = RunnerId::parse(&p.runner)?;
-        let why = if i == 0 {
-            format!("the first entry of level {level}")
-        } else {
-            format!("fallback {i} of level {level}: {} at its session limit", full.join(", "))
-        };
-        return Some(Choice { provider: Some(p.name.clone()), runner, model: u.model.clone(), position: i, why });
+        any_left = true;
+        let running = facts.sessions.get(&p.name).copied().unwrap_or(0);
+        if p.max_sessions > 0 && running >= p.max_sessions {
+            passed.push(format!("{} at its session limit", p.name));
+            continue;
+        }
+        let Some(runner) = RunnerId::parse(&p.runner) else { continue };
+        let why = if i == 0 { format!("the first entry of level {level}") } else { format!("entry {i} of level {level}: {}", passed.join(", ")) };
+        return Chosen::Use(Choice { provider: Some(p.name.clone()), runner, model: u.model.clone(), position: i, why });
     }
-    None
+    if any_left {
+        Chosen::Wait
+    } else {
+        Chosen::UsedUp
+    }
+}
+
+/// Whether every entry `level` can choose is of a main-vendor provider
+/// (review C2-07: a plan approved by code). The built-in default (no
+/// level table) is the operator's own Claude Code account and counts as
+/// one.
+pub fn level_on_main_vendors(table: &ModelsConfig, level: &str) -> bool {
+    let Some(entry) = table.levels.iter().find(|l| l.level == level) else { return true };
+    entry.entries.iter().all(|u| table.providers.iter().any(|p| p.name == u.provider && p.main_vendor))
+}
+
+/// The provider's allowed list, for the answered-model check (review
+/// C2-05): `None` when the provider is not in the table.
+pub fn allowed_of<'a>(table: &'a ModelsConfig, provider: &str) -> Option<&'a [String]> {
+    table.providers.iter().find(|p| p.name == provider).map(|p| p.allowed.as_slice())
 }
 
 /// Why a recorded choice is not started (code-owned texts).
@@ -362,6 +488,23 @@ pub fn table_at(root: &Path) -> anyhow::Result<ModelsConfig> {
     let t: ModelsConfig = m.clone().try_into().map_err(|e| anyhow::anyhow!("reading [models] of {}: {e}", path.display()))?;
     t.validate()?;
     Ok(t)
+}
+
+/// What `nucleus models fallback` prints (review C2-02): the fallback
+/// model of the workspace at `root` when its table passes every rule, else
+/// the named refusal. The WhatsApp bot reads only this; it does not parse
+/// `[models]` itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FallbackReport {
+    pub fallback: Option<String>,
+    pub refused: Option<String>,
+}
+
+pub fn fallback_report(root: &Path) -> FallbackReport {
+    match table_at(root) {
+        Ok(t) => FallbackReport { fallback: t.claude_code_fallback, refused: None },
+        Err(e) => FallbackReport { fallback: None, refused: Some(format!("{e:#}")) },
+    }
 }
 
 /// The Claude Code runner's fallback model for sessions of the workspace at

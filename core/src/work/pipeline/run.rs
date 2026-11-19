@@ -162,10 +162,11 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
     let Some((goal, first)) = agent_source(ctx, run, &what).await? else { return Ok(false) };
     // The runner and model of the item's level (ADR-049 C2), chosen here
     // and recorded in the task's links; none free: the item waits.
-    let Some(choice) = choose_session(ctx, &item.level).await? else { return Ok(false) };
+    let Some(choice) = choose_session(ctx, run.id, Some(item.id), store::ChoiceRole::Builder, &item.level).await? else { return Ok(false) };
     let Some(claim) = store::claim_item_slot(&ctx.db, item.id).await? else { return Ok(false) };
-    // Where the item builds (P8): here, on a node, or later.
-    let node = match super::remote::place_item(ctx, run, item).await {
+    // Where the item builds (P8): here, on a node, or later. A node starts
+    // only the default choice (review C2-04).
+    let node = match super::remote::place_item(ctx, run, item, &choice).await {
         Ok(super::remote::Place::Local) => {
             super::remote::clear_wait(ctx, item.id).await?;
             None
@@ -233,7 +234,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
             return anyhow::Ok(false);
         }
         let agent = engineer_agent(ctx, run).await?;
-        let task = tasks::create(
+        let task = tasks::create_dispatched(
             &ctx.tasks_db,
             NewTask {
                 kind: "work-build".into(),
@@ -244,16 +245,12 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 origin_ref: Some(format!("work:{}", run.id)),
                 parent_id: run.last_task_id.clone(),
                 requested_by: "pipeline".into(),
-                links: [
-                    vec![
-                        ("work".to_string(), run.tag()),
-                        ("event".to_string(), event_ref(&ev)),
-                        ("item".to_string(), item.seq.to_string()),
-                        ("claim".to_string(), claim.clone()),
-                    ],
-                    choice.links(&item.level),
-                ]
-                .concat(),
+                links: vec![
+                    ("work".to_string(), run.tag()),
+                    ("event".to_string(), event_ref(&ev)),
+                    ("item".to_string(), item.seq.to_string()),
+                    ("claim".to_string(), claim.clone()),
+                ],
                 // On a node: no folder yet; the node reserves it and the
                 // task gets it before it starts (P8).
                 workdir: if node.is_some() { None } else { Some(wt.clone()) },
@@ -262,7 +259,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 host_pin: node.clone(),
                 requirements: Default::default(),
             },
-            &Scope::Operator,
+            &choice.links(&item.level),
         )
         .await?;
         let folder = match &node {
@@ -459,6 +456,10 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
         Ok(t) => Ok(t),
         Err(_) => Err(format!("the task {id} is missing from the ledger")),
     };
+    let refusal = match &status {
+        Ok(t) => super::settle_task_choice(ctx, t).await?,
+        Err(_) => None,
+    };
     let (done, why) = match &status {
         Ok(t) => match t.status() {
             TaskStatus::Queued | TaskStatus::Running => return Ok(()),
@@ -467,6 +468,19 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
         },
         Err(e) => (false, e.clone()),
     };
+    // The recorded choice could not start as recorded (review C2-01,
+    // C2-04): not an attempt. The item is ready again; its next dispatch
+    // skips that model, or runs on the control plane.
+    if let (false, Some(r)) = (done, refusal) {
+        let set = vec![
+            ("error", Val::from(clip(&why, 2_000))),
+            ("current_task_id", Val::Text(None)),
+            ("last_task_id", Val::from(id.clone())),
+        ];
+        let reason = format!("{why}; not an attempt ({}): a new choice follows", r.as_str());
+        store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::TaskEndedAttemptsLeft, Who::Code, &clip(&reason, 2_000), set).await?;
+        return Ok(());
+    }
     if !done {
         // A builder on a node that ended without a result: its next turn
         // goes to another place (P8, the P5 retry rule).
@@ -1257,6 +1271,13 @@ pub(super) async fn step_reviewing(ctx: &Ctx, run: &Run) -> Result<()> {
         match task_state(ctx, run).await? {
             TaskState::Running => return Ok(()),
             TaskState::None => return start_reviewer(ctx, run, &facts, None).await,
+            // The recorded model could not start (review C2-01): a new
+            // reviewer with the level's next entry, not a refused review.
+            TaskState::Refused { id, why } => {
+                store::update_run_in(&ctx.db, run.id, RS::Reviewing, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
+                tracing::warn!(run = run.id, why = %clip(&why, 300), "work: the reviewer's model could not start; a new choice follows");
+                return Ok(());
+            }
             TaskState::Ended { id, why } => {
                 let r = review::ReviewRefusal { rule: "the review task did not end normally".into(), detail: Some(why) };
                 return review_refused(ctx, run, &facts, &id, r).await;
@@ -1364,7 +1385,7 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
     // before its task starts (Rule 14).
     let Some((goal, first)) = review_source(ctx, run, "the review").await? else { return Ok(()) };
     // The reviewer's session is of level hard (ADR-049 C2).
-    let Some(choice) = choose_session(ctx, "hard").await? else { return Ok(()) };
+    let Some(choice) = choose_session(ctx, run.id, None, store::ChoiceRole::Reviewer, "hard").await? else { return Ok(()) };
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Reviewing.as_str()).await? else { return Ok(()) };
     let started = async {
         let wd = clones_dir(ctx)?;
@@ -1390,7 +1411,7 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
             return anyhow::Ok(Some(None));
         }
         let agent = engineer_agent(ctx, run).await?;
-        let task = tasks::create(
+        let task = tasks::create_dispatched(
             &ctx.tasks_db,
             NewTask {
                 kind: "work-review".into(),
@@ -1400,23 +1421,19 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
                 origin_ref: Some(format!("work:{}", run.id)),
                 parent_id: run.last_task_id.clone(),
                 requested_by: "pipeline".into(),
-                links: [
-                    vec![
-                        ("work".to_string(), run.tag()),
-                        ("event".to_string(), event_ref(&ev)),
-                        ("sha".to_string(), integ.clone()),
-                        ("claim".to_string(), claim.clone()),
-                    ],
-                    choice.links("hard"),
-                ]
-                .concat(),
+                links: vec![
+                    ("work".to_string(), run.tag()),
+                    ("event".to_string(), event_ref(&ev)),
+                    ("sha".to_string(), integ.clone()),
+                    ("claim".to_string(), claim.clone()),
+                ],
                 workdir: Some(dir.clone()),
                 profile: WorkerProfile::ReadOnly,
                 agent,
                 host_pin: None,
                 requirements: Default::default(),
             },
-            &Scope::Operator,
+            &choice.links("hard"),
         )
         .await?;
         if !store::bind_claimed_task(&ctx.db, run.id, &claim, &task.id).await? {

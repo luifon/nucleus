@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
     // Dev REPL — full literals on purpose (Default is gone per ADR-020;
     // real call sites go through session_profile).
     let mut session = Session::spawn(SpawnOptions {
+        recorded_choice: false,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,

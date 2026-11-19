@@ -97,12 +97,12 @@ fn a_refusal_rule_never_quotes_the_lead() {
 #[test]
 fn the_auto_start_rule_is_the_issue_pipelines_rule() {
     let p = |mode: &str, items: &str| parse_plan(&plan_json(mode, items), &PlanRules { allow_merge: true, ..RULES }).unwrap();
-    assert!(approved_by_code(&p("draft_pr", &item("a", "simple", "")), 0.7));
+    assert!(approved_by_code(&p("draft_pr", &item("a", "simple", "")), 0.7, &crate::models::ModelsConfig::default()));
     // Not: hard, two items, branch, merge, or any risk criterion.
-    assert!(!approved_by_code(&p("draft_pr", &item("a", "hard", "")), 0.7));
-    assert!(!approved_by_code(&p("draft_pr", &[item("a", "simple", ""), item("b", "simple", "")].join(",")), 0.7));
-    assert!(!approved_by_code(&p("branch", &item("a", "simple", "")), 0.7));
-    assert!(!approved_by_code(&p("merge", &item("a", "simple", "")), 0.7), "a merge plan never starts by itself");
+    assert!(!approved_by_code(&p("draft_pr", &item("a", "hard", "")), 0.7, &crate::models::ModelsConfig::default()));
+    assert!(!approved_by_code(&p("draft_pr", &[item("a", "simple", ""), item("b", "simple", "")].join(",")), 0.7, &crate::models::ModelsConfig::default()));
+    assert!(!approved_by_code(&p("branch", &item("a", "simple", "")), 0.7, &crate::models::ModelsConfig::default()));
+    assert!(!approved_by_code(&p("merge", &item("a", "simple", "")), 0.7, &crate::models::ModelsConfig::default()), "a merge plan never starts by itself");
     for (from, to) in [
         ("\"schema_impact\":false", "\"schema_impact\":true"),
         ("\"security_impact\":false", "\"security_impact\":true"),
@@ -111,7 +111,7 @@ fn the_auto_start_rule_is_the_issue_pipelines_rule() {
         ("0.9", "0.5"),
     ] {
         let plan = parse_plan(&plan_json("draft_pr", &item("a", "simple", "")).replace(from, to), &RULES).unwrap();
-        assert!(!approved_by_code(&plan, 0.7), "{to}");
+        assert!(!approved_by_code(&plan, 0.7, &crate::models::ModelsConfig::default()), "{to}");
     }
 }
 

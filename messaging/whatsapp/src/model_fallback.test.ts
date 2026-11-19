@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -103,20 +103,36 @@ test("classifyInfraReply leaves real answers alone", () => {
   assert.equal(classifyInfraReply(recovered), null);
 });
 
-test("the fallback model comes from the table of models in nucleus.toml (ADR-049 C2)", () => {
+/** A stand-in for the nucleus binary: prints `out` for `models fallback`
+ *  and records that it ran. */
+function fakeNucleus(dir: string, out: string): string {
+  const bin = join(dir, "fake-nucleus");
+  writeFileSync(bin, `#!/bin/sh\ntouch "${join(dir, "ran")}"\n[ "$1 $2" = "models fallback" ] || exit 2\ncat <<'EOF'\n${out}\nEOF\n`);
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test("the fallback model is the one nucleus models fallback reports (review C2-02)", () => {
   const dir = mkdtempSync(join(tmpdir(), "fallback-"));
-  assert.equal(fallbackModel(dir), null, "no nucleus.toml: no fallback retry");
-  const provider =
-    '[[models.provider]]\nname = "anthropic"\nrunner = "claude-code"\nmain_vendor = true\n' +
-    'no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }\nallowed = ["fb-model"]\n';
-  writeFileSync(join(dir, "nucleus.toml"), `[models]\nclaude_code_fallback = "fb-model"\n${provider}`);
-  assert.equal(fallbackModel(dir), "fb-model");
-  // A model the claude-code provider does not allow is not used.
-  writeFileSync(join(dir, "nucleus.toml"), `[models]\nclaude_code_fallback = "other"\n${provider}`);
-  assert.equal(fallbackModel(dir), null);
+  assert.equal(fallbackModel(dir, null), null, "no binary: no fallback retry");
+  writeFileSync(join(dir, "nucleus.toml"), "[models]\n");
+  assert.equal(fallbackModel(dir, fakeNucleus(dir, '{"fallback":"fb-model","refused":null}')), "fb-model");
+});
+
+test("a table the Rust rules refuse gives the bot no fallback (review C2-02)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fallback-"));
+  // A provider without a no-training record: the bot does not read the
+  // table itself, so a TOML that only lists the model is not enough.
+  writeFileSync(
+    join(dir, "nucleus.toml"),
+    '[models]\nclaude_code_fallback = "m"\n[[models.provider]]\nname = "p"\nrunner = "claude-code"\nallowed = ["m"]\n',
+  );
+  const bin = fakeNucleus(dir, '{"fallback":null,"refused":"models-no-training: provider p has no no_training"}');
+  assert.equal(fallbackModel(dir, bin), null);
+  assert.ok(existsSync(join(dir, "ran")), "the answer comes from the binary");
   // The removed variable is not read.
   process.env.NUCLEUS_CLAUDE_FALLBACK_MODEL = "from-env";
   writeFileSync(join(dir, "nucleus.toml"), "[other]\nx = 1\n");
-  assert.equal(fallbackModel(dir), null);
+  assert.equal(fallbackModel(dir, fakeNucleus(dir, '{"fallback":null,"refused":null}')), null);
   delete process.env.NUCLEUS_CLAUDE_FALLBACK_MODEL;
 });

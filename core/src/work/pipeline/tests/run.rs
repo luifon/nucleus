@@ -2152,3 +2152,136 @@ async fn the_page_and_the_pipeline_agree_on_why_a_run_is_not_merged() {
         assert_eq!(after, integ.forced_reason.into_iter().collect::<Vec<_>>(), "{name}");
     }
 }
+
+// ── the C2 fix round ──────────────────────────────────────────────────────
+
+/// A table whose hard level has a pinned model and then the account's
+/// default, and whose simple level names a provider that is not a main
+/// vendor.
+fn write_fallback_table(f: &Fixture) {
+    std::fs::write(
+        f.ctx.ws.join("nucleus.toml"),
+        r#"[models]
+[[models.provider]]
+name = "main"
+runner = "claude-code"
+main_vendor = true
+allow_default = true
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }
+allowed = ["m-lead", "m-hard"]
+
+[[models.provider]]
+name = "cheap"
+runner = "claude-code"
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }
+allowed = ["m-simple"]
+
+[[models.level]]
+level = "lead"
+use = [{ provider = "main", model = "m-lead", reason = "test", review_on = "2027-01-01" }]
+
+[[models.level]]
+level = "hard"
+use = [{ provider = "main", model = "m-hard", reason = "test", review_on = "2027-01-01" }, { provider = "main" }]
+
+[[models.level]]
+level = "simple"
+use = [{ provider = "cheap", model = "m-simple", reason = "test", review_on = "2027-01-01" }]
+"#,
+    )
+    .unwrap();
+}
+
+async fn waits(f: &Fixture) -> Vec<crate::needs_you::Pending> {
+    crate::needs_you::Source::pending(&crate::needs_you::sources::WorkRuns { workspace_root: f.ctx.ws.clone() }).await.unwrap().into_iter().map(|e| e.pending).collect()
+}
+
+/// Review C2-01: a builder whose recorded model cannot start ends with the
+/// named reason; that is not an attempt; the next dispatch records the
+/// level's next entry with its position; with the list used up the item
+/// waits and a needs-you line says so. A lead turn whose model differs
+/// from the recorded one does not fail the run.
+#[tokio::test]
+async fn a_model_that_cannot_start_is_replaced_by_the_next_entry_without_losing_an_attempt() {
+    let f = fixture().await;
+    write_fallback_table(&f);
+    start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+    tick(&f).await;
+    // The lead's session: another model answered (detected at the start).
+    finish_current(&f, TaskStatus::Failed, None, Some(&crate::models::differs_text("m-lead", "m-other"))).await;
+    tick(&f).await;
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Planning), "not a failed run");
+    assert!(run1(&f).await.current_task_id.is_none(), "lead has one entry: it waits");
+    assert!(waits(&f).await.contains(&crate::needs_you::Pending::WorkModelWait { item: 1, level: "lead" }));
+    // The operator changes the table: the lead's next turn starts.
+    std::fs::write(f.ctx.ws.join("nucleus.toml"), std::fs::read_to_string(f.ctx.ws.join("nucleus.toml")).unwrap().replace(
+        r#"use = [{ provider = "main", model = "m-lead", reason = "test", review_on = "2027-01-01" }]"#,
+        r#"use = [{ provider = "main", model = "m-lead", reason = "test", review_on = "2027-01-01" }, { provider = "main" }]"#,
+    )).unwrap();
+    tick(&f).await;
+    assert!(run1(&f).await.current_task_id.is_some());
+    assert!(!waits(&f).await.iter().any(|p| matches!(p, crate::needs_you::Pending::WorkModelWait { .. })));
+    finish_current(&f, TaskStatus::Done, Some(&plan(&[("a", "hard", &[])])), None).await;
+    tick(&f).await;
+    approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    tick(&f).await;
+    let it = items(&f).await.remove(0);
+    let first = it.current_task_id.clone().unwrap();
+    assert_eq!(choice_links(&f, &first).await.iter().find(|l| l.0 == "model").unwrap().1, "m-hard");
+    tasks::finish_for_tests(&f.ctx.tasks_db, &first, TaskStatus::Failed, None, Some(&crate::models::unavailable_text(Some("m-hard")))).await.unwrap();
+    tick(&f).await;
+    tick(&f).await;
+    let it = items(&f).await.remove(0);
+    assert_eq!(it.attempts, 0, "not an attempt");
+    let second = it.current_task_id.clone().expect("a new builder");
+    assert_eq!(choice_links(&f, &second).await.iter().find(|l| l.0 == "model").unwrap().1, "default");
+    let rows: Vec<(String, i64, Option<String>)> =
+        sqlx::query_as("SELECT model, position, outcome FROM level_choices WHERE role = 'builder' ORDER BY id").fetch_all(&f.ctx.db).await.unwrap();
+    assert_eq!(rows, vec![("m-hard".to_string(), 0, Some("unavailable".to_string())), ("default".to_string(), 1, None)]);
+    // The default cannot start either: the list is used up.
+    tasks::finish_for_tests(&f.ctx.tasks_db, &second, TaskStatus::Failed, None, Some(&crate::models::unavailable_text(None))).await.unwrap();
+    tick(&f).await;
+    tick(&f).await;
+    let it = items(&f).await.remove(0);
+    assert_eq!((it.attempts, it.current_task_id.is_none(), it.state.as_str()), (0, true, "ready"));
+    assert!(waits(&f).await.contains(&crate::needs_you::Pending::WorkModelWait { item: 1, level: "hard" }));
+}
+
+/// Review C2-05 and C2-09: an entry without `model` runs the account's
+/// default; the model that answered is recorded, shown on the page with
+/// the requested one, and one outside the provider's `allowed` list gives
+/// one needs-you line per model id.
+#[tokio::test]
+async fn the_answered_default_model_is_recorded_shown_and_checked_against_allowed() {
+    let f = fixture().await;
+    write_fallback_table(&f);
+    std::fs::write(f.ctx.ws.join("nucleus.toml"), std::fs::read_to_string(f.ctx.ws.join("nucleus.toml")).unwrap().replace(
+        r#"use = [{ provider = "main", model = "m-hard", reason = "test", review_on = "2027-01-01" }, { provider = "main" }]"#,
+        r#"use = [{ provider = "main" }]"#,
+    )).unwrap();
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "hard", &[])])).await;
+    tick(&f).await;
+    for it in items(&f).await {
+        sqlx::query("UPDATE tasks SET answered_model = 'm-unlisted' WHERE id = ?1").bind(it.current_task_id.unwrap()).execute(&f.ctx.tasks_db).await.unwrap();
+    }
+    tick(&f).await;
+    let unlisted = store::unlisted_models(&f.ctx.db).await.unwrap();
+    assert_eq!(unlisted.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(), ["m-unlisted"], "once per model id");
+    assert!(waits(&f).await.contains(&crate::needs_you::Pending::UnlistedModel { id: unlisted[0].id }));
+    let sessions = store::item_sessions(&f.ctx.db, 1).await.unwrap();
+    assert!(sessions.values().all(|s| s.1.as_deref() == Some("m-unlisted (requested default)")), "{sessions:?}");
+}
+
+/// Review C2-07: a one-item simple plan is approved by code only when every
+/// provider its level may choose is a main vendor.
+#[tokio::test]
+async fn code_does_not_approve_a_plan_whose_level_may_run_on_a_provider_that_is_not_a_main_vendor() {
+    let f = fixture().await;
+    write_fallback_table(&f);
+    start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+    tick(&f).await;
+    finish_current(&f, TaskStatus::Done, Some(&lead_plan("simple")), None).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!((r.run_state(), r.approved_version), (Some(RS::Planning), None), "the plan waits for the operator");
+}

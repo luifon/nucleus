@@ -2564,6 +2564,43 @@ enum TaskState {
     Running,
     Done { id: String, result: String },
     Ended { id: String, why: String },
+    /// The task's recorded choice could not start as recorded (review
+    /// C2-01, C2-04): not an answer and not a failure of the run; the next
+    /// dispatch makes a new choice.
+    Refused { id: String, why: String },
+}
+
+/// Record how a dispatched task ended in its `level_choices` row (review
+/// C2-01, C2-05, C2-09): the outcome, the model that answered, and an
+/// answered model outside its provider's `allowed` list for an entry
+/// without `model`. Returns the refusal the task's error names, if any.
+pub(super) async fn settle_task_choice(ctx: &Ctx, t: &tasks::Task) -> Result<Option<crate::models::ChoiceRefusal>> {
+    let refusal = match t.status() {
+        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Done => None,
+        _ => crate::models::ChoiceRefusal::of(t.error.as_deref().unwrap_or_default()),
+    };
+    let outcome = match (t.status(), refusal) {
+        (TaskStatus::Queued | TaskStatus::Running, _) => None,
+        (_, Some(r)) => Some(r.as_str()),
+        (TaskStatus::Done, None) => Some("done"),
+        _ => Some("ended"),
+    };
+    let answered: Option<String> =
+        sqlx::query_scalar("SELECT answered_model FROM tasks WHERE id = ?1").bind(&t.id).fetch_optional(&ctx.tasks_db).await?.flatten();
+    if outcome.is_none() && answered.is_none() {
+        return Ok(None);
+    }
+    store::settle_choice(&ctx.db, &t.id, outcome, answered.as_deref()).await?;
+    if let (Some(m), Some((Some(provider), recorded))) = (&answered, store::choice_of_task(&ctx.db, &t.id).await?) {
+        if recorded == crate::models::DEFAULT_MODEL {
+            if let Ok(table) = crate::models::table_at(&ctx.ws) {
+                if crate::models::allowed_of(&table, &provider).is_some_and(|a| !a.iter().any(|x| x == m)) {
+                    store::record_unlisted_model(&ctx.db, m, &provider, &t.id).await?;
+                }
+            }
+        }
+    }
+    Ok(refusal)
 }
 
 async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
@@ -2581,8 +2618,10 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
         Ok(t) => t,
         Err(_) => return Ok(TaskState::Ended { id: id.clone(), why: "the task is missing from the ledger".into() }),
     };
+    let refusal = settle_task_choice(ctx, &t).await?;
     Ok(match t.status() {
         TaskStatus::Queued | TaskStatus::Running => TaskState::Running,
+        _ if refusal.is_some() => TaskState::Refused { id: t.id.clone(), why: t.error.clone().unwrap_or_default() },
         TaskStatus::Done => TaskState::Done { id: t.id.clone(), result: t.result.clone().unwrap_or_default() },
         s => TaskState::Ended {
             id: t.id.clone(),
@@ -2593,10 +2632,19 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
 
 /// The runner and model for a run session of `level` (ADR-049 C2): the
 /// workspace's table of models (`[models]` in `nucleus.toml`) over the
-/// sessions each provider runs now. Made at dispatch; the task's links
-/// record it and the worker starts exactly it. `None`: every provider of
-/// the level is at its session limit; the session waits for a later tick.
-pub(super) async fn choose_session(ctx: &Ctx, level: &str) -> Result<Option<crate::models::Choice>> {
+/// sessions each provider runs now, without the entries whose model could
+/// not start for this session slot (`role`, the run, the item; review
+/// C2-01). Made at dispatch; the task's links record it and the worker
+/// starts exactly it. `None`: the session waits for a later tick, because
+/// every provider left is at its session limit, or because no entry is
+/// left (then `choice_waits` holds it for the needs-you line).
+pub(super) async fn choose_session(
+    ctx: &Ctx,
+    run_id: i64,
+    item_id: Option<i64>,
+    role: store::ChoiceRole,
+    level: &str,
+) -> Result<Option<crate::models::Choice>> {
     let table = crate::models::table_at(&ctx.ws)?;
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
@@ -2606,11 +2654,22 @@ pub(super) async fn choose_session(ctx: &Ctx, level: &str) -> Result<Option<crat
     .fetch_all(&ctx.tasks_db)
     .await?;
     let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect() };
-    let choice = crate::models::choose(&table, level, &facts);
-    if choice.is_none() {
-        tracing::info!(level, "work: every provider of the level is at its session limit; the session waits");
+    let skip = store::skipped_choices(&ctx.db, run_id, item_id, role).await?;
+    match crate::models::choose(&table, level, &facts, &skip) {
+        crate::models::Chosen::Use(c) => {
+            store::clear_choice_wait(&ctx.db, run_id, item_id, role).await?;
+            Ok(Some(c))
+        }
+        crate::models::Chosen::Wait => {
+            tracing::info!(level, "work: every provider of the level is at its session limit; the session waits");
+            Ok(None)
+        }
+        crate::models::Chosen::UsedUp => {
+            tracing::warn!(run = run_id, level, "work: no entry of the level can start for this session; it waits for the operator");
+            store::set_choice_wait(&ctx.db, run_id, item_id, role, level).await?;
+            Ok(None)
+        }
     }
-    Ok(choice)
 }
 
 /// Another process claimed the run's task slot first: this step creates

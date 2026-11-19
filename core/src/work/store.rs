@@ -452,6 +452,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 25, name: "issue runs on the run states", step: crate::migrate::Step::Rust(v25::schema_v25) },
     crate::migrate::Migration { version: 26, name: "publication lookups and the sandbox proof version", step: crate::migrate::Step::Sql(SCHEMA_V26) },
     crate::migrate::Migration { version: 27, name: "the model table's choices", step: crate::migrate::Step::Sql(SCHEMA_V27) },
+    crate::migrate::Migration { version: 28, name: "choice outcomes, waits and unlisted models", step: crate::migrate::Step::Sql(SCHEMA_V28) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -674,6 +675,34 @@ ALTER TABLE runs ADD COLUMN tests_sandboxed INTEGER NOT NULL DEFAULT 0;";
 /// settings or the applied mode after a restart.
 const SCHEMA_V24: &str = "ALTER TABLE runs ADD COLUMN push_target TEXT;";
 
+/// Migration 28 (ADR-049 C2 fix round):
+/// - `level_choices.outcome`: how the chosen session ended (`unavailable`:
+///   its model could not start or another model answered, review C2-01;
+///   `on_node`: a node could not start it, C2-04; `ended`; `done`), and
+///   `answered_model`: the model that answered (C2-09);
+/// - `choice_waits`: sessions whose level has no entry left that can start
+///   (C2-01), one row per run, role and item, for the needs-you line;
+/// - `unlisted_models`: models that answered for an entry without `model`
+///   and are not in the provider's `allowed` list (C2-05), once per id.
+const SCHEMA_V28: &str = "ALTER TABLE level_choices ADD COLUMN outcome TEXT;
+ALTER TABLE level_choices ADD COLUMN answered_model TEXT;
+CREATE INDEX idx_level_choices_task ON level_choices(task_id);
+CREATE TABLE choice_waits (
+    key      TEXT PRIMARY KEY,
+    run_id   INTEGER NOT NULL REFERENCES runs(id),
+    item_id  INTEGER,
+    role     TEXT NOT NULL CHECK (role IN ('lead', 'builder', 'reviewer')),
+    level    TEXT NOT NULL CHECK (level IN ('lead', 'hard', 'simple')),
+    since    TEXT NOT NULL
+);
+CREATE TABLE unlisted_models (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    model    TEXT NOT NULL UNIQUE,
+    provider TEXT NOT NULL,
+    task_id  TEXT NOT NULL,
+    seen_at  TEXT NOT NULL
+);";
+
 /// Migration 27 (ADR-049 C2, the model table):
 /// - `items.builder_model`, `run_reviews.model`: the model the builder's or
 ///   reviewer's session started with, copied from its task as the runner is;
@@ -737,7 +766,7 @@ UPDATE items SET state = 'collected', current_task_id = NULL
 /// The highest migration of work.db (review P11F-02): a reader (the
 /// dashboard) treats a database below it as not ready.
 /// `schema_version_is_the_highest_migration` keeps it equal to the ledger.
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -1506,6 +1535,117 @@ pub async fn record_choice(
     Ok(())
 }
 
+/// The entries skipped for the next session of `role` (review C2-01):
+/// the (provider, model) of every earlier choice of the same session slot
+/// whose model could not start. A builder's slot is its item; a lead's and
+/// a reviewer's is the run.
+pub async fn skipped_choices(pool: &SqlitePool, run_id: i64, item_id: Option<i64>, role: ChoiceRole) -> Result<Vec<(String, String)>> {
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT provider, model FROM level_choices
+          WHERE run_id = ?1 AND role = ?2 AND item_id IS ?3 AND outcome = 'unavailable'",
+    )
+    .bind(run_id)
+    .bind(role.as_str())
+    .bind(item_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(p, m)| (p.unwrap_or_default(), m)).collect())
+}
+
+/// Record how the chosen session of task `task_id` ended (`None` while it
+/// runs) and the model that answered (first write wins).
+pub async fn settle_choice(pool: &SqlitePool, task_id: &str, outcome: Option<&str>, answered_model: Option<&str>) -> Result<()> {
+    sqlx::query(
+        "UPDATE level_choices SET outcome = COALESCE(outcome, ?2), answered_model = COALESCE(answered_model, ?3) WHERE task_id = ?1",
+    )
+    .bind(task_id)
+    .bind(outcome)
+    .bind(answered_model)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The recorded choice of task `task_id` (its provider and model), if the
+/// dispatcher made one.
+pub async fn choice_of_task(pool: &SqlitePool, task_id: &str) -> Result<Option<(Option<String>, String)>> {
+    Ok(sqlx::query_as("SELECT provider, model FROM level_choices WHERE task_id = ?1 ORDER BY id DESC LIMIT 1")
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+fn wait_key(run_id: i64, role: ChoiceRole, item_id: Option<i64>) -> String {
+    format!("{run_id}:{}:{}", role.as_str(), item_id.map(|i| i.to_string()).unwrap_or_default())
+}
+
+/// A session of run `run_id` waits: no entry of `level` is left that can
+/// start (review C2-01). Kept until a choice is made for the same slot.
+pub async fn set_choice_wait(pool: &SqlitePool, run_id: i64, item_id: Option<i64>, role: ChoiceRole, level: &str) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO choice_waits (key, run_id, item_id, role, level, since) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .bind(wait_key(run_id, role, item_id))
+        .bind(run_id)
+        .bind(item_id)
+        .bind(role.as_str())
+        .bind(level)
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn clear_choice_wait(pool: &SqlitePool, run_id: i64, item_id: Option<i64>, role: ChoiceRole) -> Result<()> {
+    sqlx::query("DELETE FROM choice_waits WHERE key = ?1").bind(wait_key(run_id, role, item_id)).execute(pool).await?;
+    Ok(())
+}
+
+/// A session that waits for a model (`choice_waits`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChoiceWait {
+    pub run_id: i64,
+    pub item_id: Option<i64>,
+    pub role: String,
+    pub level: String,
+    pub since: String,
+}
+
+/// The waiting sessions of runs that are not finished, oldest first.
+pub async fn choice_waits(pool: &SqlitePool) -> Result<Vec<ChoiceWait>> {
+    Ok(sqlx::query_as(
+        "SELECT w.run_id, w.item_id, w.role, w.level, w.since FROM choice_waits w JOIN runs r ON r.id = w.run_id
+          WHERE r.stage IN ('planning', 'building', 'reviewing') ORDER BY w.since",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Record a model that answered for an entry without `model` and is not in
+/// its provider's `allowed` list (review C2-05), once per model id.
+pub async fn record_unlisted_model(pool: &SqlitePool, model: &str, provider: &str, task_id: &str) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO unlisted_models (model, provider, task_id, seen_at) VALUES (?1, ?2, ?3, ?4)")
+        .bind(model)
+        .bind(provider)
+        .bind(task_id)
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// An unlisted model (`unlisted_models`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UnlistedModel {
+    pub id: i64,
+    pub model: String,
+    pub provider: String,
+    pub task_id: String,
+    pub seen_at: String,
+}
+
+pub async fn unlisted_models(pool: &SqlitePool) -> Result<Vec<UnlistedModel>> {
+    Ok(sqlx::query_as("SELECT id, model, provider, task_id, seen_at FROM unlisted_models ORDER BY id").fetch_all(pool).await?)
+}
+
 /// A recorded choice (`level_choices`).
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct LevelChoice {
@@ -1543,26 +1683,50 @@ pub async fn latest_choices(pool: &SqlitePool) -> Result<Vec<LevelChoice>> {
     .await?)
 }
 
+/// The model a session started with, in words (review C2-09): the model
+/// that answered once it is known, with the recorded (requested) one when
+/// they differ; the recorded one before.
+pub fn started_model(recorded: &str, answered: Option<&str>) -> String {
+    match answered {
+        Some(a) if recorded == crate::models::DEFAULT_MODEL || !crate::models::answered_matches(recorded, a) => {
+            format!("{a} (requested {recorded})")
+        }
+        Some(a) => a.to_string(),
+        None => recorded.to_string(),
+    }
+}
+
 /// The runner and model of each item of run `run_id`, by item id: the
-/// latest choice made for it at dispatch, else (an item from before the
-/// table) the recorded builder's runner and model; `None` parts are not
-/// recorded.
+/// latest choice made for it at dispatch with the model that answered
+/// ([`started_model`]), else (an item from before the table) the recorded
+/// builder's runner and model; `None` parts are not recorded.
 pub async fn item_sessions(pool: &SqlitePool, run_id: i64) -> Result<std::collections::HashMap<i64, (Option<String>, Option<String>)>> {
-    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT i.id, COALESCE(c.runner, i.builder_runner), COALESCE(c.model, i.builder_model)
+    let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT i.id, COALESCE(c.runner, i.builder_runner), COALESCE(c.model, i.builder_model), c.answered_model
            FROM items i LEFT JOIN level_choices c ON c.id = (SELECT MAX(id) FROM level_choices WHERE item_id = i.id)
           WHERE i.run_id = ?1",
     )
     .bind(run_id)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().map(|(id, r, m)| (id, (r, m))).collect())
+    Ok(rows.into_iter().map(|(id, r, m, a)| (id, (r, m.map(|m| started_model(&m, a.as_deref()))))).collect())
 }
 
-/// The lead's runner and model of run `id` (`runs.lead_runner`,
-/// `lead_model`); `None` before its first lead turn. Read on its own, as
+/// The lead's runner and model of run `id`: its latest lead choice with
+/// the model that answered ([`started_model`]), else `runs.lead_runner`,
+/// `lead_model`; `None` before its first lead turn. Read on its own, as
 /// [`publication_lookup`] is.
 pub async fn lead_choice(pool: &SqlitePool, id: i64) -> Result<Option<(String, String)>> {
+    let latest: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT runner, model, answered_model FROM level_choices WHERE run_id = ?1 AND role = 'lead' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+    if let Some((r, m, a)) = latest {
+        return Ok(Some((r, started_model(&m, a.as_deref()))));
+    }
     let row: Option<(Option<String>, Option<String>)> =
         sqlx::query_as("SELECT lead_runner, lead_model FROM runs WHERE id = ?1").bind(id).fetch_optional(pool).await?;
     Ok(row.and_then(|(r, m)| Some((r?, m.unwrap_or_else(|| crate::models::DEFAULT_MODEL.into())))))

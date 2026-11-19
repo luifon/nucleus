@@ -219,6 +219,7 @@ mod tests {
 
     fn opts(root: &std::path::Path, program: Option<super::super::Program>) -> SpawnOptions {
         SpawnOptions {
+            recorded_choice: false,
             runner: RunnerId::Codex,
             model: None,
             program,

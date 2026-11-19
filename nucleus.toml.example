@@ -70,26 +70,35 @@ retain_days = 7
 # program's default model. Model ids are examples. Checked at load; `nucleus
 # instance check` names a broken rule; `nucleus models show` prints the table.
 [models]
-# The Claude Code runner's fallback: a session whose model cannot serve is
-# started again once with it. Must be an allowed model of a claude-code
-# provider. Unset: no fallback retry.
+# The Claude Code runner's fallback: a session without a level whose model
+# cannot serve is started again once with it. A run session (a level) never
+# changes its model: it ends, and the next dispatch takes the level's next
+# entry. Must be an allowed model of a claude-code provider. Unset: no
+# fallback retry. The WhatsApp bot reads it through `nucleus models
+# fallback`, so a table that breaks a rule gives no fallback anywhere.
 claude_code_fallback = "claude-opus-4-8"
 
 # One provider per runner program account. no_training: when its terms were
 # read and found to exclude training on the operator's content, and where;
 # required. main_vendor: may serve lead and hard. max_sessions: sessions at a
-# time (0 = no limit beyond [tasks]).
+# time (0 = no limit beyond [tasks]). allow_default: an entry may leave out
+# `model` and start the account's default model, whatever it is; the model
+# that answers is recorded, and one outside `allowed` gives a needs-you line
+# once per model id. Without allow_default every entry names its model.
 [[models.provider]]
 name = "anthropic"
 runner = "claude-code"
 main_vendor = true
 no_training = { checked_on = "2026-11-20", source = "https://example.com/the-provider-terms-you-read" }
 allowed = ["claude-opus-4-8"]
+allow_default = true
 max_sessions = 0
 
 # Each level's entries, first choice first; the next is used while a
-# provider is at its session limit. An entry without `model` uses the
-# account's default. An entry that names a model is a pin: it needs `reason`
+# provider is at its session limit, or when an entry's model could not start
+# for that session (with none left the session waits and a needs-you line
+# says so). An entry without `model` uses the account's default and needs
+# the provider's allow_default = true. An entry that names a model is a pin: it needs `reason`
 # and `review_on` (YYYY-MM-DD), e.g.
 #   { provider = "anthropic", model = "claude-opus-4-8", reason = "plans", review_on = "2027-02-20" }
 [[models.level]]

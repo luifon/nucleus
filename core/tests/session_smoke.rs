@@ -32,6 +32,7 @@ async fn spawn_ask_close_round_trip() {
     // Smoke test — full literals on purpose (Default is gone per ADR-020;
     // real call sites go through session_profile).
     let mut session = Session::spawn(SpawnOptions {
+        recorded_choice: false,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
         model: None,
         program: None,

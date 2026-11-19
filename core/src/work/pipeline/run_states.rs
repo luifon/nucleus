@@ -176,6 +176,15 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
         // A lead turn that ended without an answer fails the run at once,
         // as a failed eval or refinement worker did; a retry starts the next
         // turn, which reads the same messages.
+        // The recorded model could not start (review C2-01): the turn is
+        // not an answer and the run does not fail; the next tick starts the
+        // turn again on the level's next entry.
+        TaskState::Refused { id, why } => {
+            store::unread(&ctx.db, run.id, &id).await?;
+            store::update_run_in(&ctx.db, run.id, RS::Planning, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
+            tracing::warn!(run = run.id, why = %clip(&why, 300), "work: the lead's model could not start; a new choice follows");
+            Ok(())
+        }
         TaskState::Ended { id, why } => {
             store::unread(&ctx.db, run.id, &id).await?;
             store::update_run_in(&ctx.db, run.id, RS::Planning, vec![("current_task_id", Val::Text(None)), ("last_task_id", id.into())]).await?;
@@ -322,16 +331,15 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
     let ev = store::event(&ctx.db, run.event_id).await?;
     // The lead's session is of level lead (ADR-049 §4.1, C2): the choice
     // is made here and recorded in the task's links.
-    let Some(choice) = choose_session(ctx, "lead").await? else {
+    let Some(choice) = choose_session(ctx, run.id, None, store::ChoiceRole::Lead, "lead").await? else {
         return Err(anyhow::Error::new(SlotTaken));
     };
-    let mut links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
-    links.extend(choice.links("lead"));
+    let links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
     let agent = engineer_agent(ctx, run).await?;
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Planning.as_str()).await? else {
         return Err(anyhow::Error::new(SlotTaken));
     };
-    let created = tasks::create(
+    let created = tasks::create_dispatched(
         &ctx.tasks_db,
         NewTask {
             kind: "work-lead".into(),
@@ -348,7 +356,7 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
             host_pin: None,
             requirements: Default::default(),
         },
-        &Scope::Operator,
+        &choice.links("lead"),
     )
     .await;
     let task = match created {
@@ -403,7 +411,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
             set.push(("plan_version", next.into()));
             set.push(("plan_refused_chars", Val::Int(None)));
             set.push(("plan_refusals", 0i64.into()));
-            let auto = code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence);
+            let auto = code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence, &crate::models::table_at(&ctx.ws)?);
             let n = (!auto).then_some(());
             let notice = match n {
                 Some(()) => Some(plan_ready_notice(ctx, run, task, crate::work::notice::WaitKind::Plan).await),
@@ -469,7 +477,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
         return Ok(());
     }
     if let Some((plan, text, _)) = accepted {
-        if code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence) {
+        if code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence, &crate::models::table_at(&ctx.ws)?) {
             let run = store::run(&ctx.db, run.id).await?;
             if approve_version(ctx, &run, next, &plan, &text, Who::Code, "the auto-start rule", None).await? {
                 note(ctx, run.id, &fill(&t.run_plan_approved_by_code, &[("version", &next.to_string())]), None).await?;

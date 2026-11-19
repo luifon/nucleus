@@ -117,6 +117,7 @@ impl Reviewer for CodexReviewer {
             Err(e) => return ReviewerResult::Failed(format!("temporary directory: {e}")),
         };
         let opts = SpawnOptions {
+            recorded_choice: false,
             runner: RunnerId::Codex,
             model: None,
             program: Some(Program { path: self.path.clone(), sha256: Some(self.sha256.clone()) }),

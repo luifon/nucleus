@@ -73,6 +73,11 @@ rsa = { version = "0.9", features = ["sha1"] }
 test-soft = []
 
 [dev-dependencies]
+# ADR-049 C2 fix round (review C2-06): the model-id scan removes test
+# items by the parsed structure of each file.
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit-mut", "clone-impls"] }
+proc-macro2 = "1"
+quote = "1"
 # ADR-045: the real-browser login test serves HTTPS from a throwaway certificate.
 rcgen = "0.13"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

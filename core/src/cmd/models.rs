@@ -18,25 +18,42 @@ enum Cmd {
     /// Print the table (providers, levels with their entries, the Claude
     /// Code fallback) and the latest choice per level.
     Show,
+    /// The Claude Code fallback model of the table in the current folder's
+    /// nucleus.toml, as JSON `{"fallback": …, "refused": …}`: the model only
+    /// when the table passes every rule (review C2-02). The WhatsApp bot
+    /// runs this in its workspace root.
+    Fallback,
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     match cli.cmd {
+        Cmd::Fallback => {
+            let root = std::env::current_dir()?;
+            println!("{}", serde_json::to_string(&crate::models::fallback_report(&root))?);
+            Ok(())
+        }
         Cmd::Show => {
             let settings = crate::config::Settings::load()?;
             let ws = settings.workspace_root()?;
-            let latest = if ws.join(crate::work::WORK_DB_PATH).exists() {
+            let (latest, unlisted) = if ws.join(crate::work::WORK_DB_PATH).exists() {
                 match crate::work::store::open_read_only(&ws).await {
-                    Ok(pool) if crate::work::store::schema_ready(&pool).await => {
-                        crate::work::store::latest_choices(&pool).await.unwrap_or_default()
-                    }
-                    _ => Vec::new(),
+                    Ok(pool) if crate::work::store::schema_ready(&pool).await => (
+                        crate::work::store::latest_choices(&pool).await.unwrap_or_default(),
+                        crate::work::store::unlisted_models(&pool).await.unwrap_or_default(),
+                    ),
+                    _ => (Vec::new(), Vec::new()),
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             print!("{}", render(&settings.models, &latest));
+            if !unlisted.is_empty() {
+                println!("\nModels outside their provider's allowed list that answered (review C2-05):");
+                for m in unlisted {
+                    println!("  #{} {} (provider {}, task {}, {})", m.id, m.model, m.provider, m.task_id.chars().take(8).collect::<String>(), m.seen_at);
+                }
+            }
             Ok(())
         }
     }

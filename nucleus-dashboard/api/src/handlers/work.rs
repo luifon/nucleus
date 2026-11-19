@@ -460,6 +460,24 @@ fn gate_state(g: &nucleus_core::work::gates::Gate) -> &'static str {
     }
 }
 
+/// An item's join conflict for the page (review P12-03): at most
+/// [`CONFLICT_FILES_SHOWN`] paths, each cut at 300 characters, the number
+/// of the others, and the integration commit.
+fn conflict_view(json: Option<&str>) -> (Vec<String>, i64, Option<String>) {
+    let conflict: Option<serde_json::Value> = json.and_then(|j| serde_json::from_str(j).ok());
+    let paths: Vec<String> = conflict
+        .as_ref()
+        .and_then(|c| c.get("files"))
+        .and_then(|f| f.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    (
+        paths.iter().take(CONFLICT_FILES_SHOWN).map(|p| clip(p, 300)).collect(),
+        paths.len().saturating_sub(CONFLICT_FILES_SHOWN) as i64,
+        conflict.as_ref().and_then(|c| c.get("integration_sha")).and_then(|x| x.as_str()).map(str::to_string),
+    )
+}
+
 /// The run's parts for the page, from the stored facts (read-only).
 async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::Result<WorkRunView> {
     let items = store::items(pool, run.id).await?;
@@ -471,13 +489,7 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
     let view_items = items
         .iter()
         .map(|i| {
-            let conflict: Option<serde_json::Value> = i.conflict_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
-            let conflict_paths: Vec<String> = conflict
-                .as_ref()
-                .and_then(|c| c.get("files"))
-                .and_then(|f| f.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+            let (conflict_files, conflict_more, conflict_sha) = conflict_view(i.conflict_json.as_deref());
             WorkRunItem {
                 seq: i.seq,
                 key: i.key.clone(),
@@ -493,9 +505,9 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
                 head_sha: i.head_sha.clone(),
                 join_sha: i.join_sha.clone(),
                 depends_on: deps.iter().filter(|(a, _)| *a == i.id).filter_map(|(_, d)| seq_of.get(d).copied()).collect(),
-                conflict_files: conflict_paths.iter().take(CONFLICT_FILES_SHOWN).map(|p| clip(p, 300)).collect(),
-                conflict_more: conflict_paths.len().saturating_sub(CONFLICT_FILES_SHOWN) as i64,
-                conflict_sha: conflict.as_ref().and_then(|c| c.get("integration_sha")).and_then(|x| x.as_str()).map(str::to_string),
+                conflict_files,
+                conflict_more,
+                conflict_sha,
                 error: i.error.clone(),
             }
         })
@@ -752,6 +764,21 @@ impl IntoResponse for WorkError {
 
 #[cfg(test)]
 mod tests {
+    /// Review C2-11: 60 conflicted paths, one longer than 300 characters:
+    /// 50 listed, each at most 300 characters (and the cut marked), 10
+    /// counted.
+    #[test]
+    fn the_conflict_list_is_capped_in_count_and_length() {
+        let mut files: Vec<String> = (0..60).map(|i| format!("src/f{i}.rs")).collect();
+        files[0] = format!("src/{}.rs", "x".repeat(400));
+        let json = serde_json::json!({ "files": files, "integration_sha": "abc123" }).to_string();
+        let (shown, more, sha) = super::conflict_view(Some(&json));
+        assert_eq!((shown.len(), more, sha.as_deref()), (50, 10, Some("abc123")));
+        assert!(shown[0].chars().count() <= 301 && shown[0].len() < files[0].len(), "{}", shown[0]);
+        assert_eq!(shown[1], "src/f1.rs");
+        assert_eq!(super::conflict_view(None), (vec![], 0, None));
+    }
+
     use super::*;
     use nucleus_core::work::decide::Request;
     use std::sync::atomic::{AtomicUsize, Ordering};
