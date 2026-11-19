@@ -711,13 +711,15 @@ JSON-parsed numbers.
   groups (the bot leaves the old ones once at start and then drops their
   tables). WhatsApp gets only short, code-owned `[work.texts] notice_*`
   texts through `outbound_queue` (target policy, secret filter), each with
-  the item's dashboard link (`NUCLEUS_PUBLIC_URL/work?item=<n>`, none when
-  unset). Never send a plan, an agent reply, a finding list or another long
-  body to WhatsApp; the agent-reply preview (~200 characters) passes the
-  secret guard first. The dashboard thread keeps the full text. Notices go
-  out only for key events: a plan ready, a hold, a block, a failure, a
-  draft PR, and the agent asking a question (once until the operator
-  answers). While the item's page was open on the dashboard in the last 2
+  the run's dashboard link (`NUCLEUS_PUBLIC_URL/work?run=<n>`, none when
+  unset). Never send a plan, an agent reply, issue text, a finding list or
+  another long body to WhatsApp. The dashboard thread keeps the full text.
+  There are three notices (ADR-049 P13): `plan_ready` (the run waits for
+  the operator in planning, a plan or a lead question; one per lead turn),
+  `blocked` (held, failed or blocked; one per stop, keyed by the stop's
+  transition) and `finished` (a branch pushed, a draft PR open, or merged;
+  one per run). The unique index on `run_messages (run_id, notice_kind,
+  notice_key)` makes each at most once; never check in code first. While the item's page was open on the dashboard in the last 2
   minutes (`last_viewed_at`, `POST /work/api/viewed`) a notice waits
   (`wa_hold`) and goes out once the page has not been viewed for 2
   minutes, unless the operator acted on its event meanwhile (the stage or

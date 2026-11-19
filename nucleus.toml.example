@@ -475,6 +475,12 @@ max_runtime_hours = 12
 # (WorkTexts).
 # [work.texts]
 # approve_hint = "Plan v{version} is ready. When it is right, tell me to approve it, …"
+# The three WhatsApp notices of a run (ADR-049 P13); code-owned, never plan,
+# agent or issue text. The keys notice_agent_replied, notice_agent_replied_plain,
+# notice_held, notice_pr_opened and notice_failed were removed and are ignored.
+# notice_plan_ready = "📋 Run #{n} waits for you: {waiting}. Read it on the dashboard, then decide there or tell me here. {link}"
+# notice_blocked = "🛑 Run #{n} stopped ({state}): {reason} {link}"
+# notice_finished = "✅ Run #{n} is done: {result}. {link}"
 
 # ADR-042 agent profiles. Engineers and area agents live in the private
 # registry .nucleus/agents/registry.toml (never in a tracked file); each

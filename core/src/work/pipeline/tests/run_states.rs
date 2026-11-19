@@ -122,7 +122,14 @@ async fn an_invalid_plan_never_becomes_a_version_and_is_returned_to_the_lead_the
     assert_eq!((it.run_state(), it.failed_stage.as_deref(), it.plan_version), (Some(RS::Blocked), Some("planning"), 0));
     assert!(it.error.as_deref().unwrap().contains("not in the plan"));
     let out = outbound(&f).await;
-    assert!(out.len() == 1 && out[0].1.contains("is blocked"), "{out:?}");
+    assert!(out.len() == 1 && out[0].1.starts_with("🛑 Run #1 stopped (blocked in planning):"), "{out:?}");
+    // The notice is keyed by the stop's transition.
+    let (kind, key): (String, String) = sqlx::query_as("SELECT notice_kind, notice_key FROM run_messages WHERE run_id = 1 AND notice_kind IS NOT NULL")
+        .fetch_one(&f.ctx.db)
+        .await
+        .unwrap();
+    let stop: i64 = sqlx::query_scalar("SELECT MAX(id) FROM run_transitions WHERE run_id = 1 AND to_stage = 'blocked'").fetch_one(&f.ctx.db).await.unwrap();
+    assert_eq!((kind.as_str(), key), ("blocked", stop.to_string()));
     // Retry returns to planning (never a later state), and the lead tries again.
     let it = retry(&f.ctx, 1, "cli").await.unwrap();
     assert_eq!((it.run_state(), it.plan_refusals), (Some(RS::Planning), 0));

@@ -269,6 +269,11 @@ pub async fn record_lead_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: L
         tx.rollback().await?;
         return Ok(false);
     }
+    // The stop is logged before the messages: a blocked notice among them
+    // is keyed by this transition (`NoticeKey::LatestStop`).
+    if let Some((_, reason)) = &turn.refusal {
+        log(&mut tx, id, Some(RunState::Planning), to, &format!("{reason} (code)"), &now).await?;
+    }
     for (m, v) in &turn.messages {
         insert_message(&mut tx, id, m, *v).await?;
     }
@@ -281,9 +286,6 @@ pub async fn record_lead_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: L
             .bind(json)
             .execute(&mut *tx)
             .await?;
-    }
-    if let Some((_, reason)) = &turn.refusal {
-        log(&mut tx, id, Some(RunState::Planning), to, &format!("{reason} (code)"), &now).await?;
     }
     tx.commit().await?;
     Ok(true)

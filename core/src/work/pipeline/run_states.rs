@@ -109,9 +109,7 @@ pub(super) async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<
     }
     if store::advance_run(&ctx.db, run.id, from, RE::StepFailed, Who::Code, error, set, None).await? {
         let it = store::run(&ctx.db, run.id).await?;
-        let reason = notice_reason(ctx, error).await;
-        let failed_in = it.failed_stage.clone().unwrap_or_default();
-        let notice = notice(ctx, &ctx.cfg.texts.notice_failed, &it, &[("failed_in", &failed_in), ("reason", &reason)]).await;
+        let notice = stop_notice(ctx, &it, error).await;
         note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_failed, &run_vars(ctx, &it)), Some(notice)).await?;
     }
     Ok(())
@@ -217,7 +215,7 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
 pub(super) async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> Result<()> {
     if store::advance_run(&ctx.db, run.id, from, ev, Who::Code, why, vec![("error", why.into())], None).await? {
         let it = store::run(&ctx.db, run.id).await?;
-        let notice = notice(ctx, &ctx.cfg.texts.notice_blocked, &it, &[("reason", &notice_reason(ctx, why).await)]).await;
+        let notice = stop_notice(ctx, &it, why).await;
         note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_blocked, &run_vars(ctx, &it)), Some(notice)).await?;
     }
     Ok(())
@@ -301,7 +299,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
             let auto = planning::approved_by_code(&plan, ctx.cfg.min_confidence);
             let n = (!auto).then_some(());
             let notice = match n {
-                Some(()) => Some(super::notice(ctx, &t.notice_plan_ready, run, &[("version", &next.to_string())]).await),
+                Some(()) => Some(plan_ready_notice(ctx, run, task, Some(next)).await),
                 None => None,
             };
             let text = planning::render(&plan);
@@ -329,7 +327,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
         }
         None => {
             set.push(("plan_refusals", 0i64.into()));
-            (question_notice(ctx, run, &shown).await?, None, false)
+            (Some(plan_ready_notice(ctx, run, task, None).await), None, false)
         }
     };
     let carried = accepted.as_ref().map(|_| next);
@@ -339,7 +337,10 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
     )];
     let blocked_notice = match &refusal {
         Some((RE::PlanRefusedNoRetryLeft, why)) => {
-            Some(super::notice(ctx, &t.notice_blocked, run, &[("reason", &notice_reason(ctx, why).await)]).await)
+            // The run is blocked by this turn (logged before the messages):
+            // the notice names that state.
+            let stopped = Run { stage: RS::Blocked.as_str().into(), failed_stage: Some(RS::Planning.as_str().into()), ..run.clone() };
+            Some(stop_notice(ctx, &stopped, why).await)
         }
         _ => None,
     };

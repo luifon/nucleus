@@ -484,11 +484,12 @@ async fn simple_issue_goes_from_work_to_a_draft_pr_and_the_pr_link_on_the_issue(
     let created = calls.iter().position(|c| c.contains("pr create")).unwrap();
     let commented = calls.iter().position(|c| c.contains("issue comment 1")).unwrap();
     assert!(created < commented, "the link is posted after the PR exists");
-    // WhatsApp got one short notice in the DM: the draft PR opened.
+    // WhatsApp got one short notice in the DM: the finished notice with
+    // the draft PR.
     let out = outbound(&f).await;
     let bodies: Vec<&str> = out.iter().map(|(_, b)| b.as_str()).collect();
     assert!(out.iter().all(|(t, _)| t == "dm"), "{out:?}");
-    assert_eq!(bodies, ["📬 Item #1: draft PR opened: https://example.invalid/acme/widget/pull/5 (tests: passed)."]);
+    assert_eq!(bodies, ["✅ Run #1 is done: draft PR https://example.invalid/acme/widget/pull/5 (tests passed)."]);
     let thread = thread_texts(&f).await;
     assert!(thread.iter().any(|b| b == "💬 PR link posted on the issue"), "{thread:?}");
     let path: Vec<String> = store::transitions(&f.ctx.db, 1).await.unwrap().into_iter().map(|t| t.to_stage).collect();
@@ -1480,11 +1481,11 @@ async fn an_issue_with_an_html_comment_is_held_before_any_task_starts() {
     // One DM notice with the count only; the findings, the hold code and
     // where to read them are in the thread note on the dashboard.
     let out = outbound(&f).await;
-    let held: Vec<&(String, String)> = out.iter().filter(|(_, b)| b.contains("is held")).collect();
+    let held: Vec<&(String, String)> = out.iter().filter(|(_, b)| b.contains("(held)")).collect();
     assert_eq!(held.len(), 1, "{out:?}");
     let (target, body) = held[0];
     assert_eq!(target, "dm");
-    assert!(body.starts_with("🔍 Item #1 is held") && body.contains("1 piece(s) of content"), "{body}");
+    assert!(body.starts_with("🛑 Run #1 stopped (held)") && body.contains("1 piece(s) of content"), "{body}");
     assert!(!body.contains("HTML comment") && !body.contains(".ssh"), "no finding reaches WhatsApp: {body}");
     let code = code_of(&it);
     let thread = store::messages(&f.ctx.db, 1).await.unwrap();
@@ -1494,7 +1495,7 @@ async fn an_issue_with_an_html_comment_is_held_before_any_task_starts() {
     tick(&f).await;
     assert_eq!(run1(&f).await.stage(), RunState::Held);
     assert!(kinds(&f, 1).await.is_empty());
-    assert_eq!(outbound(&f).await.iter().filter(|(_, b)| b.contains("is held")).count(), 1);
+    assert_eq!(outbound(&f).await.iter().filter(|(_, b)| b.contains("(held)")).count(), 1);
 }
 
 #[tokio::test]
@@ -2435,8 +2436,8 @@ async fn a_yes_to_a_question_without_a_whatsapp_timestamp_is_asked_again() {
 #[test]
 fn a_notice_carries_the_run_link_only_when_the_public_url_is_set() {
     let t = crate::config::WorkTexts::default();
-    let with = build_notice(Some("https://dash.example.invalid/"), &t.notice_plan_ready, 7, "Fix it", &[]);
-    assert!(with.starts_with("📋 Item #7: plan v{version} is ready") && with.ends_with(" https://dash.example.invalid/work?item=7"), "{with}");
+    let with = build_notice(Some("https://dash.example.invalid/"), &t.notice_plan_ready, 7, "Fix it", &[("waiting", "plan v2 is ready to approve")]);
+    assert!(with.starts_with("📋 Run #7 waits for you: plan v2 is ready to approve.") && with.ends_with(" https://dash.example.invalid/work?run=7"), "{with}");
     let without = build_notice(None, &t.notice_plan_ready, 7, "Fix it", &[]);
     assert!(without.ends_with("tell me here."), "no trailing space, no link: {without}");
     assert_eq!(build_notice(Some("  "), &t.notice_plan_ready, 7, "x", &[]), without, "a blank URL is unset");
@@ -2459,7 +2460,7 @@ fn a_notice_carries_the_run_link_only_when_the_public_url_is_set() {
     let link = run_link(Some("https://dash.example.invalid"), 4);
     assert_eq!(
         decide::confirm_text(&t, &p, decide::Decision::ApprovePlan, &link),
-        "Approve plan v2 of item #4? Answer yes or no. https://dash.example.invalid/work?item=4"
+        "Approve plan v2 of item #4? Answer yes or no. https://dash.example.invalid/work?run=4"
     );
     assert_eq!(decide::confirm_text(&t, &p, decide::Decision::Cancel, ""), "Cancel item #4? Answer yes or no.");
 }
@@ -2469,88 +2470,47 @@ fn no_notice_exceeds_600_characters() {
     let t = crate::config::WorkTexts::default();
     let url = Some("https://a-rather-long-dashboard-host-name.example.invalid/nucleus");
     let title = "A very long issue title ".repeat(40);
-    let preview = reply_preview(&"word ".repeat(2_000)).unwrap();
     let reason = publish::plain_line(&"error text ".repeat(500), 160);
     let pr = format!("https://example.invalid/{}/pull/123456", "o".repeat(80));
+    let result = format!("draft PR {pr} (tests passed)");
     let extra: Vec<(&str, &str)> = vec![
-        ("preview", &preview),
+        ("waiting", "plan v123 is ready to approve"),
+        ("state", "blocked in publishing"),
         ("reason", &reason),
-        ("pr_url", &pr),
-        ("tests", "not_run"),
-        ("version", "123"),
-        ("count", "999"),
-        ("stage", "implementation"),
-        ("failed_in", "implementation"),
+        ("result", &result),
     ];
-    for tpl in [
-        &t.notice_agent_replied,
-        &t.notice_agent_replied_plain,
-        &t.notice_plan_ready,
-        &t.notice_held,
-        &t.notice_pr_opened,
-        &t.notice_blocked,
-        &t.notice_failed,
-    ] {
+    for tpl in [&t.notice_plan_ready, &t.notice_blocked, &t.notice_finished, &t.notice_withheld] {
         let n = build_notice(url, tpl, 123_456, &title, &extra);
         assert!(n.chars().count() <= 600, "{} characters: {n}", n.chars().count());
         assert!(!n.contains('{'), "every placeholder is filled: {n}");
-        assert!(n.ends_with("/work?item=123456"), "{n}");
+        assert!(n.ends_with("/work?run=123456"), "{n}");
     }
 }
 
-#[test]
-fn the_reply_preview_is_plain_and_cut_at_a_word_boundary() {
-    assert_eq!(
-        reply_preview("  **Two** options:\n> use `serde`\n# Plan\n_maybe_ ~not~  ").as_deref(),
-        Some("Two options: use serde Plan maybe not")
-    );
-    assert_eq!(reply_preview("\n \n"), None);
-    let long = format!("{} tail", "abcdefghi ".repeat(30));
-    let p = reply_preview(&long).unwrap();
-    assert!(p.ends_with("abcdefghi…"), "{p}");
-    assert!(p.chars().count() <= NOTICE_PREVIEW_CHARS + 1, "{}", p.chars().count());
-    // One unbroken word longer than the limit is cut inside it.
-    let p = reply_preview(&"x".repeat(500)).unwrap();
-    assert_eq!(p.chars().count(), NOTICE_PREVIEW_CHARS + 1);
-    // Built at runtime: the committed-secrets scanner reads a literal
-    // address as personal information.
-    let mail = format!("mail me at {}@{}", "a", "b.example");
-    assert!(reply_preview(&mail).unwrap().contains('＠'), "no address shape reaches WhatsApp");
-}
-
 #[tokio::test]
-async fn refinement_notices_carry_a_preview_or_the_plan_version_and_the_link() {
+async fn plan_ready_notices_carry_no_lead_text_and_name_the_plan_version_and_the_link() {
     let f = fixture().await;
     let f = Fixture { ctx: Ctx { public_url: Some("https://dash.example.invalid".into()), ..f.ctx }, ..f };
     accept(&f, 1).await;
     tick(&f).await;
-    let link = "https://dash.example.invalid/work?item=1";
-    assert!(outbound(&f).await.is_empty(), "no notice for a new item");
+    let link = "https://dash.example.invalid/work?run=1";
+    assert!(outbound(&f).await.is_empty(), "no notice for a new run");
     let reply = format!("**Question:** should the output be JSON or CSV? {}", "More context follows here. ".repeat(20));
     finish_current(&f, TaskStatus::Done, Some(&reply), None).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert!(n.starts_with("💬 Item #1: the agent asks: \"Question: should the output be JSON or CSV?"), "{n}");
-    assert!(n.contains("…\" Answer on the dashboard.") && n.ends_with(link), "{n}");
-    assert!(n.chars().count() < 600);
-    // A reply the secret guard stops: the notice goes without the preview.
-    inbound(&f, 1, "m1", "JSON").await;
-    tick(&f).await;
-    finish_current(&f, TaskStatus::Done, Some("Use the token FAKE-SECRET-VALUE for the API."), None).await;
-    tick(&f).await;
-    let n = outbound(&f).await.last().unwrap().1.clone();
-    assert_eq!(n, format!("💬 Item #1: the agent has a question for you on the dashboard. {link}"));
+    assert_eq!(n, format!("📋 Run #1 waits for you: the lead asked you a question. Read it on the dashboard, then decide there or tell me here. {link}"));
     // A plan: the notice names the version, never the plan text.
     inbound(&f, 1, "m2", "go on").await;
     tick(&f).await;
     finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard").replace("Fix the typo", "SECRET-PLAN-STEP")), None).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert_eq!(n, format!("📋 Item #1: plan v1 is ready to approve. Read it on the dashboard, then approve it there or tell me here. {link}"));
-    assert!(!outbound(&f).await.iter().any(|(_, b)| b.contains("SECRET-PLAN-STEP")));
+    assert_eq!(n, format!("📋 Run #1 waits for you: plan v1 is ready to approve. Read it on the dashboard, then decide there or tell me here. {link}"));
+    assert!(!outbound(&f).await.iter().any(|(_, b)| b.contains("SECRET-PLAN-STEP") || b.contains("JSON or CSV")));
     // A reply to a notice reaches the run: every notice carries its source.
     let sources: Vec<String> =
-        sqlx::query_scalar("SELECT source FROM outbound_queue WHERE body LIKE '%Item #1%'").fetch_all(&f.ctx.wa).await.unwrap();
+        sqlx::query_scalar("SELECT source FROM outbound_queue WHERE body LIKE '%Run #1%'").fetch_all(&f.ctx.wa).await.unwrap();
     assert!(!sources.is_empty() && sources.iter().all(|s| s == "work:1"), "{sources:?}");
 }
 
@@ -2563,7 +2523,7 @@ async fn a_failure_notice_has_a_one_line_reason_and_a_guarded_one_is_withheld() 
     finish_current(&f, TaskStatus::Failed, None, Some("session crashed")).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert!(n.starts_with("⚠️ Item #1 failed during planning:"), "{n}");
+    assert!(n.starts_with("🛑 Run #1 stopped (failed in planning):"), "{n}");
     assert!(n.chars().count() < 600 && !n.contains('\n'), "{n}");
     // The reason itself holds something the guard flags: only a fixed text.
     let f = fixture().await;
@@ -2606,7 +2566,7 @@ async fn a_brief_over_the_ledger_limit_blocks_the_run_with_the_reason() {
 // ── the secret guard reads raw text before any normalization ──────────────
 
 #[tokio::test]
-async fn a_reply_with_an_email_address_gets_no_preview() {
+async fn a_reply_with_an_email_address_never_reaches_whatsapp() {
     let f = fixture().await;
     in_refinement(&f).await;
     // Built at runtime: the committed-secrets scanner reads a literal
@@ -2615,8 +2575,7 @@ async fn a_reply_with_an_email_address_gets_no_preview() {
     finish_current(&f, TaskStatus::Done, Some(&reply), None).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert_eq!(n, "💬 Item #1: the agent has a question for you on the dashboard.", "the normalized form never passes: {n}");
-    assert!(!n.contains('＠') && !n.contains("someone"), "{n}");
+    assert_eq!(n, "📋 Run #1 waits for you: the lead asked you a question. Read it on the dashboard, then decide there or tell me here.");
     // The thread keeps the reply for the dashboard.
     assert!(store::messages(&f.ctx.db, 1).await.unwrap().iter().any(|m| m.body == reply));
 }
@@ -2636,7 +2595,7 @@ async fn a_title_with_an_email_address_never_reaches_whatsapp() {
     assert!(!out.is_empty() && out.iter().all(|(_, n)| !n.contains("someone")), "{out:?}");
     // A template that names the title gets the fixed text.
     let n = super::notice(&f.ctx, "Item #{n}: {title}. {link}", &run1(&f).await, &[]).await;
-    assert_eq!(n, "Item #1 has an update on the dashboard.", "{n}");
+    assert_eq!(n, "Run #1 has an update on the dashboard.", "{n}");
 }
 
 #[tokio::test]
@@ -2720,8 +2679,8 @@ async fn a_public_url_the_guard_flags_does_not_replace_the_notice() {
     finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard")), None).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert!(n.starts_with("📋 Item #1: plan v1 is ready to approve."), "{n}");
-    assert!(n.ends_with("https://FAKE-SECRET-VALUE.example.invalid/work?item=1"), "{n}");
+    assert!(n.starts_with("📋 Run #1 waits for you: plan v1 is ready to approve."), "{n}");
+    assert!(n.ends_with("https://FAKE-SECRET-VALUE.example.invalid/work?run=1"), "{n}");
 }
 
 // ── WhatsApp: key events only (ADR-036, "Work items after the draft PR") ──
@@ -2732,24 +2691,15 @@ async fn whatsapp_gets_only_the_key_events() {
     accept(&f, 1).await;
     tick(&f).await;
     assert!(outbound(&f).await.is_empty(), "no notice for a new item: {:?}", outbound(&f).await);
-    // The agent asks a question: one notice.
+    // The lead asks a question: one plan-ready notice, without the
+    // lead's text.
     finish_current(&f, TaskStatus::Done, Some("Which output format?"), None).await;
     tick(&f).await;
     let out = outbound(&f).await;
     assert_eq!(out.len(), 1, "{out:?}");
-    assert!(out[0].1.starts_with("💬 Item #1: the agent asks: \"Which output format?\""), "{out:?}");
-    // Another question before the operator answers: nothing more.
-    let m = store::messages(&f.ctx.db, 1).await.unwrap();
-    assert_eq!(m.iter().filter(|x| x.author == "agent").count(), 1);
-    // (A turn without an operator message in between: started by a
-    // message that is then removed, as a stand-in for an automatic turn.)
-    reply(&f.ctx, 1, "__nudge__", "cli").await.unwrap();
-    tick(&f).await;
-    sqlx::query("DELETE FROM run_messages WHERE body = '__nudge__'").execute(&f.ctx.db).await.unwrap();
-    finish_current(&f, TaskStatus::Done, Some("And which encoding?"), None).await;
-    tick(&f).await;
-    assert_eq!(outbound(&f).await.len(), 1, "a second question before an answer sends nothing");
-    // He answers; the next question is sent again.
+    assert!(out[0].1.starts_with("📋 Run #1 waits for you: the lead asked you a question."), "{out:?}");
+    assert!(!out[0].1.contains("output format"), "no lead text: {out:?}");
+    // He answers; the next question is a new planning wait: one more.
     reply(&f.ctx, 1, "JSON", "cli").await.unwrap();
     tick(&f).await;
     finish_current(&f, TaskStatus::Done, Some("UTF-8 or ASCII?"), None).await;
@@ -2760,7 +2710,7 @@ async fn whatsapp_gets_only_the_key_events() {
     tick(&f).await;
     finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard")), None).await;
     tick(&f).await;
-    assert!(outbound(&f).await.last().unwrap().1.starts_with("📋 Item #1: plan v1 is ready"));
+    assert!(outbound(&f).await.last().unwrap().1.starts_with("📋 Run #1 waits for you: plan v1 is ready"));
     approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
     tick(&f).await;
     assert_eq!(outbound(&f).await.len(), 3, "no notice for the approval or the implementation start");
@@ -2804,7 +2754,7 @@ async fn no_whatsapp_notice_while_the_run_page_is_open() {
     tick(&f).await;
     let out = outbound(&f).await;
     assert_eq!(out.len(), 1, "{out:?}");
-    assert!(out[0].1.starts_with("📋 Item #1: plan v1 is ready"), "{out:?}");
+    assert!(out[0].1.starts_with("📋 Run #1 waits for you: plan v1 is ready"), "{out:?}");
     assert!(!store::mark_viewed(&f.ctx.db, 99).await.unwrap(), "an unknown item");
 }
 
@@ -3070,12 +3020,6 @@ async fn a_canvas_answer_never_reaches_the_interpreter_whatever_its_key_says() {
     let it = run1(&f).await;
     assert_eq!((it.stage(), it.approved_version), (RunState::Planning, None), "nothing was approved");
     assert!(dashboard_question(&f.ctx.db, &f.ctx.ws, 1).await.unwrap().is_none());
-}
-
-#[test]
-fn a_reply_preview_leaves_canvas_blocks_out() {
-    let reply = "Which format?\n<canvas v=\"1\" type=\"decision\" id=\"f\">\n{\"options\":[{\"key\":\"a\",\"label\":\"JSON\"}]}\n</canvas>\nThanks.";
-    assert_eq!(reply_preview(reply).as_deref(), Some("Which format? [a question with options on the dashboard] Thanks."));
 }
 
 // ── approval answers (ADR-040 §4) ────────────────────────────────────────

@@ -4002,3 +4002,81 @@ the P3 second step. A test lists the options of every run state.
 - The acceptance on a running test instance (the page during a real build)
   was not run: the brief allows no service start. The component and API
   tests cover the same fields from stored rows.
+
+## Package P13: the three notices
+
+A run sends at most three kinds of WhatsApp notice. Each is a short
+code-owned text with the run's dashboard link (`/work?run=<n>`); none
+carries plan, lead, builder, reviewer or issue text.
+
+| Kind | When | Key | `[work.texts]` key | Placeholders |
+|---|---|---|---|---|
+| `plan_ready` | a lead turn ends with the run waiting for the operator in planning: a plan that code did not approve, or a question | `lead:<task id>`: one per lead turn | `notice_plan_ready` | `{waiting}`: "plan v3 is ready to approve" or "the lead asked you a question" |
+| `blocked` | the run stops: held, failed or blocked (`fail`, `block`, the hidden-content hold, the lead's last refused plan) | the id of the run's latest transition to held, failed or blocked, read in the transaction that stores the notice: one per stop | `notice_blocked` | `{state}`: "held", "failed in testing", "blocked in publishing"; `{reason}`: one line, at most 160 characters, scanned by the secret guard (for a hold: the count of hidden pieces) |
+| `finished` | a branch pushed (finished), a draft PR opened (in review), or merged by code | `result`: one per run | `notice_finished` | `{result}`: "branch nucleus/run-4 pushed", "draft PR <url> (tests passed)", "merged into main" |
+
+`notice_reason_withheld` and `notice_withheld` stay (the secret guard's
+fixed texts). Removed keys: `notice_agent_replied`,
+`notice_agent_replied_plain`, `notice_held`, `notice_pr_opened`,
+`notice_failed`. `WorkTexts` does not refuse unknown keys (it never did),
+so a settings file that still sets them loads and they are ignored.
+
+### At most once, by the database
+
+`NewMessage.notice` is a `Notice { kind, key, text }`. `insert_message`
+writes `notice_kind` and `notice_key` with the message (for
+`NoticeKey::LatestStop` the key is a subquery on `run_transitions`, with
+the fixed value `no-stop` when there is none, so a NULL never escapes the
+index). The unique index `idx_run_notice (run_id, notice_kind,
+notice_key)` from migration 17 rejects a repeat; the insert is `INSERT OR
+IGNORE`, and an ignored row is inserted again without its notice, so the
+thread keeps the message and nothing is sent. No code reads first whether
+a notice was sent. `record_lead_turn` now logs the stop transition before
+it inserts the turn's messages, so the lead's last refused plan's notice
+is keyed by that stop.
+
+The viewing delay is unchanged: while the run's page was viewed in the
+last two minutes a notice waits (`wa_hold`) and is dropped if the operator
+acts on its event.
+
+### Changes in behaviour
+
+- A lead question no longer sends a preview of the lead's text, and the
+  rule "once until the operator answers" is replaced by "one per lead
+  turn": a lead turn started without an operator message (a refused plan's
+  retry) that ends with a question sends one more notice.
+- A run published as a branch, and a run merged by code, now send a
+  notice (before P13 only a draft PR did), with a thread note
+  ("✅ Finished: …" or "✅ Merged: …").
+- An in-review run whose pull request is merged later sends nothing more
+  (the `finished` key is per run).
+- Messages stored before P13 carry no kind; no notice is written for an
+  earlier event, since notices are written only where the event happens.
+- `run_link` writes `/work?run=<n>` (P12 left it at `?item=` because it is
+  outside the handler).
+- Removed: `reply_preview`, `without_canvas_blocks`,
+  `NOTICE_PREVIEW_CHARS`, `question_notice`, `agent_replied_notice`,
+  `store::question_notified`.
+
+Beyond the plan's file list: `core/src/work/store.rs` (the notice type and
+the insert) and `core/src/work/store/runs.rs` (the order in
+`record_lead_turn`); `messaging/whatsapp/` is unchanged.
+
+### Tests
+
+- `core/tests/work_test_instance_notices_it.rs`,
+  `two_notices_for_a_branch_run_and_three_when_blocked_once_merge_by_code_unreachable_here`:
+  a test instance with a scratch bare remote, result mode branch. Plan →
+  build → join → tests → review → branch: exactly two notices (plan ready,
+  finished). A run whose plan is refused until no retry is left (blocked
+  once), retried, then the same way: exactly three (blocked, plan ready,
+  finished). The test counts the run's rows of the outbound queue: the
+  test instance's drain (`messaging/whatsapp/src/file_transport.ts`)
+  writes one line of `memory/whatsapp-outbound.jsonl` per row and never
+  two for a row (its own tests), and it is TypeScript, which this Rust
+  test does not start.
+- `work::store::tests::a_notice_kind_and_key_is_sent_at_most_once_by_the_unique_index`:
+  a repeated kind and key is stored without a notice; two stops give two
+  notices; with the index dropped a repeat goes out.
+- The pipeline's notice tests use the three texts; the blocked notice's
+  key is the stop's transition id.

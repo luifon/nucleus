@@ -1368,22 +1368,6 @@ pub async fn viewed_within(pool: &SqlitePool, id: i64, secs: i64) -> Result<bool
         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < secs))
 }
 
-/// True when a question notice (an agent reply without a plan that sent,
-/// or would have sent, a WhatsApp notice) came after the operator's last
-/// message in run `id`'s thread: the operator was told once and has not
-/// answered yet.
-pub async fn question_notified(pool: &SqlitePool, id: i64) -> Result<bool> {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM run_messages
-          WHERE run_id = ?1 AND author = 'agent' AND plan_version IS NULL AND notice IS NOT NULL
-            AND id > COALESCE((SELECT MAX(id) FROM run_messages WHERE run_id = ?1 AND author = 'operator'), 0)",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await?;
-    Ok(n > 0)
-}
-
 /// The source of every event (`github`, `cli`, …), by event id: the run
 /// list's source filter.
 pub async fn event_sources(pool: &SqlitePool) -> Result<std::collections::HashMap<i64, String>> {
@@ -1556,8 +1540,57 @@ pub struct NewMessage<'a> {
     pub pending_agent: bool,
     /// The short notice sent to the operator's WhatsApp DM for this message;
     /// `None` sends nothing. The body itself never goes to WhatsApp.
-    pub notice: Option<String>,
+    pub notice: Option<Notice>,
 }
+
+/// The three kinds of WhatsApp notice of a run (ADR-049 P13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// The run waits for the operator in planning: a plan to approve or a
+    /// question of the lead. One per planning wait (per lead turn).
+    PlanReady,
+    /// The run stopped: held, failed or blocked. One per stop.
+    Blocked,
+    /// The run has its result: finished (a branch), in review (a draft
+    /// pull request) or merged. One per run.
+    Finished,
+}
+
+impl NoticeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeKind::PlanReady => "plan_ready",
+            NoticeKind::Blocked => "blocked",
+            NoticeKind::Finished => "finished",
+        }
+    }
+}
+
+/// What makes a notice distinct within its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeKey {
+    /// A key the caller knows (`lead:<task>`, `result`).
+    Text(String),
+    /// The id of the run's latest transition to held, failed or blocked,
+    /// read in the transaction that stores the message: the stop the
+    /// notice is about.
+    LatestStop,
+}
+
+/// A notice with its kind and key. The unique index
+/// `idx_run_notice (run_id, notice_kind, notice_key)` makes each one at most
+/// once: a second message with the same kind and key is stored without its
+/// notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub key: NoticeKey,
+    pub text: String,
+}
+
+/// The key `NoticeKey::LatestStop` takes when the run has no stop yet: a
+/// value, so that the unique index still applies (NULLs never collide).
+const NO_STOP_KEY: &str = "no-stop";
 
 /// Append a message to run `id`'s thread. Returns its id, or `None` when
 /// `external_ref` was seen before.
@@ -1583,24 +1616,50 @@ async fn insert_message(
 ) -> Result<Option<i64>> {
     // A Nucleus note is stored as one short line and its details.
     let (body, details) = if m.author == "nucleus" { split_note(m.body) } else { (m.body.to_string(), None) };
-    let res = sqlx::query(
-        "INSERT OR IGNORE INTO run_messages (run_id, at, author, via, body, external_ref, pending_agent, wa_state, notice, plan_version, details)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )
-    .bind(id)
-    .bind(crate::timestamp::now())
-    .bind(m.author)
-    .bind(m.via)
-    .bind(&body)
-    .bind(m.external_ref)
-    .bind(m.pending_agent as i64)
-    .bind(if m.notice.is_some() { None } else { Some("none") })
-    .bind(&m.notice)
-    .bind(plan_version)
-    .bind(&details)
-    .execute(&mut **tx)
-    .await?;
-    Ok((res.rows_affected() == 1).then(|| res.last_insert_rowid()))
+    let insert = |notice: Option<&Notice>| {
+        let (kind, key) = match notice.map(|n| (n.kind, &n.key)) {
+            Some((k, NoticeKey::Text(t))) => (Some(k.as_str()), Some(t.clone())),
+            Some((k, NoticeKey::LatestStop)) => (Some(k.as_str()), None),
+            None => (None, None),
+        };
+        sqlx::query(
+            "INSERT OR IGNORE INTO run_messages
+                    (run_id, at, author, via, body, external_ref, pending_agent, wa_state, notice, plan_version, details, notice_kind, notice_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                     CASE WHEN ?12 IS NULL THEN NULL
+                          ELSE COALESCE(?13, (SELECT CAST(MAX(id) AS TEXT) FROM run_transitions
+                                               WHERE run_id = ?1 AND to_stage IN ('held', 'failed', 'blocked')), ?14) END)",
+        )
+        .bind(id)
+        .bind(crate::timestamp::now())
+        .bind(m.author)
+        .bind(m.via)
+        .bind(body.clone())
+        .bind(m.external_ref)
+        .bind(m.pending_agent as i64)
+        .bind(if notice.is_some() { None } else { Some("none") })
+        .bind(notice.map(|n| n.text.clone()))
+        .bind(plan_version)
+        .bind(details.clone())
+        .bind(kind)
+        .bind(key)
+        .bind(NO_STOP_KEY)
+    };
+    let res = insert(m.notice.as_ref()).execute(&mut **tx).await?;
+    if res.rows_affected() == 1 {
+        return Ok(Some(res.last_insert_rowid()));
+    }
+    // Ignored: the same external reference was stored before, or this
+    // notice's kind and key were (the unique index). The message is stored
+    // without the notice; a repeated external reference is ignored again.
+    if let Some(n) = &m.notice {
+        let res = insert(None).execute(&mut **tx).await?;
+        if res.rows_affected() == 1 {
+            tracing::info!(run = id, kind = n.kind.as_str(), "work: a notice of this kind and key was sent before; the message is stored without it");
+            return Ok(Some(res.last_insert_rowid()));
+        }
+    }
+    Ok(None)
 }
 
 /// Every accepted plan version of run `id`, oldest first.
@@ -2265,6 +2324,48 @@ pub(crate) mod tests {
         unread(&pool, it.id, "t1").await.unwrap();
         assert!(messages(&pool, it.id).await.unwrap().iter().all(|m| m.pending_agent == 1));
         set_wa_queued(&pool, b, 7).await.unwrap();
+    }
+
+    /// ADR-049 P13: each notice kind and key is sent at most once, by the
+    /// unique index: a repeated notice leaves its message in the thread
+    /// without a notice. Without the index both would go out.
+    #[tokio::test]
+    async fn a_notice_kind_and_key_is_sent_at_most_once_by_the_unique_index() {
+        use crate::work::run_state::{RunEvent as RE, Who};
+        let (_d, pool) = temp_db().await;
+        let (ev, _, _) = upsert_event(&pool, &issue(3, &["nucleus"], "open")).await.unwrap();
+        let it = new_run(&pool, &ev, "labeled:1").await.unwrap();
+        let m = |kind: NoticeKind, key: NoticeKey, body: &'static str| NewMessage {
+            author: "nucleus",
+            via: "pipeline",
+            body,
+            external_ref: None,
+            pending_agent: false,
+            notice: Some(Notice { kind, key, text: format!("notice {body}") }),
+        };
+        let sent = |pool: SqlitePool| async move {
+            messages(&pool, it.id).await.unwrap().into_iter().filter(|m| m.wa_state.is_none()).map(|m| m.body).collect::<Vec<_>>()
+        };
+        let fin = || NoticeKey::Text("result".into());
+        add_message(&pool, it.id, m(NoticeKind::Finished, fin(), "one")).await.unwrap().unwrap();
+        let again = add_message(&pool, it.id, m(NoticeKind::Finished, fin(), "two")).await.unwrap();
+        assert!(again.is_some(), "the message itself is stored");
+        // The same key of another kind is another notice.
+        add_message(&pool, it.id, m(NoticeKind::PlanReady, fin(), "three")).await.unwrap().unwrap();
+        assert_eq!(sent(pool.clone()).await, ["one", "three"]);
+        // A stop notice takes the latest stop's transition as its key: one
+        // per stop.
+        assert!(advance_run(&pool, it.id, RunState::Queued, RE::StepFailed, Who::Code, "boom", vec![], None).await.unwrap());
+        add_message(&pool, it.id, m(NoticeKind::Blocked, NoticeKey::LatestStop, "stop1")).await.unwrap();
+        add_message(&pool, it.id, m(NoticeKind::Blocked, NoticeKey::LatestStop, "stop1-again")).await.unwrap();
+        assert!(advance_run(&pool, it.id, RunState::Failed, RE::Retry { stopped_in: RunState::Queued }, Who::Operator, "retry", vec![], None).await.unwrap());
+        assert!(advance_run(&pool, it.id, RunState::Queued, RE::StepFailed, Who::Code, "boom", vec![], None).await.unwrap());
+        add_message(&pool, it.id, m(NoticeKind::Blocked, NoticeKey::LatestStop, "stop2")).await.unwrap();
+        assert_eq!(sent(pool.clone()).await, ["one", "three", "stop1", "stop2"]);
+        // The index is what holds it: without it, a repeat goes out.
+        sqlx::query("DROP INDEX idx_run_notice").execute(&pool).await.unwrap();
+        add_message(&pool, it.id, m(NoticeKind::Finished, fin(), "four")).await.unwrap();
+        assert!(sent(pool.clone()).await.contains(&"four".to_string()));
     }
 
     #[tokio::test]

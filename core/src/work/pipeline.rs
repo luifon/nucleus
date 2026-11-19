@@ -29,7 +29,7 @@ use super::hidden;
 use super::publish::{self, SecretGuard, Verdict};
 use super::run_state;
 use super::run_state::{RunEvent as RE, RunState as RS, Who};
-use super::store::{self, Run, NewMessage, Val};
+use super::store::{self, Notice, NoticeKey, NoticeKind, Run, NewMessage, Val};
 use super::{clip, fill, fill_once, one_line};
 use crate::config::{WorkConfig, WorkRepo, Settings, TasksConfig};
 use crate::tasks::{self, NewTask, Scope, TaskStatus, WorkerProfile};
@@ -2173,7 +2173,7 @@ fn fill_vars(template: &str, vars: &[(&'static str, String)]) -> String {
 
 /// A message from Nucleus in the run's thread (the dashboard), with the
 /// short `notice` it sends to the operator's WhatsApp DM (`None`: nothing).
-async fn note(ctx: &Ctx, n: i64, text: &str, notice: Option<String>) -> Result<()> {
+async fn note(ctx: &Ctx, n: i64, text: &str, notice: Option<Notice>) -> Result<()> {
     store::add_message(
         &ctx.db,
         n,
@@ -2184,7 +2184,7 @@ async fn note(ctx: &Ctx, n: i64, text: &str, notice: Option<String>) -> Result<(
 }
 
 /// `note` with a dedup reference, for notes a crashed step could repeat.
-async fn note_once(ctx: &Ctx, n: i64, text: &str, external_ref: &str, notice: Option<String>) -> Result<()> {
+async fn note_once(ctx: &Ctx, n: i64, text: &str, external_ref: &str, notice: Option<Notice>) -> Result<()> {
     store::add_message(
         &ctx.db,
         n,
@@ -2416,7 +2416,8 @@ async fn hold(ctx: &Ctx, run: &Run, found: &hidden::Hold, fp: &str) -> Result<()
             &run_vars(ctx, &it),
             &[("count", &findings.len().to_string()), ("kinds", &kinds), ("findings", &lines.join("\n")), ("code", code)],
         );
-        let notice = notice(ctx, &ctx.cfg.texts.notice_held, &it, &[("count", &findings.len().to_string())]).await;
+        let why = format!("its issue text has {} piece(s) of content GitHub's page does not show; no agent runs until you release or cancel it", findings.len());
+        let notice = stop_notice(ctx, &it, &why).await;
         note_once(ctx, run.id, &text, &format!("held:{}:{fp}", run.id), Some(notice)).await?;
     }
     Ok(())
@@ -3002,17 +3003,15 @@ pub const NOT_MERGED_WATCH_DAYS: i64 = 30;
 
 /// Longest issue title in a notice.
 const NOTICE_TITLE_CHARS: usize = 80;
-/// The agent-reply preview in a notice: about this many characters, cut at
-/// a word boundary.
-pub const NOTICE_PREVIEW_CHARS: usize = 200;
 /// Longest reason (an error, a stale cause) in a notice.
 const NOTICE_REASON_CHARS: usize = 160;
 
-/// The run's dashboard page, `<NUCLEUS_PUBLIC_URL>/work?item=<n>`; empty
-/// when `NUCLEUS_PUBLIC_URL` is unset.
+/// The run's dashboard page, `<NUCLEUS_PUBLIC_URL>/work?run=<n>`; empty
+/// when `NUCLEUS_PUBLIC_URL` is unset. (Links sent before ADR-049 P12 say
+/// `?item=<n>`; the dashboard redirects them.)
 pub fn run_link(public_url: Option<&str>, n: i64) -> String {
     match public_url.map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty()) {
-        Some(base) => format!("{base}/work?item={n}"),
+        Some(base) => format!("{base}/work?run={n}"),
         None => String::new(),
     }
 }
@@ -3023,8 +3022,7 @@ pub fn run_link(public_url: Option<&str>, n: i64) -> String {
 /// (when the template uses it) before any normalization, and then the
 /// finished notice; a hit on either sends the fixed `notice_withheld` text
 /// instead. `extra` values must already be safe: each comes from a function
-/// that scanned its raw source first ([`agent_replied_notice`],
-/// [`notice_reason`]) or from code.
+/// that scanned its raw source first ([`notice_reason`]) or from code.
 async fn notice(ctx: &Ctx, template: &str, run: &Run, extra: &[(&str, &str)]) -> String {
     let raw_title_hit = template.contains("{title}") && matches!(ctx.guard.scan(&run.title).await, Verdict::Hit(_));
     // The link comes from the operator's own `NUCLEUS_PUBLIC_URL`, an `.env`
@@ -3049,74 +3047,47 @@ pub fn build_notice(public_url: Option<&str>, template: &str, n: i64, title: &st
     one_line(&fill_once(template, &vars))
 }
 
-/// The start of an agent reply for a notice: WhatsApp's formatting
-/// characters (`*`, `_`, `~`, backticks) and line-start quote and heading
-/// marks removed, on one line, at most about [`NOTICE_PREVIEW_CHARS`]
-/// characters, cut at a word boundary and marked with `…`. `None` when
-/// nothing is left.
-pub fn reply_preview(text: &str) -> Option<String> {
-    let text = without_canvas_blocks(text);
-    let lines: Vec<String> = text
-        .lines()
-        .map(|l| l.trim_start().trim_start_matches(['>', '#']).chars().filter(|c| !matches!(c, '*' | '_' | '~' | '`')).collect())
-        .collect();
-    let line = publish::plain_line(&lines.join(" "), usize::MAX);
-    if line.is_empty() {
-        return None;
-    }
-    if line.chars().count() <= NOTICE_PREVIEW_CHARS {
-        return Some(line);
-    }
-    let head: String = line.chars().take(NOTICE_PREVIEW_CHARS).collect();
-    let cut = match head.rfind(char::is_whitespace) {
-        Some(i) if i > NOTICE_PREVIEW_CHARS / 2 => &head[..i],
-        _ => head.as_str(),
+/// The plan-ready notice (ADR-049 P13): the run waits for the operator in
+/// planning after lead turn `task`. One per lead turn: the key is the
+/// turn. No lead text: `{waiting}` names a plan version or a question.
+async fn plan_ready_notice(ctx: &Ctx, run: &Run, task: &str, plan_version: Option<i64>) -> Notice {
+    let waiting = match plan_version {
+        Some(v) => format!("plan v{v} is ready to approve"),
+        None => "the lead asked you a question".to_string(),
     };
-    Some(format!("{}…", cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))))
+    Notice {
+        kind: NoticeKind::PlanReady,
+        key: NoticeKey::Text(format!("lead:{task}")),
+        text: notice(ctx, &ctx.cfg.texts.notice_plan_ready, run, &[("waiting", &waiting)]).await,
+    }
 }
 
-/// `text` with each canvas block (ADR-012, a question the agent asks with
-/// options) replaced by a short marker: WhatsApp cannot show the options,
-/// and the block's markup would fill the preview.
-fn without_canvas_blocks(text: &str) -> String {
-    const OPEN: &str = "<canvas ";
-    const CLOSE: &str = "</canvas>";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(OPEN) {
-        let Some(len) = rest[start..].find(CLOSE) else { break };
-        out.push_str(&rest[..start]);
-        out.push_str(" [a question with options on the dashboard] ");
-        rest = &rest[start + len + CLOSE.len()..];
+/// The stop notice (ADR-049 P13) of `run`, now held, failed or blocked:
+/// its state in words and `why` (shortened and scanned by
+/// [`notice_reason`]). Keyed by the stop's transition, so one per stop.
+async fn stop_notice(ctx: &Ctx, run: &Run, why: &str) -> Notice {
+    let stage = run.failed_stage.clone().unwrap_or_else(|| "?".into());
+    let state = match run.run_state() {
+        Some(RS::Held) => "held".to_string(),
+        Some(RS::Failed) => format!("failed in {stage}"),
+        _ => format!("blocked in {stage}"),
+    };
+    let reason = notice_reason(ctx, why).await;
+    Notice {
+        kind: NoticeKind::Blocked,
+        key: NoticeKey::LatestStop,
+        text: notice(ctx, &ctx.cfg.texts.notice_blocked, run, &[("state", &state), ("reason", &reason)]).await,
     }
-    out.push_str(rest);
-    out
 }
 
-/// The notice for a refinement reply without a plan. The secret guard reads
-/// the raw reply first, before any normalization (the preview replaces `@`
-/// and removes formatting, which would hide an address or a key from the
-/// guard's patterns): a hit anywhere in it sends the notice without a
-/// preview. [`notice`] then scans the finished notice.
-/// The notice for a refinement reply that leaves the run waiting for the
-/// operator (the agent asks him something): sent at most once until he
-/// answers, so a second reply before his answer sends nothing.
-async fn question_notice(ctx: &Ctx, run: &Run, reply: &str) -> Result<Option<String>> {
-    if store::question_notified(&ctx.db, run.id).await? {
-        return Ok(None);
-    }
-    Ok(Some(agent_replied_notice(ctx, run, reply).await))
-}
-
-async fn agent_replied_notice(ctx: &Ctx, run: &Run, reply: &str) -> String {
-    let t = &ctx.cfg.texts;
-    if let Verdict::Hit(cats) = ctx.guard.scan(reply).await {
-        tracing::warn!(run = run.id, ?cats, "work: the reply preview was withheld by the secret guard");
-        return notice(ctx, &t.notice_agent_replied_plain, run, &[]).await;
-    }
-    match reply_preview(reply) {
-        Some(p) => notice(ctx, &t.notice_agent_replied, run, &[("preview", &p)]).await,
-        None => notice(ctx, &t.notice_agent_replied_plain, run, &[]).await,
+/// The finished notice (ADR-049 P13): the run's result (`result`, built by
+/// code from a pull request URL, a branch name or the default branch). One
+/// per run: an in-review run merged later sends nothing more.
+async fn finished_notice(ctx: &Ctx, run: &Run, result: &str) -> Notice {
+    Notice {
+        kind: NoticeKind::Finished,
+        key: NoticeKey::Text("result".into()),
+        text: notice(ctx, &ctx.cfg.texts.notice_finished, run, &[("result", result)]).await,
     }
 }
 

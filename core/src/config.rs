@@ -1857,27 +1857,24 @@ pub struct WorkTexts {
     // and the agent asking a question, once until the operator answers; none
     // while the item's page is open on the dashboard):
     // one line, code-owned, never a plan, an agent reply or a finding list.
-    // `{link}` is the item's dashboard page (`NUCLEUS_PUBLIC_URL` +
-    // `/work?item=<n>`), empty when NUCLEUS_PUBLIC_URL is unset; `{title}`
-    // is the issue title on one line, at most 80 characters.
-    /// The lead asks the operator something: a reply without a
-    /// plan, at most once until he answers (`{preview}`: the first
-    /// ~200 characters of the reply, cut at a word boundary, formatting
-    /// removed, passed through the secret guard).
-    pub notice_agent_replied: String,
-    /// The same when the preview was withheld (the secret guard found
-    /// something in it, or it is empty).
-    pub notice_agent_replied_plain: String,
-    /// Plan `{version}` is ready to approve.
+    // The three WhatsApp notices of a run (ADR-049 P13). Each is code-owned
+    // text: no plan, agent or issue text. `{link}` is the run's dashboard
+    // page (`NUCLEUS_PUBLIC_URL` + `/work?run=<n>`), empty when
+    // NUCLEUS_PUBLIC_URL is unset; `{title}` is the issue title on one
+    // line, at most 80 characters. The keys removed by P13
+    // (`notice_agent_replied`, `notice_agent_replied_plain`,
+    // `notice_held`, `notice_pr_opened`, `notice_failed`) are ignored when a
+    // settings file still sets them.
+    /// The run waits for the operator in planning (`{waiting}`: "plan v3 is
+    /// ready to approve" or "the lead asked you a question").
     pub notice_plan_ready: String,
-    /// Held for hidden content (`{count}` findings; never the findings).
-    pub notice_held: String,
-    /// The draft PR is open (`{pr_url}`, `{tests}`).
-    pub notice_pr_opened: String,
-    /// Blocked (`{reason}`: one line, at most 160 characters).
+    /// The run stopped: held, failed or blocked (`{state}`: "held",
+    /// "failed in testing", "blocked in publishing"; `{reason}`: one line,
+    /// at most 160 characters, or the hidden-content count of a hold).
     pub notice_blocked: String,
-    /// Failed (`{failed_in}`, `{reason}`).
-    pub notice_failed: String,
+    /// The run has its result (`{result}`: "draft PR <url> (tests passed)",
+    /// "branch nucleus/run-<n> pushed", "merged into <branch>").
+    pub notice_finished: String,
     /// The `{reason}` of a notice when the secret guard found something in
     /// the real reason (the dashboard shows it).
     pub notice_reason_withheld: String,
@@ -2006,19 +2003,13 @@ impl Default for WorkTexts {
             reply_saved_not_in_planning: "Your message is saved in item #{n}'s thread. The item is in the {stage} \
                                             state, not in planning, so no agent reads it."
                 .into(),
-            notice_agent_replied: "💬 Item #{n}: the agent asks: \"{preview}\" Answer on the dashboard. {link}".into(),
-            notice_agent_replied_plain: "💬 Item #{n}: the agent has a question for you on the dashboard. {link}".into(),
-            notice_plan_ready: "📋 Item #{n}: plan v{version} is ready to approve. Read it on the dashboard, then approve \
-                                it there or tell me here. {link}"
+            notice_plan_ready: "📋 Run #{n} waits for you: {waiting}. Read it on the dashboard, then decide there or \
+                                tell me here. {link}"
                 .into(),
-            notice_held: "🔍 Item #{n} is held: its issue text has {count} piece(s) of content that GitHub's page does \
-                          not show. No agent runs until you release or cancel it. {link}"
-                .into(),
-            notice_pr_opened: "📬 Item #{n}: draft PR opened: {pr_url} (tests: {tests}). {link}".into(),
-            notice_blocked: "🛑 Item #{n} is blocked: {reason} {link}".into(),
-            notice_failed: "⚠️ Item #{n} failed during {failed_in}: {reason} {link}".into(),
+            notice_blocked: "🛑 Run #{n} stopped ({state}): {reason} {link}".into(),
+            notice_finished: "✅ Run #{n} is done: {result}. {link}".into(),
             notice_reason_withheld: "the reason is on the dashboard.".into(),
-            notice_withheld: "Item #{n} has an update on the dashboard. {link}".into(),
+            notice_withheld: "Run #{n} has an update on the dashboard. {link}".into(),
             group_messages_dropped: "Issue-pipeline items no longer use WhatsApp groups, so these messages of yours from \
                                      an item's group were not handled: {messages}. If one of them was a decision or a \
                                      message for the agent, send it again here, starting with the item's #n."

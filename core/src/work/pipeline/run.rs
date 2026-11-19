@@ -1613,7 +1613,11 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
     }
     if !draft_pr {
         let why = format!("branch {branch} pushed at {}", short(integ));
-        store::advance_run(&ctx.db, run.id, RS::Publishing, RE::BranchPushed, Who::Code, &why, vec![], None).await?;
+        if store::advance_run(&ctx.db, run.id, RS::Publishing, RE::BranchPushed, Who::Code, &why, vec![], None).await? {
+            let it = store::run(&ctx.db, run.id).await?;
+            let notice = finished_notice(ctx, &it, &format!("branch {branch} pushed")).await;
+            note_once(ctx, run.id, &format!("✅ Finished: {why}."), &format!("finished:{}", run.id), Some(notice)).await?;
+        }
         return Ok(());
     }
     let repo = repo_cfg(ctx, run)?;
@@ -1658,7 +1662,8 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
     if store::advance_run(&ctx.db, run.id, RS::Publishing, RE::DraftPrOpened, Who::Code, &why, set, None).await? {
         let it = store::run(&ctx.db, run.id).await?;
         let tests = it.tests_status.clone().unwrap_or_else(|| "not_run".into());
-        let notice = notice(ctx, &ctx.cfg.texts.notice_pr_opened, &it, &[("pr_url", &url), ("tests", &tests)]).await;
+        let tests_words = if tests == "not_run" { "no test command".to_string() } else { format!("tests {tests}") };
+        let notice = finished_notice(ctx, &it, &format!("draft PR {url} ({tests_words})")).await;
         note_once(
             ctx,
             run.id,
@@ -1716,7 +1721,7 @@ async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote
 
 async fn record_merged(ctx: &Ctx, run: &Run, integ: &str, default: &str) -> Result<()> {
     let why = format!("{default} fast-forwarded to {}, the tested commit", short(integ));
-    store::advance_run(
+    let moved = store::advance_run(
         &ctx.db,
         run.id,
         RS::Publishing,
@@ -1728,6 +1733,11 @@ async fn record_merged(ctx: &Ctx, run: &Run, integ: &str, default: &str) -> Resu
     )
     .await?;
     tracing::info!(run = run.id, "work: run merged by a fast-forward push");
+    if moved {
+        let it = store::run(&ctx.db, run.id).await?;
+        let notice = finished_notice(ctx, &it, &format!("merged into {default}")).await;
+        note_once(ctx, run.id, &format!("✅ Merged: {why}."), &format!("finished:{}", run.id), Some(notice)).await?;
+    }
     Ok(())
 }
 
