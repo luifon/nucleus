@@ -44,6 +44,7 @@ pub mod gates;
 pub mod git;
 pub mod github;
 pub mod hidden;
+pub mod notice;
 pub mod join;
 pub mod levels;
 pub mod merge;

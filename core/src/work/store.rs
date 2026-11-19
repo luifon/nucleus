@@ -734,7 +734,10 @@ UPDATE items SET state = 'collected', current_task_id = NULL
  WHERE state = 'built' AND build_status IS NULL AND head_sha IS NOT NULL
    AND run_id IN (SELECT id FROM runs WHERE stage NOT IN ('in_review', 'not_merged', 'merged', 'finished', 'closed', 'cancelled', 'stale'));";
 
-pub const SCHEMA_VERSION: i64 = 25;
+/// The highest migration of work.db (review P11F-02): a reader (the
+/// dashboard) treats a database below it as not ready.
+/// `schema_version_is_the_highest_migration` keeps it equal to the ledger.
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -1098,7 +1101,9 @@ pub struct Run {
     pub plan_refusals: i64,
     /// The result mode of the latest plan version of a run on the run
     /// states (`merge`, `branch`, `draft_pr`), from its validated plan;
-    /// `None` without one. The dashboard's decision board reads it.
+    /// `draft_pr` for a text plan kept by migration 25 (the mode its
+    /// approval gives); `None` without a plan. The dashboard's decision
+    /// board reads it.
     pub plan_result_mode: Option<String>,
 }
 
@@ -1223,7 +1228,7 @@ const RUN_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, error
     created_at, updated_at, closed_at, rev_title, rev_body, revision_hash, gate_event_id, label_event_id, \
     gate_actor, gate_at, stale_reason, base_sha, pushed_sha, hold_stage, hold_json, hold_hash, held_at, \
     released_hash, released_at, released_via, plan_refused_chars, plan_refusals, \
-    (SELECT json_extract(p.plan_json, '$.result_mode') FROM plan_versions p WHERE p.run_id = runs.id AND p.version = runs.plan_version) \
+    (SELECT COALESCE(json_extract(p.plan_json, '$.result_mode'), 'draft_pr') FROM plan_versions p WHERE p.run_id = runs.id AND p.version = runs.plan_version) \
     AS plan_result_mode";
 
 /// What a new run is bound to: the event's revision and the gate event.
@@ -2522,6 +2527,13 @@ pub(crate) mod tests {
     /// ADR-049 P13: each notice kind and key is sent at most once, by the
     /// unique index: a repeated notice leaves its message in the thread
     /// without a notice. Without the index both would go out.
+    /// Review P11F-02: the constant readers check equals the highest
+    /// migration.
+    #[test]
+    fn schema_version_is_the_highest_migration() {
+        assert_eq!(Some(SCHEMA_VERSION), MIGRATIONS.iter().map(|m| m.version).max());
+    }
+
     #[tokio::test]
     async fn a_notice_kind_and_key_is_sent_at_most_once_by_the_unique_index() {
         use crate::work::run_state::{RunEvent as RE, Who};

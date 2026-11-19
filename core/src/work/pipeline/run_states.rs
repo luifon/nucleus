@@ -118,7 +118,7 @@ pub(super) async fn fail(ctx: &Ctx, run: &Run, from: RS, error: &str) -> Result<
     }
     if store::advance_run(&ctx.db, run.id, from, RE::StepFailed, Who::Code, error, set, None).await? {
         let it = store::run(&ctx.db, run.id).await?;
-        let notice = stop_notice(ctx, &it, error).await;
+        let notice = stop_notice(ctx, &it, crate::work::notice::StopReason::StepFailed).await;
         note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_failed, &run_vars(ctx, &it)), Some(notice)).await?;
     }
     Ok(())
@@ -272,7 +272,7 @@ pub(super) async fn look_up_publication(ctx: &Ctx, run: &Run, state: RS, old: St
             }
             let it = store::run(&ctx.db, run.id).await?;
             note(ctx, run.id, &c.note, None).await?;
-            let notice = finished_notice(ctx, &it, &format!("draft PR {url}")).await;
+            let notice = finished_notice(ctx, &it, crate::work::notice::ResultKind::EarlierPrFound).await;
             note_once(ctx, run.id, &format!("✅ {why}."), &format!("finished:{}", run.id), Some(notice)).await?;
         }
         return Ok(());
@@ -306,7 +306,10 @@ pub(super) async fn look_up_publication(ctx: &Ctx, run: &Run, state: RS, old: St
 pub(super) async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> Result<()> {
     if store::advance_run(&ctx.db, run.id, from, ev, Who::Code, why, vec![("error", why.into())], None).await? {
         let it = store::run(&ctx.db, run.id).await?;
-        let notice = stop_notice(ctx, &it, why).await;
+        // The reason kind of the stop event (a closed list); `why` stays in
+        // the stored reason and on the run page.
+        let kind = crate::work::notice::StopReason::of(ev.kind()).unwrap_or(crate::work::notice::StopReason::StepFailed);
+        let notice = stop_notice(ctx, &it, kind).await;
         note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_blocked, &run_vars(ctx, &it)), Some(notice)).await?;
     }
     Ok(())
@@ -403,7 +406,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
             let auto = code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence);
             let n = (!auto).then_some(());
             let notice = match n {
-                Some(()) => Some(plan_ready_notice(ctx, run, task, Some(next)).await),
+                Some(()) => Some(plan_ready_notice(ctx, run, task, crate::work::notice::WaitKind::Plan).await),
                 None => None,
             };
             let text = planning::render(&plan);
@@ -431,7 +434,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
         }
         None => {
             set.push(("plan_refusals", 0i64.into()));
-            (Some(plan_ready_notice(ctx, run, task, None).await), None, false)
+            (Some(plan_ready_notice(ctx, run, task, crate::work::notice::WaitKind::Question).await), None, false)
         }
     };
     let carried = accepted.as_ref().map(|_| next);
@@ -440,11 +443,11 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
         carried,
     )];
     let blocked_notice = match &refusal {
-        Some((RE::PlanRefusedNoRetryLeft, why)) => {
+        Some((RE::PlanRefusedNoRetryLeft, _)) => {
             // The run is blocked by this turn (logged before the messages):
             // the notice names that state.
             let stopped = Run { stage: RS::Blocked.as_str().into(), failed_stage: Some(RS::Planning.as_str().into()), ..run.clone() };
-            Some(stop_notice(ctx, &stopped, why).await)
+            Some(stop_notice(ctx, &stopped, crate::work::notice::StopReason::PlanRefused).await)
         }
         _ => None,
     };

@@ -242,3 +242,15 @@ describe("runner and model (ADR-049 C2)", () => {
     expect(html).not.toContain("<b>hard");
   });
 });
+
+describe("conflicted paths are bounded (review P12-03)", () => {
+  test("the page lists the paths it got and counts the rest", () => {
+    const v = {
+      ...threeItemRun(),
+      items: [fixtureRunItem({ state: "conflict", conflict_files: ["a.rs", "b.rs"], conflict_more: 7, conflict_sha: "c".repeat(40) })],
+    };
+    const html = render(<RunParts run={fixtureItem()} view={v} />);
+    expect(html).toContain("in 9 files");
+    expect(html).toContain("and 7 more");
+  });
+});

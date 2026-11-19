@@ -1529,40 +1529,39 @@ async fn decide_mode(ctx: &Ctx, run: &Run, mirror: &Path, facts: &store::GateFac
     if requested != "merge" {
         return Ok((requested, None));
     }
-    if !repo.allow_merge {
-        return Ok(("branch".into(), Some("merge is not allowed for this repository (allow_merge = false)".into())));
-    }
-    // Review S-09: a repository whose commands may run unsandboxed can
-    // write every run's gate rows, so while any repository of this instance
-    // allows that, no repository is merged by code.
-    if let Some(why) = ctx.cfg.merge_blocked_by_unsandboxed() {
-        return Ok(("branch".into(), Some(why)));
-    }
-    let base = run.base_sha.clone().context("the run has no base commit")?;
-    if let Some(why) = merge::forced_branch(mirror, &base, integ, &repo.install_paths, repo.migration_paths.as_deref().unwrap_or(&[])).await? {
-        return Ok(("branch".into(), Some(why)));
-    }
-    let g = gates_of(facts);
-    if g.tests != gates::Gate::Passed {
-        return Ok(("branch".into(), Some("no test command ran on the joined work; a merge needs passing tests".into())));
-    }
-    if !g.sandboxed {
-        return Ok(("branch".into(), Some("the build checks or the test run did not run sandboxed; a merge needs sandboxed commands".into())));
+    // The reasons from the one shared function (review P12-01): the run
+    // page shows the same list from the same inputs.
+    let inputs = merge_inputs(ctx, repo, run, mirror, integ).await?;
+    let blocks = gates::merge_blocks(&inputs, facts);
+    if let Some(b) = blocks.iter().find(|b| **b != gates::MergeBlock::IndependentPending) {
+        return Ok(("branch".into(), Some(b.text())));
     }
     // The independent review (review P9-04): when none of the exact
     // integration commit exists, it runs now; when it cannot be completed,
     // for any reason, the run is published as branch, never blocked.
-    if g.independent == gates::Gate::Pending {
+    if !blocks.is_empty() {
         if let Some(why) = independent_review(ctx, run, mirror, integ).await? {
             return Ok(("branch".into(), Some(format!("the independent review could not be completed: {why}"))));
         }
     }
     let facts = store::gate_facts(&ctx.db, run.id).await?;
-    match gates_of(&facts).independent {
-        gates::Gate::Passed => Ok(("merge".into(), None)),
-        gates::Gate::Failed => Ok(("branch".into(), Some(format!("the independent review found {} high finding(s)", facts.independent_high.unwrap_or(0))))),
-        _ => Ok(("branch".into(), Some("no independent review of the joined work exists".into()))),
+    match gates::merge_blocks(&inputs, &facts).first() {
+        None => Ok(("merge".into(), None)),
+        Some(gates::MergeBlock::IndependentPending) => Ok(("branch".into(), Some("no independent review of the joined work exists".into()))),
+        Some(b) => Ok(("branch".into(), Some(b.text()))),
     }
+}
+
+/// The inputs of [`gates::merge_blocks`] besides the stored facts: the
+/// repository's `allow_merge`, the instance-wide unsandboxed rule (review
+/// S-09) and the forced-branch check on `base..integ`.
+async fn merge_inputs(ctx: &Ctx, repo: &WorkRepo, run: &Run, mirror: &Path, integ: &str) -> Result<gates::MergeInputs> {
+    let base = run.base_sha.clone().context("the run has no base commit")?;
+    Ok(gates::MergeInputs {
+        allow_merge: repo.allow_merge,
+        unsandboxed: ctx.cfg.merge_blocked_by_unsandboxed(),
+        forced: merge::forced_branch(mirror, &base, integ, &repo.install_paths, repo.migration_paths.as_deref().unwrap_or(&[])).await?,
+    })
 }
 
 /// One review by the reviewer of another vendor (review P9-04), with the
@@ -1726,7 +1725,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
         let why = format!("branch {branch} pushed at {}", short(integ));
         if store::advance_run(&ctx.db, run.id, RS::Publishing, RE::BranchPushed, Who::Code, &why, vec![], None).await? {
             let it = store::run(&ctx.db, run.id).await?;
-            let notice = finished_notice(ctx, &it, &format!("branch {branch} pushed")).await;
+            let notice = finished_notice(ctx, &it, crate::work::notice::ResultKind::BranchPushed).await;
             note_once(ctx, run.id, &format!("✅ Finished: {why}."), &format!("finished:{}", run.id), Some(notice)).await?;
         }
         return Ok(());
@@ -1773,8 +1772,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
     if store::advance_run(&ctx.db, run.id, RS::Publishing, RE::DraftPrOpened, Who::Code, &why, set, None).await? {
         let it = store::run(&ctx.db, run.id).await?;
         let tests = it.tests_status.clone().unwrap_or_else(|| "not_run".into());
-        let tests_words = if tests == "not_run" { "no test command".to_string() } else { format!("tests {tests}") };
-        let notice = finished_notice(ctx, &it, &format!("draft PR {url} ({tests_words})")).await;
+        let notice = finished_notice(ctx, &it, crate::work::notice::ResultKind::DraftPrOpened).await;
         note_once(
             ctx,
             run.id,
@@ -1846,7 +1844,7 @@ async fn record_merged(ctx: &Ctx, run: &Run, integ: &str, default: &str) -> Resu
     tracing::info!(run = run.id, "work: run merged by a fast-forward push");
     if moved {
         let it = store::run(&ctx.db, run.id).await?;
-        let notice = finished_notice(ctx, &it, &format!("merged into {default}")).await;
+        let notice = finished_notice(ctx, &it, crate::work::notice::ResultKind::Merged).await;
         note_once(ctx, run.id, &format!("✅ Merged: {why}."), &format!("finished:{}", run.id), Some(notice)).await?;
     }
     Ok(())

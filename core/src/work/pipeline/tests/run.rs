@@ -907,7 +907,7 @@ async fn a_crash_before_a_conflict_is_recorded_is_continued_by_the_next_tick() {
 
 // ── P9: tests, review and the gates ────────────────────────────────────
 
-fn review_block(json: &str) -> String {
+pub(super) fn review_block(json: &str) -> String {
     format!("I read the diff.\n===REVIEW===\n{json}\n===END REVIEW===\n")
 }
 
@@ -1547,9 +1547,9 @@ async fn draft_pr_pushes_the_run_branch_and_opens_a_draft_pull_request() {
 
 /// A reviewer of another vendor that answers with `reply` and keeps the
 /// prompts it got.
-struct FakeReviewer {
-    reply: String,
-    prompts: std::sync::Mutex<Vec<String>>,
+pub(super) struct FakeReviewer {
+    pub(super) reply: String,
+    pub(super) prompts: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -2099,4 +2099,56 @@ async fn a_fix_item_records_hard_and_without_a_table_the_default() {
     ];
     want.sort();
     assert_eq!(choice_links(&f, &task).await, want, "no provider link without a table");
+}
+
+/// Review P12-01: the run page's "not merged by code" and the pipeline's
+/// decision come from one function over the same stored facts. For each
+/// case, the page's first reason before publishing is the reason the
+/// pipeline publishes the run as branch with; a run that merges shows only
+/// the pending independent review, then nothing.
+#[tokio::test]
+async fn the_page_and_the_pipeline_agree_on_why_a_run_is_not_merged() {
+    // (setup, the reason the pipeline must give; None = merged)
+    type Setup = fn(&mut Fixture);
+    let cases: Vec<(&str, Setup, bool, Option<&str>)> = vec![
+        ("forced branch", |f| f.ctx.cfg.repos[0].install_paths = vec!["a.txt".into()], true, Some("matches install_paths")),
+        ("merge not allowed", |_| {}, true, Some("allow_merge = false")),
+        ("older proof version", |_| {}, true, Some("did not run sandboxed")),
+        ("merged", |_| {}, true, None),
+    ];
+    for (name, setup, sandboxed, want) in cases {
+        let mut f = fixture().await;
+        f.ctx.cfg.repos[0].allow_merge = true;
+        setup(&mut f);
+        f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
+        merge_ready(&f, sandboxed).await;
+        if name == "merge not allowed" {
+            f.ctx.cfg.repos[0].allow_merge = false;
+        }
+        if name == "older proof version" {
+            sqlx::query("UPDATE runs SET tests_sandbox_rule = ?1 WHERE id = 1")
+                .bind(crate::work::gates::SANDBOX_PROOF_VERSION - 1)
+                .execute(&f.ctx.db)
+                .await
+                .unwrap();
+        }
+        let page = super::merge_statement(&f.ctx.db, &f.ctx.cfg, &run1(&f).await).await.unwrap();
+        tick(&f).await;
+        let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+        match want {
+            Some(w) => {
+                let decided = integ.forced_reason.clone().unwrap_or_default();
+                assert_eq!(integ.result_applied.as_deref(), Some("branch"), "{name}");
+                assert!(decided.contains(w), "{name}: {decided}");
+                assert_eq!(page.first().map(String::as_str), Some(decided.as_str()), "{name}: the page said {page:?}");
+            }
+            None => {
+                assert_eq!(integ.result_applied.as_deref(), Some("merge"), "{name}: {:?}", integ.forced_reason);
+                assert_eq!(page, [crate::work::gates::MergeBlock::IndependentPending.text()], "{name}");
+            }
+        }
+        // After publishing the page shows the pipeline's stored decision.
+        let after = super::merge_statement(&f.ctx.db, &f.ctx.cfg, &run1(&f).await).await.unwrap();
+        assert_eq!(after, integ.forced_reason.into_iter().collect::<Vec<_>>(), "{name}");
+    }
 }

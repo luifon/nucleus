@@ -169,8 +169,12 @@ struct WorkRunItem {
     #[ts(type = "number[]")]
     depends_on: Vec<i64>,
     /// The conflicted paths of a join conflict (repository data: plain
-    /// text), and the integration commit the merge was computed on.
+    /// text), at most [`CONFLICT_FILES_SHOWN`], each cut at 300 characters,
+    /// and the integration commit the merge was computed on.
     conflict_files: Vec<String>,
+    /// The conflicted paths beyond those listed.
+    #[ts(type = "number")]
+    conflict_more: i64,
     conflict_sha: Option<String>,
     error: Option<String>,
 }
@@ -228,6 +232,9 @@ struct WorkFinding {
     line: Option<u32>,
     summary: String,
 }
+
+/// The most conflicted paths of one item the page lists (review P12-03).
+const CONFLICT_FILES_SHOWN: usize = 50;
 
 /// The most findings of one review the page shows; each summary is cut at
 /// 600 characters.
@@ -465,6 +472,12 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
         .iter()
         .map(|i| {
             let conflict: Option<serde_json::Value> = i.conflict_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
+            let conflict_paths: Vec<String> = conflict
+                .as_ref()
+                .and_then(|c| c.get("files"))
+                .and_then(|f| f.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
             WorkRunItem {
                 seq: i.seq,
                 key: i.key.clone(),
@@ -480,12 +493,8 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
                 head_sha: i.head_sha.clone(),
                 join_sha: i.join_sha.clone(),
                 depends_on: deps.iter().filter(|(a, _)| *a == i.id).filter_map(|(_, d)| seq_of.get(d).copied()).collect(),
-                conflict_files: conflict
-                    .as_ref()
-                    .and_then(|c| c.get("files"))
-                    .and_then(|f| f.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default(),
+                conflict_files: conflict_paths.iter().take(CONFLICT_FILES_SHOWN).map(|p| clip(p, 300)).collect(),
+                conflict_more: conflict_paths.len().saturating_sub(CONFLICT_FILES_SHOWN) as i64,
                 conflict_sha: conflict.as_ref().and_then(|c| c.get("integration_sha")).and_then(|x| x.as_str()).map(str::to_string),
                 error: i.error.clone(),
             }
@@ -503,7 +512,8 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
     if merge {
         gates.push(WorkGate { name: "independent".into(), state: gate_state(&g.independent).into(), sha: facts.integration_sha.clone() });
     }
-    let merge_blockers = if merge { merge_blockers(&s.work, run, &integ, &facts, &g) } else { Vec::new() };
+    // The pipeline's own reasons (review P12-01: one function decides).
+    let merge_blockers = pipeline::merge_statement(pool, &s.work, run).await?;
     let mut reviews: Vec<WorkReview> = store::reviews(pool, run.id)
         .await?
         .into_iter()
@@ -554,58 +564,6 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
     })
 }
 
-/// Why a run whose plan asked for a merge is not merged by code, from the
-/// stored facts and the settings (the conditions of `decide_mode`, ADR-049
-/// P10 and the sandbox fix round). Code-owned texts; the forced reason is
-/// the one the pipeline stored.
-fn merge_blockers(
-    cfg: &nucleus_core::config::WorkConfig,
-    run: &Run,
-    integ: &store::RunIntegration,
-    facts: &store::GateFacts,
-    g: &nucleus_core::work::gates::Gates,
-) -> Vec<String> {
-    use nucleus_core::sandbox::command::{mechanism, Mechanism};
-    use nucleus_core::work::gates::Gate;
-    let mut out = Vec::new();
-    if let Some(r) = &integ.forced_reason {
-        out.push(format!("published as {}: {r}", integ.result_applied.as_deref().unwrap_or("branch")));
-    }
-    let Some(repo) = cfg.repo(&run.repo) else {
-        out.push(format!("{} is no longer in [[work.repos]]", run.repo));
-        return out;
-    };
-    if !repo.allow_merge {
-        out.push("merge is not allowed for this repository (allow_merge = false)".into());
-    }
-    if let Some(why) = cfg.merge_blocked_by_unsandboxed() {
-        out.push(why);
-    }
-    match g.tests {
-        Gate::Passed => {}
-        Gate::NotRun => out.push("no test command ran on the joined work; a merge needs passing tests".into()),
-        Gate::Failed => out.push("the tests failed on the joined work".into()),
-        Gate::Pending => out.push("the tests have not run on the current joined work".into()),
-    }
-    if facts.integration_sha.is_some() && !(facts.tests_sandboxed && facts.builds_sandboxed) {
-        out.push("a build check or the test run was not recorded as sandboxed; a merge needs sandboxed commands".into());
-    }
-    match mechanism() {
-        None => out.push("this machine has no command sandbox".into()),
-        Some(m) if !m.counts_for_merge(&repo.command_policy()) => out.push(match m {
-            Mechanism::Seatbelt => "on macOS the command sandbox does not count for a merge (launchd could not be shown closed)".into(),
-            Mechanism::Bwrap(_) => "on Linux with sandbox_network = true the command sandbox does not count for a merge (abstract unix sockets)".into(),
-        }),
-        Some(_) => {}
-    }
-    match g.independent {
-        Gate::Passed => {}
-        Gate::Failed => out.push(format!("the independent review found {} high finding(s)", facts.independent_high.unwrap_or(0))),
-        _ => out.push("no independent review of the joined work exists".into()),
-    }
-    out.dedup();
-    out
-}
 
 fn same_origin(headers: &HeaderMap) -> Result<(), WorkError> {
     match super::tasks::cross_site_reason(headers) {
@@ -1293,10 +1251,11 @@ mod tests {
         assert!(blockers.contains(&"merge is not allowed for this repository (allow_merge = false)".to_string()), "{blockers:?}");
         assert!(blockers.iter().any(|b| b.contains("acme/other")), "{blockers:?}");
         assert!(blockers.iter().any(|b| b.starts_with("the tests have not run")), "{blockers:?}");
-        assert!(blockers.contains(&"no independent review of the joined work exists".to_string()), "{blockers:?}");
-        if cfg!(target_os = "macos") {
-            assert!(blockers.iter().any(|b| b.starts_with("on macOS the command sandbox does not count")), "{blockers:?}");
-        }
+        // From the stored facts only (review P12-01): nothing recorded as
+        // sandboxed yet, no independent review yet.
+        assert!(blockers.iter().any(|b| b.contains("did not run sandboxed")), "{blockers:?}");
+        assert!(blockers.iter().any(|b| b.starts_with("no independent review of the joined work exists yet")), "{blockers:?}");
+        assert!(!blockers.iter().any(|b| b.contains("on macOS")), "the machine's sandbox is not read: {blockers:?}");
         // The list names each row `run` fields flat, as before.
         let req = axum::http::Request::get("/list").body(axum::body::Body::empty()).unwrap();
         let res = app.oneshot(req).await.unwrap();

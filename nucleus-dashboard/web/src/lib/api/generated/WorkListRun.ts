@@ -136,6 +136,8 @@ released_hash: string | null, released_at: string | null, released_via: string |
 /**
  * The result mode of the latest plan version of a run on the run
  * states (`merge`, `branch`, `draft_pr`), from its validated plan;
- * `None` without one. The dashboard's decision board reads it.
+ * `draft_pr` for a text plan kept by migration 25 (the mode its
+ * approval gives); `None` without a plan. The dashboard's decision
+ * board reads it.
  */
 plan_result_mode: string | null, };

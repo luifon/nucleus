@@ -523,9 +523,13 @@ max_runtime_hours = 12
 # (WorkTexts).
 # [work.texts]
 # approve_hint = "Plan v{version} is ready. When it is right, tell me to approve it, …"
-# The three WhatsApp notices of a run (ADR-049 P13); code-owned, never plan,
-# agent or issue text. The keys notice_agent_replied, notice_agent_replied_plain,
-# notice_held, notice_pr_opened and notice_failed were removed and are ignored.
+# The three WhatsApp notices of a run (ADR-049 P13 and its fix round). Only
+# code-owned words: {n}, {link} and one text per kind from a closed list
+# ([work.texts.notice_reasons], [work.texts.notice_results],
+# [work.texts.notice_waits]); {title} is not filled. The keys
+# notice_agent_replied, notice_agent_replied_plain, notice_held,
+# notice_pr_opened, notice_failed and notice_reason_withheld were removed and
+# are ignored.
 # notice_plan_ready = "📋 Run #{n} waits for you: {waiting}. Read it on the dashboard, then decide there or tell me here. {link}"
 # notice_blocked = "🛑 Run #{n} stopped ({state}): {reason} {link}"
 # notice_finished = "✅ Run #{n} is done: {result}. {link}"

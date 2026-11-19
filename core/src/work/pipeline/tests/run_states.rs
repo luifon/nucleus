@@ -78,7 +78,7 @@ async fn work_start_plans_with_a_read_only_lead_and_the_terminal_approves_the_la
     // One short code-owned notice, with no plan text.
     let out = outbound(&f).await;
     assert_eq!(out.len(), 1, "{out:?}");
-    assert!(out[0].1.contains("plan v1 is ready to approve") && !out[0].1.contains("LEAD-"), "{out:?}");
+    assert!(out[0].1.contains("a plan is ready to approve") && !out[0].1.contains("LEAD-"), "{out:?}");
 
     // An older or a wrong version is refused; the latest is approved once.
     let e = approve_plan(&f.ctx, 1, Some(2), "cli").await.unwrap_err();

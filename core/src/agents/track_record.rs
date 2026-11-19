@@ -535,7 +535,7 @@ mod tests {
                  INSERT INTO meta VALUES ('revert:1','https://example.invalid/acme/widget/pull/9'),('revertpoll:2','t'),('revert:3','https://example.invalid/acme/other/pull/4');
                  CREATE TABLE run_tasks (run_id INTEGER, task_id TEXT, stage TEXT, created_at TEXT);
                  INSERT INTO runs VALUES (1,'Acme/Widget','merged','passed','{n}'),(2,'acme/widget','not_merged','failed','{n}'),(3,'acme/other','merged','passed','{n}');
-                 INSERT INTO run_tasks VALUES (1,'a','eval','t'),(1,'b','refinement','t'),(1,'c','refinement','t'),(3,'d','refinement','t')",
+                 INSERT INTO run_tasks VALUES (1,'a','eval','t'),(1,'b','refinement','t'),(1,'c','planning','t'),(3,'d','refinement','t')",
                 n = crate::timestamp::now()
             ),
         )
@@ -585,6 +585,8 @@ mod tests {
         let eng = compute(d.path(), &src, &cfg, &profile("widget", ProfileKind::Engineer, "engineer-widget")).await;
         assert_eq!((eng.sessions_30d, eng.cost_30d_usd), (Some(2), Some(2.0)));
         assert_eq!((eng.items, eng.merged, eng.not_merged), (Some(2), Some(1), Some(1)));
+        // One lead turn before P11 (`refinement`), one after (`planning`;
+        // review P11-10).
         assert_eq!((eng.tests_passed, eng.tests_failed, eng.refinement_rounds), (Some(1), Some(1), Some(2)));
         assert_eq!(eng.reverted_prs, Some(1), "the revert of item 1; item 3 is another repository's");
         assert!(!eng.not_counted.iter().any(|n| n.contains("reverted")));

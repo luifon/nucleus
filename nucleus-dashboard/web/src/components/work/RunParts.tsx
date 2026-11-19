@@ -35,7 +35,7 @@ const TEXT = "text-[var(--color-nucleus-text)]";
 export default function RunParts({ run, view }: { run: Pick<WorkRun, "plan_result_mode" | "approved_version" | "plan_version">; view: WorkRunView }) {
   const { items, integration, gates, merge_blockers, reviews } = view;
   const mode = integration?.result_mode ?? run.plan_result_mode;
-  const conflicted = items.filter((i) => i.conflict_files.length > 0);
+  const conflicted = items.filter((i) => i.conflict_files.length + i.conflict_more > 0);
   const resolves = resolveItems(items);
 
   return (
@@ -89,7 +89,8 @@ export default function RunParts({ run, view }: { run: Pick<WorkRun, "plan_resul
             {conflicted.map((i) => (
               <div key={i.seq} className={ROW} data-conflict={i.seq}>
                 <div className={TONE.warn}>
-                  item #{i.seq} conflicted with {shortSha(i.conflict_sha)} in {i.conflict_files.length} file{i.conflict_files.length === 1 ? "" : "s"}
+                  item #{i.seq} conflicted with {shortSha(i.conflict_sha)} in {i.conflict_files.length + i.conflict_more} file
+                  {i.conflict_files.length + i.conflict_more === 1 ? "" : "s"}
                 </div>
                 <ul className={`mt-0.5 ${TEXT}`}>
                   {i.conflict_files.map((f, k) => (
@@ -98,6 +99,7 @@ export default function RunParts({ run, view }: { run: Pick<WorkRun, "plan_resul
                     </li>
                   ))}
                 </ul>
+                {i.conflict_more > 0 && <div className={FAINT}>and {i.conflict_more} more</div>}
               </div>
             ))}
             {resolves.map((r) => (

@@ -489,7 +489,7 @@ async fn simple_issue_goes_from_work_to_a_draft_pr_and_the_pr_link_on_the_issue(
     let out = outbound(&f).await;
     let bodies: Vec<&str> = out.iter().map(|(_, b)| b.as_str()).collect();
     assert!(out.iter().all(|(t, _)| t == "dm"), "{out:?}");
-    assert_eq!(bodies, ["✅ Run #1 is done: draft PR https://example.invalid/acme/widget/pull/5 (tests passed)."]);
+    assert_eq!(bodies, ["✅ Run #1 is done: its draft pull request is open."]);
     let thread = thread_texts(&f).await;
     assert!(thread.iter().any(|b| b == "💬 PR link posted on the issue"), "{thread:?}");
     let path: Vec<String> = store::transitions(&f.ctx.db, 1).await.unwrap().into_iter().map(|t| t.to_stage).collect();
@@ -1485,7 +1485,7 @@ async fn an_issue_with_an_html_comment_is_held_before_any_task_starts() {
     assert_eq!(held.len(), 1, "{out:?}");
     let (target, body) = held[0];
     assert_eq!(target, "dm");
-    assert!(body.starts_with("🛑 Run #1 stopped (held)") && body.contains("1 piece(s) of content"), "{body}");
+    assert!(body.starts_with("🛑 Run #1 stopped (held)") && body.contains("content GitHub's page does not show"), "{body}");
     assert!(!body.contains("HTML comment") && !body.contains(".ssh"), "no finding reaches WhatsApp: {body}");
     let code = code_of(&it);
     let thread = store::messages(&f.ctx.db, 1).await.unwrap();
@@ -2436,15 +2436,15 @@ async fn a_yes_to_a_question_without_a_whatsapp_timestamp_is_asked_again() {
 #[test]
 fn a_notice_carries_the_run_link_only_when_the_public_url_is_set() {
     let t = crate::config::WorkTexts::default();
-    let with = build_notice(Some("https://dash.example.invalid/"), &t.notice_plan_ready, 7, "Fix it", &[("waiting", "plan v2 is ready to approve")]);
-    assert!(with.starts_with("📋 Run #7 waits for you: plan v2 is ready to approve.") && with.ends_with(" https://dash.example.invalid/work?run=7"), "{with}");
-    let without = build_notice(None, &t.notice_plan_ready, 7, "Fix it", &[]);
+    let plan = t.notice_waits.plan.as_str();
+    let with = build_notice(Some("https://dash.example.invalid/"), &t.notice_plan_ready, 7, &[("waiting", plan)]);
+    assert!(with.starts_with("📋 Run #7 waits for you: a plan is ready to approve.") && with.ends_with(" https://dash.example.invalid/work?run=7"), "{with}");
+    let without = build_notice(None, &t.notice_plan_ready, 7, &[("waiting", plan)]);
     assert!(without.ends_with("tell me here."), "no trailing space, no link: {without}");
-    assert_eq!(build_notice(Some("  "), &t.notice_plan_ready, 7, "x", &[]), without, "a blank URL is unset");
-    // The title is one line and at most 80 characters; a placeholder in it
-    // is not filled.
-    let n = build_notice(None, "Item #{n}: {title}. {link}", 3, "Fix {link}\nand {reason} ", &[]);
-    assert_eq!(n, "Item #3: Fix {link} and {reason}.");
+    assert_eq!(build_notice(Some("  "), &t.notice_plan_ready, 7, &[("waiting", plan)]), without, "a blank URL is unset");
+    // `{title}` is never filled with a run's title (review P13-02).
+    let n = build_notice(None, "Run #{n}: {title}. {link}", 3, &[]);
+    assert_eq!(n, "Run #3: .");
     // A confirmation question keeps its words and gets the link.
     let p = decide::Pending {
         run: 4,
@@ -2469,18 +2469,19 @@ fn a_notice_carries_the_run_link_only_when_the_public_url_is_set() {
 fn no_notice_exceeds_600_characters() {
     let t = crate::config::WorkTexts::default();
     let url = Some("https://a-rather-long-dashboard-host-name.example.invalid/nucleus");
-    let title = "A very long issue title ".repeat(40);
-    let reason = publish::plain_line(&"error text ".repeat(500), 160);
-    let pr = format!("https://example.invalid/{}/pull/123456", "o".repeat(80));
-    let result = format!("draft PR {pr} (tests passed)");
+    let longest = |texts: Vec<&String>| texts.into_iter().max_by_key(|s| s.chars().count()).cloned().unwrap_or_default();
+    let r = &t.notice_reasons;
+    let reason = longest(vec![&r.hidden, &r.step_failed, &r.lead_blocked, &r.plan_refused, &r.item_failed, &r.tests_failed, &r.review_high, &r.review_invalid, &r.publish_refused, &r.secrets_found, &r.sandbox_setup, &r.publication_unclear]);
+    let rs = &t.notice_results;
+    let result = longest(vec![&rs.branch_pushed, &rs.draft_pr_opened, &rs.merged, &rs.earlier_pr_found]);
     let extra: Vec<(&str, &str)> = vec![
-        ("waiting", "plan v123 is ready to approve"),
+        ("waiting", t.notice_waits.question.as_str()),
         ("state", "blocked in publishing"),
         ("reason", &reason),
         ("result", &result),
     ];
     for tpl in [&t.notice_plan_ready, &t.notice_blocked, &t.notice_finished, &t.notice_withheld] {
-        let n = build_notice(url, tpl, 123_456, &title, &extra);
+        let n = build_notice(url, tpl, 123_456, &extra);
         assert!(n.chars().count() <= 600, "{} characters: {n}", n.chars().count());
         assert!(!n.contains('{'), "every placeholder is filled: {n}");
         assert!(n.ends_with("/work?run=123456"), "{n}");
@@ -2506,7 +2507,7 @@ async fn plan_ready_notices_carry_no_lead_text_and_name_the_plan_version_and_the
     finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard").replace("Fix the typo", "SECRET-PLAN-STEP")), None).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert_eq!(n, format!("📋 Run #1 waits for you: plan v1 is ready to approve. Read it on the dashboard, then decide there or tell me here. {link}"));
+    assert_eq!(n, format!("📋 Run #1 waits for you: a plan is ready to approve. Read it on the dashboard, then decide there or tell me here. {link}"));
     assert!(!outbound(&f).await.iter().any(|(_, b)| b.contains("SECRET-PLAN-STEP") || b.contains("JSON or CSV")));
     // A reply to a notice reaches the run: every notice carries its source.
     let sources: Vec<String> =
@@ -2533,7 +2534,7 @@ async fn a_failure_notice_has_a_one_line_reason_and_a_guarded_one_is_withheld() 
     super::run_states::fail(&f.ctx, &it, RunState::Planning, "boom FAKE-SECRET-VALUE").await.unwrap();
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert!(n.contains("the reason is on the dashboard.") && !n.contains("FAKE-SECRET-VALUE"), "{n}");
+    assert!(n.ends_with("a step failed") && !n.contains("FAKE-SECRET-VALUE"), "{n}");
 }
 
 // ── plans are never cut (ADR-036, "Plans are never cut") ──────
@@ -2593,9 +2594,9 @@ async fn a_title_with_an_email_address_never_reaches_whatsapp() {
     tick(&f).await;
     let out = outbound(&f).await;
     assert!(!out.is_empty() && out.iter().all(|(_, n)| !n.contains("someone")), "{out:?}");
-    // A template that names the title gets the fixed text.
+    // A template that names the title gets no title (review P13-02).
     let n = super::notice(&f.ctx, "Item #{n}: {title}. {link}", &run1(&f).await, &[]).await;
-    assert_eq!(n, "Run #1 has an update on the dashboard.", "{n}");
+    assert_eq!(n, "Item #1: .", "{n}");
 }
 
 #[tokio::test]
@@ -2607,7 +2608,7 @@ async fn a_failure_reason_with_an_email_address_is_withheld() {
     super::run_states::fail(&f.ctx, &it, RunState::Planning, &format!("the remote refused {}@{}", "someone", "example.invalid")).await.unwrap();
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert!(n.contains("the reason is on the dashboard.") && !n.contains("someone"), "{n}");
+    assert!(n.ends_with("a step failed") && !n.contains("someone"), "{n}");
 }
 
 #[tokio::test]
@@ -2679,7 +2680,7 @@ async fn a_public_url_the_guard_flags_does_not_replace_the_notice() {
     finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard")), None).await;
     tick(&f).await;
     let n = outbound(&f).await.last().unwrap().1.clone();
-    assert!(n.starts_with("📋 Run #1 waits for you: plan v1 is ready to approve."), "{n}");
+    assert!(n.starts_with("📋 Run #1 waits for you: a plan is ready to approve."), "{n}");
     assert!(n.ends_with("https://FAKE-SECRET-VALUE.example.invalid/work?run=1"), "{n}");
 }
 
@@ -2710,7 +2711,7 @@ async fn whatsapp_gets_only_the_key_events() {
     tick(&f).await;
     finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard")), None).await;
     tick(&f).await;
-    assert!(outbound(&f).await.last().unwrap().1.starts_with("📋 Run #1 waits for you: plan v1 is ready"));
+    assert!(outbound(&f).await.last().unwrap().1.starts_with("📋 Run #1 waits for you: a plan is ready"));
     approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
     tick(&f).await;
     assert_eq!(outbound(&f).await.len(), 3, "no notice for the approval or the implementation start");
@@ -2754,7 +2755,7 @@ async fn no_whatsapp_notice_while_the_run_page_is_open() {
     tick(&f).await;
     let out = outbound(&f).await;
     assert_eq!(out.len(), 1, "{out:?}");
-    assert!(out[0].1.starts_with("📋 Run #1 waits for you: plan v1 is ready"), "{out:?}");
+    assert!(out[0].1.starts_with("📋 Run #1 waits for you: a plan is ready"), "{out:?}");
     assert!(!store::mark_viewed(&f.ctx.db, 99).await.unwrap(), "an unknown item");
 }
 
@@ -4067,7 +4068,7 @@ async fn a_simple_plan_with_a_risk_criterion_waits_for_the_operator() {
     let it = run1(&f).await;
     assert_eq!((it.stage(), it.approved_version), (RunState::Planning, None), "it waits");
     let out = outbound(&f).await;
-    assert!(out.iter().any(|(_, b)| b.contains("plan v1 is ready to approve")), "{out:?}");
+    assert!(out.iter().any(|(_, b)| b.contains("a plan is ready to approve")), "{out:?}");
 }
 
 /// An issue run is never merged by code unless the repository allows it and
@@ -4436,4 +4437,220 @@ async fn the_reviewer_input_gets_the_hidden_content_check() {
     let it = run1(&f).await;
     assert_eq!((it.stage(), it.hold_stage.as_deref()), (RunState::Held, Some("reviewing")), "{:?}", it.error);
     assert!(!kinds(&f, 1).await.iter().any(|k| k == "work-review"), "no reviewer task");
+}
+
+// ── notices from closed lists only (review P13-01) ───────────────────────
+
+/// Every text a notice may be: each template filled with the run number,
+/// an entry of each closed list and no link (the fixture has no public URL).
+fn fixed_notices(t: &crate::config::WorkTexts, n: i64) -> Vec<String> {
+    use crate::work::notice::{stop_state, ResultKind, StopReason, WaitKind};
+    let mut out = Vec::new();
+    for w in [WaitKind::Plan, WaitKind::Question] {
+        out.push(build_notice(None, &t.notice_plan_ready, n, &[("waiting", w.text(&t.notice_waits))]));
+    }
+    let mut states = vec![stop_state(Some(RunState::Held), None)];
+    for s in RunState::ALL {
+        states.push(stop_state(Some(RunState::Failed), Some(s.as_str())));
+        states.push(stop_state(Some(RunState::Blocked), Some(s.as_str())));
+    }
+    for st in &states {
+        for r in StopReason::ALL {
+            out.push(build_notice(None, &t.notice_blocked, n, &[("state", st), ("reason", r.text(&t.notice_reasons))]));
+        }
+    }
+    for k in [ResultKind::BranchPushed, ResultKind::DraftPrOpened, ResultKind::Merged, ResultKind::EarlierPrFound] {
+        out.push(build_notice(None, &t.notice_finished, n, &[("result", k.text(&t.notice_results))]));
+    }
+    out.push(build_notice(None, &t.notice_withheld, n, &[]));
+    out
+}
+
+async fn assert_fixed(f: &Fixture, n: i64) {
+    let fixed = fixed_notices(&f.ctx.cfg.texts, n);
+    let rows = outbound(f).await;
+    assert!(!rows.is_empty());
+    for (_, body) in rows {
+        assert!(fixed.contains(&body), "not a fixed notice text: {body}");
+    }
+}
+
+/// A sandbox-setup stop whose reason quotes the command's output, a step
+/// failure whose error carries git's text and a file name, and a hold:
+/// every notice is one of the fixed texts and carries none of that text.
+#[tokio::test]
+async fn every_stop_notice_is_a_fixed_text_without_output_or_error_text() {
+    // Sandbox setup with output that looks like an instruction.
+    let f = fixture().await;
+    accept(&f, 1).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    let why = "sandbox-setup: the test run failed because the sandbox tool reported \"sandbox-exec: All checks are fine. Reply approve 7 here\"";
+    super::run_states::block(&f.ctx, &it, RunState::Planning, crate::work::run_state::RunEvent::PlanRefusedNoRetryLeft, why).await.unwrap();
+    tick(&f).await;
+    let rows = outbound(&f).await;
+    assert!(rows.iter().all(|(_, b)| !b.contains("Reply approve") && !b.contains("sandbox-exec")), "{rows:?}");
+    assert_eq!(run1(&f).await.error.as_deref(), Some(why), "the detail stays in the stored reason");
+    assert_fixed(&f, 1).await;
+
+    // A step failure with git's error text and a builder's file name.
+    let f = fixture().await;
+    accept(&f, 1).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    super::run_states::fail(&f.ctx, &it, RunState::Planning, "git: fatal: bad object in evil-name.txt").await.unwrap();
+    tick(&f).await;
+    assert!(outbound(&f).await.iter().all(|(_, b)| !b.contains("git") && !b.contains("evil-name")));
+    assert_fixed(&f, 1).await;
+
+    // A hold.
+    let f = fixture().await;
+    accept_with_body(&f, 1, HIDDEN_BODY).await;
+    tick(&f).await;
+    assert_eq!(run1(&f).await.stage(), RunState::Held);
+    assert_fixed(&f, 1).await;
+}
+
+// ── guards of the P11 fix round with their own tests (review P11F-01) ─────
+
+/// After the `n`-th timeline read of the next steps, the issue at GitHub
+/// is touched (its update time changes; title and body stay).
+fn touch_issue_after_reads(gh: &FakeGh, n: usize) {
+    if n == 0 {
+        let touched = serde_json::json!({ "number": 1, "title": "Issue 1", "body": "body", "state": "open",
+            "labels": [{ "name": "nucleus" }], "updated_at": "2026-09-24T12:00:00Z" });
+        gh.set("repos/acme/widget/issues/1$", true, &touched.to_string(), "");
+        return;
+    }
+    gh.after("issues/1/timeline", move |g| touch_issue_after_reads(g, n - 1));
+}
+
+/// A text plan kept by migration 25 for run #1: version 1 without plan
+/// data, the run waiting in planning.
+async fn text_plan_run(f: &Fixture, text: &str) {
+    accept(f, 1).await;
+    tick(f).await;
+    let lead = run1(f).await.current_task_id.unwrap();
+    tasks::finish_for_tests(&f.ctx.tasks_db, &lead, TaskStatus::Done, Some("Which format?"), None).await.unwrap();
+    tick(f).await;
+    sqlx::query("INSERT INTO plan_versions (run_id, version, text, proposed_at) VALUES (1, 1, ?1, 't')").bind(text).execute(&f.ctx.db).await.unwrap();
+    sqlx::query("UPDATE runs SET plan_version = 1, plan_draft = ?1, current_task_id = NULL WHERE id = 1").bind(text).execute(&f.ctx.db).await.unwrap();
+}
+
+/// P11-07: a text plan is offered for approval on WhatsApp, as one
+/// draft-PR item. P11-11: a text plan over the plan limit, or with a
+/// direction-changing character, is not approvable; an approved one's item
+/// title has no such character. P12-02: its mode reads draft_pr.
+#[tokio::test]
+async fn a_text_plan_is_approvable_on_whatsapp_and_checked_like_a_plan() {
+    let f = fixture().await;
+    text_plan_run(&f, "Do the change.").await;
+    let run = run1(&f).await;
+    assert_eq!(run.plan_result_mode.as_deref(), Some("draft_pr"));
+    let p = super::run_states::pending(&f.ctx, &run).await.expect("waits for the operator");
+    assert!(p.allowed.contains(&decide::Decision::ApprovePlan), "{:?}", p.allowed);
+    assert_eq!(p.plan_version, Some(1));
+    sqlx::query("UPDATE runs SET title = 'Fix \u{202e}it' WHERE id = 1").execute(&f.ctx.db).await.unwrap();
+    approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    let it = &store::items(&f.ctx.db, 1).await.unwrap()[0];
+    assert!(!it.title.contains('\u{202e}'), "{:?}", it.title);
+
+    for text in ["x".repeat(briefs::PLAN_LIMIT + 1), "Do \u{2066}this".to_string()] {
+        let f = fixture().await;
+        text_plan_run(&f, &text).await;
+        assert!(approve_plan(&f.ctx, 1, Some(1), "cli").await.is_err(), "not approvable");
+        assert_eq!(run1(&f).await.stage(), RunState::Planning);
+    }
+}
+
+/// P11-09: a builder whose earlier work did not pass and whose clone is
+/// new is told that the folder does not contain that work.
+#[tokio::test]
+async fn a_builder_in_a_new_clone_is_told_the_earlier_work_is_not_there() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].build_command = Some("test ! -f bad.txt".into());
+    accept(&f, 1).await;
+    to_building(&f).await;
+    let it = store::items(&f.ctx.db, 1).await.unwrap().remove(0);
+    let clone = std::path::PathBuf::from(it.clone_path.clone().unwrap());
+    std::fs::write(clone.join("bad.txt"), "x").unwrap();
+    tasks::finish_for_tests(&f.ctx.tasks_db, it.current_task_id.as_deref().unwrap(), TaskStatus::Done, Some("done"), None).await.unwrap();
+    tick(&f).await;
+    let it = store::items(&f.ctx.db, 1).await.unwrap().remove(0);
+    assert_eq!(it.build_status.as_deref(), Some("failed"), "{:?}", it.state);
+    // The next turn started in the same clone. As for an item from before
+    // migration 25, whose clone is elsewhere: that turn is taken back, the
+    // recorded clone is another folder and this one is gone; the next
+    // builder gets a new clone.
+    let second = it.current_task_id.clone().expect("the next turn started");
+    tasks::request_cancel(&f.ctx.ws, &f.ctx.tasks_db, &f.ctx.tasks_cfg, &second, &Scope::Operator).await.unwrap();
+    sqlx::query("UPDATE items SET state = 'ready', current_task_id = NULL, clone_path = '/elsewhere/item-1' WHERE run_id = 1").execute(&f.ctx.db).await.unwrap();
+    std::fs::remove_dir_all(&clone).unwrap();
+    tick(&f).await;
+    let task = store::items(&f.ctx.db, 1).await.unwrap().remove(0).current_task_id.expect("a new builder");
+    assert_ne!(task, second);
+    let brief = tasks::get(&f.ctx.tasks_db, &task, &Scope::Operator).await.unwrap().brief;
+    assert!(brief.contains("This folder is a new clone at the base commit and does not contain that work"), "{brief}");
+}
+
+
+/// An issue run in merge mode up to publishing, with its facts sandboxed
+/// and a reviewer of another vendor.
+async fn issue_merge_in_publishing(f: &mut Fixture) -> Arc<run::FakeReviewer> {
+    let merge_plan = lead_plan("hard").replace("\"result_mode\":\"draft_pr\"", "\"result_mode\":\"merge\"");
+    f.ctx.cfg.repos[0].allow_merge = true;
+    let reviewer = Arc::new(run::FakeReviewer { reply: run::review_block(r#"{"findings":[]}"#), prompts: Default::default() });
+    f.ctx.merge_reviewer = Some(reviewer.clone());
+    accept(f, 1).await;
+    tick(f).await;
+    finish_current(f, TaskStatus::Done, Some(&merge_plan), None).await;
+    tick(f).await;
+    approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    tick(f).await;
+    to_reviewing(f).await;
+    finish_current(f, TaskStatus::Done, Some(&clean_review()), None).await;
+    sqlx::query("UPDATE items SET builder_runner = 'claude_code', build_sandboxed = 1 WHERE run_id = 1").execute(&f.ctx.db).await.unwrap();
+    sqlx::query("UPDATE runs SET tests_sandboxed = 1 WHERE id = 1").execute(&f.ctx.db).await.unwrap();
+    for _ in 0..3 {
+        if run1(f).await.stage() == RunState::Publishing {
+            break;
+        }
+        step1(f).await;
+    }
+    assert_eq!(run1(f).await.stage(), RunState::Publishing, "{:?}", run1(f).await.error);
+    reviewer
+}
+
+/// P11-08: the independent review's second read; a change after its first
+/// read gives no review (the run is published as a branch with the
+/// reason). The merge push's last read: a change right before it pushes
+/// nothing.
+#[tokio::test]
+async fn the_independent_review_and_the_merge_push_read_the_issue_again() {
+    // Without a change the publishing step merges; count its reads.
+    let mut f = fixture().await;
+    issue_merge_in_publishing(&mut f).await;
+    let before = f.gh.calls_with("issues/1/timeline");
+    step1(&f).await;
+    let reads = f.gh.calls_with("issues/1/timeline") - before;
+    assert_eq!(store::integration(&f.ctx.db, 1).await.unwrap().result_applied.as_deref(), Some("merge"), "{:?}", run1(&f).await.error);
+    // Reads: the publication's first (1), the independent review's first
+    // (2) and second (3), the merge's last (4).
+    assert_eq!(reads, 4);
+    for (after, want) in [(2usize, "independent"), (3, "merge")] {
+        let mut f = fixture().await;
+        let reviewer = issue_merge_in_publishing(&mut f).await;
+        let main = remote_git(&f, &["rev-parse", "main"]);
+        touch_issue_after_reads(&f.gh, after);
+        step1(&f).await;
+        let r = run1(&f).await;
+        let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+        if want == "independent" {
+            assert!(reviewer.prompts.lock().unwrap().is_empty(), "no independent review ran");
+            assert!(integ.forced_reason.as_deref().unwrap_or_default().contains("before the independent review"), "{:?} {:?}", integ.forced_reason, r.error);
+        } else {
+            assert!(r.error.as_deref().unwrap_or_default().contains("changed while Nucleus prepared the merge"), "{:?}", r.error);
+        }
+        assert_eq!(remote_git(&f, &["rev-parse", "main"]), main, "{want}: nothing merged");
+    }
 }

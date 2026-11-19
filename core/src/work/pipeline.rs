@@ -2418,8 +2418,7 @@ async fn hold(ctx: &Ctx, run: &Run, found: &hidden::Hold, fp: &str) -> Result<()
             &run_vars(ctx, &it),
             &[("count", &findings.len().to_string()), ("kinds", &kinds), ("findings", &lines.join("\n")), ("code", code)],
         );
-        let why = format!("its issue text has {} piece(s) of content GitHub's page does not show; no agent runs until you release or cancel it", findings.len());
-        let notice = stop_notice(ctx, &it, &why).await;
+        let notice = stop_notice(ctx, &it, super::notice::StopReason::Hidden).await;
         note_once(ctx, run.id, &text, &format!("held:{}:{fp}", run.id), Some(notice)).await?;
     }
     Ok(())
@@ -3041,10 +3040,6 @@ pub const NOT_MERGED_WATCH_DAYS: i64 = 30;
 
 // ── WhatsApp surface ─────────────────────────────────────────────────────
 
-/// Longest issue title in a notice.
-const NOTICE_TITLE_CHARS: usize = 80;
-/// Longest reason (an error, a stale cause) in a notice.
-const NOTICE_REASON_CHARS: usize = 160;
 
 /// The run's dashboard page, `<NUCLEUS_PUBLIC_URL>/work?run=<n>`; empty
 /// when `NUCLEUS_PUBLIC_URL` is unset. (Links sent before ADR-049 P12 say
@@ -3056,92 +3051,66 @@ pub fn run_link(public_url: Option<&str>, n: i64) -> String {
     }
 }
 
-/// A WhatsApp notice for `run`: `template` with `{n}`, `{title}` (the
-/// issue title on one line, at most 80 characters), `{link}` and `extra`
-/// filled in one pass, on one line. The secret guard reads the raw title
-/// (when the template uses it) before any normalization, and then the
-/// finished notice; a hit on either sends the fixed `notice_withheld` text
-/// instead. `extra` values must already be safe: each comes from a function
-/// that scanned its raw source first ([`notice_reason`]) or from code.
+/// A WhatsApp notice for `run` (ADR-049 P13 and its fix round): `template`
+/// with `{n}`, `{link}` and `extra` filled in one pass, on one line. Every
+/// `extra` value is a text of a closed list (`work::notice`), never text
+/// from a command, a file, git, gh, a task, an agent or an issue. `{title}`
+/// is not filled with the run's title (it can be an issue's title): it is
+/// empty. The secret guard reads the finished notice (without the link,
+/// which comes from the operator's own `.env`); a hit sends the fixed
+/// `notice_withheld` text.
 async fn notice(ctx: &Ctx, template: &str, run: &Run, extra: &[(&str, &str)]) -> String {
-    let raw_title_hit = template.contains("{title}") && matches!(ctx.guard.scan(&run.title).await, Verdict::Hit(_));
-    // The link comes from the operator's own `NUCLEUS_PUBLIC_URL`, an `.env`
-    // value the guard always flags, so the notice is scanned without it and
-    // the link is added after the scan.
-    let scanned = build_notice(None, template, run.id, &run.title, extra);
-    if raw_title_hit || matches!(ctx.guard.scan(&scanned).await, Verdict::Hit(_)) {
+    let scanned = build_notice(None, template, run.id, extra);
+    if matches!(ctx.guard.scan(&scanned).await, Verdict::Hit(_)) {
         tracing::warn!(run = run.id, "work: a notice was replaced by the fixed text after the secret guard");
-        return build_notice(ctx.public_url.as_deref(), &ctx.cfg.texts.notice_withheld, run.id, "", &[]);
+        return build_notice(ctx.public_url.as_deref(), &ctx.cfg.texts.notice_withheld, run.id, &[]);
     }
-    build_notice(ctx.public_url.as_deref(), template, run.id, &run.title, extra)
+    build_notice(ctx.public_url.as_deref(), template, run.id, extra)
 }
 
 /// A notice filled without a context and without the guard (the notice
 /// tests; [`notice`] adds the guard).
-pub fn build_notice(public_url: Option<&str>, template: &str, n: i64, title: &str, extra: &[(&str, &str)]) -> String {
+pub fn build_notice(public_url: Option<&str>, template: &str, n: i64, extra: &[(&str, &str)]) -> String {
     let n_s = n.to_string();
-    let title = publish::plain_line(title, NOTICE_TITLE_CHARS);
     let link = run_link(public_url, n);
-    let mut vars: Vec<(&str, &str)> = vec![("n", &n_s), ("title", &title), ("link", &link)];
+    let mut vars: Vec<(&str, &str)> = vec![("n", &n_s), ("title", ""), ("link", &link)];
     vars.extend_from_slice(extra);
     one_line(&fill_once(template, &vars))
 }
 
-/// The plan-ready notice (ADR-049 P13): the run waits for the operator in
-/// planning after lead turn `task`. One per lead turn: the key is the
-/// turn. No lead text: `{waiting}` names a plan version or a question.
-async fn plan_ready_notice(ctx: &Ctx, run: &Run, task: &str, plan_version: Option<i64>) -> Notice {
-    let waiting = match plan_version {
-        Some(v) => format!("plan v{v} is ready to approve"),
-        None => "the lead asked you a question".to_string(),
-    };
+/// The plan-ready notice: the run waits for the operator in planning after
+/// lead turn `task`. One per lead turn: the key is the turn.
+async fn plan_ready_notice(ctx: &Ctx, run: &Run, task: &str, waiting: super::notice::WaitKind) -> Notice {
+    let t = &ctx.cfg.texts;
     Notice {
         kind: NoticeKind::PlanReady,
         key: NoticeKey::Text(format!("lead:{task}")),
-        text: notice(ctx, &ctx.cfg.texts.notice_plan_ready, run, &[("waiting", &waiting)]).await,
+        text: notice(ctx, &t.notice_plan_ready, run, &[("waiting", waiting.text(&t.notice_waits))]).await,
     }
 }
 
-/// The stop notice (ADR-049 P13) of `run`, now held, failed or blocked:
-/// its state in words and `why` (shortened and scanned by
-/// [`notice_reason`]). Keyed by the stop's transition, so one per stop.
-async fn stop_notice(ctx: &Ctx, run: &Run, why: &str) -> Notice {
-    let stage = run.failed_stage.clone().unwrap_or_else(|| "?".into());
-    let state = match run.run_state() {
-        Some(RS::Held) => "held".to_string(),
-        Some(RS::Failed) => format!("failed in {stage}"),
-        _ => format!("blocked in {stage}"),
-    };
-    let reason = notice_reason(ctx, why).await;
+/// The stop notice of `run`, now held, failed or blocked, for `reason`:
+/// its state from the run states and the reason kind's text. Keyed by the
+/// stop's transition, so one per stop. The stop's detail stays in the
+/// stored reason and on the run page.
+async fn stop_notice(ctx: &Ctx, run: &Run, reason: super::notice::StopReason) -> Notice {
+    let t = &ctx.cfg.texts;
+    let state = super::notice::stop_state(run.run_state(), run.failed_stage.as_deref());
     Notice {
         kind: NoticeKind::Blocked,
         key: NoticeKey::LatestStop,
-        text: notice(ctx, &ctx.cfg.texts.notice_blocked, run, &[("state", &state), ("reason", &reason)]).await,
+        text: notice(ctx, &t.notice_blocked, run, &[("state", &state), ("reason", reason.text(&t.notice_reasons))]).await,
     }
 }
 
-/// The finished notice (ADR-049 P13): the run's result (`result`, built by
-/// code from a pull request URL, a branch name or the default branch). One
-/// per run: an in-review run merged later sends nothing more.
-async fn finished_notice(ctx: &Ctx, run: &Run, result: &str) -> Notice {
+/// The finished notice: the run's result kind. One per run: an in-review
+/// run merged later sends nothing more.
+async fn finished_notice(ctx: &Ctx, run: &Run, result: super::notice::ResultKind) -> Notice {
+    let t = &ctx.cfg.texts;
     Notice {
         kind: NoticeKind::Finished,
         key: NoticeKey::Text("result".into()),
-        text: notice(ctx, &ctx.cfg.texts.notice_finished, run, &[("result", result)]).await,
-    }
-}
-
-/// A one-line reason for a notice (an error, why a run stopped): at most
-/// 160 characters. The secret guard reads the raw text first, then the
-/// shortened line; a hit on either gives the fixed text.
-async fn notice_reason(ctx: &Ctx, text: &str) -> String {
-    if matches!(ctx.guard.scan(text).await, Verdict::Hit(_)) {
-        return ctx.cfg.texts.notice_reason_withheld.clone();
-    }
-    let r = publish::plain_line(text, NOTICE_REASON_CHARS);
-    match ctx.guard.scan(&r).await {
-        Verdict::Clean if !r.is_empty() => r,
-        _ => ctx.cfg.texts.notice_reason_withheld.clone(),
+        text: notice(ctx, &t.notice_finished, run, &[("result", result.text(&t.notice_results))]).await,
     }
 }
 
@@ -3196,6 +3165,50 @@ async fn flush_whatsapp(ctx: &Ctx, run: &Run) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Why run `run` is not merged by code, for the run page (review
+/// P12-01): the reasons of [`super::gates::merge_blocks`], the one
+/// function `decide_mode` also takes them from, over the run's stored
+/// facts, the repository's settings and the forced-branch check of its
+/// joined work (read in the mirror, nothing fetched). Empty when the plan
+/// asked for no merge. Once the run is finished, in review or merged, the
+/// pipeline's decision as stored (`forced_reason`).
+pub async fn merge_statement(db: &SqlitePool, cfg: &WorkConfig, run: &Run) -> Result<Vec<String>> {
+    let integ = store::integration(db, run.id).await?;
+    let requested = integ.result_mode.clone().or_else(|| run.plan_result_mode.clone());
+    if requested.as_deref() != Some("merge") {
+        return Ok(Vec::new());
+    }
+    // Published (finished, in review, merged or closed): the pipeline's
+    // decision as stored. `result_applied` is written at the approval too,
+    // so the state decides.
+    if run.run_state().is_some_and(|st| st.is_terminal() || st == RS::InReview || st == RS::NotMerged) {
+        return Ok(match integ.result_applied.as_deref() {
+            Some("merge") => Vec::new(),
+            _ => integ.forced_reason.clone().into_iter().collect(),
+        });
+    }
+    let Some(repo) = cfg.repo(&run.repo) else {
+        return Ok(vec![format!("{} is no longer in [[work.repos]]", run.repo)]);
+    };
+    let facts = store::gate_facts(db, run.id).await?;
+    let forced = match (facts.integration_sha.as_deref(), run.base_sha.as_deref()) {
+        (Some(i), Some(b)) => {
+            let mirror = git::mirror_path(&cfg.clones_dir_path(), &run.repo);
+            if mirror.is_dir() {
+                match super::merge::forced_branch(&mirror, b, i, &repo.install_paths, repo.migration_paths.as_deref().unwrap_or(&[])).await {
+                    Ok(f) => f,
+                    Err(e) => Some(format!("the changed paths of the joined work could not be read ({})", clip(&format!("{e:#}"), 200))),
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let inputs = super::gates::MergeInputs { allow_merge: repo.allow_merge, unsandboxed: cfg.merge_blocked_by_unsandboxed(), forced };
+    Ok(super::gates::merge_blocks(&inputs, &facts).iter().map(|b| b.text()).collect())
 }
 
 /// The advisory lock of run `id` under `memory/work-locks/`. The file keeps

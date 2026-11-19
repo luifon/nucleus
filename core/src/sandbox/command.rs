@@ -965,15 +965,20 @@ pub fn end_group(pgid: i32, leader_start: Option<u64>) -> bool {
 /// process whose working folder or open file is in a run folder, without
 /// the marker, is not a leftover. Removes the records it read. On Linux a
 /// sandboxed command runs in its own process namespace (bubblewrap
-/// `--unshare-pid`, `--die-with-parent`): every process inside ends with
-/// the command, so this finds leftovers there only of commands run
-/// unsandboxed. What remains: a process that left the command's group
-/// (`setsid`, job control) and either was started again (exec) without the
-/// variable or, on macOS, is a system program whose environment macOS does
-/// not report (`/usr/bin/perl`, `/usr/bin/python3`), is not found; on macOS
-/// it stays inside the sandbox, which lets it write only its own checkout
-/// and private folder, whose names are not used again. Returns the number
-/// of processes and groups signalled.
+/// `--unshare-all`, which includes `--unshare-pid`, and
+/// `--die-with-parent`): every process inside ends with the command, so
+/// this finds leftovers there only of commands run unsandboxed. What
+/// remains: a process that left the command's group (`setsid`, job
+/// control) and either was started again (exec) without the variable, or,
+/// on macOS, is a system program whose environment macOS does not report
+/// (`/usr/bin/perl`, `/usr/bin/python3`), or, on Linux, made its
+/// environment unreadable (it cleared its dumpable flag, so
+/// `/proc/<pid>/environ` cannot be read), is not found; such a process is
+/// skipped, and one line is logged with the number of processes of this
+/// user whose environment could not be read. On macOS it stays inside the
+/// sandbox, which lets it write only its own checkout and private folder,
+/// whose names are not used again. Returns the number of processes and
+/// groups signalled.
 pub fn end_leftovers(repo_dir: &Path, run: i64) -> usize {
     let prefix = format!("run-{run}-");
     let mut records: Vec<(PathBuf, CommandRecord)> = Vec::new();
@@ -999,14 +1004,22 @@ pub fn end_leftovers(repo_dir: &Path, run: i64) -> usize {
         }
     }
     let var = crate::work::git::COMMAND_MARKER;
+    let mut unreadable = 0usize;
     for pid in own_processes() {
-        if records.iter().any(|(_, r)| process_env_has(pid, var, &r.token)) {
+        let Some(env) = process_env(pid) else {
+            unreadable += 1;
+            continue;
+        };
+        if records.iter().any(|(_, r)| env.iter().any(|e| *e == format!("{var}={}", r.token))) {
             // SAFETY: the process carries a marker this code set for a
             // command of this run.
             if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
                 n += 1;
             }
         }
+    }
+    if unreadable > 0 {
+        tracing::info!(run, unreadable, "work: the clean-up could not read the environment of some processes of this user; they were skipped");
     }
     for (path, _) in records {
         let _ = std::fs::remove_file(path);

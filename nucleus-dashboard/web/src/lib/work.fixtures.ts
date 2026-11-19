@@ -139,6 +139,7 @@ export function fixtureRunItem(over: Partial<WorkRunItem> = {}): WorkRunItem {
     join_sha: null,
     depends_on: [],
     conflict_files: [],
+    conflict_more: 0,
     conflict_sha: null,
     error: null,
     ...over,

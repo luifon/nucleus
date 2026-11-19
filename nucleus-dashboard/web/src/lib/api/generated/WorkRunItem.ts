@@ -31,6 +31,11 @@ model: string | null, attempts: number, build_status: string | null, head_sha: s
 depends_on: number[],
 /**
  * The conflicted paths of a join conflict (repository data: plain
- * text), and the integration commit the merge was computed on.
+ * text), at most [`CONFLICT_FILES_SHOWN`], each cut at 300 characters,
+ * and the integration commit the merge was computed on.
  */
-conflict_files: Array<string>, conflict_sha: string | null, error: string | null, };
+conflict_files: Array<string>,
+/**
+ * The conflicted paths beyond those listed.
+ */
+conflict_more: number, conflict_sha: string | null, error: string | null, };

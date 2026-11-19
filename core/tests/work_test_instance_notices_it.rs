@@ -192,8 +192,8 @@ async fn two_notices_for_a_branch_run_and_three_when_blocked_once_merge_by_code_
     plan_to_branch(a, "a.txt").await;
     let out = notices(&ctx, a).await;
     assert_eq!(out.len(), 2, "{out:?}");
-    assert!(out[0].starts_with(&format!("📋 Run #{a} waits for you: plan v1 is ready to approve.")), "{out:?}");
-    assert!(out[1].starts_with(&format!("✅ Run #{a} is done: branch nucleus/run-{a} pushed.")), "{out:?}");
+    assert!(out[0].starts_with(&format!("📋 Run #{a} waits for you: a plan is ready to approve.")), "{out:?}");
+    assert!(out[1].starts_with(&format!("✅ Run #{a} is done: its branch is pushed.")), "{out:?}");
 
     // 2. Blocked once (the lead's plan refused until no retry is left),
     // retried, then the same way to a branch: three notices.
@@ -212,8 +212,8 @@ async fn two_notices_for_a_branch_run_and_three_when_blocked_once_merge_by_code_
     let out = notices(&ctx, b).await;
     assert_eq!(out.len(), 3, "{out:?}");
     assert!(out[0].starts_with(&format!("🛑 Run #{b} stopped (blocked in planning):")), "{out:?}");
-    assert!(out[1].starts_with(&format!("📋 Run #{b} waits for you: plan v1")), "{out:?}");
-    assert!(out[2].starts_with(&format!("✅ Run #{b} is done: branch nucleus/run-{b} pushed.")), "{out:?}");
+    assert!(out[1].starts_with(&format!("📋 Run #{b} waits for you: a plan")), "{out:?}");
+    assert!(out[2].starts_with(&format!("✅ Run #{b} is done: its branch is pushed.")), "{out:?}");
     // No notice carries plan, lead or issue text.
     for body in notices(&ctx, a).await.into_iter().chain(notices(&ctx, b).await) {
         assert!(!body.contains("Change it") && !body.contains("One item") && !body.contains("not json"), "{body}");

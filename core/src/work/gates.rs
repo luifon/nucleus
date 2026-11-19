@@ -182,3 +182,86 @@ mod tests {
         assert_eq!(g, Gates { tests: Gate::Pending, review: Gate::Pending, secrets: Gate::Pending, independent: Gate::Pending, sandboxed: false });
     }
 }
+
+/// One reason a run whose plan asked for a merge is not merged by code
+/// (ADR-049 P10, the sandbox fix round, P12 fix round finding P12-01). The
+/// pipeline's `decide_mode` and the run page both take the reasons from
+/// [`merge_blocks`]; the page shows all of them, the pipeline publishes as
+/// branch with the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeBlock {
+    /// `allow_merge = false` for the repository.
+    NotAllowed,
+    /// A repository of the instance allows unsandboxed commands (S-09).
+    Unsandboxed(String),
+    /// The joined work touches an install or migration path, or adds a
+    /// migration (`merge::forced_branch`).
+    Forced(String),
+    /// The tests did not pass on the joined work.
+    Tests(Gate),
+    /// A build check or the test run was not recorded as sandboxed under
+    /// the current proof version.
+    NotSandboxed,
+    /// No independent review of the joined work yet: it runs when the run
+    /// is published.
+    IndependentPending,
+    /// The independent review has high findings.
+    IndependentFailed(i64),
+}
+
+impl MergeBlock {
+    /// The code-owned text.
+    pub fn text(&self) -> String {
+        match self {
+            MergeBlock::NotAllowed => "merge is not allowed for this repository (allow_merge = false)".into(),
+            MergeBlock::Unsandboxed(why) | MergeBlock::Forced(why) => why.clone(),
+            MergeBlock::Tests(Gate::Failed) => "the tests failed on the joined work; a merge needs passing tests".into(),
+            MergeBlock::Tests(Gate::Pending) => "the tests have not run on the current joined work; a merge needs passing tests".into(),
+            MergeBlock::Tests(_) => "no test command ran on the joined work; a merge needs passing tests".into(),
+            MergeBlock::NotSandboxed => {
+                "the build checks or the test run did not run sandboxed; a merge needs sandboxed commands".into()
+            }
+            MergeBlock::IndependentPending => "no independent review of the joined work exists yet; it runs when the run is published".into(),
+            MergeBlock::IndependentFailed(n) => format!("the independent review found {n} high finding(s)"),
+        }
+    }
+}
+
+/// What [`merge_blocks`] decides from besides the stored facts.
+#[derive(Debug, Clone, Default)]
+pub struct MergeInputs {
+    pub allow_merge: bool,
+    /// `WorkConfig::merge_blocked_by_unsandboxed`.
+    pub unsandboxed: Option<String>,
+    /// `merge::forced_branch` on `base..integration`.
+    pub forced: Option<String>,
+}
+
+/// Every reason a merge-mode run is not merged by code, in the order the
+/// pipeline checks them, from the inputs and the run's stored facts only
+/// (never the machine's or the settings' state now beyond `inputs`).
+pub fn merge_blocks(inputs: &MergeInputs, facts: &GateFacts) -> Vec<MergeBlock> {
+    let g = evaluate(facts);
+    let mut out = Vec::new();
+    if !inputs.allow_merge {
+        out.push(MergeBlock::NotAllowed);
+    }
+    if let Some(why) = &inputs.unsandboxed {
+        out.push(MergeBlock::Unsandboxed(why.clone()));
+    }
+    if let Some(why) = &inputs.forced {
+        out.push(MergeBlock::Forced(why.clone()));
+    }
+    if g.tests != Gate::Passed {
+        out.push(MergeBlock::Tests(g.tests.clone()));
+    }
+    if !g.sandboxed {
+        out.push(MergeBlock::NotSandboxed);
+    }
+    match g.independent {
+        Gate::Passed => {}
+        Gate::Failed => out.push(MergeBlock::IndependentFailed(facts.independent_high.unwrap_or(0))),
+        _ => out.push(MergeBlock::IndependentPending),
+    }
+    out
+}

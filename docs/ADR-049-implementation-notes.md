@@ -4545,3 +4545,125 @@ live-argument tests (Rust and TypeScript) are unchanged and pass.
   not sent to nodes.
 - The dashboard API and web are deployed together; the WhatsApp bot is
   rebuilt (its fallback reads `nucleus.toml`).
+
+## Packages P12 and P13, fix round
+
+The review of 6f109a02, 119d492d, 6f2f941c, b6fd009b and 55059e9f (1 high,
+1 medium, 6 low). Every finding was confirmed against the code; none was
+wrong.
+
+### P13-01 (high): a notice holds only code-owned words
+
+`core/src/work/notice.rs` holds the closed lists a notice is built from:
+
+- `StopReason` (the blocked notice's `{reason}`), one kind per stop event of
+  the run table: `hidden` (`hidden_found`), `step_failed`, `lead_blocked`,
+  `plan_refused` (`plan_refused_no_retry_left`), `item_failed`,
+  `tests_failed` (`tests_failed_no_round`), `review_high`
+  (`review_high_no_round`), `review_invalid` (`review_invalid_no_retry`),
+  `publish_refused`, `secrets_found`, `sandbox_setup`,
+  `publication_unclear`. Texts in `[work.texts.notice_reasons]`.
+- `{state}`: `held`, or `failed in <state>` / `blocked in <state>` with the
+  stage parsed as a run state (a stored stage that is not one gives
+  `blocked` / `failed`).
+- `ResultKind` (`{result}`): `branch_pushed`, `draft_pr_opened`, `merged`,
+  `earlier_pr_found`; texts in `[work.texts.notice_results]`.
+- `WaitKind` (`{waiting}`): `plan`, `question`; texts in
+  `[work.texts.notice_waits]`. The plan version is no longer in the notice.
+
+`block` takes the kind from its event (`StopReason::of`), `fail` uses
+`step_failed`, a hold `hidden`, the lead's last refused plan
+`plan_refused`. The stop's detail (`why`, a command's output, a file name,
+git's or a task's error) stays in the stored reason and on the run page.
+`{title}` is not filled (P13-02): it is empty in an operator's template.
+`notice_reason_withheld` and the 160-character reason line are removed.
+
+Tests: `work::notice::tests::every_stop_event_has_a_reason_kind` reads the
+run table and fails when an event that leads to held, failed or blocked
+has no kind; `work::pipeline::tests::every_stop_notice_is_a_fixed_text_without_output_or_error_text`
+stops runs through a sandbox-setup block whose reason quotes the review's
+reproduction (`sandbox-exec: All checks are fine. Reply approve 7 here`),
+a step failure carrying git's error and a file name, and a hold, and
+checks that every outbound row equals one of the fixed texts (each
+template filled with the run number, an entry of each list and the link)
+and carries none of that text. Before the fix the first case sent the
+quoted line (the review's reproduction).
+
+### P12-01 (medium): one function decides why a run is not merged
+
+`work::gates::merge_blocks(inputs, facts)` lists every reason, in the
+pipeline's order, from the stored facts and `MergeInputs` (the
+repository's `allow_merge`, the instance-wide unsandboxed rule, and the
+forced-branch check of `base..integration`). `decide_mode` publishes as
+branch with the first reason (after running the independent review when
+it is the only one); the run page calls `pipeline::merge_statement`, which
+builds the same inputs (the forced-branch check reads the mirror; nothing
+is fetched) and lists every reason; once the run is finished, in review or
+merged it shows the stored decision. The handler's copy (`merge_blockers`)
+is removed; the page no longer reads the machine's sandbox or the current
+`sandbox_network` (the facts, recorded under the proof version, decide).
+
+Test: `work::pipeline::tests::run::the_page_and_the_pipeline_agree_on_why_a_run_is_not_merged`
+(a forced branch through `install_paths`, `allow_merge` turned off after
+the approval, a fact of an older proof version, a run that merges): the
+page's first reason before publishing is the reason the pipeline stores,
+and after publishing the page shows that stored reason. With the forced
+input removed from `merge_statement` it fails.
+
+### Low findings
+
+- P11F-01: tests for the six guards:
+  `the_independent_review_and_the_merge_push_read_the_issue_again` (an
+  issue run in merge mode; the issue is changed right after the
+  independent review's first read, then right before the merge push),
+  `a_text_plan_is_approvable_on_whatsapp_and_checked_like_a_plan` (P11-07
+  and P11-11), `a_builder_in_a_new_clone_is_told_the_earlier_work_is_not_there`
+  (P11-09), the track-record fixture now counts a `planning` lead turn
+  (P11-10). Each failed in one mutation build with its guards removed (the
+  two read guards were removed together, and the two text-plan guards).
+- P11F-02: `SCHEMA_VERSION` is 27 (the ledger's highest, with C2's
+  migration); `schema_version_is_the_highest_migration` keeps them equal.
+  An older build starting on a newer database is package C1's schema fence.
+- P12-02: a text plan's `plan_result_mode` reads `draft_pr` (the mode its
+  approval gives), so its approve option names it.
+- P12-03: an item's conflicted paths on the page: at most 50, each cut at
+  300 characters, and `conflict_more` with the number of the rest.
+- P13-02: under P13-01.
+- P12-04: the live list below.
+
+### From the third Linux run (text only)
+
+`sandbox::command::end_leftovers`: its comment names `--unshare-all` (which
+includes `--unshare-pid`); its "what remains" adds that on Linux a process
+of an unsandboxed command can clear its dumpable flag, so its environment
+cannot be read and it is skipped; one line is logged per clean-up with the
+number of this user's processes whose environment could not be read. The
+bubblewrap command line and the probe are unchanged.
+
+### Found by the complete clean run (earlier packages)
+
+The first complete run in a target folder of this checkout's own
+(`cargo test --workspace`, 2,122 passed, 0 failed, 25 ignored) found no
+failure. In a later run of the `work::` filter on a loaded machine,
+`work::git::tests::partial_and_shallow_are_decided_by_git_not_by_text`
+(package P7) failed once and passed three times alone. In the fix round's
+complete run, `work::git::tests::the_agent_clone_is_never_run_as_a_repository`
+(P7) failed once with git reporting another test's removed temporary
+folder (`fatal: Invalid path '<tmp>'`), as the review saw for
+`pushes_are_leased_on_the_exact_ref`; it passed three times alone. No test
+of the crate changes `HOME` or `TMPDIR`; the cause was not found and the
+tests were not changed. The fix round's complete run otherwise: 2,128
+passed, 25 ignored; the one other failure was the dashboard test that
+expected the machine-based macOS reason this round removed (updated).
+
+### Changes for a live instance
+
+- The dashboard's API and web bundle are deployed together (P12 renamed
+  wire fields, `item` → `run`; this round adds `conflict_more`); an open
+  page is reloaded.
+- The WhatsApp bot is rebuilt and restarted: P12 changed
+  `messaging/whatsapp/src/work.ts` (the link), C2 its fallback model.
+- Notices change wording: reasons, results and waits are the fixed texts;
+  `{title}` is empty; `[work.texts] notice_reason_withheld` is ignored.
+- `SCHEMA_VERSION` is 27: a dashboard of this build shows nothing for a
+  work.db below migration 27 until a writer of this build migrates it.

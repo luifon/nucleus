@@ -720,7 +720,11 @@ JSON-parsed numbers.
   `blocked` (held, failed or blocked; one per stop, keyed by the stop's
   transition) and `finished` (a branch pushed, a draft PR open, or merged;
   one per run). The unique index on `run_messages (run_id, notice_kind,
-  notice_key)` makes each at most once; never check in code first. While the item's page was open on the dashboard in the last 2
+  notice_key)` makes each at most once; never check in code first. A
+  notice holds only code-owned words: the run number, the link and one
+  text per kind from a closed list (`work::notice`: stop reasons, results,
+  waits; texts in `[work.texts]`); never a title, a command's output, a
+  file, path or branch name, or an error of git, gh or a task. While the item's page was open on the dashboard in the last 2
   minutes (`last_viewed_at`, `POST /work/api/viewed`) a notice waits
   (`wa_hold`) and goes out once the page has not been viewed for 2
   minutes, unless the operator acted on its event meanwhile (the stage or

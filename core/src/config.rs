@@ -1855,29 +1855,31 @@ pub struct WorkTexts {
     // and the agent asking a question, once until the operator answers; none
     // while the item's page is open on the dashboard):
     // one line, code-owned, never a plan, an agent reply or a finding list.
-    // The three WhatsApp notices of a run (ADR-049 P13). Each is code-owned
-    // text: no plan, agent or issue text. `{link}` is the run's dashboard
-    // page (`NUCLEUS_PUBLIC_URL` + `/work?run=<n>`), empty when
-    // NUCLEUS_PUBLIC_URL is unset; `{title}` is the issue title on one
-    // line, at most 80 characters. The keys removed by P13
-    // (`notice_agent_replied`, `notice_agent_replied_plain`,
-    // `notice_held`, `notice_pr_opened`, `notice_failed`) are ignored when a
-    // settings file still sets them.
-    /// The run waits for the operator in planning (`{waiting}`: "plan v3 is
-    /// ready to approve" or "the lead asked you a question").
+    // The three WhatsApp notices of a run (ADR-049 P13 and its fix round).
+    // A notice contains only code-owned words: `{n}` (the run's number),
+    // `{link}` (its dashboard page, `NUCLEUS_PUBLIC_URL` + `/work?run=<n>`,
+    // empty when unset) and one text per kind from a closed list
+    // (`work::notice`). No title, plan, agent, issue, command or error text.
+    // Keys removed by P13 and its fix round (`notice_agent_replied`,
+    // `notice_agent_replied_plain`, `notice_held`, `notice_pr_opened`,
+    // `notice_failed`, `notice_reason_withheld`) are ignored when a settings
+    // file still sets them; `{title}` is no longer filled.
+    /// The run waits for the operator in planning (`{waiting}`: a text of
+    /// `notice_waits`).
     pub notice_plan_ready: String,
-    /// The run stopped: held, failed or blocked (`{state}`: "held",
-    /// "failed in testing", "blocked in publishing"; `{reason}`: one line,
-    /// at most 160 characters, or the hidden-content count of a hold).
+    /// The run stopped (`{state}`: held, or failed or blocked in a run
+    /// state; `{reason}`: a text of `notice_reasons`).
     pub notice_blocked: String,
-    /// The run has its result (`{result}`: "draft PR <url> (tests passed)",
-    /// "branch nucleus/run-<n> pushed", "merged into <branch>").
+    /// The run has its result (`{result}`: a text of `notice_results`).
     pub notice_finished: String,
-    /// The `{reason}` of a notice when the secret guard found something in
-    /// the real reason (the dashboard shows it).
-    pub notice_reason_withheld: String,
-    /// The whole notice when the secret guard found something in the raw
-    /// issue title or in the finished notice (`{n}`, `{link}`).
+    /// `{reason}` texts, one per stop kind.
+    pub notice_reasons: crate::work::notice::NoticeReasons,
+    /// `{result}` texts, one per result kind.
+    pub notice_results: crate::work::notice::NoticeResults,
+    /// `{waiting}` texts.
+    pub notice_waits: crate::work::notice::NoticeWaits,
+    /// The whole notice when the secret guard found something in the
+    /// finished notice (`{n}`, `{link}`).
     pub notice_withheld: String,
     /// One DM message for operator messages stored from an item's old
     /// WhatsApp group that were never interpreted (`{messages}`: short
@@ -2006,7 +2008,9 @@ impl Default for WorkTexts {
                 .into(),
             notice_blocked: "🛑 Run #{n} stopped ({state}): {reason} {link}".into(),
             notice_finished: "✅ Run #{n} is done: {result}. {link}".into(),
-            notice_reason_withheld: "the reason is on the dashboard.".into(),
+            notice_reasons: Default::default(),
+            notice_results: Default::default(),
+            notice_waits: Default::default(),
             notice_withheld: "Run #{n} has an update on the dashboard. {link}".into(),
             group_messages_dropped: "Issue-pipeline items no longer use WhatsApp groups, so these messages of yours from \
                                      an item's group were not handled: {messages}. If one of them was a decision or a \
