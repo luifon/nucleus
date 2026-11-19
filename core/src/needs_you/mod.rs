@@ -563,7 +563,7 @@ pub fn core_sources(workspace_root: &std::path::Path) -> Vec<Box<dyn Source>> {
     vec![
         Box::new(sources::ApprovalRequests { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::BrokerLogins { workspace_root: workspace_root.to_path_buf() }),
-        Box::new(sources::WorkItems { workspace_root: workspace_root.to_path_buf() }),
+        Box::new(sources::WorkRuns { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::SkillSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::KnowledgeSuggestions { workspace_root: workspace_root.to_path_buf() }),
         Box::new(sources::AgentReviews { workspace_root: workspace_root.to_path_buf() }),

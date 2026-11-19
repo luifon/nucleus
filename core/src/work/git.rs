@@ -174,7 +174,7 @@ fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) 
 
 /// Run git in `cwd` with [`HARDENING`], extra `-c` options and extra
 /// environment (see [`git_command`]).
-async fn run(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<GitOut> {
+pub(super) async fn run(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<GitOut> {
     let mut cmd = git_command(cwd, pre, args, env)?;
     cmd.stdin(std::process::Stdio::null());
     let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
@@ -202,13 +202,13 @@ async fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// A hardened git command on the mirror (`--git-dir=<mirror>`).
-async fn mirror_git(mirror: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<GitOut> {
+pub(super) async fn mirror_git(mirror: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<GitOut> {
     let mut all = vec![format!("--git-dir={}", mirror.display())];
     all.extend(pre.iter().cloned());
     run(mirror, &all, args, env).await
 }
 
-async fn mirror_ok(mirror: &Path, args: &[&str]) -> Result<String> {
+pub(super) async fn mirror_ok(mirror: &Path, args: &[&str]) -> Result<String> {
     let out = mirror_git(mirror, &[], args, &[]).await?;
     if !out.ok {
         bail!("git {} failed: {}", args.join(" "), out.stderr);

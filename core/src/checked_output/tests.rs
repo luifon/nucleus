@@ -144,7 +144,7 @@ impl Fixture {
         .await
         .unwrap();
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO items (event_id, repo, title, stage, created_at, updated_at) VALUES (?1, 'acme/widget', 't', 'pr', ?2, ?2) RETURNING id",
+            "INSERT INTO runs (event_id, repo, title, stage, created_at, updated_at) VALUES (?1, 'acme/widget', 't', 'pr', ?2, ?2) RETURNING id",
         )
         .bind(ev)
         .bind(&now)
@@ -153,7 +153,7 @@ impl Fixture {
         .unwrap();
         for (col, at) in set {
             sqlx::query(&format!(
-                "UPDATE items SET {col} = ?2, pushed_sha = 'abcdef1234567890', pr_url = 'https://example.invalid/acme/widget/pull/' || ?1 WHERE id = ?1"
+                "UPDATE runs SET {col} = ?2, pushed_sha = 'abcdef1234567890', pr_url = 'https://example.invalid/acme/widget/pull/' || ?1 WHERE id = ?1"
             ))
             .bind(id)
             .bind(ts(*at))

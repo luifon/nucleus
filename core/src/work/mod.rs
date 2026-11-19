@@ -1,20 +1,20 @@
-//! Work items and the issue pipeline (ADR-036).
+//! Work runs and the issue pipeline (ADR-036).
 //!
 //! **Work.** Every source (GitHub issues today; email, WhatsApp, homelab
 //! alerts later) is an adapter ([`event::SourceAdapter`]) that turns its
-//! items into one common record, [`event::NewEvent`]. The core stores each
+//! runs into one common record, [`event::NewEvent`]. The core stores each
 //! record once per `(source, external_id)` in `memory/work.db` and updates
 //! it when the source reports a change. Scripts add events with
 //! `nucleus events emit`. An adapter also decides whether an event passes
 //! its gate (GitHub: the issue carries the configured label).
 //!
-//! **Pipeline.** An accepted event on a configured repo becomes an *item*
-//! (`#<n>`). The item moves through stages ([`stage::Stage`]):
+//! **Pipeline.** An accepted event on a configured repo becomes a *run*
+//! (`#<n>`). The run moves through stages ([`stage::RunState`]):
 //! `queued` → `eval` → (`refinement` →) `implementation` → `pr` → `closed`,
 //! or `failed` / `cancelled` (and `stale`, `blocked`, `held`). The operator's
 //! WhatsApp decisions are read in [`decide`]. Every agent step is a
 //! task in the ADR-033 ledger (`origin = pipeline`, parent links between the
-//! steps of one item): the eval agent and each refinement turn run
+//! steps of one run): the eval agent and each refinement turn run
 //! read-only in a checkout of the repo, the implementation agent runs in a
 //! git worktree with the `code` profile. Nucleus code, not an agent, does
 //! every network step: clone and fetch, push, the draft pull request and
@@ -23,8 +23,8 @@
 //! **Driver.** [`pipeline::tick`] (`nucleus work tick`, every minute from
 //! launchd, and on demand after an operator reply) polls the sources when
 //! their interval has passed, reads operator replies, and advances every
-//! open item by at most one step per stage. Ticks serialize on an advisory
-//! lock; every item change is one `BEGIN IMMEDIATE` transaction that
+//! open run by at most one step per stage. Ticks serialize on an advisory
+//! lock; every run change is one `BEGIN IMMEDIATE` transaction that
 //! re-checks the stage it moves from.
 //!
 //! **Write ownership (ADR-020).** work.db is written only through this
@@ -48,8 +48,8 @@ pub mod store;
 pub mod tools;
 
 pub use event::{Event, NewEvent};
-pub use stage::Stage;
-pub use store::{Item, ItemMessage, ItemTransition, PlanVersion};
+pub use stage::RunState;
+pub use store::{Run, RunMessage, RunTransition, PlanVersion};
 
 /// Relative to the workspace root.
 pub const WORK_DB_PATH: &str = "memory/work.db";

@@ -136,7 +136,7 @@ has no shell PATH, Rule 5). One adapter instance per configured repo.
 
 ### 3. Items and stages
 
-An item (`items` table, `#<n>`) belongs to one event and one configured
+An item (a row of the `runs` table, named `items` before work.db version 16, ADR-049 P1; `#<n>`) belongs to one event and one configured
 repo. Its stage is one of:
 
 | Stage | What happens |
@@ -158,7 +158,7 @@ to `pr`, no approval outside refinement, terminal stages never change). A
 failed eval is retried from `queued`; any other failed stage is retried in
 place. `store::advance` applies a transition in one `BEGIN IMMEDIATE`
 transaction whose `WHERE` re-checks the stage it moves from and logs the
-transition in `item_transitions`.
+transition in `run_transitions`.
 
 Conditions from the source stop an item at any time: the event closed (the
 issue was closed) closes it; the label removed cancels it at every stage,
@@ -275,7 +275,7 @@ leaving already ends the thread for the bot. Claims, retries and
 confirmation are in the Amendment (finding 6).
 
 The same thread is on the dashboard (§10). Every thread message is stored in
-`item_messages` (author `operator` | `agent` | `nucleus`, surface `via`),
+`run_messages` (author `operator` | `agent` | `nucleus`, surface `via`),
 and every message not from WhatsApp is sent to the item's surface through
 the outbound queue (`dedup_key = work:<n>:m<id>`), so the drain's target
 policy and secret filter apply. A message to a group has every identifier
@@ -541,7 +541,7 @@ reopened the issue after the label event, the reopen is the gate event and
 its account must be a collaborator too. The item stores the title and body
 it was admitted with (`rev_title`, `rev_body`), their SHA-256
 (`revision_hash`), the gate event (`gate_event_id`, `label_event_id`,
-`gate_actor`, `gate_at`), and in `item_comments` the SHA-256 of every
+`gate_actor`, `gate_at`), and in `run_comments` the SHA-256 of every
 trusted comment a brief used, by comment id. Briefs use only the stored
 revision.
 
@@ -631,7 +631,7 @@ that the trusted configuration defines none, so a named driver resolves to
 nothing and the file's bytes are imported unchanged.
 
 **One code-owned commit.** Import creates exactly one commit: the imported
-tree on the base commit the clone started from (`items.base_sha`, recorded
+tree on the base commit the clone started from (`runs.base_sha`, recorded
 when the clone was prepared), with author and committer `[work]
 commit_author_name` / `commit_author_email` and a code-owned message
 (`Implement #<issue>` and a `Nucleus-Item: <n>` trailer). None of the
@@ -776,7 +776,7 @@ see the same revision as the first: the issue's `updated_at`, its
 comment; a difference means the issue changed during the step, which then
 does nothing, records why in `error`, and starts again at the next tick. An
 item stopped after its push keeps the record of the pushed branch
-(`items.pushed_sha`). Any read failure (network, API error, a timeline
+(`runs.pushed_sha`). Any read failure (network, API error, a timeline
 longer than `max_pages`) is a step error: nothing is written; after three
 errors the item fails and `retry` reads again. The label removed cancels
 the item at every stage, including `pr`. Events without an
@@ -1932,7 +1932,7 @@ Three problems came up in use.
   fence, that names the refused length. After two automatic turns in a row
   (`MAX_PLAN_RETRIES`) the third refusal stops (`plan_too_long_stopped`)
   and the agent waits for the operator, who gets the agent-reply notice.
-  `items.plan_refused_chars` and `items.plan_refusals` hold that state; an
+  `runs.plan_refused_chars` and `runs.plan_refusals` hold that state; an
   accepted plan or a reply without a plan clears it.
 - The refinement brief carries the latest plan whole, and the
   implementation brief carries the approved plan whole. A brief that
@@ -1945,7 +1945,7 @@ Three problems came up in use.
   nothing is cut.
 - In the history, an agent reply that carried plan vN shows "(plan vN,
   shown in full above)" for the latest plan and "(plan vN, see the
-  dashboard)" for an older one (`item_messages.plan_version` records which
+  dashboard)" for an older one (`run_messages.plan_version` records which
   version a reply carried; the text is replaced between its `── plan vN ──`
   lines).
 - A finished refinement turn is recorded in one transaction
@@ -1954,7 +1954,7 @@ Three problems came up in use.
 
 ### Plan versions are kept
 
-`plan_versions (item_id, version, text, proposed_at)` keeps every accepted
+`plan_versions (run_id, version, text, proposed_at)` keeps every accepted
 plan version whole. The dashboard detail has `plans: WorkPlanVersion[]`
 (`version`, `text`, `at`), oldest first. Migration 7 backfills, where
 known: the plan each stored agent reply carried (between its shown
@@ -2001,7 +2001,7 @@ cancelled. The confirmation questions keep their words and get the link.
 No plan, agent reply, finding list or implementation summary goes to
 WhatsApp; the thread notes keep them for the dashboard, and the operator's
 own dashboard messages are not echoed. Each thread message stores its notice
-(`item_messages.notice`, migration 6); the flush sends only notices, under
+(`run_messages.notice`, migration 6); the flush sends only notices, under
 source `work:<n>`, so a reply to one still reaches the item. A thread
 message still waiting to be copied to WhatsApp in full when migration 6 runs
 is not sent.
@@ -2280,9 +2280,9 @@ operator answers (`store::question_notified`). The new-item,
 implementation-started, released, cancelled and stopped notices and their
 texts were removed; those events stay in the thread. While the operator is
 looking the item page posts `POST /work/api/viewed` every 10 s
-(`items.last_viewed_at`, migration v11). A notice for an item viewed in
+(`runs.last_viewed_at`, migration v11). A notice for an item viewed in
 the last 2 minutes (`VIEWING_WINDOW_SECS`) waits instead of going out
-(`item_messages.wa_hold = viewed:<stage>:<plan version>`, migration v12):
+(`run_messages.wa_hold = viewed:<stage>:<plan version>`, migration v12):
 each tick sends it once the page has not been viewed for 2 minutes, unless
 the operator acted on its event meanwhile, that is the item left the stage
 or plan version the notice was about (a plan approved, an item released,

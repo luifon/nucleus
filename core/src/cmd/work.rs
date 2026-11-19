@@ -188,10 +188,10 @@ fn turn_text(msgs: &[pipeline::TurnMessage]) -> String {
 /// `work show` output: JSON, or text for the terminal.
 async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hidden: bool) -> Result<String> {
     let mut out = String::new();
-    let it = store::item(db, n).await?;
+    let it = store::run(db, n).await?;
     let ev = store::event(db, it.event_id).await?;
     let msgs = store::messages(db, n).await?;
-    let tasks = store::item_tasks(db, n).await?;
+    let tasks = store::run_tasks(db, n).await?;
     let log = store::transitions(db, n).await?;
     if json {
         writeln!(
@@ -373,7 +373,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             for p in &r.polled {
                 println!("polled {p}");
             }
-            for n in &r.new_items {
+            for n in &r.new_runs {
                 println!("new item #{n}");
             }
             for s in &r.steps {
@@ -386,7 +386,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         Cmd::List { all, json } => {
             let mut out = String::new();
-            let items = store::list_items(&ctx.db, !all, 200).await?;
+            let items = store::list_runs(&ctx.db, !all, 200).await?;
             if json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&items)?)?;
             } else if items.is_empty() {
@@ -473,7 +473,7 @@ mod tests {
     async fn show_json_is_valid_json() {
         let (_d, pool) = crate::work::store::tests::temp_db().await;
         let (ev, _, _) = crate::work::store::upsert_event(&pool, &crate::work::store::tests::issue(1, &["nucleus"], "open")).await.unwrap();
-        crate::work::store::tests::new_item(&pool, &ev, "labeled:1").await.unwrap();
+        crate::work::store::tests::new_run(&pool, &ev, "labeled:1").await.unwrap();
         let out = render_show(&pool, 1, true, "nucleus", false).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).expect("show --json prints JSON");
         assert_eq!(v["item"]["id"], 1);

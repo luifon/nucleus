@@ -10,7 +10,7 @@
 //! comments, every call logged) and whose remote URL is a bare repository in
 //! a temporary directory. The workspace's `tools/check-secrets.sh` is a
 //! stand-in that finds nothing. The test
-//! drives `nucleus work tick` until the item is closed (draft PR open, its
+//! drives `nucleus work tick` until the run is closed (draft PR open, its
 //! link posted on the issue without approval), and checks the ledger, the
 //! pushed branch, the gh calls, and that a non-collaborator's comment never
 //! reached an agent. Workers run in the `nucleus-test-work` tmux session, which the
@@ -174,9 +174,9 @@ async fn issue_to_draft_pr_with_real_agents() {
     let db = nucleus_core::work::store::open(ws).await.unwrap();
 
     let started = Instant::now();
-    let item = loop {
+    let run = loop {
         tick(ws);
-        if let Ok(it) = nucleus_core::work::store::item(&db, 1).await {
+        if let Ok(it) = nucleus_core::work::store::run(&db, 1).await {
             if matches!(it.stage.as_str(), "failed" | "blocked" | "in_review" | "closed" | "cancelled" | "stale" | "refinement") {
                 break it;
             }
@@ -185,8 +185,8 @@ async fn issue_to_draft_pr_with_real_agents() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
     let tasks_db = nucleus_core::tasks::open(ws).await.unwrap();
-    let item_tasks = nucleus_core::work::store::item_tasks(&db, 1).await.unwrap();
-    for t in &item_tasks {
+    let run_tasks = nucleus_core::work::store::run_tasks(&db, 1).await.unwrap();
+    for t in &run_tasks {
         let task = nucleus_core::tasks::get(&tasks_db, &t.task_id, &nucleus_core::tasks::Scope::Operator).await.unwrap();
         println!(
             "task {} {} {} {} — {}",
@@ -200,15 +200,15 @@ async fn issue_to_draft_pr_with_real_agents() {
     for m in nucleus_core::work::store::messages(&db, 1).await.unwrap() {
         println!("[{} {}] {}", m.author, m.via, m.body.replace('\n', " "));
     }
-    assert_eq!((item.stage.as_str(), item.comment_state.as_str()), ("in_review", "posted"), "item: {item:?}");
-    assert_eq!(item.classification.as_deref(), Some("simple"));
-    assert_eq!(item.tests_status.as_deref(), Some("passed"));
-    assert_eq!(item.pr_url.as_deref(), Some("https://example.invalid/acme/widget/pull/1"));
+    assert_eq!((run.stage.as_str(), run.comment_state.as_str()), ("in_review", "posted"), "item: {run:?}");
+    assert_eq!(run.classification.as_deref(), Some("simple"));
+    assert_eq!(run.tests_status.as_deref(), Some("passed"));
+    assert_eq!(run.pr_url.as_deref(), Some("https://example.invalid/acme/widget/pull/1"));
 
     // Two agent stages, chained, with their profiles.
     let mut kinds = Vec::new();
     let mut eval_brief = String::new();
-    for t in &item_tasks {
+    for t in &run_tasks {
         let task = nucleus_core::tasks::get(&tasks_db, &t.task_id, &nucleus_core::tasks::Scope::Operator).await.unwrap();
         kinds.push((task.kind.clone(), task.profile.clone(), task.status.clone()));
         if task.kind == "work-eval" {
@@ -235,7 +235,7 @@ async fn issue_to_draft_pr_with_real_agents() {
     assert!(eval_brief.contains("1 other comment(s) left out"));
 
     // The pushed branch fixes the typo and leaves LICENSE alone.
-    let branch = item.branch.clone().unwrap();
+    let branch = run.branch.clone().unwrap();
     let readme = Command::new("git")
         .args(["-C", &env.remote.to_string_lossy(), "show", &format!("{branch}:README.md")])
         .output()
@@ -252,7 +252,7 @@ async fn issue_to_draft_pr_with_real_agents() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&files.stdout).trim(), "LICENSE\nREADME.md", "files on the branch");
-    assert!(item.worktree.is_none(), "the clone is removed when the item closes");
+    assert!(run.worktree.is_none(), "the clone is removed when the item closes");
     assert!(ws.join("memory/logs/tasks/runs.jsonl").exists(), "the run-log stays in the workspace");
 
     let log = std::fs::read_to_string(&env.gh_log).unwrap();
@@ -265,7 +265,7 @@ async fn issue_to_draft_pr_with_real_agents() {
     let commented = log.lines().position(|l| l.starts_with("issue comment 1")).unwrap();
     assert!(created < commented, "{log}");
 
-    // Short notices were queued for the operator's DM, each naming item #1.
+    // Short notices were queued for the operator's DM, each naming run #1.
     let wa = nucleus_core::whatsapp_queue::open(ws).await.unwrap();
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT target, body FROM outbound_queue ORDER BY id").fetch_all(&wa).await.unwrap();

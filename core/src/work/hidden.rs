@@ -97,7 +97,7 @@ pub struct Source {
     pub text: String,
 }
 
-/// What an item is held for (`items.hold_json`).
+/// What a run is held for (`runs.hold_json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     pub findings: Vec<Finding>,

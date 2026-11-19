@@ -1,16 +1,16 @@
 //! The pipeline driver (ADR-036): [`tick`] polls the sources, reads
-//! operator replies, and advances every open item one step; the operator
+//! operator replies, and advances every open run one step; the operator
 //! actions ([`approve_plan`], [`reply`], [`cancel`], [`retry`],
 //! [`release`]) are the functions the CLI,
 //! the dashboard and the WhatsApp path call. Text typed on the dashboard
 //! goes through [`dashboard_message`] (the WhatsApp interpreter path,
-//! limited to the item), and a Yes or No on its board through
+//! limited to the run), and a Yes or No on its board through
 //! [`dashboard_answer`].
 //!
 //! Concurrency: a tick takes an advisory lock per part (`poll`,
-//! `inbound`) and per item (`item-<n>`), under `memory/work-locks/`, and
-//! skips what another tick holds. So a long step of one item (a test run)
-//! never delays the others, and one item is never advanced by two
+//! `inbound`) and per run (`run-<n>`), under `memory/work-locks/`, and
+//! skips what another tick holds. So a long step of one run (a test run)
+//! never delays the others, and one run is never advanced by two
 //! processes. Every stage change is also guarded in the database
 //! ([`store::advance`]).
 
@@ -21,8 +21,8 @@ use super::git;
 use super::github::{self, GhRunner, GithubIssues};
 use super::hidden;
 use super::publish::{self, SecretGuard, Verdict};
-use super::stage::{self, Stage, StageEvent};
-use super::store::{self, Item, NewMessage, Val};
+use super::stage::{self, RunState, RunEvent};
+use super::store::{self, Run, NewMessage, Val};
 use super::{clip, fill, fill_once, one_line};
 use crate::config::{WorkConfig, WorkRepo, Settings, TasksConfig};
 use crate::tasks::{self, NewTask, Scope, TaskStatus, WorkerProfile};
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Steps of one item that fail this many times in a row fail the item.
+/// Steps of one run that fail this many times in a row fail the run.
 const MAX_STEP_ERRORS: i64 = 3;
 
 /// Starts the worker of a created task. The real launcher detaches a
@@ -72,7 +72,7 @@ pub struct Ctx {
     pub viewer: tokio::sync::OnceCell<String>,
     /// Reads the operator's WhatsApp messages ([`decide::SessionInterpreter`]).
     pub interpreter: Arc<dyn decide::Interpreter>,
-    /// `NUCLEUS_PUBLIC_URL`: the dashboard's public address, for the item
+    /// `NUCLEUS_PUBLIC_URL`: the dashboard's public address, for the run
     /// link in every WhatsApp notice. `None`: notices carry no link.
     pub public_url: Option<String>,
     /// `[approvals]` (ADR-040): open approval requests join the list of
@@ -133,7 +133,7 @@ impl std::fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 /// A step error that retrying cannot fix (the repo is no longer
-/// configured): the item fails at once.
+/// configured): the run fails at once.
 #[derive(Debug)]
 struct Fatal(String);
 
@@ -185,7 +185,7 @@ pub fn try_lock(ws: &Path, name: &str) -> Result<Option<PartLock>> {
 #[derive(Debug, Default)]
 pub struct TickReport {
     pub polled: Vec<String>,
-    pub new_items: Vec<i64>,
+    pub new_runs: Vec<i64>,
     pub steps: Vec<String>,
     pub errors: Vec<String>,
     pub skipped_locked: usize,
@@ -211,7 +211,7 @@ pub async fn tick_inbound(ctx: &Ctx) -> Result<TickReport> {
 }
 
 /// One pass: poll due sources, read operator replies, advance every open
-/// item, deliver thread messages, clean up closed items.
+/// run, deliver thread messages, clean up closed runs.
 pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     let mut r = TickReport::default();
     if !ctx.cfg.enabled {
@@ -235,17 +235,17 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             r.errors.push(format!("reporting interrupted DM messages: {e:#}"));
         }
     }
-    let mut ids: Vec<i64> = store::active_item_ids(&ctx.db).await?;
+    let mut ids: Vec<i64> = store::active_run_ids(&ctx.db).await?;
     ids.extend(cleanup_candidates(&ctx.db).await?);
     // A PR closed without a merge is read again for a while (reopened or
     // merged later).
     ids.extend(store::not_merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
-    // A merged item whose work-log entry failed is tried again.
+    // A merged run whose work-log entry failed is tried again.
     ids.extend(store::work_log_pending_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?);
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        let Some(_l) = try_lock(&ctx.ws, &format!("item-{id}"))? else {
+        let Some(_l) = try_lock(&ctx.ws, &format!("run-{id}"))? else {
             r.skipped_locked += 1;
             continue;
         };
@@ -253,23 +253,23 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         // stage's step (eval done → implementation task started), a few
         // times at most.
         for _ in 0..4 {
-            let item = store::item(&ctx.db, id).await?;
-            step_item(ctx, &item, &mut r).await;
-            let after = store::item(&ctx.db, id).await?;
-            if after.stage == item.stage || after.stage().is_terminal() || after.stage() == Stage::Failed {
+            let run = store::run(&ctx.db, id).await?;
+            step_run(ctx, &run, &mut r).await;
+            let after = store::run(&ctx.db, id).await?;
+            if after.stage == run.stage || after.stage().is_terminal() || after.stage() == RunState::Failed {
                 break;
             }
         }
-        let item = store::item(&ctx.db, id).await?;
-        if let Err(e) = record_work_log(ctx, &item).await {
+        let run = store::run(&ctx.db, id).await?;
+        if let Err(e) = record_work_log(ctx, &run).await {
             r.errors.push(format!("#{id} work log: {e:#}"));
         }
-        if let Err(e) = flush_whatsapp(ctx, &item).await {
+        if let Err(e) = flush_whatsapp(ctx, &run).await {
             r.errors.push(format!("#{id} WhatsApp delivery: {e:#}"));
         }
         // The clone is not needed once the draft PR is open.
-        if item.stage().is_terminal() || item.stage() == Stage::InReview {
-            if let Err(e) = cleanup(ctx, &item).await {
+        if run.stage().is_terminal() || run.stage() == RunState::InReview {
+            if let Err(e) = cleanup(ctx, &run).await {
                 r.errors.push(format!("#{id} cleanup: {e:#}"));
             }
         }
@@ -304,22 +304,22 @@ fn adapter_for(ctx: &Ctx, ev: &Event) -> Option<GithubIssues> {
     ctx.cfg.repo(&repo).map(|r| github_adapter(ctx, r))
 }
 
-/// The trusted discussion of the item's event, bound to the item: every
+/// The trusted discussion of the run's event, bound to the run: every
 /// comment's content is recorded on first use and compared on every later
-/// read. `Err(reason)` inside the result means a comment the item used
-/// changed or disappeared (the item must go stale). Collaborator status is
+/// read. `Err(reason)` inside the result means a comment the run used
+/// changed or disappeared (the run must go stale). Collaborator status is
 /// checked live (never from the cache): every brief is built from it.
-async fn bound_discussion(ctx: &Ctx, item: &Item, ev: &Event) -> Result<std::result::Result<Discussion, String>> {
+async fn bound_discussion(ctx: &Ctx, run: &Run, ev: &Event) -> Result<std::result::Result<Discussion, String>> {
     let Some(a) = adapter_for(ctx, ev) else { return Ok(Ok(Discussion::default())) };
     let d = a.discussion(ev, true).await?;
     for c in &d.trusted {
         let hash = super::event::comment_hash(&c.body);
-        if store::bind_comment(&ctx.db, item.id, &c.id, &c.author, &hash).await? == store::CommentBinding::Changed {
+        if store::bind_comment(&ctx.db, run.id, &c.id, &c.author, &hash).await? == store::CommentBinding::Changed {
             return Ok(Err(format!("comment {} by {} changed after the item used it", c.id, c.author)));
         }
     }
     let present: std::collections::HashSet<&str> = d.trusted.iter().map(|c| c.id.as_str()).collect();
-    for id in store::bound_comments(&ctx.db, item.id).await? {
+    for id in store::bound_comments(&ctx.db, run.id).await? {
         if !present.contains(id.as_str()) {
             return Ok(Err(format!(
                 "comment {id}, which the item used, was removed or its author is no longer a collaborator"
@@ -358,9 +358,9 @@ async fn poll_one(ctx: &Ctx, a: &dyn SourceAdapter, r: &mut TickReport) -> Resul
     let batch = a.poll(cursor.as_deref()).await?;
     let n = batch.events.len();
     for e in &batch.events {
-        let (_, item) = record_event(ctx, e).await?;
-        if let Some(i) = item {
-            r.new_items.push(i.id);
+        let (_, run) = record_event(ctx, e).await?;
+        if let Some(i) = run {
+            r.new_runs.push(i.id);
         }
     }
     if let Some(c) = batch.next_cursor {
@@ -369,15 +369,15 @@ async fn poll_one(ctx: &Ctx, a: &dyn SourceAdapter, r: &mut TickReport) -> Resul
     Ok(n)
 }
 
-/// Store an event (deduplicated). GitHub events become items only through
+/// Store an event (deduplicated). GitHub events become runs only through
 /// [`admit_events`], which checks the gate at the source. An event from a
 /// source without an adapter (`nucleus events emit --accept`, the
-/// operator's terminal) becomes an item when it is accepted, open, on a
-/// configured repo, has no open item, and its gate just opened (first
-/// report, or it was not accepted and open before). Returns the new item,
-/// if one was created. Changes to an existing item's event (closed, label
-/// removed, text edited) are acted on by the item's own step.
-pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<(Event, Option<Item>)> {
+/// operator's terminal) becomes a run when it is accepted, open, on a
+/// configured repo, has no open run, and its gate just opened (first
+/// report, or it was not accepted and open before). Returns the new run,
+/// if one was created. Changes to an existing run's event (closed, label
+/// removed, text edited) are acted on by the run's own step.
+pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<(Event, Option<Run>)> {
     let (ev, kind, prev) = store::upsert_event(&ctx.db, e).await?;
     if ev.source == "github" || !ev.accepted || ev.state != "open" {
         return Ok((ev, None));
@@ -390,14 +390,14 @@ pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<(Event, Option<Item
         (_, Some(p)) => !(p.accepted && p.state == "open"),
         _ => false,
     };
-    if !opened_now || store::open_item_for_event(&ctx.db, ev.id).await?.is_some() {
+    if !opened_now || store::open_run_for_event(&ctx.db, ev.id).await?.is_some() {
         return Ok((ev, None));
     }
     let now = crate::timestamp::now();
     let gate = format!("accept:{now}");
-    let item = store::create_item(
+    let run = store::create_run(
         &ctx.db,
-        &store::NewItem {
+        &store::NewRun {
             event: &ev,
             repo: &repo.repo,
             rev_title: &ev.title,
@@ -409,26 +409,26 @@ pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<(Event, Option<Item
         },
     )
     .await?;
-    if let Some(i) = &item {
-        tracing::info!(item = i.id, event = %ev.external_id, "work: new item");
+    if let Some(i) = &run {
+        tracing::info!(run = i.id, event = %ev.external_id, "work: new item");
     }
-    Ok((ev, item))
+    Ok((ev, run))
 }
 
-/// Create items for GitHub events whose gate is open at the source. For
-/// each accepted, open event with no open item that changed since its last
+/// Create runs for GitHub events whose gate is open at the source. For
+/// each accepted, open event with no open run that changed since its last
 /// check, the issue is read live: the latest label event (and a reopen
 /// after it) must come from collaborators (checked live), the text must
 /// not have changed after the label was added, and the gate event must not
-/// have produced an item before. The item is bound to the live title and
+/// have produced a run before. The run is bound to the live title and
 /// body. A failed read leaves the event for the next tick.
 async fn admit_events(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
     let projects: Vec<String> = ctx.cfg.repos.iter().map(|r| r.repo.clone()).collect();
     for ev in store::gate_candidates(&ctx.db, "github", &projects).await? {
         match admit_one(ctx, &ev).await {
-            Ok(Some(item)) => {
-                tracing::info!(item = item.id, event = %ev.external_id, "work: new item");
-                r.new_items.push(item.id);
+            Ok(Some(run)) => {
+                tracing::info!(run = run.id, event = %ev.external_id, "work: new item");
+                r.new_runs.push(run.id);
             }
             Ok(None) => {}
             Err(e) => r.errors.push(format!("checking the gate of {}: {e:#}", ev.external_id)),
@@ -437,7 +437,7 @@ async fn admit_events(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
     Ok(())
 }
 
-async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Item>> {
+async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Run>> {
     let Some(a) = adapter_for(ctx, ev) else { return Ok(None) };
     let refuse = |note: String| async move {
         tracing::info!(event = %ev.external_id, note, "work: no item");
@@ -457,7 +457,7 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Item>> {
         ))
         .await;
     }
-    if let Some(prior) = store::items_for_event(&ctx.db, ev.id).await?.into_iter().find(|i| i.gate_event_id.as_deref() == Some(&g.event_id)) {
+    if let Some(prior) = store::runs_for_event(&ctx.db, ev.id).await?.into_iter().find(|i| i.gate_event_id.as_deref() == Some(&g.event_id)) {
         return refuse(format!("this label event already produced item #{}; add the label again for a new item", prior.id)).await;
     }
     if st.edited_after_gate {
@@ -466,9 +466,9 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Item>> {
     let Some(repo) = ev.project.as_deref().and_then(|p| ctx.cfg.repo(p)) else { return Ok(None) };
     store::set_event_content(&ctx.db, ev.id, &st.title, &st.body).await?;
     let ev = store::event(&ctx.db, ev.id).await?;
-    let item = store::create_item(
+    let run = store::create_run(
         &ctx.db,
-        &store::NewItem {
+        &store::NewRun {
             event: &ev,
             repo: &repo.repo,
             rev_title: &st.title,
@@ -480,10 +480,10 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Item>> {
         },
     )
     .await?;
-    if item.is_none() {
+    if run.is_none() {
         return refuse("the event already has an open item".into()).await;
     }
-    Ok(item)
+    Ok(run)
 }
 
 // ── operator messages from WhatsApp ──────────────────────────────────────
@@ -544,7 +544,7 @@ async fn ingest_whatsapp(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Operator messages the bot stored from an item's WhatsApp group while
+/// Operator messages the bot stored from a run's WhatsApp group while
 /// groups existed and that were never interpreted: the pipeline reads only
 /// the DM now, so they are not applied. They are reported in one DM message
 /// with short previews ("send it again"), then marked final, like the
@@ -626,15 +626,15 @@ async fn apply_inbound(ctx: &Ctx, row: &crate::whatsapp_queue::WorkInbound, msg_
         return store::inbound_finish(&ctx.db, msg_ref, "failed", Some("not from the operator's identity; not interpreted")).await;
     }
     let key = row.item_key.trim().trim_start_matches('#');
-    // A row from a group chat was stored while per-item groups existed; the
+    // A row from a group chat was stored while per-run groups existed; the
     // pipeline reads only the operator's DM now.
     let origin = if row.chat_id.ends_with("@g.us") {
         return store::inbound_finish(&ctx.db, msg_ref, "failed", Some("a group message; work groups were removed")).await;
     } else if key == crate::whatsapp_queue::WORK_DM_KEY {
-        Origin::Dm { item: None }
+        Origin::Dm { run: None }
     } else {
         match key.parse() {
-            Ok(n) => Origin::Dm { item: Some(n) },
+            Ok(n) => Origin::Dm { run: Some(n) },
             Err(_) => return store::inbound_finish(&ctx.db, msg_ref, "failed", Some("no item")).await,
         }
     };
@@ -645,17 +645,17 @@ async fn apply_inbound(ctx: &Ctx, row: &crate::whatsapp_queue::WorkInbound, msg_
 /// ([`decide::Interpreter`]) reads it with the list of pending decisions;
 /// code then decides what happens:
 ///
-/// - a decision runs only for an item of the list and a decision that item
+/// - a decision runs only for a run of the list and a decision that run
 ///   allows, bound to the plan version or hold fingerprint the list showed.
 ///   A release, a cancel, a decision from a voice note or a forwarded
-///   message, and a decision whose item was inferred in the DM while
-///   several items wait, get a confirmation question first; a typed plan
-///   approval that names the item (or when it is the only waiting item)
+///   message, and a decision whose run was inferred in the DM while
+///   several runs wait, get a confirmation question first; a typed plan
+///   approval that names the run (or when it is the only waiting run)
 ///   runs at once;
-/// - a discussion message goes to the item's thread, and to the refinement
+/// - a discussion message goes to the run's thread, and to the refinement
 ///   agent during refinement;
 /// - anything else gets the interpreter's question (cleaned) or a fixed
-///   text, and the list of what each item waits for and what each option
+///   text, and the list of what each run waits for and what each option
 ///   does.
 ///
 /// `msg_ref` is the message's [`store::inbound_receive`] key: the thread
@@ -678,13 +678,13 @@ pub async fn operator_message(
 /// operator; WhatsApp gets the same texts as DM replies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// A decision ran for `item`.
-    Decided { item: i64, decision: Decision },
+    /// A decision ran for `run`.
+    Decided { run: i64, decision: Decision },
     /// A confirmation question was asked (`question`: its text).
-    Asked { item: i64, question: String },
-    /// Kept as discussion in `item`'s thread; `to_agent` when the refinement
+    Asked { run: i64, question: String },
+    /// Kept as discussion in `run`'s thread; `to_agent` when the refinement
     /// agent reads it. `answer`: what the operator was told, if anything.
-    Discussed { item: i64, to_agent: bool, answer: Option<String> },
+    Discussed { run: i64, to_agent: bool, answer: Option<String> },
     /// Not understood: the interpreter's question (or the fixed text) and the
     /// option list.
     Unclear { answer: String },
@@ -692,7 +692,7 @@ pub enum Outcome {
     Declined { answer: String },
     /// An approval request (ADR-040) was allowed or denied.
     Approval { request: i64, allow: bool, answer: String },
-    /// The decision was refused (the item does not allow it now, or the
+    /// The decision was refused (the run does not allow it now, or the
     /// operator action refused it), with the reason and the option list.
     Refused { answer: String },
 }
@@ -708,21 +708,21 @@ enum Handled {
     Earlier,
 }
 
-/// What a dashboard action on item `item` did: the item after it, and the
+/// What a dashboard action on run `run` did: the run after it, and the
 /// outcome.
 #[derive(Debug, Clone)]
 pub struct DashboardOutcome {
-    pub item: Item,
+    pub run: Run,
     pub outcome: Outcome,
 }
 
-/// Text typed on item `n`'s dashboard page (ADR-036, "The decision board").
+/// Text typed on run `n`'s dashboard page (ADR-036, "The decision board").
 /// The dashboard is the operator's own authenticated surface, so its text is
-/// his, as his WhatsApp DM messages are. While the item waits for him (the
+/// his, as his WhatsApp DM messages are. While the run waits for him (the
 /// `waiting` flag of its pending entry: a plan to approve, a reply, a
 /// release) or a confirmation question of this page is open, the text goes
 /// through the same interpreter path as a WhatsApp message
-/// ([`handle_message`]), with a pending list of this item only: a decision
+/// ([`handle_message`]), with a pending list of this run only: a decision
 /// runs with the same binding and confirmation rules, a confirmation
 /// question is stored for this page (scope `dashboard:<n>`) and shown in the
 /// thread and on the board, discussion reaches the refinement agent, and an
@@ -738,16 +738,16 @@ pub struct DashboardOutcome {
 pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -> Result<DashboardOutcome> {
     let arrived_at = crate::timestamp::now();
     let text = reply_text(text)?;
-    let item = store::item(&ctx.db, n).await?;
-    let origin = Origin::Dashboard { item: n };
+    let run = store::run(&ctx.db, n).await?;
+    let origin = Origin::Dashboard { run: n };
     let scope = origin.scope();
-    let waiting = pending_for(ctx, &item).is_some_and(|p| p.waiting);
+    let waiting = pending_for(ctx, &run).is_some_and(|p| p.waiting);
     let question = store::open_confirmation(&ctx.db, &scope, "", &arrived_at, epoch(ctx)?).await?.is_some();
     let canvas = kind == ReplyKind::Canvas || decide::is_canvas_discussion(text);
     if canvas || !(waiting || question) {
         let r = reply(ctx, n, text, "dashboard").await?;
-        let outcome = Outcome::Discussed { item: n, to_agent: r.reaches_agent, answer: r.note };
-        return Ok(DashboardOutcome { item: r.item, outcome });
+        let outcome = Outcome::Discussed { run: n, to_agent: r.reaches_agent, answer: r.note };
+        return Ok(DashboardOutcome { run: r.run, outcome });
     }
     let msg_ref = dashboard_ref(n)?;
     store::inbound_receive(&ctx.db, &msg_ref, 0, &scope).await?;
@@ -761,7 +761,7 @@ pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -
             return Err(e.context("the message could not be read, so nothing was done; send it again"));
         }
     };
-    Ok(DashboardOutcome { item: store::item(&ctx.db, n).await?, outcome })
+    Ok(DashboardOutcome { run: store::run(&ctx.db, n).await?, outcome })
 }
 
 /// What the dashboard says a reply is.
@@ -776,12 +776,12 @@ pub enum ReplyKind {
 }
 
 /// The operator's Yes or No on the dashboard board for confirmation
-/// question `question` of item `n`'s page: the same effect as a typed yes or
+/// question `question` of run `n`'s page: the same effect as a typed yes or
 /// no that the interpreter reads as an answer ([`settle`]). Refused when the
 /// question is no longer open (answered, replaced or expired).
 pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Result<DashboardOutcome> {
     let now = crate::timestamp::now();
-    let origin = Origin::Dashboard { item: n };
+    let origin = Origin::Dashboard { run: n };
     let msg_ref = dashboard_ref(n)?;
     let open = store::open_confirmation(&ctx.db, &origin.scope(), &msg_ref, &now, epoch(ctx)?).await?.filter(|c| c.id == question);
     let Some(c) = open else {
@@ -790,10 +790,10 @@ pub async fn dashboard_answer(ctx: &Ctx, n: i64, question: i64, yes: bool) -> Re
     store::inbound_receive(&ctx.db, &msg_ref, 0, &origin.scope()).await?;
     let pending = pending_list(ctx, &origin).await?;
     let outcome = settle(ctx, &origin, &pending, &[], c, yes, if yes { "yes" } else { "no" }, &msg_ref, None).await?;
-    Ok(DashboardOutcome { item: store::item(&ctx.db, n).await?, outcome })
+    Ok(DashboardOutcome { run: store::run(&ctx.db, n).await?, outcome })
 }
 
-/// The open confirmation question of item `n`'s dashboard page, if any.
+/// The open confirmation question of run `n`'s dashboard page, if any.
 pub async fn dashboard_question(db: &SqlitePool, ws: &std::path::Path, n: i64) -> Result<Option<store::Confirmation>> {
     let epoch = crate::authz_epoch::current(ws)?;
     store::open_confirmation(db, &decide::dashboard_scope(n), "", &crate::timestamp::now(), epoch).await
@@ -922,7 +922,7 @@ pub async fn interpret_latest(ctx: &Ctx, chat: Option<&str>) -> Result<Latest> {
 
 /// Operator DM messages the chat session never got to hand to the
 /// interpreter, or whose interpretation had started without finishing,
-/// because a restart interrupted their turn. While items are
+/// because a restart interrupted their turn. While runs are
 /// open (one of them could have been a decision), the operator is told
 /// once, with short previews, and asked to send them again. Either way they
 /// are marked final, so no later `interpret-latest` takes them.
@@ -967,7 +967,7 @@ async fn interpret_row(ctx: &Ctx, row: &crate::whatsapp_queue::WorkInbound, aske
     }
     let r = handle_message(
         ctx,
-        &Origin::Dm { item: None },
+        &Origin::Dm { run: None },
         &row.text,
         &msg_ref,
         &row.input_kind,
@@ -1073,8 +1073,8 @@ async fn handle_message(
     if let Some(ep) = crate::approvals::epoch::existing(&ctx.ws) {
         store::close_confirmations_before(&ctx.db, &ep.started_at).await?;
     }
-    if let Some(n) = origin.item() {
-        let open = matches!(store::item(&ctx.db, n).await, Ok(it) if !it.stage().is_terminal());
+    if let Some(n) = origin.run() {
+        let open = matches!(store::run(&ctx.db, n).await, Ok(it) if !it.stage().is_terminal());
         if !open {
             let body = fill(&t.unknown_item, &[("n", &n.to_string())]);
             answer(ctx, origin, &body, msg_ref, false).await?;
@@ -1086,7 +1086,7 @@ async fn handle_message(
     let scope = origin.scope();
     let late: Option<String> = store::expire_confirmations(&ctx.db, &scope, &now).await?.last().map(|c| match c.approval_id {
         Some(a) => fill(&ctx.approvals.texts.confirmation_expired, &[("n", &a.to_string())]),
-        None => fill(&t.confirmation_expired, &[("n", &c.item_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())]),
+        None => fill(&t.confirmation_expired, &[("n", &c.run_id.to_string()), ("minutes", &CONFIRMATION_MINUTES.to_string())]),
     });
     // A question counts for this message only when it was sent before the
     // message arrived; otherwise it is neither shown nor replaced. One whose
@@ -1134,11 +1134,11 @@ async fn handle_message(
             // sent again and becomes the one the next answer is checked
             // against.
             if c.approval_id.is_none() {
-                keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
+                keep_message(ctx, origin, c.run_id, text, msg_ref).await?;
             }
             answer(ctx, origin, &c.question, msg_ref, true).await?;
             store::reask_confirmation(&ctx.db, c.id, msg_ref).await?;
-            return Ok(Handled::Done(Outcome::Asked { item: c.item_id, question: c.question.clone() }));
+            return Ok(Handled::Done(Outcome::Asked { run: c.run_id, question: c.question.clone() }));
         }
     }
     // A question whose order is unconfirmed is neither answered nor replaced
@@ -1178,13 +1178,13 @@ async fn handle_message(
                 store::replace_confirmations(&ctx.db, &scope).await?;
             }
             match reading {
-                Reading::Decision { item, decision } => {
-                    decided(ctx, origin, &pending, item, decision, typed, text, msg_ref).await
+                Reading::Decision { run, decision } => {
+                    decided(ctx, origin, &pending, run, decision, typed, text, msg_ref).await
                 }
                 Reading::Approval { request, allow } => {
                     approval_decided(ctx, origin, &pending, &approvals, request, allow, typed, text, msg_ref).await
                 }
-                Reading::Discussion { item } => discussed(ctx, origin, &pending, item, text, msg_ref).await,
+                Reading::Discussion { run } => discussed(ctx, origin, &pending, run, text, msg_ref).await,
                 Reading::Unclear { question } => unclear(ctx, origin, &pending, &approvals, question, late, text, msg_ref).await,
                 Reading::Confirm | Reading::Decline => {
                     unclear(ctx, origin, &pending, &approvals, None, late, text, msg_ref).await
@@ -1225,9 +1225,9 @@ async fn settle(
         let Some(hash) = c.action_hash.as_deref() else { bail!("confirmation {} has no action hash", c.id) };
         return run_approval(ctx, origin, request, allow, hash, msg_ref).await;
     }
-    keep_message(ctx, origin, c.item_id, text, msg_ref).await?;
+    keep_message(ctx, origin, c.run_id, text, msg_ref).await?;
     if !yes {
-        let body = fill(&ctx.cfg.texts.declined, &[("n", &c.item_id.to_string())]);
+        let body = fill(&ctx.cfg.texts.declined, &[("n", &c.run_id.to_string())]);
         answer(ctx, origin, &body, msg_ref, false).await?;
         store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
         return Ok(Outcome::Declined { answer: body });
@@ -1236,17 +1236,17 @@ async fn settle(
         return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
     }
     let Some(decision) = Decision::parse(&c.decision) else { bail!("confirmation {} has an unknown decision", c.id) };
-    run_decision(ctx, origin, c.item_id, decision, c.plan_version, c.hold_hash.as_deref(), msg_ref).await
+    run_decision(ctx, origin, c.run_id, decision, c.plan_version, c.hold_hash.as_deref(), msg_ref).await
 }
 
 /// The code-owned block the WhatsApp DM chat session is given with every
 /// operator message (ADR-036): what waits for a decision, one line per
-/// item, and when to run `nucleus work interpret-latest`. Empty when
+/// run, and when to run `nucleus work interpret-latest`. Empty when
 /// nothing waits. No issue text: the lines are the interpreter's pending
 /// lines.
 pub async fn chat_block(ctx: &Ctx) -> Result<String> {
     let pending = pending_decisions(ctx).await?;
-    let approvals = approval_pending(ctx, &Origin::Dm { item: None }).await?;
+    let approvals = approval_pending(ctx, &Origin::Dm { run: None }).await?;
     let t = &ctx.cfg.texts;
     let mut out = Vec::new();
     if !pending.is_empty() {
@@ -1275,7 +1275,7 @@ fn paragraphs(parts: &[Option<&str>]) -> String {
     parts.iter().flatten().filter(|p| !p.trim().is_empty()).copied().collect::<Vec<_>>().join("\n\n")
 }
 
-/// Keep the operator's message in item `n`'s thread (once, by its
+/// Keep the operator's message in run `n`'s thread (once, by its
 /// reference), with `via` from where it came. It is not sent to WhatsApp.
 async fn keep_message(ctx: &Ctx, origin: &Origin, n: i64, text: &str, msg_ref: &str) -> Result<()> {
     store::add_message(
@@ -1292,11 +1292,11 @@ async fn keep_message(ctx: &Ctx, origin: &Origin, n: i64, text: &str, msg_ref: &
 /// policy, secret filter); `question` marks a reply that waits for an answer
 /// (`work:ask`): the bot routes the operator's next DM message to the
 /// pipeline for 15 minutes after it was sent. Dashboard: a Nucleus note in
-/// the item's thread, with no WhatsApp notice (the page also shows it and
+/// the run's thread, with no WhatsApp notice (the page also shows it and
 /// the open question on the board).
 async fn answer(ctx: &Ctx, origin: &Origin, body: &str, msg_ref: &str, question: bool) -> Result<()> {
-    if let Origin::Dashboard { item } = origin {
-        return note_once(ctx, *item, body, &format!("answer:{msg_ref}"), None).await;
+    if let Origin::Dashboard { run } = origin {
+        return note_once(ctx, *run, body, &format!("answer:{msg_ref}"), None).await;
     }
     let source = if question { "work:ask" } else { "work:note" };
     crate::whatsapp_queue::enqueue_text_once(
@@ -1324,39 +1324,39 @@ async fn answer_line(ctx: &Ctx, line: &str, msg_ref: &str) -> Result<()> {
     Ok(())
 }
 
-/// The list of pending decisions, built by code from each item's stage:
-/// every open item (the ones that wait for the operator are marked
-/// `waiting`; any open item can be cancelled from the DM).
+/// The list of pending decisions, built by code from each run's stage:
+/// every open run (the ones that wait for the operator are marked
+/// `waiting`; any open run can be cancelled from the DM).
 async fn pending_decisions(ctx: &Ctx) -> Result<Vec<decide::Pending>> {
     let mut out = Vec::new();
-    for id in store::active_item_ids(&ctx.db).await? {
-        let Ok(item) = store::item(&ctx.db, id).await else { continue };
-        if let Some(p) = pending_for(ctx, &item) {
+    for id in store::active_run_ids(&ctx.db).await? {
+        let Ok(run) = store::run(&ctx.db, id).await else { continue };
+        if let Some(p) = pending_for(ctx, &run) {
             out.push(p);
         }
     }
     Ok(out)
 }
 
-/// The pending list an operator message is read with: every open item for
-/// a WhatsApp message, the page's own item for a dashboard message.
+/// The pending list an operator message is read with: every open run for
+/// a WhatsApp message, the page's own run for a dashboard message.
 async fn pending_list(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::Pending>> {
     match origin {
         Origin::Dm { .. } => pending_decisions(ctx).await,
-        Origin::Dashboard { item } => {
-            let it = store::item(&ctx.db, *item).await?;
+        Origin::Dashboard { run } => {
+            let it = store::run(&ctx.db, *run).await?;
             Ok(pending_for(ctx, &it).into_iter().collect())
         }
     }
 }
 
-/// What `item` waits for and the decisions it allows now; `None` for a
-/// closed item.
-fn pending_for(ctx: &Ctx, item: &Item) -> Option<decide::Pending> {
+/// What `run` waits for and the decisions it allows now; `None` for a
+/// closed run.
+fn pending_for(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
     let t = &ctx.cfg.texts;
-    let v = item.plan_version.to_string();
+    let v = run.plan_version.to_string();
     let base = decide::Pending {
-        item: item.id,
+        run: run.id,
         waits_for: String::new(),
         allowed: vec![Decision::Cancel],
         plan_version: None,
@@ -1365,24 +1365,24 @@ fn pending_for(ctx: &Ctx, item: &Item) -> Option<decide::Pending> {
         waiting: false,
         discussion: false,
     };
-    Some(match item.stage() {
+    Some(match run.stage() {
         s if s.is_terminal() => return None,
-        Stage::Refinement if item.current_task_id.is_some() => decide::Pending {
-            waits_for: if item.plan_version > 0 { fill(&t.wait_busy_plan, &[("version", &v)]) } else { t.wait_busy.clone() },
+        RunState::Refinement if run.current_task_id.is_some() => decide::Pending {
+            waits_for: if run.plan_version > 0 { fill(&t.wait_busy_plan, &[("version", &v)]) } else { t.wait_busy.clone() },
             discussion: true,
             ..base
         },
-        Stage::Refinement if item.plan_version > 0 && item.plan_draft.is_some() => decide::Pending {
+        RunState::Refinement if run.plan_version > 0 && run.plan_draft.is_some() => decide::Pending {
             waits_for: fill(&t.wait_plan, &[("version", &v)]),
             allowed: vec![Decision::ApprovePlan, Decision::Cancel],
-            plan_version: Some(item.plan_version),
+            plan_version: Some(run.plan_version),
             waiting: true,
             discussion: true,
             ..base
         },
-        Stage::Refinement => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },
-        Stage::Held => {
-            let findings = item
+        RunState::Refinement => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },
+        RunState::Held => {
+            let findings = run
                 .hold_json
                 .as_deref()
                 .and_then(|j| serde_json::from_str::<hidden::Hold>(j).ok())
@@ -1391,10 +1391,10 @@ fn pending_for(ctx: &Ctx, item: &Item) -> Option<decide::Pending> {
             decide::Pending {
                 waits_for: fill(&t.wait_hold, &[("count", &findings.to_string())]),
                 allowed: vec![Decision::Release, Decision::Cancel],
-                hold_hash: item.hold_hash.clone(),
+                hold_hash: run.hold_hash.clone(),
                 findings,
                 waiting: true,
-                discussion: item.hold_stage.as_deref() == Some(Stage::Refinement.as_str()),
+                discussion: run.hold_stage.as_deref() == Some(RunState::Refinement.as_str()),
                 ..base
             }
         }
@@ -1408,34 +1408,34 @@ async fn decided(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
-    item: i64,
+    run: i64,
     decision: Decision,
     typed: bool,
     text: &str,
     msg_ref: &str,
 ) -> Result<Outcome> {
     let t = &ctx.cfg.texts;
-    let Some(p) = pending.iter().find(|p| p.item == item && p.allowed.contains(&decision)) else {
-        if let Some(n) = origin.item() {
+    let Some(p) = pending.iter().find(|p| p.run == run && p.allowed.contains(&decision)) else {
+        if let Some(n) = origin.run() {
             keep_message(ctx, origin, n, text, msg_ref).await?;
         }
-        let refused = fill(&t.decision_refused, &[("n", &item.to_string())]);
+        let refused = fill(&t.decision_refused, &[("n", &run.to_string())]);
         let body = paragraphs(&[Some(&refused), Some(&decide::options_text(t, pending))]);
         answer(ctx, origin, &body, msg_ref, true).await?;
-        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("{} is not allowed for item #{item} now", decision.as_str())))
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("{} is not allowed for item #{run} now", decision.as_str())))
             .await?;
         return Ok(Outcome::Refused { answer: body });
     };
-    keep_message(ctx, origin, item, text, msg_ref).await?;
-    let named = origin.item() == Some(item);
+    keep_message(ctx, origin, run, text, msg_ref).await?;
+    let named = origin.run() == Some(run);
     let waiting = pending.iter().filter(|p| p.waiting).count();
     let confirm = decision != Decision::ApprovePlan || !typed || (!named && waiting > 1);
     if !confirm {
-        return run_decision(ctx, origin, item, decision, p.plan_version, p.hold_hash.as_deref(), msg_ref).await;
+        return run_decision(ctx, origin, run, decision, p.plan_version, p.hold_hash.as_deref(), msg_ref).await;
     }
-    // On the dashboard the operator is on the item's page: no link.
+    // On the dashboard the operator is on the run's page: no link.
     let link = match origin {
-        Origin::Dm { .. } => item_link(ctx.public_url.as_deref(), item),
+        Origin::Dm { .. } => run_link(ctx.public_url.as_deref(), run),
         Origin::Dashboard { .. } => String::new(),
     };
     let question = decide::confirm_text(t, p, decision, &link);
@@ -1446,7 +1446,7 @@ async fn decided(
         &ctx.db,
         &store::NewConfirmation {
             scope: &origin.scope(),
-            item_id: Some(item),
+            run_id: Some(run),
             approval_id: None,
             action_hash: None,
             decision: decision.as_str(),
@@ -1459,7 +1459,7 @@ async fn decided(
         },
     )
     .await?;
-    Ok(Outcome::Asked { item, question })
+    Ok(Outcome::Asked { run, question })
 }
 
 /// Run a decision through the operator actions, bound to the plan version
@@ -1469,7 +1469,7 @@ async fn decided(
 async fn run_decision(
     ctx: &Ctx,
     origin: &Origin,
-    item: i64,
+    run: i64,
     decision: Decision,
     plan_version: Option<i64>,
     hold_hash: Option<&str>,
@@ -1479,21 +1479,21 @@ async fn run_decision(
     let via = origin.via();
     let outcome = match decision {
         Decision::ApprovePlan => match plan_version.and_then(|v| u32::try_from(v).ok()) {
-            Some(v) => approve_plan_caused(ctx, item, Some(v), via, cause).await,
-            None => refuse(fill(&ctx.cfg.texts.no_plan, &[("n", &item.to_string())])),
+            Some(v) => approve_plan_caused(ctx, run, Some(v), via, cause).await,
+            None => refuse(fill(&ctx.cfg.texts.no_plan, &[("n", &run.to_string())])),
         },
         Decision::Release => match hold_hash {
-            Some(h) => release_caused(ctx, item, Some(h), via, cause).await,
-            None => refuse(format!("Item #{item} has no record of what it was held for.")),
+            Some(h) => release_caused(ctx, run, Some(h), via, cause).await,
+            None => refuse(format!("Item #{run} has no record of what it was held for.")),
         },
-        Decision::Cancel => cancel_caused(ctx, item, via, cause).await,
+        Decision::Cancel => cancel_caused(ctx, run, via, cause).await,
     };
     match outcome {
         Ok(_) => {
-            // The result note goes to the item's thread; its notice reaches
+            // The result note goes to the run's thread; its notice reaches
             // the operator's DM.
             store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
-            Ok(Outcome::Decided { item, decision })
+            Ok(Outcome::Decided { run, decision })
         }
         Err(e) if e.downcast_ref::<Refusal>().is_some() => {
             let pending = pending_list(ctx, origin).await?;
@@ -1507,31 +1507,31 @@ async fn run_decision(
 }
 
 /// The interpreter read a discussion message: it goes to the thread of the
-/// item it is about, and to the refinement agent during refinement. The
-/// item is the one the message came from or names, the one the interpreter
-/// named (from the list), or the only waiting item; otherwise the operator
-/// is asked which item he means.
+/// run it is about, and to the refinement agent during refinement. The
+/// run is the one the message came from or names, the one the interpreter
+/// named (from the list), or the only waiting run; otherwise the operator
+/// is asked which run he means.
 async fn discussed(
     ctx: &Ctx,
     origin: &Origin,
     pending: &[decide::Pending],
-    item: Option<i64>,
+    run: Option<i64>,
     text: &str,
     msg_ref: &str,
 ) -> Result<Outcome> {
     let t = &ctx.cfg.texts;
     let waiting: Vec<&decide::Pending> = pending.iter().filter(|p| p.waiting).collect();
     let target = origin
-        .item()
-        .or_else(|| item.filter(|n| pending.iter().any(|p| p.item == *n)))
-        .or_else(|| (waiting.len() == 1).then(|| waiting[0].item));
+        .run()
+        .or_else(|| run.filter(|n| pending.iter().any(|p| p.run == *n)))
+        .or_else(|| (waiting.len() == 1).then(|| waiting[0].run));
     let Some(n) = target else {
         let body = paragraphs(&[Some(&t.which_item), Some(&decide::options_text(t, pending))]);
         answer(ctx, origin, &body, msg_ref, true).await?;
         store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
         return Ok(Outcome::Unclear { answer: body });
     };
-    let entry = pending.iter().find(|p| p.item == n);
+    let entry = pending.iter().find(|p| p.run == n);
     let to_agent = entry.map(|p| p.discussion).unwrap_or(false);
     // The message first (kept once, by its reference), then the answer, so
     // the thread shows them in that order; the message is applied last, so
@@ -1544,20 +1544,20 @@ async fn discussed(
     .await?;
     let mut told = None;
     if !to_agent {
-        let it = store::item(&ctx.db, n).await?;
-        let note = fill_vars(&t.not_in_refinement, &item_vars(ctx, &it));
+        let it = store::run(&ctx.db, n).await?;
+        let note = fill_vars(&t.not_in_refinement, &run_vars(ctx, &it));
         let options: Vec<decide::Pending> = entry.cloned().into_iter().collect();
         let body = paragraphs(&[Some(&note), Some(&t.message_saved), Some(&decide::options_text(t, &options))]);
         answer(ctx, origin, &body, msg_ref, true).await?;
         told = Some(body);
     }
     store::inbound_finish(&ctx.db, msg_ref, "applied", None).await?;
-    Ok(Outcome::Discussed { item: n, to_agent, answer: told })
+    Ok(Outcome::Discussed { run: n, to_agent, answer: told })
 }
 
 /// The interpreter did not understand the message: its question (one plain
 /// line that passed the secret guard) or the fixed `unclear` text, then
-/// what each item waits for and what each option does.
+/// what each run waits for and what each option does.
 #[allow(clippy::too_many_arguments)]
 async fn unclear(
     ctx: &Ctx,
@@ -1579,7 +1579,7 @@ async fn unclear(
     }
     let head = asked.unwrap_or_else(|| t.unclear.clone());
     let body = paragraphs(&[late.as_deref(), Some(&head), Some(&options_all(ctx, pending, approvals))]);
-    if let Some(n) = origin.item() {
+    if let Some(n) = origin.run() {
         keep_message(ctx, origin, n, text, msg_ref).await?;
     }
     answer(ctx, origin, &body, msg_ref, true).await?;
@@ -1615,7 +1615,7 @@ async fn approval_pending(ctx: &Ctx, origin: &Origin) -> Result<Vec<decide::Appr
         .collect())
 }
 
-/// The option list for the items and the open approval requests.
+/// The option list for the runs and the open approval requests.
 fn options_all(ctx: &Ctx, pending: &[decide::Pending], approvals: &[decide::ApprovalPending]) -> String {
     let t = &ctx.cfg.texts;
     if approvals.is_empty() {
@@ -1669,8 +1669,8 @@ async fn approval_decided(
         store::inbound_finish(&ctx.db, msg_ref, "failed", Some(&format!("approval request #{request} can be allowed only on the dashboard"))).await?;
         return Ok(Outcome::Refused { answer: body });
     }
-    // Named only when the number cannot also be an item's (review M4); and
-    // "several wait" counts the items and the requests together, so a bare
+    // Named only when the number cannot also be a run's (review M4); and
+    // "several wait" counts the runs and the requests together, so a bare
     // "approve" meant for a plan is never run as an approval unconfirmed.
     let confirm = approval_needs_confirmation(text, request, typed, pending, approvals);
     if !confirm {
@@ -1689,7 +1689,7 @@ async fn approval_decided(
         &ctx.db,
         &store::NewConfirmation {
             scope: &origin.scope(),
-            item_id: None,
+            run_id: None,
             approval_id: Some(request),
             action_hash: Some(&a.action_hash),
             decision: if allow { "allow" } else { "deny" },
@@ -1702,13 +1702,13 @@ async fn approval_decided(
         },
     )
     .await?;
-    Ok(Outcome::Asked { item: 0, question })
+    Ok(Outcome::Asked { run: 0, question })
 }
 
 /// ADR-036's confirmation rule for an approval answer read by the
 /// interpreter: a voice note or a forward, a request that was not named
-/// unambiguously while anything else waits, and a number that is also an
-/// item's are confirmed first.
+/// unambiguously while anything else waits, and a number that is also a
+/// run's are confirmed first.
 pub(crate) fn approval_needs_confirmation(
     text: &str,
     request: i64,
@@ -1716,7 +1716,7 @@ pub(crate) fn approval_needs_confirmation(
     pending: &[decide::Pending],
     approvals: &[decide::ApprovalPending],
 ) -> bool {
-    let clash = pending.iter().any(|p| p.item == request);
+    let clash = pending.iter().any(|p| p.run == request);
     let named = decide::names_number(text, request) && !clash;
     let waiting = pending.len() + approvals.len();
     !typed || clash || (!named && waiting > 1)
@@ -1770,28 +1770,28 @@ fn refuse<T>(msg: String) -> Result<T> {
     Err(anyhow::Error::new(Refusal(msg)))
 }
 
-/// Approve the item's latest plan. `version` is the plan the operator
+/// Approve the run's latest plan. `version` is the plan the operator
 /// read; it must be the latest. Refused while a refinement turn runs (its
 /// reply may replace the plan) and when there is no plan.
-pub async fn approve_plan(ctx: &Ctx, n: i64, version: Option<u32>, via: &str) -> Result<Item> {
+pub async fn approve_plan(ctx: &Ctx, n: i64, version: Option<u32>, via: &str) -> Result<Run> {
     approve_plan_caused(ctx, n, version, via, None).await
 }
 
-async fn approve_plan_caused(ctx: &Ctx, n: i64, version: Option<u32>, via: &str, cause: Option<&str>) -> Result<Item> {
-    let item = store::item(&ctx.db, n).await?;
-    let vars = item_vars(ctx, &item);
-    if item.stage() != Stage::Refinement {
+async fn approve_plan_caused(ctx: &Ctx, n: i64, version: Option<u32>, via: &str, cause: Option<&str>) -> Result<Run> {
+    let run = store::run(&ctx.db, n).await?;
+    let vars = run_vars(ctx, &run);
+    if run.stage() != RunState::Refinement {
         return refuse(fill_vars(&ctx.cfg.texts.not_in_refinement, &vars));
     }
-    if item.current_task_id.is_some() {
+    if run.current_task_id.is_some() {
         return refuse(fill_vars(&ctx.cfg.texts.refinement_busy, &vars));
     }
-    let Some(plan) = item.plan_draft.clone().filter(|_| item.plan_version > 0) else {
+    let Some(plan) = run.plan_draft.clone().filter(|_| run.plan_version > 0) else {
         return refuse(fill_vars(&ctx.cfg.texts.no_plan, &vars));
     };
     if let Some(v) = version {
-        if v as i64 != item.plan_version {
-            return refuse(format!("Plan v{v} is not the latest plan of item #{n}; the latest is v{}.", item.plan_version));
+        if v as i64 != run.plan_version {
+            return refuse(format!("Plan v{v} is not the latest plan of item #{n}; the latest is v{}.", run.plan_version));
         }
     }
     // Bound to the version read above in the statement itself: a plan
@@ -1799,39 +1799,39 @@ async fn approve_plan_caused(ctx: &Ctx, n: i64, version: Option<u32>, via: &str,
     let moved = store::advance_if_plan(
         &ctx.db,
         n,
-        &format!("plan v{} approved via {via}", item.plan_version),
+        &format!("plan v{} approved via {via}", run.plan_version),
         vec![
             ("approved_plan", plan.into()),
-            ("approved_version", item.plan_version.into()),
+            ("approved_version", run.plan_version.into()),
             ("approved_at", crate::timestamp::now().into()),
             ("approved_via", via.into()),
             ("current_task_id", Val::Text(None)),
         ],
         cause,
-        item.plan_version,
+        run.plan_version,
     )
     .await?;
     if !moved {
         return refuse(format!("Item #{n} changed while approving (a new plan, or the agent started a reply); look at it again."));
     }
-    let item = store::item(&ctx.db, n).await?;
-    note(ctx, n, &fill_vars(&ctx.cfg.texts.plan_approved, &item_vars(ctx, &item)), None).await?;
-    Ok(item)
+    let run = store::run(&ctx.db, n).await?;
+    note(ctx, n, &fill_vars(&ctx.cfg.texts.plan_approved, &run_vars(ctx, &run)), None).await?;
+    Ok(run)
 }
 
 /// What an operator message from the dashboard or the CLI did.
 #[derive(Debug, Clone)]
 pub struct ReplyOutcome {
-    pub item: Item,
+    pub run: Run,
     /// The refinement agent reads the message at its next turn (now, or
-    /// after the release of an item held during refinement).
+    /// after the release of a run held during refinement).
     pub reaches_agent: bool,
-    /// Why no agent reads it: the item is not in refinement. `None` when one
+    /// Why no agent reads it: the run is not in refinement. `None` when one
     /// does.
     pub note: Option<String>,
 }
 
-/// A discussion message, kept in the item's thread in every stage: from the
+/// A discussion message, kept in the run's thread in every stage: from the
 /// CLI (which keeps explicit decision commands and never interprets text),
 /// or from the dashboard when nothing waits for the operator
 /// ([`dashboard_message`]). During refinement (or while held from
@@ -1840,10 +1840,10 @@ pub struct ReplyOutcome {
 /// WhatsApp.
 pub async fn reply(ctx: &Ctx, n: i64, text: &str, via: &str) -> Result<ReplyOutcome> {
     let text = reply_text(text)?;
-    let item = store::item(&ctx.db, n).await?;
-    let reaches_agent = match item.stage() {
-        Stage::Refinement => true,
-        Stage::Held => item.hold_stage.as_deref() == Some(Stage::Refinement.as_str()),
+    let run = store::run(&ctx.db, n).await?;
+    let reaches_agent = match run.stage() {
+        RunState::Refinement => true,
+        RunState::Held => run.hold_stage.as_deref() == Some(RunState::Refinement.as_str()),
         _ => false,
     };
     store::add_message(
@@ -1852,8 +1852,8 @@ pub async fn reply(ctx: &Ctx, n: i64, text: &str, via: &str) -> Result<ReplyOutc
         NewMessage { author: "operator", via, body: text, external_ref: None, pending_agent: reaches_agent, notice: None },
     )
     .await?;
-    let note = (!reaches_agent).then(|| fill_vars(&ctx.cfg.texts.reply_saved_not_in_refinement, &item_vars(ctx, &item)));
-    Ok(ReplyOutcome { item, reaches_agent, note })
+    let note = (!reaches_agent).then(|| fill_vars(&ctx.cfg.texts.reply_saved_not_in_refinement, &run_vars(ctx, &run)));
+    Ok(ReplyOutcome { run, reaches_agent, note })
 }
 
 /// An operator message from the dashboard or the CLI, trimmed; refused when
@@ -1869,22 +1869,22 @@ fn reply_text(text: &str) -> Result<&str> {
     Ok(text)
 }
 
-/// Stop an item: cancel its running task and close it.
-pub async fn cancel(ctx: &Ctx, n: i64, via: &str) -> Result<Item> {
+/// Stop a run: cancel its running task and close it.
+pub async fn cancel(ctx: &Ctx, n: i64, via: &str) -> Result<Run> {
     cancel_caused(ctx, n, via, None).await
 }
 
-async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Result<Item> {
-    let item = store::item(&ctx.db, n).await?;
-    if item.stage().is_terminal() {
-        return refuse(format!("Item #{n} is already {}.", item.stage));
+async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Result<Run> {
+    let run = store::run(&ctx.db, n).await?;
+    if run.stage().is_terminal() {
+        return refuse(format!("Item #{n} is already {}.", run.stage));
     }
-    stop_task(ctx, &item).await;
+    stop_task(ctx, &run).await;
     let moved = store::advance_caused(
         &ctx.db,
         n,
-        item.stage(),
-        StageEvent::Cancel,
+        run.stage(),
+        RunEvent::Cancel,
         &format!("cancelled via {via}"),
         vec![("current_task_id", Val::Text(None))],
         cause,
@@ -1893,49 +1893,49 @@ async fn cancel_caused(ctx: &Ctx, n: i64, via: &str, cause: Option<&str>) -> Res
     if !moved {
         return refuse(format!("Item #{n} changed while cancelling; look at it again."));
     }
-    let item = store::item(&ctx.db, n).await?;
-    note(ctx, n, &fill_vars(&ctx.cfg.texts.item_cancelled, &item_vars(ctx, &item)), None).await?;
-    Ok(item)
+    let run = store::run(&ctx.db, n).await?;
+    note(ctx, n, &fill_vars(&ctx.cfg.texts.item_cancelled, &run_vars(ctx, &run)), None).await?;
+    Ok(run)
 }
 
-/// Resume a failed or blocked item at the stage it stopped in.
-pub async fn retry(ctx: &Ctx, n: i64, via: &str) -> Result<Item> {
-    let item = store::item(&ctx.db, n).await?;
-    if !matches!(item.stage(), Stage::Failed | Stage::Blocked) {
-        return refuse(format!("Item #{n} has not failed and is not blocked (it is {}).", item.stage));
+/// Resume a failed or blocked run at the stage it stopped in.
+pub async fn retry(ctx: &Ctx, n: i64, via: &str) -> Result<Run> {
+    let run = store::run(&ctx.db, n).await?;
+    if !matches!(run.stage(), RunState::Failed | RunState::Blocked) {
+        return refuse(format!("Item #{n} has not failed and is not blocked (it is {}).", run.stage));
     }
-    let failed_in = item.failed_stage.as_deref().and_then(Stage::parse).unwrap_or(Stage::Queued);
+    let failed_in = run.failed_stage.as_deref().and_then(RunState::parse).unwrap_or(RunState::Queued);
     store::advance(
         &ctx.db,
         n,
-        item.stage(),
-        StageEvent::Retry { failed_in },
+        run.stage(),
+        RunEvent::Retry { failed_in },
         &format!("retry via {via}"),
         vec![("step_errors", 0i64.into()), ("current_task_id", Val::Text(None))],
     )
     .await?;
-    store::item(&ctx.db, n).await
+    store::run(&ctx.db, n).await
 }
 
-/// Release an item held for hidden content: it continues at the stage it
+/// Release a run held for hidden content: it continues at the stage it
 /// was held in, and its briefs say that the operator released the hidden
 /// content. `hold` is the hold the operator reviewed: the full fingerprint
 /// (the dashboard, and a WhatsApp decision bound to the hold its list
 /// showed) or its short code (CLI `--hold`). It must name the current hold; this is checked before the live
 /// read and again in the transaction that changes the stage, so a release
 /// of an earlier hold never releases a later one. The issue is then read
-/// again: when it or a comment the item uses changed since the findings
-/// were computed, the release is refused and the item goes stale.
-pub async fn release(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str) -> Result<Item> {
+/// again: when it or a comment the run uses changed since the findings
+/// were computed, the release is refused and the run goes stale.
+pub async fn release(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str) -> Result<Run> {
     release_caused(ctx, n, hold, via, None).await
 }
 
-async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause: Option<&str>) -> Result<Item> {
-    let item = store::item(&ctx.db, n).await?;
-    if item.stage() != Stage::Held {
-        return refuse(format!("Item #{n} is not held (it is {}); there is nothing to release.", item.stage));
+async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause: Option<&str>) -> Result<Run> {
+    let run = store::run(&ctx.db, n).await?;
+    if run.stage() != RunState::Held {
+        return refuse(format!("Item #{n} is not held (it is {}); there is nothing to release.", run.stage));
     }
-    let (Some(shown), Some(held_in)) = (item.hold_hash.clone(), item.hold_stage.as_deref().and_then(Stage::parse)) else {
+    let (Some(shown), Some(held_in)) = (run.hold_hash.clone(), run.hold_stage.as_deref().and_then(RunState::parse)) else {
         return refuse(format!("Item #{n} has no record of what it was held for; cancel it and add the label again."));
     };
     let code = hidden::hold_code(&shown).to_string();
@@ -1954,10 +1954,10 @@ async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause:
         }
         Some(_) => {}
     }
-    let d = match live_gate(ctx, &item, "the release", None).await? {
+    let d = match live_gate(ctx, &run, "the release", None).await? {
         Gate::Pass { discussion, .. } => discussion,
         Gate::Stopped | Gate::Changed => {
-            let now = store::item(&ctx.db, n).await?;
+            let now = store::run(&ctx.db, n).await?;
             return refuse(format!(
                 "Item #{n} was not released: {}. It is {} now.",
                 now.stale_reason.or(now.error).unwrap_or_else(|| "its source changed".into()),
@@ -1965,16 +1965,16 @@ async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause:
             ));
         }
     };
-    let (title, body) = revision_text(&item);
+    let (title, body) = revision_text(&run);
     if hidden::fingerprint(&hidden::scan_revision(title, body, &d.trusted)) != shown {
         let why = "the issue or a comment it uses changed after the hidden content was shown; the release was refused";
-        mark_stale(ctx, &item, why).await?;
+        mark_stale(ctx, &run, why).await?;
         return refuse(format!("Item #{n} was not released: {why}. It is stale now."));
     }
     let moved = store::advance_if_hold(
         &ctx.db,
         n,
-        StageEvent::Release { held_in },
+        RunEvent::Release { held_in },
         &format!("released via {via} (hold {code})"),
         vec![
             ("released_hash", shown.clone().into()),
@@ -1988,52 +1988,52 @@ async fn release_caused(ctx: &Ctx, n: i64, hold: Option<&str>, via: &str, cause:
     if !moved {
         return refuse(format!("Item #{n} changed while releasing (held again or stopped); look at it again."));
     }
-    let item = store::item(&ctx.db, n).await?;
-    note(ctx, n, &fill_item(&ctx.cfg.texts.item_released, &item_vars(ctx, &item), &[("via", via), ("code", &code)]), None)
+    let run = store::run(&ctx.db, n).await?;
+    note(ctx, n, &fill_run(&ctx.cfg.texts.item_released, &run_vars(ctx, &run), &[("via", via), ("code", &code)]), None)
         .await?;
-    tracing::info!(item = n, via, "work: held item released");
-    Ok(item)
+    tracing::info!(run = n, via, "work: held item released");
+    Ok(run)
 }
 
-async fn stop_task(ctx: &Ctx, item: &Item) {
-    if let Some(t) = &item.current_task_id {
+async fn stop_task(ctx: &Ctx, run: &Run) {
+    if let Some(t) = &run.current_task_id {
         if let Ok(task) = tasks::get(&ctx.tasks_db, t, &Scope::Operator).await {
             if !task.status().is_terminal() {
                 if let Err(e) = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, t, &Scope::Operator).await {
-                    tracing::warn!(item = item.id, err = %format!("{e:#}"), "work: cancelling the item's task failed");
+                    tracing::warn!(run = run.id, err = %format!("{e:#}"), "work: cancelling the item's task failed");
                 }
             }
         }
     }
 }
 
-// ── item steps ───────────────────────────────────────────────────────────
+// ── run steps ───────────────────────────────────────────────────────────
 
-fn item_vars(ctx: &Ctx, item: &Item) -> Vec<(&'static str, String)> {
+fn run_vars(ctx: &Ctx, run: &Run) -> Vec<(&'static str, String)> {
     vec![
-        ("n", item.id.to_string()),
-        ("title", item.title.clone()),
-        ("stage", item.stage.clone()),
-        ("version", item.plan_version.to_string()),
-        ("pr_url", item.pr_url.clone().unwrap_or_default()),
-        ("error", item.error.clone().unwrap_or_default()),
-        ("classification", item.classification.clone().unwrap_or_default()),
-        ("failed_in", item.failed_stage.clone().unwrap_or_default()),
+        ("n", run.id.to_string()),
+        ("title", run.title.clone()),
+        ("stage", run.stage.clone()),
+        ("version", run.plan_version.to_string()),
+        ("pr_url", run.pr_url.clone().unwrap_or_default()),
+        ("error", run.error.clone().unwrap_or_default()),
+        ("classification", run.classification.clone().unwrap_or_default()),
+        ("failed_in", run.failed_stage.clone().unwrap_or_default()),
         ("label", ctx.cfg.label.clone()),
     ]
 }
 
-fn fill_item(template: &str, vars: &[(&'static str, String)], extra: &[(&str, &str)]) -> String {
+fn fill_run(template: &str, vars: &[(&'static str, String)], extra: &[(&str, &str)]) -> String {
     let mut all: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
     all.extend_from_slice(extra);
     fill(template, &all)
 }
 
 fn fill_vars(template: &str, vars: &[(&'static str, String)]) -> String {
-    fill_item(template, vars, &[])
+    fill_run(template, vars, &[])
 }
 
-/// A message from Nucleus in the item's thread (the dashboard), with the
+/// A message from Nucleus in the run's thread (the dashboard), with the
 /// short `notice` it sends to the operator's WhatsApp DM (`None`: nothing).
 async fn note(ctx: &Ctx, n: i64, text: &str, notice: Option<String>) -> Result<()> {
     store::add_message(
@@ -2060,76 +2060,76 @@ fn event_ref(ev: &Event) -> String {
     ev.external_id.clone()
 }
 
-async fn step_item(ctx: &Ctx, item: &Item, r: &mut TickReport) {
-    let before = item.stage.clone();
+async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
+    let before = run.stage.clone();
     let res = async {
-        // The source changed under the item: closed, the gate label
-        // removed (at every stage), or the text the item is bound to
+        // The source changed under the run: closed, the gate label
+        // removed (at every stage), or the text the run is bound to
         // edited. The stored event is what the last poll saw; the live
         // source is read again before every irreversible step.
-        // An item in review is past every write: only its pull request's
+        // A run in review is past every write: only its pull request's
         // state moves it (the issue closes when the PR merges).
-        if !item.stage().is_terminal() && item.stage() != Stage::InReview {
-            let ev = store::event(&ctx.db, item.event_id).await?;
+        if !run.stage().is_terminal() && run.stage() != RunState::InReview {
+            let ev = store::event(&ctx.db, run.event_id).await?;
             if ev.state == "closed" {
-                return close_by_source(ctx, item, "the issue was closed at its source").await;
+                return close_by_source(ctx, run, "the issue was closed at its source").await;
             }
             if !ev.accepted {
-                return cancel_by_source(ctx, item, "the gate label was removed").await;
+                return cancel_by_source(ctx, run, "the gate label was removed").await;
             }
-            if let Some(why) = revision_mismatch(item, &ev.title, &ev.body) {
-                return mark_stale(ctx, item, &why).await;
+            if let Some(why) = revision_mismatch(run, &ev.title, &ev.body) {
+                return mark_stale(ctx, run, &why).await;
             }
         }
-        match item.stage() {
-            Stage::Queued => step_queued(ctx, item).await,
-            Stage::Eval => step_eval(ctx, item).await,
-            Stage::Refinement => step_refinement(ctx, item).await,
-            Stage::Implementation => step_implementation(ctx, item).await,
-            Stage::Pr => step_pr(ctx, item).await,
-            Stage::InReview | Stage::NotMerged => step_in_review(ctx, item).await,
-            Stage::Failed
-            | Stage::Blocked
-            | Stage::Held
-            | Stage::Closed
-            | Stage::Cancelled
-            | Stage::Stale
-            | Stage::Merged => Ok(()),
+        match run.stage() {
+            RunState::Queued => step_queued(ctx, run).await,
+            RunState::Eval => step_eval(ctx, run).await,
+            RunState::Refinement => step_refinement(ctx, run).await,
+            RunState::Implementation => step_implementation(ctx, run).await,
+            RunState::Pr => step_pr(ctx, run).await,
+            RunState::InReview | RunState::NotMerged => step_in_review(ctx, run).await,
+            RunState::Failed
+            | RunState::Blocked
+            | RunState::Held
+            | RunState::Closed
+            | RunState::Cancelled
+            | RunState::Stale
+            | RunState::Merged => Ok(()),
         }
     }
     .await;
     match res {
         Ok(()) => {
-            if item.step_errors > 0 {
-                let _ = store::update(&ctx.db, item.id, item.stage(), vec![("step_errors", 0i64.into())]).await;
+            if run.step_errors > 0 {
+                let _ = store::update(&ctx.db, run.id, run.stage(), vec![("step_errors", 0i64.into())]).await;
             }
-            if let Ok(now) = store::item(&ctx.db, item.id).await {
+            if let Ok(now) = store::run(&ctx.db, run.id).await {
                 if now.stage != before {
-                    r.steps.push(format!("#{} {} → {}", item.id, before, now.stage));
+                    r.steps.push(format!("#{} {} → {}", run.id, before, now.stage));
                 }
             }
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            r.errors.push(format!("#{} {}: {msg}", item.id, item.stage));
+            r.errors.push(format!("#{} {}: {msg}", run.id, run.stage));
             // A pinned executable changed: the step did not spawn it; the
-            // item is blocked, not retried.
+            // run is blocked, not retried.
             if let Some(t) = e.downcast_ref::<super::tools::ToolChanged>() {
-                let cur = store::item(&ctx.db, item.id).await.unwrap_or_else(|_| item.clone());
-                if !cur.stage().is_terminal() && cur.stage() != Stage::Blocked && cur.stage() != Stage::Failed {
+                let cur = store::run(&ctx.db, run.id).await.unwrap_or_else(|_| run.clone());
+                if !cur.stage().is_terminal() && cur.stage() != RunState::Blocked && cur.stage() != RunState::Failed {
                     let _ = block_because(ctx, &cur, format!("{t}; the process was not started")).await;
                 }
                 return;
             }
             let fatal = e.downcast_ref::<Fatal>().is_some();
-            let errors = item.step_errors + 1;
+            let errors = run.step_errors + 1;
             if fatal || errors >= MAX_STEP_ERRORS {
-                let _ = fail(ctx, item, &msg).await;
+                let _ = fail(ctx, run, &msg).await;
             } else {
                 let _ = store::update(
                     &ctx.db,
-                    item.id,
-                    item.stage(),
+                    run.id,
+                    run.stage(),
                     vec![("step_errors", errors.into()), ("error", format!("attempt {errors}: {msg}").into())],
                 )
                 .await;
@@ -2138,83 +2138,83 @@ async fn step_item(ctx: &Ctx, item: &Item, r: &mut TickReport) {
     }
 }
 
-async fn fail(ctx: &Ctx, item: &Item, error: &str) -> Result<()> {
-    stop_task(ctx, item).await;
+async fn fail(ctx: &Ctx, run: &Run, error: &str) -> Result<()> {
+    stop_task(ctx, run).await;
     let mut set = vec![("error", Val::from(clip(error, 2_000))), ("current_task_id", Val::Text(None))];
-    if let Some(t) = &item.current_task_id {
+    if let Some(t) = &run.current_task_id {
         set.push(("last_task_id", t.clone().into()));
     }
-    if store::advance(&ctx.db, item.id, item.stage(), StageEvent::Failed, error, set).await? {
-        let it = store::item(&ctx.db, item.id).await?;
+    if store::advance(&ctx.db, run.id, run.stage(), RunEvent::Failed, error, set).await? {
+        let it = store::run(&ctx.db, run.id).await?;
         let reason = notice_reason(ctx, error).await;
         let failed_in = it.failed_stage.clone().unwrap_or_default();
         let notice = notice(ctx, &ctx.cfg.texts.notice_failed, &it, &[("failed_in", &failed_in), ("reason", &reason)]).await;
-        note(ctx, item.id, &fill_vars(&ctx.cfg.texts.item_failed, &item_vars(ctx, &it)), Some(notice)).await?;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_failed, &run_vars(ctx, &it)), Some(notice)).await?;
     }
     Ok(())
 }
 
-async fn close_by_source(ctx: &Ctx, item: &Item, why: &str) -> Result<()> {
-    stop_task(ctx, item).await;
+async fn close_by_source(ctx: &Ctx, run: &Run, why: &str) -> Result<()> {
+    stop_task(ctx, run).await;
     if store::advance(
         &ctx.db,
-        item.id,
-        item.stage(),
-        StageEvent::SourceClosed,
+        run.id,
+        run.stage(),
+        RunEvent::SourceClosed,
         why,
         vec![("current_task_id", Val::Text(None)), ("error", why.into())],
     )
     .await?
     {
-        let it = store::item(&ctx.db, item.id).await?;
-        note(ctx, item.id, &fill_vars(&ctx.cfg.texts.item_closed, &item_vars(ctx, &it)), None).await?;
+        let it = store::run(&ctx.db, run.id).await?;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_closed, &run_vars(ctx, &it)), None).await?;
     }
     Ok(())
 }
 
-/// The label left the event: the item is cancelled at whatever stage it is.
-async fn cancel_by_source(ctx: &Ctx, item: &Item, why: &str) -> Result<()> {
-    stop_task(ctx, item).await;
+/// The label left the event: the run is cancelled at whatever stage it is.
+async fn cancel_by_source(ctx: &Ctx, run: &Run, why: &str) -> Result<()> {
+    stop_task(ctx, run).await;
     if store::advance(
         &ctx.db,
-        item.id,
-        item.stage(),
-        StageEvent::Cancel,
+        run.id,
+        run.stage(),
+        RunEvent::Cancel,
         why,
         vec![("current_task_id", Val::Text(None)), ("error", why.into())],
     )
     .await?
     {
-        let it = store::item(&ctx.db, item.id).await?;
-        note(ctx, item.id, &fill_vars(&ctx.cfg.texts.item_cancelled, &item_vars(ctx, &it)), None).await?;
+        let it = store::run(&ctx.db, run.id).await?;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_cancelled, &run_vars(ctx, &it)), None).await?;
     }
     Ok(())
 }
 
-/// The source no longer matches what the item is bound to: stop it for
-/// good. Re-adding the label starts a new item.
-async fn mark_stale(ctx: &Ctx, item: &Item, why: &str) -> Result<()> {
-    stop_task(ctx, item).await;
+/// The source no longer matches what the run is bound to: stop it for
+/// good. Re-adding the label starts a new run.
+async fn mark_stale(ctx: &Ctx, run: &Run, why: &str) -> Result<()> {
+    stop_task(ctx, run).await;
     if store::advance(
         &ctx.db,
-        item.id,
-        item.stage(),
-        StageEvent::Stale,
+        run.id,
+        run.stage(),
+        RunEvent::Stale,
         why,
         vec![("current_task_id", Val::Text(None)), ("error", why.into()), ("stale_reason", why.into())],
     )
     .await?
     {
-        tracing::warn!(item = item.id, why, "work: item is stale");
-        let it = store::item(&ctx.db, item.id).await?;
-        note(ctx, item.id, &fill_vars(&ctx.cfg.texts.item_stale, &item_vars(ctx, &it)), None).await?;
+        tracing::warn!(run = run.id, why, "work: item is stale");
+        let it = store::run(&ctx.db, run.id).await?;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_stale, &run_vars(ctx, &it)), None).await?;
     }
     Ok(())
 }
 
-/// Why `title`/`body` do not match the revision the item is bound to.
-fn revision_mismatch(item: &Item, title: &str, body: &str) -> Option<String> {
-    match item.revision_hash.as_deref() {
+/// Why `title`/`body` do not match the revision the run is bound to.
+fn revision_mismatch(run: &Run, title: &str, body: &str) -> Option<String> {
+    match run.revision_hash.as_deref() {
         None => Some("the item is bound to no revision of its issue".into()),
         Some(h) if h != super::event::revision_hash(title, body) => {
             Some("the issue title or body changed after the gate was satisfied".into())
@@ -2223,31 +2223,31 @@ fn revision_mismatch(item: &Item, title: &str, body: &str) -> Option<String> {
     }
 }
 
-/// The title and body the item is bound to.
-fn revision_text(item: &Item) -> (&str, &str) {
-    (item.rev_title.as_deref().unwrap_or(&item.title), item.rev_body.as_deref().unwrap_or(""))
+/// The title and body the run is bound to.
+fn revision_text(run: &Run) -> (&str, &str) {
+    (run.rev_title.as_deref().unwrap_or(&run.title), run.rev_body.as_deref().unwrap_or(""))
 }
 
 /// The hidden-content check, run before every agent step (and before the
 /// clone): scan the bound title and body and the comments the step uses.
 /// Returns `true` when the step may go on: the hold is off, nothing is
 /// hidden, or the operator released exactly this hidden content. Otherwise
-/// the item moves to `held` and the operator gets the findings; returns
+/// the run moves to `held` and the operator gets the findings; returns
 /// `false`.
-async fn hold_check(ctx: &Ctx, item: &Item, d: &Discussion) -> Result<bool> {
+async fn hold_check(ctx: &Ctx, run: &Run, d: &Discussion) -> Result<bool> {
     if !ctx.cfg.hidden_content_hold {
         return Ok(true);
     }
-    let (title, body) = revision_text(item);
+    let (title, body) = revision_text(run);
     let found = hidden::scan_revision(title, body, &d.trusted);
     if found.findings.is_empty() {
         return Ok(true);
     }
     let fp = hidden::fingerprint(&found);
-    if item.released_hash.as_deref() == Some(fp.as_str()) {
+    if run.released_hash.as_deref() == Some(fp.as_str()) {
         return Ok(true);
     }
-    hold(ctx, item, &found, &fp).await?;
+    hold(ctx, run, &found, &fp).await?;
     Ok(false)
 }
 
@@ -2255,38 +2255,38 @@ async fn hold_check(ctx: &Ctx, item: &Item, d: &Discussion) -> Result<bool> {
 /// work show <n> --hidden` show all of them in full.
 const HELD_MESSAGE_FINDINGS: usize = 3;
 
-async fn hold(ctx: &Ctx, item: &Item, found: &hidden::Hold, fp: &str) -> Result<()> {
+async fn hold(ctx: &Ctx, run: &Run, found: &hidden::Hold, fp: &str) -> Result<()> {
     let findings = &found.findings;
     let kinds = hidden::summary(findings);
     let set = vec![
         ("hold_json", Val::from(serde_json::to_string(found)?)),
         ("hold_hash", fp.into()),
         ("held_at", crate::timestamp::now().into()),
-        ("hold_stage", item.stage.clone().into()),
+        ("hold_stage", run.stage.clone().into()),
         ("current_task_id", Val::Text(None)),
     ];
     let code = hidden::hold_code(fp);
     let reason = format!("held (hold {code}): {} piece(s) of content GitHub's page does not show ({kinds})", findings.len());
-    if store::advance(&ctx.db, item.id, item.stage(), StageEvent::Hold, &reason, set).await? {
-        tracing::warn!(item = item.id, kinds, "work: item held for hidden content");
-        let it = store::item(&ctx.db, item.id).await?;
+    if store::advance(&ctx.db, run.id, run.stage(), RunEvent::Hold, &reason, set).await? {
+        tracing::warn!(run = run.id, kinds, "work: item held for hidden content");
+        let it = store::run(&ctx.db, run.id).await?;
         let mut lines: Vec<String> =
             findings.iter().take(HELD_MESSAGE_FINDINGS).map(|f| format!("- {}", hidden::describe(f, 80))).collect();
         if findings.len() > HELD_MESSAGE_FINDINGS {
             lines.push(format!("- … and {} more", findings.len() - HELD_MESSAGE_FINDINGS));
         }
-        let text = fill_item(
+        let text = fill_run(
             &ctx.cfg.texts.item_held,
-            &item_vars(ctx, &it),
+            &run_vars(ctx, &it),
             &[("count", &findings.len().to_string()), ("kinds", &kinds), ("findings", &lines.join("\n")), ("code", code)],
         );
         let notice = notice(ctx, &ctx.cfg.texts.notice_held, &it, &[("count", &findings.len().to_string())]).await;
-        note_once(ctx, item.id, &text, &format!("held:{}:{fp}", item.id), Some(notice)).await?;
+        note_once(ctx, run.id, &text, &format!("held:{}:{fp}", run.id), Some(notice)).await?;
     }
     Ok(())
 }
 
-/// What a live read of the source saw, beyond what the item is bound to:
+/// What a live read of the source saw, beyond what the run is bound to:
 /// two reads around a preparation must see the same revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Revision {
@@ -2299,10 +2299,10 @@ struct Revision {
 
 /// The outcome of [`live_gate`].
 enum Gate {
-    /// The source matches the item; the verified discussion and what the
+    /// The source matches the run; the verified discussion and what the
     /// read saw.
     Pass { discussion: Discussion, rev: Revision },
-    /// The item was stopped (closed, cancelled or stale).
+    /// The run was stopped (closed, cancelled or stale).
     Stopped,
     /// The source changed since the first read of this step (`expect`):
     /// nothing is done now; the step starts again at the next tick.
@@ -2318,21 +2318,21 @@ enum Gate {
 /// `lastEditedAt`, label event or comments returns [`Gate::Changed`]. A
 /// failed read is an error: the step does not run and is retried (fail
 /// closed).
-async fn live_gate(ctx: &Ctx, item: &Item, what: &str, expect: Option<&Revision>) -> Result<Gate> {
-    let ev = store::event(&ctx.db, item.event_id).await?;
+async fn live_gate(ctx: &Ctx, run: &Run, what: &str, expect: Option<&Revision>) -> Result<Gate> {
+    let ev = store::event(&ctx.db, run.event_id).await?;
     let Some(a) = adapter_for(ctx, &ev) else {
         // No adapter (an operator-accepted event): the stored event is the
         // only record of the source.
         if ev.state != "open" {
-            close_by_source(ctx, item, "the event is closed").await?;
+            close_by_source(ctx, run, "the event is closed").await?;
             return Ok(Gate::Stopped);
         }
         if !ev.accepted {
-            cancel_by_source(ctx, item, "the event is no longer accepted").await?;
+            cancel_by_source(ctx, run, "the event is no longer accepted").await?;
             return Ok(Gate::Stopped);
         }
-        if let Some(why) = revision_mismatch(item, &ev.title, &ev.body) {
-            mark_stale(ctx, item, &why).await?;
+        if let Some(why) = revision_mismatch(run, &ev.title, &ev.body) {
+            mark_stale(ctx, run, &why).await?;
             return Ok(Gate::Stopped);
         }
         let rev = Revision { updated_at: ev.updated_at.clone(), last_edited_at: None, label_event_id: None, comments: vec![] };
@@ -2343,19 +2343,19 @@ async fn live_gate(ctx: &Ctx, item: &Item, what: &str, expect: Option<&Revision>
     };
     let st = a.live_state(&ev).await.with_context(|| format!("reading the issue live before {what}"))?;
     if !st.open {
-        close_by_source(ctx, item, &format!("the issue was closed at its source (read before {what})")).await?;
+        close_by_source(ctx, run, &format!("the issue was closed at its source (read before {what})")).await?;
         return Ok(Gate::Stopped);
     }
     if !st.accepted {
-        cancel_by_source(ctx, item, &format!("the gate label was removed (read before {what})")).await?;
+        cancel_by_source(ctx, run, &format!("the gate label was removed (read before {what})")).await?;
         return Ok(Gate::Stopped);
     }
-    let stale = if let Some(why) = revision_mismatch(item, &st.title, &st.body) {
+    let stale = if let Some(why) = revision_mismatch(run, &st.title, &st.body) {
         Some(why)
     } else {
         match &st.gate {
             None => Some("the timeline no longer shows who added the label".to_string()),
-            Some(g) if Some(g.label_event_id.as_str()) != item.label_event_id.as_deref() => {
+            Some(g) if Some(g.label_event_id.as_str()) != run.label_event_id.as_deref() => {
                 Some("the label was removed and added again; a new item takes over".into())
             }
             Some(g) if !g.trusted => Some(format!("{} added the label and is no longer a collaborator", g.label_actor)),
@@ -2363,13 +2363,13 @@ async fn live_gate(ctx: &Ctx, item: &Item, what: &str, expect: Option<&Revision>
         }
     };
     if let Some(why) = stale {
-        mark_stale(ctx, item, &format!("{why} (read before {what})")).await?;
+        mark_stale(ctx, run, &format!("{why} (read before {what})")).await?;
         return Ok(Gate::Stopped);
     }
-    let d = match bound_discussion(ctx, item, &ev).await? {
+    let d = match bound_discussion(ctx, run, &ev).await? {
         Ok(d) => d,
         Err(why) => {
-            mark_stale(ctx, item, &format!("{why} (read before {what})")).await?;
+            mark_stale(ctx, run, &format!("{why} (read before {what})")).await?;
             return Ok(Gate::Stopped);
         }
     };
@@ -2387,17 +2387,17 @@ async fn live_gate(ctx: &Ctx, item: &Item, what: &str, expect: Option<&Revision>
 
 /// The source changed while a step prepared: the step waits for the next
 /// tick, which reads it again from the start.
-async fn source_moved(ctx: &Ctx, item: &Item, what: &str) -> Result<()> {
+async fn source_moved(ctx: &Ctx, run: &Run, what: &str) -> Result<()> {
     let why = format!("the issue changed while Nucleus prepared {what}; it is read again at the next tick");
-    tracing::info!(item = item.id, why, "work: step postponed");
-    store::update(&ctx.db, item.id, item.stage(), vec![("error", why.into())]).await?;
+    tracing::info!(run = run.id, why, "work: step postponed");
+    store::update(&ctx.db, run.id, run.stage(), vec![("error", why.into())]).await?;
     Ok(())
 }
 
 /// The first of a step's two live reads.
 macro_rules! first_read {
-    ($ctx:expr, $item:expr, $what:expr) => {
-        match live_gate($ctx, $item, $what, None).await? {
+    ($ctx:expr, $run:expr, $what:expr) => {
+        match live_gate($ctx, $run, $what, None).await? {
             Gate::Pass { rev, .. } => rev,
             Gate::Stopped | Gate::Changed => return Ok(()),
         }
@@ -2407,19 +2407,19 @@ macro_rules! first_read {
 /// The last step before an action: the second live read, which must see
 /// what the first saw.
 macro_rules! final_read {
-    ($ctx:expr, $item:expr, $what:expr, $first:expr) => {
-        match live_gate($ctx, $item, $what, Some(&$first)).await? {
+    ($ctx:expr, $run:expr, $what:expr, $first:expr) => {
+        match live_gate($ctx, $run, $what, Some(&$first)).await? {
             Gate::Pass { discussion, .. } => discussion,
             Gate::Stopped => return Ok(()),
-            Gate::Changed => return source_moved($ctx, $item, $what).await,
+            Gate::Changed => return source_moved($ctx, $run, $what).await,
         }
     };
 }
 
-fn repo_cfg<'a>(ctx: &'a Ctx, item: &Item) -> Result<&'a WorkRepo> {
+fn repo_cfg<'a>(ctx: &'a Ctx, run: &Run) -> Result<&'a WorkRepo> {
     ctx.cfg
-        .repo(&item.repo)
-        .ok_or_else(|| anyhow::Error::new(Fatal(format!("{} is no longer in [[work.repos]]", item.repo))))
+        .repo(&run.repo)
+        .ok_or_else(|| anyhow::Error::new(Fatal(format!("{} is no longer in [[work.repos]]", run.repo))))
 }
 
 fn clones_dir(ctx: &Ctx) -> Result<PathBuf> {
@@ -2428,7 +2428,7 @@ fn clones_dir(ctx: &Ctx) -> Result<PathBuf> {
     Ok(wd)
 }
 
-/// The state of the item's current stage task.
+/// The state of the run's current stage task.
 enum TaskState {
     None,
     Running,
@@ -2436,8 +2436,8 @@ enum TaskState {
     Ended { id: String, why: String },
 }
 
-async fn task_state(ctx: &Ctx, item: &Item) -> Result<TaskState> {
-    let Some(id) = &item.current_task_id else { return Ok(TaskState::None) };
+async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
+    let Some(id) = &run.current_task_id else { return Ok(TaskState::None) };
     let t = match tasks::get(&ctx.tasks_db, id, &Scope::Operator).await {
         Ok(t) => t,
         Err(_) => return Ok(TaskState::Ended { id: id.clone(), why: "the task is missing from the ledger".into() }),
@@ -2452,24 +2452,24 @@ async fn task_state(ctx: &Ctx, item: &Item) -> Result<TaskState> {
     })
 }
 
-/// Create a stage task (a child of the item's previous task), record it on
-/// the item, and start its worker. When the item left `stage` meanwhile,
+/// Create a stage task (a child of the run's previous task), record it on
+/// the run, and start its worker. When the run left `stage` meanwhile,
 /// the task is cancelled and an error returned.
 async fn start_task(
     ctx: &Ctx,
-    item: &Item,
-    stage: Stage,
+    run: &Run,
+    stage: RunState,
     kind: &str,
     brief: String,
     workdir: &Path,
     profile: WorkerProfile,
 ) -> Result<String> {
-    let ev = store::event(&ctx.db, item.event_id).await?;
-    let mut links = vec![("work".to_string(), item.tag()), ("event".to_string(), event_ref(&ev))];
+    let ev = store::event(&ctx.db, run.event_id).await?;
+    let mut links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
     if ev.source == "github" {
         links.push(("issue".to_string(), ev.external_id.clone()));
     }
-    let agent = engineer_agent(ctx, item).await?;
+    let agent = engineer_agent(ctx, run).await?;
     let task = tasks::create(
         &ctx.tasks_db,
         NewTask {
@@ -2478,23 +2478,23 @@ async fn start_task(
             // outside the data fence, so no issue text goes into it.
             title: format!(
                 "Work item #{} — {}",
-                item.id,
+                run.id,
                 match stage {
-                    Stage::Eval => "evaluation",
-                    Stage::Refinement => "refinement",
+                    RunState::Eval => "evaluation",
+                    RunState::Refinement => "refinement",
                     _ => "implementation",
                 }
             ),
             brief,
             origin: "pipeline".into(),
-            origin_ref: Some(format!("work:{}", item.id)),
-            parent_id: item.last_task_id.clone(),
+            origin_ref: Some(format!("work:{}", run.id)),
+            parent_id: run.last_task_id.clone(),
             requested_by: "pipeline".into(),
             links,
             workdir: Some(workdir.to_path_buf()),
             profile,
             agent,
-            // The item's clone lives on this machine, so its tasks run here
+            // The run's clone lives on this machine, so its tasks run here
             // until clones move to the nodes (ADR-047 stage 2 notes).
             host_pin: None,
             requirements: Default::default(),
@@ -2502,13 +2502,13 @@ async fn start_task(
         &Scope::Operator,
     )
     .await?;
-    if !store::update(&ctx.db, item.id, stage, vec![("current_task_id", task.id.clone().into())]).await? {
+    if !store::update(&ctx.db, run.id, stage, vec![("current_task_id", task.id.clone().into())]).await? {
         let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
-        bail!("item #{} left the {} stage while its task was created", item.id, stage.as_str());
+        bail!("item #{} left the {} stage while its task was created", run.id, stage.as_str());
     }
-    store::add_item_task(&ctx.db, item.id, &task.id, stage).await?;
+    store::add_run_task(&ctx.db, run.id, &task.id, stage).await?;
     ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
-    tracing::info!(item = item.id, task = task.short_id(), kind, "work: stage task started");
+    tracing::info!(run = run.id, task = task.short_id(), kind, "work: stage task started");
     Ok(task.id)
 }
 
@@ -2534,26 +2534,26 @@ pub(crate) async fn trusted_agent_profiles(ctx: &Ctx, pool: &SqlitePool) -> Resu
     crate::agents::trust::trusted_profiles(pool, &ctx.ws, &registry, &repos).await
 }
 
-/// The engineer of the item's repository, from the registry bytes whose
+/// The engineer of the run's repository, from the registry bytes whose
 /// hash was checked (review L5), like every other path the registry
 /// decides.
-async fn item_engineer(ctx: &Ctx, item: &Item) -> Result<Option<crate::agents::profiles::Profile>> {
+async fn run_engineer(ctx: &Ctx, run: &Run) -> Result<Option<crate::agents::profiles::Profile>> {
     let pool = crate::skill_learner::open(&ctx.ws).await?;
     let profiles = trusted_agent_profiles(ctx, &pool).await;
     pool.close().await;
     let profiles = profiles.context("loading the agent profiles (ADR-042)")?;
-    Ok(crate::agents::profiles::engineer_for_repo(&profiles, &item.repo).cloned())
+    Ok(crate::agents::profiles::engineer_for_repo(&profiles, &run.repo).cloned())
 }
 
-/// The agent a stage task runs as: the engineer of the item's repository,
+/// The agent a stage task runs as: the engineer of the run's repository,
 /// with its knowledge appended to the worker's system prompt (ADR-042
 /// §3.6), inside a data fence. Every pipeline repository has an engineer
 /// (a retired one's repository runs without). An error (a broken private
 /// registry, a knowledge file changed outside Nucleus, a directory of
 /// another repository) fails the step: knowledge that code cannot vouch
 /// for never reaches a worker.
-async fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgent>> {
-    let Some(p) = item_engineer(ctx, item).await? else { return Ok(None) };
+async fn engineer_agent(ctx: &Ctx, run: &Run) -> Result<Option<tasks::TaskAgent>> {
+    let Some(p) = run_engineer(ctx, run).await? else { return Ok(None) };
     let pool = crate::skill_learner::open(&ctx.ws).await?;
     let k = crate::agents::trust::trusted_knowledge(&ctx.ws, Some(&pool), &p).await;
     pool.close().await;
@@ -2562,31 +2562,31 @@ async fn engineer_agent(ctx: &Ctx, item: &Item) -> Result<Option<tasks::TaskAgen
     Ok(Some(tasks::TaskAgent { label: p.agent_label.clone(), context }))
 }
 
-/// Append the item's result to its engineer's work log once (ADR-042
-/// §3.5): item, plan version, result, and the review comments of
+/// Append the run's result to its engineer's work log once (ADR-042
+/// §3.5): run, plan version, result, and the review comments of
 /// collaborators on its pull request. The entry is recorded in work.db's
 /// meta so it is written once per result, and retried on the next tick
 /// when it fails.
-async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
-    let result = match item.stage() {
-        Stage::Merged => "merged",
-        Stage::NotMerged => "not_merged",
+async fn record_work_log(ctx: &Ctx, run: &Run) -> Result<()> {
+    let result = match run.stage() {
+        RunState::Merged => "merged",
+        RunState::NotMerged => "not_merged",
         _ => return Ok(()),
     };
-    let key = format!("worklog:{}:{result}", item.id);
+    let key = format!("worklog:{}:{result}", run.id);
     if store::meta(&ctx.db, &key).await?.is_some() {
         return Ok(());
     }
-    let Some(profile) = item_engineer(ctx, item).await? else {
+    let Some(profile) = run_engineer(ctx, run).await? else {
         store::set_meta(&ctx.db, &key, "no-engineer").await?;
         return Ok(());
     };
     let mut comments = Vec::new();
-    if let Some(url) = &item.pr_url {
+    if let Some(url) = &run.pr_url {
         let number: u64 = pr_number(url).parse().with_context(|| format!("no pull request number in {url}"))?;
         let viewer = ctx.viewer().await?.to_string();
-        let gate = ctx.cfg.repo(&item.repo).map(|r| github_adapter(ctx, r)).context("the item's repository is not configured")?;
-        for c in github::pr_comments(&*ctx.gh, &item.repo, number).await? {
+        let gate = ctx.cfg.repo(&run.repo).map(|r| github_adapter(ctx, r)).context("the item's repository is not configured")?;
+        for c in github::pr_comments(&*ctx.gh, &run.repo, number).await? {
             // Nucleus's own comments are code-owned text; anyone who is not
             // a collaborator never reaches a profile (ADR-042 §3.7).
             if c.author.eq_ignore_ascii_case(&viewer) || !gate.is_collaborator(&c.author, true).await.unwrap_or(false) {
@@ -2602,15 +2602,15 @@ async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
         }
     }
     let entry = crate::agents::worklog::WorkLogEntry {
-        key: crate::agents::worklog::WorkLogEntry::key_for(item.id, result),
+        key: crate::agents::worklog::WorkLogEntry::key_for(run.id, result),
         at: crate::timestamp::now(),
-        item: item.id,
-        repo: item.repo.clone(),
-        plan_version: item.approved_version,
+        item: run.id,
+        repo: run.repo.clone(),
+        plan_version: run.approved_version,
         result: result.into(),
-        pr_url: item.pr_url.clone(),
-        tests: item.tests_status.clone(),
-        classification: item.classification.clone(),
+        pr_url: run.pr_url.clone(),
+        tests: run.tests_status.clone(),
+        classification: run.classification.clone(),
         review_comments: comments,
     };
     let pool = crate::skill_learner::open(&ctx.ws).await?;
@@ -2621,47 +2621,47 @@ async fn record_work_log(ctx: &Ctx, item: &Item) -> Result<()> {
     Ok(())
 }
 
-fn worktree(item: &Item) -> Result<PathBuf> {
-    item.worktree.as_deref().map(PathBuf::from).context("the item has no worktree")
+fn worktree(run: &Run) -> Result<PathBuf> {
+    run.worktree.as_deref().map(PathBuf::from).context("the item has no worktree")
 }
 
-/// The configured remote of the item's repo (never read from a clone).
+/// The configured remote of the run's repo (never read from a clone).
 fn remote_for(ctx: &Ctx, repo: &str) -> Result<git::Remote> {
     git::Remote::for_repo(&ctx.cfg.github.remote_url, repo, ctx.tools.gh.as_ref())
         .map_err(|e| anyhow::Error::new(Fatal(format!("{e:#}"))))
 }
 
-/// Fetch the repo into the mirror and create the item's clone at the newest
+/// Fetch the repo into the mirror and create the run's clone at the newest
 /// default branch; move to `eval`.
-async fn step_queued(ctx: &Ctx, item: &Item) -> Result<()> {
+async fn step_queued(ctx: &Ctx, run: &Run) -> Result<()> {
     // The hidden-content check comes first: before the clone and before any
     // agent. It binds the comments it reads, so a later edit of one stops
-    // the item.
+    // the run.
     if ctx.cfg.hidden_content_hold {
-        let ev = store::event(&ctx.db, item.event_id).await?;
-        let d = match bound_discussion(ctx, item, &ev).await? {
+        let ev = store::event(&ctx.db, run.event_id).await?;
+        let d = match bound_discussion(ctx, run, &ev).await? {
             Ok(d) => d,
-            Err(why) => return mark_stale(ctx, item, &why).await,
+            Err(why) => return mark_stale(ctx, run, &why).await,
         };
-        if !hold_check(ctx, item, &d).await? {
+        if !hold_check(ctx, run, &d).await? {
             return Ok(());
         }
     }
-    let repo = repo_cfg(ctx, item)?;
+    let repo = repo_cfg(ctx, run)?;
     let wd = clones_dir(ctx)?;
-    let remote = remote_for(ctx, &item.repo)?;
-    if !tools_unchanged(ctx, item, "the fetch").await? {
+    let remote = remote_for(ctx, &run.repo)?;
+    if !tools_unchanged(ctx, run, "the fetch").await? {
         return Ok(());
     }
-    let mirror = git::sync_mirror(&wd, &item.repo, &remote).await?;
+    let mirror = git::sync_mirror(&wd, &run.repo, &remote).await?;
     let base_ref = git::default_branch(&mirror, &remote, repo.default_branch.as_deref()).await?;
-    let wt = git::worktree_path(&wd, &item.repo, item.id);
-    git::prepare_clone(&mirror, &wt, &base_ref, item.id, None).await?;
+    let wt = git::worktree_path(&wd, &run.repo, run.id);
+    git::prepare_clone(&mirror, &wt, &base_ref, run.id, None).await?;
     store::advance(
         &ctx.db,
-        item.id,
-        Stage::Queued,
-        StageEvent::EvalStarted,
+        run.id,
+        RunState::Queued,
+        RunEvent::EvalStarted,
         "clone ready; eval starts",
         vec![
             ("worktree", wt.to_string_lossy().into_owned().into()),
@@ -2673,30 +2673,30 @@ async fn step_queued(ctx: &Ctx, item: &Item) -> Result<()> {
     Ok(())
 }
 
-async fn step_eval(ctx: &Ctx, item: &Item) -> Result<()> {
-    match task_state(ctx, item).await? {
+async fn step_eval(ctx: &Ctx, run: &Run) -> Result<()> {
+    match task_state(ctx, run).await? {
         TaskState::None => {
-            let ev = store::event(&ctx.db, item.event_id).await?;
-            let d = match bound_discussion(ctx, item, &ev).await? {
+            let ev = store::event(&ctx.db, run.event_id).await?;
+            let d = match bound_discussion(ctx, run, &ev).await? {
                 Ok(d) => d,
-                Err(why) => return mark_stale(ctx, item, &why).await,
+                Err(why) => return mark_stale(ctx, run, &why).await,
             };
-            if !hold_check(ctx, item, &d).await? {
+            if !hold_check(ctx, run, &d).await? {
                 return Ok(());
             }
-            let brief = briefs::eval_brief(item, &ev, &d, ctx.cfg.min_confidence);
-            start_task(ctx, item, Stage::Eval, "work-eval", brief, &worktree(item)?, WorkerProfile::ReadOnly).await?;
+            let brief = briefs::eval_brief(run, &ev, &d, ctx.cfg.min_confidence);
+            start_task(ctx, run, RunState::Eval, "work-eval", brief, &worktree(run)?, WorkerProfile::ReadOnly).await?;
             Ok(())
         }
         TaskState::Running => Ok(()),
-        TaskState::Ended { why, .. } => fail(ctx, item, &why).await,
+        TaskState::Ended { why, .. } => fail(ctx, run, &why).await,
         TaskState::Done { id, result } => {
             let e = match stage::parse_eval(&result, ctx.cfg.min_confidence) {
                 Ok(e) => e,
-                Err(err) => return fail(ctx, item, &format!("the eval output could not be read: {err:#}")).await,
+                Err(err) => return fail(ctx, run, &format!("the eval output could not be read: {err:#}")).await,
             };
             let json = serde_json::to_string(&e)?;
-            let ev = store::event(&ctx.db, item.event_id).await?;
+            let ev = store::event(&ctx.db, run.event_id).await?;
             let common = vec![
                 ("classification", Val::from(e.effective.clone())),
                 ("eval_json", json.into()),
@@ -2704,74 +2704,74 @@ async fn step_eval(ctx: &Ctx, item: &Item) -> Result<()> {
                 ("last_task_id", id.clone().into()),
             ];
             if e.effective == "simple" {
-                if store::advance(&ctx.db, item.id, Stage::Eval, StageEvent::EvalSimple, "eval: simple", common).await? {
-                    let it = store::item(&ctx.db, item.id).await?;
-                    let text = fill_item(
+                if store::advance(&ctx.db, run.id, RunState::Eval, RunEvent::EvalSimple, "eval: simple", common).await? {
+                    let it = store::run(&ctx.db, run.id).await?;
+                    let text = fill_run(
                         &ctx.cfg.texts.simple_started,
-                        &item_vars(ctx, &it),
+                        &run_vars(ctx, &it),
                         &[("ref", &event_ref(&ev)), ("url", ev.url.as_deref().unwrap_or(""))],
                     );
-                    note_once(ctx, item.id, &text, &format!("eval:{id}"), None).await?;
+                    note_once(ctx, run.id, &text, &format!("eval:{id}"), None).await?;
                 }
                 return Ok(());
             }
             // Needs a plan: refinement starts; the operator is told in the DM.
             let reason = format!("eval: {}", e.effective);
-            if store::advance(&ctx.db, item.id, Stage::Eval, StageEvent::EvalNeedsPlan, &reason, common).await? {
-                let it = store::item(&ctx.db, item.id).await?;
-                let text = fill_item(
+            if store::advance(&ctx.db, run.id, RunState::Eval, RunEvent::EvalNeedsPlan, &reason, common).await? {
+                let it = store::run(&ctx.db, run.id).await?;
+                let text = fill_run(
                     &ctx.cfg.texts.refinement_opened,
-                    &item_vars(ctx, &it),
+                    &run_vars(ctx, &it),
                     &[("ref", &event_ref(&ev)), ("url", ev.url.as_deref().unwrap_or(""))],
                 );
-                note_once(ctx, item.id, &text, &format!("eval:{id}"), None).await?;
+                note_once(ctx, run.id, &text, &format!("eval:{id}"), None).await?;
             }
             Ok(())
         }
     }
 }
 
-async fn step_refinement(ctx: &Ctx, item: &Item) -> Result<()> {
-    match task_state(ctx, item).await? {
+async fn step_refinement(ctx: &Ctx, run: &Run) -> Result<()> {
+    match task_state(ctx, run).await? {
         TaskState::Running => Ok(()),
-        TaskState::Done { id, result } => finish_refinement_turn(ctx, item, &id, &result).await,
+        TaskState::Done { id, result } => finish_refinement_turn(ctx, run, &id, &result).await,
         TaskState::Ended { id, why } => {
-            store::unread(&ctx.db, item.id, &id).await?;
+            store::unread(&ctx.db, run.id, &id).await?;
             store::update(
                 &ctx.db,
-                item.id,
-                Stage::Refinement,
+                run.id,
+                RunState::Refinement,
                 vec![("current_task_id", Val::Text(None)), ("last_task_id", id.clone().into())],
             )
             .await?;
             bail!("the refinement turn did not answer ({why})")
         }
         TaskState::None => {
-            let thread = store::messages(&ctx.db, item.id).await?;
+            let thread = store::messages(&ctx.db, run.id).await?;
             // New operator messages, or a Nucleus note that asks the agent to
             // shorten a refused plan.
             let pending = store::pending_agent_message(&thread);
             if store::refinement_waits_for_operator(&thread) {
                 return Ok(()); // waiting for the operator
             }
-            let ev = store::event(&ctx.db, item.event_id).await?;
-            let d = match bound_discussion(ctx, item, &ev).await? {
+            let ev = store::event(&ctx.db, run.event_id).await?;
+            let d = match bound_discussion(ctx, run, &ev).await? {
                 Ok(d) => d,
-                Err(why) => return mark_stale(ctx, item, &why).await,
+                Err(why) => return mark_stale(ctx, run, &why).await,
             };
-            if !hold_check(ctx, item, &d).await? {
+            if !hold_check(ctx, run, &d).await? {
                 return Ok(());
             }
             let up_to = pending.unwrap_or(0);
-            let brief = match briefs::refinement_brief(item, &ev, &d, &thread, up_to) {
+            let brief = match briefs::refinement_brief(run, &ev, &d, &thread, up_to) {
                 Ok(b) => b,
-                Err(e) => return block_because(ctx, item, e.to_string()).await,
+                Err(e) => return block_because(ctx, run, e.to_string()).await,
             };
             let task =
-                start_task(ctx, item, Stage::Refinement, "work-refine", brief, &worktree(item)?, WorkerProfile::ReadOnly)
+                start_task(ctx, run, RunState::Refinement, "work-refine", brief, &worktree(run)?, WorkerProfile::ReadOnly)
                     .await?;
             if up_to > 0 {
-                store::mark_read(&ctx.db, item.id, up_to, &task).await?;
+                store::mark_read(&ctx.db, run.id, up_to, &task).await?;
             }
             Ok(())
         }
@@ -2791,9 +2791,9 @@ const MAX_PLAN_RETRIES: i64 = 2;
 /// with its length, and the next turn (started at once, at most
 /// [`MAX_PLAN_RETRIES`] times in a row) is asked to shorten it. Everything
 /// is one transaction, keyed by the task, so a crash records it once.
-async fn finish_refinement_turn(ctx: &Ctx, item: &Item, task: &str, result: &str) -> Result<()> {
+async fn finish_refinement_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Result<()> {
     let t = &ctx.cfg.texts;
-    let next = item.plan_version + 1;
+    let next = run.plan_version + 1;
     let label = stage::plan_label(next);
     let (shown, plan) = stage::split_plan(result, &label);
     let reply_ref = format!("task:{task}");
@@ -2804,18 +2804,18 @@ async fn finish_refinement_turn(ctx: &Ctx, item: &Item, task: &str, result: &str
     let (body, carried, notice, refusal) = match plan {
         Some(p) if p.chars().count() > briefs::PLAN_LIMIT => {
             let chars = p.chars().count();
-            let refusals = item.plan_refusals + 1;
+            let refusals = run.plan_refusals + 1;
             let retry = refusals <= MAX_PLAN_RETRIES;
             set.push(("plan_refused_chars", (chars as i64).into()));
             set.push(("plan_refusals", refusals.into()));
             let body = stage::replace_shown_plan(&shown, &label, &briefs::refused_plan_placeholder(chars));
             // An automatic turn follows: the operator hears from the next
             // reply. Otherwise he is told now.
-            let notice = if retry { None } else { question_notice(ctx, item, &body).await? };
+            let notice = if retry { None } else { question_notice(ctx, run, &body).await? };
             let vars = [("chars", chars.to_string()), ("limit", briefs::PLAN_LIMIT.to_string()), ("count", refusals.to_string())];
             let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let text = fill(if retry { &t.plan_too_long } else { &t.plan_too_long_stopped }, &vars);
-            tracing::warn!(item = item.id, chars, refusals, "work: a proposed plan over the limit was refused");
+            tracing::warn!(run = run.id, chars, refusals, "work: a proposed plan over the limit was refused");
             (body, None, notice, Some((text, retry)))
         }
         Some(p) => {
@@ -2828,14 +2828,14 @@ async fn finish_refinement_turn(ctx: &Ctx, item: &Item, task: &str, result: &str
             // one compact line for the version (the message's
             // `plan_version`).
             let body = stage::replace_shown_plan(&shown, &label, "").trim().to_string();
-            let notice = notice(ctx, &t.notice_plan_ready, item, &[("version", &next.to_string())]).await;
+            let notice = notice(ctx, &t.notice_plan_ready, run, &[("version", &next.to_string())]).await;
             accepted = Some((next, p));
             (body, Some(next), Some(notice), None)
         }
         None => {
             set.push(("plan_refused_chars", Val::Int(None)));
             set.push(("plan_refusals", 0i64.into()));
-            let notice = question_notice(ctx, item, &shown).await?;
+            let notice = question_notice(ctx, run, &shown).await?;
             (shown.clone(), None, notice, None)
         }
     };
@@ -2850,70 +2850,70 @@ async fn finish_refinement_turn(ctx: &Ctx, item: &Item, task: &str, result: &str
         ));
     }
     let turn = store::TurnRecord { messages, plan: accepted.as_ref().map(|(v, p)| (*v, p.as_str())), set };
-    if !store::record_turn(&ctx.db, item.id, task, turn).await? {
-        tracing::info!(item = item.id, task, "work: a refinement reply arrived after the item moved on; not recorded");
+    if !store::record_turn(&ctx.db, run.id, task, turn).await? {
+        tracing::info!(run = run.id, task, "work: a refinement reply arrived after the item moved on; not recorded");
     }
     Ok(())
 }
 
-async fn step_implementation(ctx: &Ctx, item: &Item) -> Result<()> {
-    let repo = repo_cfg(ctx, item)?;
-    let wt = worktree(item)?;
-    match task_state(ctx, item).await? {
+async fn step_implementation(ctx: &Ctx, run: &Run) -> Result<()> {
+    let repo = repo_cfg(ctx, run)?;
+    let wt = worktree(run)?;
+    match task_state(ctx, run).await? {
         TaskState::None => {
             // Read the source, prepare the clone, read the source again, and
             // start the agent at once: no network step sits between the last
             // read and the start.
-            let first = first_read!(ctx, item, "implementation");
-            let base_ref = item.base_ref.clone().context("the item has no base branch")?;
-            let branch = match &item.branch {
+            let first = first_read!(ctx, run, "implementation");
+            let base_ref = run.base_ref.clone().context("the item has no base branch")?;
+            let branch = match &run.branch {
                 Some(b) if wt.join(".git").is_dir() => b.clone(),
                 existing => {
                     // First entry (or a lost clone): start from the newest
                     // default branch, so a plan discussed for days is built on
-                    // current code. A lost clone of a retried item comes back
+                    // current code. A lost clone of a retried run comes back
                     // with the work the mirror collected before.
                     let wd = clones_dir(ctx)?;
-                    let remote = remote_for(ctx, &item.repo)?;
-                    if !tools_unchanged(ctx, item, "the fetch").await? {
+                    let remote = remote_for(ctx, &run.repo)?;
+                    if !tools_unchanged(ctx, run, "the fetch").await? {
                         return Ok(());
                     }
-                    let mirror = git::sync_mirror(&wd, &item.repo, &remote).await?;
-                    let b = existing.clone().unwrap_or_else(|| stage::branch_name(item.id));
-                    let (base_sha, restored) = git::prepare_clone(&mirror, &wt, &base_ref, item.id, Some(&b)).await?;
+                    let mirror = git::sync_mirror(&wd, &run.repo, &remote).await?;
+                    let b = existing.clone().unwrap_or_else(|| stage::branch_name(run.id));
+                    let (base_sha, restored) = git::prepare_clone(&mirror, &wt, &base_ref, run.id, Some(&b)).await?;
                     let mut set = vec![("branch", Val::from(b.clone()))];
                     // A lost clone restored from collected work keeps the
                     // base the work was built on.
-                    if !restored || item.base_sha.is_none() {
+                    if !restored || run.base_sha.is_none() {
                         set.push(("base_sha", base_sha.into()));
                     }
-                    store::update(&ctx.db, item.id, Stage::Implementation, set).await?;
+                    store::update(&ctx.db, run.id, RunState::Implementation, set).await?;
                     b
                 }
             };
-            let ev = store::event(&ctx.db, item.event_id).await?;
-            let item = store::item(&ctx.db, item.id).await?;
-            let d = final_read!(ctx, &item, "implementation", first);
-            if !hold_check(ctx, &item, &d).await? {
+            let ev = store::event(&ctx.db, run.event_id).await?;
+            let run = store::run(&ctx.db, run.id).await?;
+            let d = final_read!(ctx, &run, "implementation", first);
+            if !hold_check(ctx, &run, &d).await? {
                 return Ok(());
             }
-            let brief = match briefs::implementation_brief(&item, &ev, &d, &branch, &base_ref, repo.test_command.as_deref()) {
+            let brief = match briefs::implementation_brief(&run, &ev, &d, &branch, &base_ref, repo.test_command.as_deref()) {
                 Ok(b) => b,
-                Err(e) => return block_because(ctx, &item, e.to_string()).await,
+                Err(e) => return block_because(ctx, &run, e.to_string()).await,
             };
-            start_task(ctx, &item, Stage::Implementation, "work-implement", brief, &wt, WorkerProfile::Code).await?;
+            start_task(ctx, &run, RunState::Implementation, "work-implement", brief, &wt, WorkerProfile::Code).await?;
             Ok(())
         }
         TaskState::Running => Ok(()),
-        TaskState::Ended { why, .. } => fail(ctx, item, &why).await,
+        TaskState::Ended { why, .. } => fail(ctx, run, &why).await,
         TaskState::Done { id, result } => {
-            let base_sha = item.base_sha.clone().context("the item has no base commit")?;
-            let remote = remote_for(ctx, &item.repo)?;
-            let mirror = git::open_mirror(&clones_dir(ctx)?, &item.repo, &remote).await?;
+            let base_sha = run.base_sha.clone().context("the item has no base commit")?;
+            let remote = remote_for(ctx, &run.repo)?;
+            let mirror = git::open_mirror(&clones_dir(ctx)?, &run.repo, &remote).await?;
             // One commit: the agent's file tree on the trusted base, with the
             // configured identity and a code-owned message.
-            let ev = store::event(&ctx.db, item.event_id).await?;
-            let spec = commit_spec(ctx, item, &ev);
+            let ev = store::event(&ctx.db, run.event_id).await?;
+            let spec = commit_spec(ctx, run, &ev);
             let limits = git::ImportLimits {
                 max_files: ctx.cfg.import_max_files,
                 max_file_bytes: ctx.cfg.import_max_file_bytes,
@@ -2921,15 +2921,15 @@ async fn step_implementation(ctx: &Ctx, item: &Item) -> Result<()> {
                 max_ignore_bytes: ctx.cfg.import_max_ignore_bytes,
                 max_entries: ctx.cfg.import_max_entries,
             };
-            let imported = match git::import(&mirror, &remote, &wt, &base_sha, item.id, &spec, &limits).await {
+            let imported = match git::import(&mirror, &remote, &wt, &base_sha, run.id, &spec, &limits).await {
                 Ok(i) => i,
                 Err(e) => match e.downcast_ref::<git::ImportRefused>() {
-                    Some(r) => return block_because(ctx, item, format!("the agent's work was not imported: {r}")).await,
+                    Some(r) => return block_because(ctx, run, format!("the agent's work was not imported: {r}")).await,
                     None => return Err(e),
                 },
             };
             let Some(sha) = imported else {
-                return fail(ctx, item, "the implementation agent changed no file").await;
+                return fail(ctx, run, "the implementation agent changed no file").await;
             };
             let tests = git::run_tests(
                 &wt,
@@ -2939,9 +2939,9 @@ async fn step_implementation(ctx: &Ctx, item: &Item) -> Result<()> {
             .await?;
             store::advance(
                 &ctx.db,
-                item.id,
-                Stage::Implementation,
-                StageEvent::ImplementationDone,
+                run.id,
+                RunState::Implementation,
+                RunEvent::ImplementationDone,
                 &format!("implementation done; tests {}", tests.status),
                 vec![
                     ("impl_summary", result.into()),
@@ -2966,17 +2966,17 @@ fn random_hex(n: usize) -> Result<String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The one commit Nucleus publishes for an item: the configured identity
+/// The one commit Nucleus publishes for a run: the configured identity
 /// and a code-owned message.
-fn commit_spec(ctx: &Ctx, item: &Item, ev: &Event) -> git::CommitSpec {
+fn commit_spec(ctx: &Ctx, run: &Run, ev: &Event) -> git::CommitSpec {
     let subject = match (ev.source.as_str(), github::parse_external_id(&ev.external_id)) {
-        ("github", Ok((r, n))) if r.eq_ignore_ascii_case(&item.repo) => format!("Implement #{n}"),
-        _ => format!("Implement Nucleus item {}", item.id),
+        ("github", Ok((r, n))) if r.eq_ignore_ascii_case(&run.repo) => format!("Implement #{n}"),
+        _ => format!("Implement Nucleus item {}", run.id),
     };
     git::CommitSpec {
         author_name: publish::plain_line(&ctx.cfg.commit_author_name, 100),
         author_email: configured_author_email(ctx),
-        message: format!("{subject}\n\nNucleus-Item: {}", item.id),
+        message: format!("{subject}\n\nNucleus-Item: {}", run.id),
     }
 }
 
@@ -2998,85 +2998,85 @@ fn header_for_guard(header: &str, author_email: &str) -> String {
 }
 
 /// The line that links the pull request to its source.
-fn pr_link(item: &Item, ev: &Event, repo: &WorkRepo) -> String {
+fn pr_link(run: &Run, ev: &Event, repo: &WorkRepo) -> String {
     match (ev.source.as_str(), github::parse_external_id(&ev.external_id)) {
-        ("github", Ok((r, n))) if r.eq_ignore_ascii_case(&item.repo) => format!("{} #{n}", publish::plain_line(&repo.pr_issue_keyword, 20)),
+        ("github", Ok((r, n))) if r.eq_ignore_ascii_case(&run.repo) => format!("{} #{n}", publish::plain_line(&repo.pr_issue_keyword, 20)),
         ("github", Ok((r, n))) => format!("Refs {r}#{n}"),
         _ => format!("Source: {}", publish::plain_line(&format!("{} {}", ev.source, ev.external_id), 200)),
     }
 }
 
 /// The secret guard found something in what a step was about to publish:
-/// the item stops in `blocked` with the finding categories.
-async fn block(ctx: &Ctx, item: &Item, what: &str, categories: &[String]) -> Result<()> {
-    block_because(ctx, item, format!("the secret guard found {} in {what}", categories.join(", "))).await
+/// the run stops in `blocked` with the finding categories.
+async fn block(ctx: &Ctx, run: &Run, what: &str, categories: &[String]) -> Result<()> {
+    block_because(ctx, run, format!("the secret guard found {} in {what}", categories.join(", "))).await
 }
 
-/// A pinned executable changed since this process started: the item stops
+/// A pinned executable changed since this process started: the run stops
 /// in `blocked` before the privileged step. Returns false when blocked.
-async fn tools_unchanged(ctx: &Ctx, item: &Item, what: &str) -> Result<bool> {
+async fn tools_unchanged(ctx: &Ctx, run: &Run, what: &str) -> Result<bool> {
     match ctx.tools.verify() {
         Ok(()) => Ok(true),
         Err(why) => {
-            block_because(ctx, item, format!("{why} (checked before {what}); nothing was run")).await?;
+            block_because(ctx, run, format!("{why} (checked before {what}); nothing was run")).await?;
             Ok(false)
         }
     }
 }
 
-async fn block_because(ctx: &Ctx, item: &Item, why: String) -> Result<()> {
-    tracing::warn!(item = item.id, why, "work: step blocked");
+async fn block_because(ctx: &Ctx, run: &Run, why: String) -> Result<()> {
+    tracing::warn!(run = run.id, why, "work: step blocked");
     if store::advance(
         &ctx.db,
-        item.id,
-        item.stage(),
-        StageEvent::Blocked,
+        run.id,
+        run.stage(),
+        RunEvent::Blocked,
         &why,
         vec![("error", why.clone().into())],
     )
     .await?
     {
-        let it = store::item(&ctx.db, item.id).await?;
+        let it = store::run(&ctx.db, run.id).await?;
         let notice = notice(ctx, &ctx.cfg.texts.notice_blocked, &it, &[("reason", &notice_reason(ctx, &why).await)]).await;
-        note(ctx, item.id, &fill_vars(&ctx.cfg.texts.item_blocked, &item_vars(ctx, &it)), Some(notice)).await?;
+        note(ctx, run.id, &fill_vars(&ctx.cfg.texts.item_blocked, &run_vars(ctx, &it)), Some(notice)).await?;
     }
     Ok(())
 }
 
-async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
-    let repo = repo_cfg(ctx, item)?;
-    let branch = item.branch.clone().context("the item has no branch")?;
-    let base_ref = item.base_ref.clone().context("the item has no base branch")?;
-    let base_sha = item.base_sha.clone().context("the item has no base commit")?;
+async fn step_pr(ctx: &Ctx, run: &Run) -> Result<()> {
+    let repo = repo_cfg(ctx, run)?;
+    let branch = run.branch.clone().context("the item has no branch")?;
+    let base_ref = run.base_ref.clone().context("the item has no base branch")?;
+    let base_sha = run.base_sha.clone().context("the item has no base commit")?;
     // Read the source, prepare and scan everything, read the source again,
     // push at once.
-    let first = first_read!(ctx, item, "push");
-    let ev = store::event(&ctx.db, item.event_id).await?;
-    let sha = item.head_sha.clone().context("the item has no collected commit")?;
-    let remote = remote_for(ctx, &item.repo)?;
-    let mirror = git::open_mirror(&clones_dir(ctx)?, &item.repo, &remote).await?;
+    let first = first_read!(ctx, run, "push");
+    let ev = store::event(&ctx.db, run.event_id).await?;
+    let sha = run.head_sha.clone().context("the item has no collected commit")?;
+    let remote = remote_for(ctx, &run.repo)?;
+    let mirror = git::open_mirror(&clones_dir(ctx)?, &run.repo, &remote).await?;
     let remote_default = git::remote_head(&mirror, &remote).await?;
-    git::check_push_target(&branch, item.id, &remote_default)?;
-    // What the remote's item branch holds now: a push that happened before
+    git::check_push_target(&branch, run.id, &remote_default)?;
+    // What the remote's run branch holds now: a push that happened before
     // a crash (before pushed_sha was recorded) is recognized, not repeated.
     let at_remote = git::remote_branch(&mirror, &remote, &branch).await?;
     let mut already_pushed = false;
-    let mut lease = item.pushed_sha.clone();
-    match (&at_remote, &item.pushed_sha) {
+    let mut lease = run.pushed_sha.clone();
+    match (&at_remote, &run.pushed_sha) {
         (Some(r), _) if *r == sha => {
             let mut set = vec![("pushed_sha", sha.clone().into())];
             // ADR-044: a push made before a crash, recognized now; its time
             // is when it was recognized.
-            if item.pushed_sha.as_deref() != Some(sha.as_str()) {
+            if run.pushed_sha.as_deref() != Some(sha.as_str()) {
                 set.push(("pushed_at", crate::timestamp::now().into()));
             }
-            store::update(&ctx.db, item.id, Stage::Pr, set).await?;
+            store::update(&ctx.db, run.id, RunState::Pr, set).await?;
             already_pushed = true;
         }
         (Some(r), None) => {
             return block_because(
                 ctx,
-                item,
+                run,
                 format!("the remote branch {branch} already exists at {r}, which Nucleus did not push; nothing was pushed"),
             )
             .await;
@@ -3084,7 +3084,7 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
         (Some(r), Some(p)) if r != p => {
             return block_because(
                 ctx,
-                item,
+                run,
                 format!("the remote branch {branch} moved to {r} after Nucleus pushed {p}; nothing was pushed"),
             )
             .await;
@@ -3096,10 +3096,10 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
     // commit's author line and message, and every line the push would
     // publish pass the secret guard first.
     let files = git::changed_files(&mirror, &base_sha, &sha).await?;
-    let title = publish::pr_title(item);
+    let title = publish::pr_title(run);
     let body = publish::pr_body(&publish::PrFacts {
-        item,
-        link: pr_link(item, &ev, repo),
+        run,
+        link: pr_link(run, &ev, repo),
         branch: &branch,
         files: &files,
         test_command: repo.test_command.as_deref(),
@@ -3107,7 +3107,7 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
     let Some(added) = git::added_text(&mirror, &base_sha, &sha, ctx.cfg.scan_max_bytes).await? else {
         return block_because(
             ctx,
-            item,
+            run,
             format!(
                 "the diff to publish is larger than [work] scan_max_bytes ({} bytes); it was not scanned and nothing was published",
                 ctx.cfg.scan_max_bytes
@@ -3119,38 +3119,38 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
     // The raw issue title and source name as well: the title and the body
     // normalize them (an `@` becomes `＠`), which would hide an address from
     // the guard's patterns.
-    let raw = format!("{}\n{} {}", item.rev_title.as_deref().unwrap_or(&item.title), ev.source, ev.external_id);
+    let raw = format!("{}\n{} {}", run.rev_title.as_deref().unwrap_or(&run.title), ev.source, ev.external_id);
     if let Verdict::Hit(cats) = ctx.guard.scan(&format!("{raw}\n{title}\n{body}\n{header}\n{added}")).await {
-        return block(ctx, item, "the commit or the pull request text", &cats).await;
+        return block(ctx, run, "the commit or the pull request text", &cats).await;
     }
     // Each write gets its own fresh read right before it (GitHub has no
     // write conditional on an issue revision; the last read is the
     // authorization point for that one write).
     if !already_pushed {
-        let _ = final_read!(ctx, item, "push", first);
-        if !tools_unchanged(ctx, item, "the push").await? {
+        let _ = final_read!(ctx, run, "push", first);
+        if !tools_unchanged(ctx, run, "the push").await? {
             return Ok(());
         }
-        git::push(&mirror, &remote, &sha, &branch, item.id, &remote_default, lease.as_deref()).await?;
+        git::push(&mirror, &remote, &sha, &branch, run.id, &remote_default, lease.as_deref()).await?;
         store::update(
             &ctx.db,
-            item.id,
-            Stage::Pr,
+            run.id,
+            RunState::Pr,
             vec![("pushed_sha", sha.clone().into()), ("pushed_at", crate::timestamp::now().into())],
         )
         .await?;
     }
     let viewer = ctx.viewer().await?.to_string();
     let mut opened_now = false;
-    let url = match github::find_pr(&*ctx.gh, &item.repo, &branch, &viewer).await? {
+    let url = match github::find_pr(&*ctx.gh, &run.repo, &branch, &viewer).await? {
         Some(u) => u,
         None => {
-            let _ = final_read!(ctx, item, "the pull request", first);
-            if !tools_unchanged(ctx, item, "the pull request").await? {
+            let _ = final_read!(ctx, run, "the pull request", first);
+            if !tools_unchanged(ctx, run, "the pull request").await? {
                 return Ok(());
             }
             opened_now = true;
-            github::create_draft_pr(&*ctx.gh, &item.repo, &branch, &base_ref, &title, &body).await?
+            github::create_draft_pr(&*ctx.gh, &run.repo, &branch, &base_ref, &title, &body).await?
         }
     };
     // ADR-044: when the pipeline opened the pull request (a pull request
@@ -3160,21 +3160,21 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
     if opened_now {
         pr_set.push(("pr_opened_at", crate::timestamp::now().into()));
     }
-    if (opened_now || item.pr_url.as_deref() != Some(url.as_str()))
-        && !store::update(&ctx.db, item.id, Stage::Pr, pr_set).await?
+    if (opened_now || run.pr_url.as_deref() != Some(url.as_str()))
+        && !store::update(&ctx.db, run.id, RunState::Pr, pr_set).await?
     {
         return Ok(());
     }
-    let it = store::item(&ctx.db, item.id).await?;
+    let it = store::run(&ctx.db, run.id).await?;
     let tests = it.tests_status.clone().unwrap_or_else(|| "not_run".into());
-    // The agent's own words, as it wrote them: this goes to the item's
+    // The agent's own words, as it wrote them: this goes to the run's
     // thread on the dashboard, never to GitHub or WhatsApp.
     let summary = clip(it.impl_summary.as_deref().unwrap_or(""), 600);
     let notice = notice(ctx, &ctx.cfg.texts.notice_pr_opened, &it, &[("pr_url", &url), ("tests", &tests)]).await;
     note_once(
         ctx,
-        item.id,
-        &fill_item(&ctx.cfg.texts.pr_opened, &item_vars(ctx, &it), &[("tests", &tests), ("summary", &summary), ("pr_number", pr_number(&url))]),
+        run.id,
+        &fill_run(&ctx.cfg.texts.pr_opened, &run_vars(ctx, &it), &[("tests", &tests), ("summary", &summary), ("pr_number", pr_number(&url))]),
         &format!("pr:{url}"),
         Some(notice),
     )
@@ -3184,52 +3184,52 @@ async fn step_pr(ctx: &Ctx, item: &Item) -> Result<()> {
 
 /// The last write of the pull request stage: one code-owned comment on the
 /// issue with the pull request link (`[work.texts] pr_comment`), then the
-/// item closes. No approval: the text holds no model output and no issue
+/// run closes. No approval: the text holds no model output and no issue
 /// text. The protections of every write still apply: the secret guard, a
 /// random per-comment marker found only on a comment by the account Nucleus
 /// posts as (so a retry never posts twice), a fresh live read right before
 /// the write, and the pinned `gh`.
-async fn post_pr_link(ctx: &Ctx, item: &Item, ev: &Event, url: &str, first: &Revision) -> Result<()> {
-    let vars = item_vars(ctx, item);
+async fn post_pr_link(ctx: &Ctx, run: &Run, ev: &Event, url: &str, first: &Revision) -> Result<()> {
+    let vars = run_vars(ctx, run);
     let Some(a) = adapter_for(ctx, ev) else {
         // An operator-accepted event: nowhere to post.
         let moved = store::advance(
             &ctx.db,
-            item.id,
-            Stage::Pr,
-            StageEvent::Finished,
+            run.id,
+            RunState::Pr,
+            RunEvent::Finished,
             "draft PR open; no reply channel",
             vec![("comment_state", "skipped".into())],
         )
         .await?;
         if moved {
-            note(ctx, item.id, &fill_vars(&ctx.cfg.texts.comment_skipped, &vars), None).await?;
+            note(ctx, run.id, &fill_vars(&ctx.cfg.texts.comment_skipped, &vars), None).await?;
         }
         return Ok(());
     };
     let text = fill(&ctx.cfg.texts.pr_comment, &[("pr_url", url)]);
     if let Verdict::Hit(cats) = ctx.guard.scan(&text).await {
-        return block(ctx, item, "the issue comment", &cats).await;
+        return block(ctx, run, "the issue comment", &cats).await;
     }
     // A random operation id, stored before the post: its exact marker line,
     // on a comment by the account Nucleus posts as, is the only proof of an
     // earlier post.
-    let op = match &item.comment_op {
+    let op = match &run.comment_op {
         Some(op) => op.clone(),
         None => {
             let op = random_hex(16)?;
-            if !store::update(&ctx.db, item.id, Stage::Pr, vec![("comment_op", op.clone().into())]).await? {
+            if !store::update(&ctx.db, run.id, RunState::Pr, vec![("comment_op", op.clone().into())]).await? {
                 return Ok(());
             }
             op
         }
     };
-    let marker = format!("{}item-{}:comment:{op}", github::COMMENT_MARKER_PREFIX, item.id);
+    let marker = format!("{}item-{}:comment:{op}", github::COMMENT_MARKER_PREFIX, run.id);
     let viewer = ctx.viewer().await?.to_string();
     // The lookup (a retry must not post twice), then a fresh read, then the
     // write.
     // A comment posted before the rename carries the old marker prefix.
-    let legacy = format!("{}item-{}:comment:{op}", github::LEGACY_MARKER_PREFIX, item.id);
+    let legacy = format!("{}item-{}:comment:{op}", github::LEGACY_MARKER_PREFIX, run.id);
     let earlier = match a.find_reply(ev, &marker, &viewer).await? {
         Some(u) => Some(u),
         None => a.find_reply(ev, &legacy, &viewer).await?,
@@ -3237,8 +3237,8 @@ async fn post_pr_link(ctx: &Ctx, item: &Item, ev: &Event, url: &str, first: &Rev
     let posted = match earlier {
         Some(u) => Some(u),
         None => {
-            let _ = final_read!(ctx, item, "the issue comment", *first);
-            if !tools_unchanged(ctx, item, "the issue comment").await? {
+            let _ = final_read!(ctx, run, "the issue comment", *first);
+            if !tools_unchanged(ctx, run, "the issue comment").await? {
                 return Ok(());
             }
             a.post_reply(ev, &text, &marker).await?
@@ -3246,9 +3246,9 @@ async fn post_pr_link(ctx: &Ctx, item: &Item, ev: &Event, url: &str, first: &Rev
     };
     if store::advance(
         &ctx.db,
-        item.id,
-        Stage::Pr,
-        StageEvent::Finished,
+        run.id,
+        RunState::Pr,
+        RunEvent::Finished,
         "draft PR open; link posted on the issue",
         vec![
             ("comment_state", "posted".into()),
@@ -3258,12 +3258,12 @@ async fn post_pr_link(ctx: &Ctx, item: &Item, ev: &Event, url: &str, first: &Rev
     )
     .await?
     {
-        note(ctx, item.id, &fill_item(&ctx.cfg.texts.comment_posted, &vars, &[("ref", &event_ref(ev))]), None).await?;
+        note(ctx, run.id, &fill_run(&ctx.cfg.texts.comment_posted, &vars, &[("ref", &event_ref(ev))]), None).await?;
     }
     Ok(())
 }
 
-/// An item whose dashboard page was open this recently (the page records
+/// A run whose dashboard page was open this recently (the page records
 /// it every 10 s while open) gets no WhatsApp notice.
 pub const VIEWING_WINDOW_SECS: i64 = 120;
 
@@ -3273,13 +3273,13 @@ fn pr_number(url: &str) -> &str {
     url.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(url)
 }
 
-/// An item in review: read its pull request's state once per poll interval
+/// A run in review: read its pull request's state once per poll interval
 /// of its repo (`gh pr view`, the pinned `gh`, the pull request Nucleus
-/// opened as the account it acts as) and move the item to `merged` or
-/// `not_merged`. A failed read leaves the item in review with the error
-/// recorded; it never fails the item.
-async fn step_in_review(ctx: &Ctx, item: &Item) -> Result<()> {
-    let key = format!("prpoll:{}", item.id);
+/// opened as the account it acts as) and move the run to `merged` or
+/// `not_merged`. A failed read leaves the run in review with the error
+/// recorded; it never fails the run.
+async fn step_in_review(ctx: &Ctx, run: &Run) -> Result<()> {
+    let key = format!("prpoll:{}", run.id);
     let interval = ctx.cfg.github.poll_interval_secs.max(30) as i64;
     if let Some(t) = store::meta(&ctx.db, &key).await? {
         if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&t) {
@@ -3289,61 +3289,61 @@ async fn step_in_review(ctx: &Ctx, item: &Item) -> Result<()> {
         }
     }
     store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
-    let (Some(url), Some(branch)) = (item.pr_url.clone(), item.branch.clone()) else {
+    let (Some(url), Some(branch)) = (run.pr_url.clone(), run.branch.clone()) else {
         return Ok(());
     };
     let read = async {
         let viewer = ctx.viewer().await?.to_string();
-        github::pr_state(&*ctx.gh, &item.repo, &url, &branch, &viewer).await
+        github::pr_state(&*ctx.gh, &run.repo, &url, &branch, &viewer).await
     };
-    let stage = item.stage();
+    let stage = run.stage();
     let state = match read.await {
         Ok(s) => s,
         Err(e) => {
             let why = format!("reading the pull request's state failed: {e:#}");
-            tracing::warn!(item = item.id, why, "work: review poll");
-            store::update(&ctx.db, item.id, stage, vec![("error", clip(&why, 1_000).into())]).await?;
+            tracing::warn!(run = run.id, why, "work: review poll");
+            store::update(&ctx.db, run.id, stage, vec![("error", clip(&why, 1_000).into())]).await?;
             return Ok(());
         }
     };
-    let vars = item_vars(ctx, item);
+    let vars = run_vars(ctx, run);
     let t = &ctx.cfg.texts;
     let (ev, reason, text) = match (stage, state) {
-        (Stage::InReview, github::PrState::Open) | (Stage::NotMerged, github::PrState::Closed) => {
-            if item.error.is_some() {
-                store::update(&ctx.db, item.id, stage, vec![("error", Val::Text(None))]).await?;
+        (RunState::InReview, github::PrState::Open) | (RunState::NotMerged, github::PrState::Closed) => {
+            if run.error.is_some() {
+                store::update(&ctx.db, run.id, stage, vec![("error", Val::Text(None))]).await?;
             }
             return Ok(());
         }
-        (Stage::NotMerged, github::PrState::Open) => {
-            // Back in review, unless the event has another open item by now
-            // (a new label): then this item stays as it is.
-            if store::open_item_for_event(&ctx.db, item.event_id).await?.is_some() {
-                tracing::info!(item = item.id, "work: the PR was reopened, but the event has another open item");
+        (RunState::NotMerged, github::PrState::Open) => {
+            // Back in review, unless the event has another open run by now
+            // (a new label): then this run stays as it is.
+            if store::open_run_for_event(&ctx.db, run.event_id).await?.is_some() {
+                tracing::info!(run = run.id, "work: the PR was reopened, but the event has another open item");
                 return Ok(());
             }
-            (StageEvent::PrReopened, "the pull request was reopened", &t.pr_reopened)
+            (RunEvent::PrReopened, "the pull request was reopened", &t.pr_reopened)
         }
-        (_, github::PrState::Merged) => (StageEvent::PrMerged, "the pull request was merged", &t.pr_merged),
-        (_, github::PrState::Closed) => (StageEvent::PrClosed, "the pull request was closed without a merge", &t.pr_not_merged),
+        (_, github::PrState::Merged) => (RunEvent::PrMerged, "the pull request was merged", &t.pr_merged),
+        (_, github::PrState::Closed) => (RunEvent::PrClosed, "the pull request was closed without a merge", &t.pr_not_merged),
         (_, github::PrState::Open) => return Ok(()),
     };
     let mut set = vec![("error", Val::Text(None))];
-    if matches!(ev, StageEvent::PrReopened) {
+    if matches!(ev, RunEvent::PrReopened) {
         set.push(("closed_at", Val::Text(None)));
     }
-    if store::advance(&ctx.db, item.id, stage, ev, reason, set).await? {
-        note(ctx, item.id, &fill_vars(text, &vars), None).await?;
+    if store::advance(&ctx.db, run.id, stage, ev, reason, set).await? {
+        note(ctx, run.id, &fill_vars(text, &vars), None).await?;
     }
     Ok(())
 }
 
-/// Merged items of the last [`NOT_MERGED_WATCH_DAYS`] days: once per poll
-/// interval each, look for a merged pull request that reverts the item's
-/// pull request ([`github::find_revert`]) and record it in the item's meta
+/// Merged runs of the last [`NOT_MERGED_WATCH_DAYS`] days: once per poll
+/// interval each, look for a merged pull request that reverts the run's
+/// pull request ([`github::find_revert`]) and record it in the run's meta
 /// (`revert:<id>`, the reverting pull request's URL). The agents' track
 /// record counts these (ADR-042 §8). A failed read is retried later; it
-/// never changes the item.
+/// never changes the run.
 async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
     let interval = ctx.cfg.github.poll_interval_secs.max(30) as i64;
     let watched = store::merged_watch_ids(&ctx.db, NOT_MERGED_WATCH_DAYS).await?;
@@ -3358,13 +3358,13 @@ async fn poll_reverts(ctx: &Ctx, r: &mut TickReport) -> Result<()> {
             }
         }
         store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
-        let item = store::item(&ctx.db, id).await?;
-        let (Some(url), Some(branch)) = (item.pr_url.as_deref(), item.branch.as_deref()) else { continue };
+        let run = store::run(&ctx.db, id).await?;
+        let (Some(url), Some(branch)) = (run.pr_url.as_deref(), run.branch.as_deref()) else { continue };
         let Ok(number) = pr_number(url).parse::<u64>() else { continue };
-        match github::find_revert(&*ctx.gh, &item.repo, number, branch).await {
+        match github::find_revert(&*ctx.gh, &run.repo, number, branch).await {
             Ok(Some(revert)) => {
                 store::set_meta(&ctx.db, &format!("revert:{id}"), &revert).await?;
-                tracing::info!(item = id, revert, "work: the merged pull request was reverted");
+                tracing::info!(run = id, revert, "work: the merged pull request was reverted");
                 r.steps.push(format!("#{id}: reverted by {revert}"));
             }
             Ok(None) => {}
@@ -3446,16 +3446,16 @@ pub const NOTICE_PREVIEW_CHARS: usize = 200;
 /// Longest reason (an error, a stale cause) in a notice.
 const NOTICE_REASON_CHARS: usize = 160;
 
-/// The item's dashboard page, `<NUCLEUS_PUBLIC_URL>/work?item=<n>`; empty
+/// The run's dashboard page, `<NUCLEUS_PUBLIC_URL>/work?item=<n>`; empty
 /// when `NUCLEUS_PUBLIC_URL` is unset.
-pub fn item_link(public_url: Option<&str>, n: i64) -> String {
+pub fn run_link(public_url: Option<&str>, n: i64) -> String {
     match public_url.map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty()) {
         Some(base) => format!("{base}/work?item={n}"),
         None => String::new(),
     }
 }
 
-/// A WhatsApp notice for `item`: `template` with `{n}`, `{title}` (the
+/// A WhatsApp notice for `run`: `template` with `{n}`, `{title}` (the
 /// issue title on one line, at most 80 characters), `{link}` and `extra`
 /// filled in one pass, on one line. The secret guard reads the raw title
 /// (when the template uses it) before any normalization, and then the
@@ -3463,17 +3463,17 @@ pub fn item_link(public_url: Option<&str>, n: i64) -> String {
 /// instead. `extra` values must already be safe: each comes from a function
 /// that scanned its raw source first ([`agent_replied_notice`],
 /// [`notice_reason`]) or from code.
-async fn notice(ctx: &Ctx, template: &str, item: &Item, extra: &[(&str, &str)]) -> String {
-    let raw_title_hit = template.contains("{title}") && matches!(ctx.guard.scan(&item.title).await, Verdict::Hit(_));
+async fn notice(ctx: &Ctx, template: &str, run: &Run, extra: &[(&str, &str)]) -> String {
+    let raw_title_hit = template.contains("{title}") && matches!(ctx.guard.scan(&run.title).await, Verdict::Hit(_));
     // The link comes from the operator's own `NUCLEUS_PUBLIC_URL`, an `.env`
     // value the guard always flags, so the notice is scanned without it and
     // the link is added after the scan.
-    let scanned = build_notice(None, template, item.id, &item.title, extra);
+    let scanned = build_notice(None, template, run.id, &run.title, extra);
     if raw_title_hit || matches!(ctx.guard.scan(&scanned).await, Verdict::Hit(_)) {
-        tracing::warn!(item = item.id, "work: a notice was replaced by the fixed text after the secret guard");
-        return build_notice(ctx.public_url.as_deref(), &ctx.cfg.texts.notice_withheld, item.id, "", &[]);
+        tracing::warn!(run = run.id, "work: a notice was replaced by the fixed text after the secret guard");
+        return build_notice(ctx.public_url.as_deref(), &ctx.cfg.texts.notice_withheld, run.id, "", &[]);
     }
-    build_notice(ctx.public_url.as_deref(), template, item.id, &item.title, extra)
+    build_notice(ctx.public_url.as_deref(), template, run.id, &run.title, extra)
 }
 
 /// A notice filled without a context and without the guard (the notice
@@ -3481,7 +3481,7 @@ async fn notice(ctx: &Ctx, template: &str, item: &Item, extra: &[(&str, &str)]) 
 pub fn build_notice(public_url: Option<&str>, template: &str, n: i64, title: &str, extra: &[(&str, &str)]) -> String {
     let n_s = n.to_string();
     let title = publish::plain_line(title, NOTICE_TITLE_CHARS);
-    let link = item_link(public_url, n);
+    let link = run_link(public_url, n);
     let mut vars: Vec<(&str, &str)> = vec![("n", &n_s), ("title", &title), ("link", &link)];
     vars.extend_from_slice(extra);
     one_line(&fill_once(template, &vars))
@@ -3536,29 +3536,29 @@ fn without_canvas_blocks(text: &str) -> String {
 /// and removes formatting, which would hide an address or a key from the
 /// guard's patterns): a hit anywhere in it sends the notice without a
 /// preview. [`notice`] then scans the finished notice.
-/// The notice for a refinement reply that leaves the item waiting for the
+/// The notice for a refinement reply that leaves the run waiting for the
 /// operator (the agent asks him something): sent at most once until he
 /// answers, so a second reply before his answer sends nothing.
-async fn question_notice(ctx: &Ctx, item: &Item, reply: &str) -> Result<Option<String>> {
-    if store::question_notified(&ctx.db, item.id).await? {
+async fn question_notice(ctx: &Ctx, run: &Run, reply: &str) -> Result<Option<String>> {
+    if store::question_notified(&ctx.db, run.id).await? {
         return Ok(None);
     }
-    Ok(Some(agent_replied_notice(ctx, item, reply).await))
+    Ok(Some(agent_replied_notice(ctx, run, reply).await))
 }
 
-async fn agent_replied_notice(ctx: &Ctx, item: &Item, reply: &str) -> String {
+async fn agent_replied_notice(ctx: &Ctx, run: &Run, reply: &str) -> String {
     let t = &ctx.cfg.texts;
     if let Verdict::Hit(cats) = ctx.guard.scan(reply).await {
-        tracing::warn!(item = item.id, ?cats, "work: the reply preview was withheld by the secret guard");
-        return notice(ctx, &t.notice_agent_replied_plain, item, &[]).await;
+        tracing::warn!(run = run.id, ?cats, "work: the reply preview was withheld by the secret guard");
+        return notice(ctx, &t.notice_agent_replied_plain, run, &[]).await;
     }
     match reply_preview(reply) {
-        Some(p) => notice(ctx, &t.notice_agent_replied, item, &[("preview", &p)]).await,
-        None => notice(ctx, &t.notice_agent_replied_plain, item, &[]).await,
+        Some(p) => notice(ctx, &t.notice_agent_replied, run, &[("preview", &p)]).await,
+        None => notice(ctx, &t.notice_agent_replied_plain, run, &[]).await,
     }
 }
 
-/// A one-line reason for a notice (an error, why an item stopped): at most
+/// A one-line reason for a notice (an error, why a run stopped): at most
 /// 160 characters. The secret guard reads the raw text first, then the
 /// shortened line; a hit on either gives the fixed text.
 async fn notice_reason(ctx: &Ctx, text: &str) -> String {
@@ -3574,19 +3574,19 @@ async fn notice_reason(ctx: &Ctx, text: &str) -> String {
 
 /// Send the notices not yet on WhatsApp to the operator's DM. A thread
 /// message without a notice sends nothing. Every notice goes through the
-/// outbound queue (source `work:<n>`, so a reply to it reaches the item),
+/// outbound queue (source `work:<n>`, so a reply to it reaches the run),
 /// where the bot's target policy and secret filter apply. The first notice
-/// marks the item's surface `dm`.
-async fn flush_whatsapp(ctx: &Ctx, item: &Item) -> Result<()> {
+/// marks the run's surface `dm`.
+async fn flush_whatsapp(ctx: &Ctx, run: &Run) -> Result<()> {
     let mut sent = false;
-    // The operator has the item's page open: the event shows there, and the
+    // The operator has the run's page open: the event shows there, and the
     // notice waits. It goes out once the page has not been viewed for the
-    // window, unless the operator acted on the event meanwhile (the item
+    // window, unless the operator acted on the event meanwhile (the run
     // left the stage or plan version the notice was about, or he wrote in
     // the thread after it): then it no longer applies and is dropped.
-    let watching = store::viewed_within(&ctx.db, item.id, VIEWING_WINDOW_SECS).await?;
-    let now_key = format!("viewed:{}:{}", item.stage, item.plan_version);
-    for m in store::messages(&ctx.db, item.id).await? {
+    let watching = store::viewed_within(&ctx.db, run.id, VIEWING_WINDOW_SECS).await?;
+    let now_key = format!("viewed:{}:{}", run.stage, run.plan_version);
+    for m in store::messages(&ctx.db, run.id).await? {
         if m.wa_state.is_some() {
             continue;
         }
@@ -3595,7 +3595,7 @@ async fn flush_whatsapp(ctx: &Ctx, item: &Item) -> Result<()> {
             continue;
         };
         if let Some(hold) = m.wa_hold.as_deref() {
-            if hold != now_key || store::operator_wrote_after(&ctx.db, item.id, m.id).await? {
+            if hold != now_key || store::operator_wrote_after(&ctx.db, run.id, m.id).await? {
                 store::drop_wa_notice(&ctx.db, m.id).await?;
                 continue;
             }
@@ -3610,35 +3610,35 @@ async fn flush_whatsapp(ctx: &Ctx, item: &Item) -> Result<()> {
             &ctx.wa,
             crate::whatsapp_queue::INBOX_CHAT_OPERATOR_DM,
             notice,
-            &format!("work:{}", item.id),
-            &format!("work:{}:m{}", item.id, m.id),
+            &format!("work:{}", run.id),
+            &format!("work:{}:m{}", run.id, m.id),
         )
         .await?;
         store::set_wa_queued(&ctx.db, m.id, id).await?;
         sent = true;
     }
-    if sent && item.surface != "dm" {
-        store::update(&ctx.db, item.id, item.stage(), vec![("surface", "dm".into())]).await?;
+    if sent && run.surface != "dm" {
+        store::update(&ctx.db, run.id, run.stage(), vec![("surface", "dm".into())]).await?;
     }
     Ok(())
 }
 
 async fn cleanup_candidates(db: &SqlitePool) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar(&format!(
-        "SELECT id FROM items WHERE stage IN {}
+        "SELECT id FROM runs WHERE stage IN {}
             AND (worktree IS NOT NULL
-                 OR EXISTS (SELECT 1 FROM item_messages m WHERE m.item_id = items.id AND m.wa_state IS NULL))",
-        Stage::terminal_sql()
+                 OR EXISTS (SELECT 1 FROM run_messages m WHERE m.run_id = runs.id AND m.wa_state IS NULL))",
+        RunState::terminal_sql()
     ))
     .fetch_all(db)
     .await?)
 }
 
-/// A finished item, or one in review: remove its clone.
-async fn cleanup(ctx: &Ctx, item: &Item) -> Result<()> {
-    if let Some(wt) = item.worktree.as_deref().map(PathBuf::from) {
+/// A finished run, or one in review: remove its clone.
+async fn cleanup(ctx: &Ctx, run: &Run) -> Result<()> {
+    if let Some(wt) = run.worktree.as_deref().map(PathBuf::from) {
         git::remove_clone(&wt)?;
-        store::update(&ctx.db, item.id, item.stage(), vec![("worktree", Val::Text(None))]).await?;
+        store::update(&ctx.db, run.id, run.stage(), vec![("worktree", Val::Text(None))]).await?;
     }
     Ok(())
 }

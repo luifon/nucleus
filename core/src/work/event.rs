@@ -24,7 +24,7 @@ pub struct NewEvent {
     pub external_id: String,
     /// The repository or project the event is about (`owner/name`), when
     /// the source knows it. Only events on a configured repo can become
-    /// pipeline items.
+    /// pipeline runs.
     pub project: Option<String>,
     /// `issue`, `alert`, `message`, …
     pub kind: String,

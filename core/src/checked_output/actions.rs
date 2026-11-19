@@ -14,13 +14,13 @@
 //! of the newest rows.
 //!
 //! A statement is bound to a record before a record confirms it
-//! (ADR-044 footnote 3): a named record (reminder `#n`, task id, work item,
+//! (ADR-044 footnote 3): a named record (reminder `#n`, task id, work run,
 //! a pipeline URL) decides by its own row; otherwise the candidate rows of
 //! the window are filtered by the statement's details (a send's source,
 //! medium and recipient; a reminder's or task's words). No candidate → "not
 //! found"; candidates none of which can be bound → "not checkable", never a
 //! confirmation by an unrelated row. A push, a pull request or an issue
-//! comment that names no pipeline item can have been made outside the issue
+//! comment that names no pipeline run can have been made outside the issue
 //! pipeline, which records nothing: "not checkable".
 
 use crate::claude_session::nucleus_tz;
@@ -470,7 +470,7 @@ pub async fn list(stores: &ActionStores, scope: &ListScope, since: DateTime<Utc>
     }
 
     if let Some(wk) = open_ro(&stores.work).await? {
-        if has_table(&wk, "items").await? && has_column(&wk, "items", "pushed_at").await? {
+        if has_table(&wk, "runs").await? && has_column(&wk, "runs", "pushed_at").await? {
             for (col, kind) in [
                 ("pushed_at", ActionKind::Push),
                 ("pr_opened_at", ActionKind::DraftPr),
@@ -478,7 +478,7 @@ pub async fn list(stores: &ActionStores, scope: &ListScope, since: DateTime<Utc>
             ] {
                 let (rows, total) = newest(
                     &wk,
-                    "items",
+                    "runs",
                     &format!("id, repo, pushed_sha, pr_url, comment_url, {col} AS at"),
                     col,
                     "",
@@ -757,18 +757,18 @@ async fn verdict(snap: &mut Snapshot<'_>, scope: &ListScope, st: &Statement, sin
             let Some(wk) = snap.get(Store::Work).await? else {
                 return Ok(if st.reference.is_some() { Verdict::NotFound } else { Verdict::NotCheckable });
             };
-            if !has_table(&wk, "items").await? || !has_column(&wk, "items", col).await? {
+            if !has_table(&wk, "runs").await? || !has_column(&wk, "runs", col).await? {
                 return Ok(if st.reference.is_some() { Verdict::NotFound } else { Verdict::NotCheckable });
             }
-            // A named item decides: its row has the action or not.
+            // A named run decides: its row has the action or not.
             if let Some(id) = st.reference.as_deref().and_then(|r| r.parse::<i64>().ok()) {
-                let v: Option<Option<String>> = sqlx::query_scalar(&format!("SELECT {col} FROM items WHERE id = ?1"))
+                let v: Option<Option<String>> = sqlx::query_scalar(&format!("SELECT {col} FROM runs WHERE id = ?1"))
                     .bind(id)
                     .fetch_optional(&wk)
                     .await?;
                 return Ok(yes(v.flatten().is_some()));
             }
-            // A URL of a pipeline pull request or comment names its item.
+            // A URL of a pipeline pull request or comment names its run.
             let url_col = match st.kind {
                 ActionKind::DraftPr => Some("pr_url"),
                 ActionKind::IssueComment => Some("comment_url"),
@@ -777,7 +777,7 @@ async fn verdict(snap: &mut Snapshot<'_>, scope: &ListScope, st: &Statement, sin
             if let (Some(url), Some(url_col)) = (st.detail.url.as_deref(), url_col) {
                 let url = url.trim_end_matches('/').to_lowercase();
                 let v: Option<Option<String>> = sqlx::query_scalar(&format!(
-                    "SELECT {col} FROM items WHERE lower(rtrim({url_col}, '/')) = ?1 LIMIT 1"
+                    "SELECT {col} FROM runs WHERE lower(rtrim({url_col}, '/')) = ?1 LIMIT 1"
                 ))
                 .bind(&url)
                 .fetch_optional(&wk)
@@ -788,9 +788,9 @@ async fn verdict(snap: &mut Snapshot<'_>, scope: &ListScope, st: &Statement, sin
                     None => Verdict::NotCheckable,
                 });
             }
-            // Nothing binds the statement to a pipeline item: the action may
+            // Nothing binds the statement to a pipeline run: the action may
             // have been made outside the pipeline, which records nothing,
-            // and a pipeline row of another item must not confirm it.
+            // and a pipeline row of another run must not confirm it.
             Ok(Verdict::NotCheckable)
         }
     }

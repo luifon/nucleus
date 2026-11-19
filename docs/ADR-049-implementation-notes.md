@@ -780,3 +780,127 @@ run against the code with the changes reverted.
 - The TypeScript bot has one implementation; its failure path of
   `launchWindow` (window closed) is covered through `waitForTuiReady` and
   the code path, the end-to-end window check only in Rust.
+
+## Package P1: items become runs
+
+What ADR-036 calls a work item is a run in `memory/work.db` and in the Rust
+code (ADR-049 §1.1, plan section 2.2). No behaviour changes. The word "item"
+stays where the plan's P1 forbids a change: the `[work.texts]` texts and
+keys, the dashboard's wire types, routes and web code, the WhatsApp bot,
+and every name that exists on GitHub.
+
+### Migration 16 ("items become runs")
+
+`core/src/work/store.rs`, `SCHEMA_V16`, one transaction (the migration
+runner's `BEGIN IMMEDIATE`):
+
+| Before | After |
+|---|---|
+| table `items` | `runs` |
+| `item_messages`, `item_transitions`, `item_comments`, `item_tasks` | `run_messages`, `run_transitions`, `run_comments`, `run_tasks` |
+| column `item_id` in those four, `plan_versions`, `confirmations` | `run_id` |
+| indexes `idx_items_stage`, `idx_items_open_event`, `idx_items_gate`, `idx_item_messages_item` | `idx_runs_stage`, `idx_runs_open_event`, `idx_runs_gate`, `idx_run_messages_run` (dropped and created with the same columns and conditions) |
+
+Every row and id is kept; `#n` of an item is `#n` of its run. SQLite
+rewrites the foreign keys. `SCHEMA_VERSION` is 16; `schema_ready` checks
+the new table names. The SQL of migrations 1 to 15 is unchanged.
+
+Test `work::store::tests::items_become_runs_with_every_row_and_number_kept`:
+a database built by the real migrations 1 to 15, with rows in every renamed
+table (`events`, `items`, `item_messages`, `item_transitions`,
+`item_comments`, `item_tasks`, `plan_versions`, `confirmations` with and
+without an item, `inbound_commands`), opened by the new code. It checks that
+no old table, column or index name is left, that every foreign key points at
+`runs(run_id → id)` and `pragma_foreign_key_check` is empty, that every row
+reads through the store functions with its ids and values, that one open run
+per event still holds, and that the next run takes id 13 after the kept 12.
+The older migration tests insert with the old names before they open the
+database. Two tests re-run an old migration after version 16
+(`the_migrations_keep_every_known_plan_…`, `a_closed_run_with_a_pull_request_…`);
+they first undo version 16 with the test helper `store::tests::undo_v16`.
+
+### Code
+
+- Types: `Item` → `Run`, `NewItem` → `NewRun`, `ItemMessage` →
+  `RunMessage`, `ItemTransition` → `RunTransition`, `ItemTask` → `RunTask`,
+  `Stage` → `RunState`, `StageEvent` → `RunEvent`. Functions: `create_run`,
+  `run`, `runs_for_event`, `open_run_for_event`, `active_run_ids`,
+  `list_runs`, `add_run_task`, `run_tasks`, `runs_in_operator_stages`,
+  `step_run`, and the other `*_item*` names of `core/src/work/`. The
+  needs-you source `WorkItems` is `WorkRuns`.
+- The rename was made by a script that changes identifiers and comments
+  and, inside string literals, only SQL table and column names. A check
+  over every string literal of the changed files found no other changed
+  literal, so stored texts (notes, transition reasons, notices, task titles,
+  briefs, error messages) are unchanged.
+- `git::run`, `git::mirror_git` and `git::mirror_ok` are `pub(super)`; no
+  other change in `git.rs`.
+- Readers outside `core/src/work/`: `cmd/work.rs` (calls only),
+  `needs_you/sources.rs`, `checked_output/actions.rs`,
+  `agents/track_record.rs` (SQL), the dashboard handler (types, calls and
+  SQL), `nucleus/tests/work_pipeline_it.rs`, and
+  `chores/generations/src/reconcile.rs`: its work-notice rule names
+  `run_messages`, and a new `former` field lets a rule name a table's
+  earlier names. Each side of a restore (the restored and the saved
+  database) uses the name it has, so a restore across version 16 still
+  carries the notices queued after the snapshot (test
+  `a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename`,
+  both directions).
+- CLAUDE.md Rule 14 gets one line that says what is a run in the code and
+  what still says item. ADR-036: the table and column names in its text
+  (`runs`, `run_*`, `runs.<column>`, `plan_versions (run_id, …)`); the
+  migration history in it keeps the names of its time.
+
+### Kept under the old name, and the package that changes it
+
+| Name | Why kept | Changed by |
+|---|---|---|
+| Branch `nucleus/item-<n>` (`stage::branch_name`, `git::check_push_target`) | exists on GitHub | P10 publishes new runs on `nucleus/run-<r>`; migrated runs keep their branch |
+| PR body marker `<!-- nucleus-work:item-<n> -->`, comment marker `nucleus-work:item-<n>:comment:<op>`, commit trailer `Nucleus-Item: <n>`, commit subject `Implement Nucleus item <n>` | exist on GitHub; the markers find earlier posts | P10 |
+| Mirror ref `refs/nucleus/item-<n>`, clone folder `<clones_dir>/<owner>__<name>/item-<n>` (`git.rs`) | the P2 migration reads this ref name; they become the names of one item's ref and clone | P2, P5, P7 |
+| Wire types `WorkItem`, `WorkItemTask`, `WorkListItem`, … , their JSON fields (`item`, `item_id`), their doc comments (copied into the generated TypeScript), the routes `/work/api/*`, the dashboard web code, the link `/work?item=<n>` | the plan's P1: no wire change; `RunMessage`, `RunTransition`, `RunTask` serialize `run_id` as `item_id` (`#[serde(rename)]`) | P12 |
+| `[work.texts]` keys (`item_cancelled`, `options_item`, `which_item`, …) and every text ("Item #n …") | the plan's P1: no text change | P13 for the notices; the other texts are not assigned by the plan |
+| The interpreter's JSON key `item` (`decide::Raw`, `#[serde(rename = "item")]`) and its prompt | it is the format the prompt asks for | not assigned by the plan (P3 changes `decide.rs`) |
+| `inbound_commands.item_key` and the bot's `work_inbound.item_key` | the bot is outside P1 | not assigned by the plan |
+| The CLI: argument names, help, output lines (`new item #n`, `item #n cancelled`), `show --json` key `item` | operator-facing wording | not assigned by the plan |
+| `WorkLogEntry.item` and its key `item-<n>-<result>` (`agents/worklog.rs`) | stored JSON and the key that de-duplicates stored entries; a wire type | not assigned by the plan |
+| Needs-you `Pending::Work*{ item }`, `TrackRecord.items`, action ids `item #n` in checked output | other features' wire types and texts | not assigned by the plan |
+
+### Where behaviour can differ
+
+- **Lock name.** The per-run tick lock under `memory/work-locks/` is
+  `run-<n>` (was `item-<n>`). During an upgrade a tick of the old binary
+  and one of the new binary would not exclude each other; the old binary
+  cannot read a migrated database (no `items` table), so it fails its step
+  instead of acting.
+- **Read-only readers before the first writer.** The dashboard's work
+  pages, the needs-you work source (`schema_ready` requires version 16),
+  the checked-output action list and check (`runs` missing: not checkable)
+  and the engineer track record read work.db without migrating it. After
+  the new binary is installed they show nothing for work until a writer
+  opens the database (the next `work-tick`, at most a minute, or any
+  dashboard action).
+- **A rollback to a build before version 16** needs the database snapshot
+  of that build (ADR-043 restores it); the old code cannot read a version-16
+  database.
+- **Wire and stored data.** `npm run check:api` regenerates the types with
+  no diff. JSON field names of the API, the CLI's `--json` output, the
+  interpreter's answer format, routes and stored texts are unchanged.
+  `TickReport.new_items` is `new_runs` (in-process only).
+
+### Tests
+
+- `nucleus-core` lib filtered to `work::`, `needs_you::`,
+  `checked_output::`, `agents::track_record`, `cmd::work`: 298 passed
+  (one new: the migration test).
+- `nucleus-dashboard` lib: 177 passed. `npm run check:api`: no diff.
+- `generations` lib filtered to `reconcile`: 5 passed (one new).
+- `nucleus` bin filtered to `schemas`: 2 passed; `work_pipeline_it`
+  compiles (its one test drives real sessions and stays ignored).
+- WhatsApp bot `src/work.test.ts`: 18 passed (bot code unchanged).
+- The dashboard web tests were not run: this worktree has no
+  `node_modules` for the web app, and no web file changed.
+- Not done: the plan's acceptance step (a copy of the live work.db
+  migrated on the test instance and `nucleus work list --all --json`
+  compared before and after) belongs to the acceptance test on the test
+  instance.

@@ -1,4 +1,4 @@
-//! What Nucleus publishes on GitHub for an item (ADR-036): the draft pull
+//! What Nucleus publishes on GitHub for a run (ADR-036): the draft pull
 //! request's title and body, the issue comment, and the secret scan every
 //! published text and every pushed diff passes first.
 //!
@@ -15,10 +15,10 @@
 //! the `~/.config/commit-guard/denylist` denylist, personal-information patterns,
 //! home paths, private skill names) and the credential shapes of
 //! `secret_filter`. A hit, or a guard that cannot run, blocks the step:
-//! the item moves to `blocked` with the finding categories, never the
+//! the run moves to `blocked` with the finding categories, never the
 //! matched values.
 
-use super::store::Item;
+use super::store::Run;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -48,8 +48,8 @@ pub struct ScriptGuard {
 /// `    - denylist/skill:…`, `    - pii-email`); the matched text after
 /// the colon is dropped.
 fn category(line: &str) -> Option<String> {
-    let item = line.trim_start().strip_prefix("- ")?.trim();
-    let head = item.split(':').next().unwrap_or(item).trim();
+    let run = line.trim_start().strip_prefix("- ")?.trim();
+    let head = run.split(':').next().unwrap_or(run).trim();
     Some(match head {
         "value" => "env-value".to_string(),
         "denylist/skill" => "denylist-or-private-skill".to_string(),
@@ -165,14 +165,14 @@ fn code_span(path: &str) -> String {
 /// Most changed files listed in the pull request body.
 const MAX_FILES: usize = 100;
 
-/// The draft pull request's title: `Nucleus #<item>: <issue title>`.
-pub fn pr_title(item: &Item) -> String {
-    format!("Nucleus #{}: {}", item.id, plain_line(item.rev_title.as_deref().unwrap_or(&item.title), 150))
+/// The draft pull request's title: `Nucleus #<run>: <issue title>`.
+pub fn pr_title(run: &Run) -> String {
+    format!("Nucleus #{}: {}", run.id, plain_line(run.rev_title.as_deref().unwrap_or(&run.title), 150))
 }
 
 /// Everything the pull request body is built from.
 pub struct PrFacts<'a> {
-    pub item: &'a Item,
+    pub run: &'a Run,
     /// `Closes #12`, `Refs owner/name#12` or `Source: …`.
     pub link: String,
     pub branch: &'a str,
@@ -192,7 +192,7 @@ pub fn pr_body(f: &PrFacts<'_>) -> String {
     if f.files.is_empty() {
         files.push_str("- none\n");
     }
-    let tests = match (f.item.tests_status.as_deref(), f.test_command) {
+    let tests = match (f.run.tests_status.as_deref(), f.test_command) {
         (Some(s), Some(cmd)) if s != "not_run" => {
             format!("{} — {s} (run by Nucleus after the agent finished)", code_span(cmd))
         }
@@ -205,7 +205,7 @@ pub fn pr_body(f: &PrFacts<'_>) -> String {
         link = f.link,
         branch = code_span(f.branch),
         count = f.files.len(),
-        n = f.item.id,
+        n = f.run.id,
         marker = super::github::COMMENT_MARKER_PREFIX,
     )
 }
@@ -224,15 +224,15 @@ mod tests {
 
     #[test]
     fn pr_text_is_code_owned() {
-        let mut item = crate::work::briefs::tests::test_item();
-        item.rev_title = Some("Fix @someone's typo\nsecond line".into());
-        item.impl_summary = Some("MODEL-SUMMARY".into());
-        item.tests_status = Some("passed".into());
-        item.tests_output = Some("RAW-TEST-OUTPUT".into());
-        let title = pr_title(&item);
+        let mut run = crate::work::briefs::tests::test_run();
+        run.rev_title = Some("Fix @someone's typo\nsecond line".into());
+        run.impl_summary = Some("MODEL-SUMMARY".into());
+        run.tests_status = Some("passed".into());
+        run.tests_output = Some("RAW-TEST-OUTPUT".into());
+        let title = pr_title(&run);
         assert_eq!(title, "Nucleus #1: Fix ＠someone's typo second line");
         let files = vec!["src/a.rs".to_string(), "we`ird\n.md".to_string()];
-        let body = pr_body(&PrFacts { item: &item, link: "Closes #3".into(), branch: "nucleus/item-1-fix", files: &files, test_command: Some("cargo test") });
+        let body = pr_body(&PrFacts { run: &run, link: "Closes #3".into(), branch: "nucleus/item-1-fix", files: &files, test_command: Some("cargo test") });
         assert!(body.starts_with("Closes #3\n"), "{body}");
         assert!(body.contains("- `src/a.rs`") && body.contains("- `we?ird?.md`"), "{body}");
         assert!(body.contains("`cargo test` — passed"), "{body}");

@@ -76,6 +76,10 @@ pub struct Rule {
     /// reason). The first column must exist in the restored version; the
     /// others are set when they exist.
     pub hold: &'static [(&'static str, &'static str)],
+    /// Earlier names of `table`. Each side (the restored and the saved
+    /// database) uses the first of `table` and these that it has, so a
+    /// restore across a rename still reconciles the table.
+    pub former: &'static [&'static str],
 }
 
 const HELD_WHY: &str = "held after a snapshot restore (ADR-043): the action may have happened after the snapshot; check it and redo it by hand if needed";
@@ -98,6 +102,7 @@ pub const RULES: &[Rule] = &[
         uncertain: Some("p.status = 'pending' AND p.attempts > r.attempts"),
         uncertain_legacy: None,
         hold: &[("status", "'unknown'"), ("last_error", "'{why}'")],
+        former: &[],
     },
     // Tasks: a task that finished, or whose result was delivered, after the
     // snapshot is not run or delivered again. `delivery_queued_at` exists
@@ -119,6 +124,7 @@ pub const RULES: &[Rule] = &[
             ("error", "'{why}'"),
             ("finished_at", "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
         ],
+        former: &[],
     },
     // Reminder channels. Done: the saved row ended (sent/failed), or the
     // reminder fired after the snapshot (its channels were reset for the
@@ -145,6 +151,7 @@ pub const RULES: &[Rule] = &[
                            AND pr.next_fire_at IS NOT NULL AND julianday(pr.next_fire_at) <= julianday({saved_at})))",
         )),
         hold: &[("status", "'failed'"), ("last_error", "'{why}'")],
+        former: &[],
     },
     Rule {
         db: "memory/reminders.db",
@@ -157,6 +164,7 @@ pub const RULES: &[Rule] = &[
         uncertain: None,
         uncertain_legacy: None,
         hold: &[],
+        former: &[],
     },
     // Reminders: a fire after the snapshot moved last_fired_at.
     Rule {
@@ -170,11 +178,12 @@ pub const RULES: &[Rule] = &[
         uncertain: None,
         uncertain_legacy: None,
         hold: &[],
+        former: &[],
     },
     // Work notices: a notice queued into whatsapp.db after the snapshot.
     Rule {
         db: "memory/work.db",
-        table: "item_messages",
+        table: "run_messages",
         key: &["id"],
         cols: &["wa_state"],
         done: "r.wa_state IS NULL AND p.wa_state IS NOT NULL",
@@ -183,6 +192,7 @@ pub const RULES: &[Rule] = &[
         uncertain: None,
         uncertain_legacy: None,
         hold: &[],
+        former: &["item_messages"],
     },
 ];
 
@@ -214,7 +224,7 @@ fn columns(c: &rusqlite::Connection, schema: &str, table: &str) -> Result<Vec<St
 
 /// `(SELECT <key>, <cols> FROM <schema>.<table>)` where a listed column the
 /// version does not have reads as NULL.
-fn projection(schema: &str, rule: &Rule, have: &[String]) -> String {
+fn projection(schema: &str, table: &str, rule: &Rule, have: &[String]) -> String {
     let mut parts: Vec<String> = rule.key.iter().map(|k| q(k)).collect();
     for c in rule.cols {
         if have.iter().any(|h| h == c) {
@@ -223,7 +233,19 @@ fn projection(schema: &str, rule: &Rule, have: &[String]) -> String {
             parts.push(format!("NULL AS {}", q(c)));
         }
     }
-    format!("(SELECT {} FROM {schema}.{})", parts.join(", "), q(rule.table))
+    format!("(SELECT {} FROM {schema}.{})", parts.join(", "), q(table))
+}
+
+/// The name `rule`'s table has in `schema` (`table`, else the first of
+/// `former` that exists there) and its columns; no columns when none exists.
+fn resolve(c: &rusqlite::Connection, schema: &str, rule: &Rule) -> Result<(&'static str, Vec<String>)> {
+    for name in std::iter::once(rule.table).chain(rule.former.iter().copied()) {
+        let cols = columns(c, schema, name)?;
+        if !cols.is_empty() {
+            return Ok((name, cols));
+        }
+    }
+    Ok((rule.table, Vec::new()))
 }
 
 fn sql_text(s: &str) -> String {
@@ -243,14 +265,14 @@ pub fn reconcile_db(db: &str, live: &Path, saved: &Path, saved_at: &str) -> Resu
     c.execute("ATTACH DATABASE ?1 AS prior", [saved.to_string_lossy().as_ref()])?;
     let tx = c.unchecked_transaction()?;
     for rule in rules {
-        let live_cols = columns(&tx, "main", rule.table)?;
-        let prior_cols = columns(&tx, "prior", rule.table)?;
+        let (live_t, live_cols) = resolve(&tx, "main", rule)?;
+        let (prior_t, prior_cols) = resolve(&tx, "prior", rule)?;
         if live_cols.is_empty() || prior_cols.is_empty() || !rule.key.iter().all(|k| live_cols.iter().any(|c| c == k) && prior_cols.iter().any(|c| c == k)) {
             continue;
         }
         let both: Vec<&String> = live_cols.iter().filter(|c| prior_cols.contains(c)).collect();
-        let t = q(rule.table);
-        let (rp, pp) = (projection("main", rule, &live_cols), projection("prior", rule, &prior_cols));
+        let (t, pt) = (q(live_t), q(prior_t));
+        let (rp, pp) = (projection("main", live_t, rule, &live_cols), projection("prior", prior_t, rule, &prior_cols));
         let on = rule.key.iter().map(|k| format!("p.{0} = r.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
         let on_main = rule.key.iter().map(|k| format!("p.{0} = main.{t}.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
         let keys = rule.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
@@ -284,7 +306,7 @@ pub fn reconcile_db(db: &str, live: &Path, saved: &Path, saved_at: &str) -> Resu
             let set = carry.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
             let n = tx
                 .execute(
-                    &format!("UPDATE main.{t} SET ({set}) = (SELECT {set} FROM prior.{t} p WHERE {on_main}) WHERE ({keys}) IN ({done_rows})"),
+                    &format!("UPDATE main.{t} SET ({set}) = (SELECT {set} FROM prior.{pt} p WHERE {on_main}) WHERE ({keys}) IN ({done_rows})"),
                     [],
                 )
                 .with_context(|| format!("{db} {}: marking done", rule.table))?;
@@ -322,7 +344,7 @@ pub fn reconcile_db(db: &str, live: &Path, saved: &Path, saved_at: &str) -> Resu
             let n = tx
                 .execute(
                     &format!(
-                        "INSERT INTO main.{t} ({list}) SELECT {plist} FROM prior.{t} p0
+                        "INSERT INTO main.{t} ({list}) SELECT {plist} FROM prior.{pt} p0
                           WHERE ({pkeys}) IN (SELECT {pk} FROM {pp} p WHERE {cond})
                             AND NOT EXISTS (SELECT 1 FROM main.{t} r WHERE {missing})"
                     ),
@@ -381,6 +403,37 @@ mod tests {
         status TEXT NOT NULL, message_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT);
         CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT, error TEXT, finished_at TEXT,
         delivered_at TEXT, delivery_queued_at TEXT);";
+
+    #[test]
+    fn a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename() {
+        // work.db version 16 renamed item_messages to run_messages (ADR-049
+        // P1). Both directions of a restore across that version: the notice
+        // the saved copy queued must not be queued again.
+        let cols = "(id INTEGER PRIMARY KEY, body TEXT, wa_state TEXT, wa_outbound INTEGER, wa_hold TEXT)";
+        for (restored, saved_name) in [("item_messages", "run_messages"), ("run_messages", "item_messages")] {
+            let t = tempfile::tempdir().unwrap();
+            let live = t.path().join("work.db");
+            let saved = t.path().join("saved.db");
+            Connection::open(&live)
+                .unwrap()
+                .execute_batch(&format!("CREATE TABLE {restored} {cols}; INSERT INTO {restored} VALUES (1, 'n', NULL, NULL, NULL), (2, 'm', NULL, NULL, NULL);"))
+                .unwrap();
+            Connection::open(&saved)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TABLE {saved_name} {cols}; INSERT INTO {saved_name} VALUES (1, 'n', 'queued', 7, NULL), (2, 'm', NULL, NULL, NULL);"
+                ))
+                .unwrap();
+            let reports = reconcile_db("memory/work.db", &live, &saved, "2026-11-11T10:00:10Z").unwrap();
+            let c = Connection::open(&live).unwrap();
+            let row = |id: i64| -> (Option<String>, Option<i64>) {
+                c.query_row(&format!("SELECT wa_state, wa_outbound FROM {restored} WHERE id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            };
+            assert_eq!(row(1), (Some("queued".into()), Some(7)), "restored {restored} from saved {saved_name}");
+            assert_eq!(row(2), (None, None));
+            assert_eq!(reports.iter().map(|r| r.marked_done).sum::<u64>(), 1);
+        }
+    }
 
     #[test]
     fn a_message_sent_after_the_snapshot_is_marked_sent_and_uncertain_rows_are_held() {

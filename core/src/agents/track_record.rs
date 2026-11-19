@@ -207,7 +207,7 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
             let repo = profile.engineer.as_ref().and_then(|e| e.github.clone());
             match (&src.work, repo) {
                 (Some(w), Some(repo)) => {
-                    let by = |extra: &str| format!("SELECT COUNT(*) FROM items WHERE lower(repo) = lower(?1){extra}");
+                    let by = |extra: &str| format!("SELECT COUNT(*) FROM runs WHERE lower(repo) = lower(?1){extra}");
                     t.items = scalar(w, &by(""), &[&repo]).await;
                     t.items_30d = scalar(w, &by(" AND created_at >= ?2"), &[&repo, &ts_days_ago(30)]).await;
                     t.merged = scalar(w, &by(" AND stage = 'merged'"), &[&repo]).await;
@@ -217,14 +217,14 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                     t.tests_failed = scalar(w, &by(" AND tests_status IN ('failed','timeout')"), &[&repo]).await;
                     t.refinement_rounds = scalar(
                         w,
-                        "SELECT COUNT(*) FROM item_tasks t JOIN items i ON i.id = t.item_id
+                        "SELECT COUNT(*) FROM run_tasks t JOIN runs i ON i.id = t.run_id
                           WHERE lower(i.repo) = lower(?1) AND t.stage = 'refinement'",
                         &[&repo],
                     )
                     .await;
                     t.reverted_prs = scalar(
                         w,
-                        "SELECT COUNT(*) FROM items i JOIN meta m ON m.key = 'revert:' || i.id
+                        "SELECT COUNT(*) FROM runs i JOIN meta m ON m.key = 'revert:' || i.id
                           WHERE lower(i.repo) = lower(?1) AND m.value LIKE 'https://%'",
                         &[&repo],
                     )
@@ -528,12 +528,12 @@ mod tests {
         exec(
             &work,
             &format!(
-                "CREATE TABLE items (id INTEGER PRIMARY KEY, repo TEXT, stage TEXT, tests_status TEXT, created_at TEXT);
+                "CREATE TABLE runs (id INTEGER PRIMARY KEY, repo TEXT, stage TEXT, tests_status TEXT, created_at TEXT);
                  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                  INSERT INTO meta VALUES ('revert:1','https://example.invalid/acme/widget/pull/9'),('revertpoll:2','t'),('revert:3','https://example.invalid/acme/other/pull/4');
-                 CREATE TABLE item_tasks (item_id INTEGER, task_id TEXT, stage TEXT, created_at TEXT);
-                 INSERT INTO items VALUES (1,'Acme/Widget','merged','passed','{n}'),(2,'acme/widget','not_merged','failed','{n}'),(3,'acme/other','merged','passed','{n}');
-                 INSERT INTO item_tasks VALUES (1,'a','eval','t'),(1,'b','refinement','t'),(1,'c','refinement','t'),(3,'d','refinement','t')",
+                 CREATE TABLE run_tasks (run_id INTEGER, task_id TEXT, stage TEXT, created_at TEXT);
+                 INSERT INTO runs VALUES (1,'Acme/Widget','merged','passed','{n}'),(2,'acme/widget','not_merged','failed','{n}'),(3,'acme/other','merged','passed','{n}');
+                 INSERT INTO run_tasks VALUES (1,'a','eval','t'),(1,'b','refinement','t'),(1,'c','refinement','t'),(3,'d','refinement','t')",
                 n = crate::timestamp::now()
             ),
         )

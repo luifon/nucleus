@@ -609,6 +609,10 @@ JSON-parsed numbers.
 
 ## Rule 14 — Work items (ADR-036)
 
+- In `memory/work.db` and the Rust code a work item is a run (ADR-049 §1.1):
+  the `runs` and `run_*` tables, the `Run` and `RunState` types, and `#n` is
+  the run's number. The texts, the dashboard, the WhatsApp bot and the names
+  on GitHub (`nucleus/item-<n>`, the markers) still say item.
 - Sources become events through adapters (`core/src/work/event.rs`) or
   `nucleus events emit`; the store deduplicates by `(source, external_id)`.
   A new source is a new adapter, not a change to the core.

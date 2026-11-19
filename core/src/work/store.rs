@@ -1,13 +1,13 @@
-//! `memory/work.db` (ADR-036): events, pipeline items, the item threads,
+//! `memory/work.db` (ADR-036): events, pipeline runs, the run threads,
 //! the stage log, and the collaborator cache.
 //!
 //! Every write goes through this module, inside the `nucleus` binary. A
 //! stage change is one `BEGIN IMMEDIATE` transaction whose `WHERE` clause
 //! re-checks the stage it moves from ([`advance`]), so two ticks (or a tick
-//! and the dashboard) can never both move the same item.
+//! and the dashboard) can never both move the same run.
 
 use super::event::{Event, NewEvent};
-use super::stage::{transition, Stage, StageEvent};
+use super::stage::{transition, RunState, RunEvent};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -27,6 +27,10 @@ use std::path::{Path, PathBuf};
 /// - `item_comments`: the content hash of every trusted comment an item used.
 /// - `inbound_commands`: the processing state of every operator message read
 ///   from WhatsApp; the read watermark moves only past final ones.
+///
+/// Version 16 renames `items` to `runs` and the `item_*` tables to `run_*`
+/// (ADR-049 P1); the SQL of versions 1 to 15 keeps the names it was written
+/// with.
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -426,6 +430,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 13, name: "approval confirmations", step: crate::migrate::Step::Sql(SCHEMA_V13) },
     crate::migrate::Migration { version: 14, name: "action times", step: crate::migrate::Step::Sql(SCHEMA_V14) },
     crate::migrate::Migration { version: 15, name: "confirmation epoch", step: crate::migrate::Step::Sql(SCHEMA_V15) },
+    crate::migrate::Migration { version: 16, name: "items become runs", step: crate::migrate::Step::Sql(SCHEMA_V16) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -544,15 +549,52 @@ ALTER TABLE items ADD COLUMN comment_posted_at TEXT";
 /// again.
 const SCHEMA_V15: &str = "ALTER TABLE confirmations ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0";
 
+/// Work items become runs (ADR-049 §1.1, package P1): one name per thing,
+/// so that "item" can name one part of a run later. Only names change:
+///
+/// - the tables `items`, `item_messages`, `item_transitions`,
+///   `item_comments` and `item_tasks` become `runs`, `run_messages`,
+///   `run_transitions`, `run_comments` and `run_tasks`;
+/// - the column `item_id` becomes `run_id` in the four child tables, in
+///   `plan_versions` and in `confirmations`;
+/// - the indexes on these tables take the new names (dropped and created
+///   again with the same columns and conditions).
+///
+/// Every row and every id is kept: `#n` of an item is `#n` of its run.
+/// SQLite rewrites the foreign keys and the index columns that name a
+/// renamed table or column. `inbound_commands.item_key` keeps its name, as
+/// the WhatsApp bot's `work_inbound.item_key` does: the bot is not part of
+/// this rename.
+const SCHEMA_V16: &str = "
+ALTER TABLE items RENAME TO runs;
+ALTER TABLE item_messages RENAME TO run_messages;
+ALTER TABLE item_transitions RENAME TO run_transitions;
+ALTER TABLE item_comments RENAME TO run_comments;
+ALTER TABLE item_tasks RENAME TO run_tasks;
+ALTER TABLE run_messages RENAME COLUMN item_id TO run_id;
+ALTER TABLE run_transitions RENAME COLUMN item_id TO run_id;
+ALTER TABLE run_comments RENAME COLUMN item_id TO run_id;
+ALTER TABLE run_tasks RENAME COLUMN item_id TO run_id;
+ALTER TABLE plan_versions RENAME COLUMN item_id TO run_id;
+ALTER TABLE confirmations RENAME COLUMN item_id TO run_id;
+DROP INDEX idx_items_stage;
+DROP INDEX idx_items_open_event;
+DROP INDEX idx_items_gate;
+DROP INDEX idx_item_messages_item;
+CREATE INDEX idx_runs_stage ON runs(stage, id);
+CREATE UNIQUE INDEX idx_runs_open_event ON runs(event_id) WHERE stage NOT IN ('closed','cancelled','stale','merged','not_merged');
+CREATE UNIQUE INDEX idx_runs_gate ON runs(event_id, gate_event_id) WHERE gate_event_id IS NOT NULL;
+CREATE INDEX idx_run_messages_run ON run_messages(run_id, id)";
+
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
-/// migration ledger records [`SCHEMA_VERSION`] and the item tables exist.
+/// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
 /// An empty file, or a database a writer is still creating, is not ready.
 pub async fn schema_ready(pool: &SqlitePool) -> bool {
     let tables: i64 = match sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', 'events', 'items', 'item_messages', 'item_transitions', 'item_tasks')",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', 'events', 'runs', 'run_messages', 'run_transitions', 'run_tasks')",
     )
     .fetch_one(pool)
     .await
@@ -735,16 +777,16 @@ pub async fn event(pool: &SqlitePool, id: i64) -> Result<Event> {
 }
 
 /// Accepted, open events of `source` on one of `projects` that have no
-/// open item and changed since their gate was last checked: the candidates
-/// for a new item.
+/// open run and changed since their gate was last checked: the candidates
+/// for a new run.
 pub async fn gate_candidates(pool: &SqlitePool, source: &str, projects: &[String]) -> Result<Vec<Event>> {
     let rows = sqlx::query(&format!(
         "SELECT {EVENT_COLUMNS} FROM events e
           WHERE source = ?1 AND accepted = 1 AND state = 'open'
             AND (gate_checked_at IS NULL OR gate_checked_at < COALESCE(changed_at, last_seen_at))
-            AND NOT EXISTS (SELECT 1 FROM items i WHERE i.event_id = e.id AND i.stage NOT IN {terminal})
+            AND NOT EXISTS (SELECT 1 FROM runs i WHERE i.event_id = e.id AND i.stage NOT IN {terminal})
           ORDER BY id",
-        terminal = Stage::terminal_sql()
+        terminal = RunState::terminal_sql()
     ))
     .bind(source)
     .fetch_all(pool)
@@ -761,7 +803,7 @@ pub async fn gate_candidates(pool: &SqlitePool, source: &str, projects: &[String
 }
 
 /// Set the stored title and body of event `id` to what the source returned
-/// live (the gate check binds an item to that text; a later poll compares).
+/// live (the gate check binds a run to that text; a later poll compares).
 pub async fn set_event_content(pool: &SqlitePool, id: i64, title: &str, body: &str) -> Result<()> {
     sqlx::query("UPDATE events SET title = ?2, body = ?3 WHERE id = ?1")
         .bind(id)
@@ -773,7 +815,7 @@ pub async fn set_event_content(pool: &SqlitePool, id: i64, title: &str, body: &s
 }
 
 /// Record that the gate of event `id` was checked now, with the reason no
-/// item was created (`None` when one was).
+/// run was created (`None` when one was).
 pub async fn set_gate_checked(pool: &SqlitePool, id: i64, note: Option<&str>) -> Result<()> {
     sqlx::query("UPDATE events SET gate_checked_at = ?2, gate_note = ?3 WHERE id = ?1")
         .bind(id)
@@ -793,13 +835,17 @@ pub async fn list_events(pool: &SqlitePool, limit: i64) -> Result<Vec<Event>> {
     rows.iter().map(event_from_row).collect()
 }
 
-// ── items ────────────────────────────────────────────────────────────────
+// ── runs ────────────────────────────────────────────────────────────────
 
+// The doc comments of the five wire types below (WorkItem, WorkMessage,
+// WorkPlanVersion, WorkTransition, WorkItemTask) are copied into the
+// generated TypeScript, so they keep the word "item" until the dashboard's
+// types are renamed (ADR-049 P12).
 /// One pipeline item (`#id`). `stage` is the text form of [`Stage`]; the
 /// dashboard narrows it to a union.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
 #[ts(export, rename = "WorkItem")]
-pub struct Item {
+pub struct Run {
     #[ts(type = "number")]
     pub id: i64,
     #[ts(type = "number")]
@@ -905,9 +951,9 @@ pub struct Item {
     pub plan_refusals: i64,
 }
 
-impl Item {
-    pub fn stage(&self) -> Stage {
-        Stage::parse(&self.stage).unwrap_or(Stage::Failed)
+impl Run {
+    pub fn stage(&self) -> RunState {
+        RunState::parse(&self.stage).unwrap_or(RunState::Failed)
     }
 
     /// `#12`.
@@ -919,11 +965,13 @@ impl Item {
 /// A message of an item's thread.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
 #[ts(export, rename = "WorkMessage")]
-pub struct ItemMessage {
+pub struct RunMessage {
     #[ts(type = "number")]
     pub id: i64,
+    // Wire name kept until the dashboard's types are renamed (ADR-049 P12).
+    #[serde(rename = "item_id")]
     #[ts(type = "number")]
-    pub item_id: i64,
+    pub run_id: i64,
     pub at: String,
     /// `operator`, `agent` or `nucleus`.
     pub author: String,
@@ -993,11 +1041,13 @@ pub struct PlanVersion {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
 #[ts(export, rename = "WorkTransition")]
-pub struct ItemTransition {
+pub struct RunTransition {
     #[ts(type = "number")]
     pub id: i64,
+    // Wire name kept until the dashboard's types are renamed (ADR-049 P12).
+    #[serde(rename = "item_id")]
     #[ts(type = "number")]
-    pub item_id: i64,
+    pub run_id: i64,
     pub at: String,
     pub from_stage: Option<String>,
     pub to_stage: String,
@@ -1007,15 +1057,17 @@ pub struct ItemTransition {
 /// A task of an item (every stage task, oldest first).
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
 #[ts(export, rename = "WorkItemTask")]
-pub struct ItemTask {
+pub struct RunTask {
+    // Wire name kept until the dashboard's types are renamed (ADR-049 P12).
+    #[serde(rename = "item_id")]
     #[ts(type = "number")]
-    pub item_id: i64,
+    pub run_id: i64,
     pub task_id: String,
     pub stage: String,
     pub created_at: String,
 }
 
-const ITEM_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, error, classification, eval_json, \
+const RUN_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, error, classification, eval_json, \
     plan_draft, plan_version, approved_plan, approved_version, approved_at, approved_via, branch, worktree, \
     base_ref, impl_summary, head_sha, tests_status, tests_output, pr_url, comment_state, comment_url, comment_op, \
     surface, current_task_id, last_task_id, step_errors, \
@@ -1023,9 +1075,9 @@ const ITEM_COLUMNS: &str = "id, event_id, repo, title, stage, failed_stage, erro
     gate_actor, gate_at, stale_reason, base_sha, pushed_sha, hold_stage, hold_json, hold_hash, held_at, \
     released_hash, released_at, released_via, plan_refused_chars, plan_refusals";
 
-/// What a new item is bound to: the event's revision and the gate event.
+/// What a new run is bound to: the event's revision and the gate event.
 #[derive(Debug, Clone)]
-pub struct NewItem<'a> {
+pub struct NewRun<'a> {
     pub event: &'a Event,
     pub repo: &'a str,
     pub rev_title: &'a str,
@@ -1036,15 +1088,15 @@ pub struct NewItem<'a> {
     pub gate_at: &'a str,
 }
 
-/// Create an item for an accepted event, in the `queued` stage, bound to
+/// Create a run for an accepted event, in the `queued` stage, bound to
 /// the given revision and gate event. Returns `None` when the event
-/// already has an open item or an item for this gate event.
-pub async fn create_item(pool: &SqlitePool, n: &NewItem<'_>) -> Result<Option<Item>> {
+/// already has an open run or a run for this gate event.
+pub async fn create_run(pool: &SqlitePool, n: &NewRun<'_>) -> Result<Option<Run>> {
     let now = crate::timestamp::now();
     let hash = super::event::revision_hash(n.rev_title, n.rev_body);
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO items (event_id, repo, title, stage, created_at, updated_at, rev_title, rev_body,
+        "INSERT OR IGNORE INTO runs (event_id, repo, title, stage, created_at, updated_at, rev_title, rev_body,
                                       revision_hash, gate_event_id, label_event_id, gate_actor, gate_at)
          VALUES (?1, ?2, ?3, 'queued', ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )
@@ -1066,7 +1118,7 @@ pub async fn create_item(pool: &SqlitePool, n: &NewItem<'_>) -> Result<Option<It
     }
     let id = res.last_insert_rowid();
     sqlx::query(
-        "INSERT INTO item_transitions (item_id, at, from_stage, to_stage, reason) VALUES (?1, ?2, NULL, 'queued', ?3)",
+        "INSERT INTO run_transitions (run_id, at, from_stage, to_stage, reason) VALUES (?1, ?2, NULL, 'queued', ?3)",
     )
     .bind(id)
     .bind(&now)
@@ -1082,74 +1134,74 @@ pub async fn create_item(pool: &SqlitePool, n: &NewItem<'_>) -> Result<Option<It
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Some(item(pool, id).await?))
+    Ok(Some(run(pool, id).await?))
 }
 
-pub async fn item(pool: &SqlitePool, id: i64) -> Result<Item> {
-    sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"))
+pub async fn run(pool: &SqlitePool, id: i64) -> Result<Run> {
+    sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"))
         .bind(id)
         .fetch_optional(pool)
         .await?
         .with_context(|| format!("no item #{id}"))
 }
 
-/// The event's open item (not closed, cancelled or stale), if any.
-pub async fn open_item_for_event(pool: &SqlitePool, event_id: i64) -> Result<Option<Item>> {
+/// The event's open run (not closed, cancelled or stale), if any.
+pub async fn open_run_for_event(pool: &SqlitePool, event_id: i64) -> Result<Option<Run>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT {ITEM_COLUMNS} FROM items WHERE event_id = ?1 AND stage NOT IN {terminal}", terminal = Stage::terminal_sql()
+        "SELECT {RUN_COLUMNS} FROM runs WHERE event_id = ?1 AND stage NOT IN {terminal}", terminal = RunState::terminal_sql()
     ))
     .bind(event_id)
     .fetch_optional(pool)
     .await?)
 }
 
-/// Every item of an event, oldest first.
-pub async fn items_for_event(pool: &SqlitePool, event_id: i64) -> Result<Vec<Item>> {
-    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE event_id = ?1 ORDER BY id"))
+/// Every run of an event, oldest first.
+pub async fn runs_for_event(pool: &SqlitePool, event_id: i64) -> Result<Vec<Run>> {
+    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE event_id = ?1 ORDER BY id"))
         .bind(event_id)
         .fetch_all(pool)
         .await?)
 }
 
-/// Ids of the items a tick advances (not in a terminal stage).
-pub async fn active_item_ids(pool: &SqlitePool) -> Result<Vec<i64>> {
-    Ok(sqlx::query_scalar(&format!("SELECT id FROM items WHERE stage NOT IN {} ORDER BY id", Stage::terminal_sql()))
+/// Ids of the runs a tick advances (not in a terminal stage).
+pub async fn active_run_ids(pool: &SqlitePool) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(&format!("SELECT id FROM runs WHERE stage NOT IN {} ORDER BY id", RunState::terminal_sql()))
         .fetch_all(pool)
         .await?)
 }
 
-/// Newest first. `open_only` leaves out closed and cancelled items, and
-/// stale items that a newer item of the same event replaced (a stale item
+/// Newest first. `open_only` leaves out closed and cancelled runs, and
+/// stale runs that a newer run of the same event replaced (a stale run
 /// waits for the operator until then).
-pub async fn list_items(pool: &SqlitePool, open_only: bool, limit: i64) -> Result<Vec<Item>> {
+pub async fn list_runs(pool: &SqlitePool, open_only: bool, limit: i64) -> Result<Vec<Run>> {
     let filter = if open_only {
         "WHERE stage NOT IN ('closed','cancelled','merged','not_merged') AND NOT (stage = 'stale' AND EXISTS \
-         (SELECT 1 FROM items b WHERE b.event_id = items.event_id AND b.id > items.id))"
+         (SELECT 1 FROM runs b WHERE b.event_id = runs.event_id AND b.id > runs.id))"
     } else {
         ""
     };
-    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items {filter} ORDER BY id DESC LIMIT ?1"))
+    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs {filter} ORDER BY id DESC LIMIT ?1"))
         .bind(limit)
         .fetch_all(pool)
         .await?)
 }
 
-/// Items whose pull request was closed without a merge less than `days`
+/// Runs whose pull request was closed without a merge less than `days`
 /// days ago: the review poll still reads them.
 pub async fn not_merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
     let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    Ok(sqlx::query_scalar("SELECT id FROM items WHERE stage = 'not_merged' AND closed_at > ?1 ORDER BY id")
+    Ok(sqlx::query_scalar("SELECT id FROM runs WHERE stage = 'not_merged' AND closed_at > ?1 ORDER BY id")
         .bind(since)
         .fetch_all(pool)
         .await?)
 }
 
-/// Items merged in the last `days` days that have no recorded revert yet
+/// Runs merged in the last `days` days that have no recorded revert yet
 /// (the review poll looks for a merged pull request that reverts them).
 pub async fn merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
     let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     Ok(sqlx::query_scalar(
-        "SELECT i.id FROM items i
+        "SELECT i.id FROM runs i
           WHERE i.stage = 'merged' AND i.closed_at > ?1 AND i.pr_url IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'revert:' || i.id)
           ORDER BY i.id",
@@ -1159,12 +1211,12 @@ pub async fn merged_watch_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> 
     .await?)
 }
 
-/// Items that reached `merged` or `not_merged` in the last `days` days and
+/// Runs that reached `merged` or `not_merged` in the last `days` days and
 /// have no ADR-042 work-log entry for that result yet.
 pub async fn work_log_pending_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i64>> {
     let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     Ok(sqlx::query_scalar(
-        "SELECT i.id FROM items i
+        "SELECT i.id FROM runs i
           WHERE i.stage IN ('merged', 'not_merged') AND i.closed_at > ?1
             AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'worklog:' || i.id || ':' || i.stage)
           ORDER BY i.id",
@@ -1177,7 +1229,7 @@ pub async fn work_log_pending_ids(pool: &SqlitePool, days: i64) -> Result<Vec<i6
 /// Record that notice `message_id` waits: `hold` names why and what it was
 /// about (`viewed:<stage>:<plan version>`).
 pub async fn set_wa_hold(pool: &SqlitePool, message_id: i64, hold: &str) -> Result<()> {
-    sqlx::query("UPDATE item_messages SET wa_hold = ?2 WHERE id = ?1 AND wa_state IS NULL")
+    sqlx::query("UPDATE run_messages SET wa_hold = ?2 WHERE id = ?1 AND wa_state IS NULL")
         .bind(message_id)
         .bind(hold)
         .execute(pool)
@@ -1188,17 +1240,17 @@ pub async fn set_wa_hold(pool: &SqlitePool, message_id: i64, hold: &str) -> Resu
 /// A waiting notice no longer applies (the operator acted on its event):
 /// it is not sent.
 pub async fn drop_wa_notice(pool: &SqlitePool, message_id: i64) -> Result<()> {
-    sqlx::query("UPDATE item_messages SET wa_state = 'none', wa_hold = 'obsolete' WHERE id = ?1 AND wa_state IS NULL")
+    sqlx::query("UPDATE run_messages SET wa_state = 'none', wa_hold = 'obsolete' WHERE id = ?1 AND wa_state IS NULL")
         .bind(message_id)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-/// True when the operator wrote in item `id`'s thread after message
+/// True when the operator wrote in run `id`'s thread after message
 /// `after`.
 pub async fn operator_wrote_after(pool: &SqlitePool, id: i64, after: i64) -> Result<bool> {
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_messages WHERE item_id = ?1 AND author = 'operator' AND id > ?2")
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_messages WHERE run_id = ?1 AND author = 'operator' AND id > ?2")
         .bind(id)
         .bind(after)
         .fetch_one(pool)
@@ -1206,10 +1258,10 @@ pub async fn operator_wrote_after(pool: &SqlitePool, id: i64, after: i64) -> Res
     Ok(n > 0)
 }
 
-/// Record that the operator has item `id`'s dashboard page open now.
-/// Returns false for an unknown item.
+/// Record that the operator has run `id`'s dashboard page open now.
+/// Returns false for an unknown run.
 pub async fn mark_viewed(pool: &SqlitePool, id: i64) -> Result<bool> {
-    let res = sqlx::query("UPDATE items SET last_viewed_at = ?2 WHERE id = ?1")
+    let res = sqlx::query("UPDATE runs SET last_viewed_at = ?2 WHERE id = ?1")
         .bind(id)
         .bind(crate::timestamp::now())
         .execute(pool)
@@ -1217,11 +1269,11 @@ pub async fn mark_viewed(pool: &SqlitePool, id: i64) -> Result<bool> {
     Ok(res.rows_affected() == 1)
 }
 
-/// True when item `id`'s dashboard page was open within the last `secs`
+/// True when run `id`'s dashboard page was open within the last `secs`
 /// seconds.
 pub async fn viewed_within(pool: &SqlitePool, id: i64, secs: i64) -> Result<bool> {
     let at: Option<String> =
-        sqlx::query_scalar("SELECT last_viewed_at FROM items WHERE id = ?1").bind(id).fetch_optional(pool).await?.flatten();
+        sqlx::query_scalar("SELECT last_viewed_at FROM runs WHERE id = ?1").bind(id).fetch_optional(pool).await?.flatten();
     Ok(at
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < secs))
@@ -1229,13 +1281,13 @@ pub async fn viewed_within(pool: &SqlitePool, id: i64, secs: i64) -> Result<bool
 
 /// True when a question notice (an agent reply without a plan that sent,
 /// or would have sent, a WhatsApp notice) came after the operator's last
-/// message in item `id`'s thread: the operator was told once and has not
+/// message in run `id`'s thread: the operator was told once and has not
 /// answered yet.
 pub async fn question_notified(pool: &SqlitePool, id: i64) -> Result<bool> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM item_messages
-          WHERE item_id = ?1 AND author = 'agent' AND plan_version IS NULL AND notice IS NOT NULL
-            AND id > COALESCE((SELECT MAX(id) FROM item_messages WHERE item_id = ?1 AND author = 'operator'), 0)",
+        "SELECT COUNT(*) FROM run_messages
+          WHERE run_id = ?1 AND author = 'agent' AND plan_version IS NULL AND notice IS NOT NULL
+            AND id > COALESCE((SELECT MAX(id) FROM run_messages WHERE run_id = ?1 AND author = 'operator'), 0)",
     )
     .bind(id)
     .fetch_one(pool)
@@ -1243,7 +1295,7 @@ pub async fn question_notified(pool: &SqlitePool, id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// The source of every event (`github`, `cli`, …), by event id: the item
+/// The source of every event (`github`, `cli`, …), by event id: the run
 /// list's source filter.
 pub async fn event_sources(pool: &SqlitePool) -> Result<std::collections::HashMap<i64, String>> {
     let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, source FROM events").fetch_all(pool).await?;
@@ -1349,14 +1401,14 @@ fn bind_vals<'q>(
     q
 }
 
-/// Move item `id` from stage `from` by `ev` (see [`transition`]), setting
+/// Move run `id` from stage `from` by `ev` (see [`transition`]), setting
 /// `set` in the same statement and logging the transition, in one
-/// `BEGIN IMMEDIATE` transaction. Returns `false` when the item is no
+/// `BEGIN IMMEDIATE` transaction. Returns `false` when the run is no
 /// longer in `from` (another process moved it first).
 ///
 /// Moving to `failed` or `blocked` records `from` as the failed stage; a retry clears
 /// the failure; a terminal stage records `closed_at`.
-pub async fn advance(pool: &SqlitePool, id: i64, from: Stage, ev: StageEvent, reason: &str, set: Vec<(&str, Val)>) -> Result<bool> {
+pub async fn advance(pool: &SqlitePool, id: i64, from: RunState, ev: RunEvent, reason: &str, set: Vec<(&str, Val)>) -> Result<bool> {
     advance_caused(pool, id, from, ev, reason, set, None).await
 }
 
@@ -1366,8 +1418,8 @@ pub async fn advance(pool: &SqlitePool, id: i64, from: Stage, ev: StageEvent, re
 pub async fn advance_caused(
     pool: &SqlitePool,
     id: i64,
-    from: Stage,
-    ev: StageEvent,
+    from: RunState,
+    ev: RunEvent,
     reason: &str,
     set: Vec<(&str, Val)>,
     cause: Option<&str>,
@@ -1377,7 +1429,7 @@ pub async fn advance_caused(
 
 /// An extra condition a stage change checks in its own `UPDATE`.
 enum Guard<'a> {
-    /// The item's `hold_hash` is still this one.
+    /// The run's `hold_hash` is still this one.
     Hold(&'a str),
     /// The latest plan is still this version and no refinement turn runs.
     Plan(i64),
@@ -1387,8 +1439,8 @@ enum Guard<'a> {
 async fn advance_where(
     pool: &SqlitePool,
     id: i64,
-    from: Stage,
-    ev: StageEvent,
+    from: RunState,
+    ev: RunEvent,
     reason: &str,
     mut set: Vec<(&str, Val)>,
     cause: Option<&str>,
@@ -1396,13 +1448,13 @@ async fn advance_where(
 ) -> Result<bool> {
     let to = transition(from, &ev)?;
     let now = crate::timestamp::now();
-    if to == Stage::Failed || to == Stage::Blocked {
+    if to == RunState::Failed || to == RunState::Blocked {
         set.push(("failed_stage", from.as_str().into()));
         if !set.iter().any(|(c, _)| *c == "error") {
             set.push(("error", reason.into()));
         }
     }
-    if matches!(ev, StageEvent::Retry { .. }) {
+    if matches!(ev, RunEvent::Retry { .. }) {
         set.push(("failed_stage", Val::Text(None)));
         set.push(("error", Val::Text(None)));
     }
@@ -1412,7 +1464,7 @@ async fn advance_where(
     let extra = set_clause(&set, 5)?;
     let guard_param = 5 + set.len();
     let sql = format!(
-        "UPDATE items SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4{}",
+        "UPDATE runs SET stage = ?2, updated_at = ?3{}{extra} WHERE id = ?1 AND stage = ?4{}",
         if extra.is_empty() { "" } else { ", " },
         match guard {
             Some(Guard::Hold(_)) => format!(" AND hold_hash = ?{guard_param}"),
@@ -1431,7 +1483,7 @@ async fn advance_where(
     let moved = q.execute(&mut *tx).await?.rows_affected() == 1;
     if moved {
         sqlx::query(
-            "INSERT INTO item_transitions (item_id, at, from_stage, to_stage, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO run_transitions (run_id, at, from_stage, to_stage, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(id)
         .bind(&now)
@@ -1446,7 +1498,7 @@ async fn advance_where(
     Ok(moved)
 }
 
-/// Release a held item (`ev` is a [`StageEvent::Release`]) only while its
+/// Release a held run (`ev` is a [`RunEvent::Release`]) only while its
 /// `hold_hash` is still `hold`: the hold the operator reviewed. The check and
 /// the stage change are one statement in one transaction, so a release
 /// that races a new hold changes nothing and returns `false`.
@@ -1454,16 +1506,16 @@ async fn advance_where(
 pub async fn advance_if_hold(
     pool: &SqlitePool,
     id: i64,
-    ev: StageEvent,
+    ev: RunEvent,
     reason: &str,
     set: Vec<(&str, Val)>,
     cause: Option<&str>,
     hold: &str,
 ) -> Result<bool> {
-    advance_where(pool, id, Stage::Held, ev, reason, set, cause, Some(Guard::Hold(hold))).await
+    advance_where(pool, id, RunState::Held, ev, reason, set, cause, Some(Guard::Hold(hold))).await
 }
 
-/// Approve plan `version` of an item in refinement only while it is still
+/// Approve plan `version` of a run in refinement only while it is still
 /// the latest plan and no refinement turn runs: the check and the stage
 /// change are one statement, so a plan that arrives after the operator's
 /// approval was read is never the one approved.
@@ -1475,7 +1527,7 @@ pub async fn advance_if_plan(
     cause: Option<&str>,
     version: i64,
 ) -> Result<bool> {
-    advance_where(pool, id, Stage::Refinement, StageEvent::PlanApproved, reason, set, cause, Some(Guard::Plan(version))).await
+    advance_where(pool, id, RunState::Refinement, RunEvent::PlanApproved, reason, set, cause, Some(Guard::Plan(version))).await
 }
 
 async fn mark_applied(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cause: Option<&str>) -> Result<()> {
@@ -1497,20 +1549,20 @@ async fn mark_applied(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cause: Optio
     Ok(())
 }
 
-/// Set columns of item `id` while it is in stage `stage`, without a stage
-/// change. Returns `false` when the item left that stage.
-pub async fn update(pool: &SqlitePool, id: i64, stage: Stage, set: Vec<(&str, Val)>) -> Result<bool> {
+/// Set columns of run `id` while it is in stage `stage`, without a stage
+/// change. Returns `false` when the run left that stage.
+pub async fn update(pool: &SqlitePool, id: i64, stage: RunState, set: Vec<(&str, Val)>) -> Result<bool> {
     update_caused(pool, id, stage, set, None).await
 }
 
 /// [`update`] caused by operator message `cause`, marked `applied` in the
 /// same transaction when the update happens.
-pub async fn update_caused(pool: &SqlitePool, id: i64, stage: Stage, set: Vec<(&str, Val)>, cause: Option<&str>) -> Result<bool> {
+pub async fn update_caused(pool: &SqlitePool, id: i64, stage: RunState, set: Vec<(&str, Val)>, cause: Option<&str>) -> Result<bool> {
     let extra = set_clause(&set, 4)?;
     if extra.is_empty() {
         return Ok(true);
     }
-    let sql = format!("UPDATE items SET updated_at = ?2, {extra} WHERE id = ?1 AND stage = ?3");
+    let sql = format!("UPDATE runs SET updated_at = ?2, {extra} WHERE id = ?1 AND stage = ?3");
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let q = sqlx::query(&sql).bind(id).bind(crate::timestamp::now()).bind(stage.as_str());
     let done = bind_vals(q, &set).execute(&mut *tx).await?.rows_affected() == 1;
@@ -1521,10 +1573,10 @@ pub async fn update_caused(pool: &SqlitePool, id: i64, stage: Stage, set: Vec<(&
     Ok(done)
 }
 
-/// Record that `task_id` is an item's task for `stage`.
-pub async fn add_item_task(pool: &SqlitePool, item_id: i64, task_id: &str, stage: Stage) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO item_tasks (item_id, task_id, stage, created_at) VALUES (?1, ?2, ?3, ?4)")
-        .bind(item_id)
+/// Record that `task_id` is a run's task for `stage`.
+pub async fn add_run_task(pool: &SqlitePool, run_id: i64, task_id: &str, stage: RunState) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO run_tasks (run_id, task_id, stage, created_at) VALUES (?1, ?2, ?3, ?4)")
+        .bind(run_id)
         .bind(task_id)
         .bind(stage.as_str())
         .bind(crate::timestamp::now())
@@ -1533,16 +1585,16 @@ pub async fn add_item_task(pool: &SqlitePool, item_id: i64, task_id: &str, stage
     Ok(())
 }
 
-pub async fn item_tasks(pool: &SqlitePool, item_id: i64) -> Result<Vec<ItemTask>> {
-    Ok(sqlx::query_as("SELECT * FROM item_tasks WHERE item_id = ?1 ORDER BY created_at, task_id")
-        .bind(item_id)
+pub async fn run_tasks(pool: &SqlitePool, run_id: i64) -> Result<Vec<RunTask>> {
+    Ok(sqlx::query_as("SELECT * FROM run_tasks WHERE run_id = ?1 ORDER BY created_at, task_id")
+        .bind(run_id)
         .fetch_all(pool)
         .await?)
 }
 
-pub async fn transitions(pool: &SqlitePool, item_id: i64) -> Result<Vec<ItemTransition>> {
-    Ok(sqlx::query_as("SELECT * FROM item_transitions WHERE item_id = ?1 ORDER BY id")
-        .bind(item_id)
+pub async fn transitions(pool: &SqlitePool, run_id: i64) -> Result<Vec<RunTransition>> {
+    Ok(sqlx::query_as("SELECT * FROM run_transitions WHERE run_id = ?1 ORDER BY id")
+        .bind(run_id)
         .fetch_all(pool)
         .await?)
 }
@@ -1564,7 +1616,7 @@ pub struct NewMessage<'a> {
     pub notice: Option<String>,
 }
 
-/// Append a message to item `id`'s thread. Returns its id, or `None` when
+/// Append a message to run `id`'s thread. Returns its id, or `None` when
 /// `external_ref` was seen before.
 pub async fn add_message(pool: &SqlitePool, id: i64, m: NewMessage<'_>) -> Result<Option<i64>> {
     add_message_caused(pool, id, m, None).await
@@ -1589,7 +1641,7 @@ async fn insert_message(
     // A Nucleus note is stored as one short line and its details.
     let (body, details) = if m.author == "nucleus" { split_note(m.body) } else { (m.body.to_string(), None) };
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO item_messages (item_id, at, author, via, body, external_ref, pending_agent, wa_state, notice, plan_version, details)
+        "INSERT OR IGNORE INTO run_messages (run_id, at, author, via, body, external_ref, pending_agent, wa_state, notice, plan_version, details)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )
     .bind(id)
@@ -1614,18 +1666,18 @@ pub struct TurnRecord<'a> {
     pub messages: Vec<(NewMessage<'a>, Option<i64>)>,
     /// A plan accepted as a new version: `(version, text)`.
     pub plan: Option<(i64, &'a str)>,
-    /// Item columns to set.
+    /// Run columns to set.
     pub set: Vec<(&'a str, Val)>,
 }
 
-/// Record finished refinement turn `task_id` of item `id` in one
-/// transaction: the item's columns, its thread messages and an accepted
-/// plan version, only while the item is in refinement with that turn as its
+/// Record finished refinement turn `task_id` of run `id` in one
+/// transaction: the run's columns, its thread messages and an accepted
+/// plan version, only while the run is in refinement with that turn as its
 /// current task. Returns `false` (and records nothing) when it is not.
 pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRecord<'_>) -> Result<bool> {
     let extra = set_clause(&turn.set, 4)?;
     let sql = format!(
-        "UPDATE items SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = 'refinement' AND current_task_id = ?3",
+        "UPDATE runs SET updated_at = ?2{}{extra} WHERE id = ?1 AND stage = 'refinement' AND current_task_id = ?3",
         if extra.is_empty() { "" } else { ", " }
     );
     let now = crate::timestamp::now();
@@ -1639,7 +1691,7 @@ pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRe
         insert_message(&mut tx, id, m, *v).await?;
     }
     if let Some((version, text)) = turn.plan {
-        sqlx::query("INSERT OR IGNORE INTO plan_versions (item_id, version, text, proposed_at) VALUES (?1, ?2, ?3, ?4)")
+        sqlx::query("INSERT OR IGNORE INTO plan_versions (run_id, version, text, proposed_at) VALUES (?1, ?2, ?3, ?4)")
             .bind(id)
             .bind(version)
             .bind(text)
@@ -1651,9 +1703,9 @@ pub async fn record_turn(pool: &SqlitePool, id: i64, task_id: &str, turn: TurnRe
     Ok(true)
 }
 
-/// Every accepted plan version of item `id`, oldest first.
+/// Every accepted plan version of run `id`, oldest first.
 pub async fn plan_versions(pool: &SqlitePool, id: i64) -> Result<Vec<PlanVersion>> {
-    Ok(sqlx::query_as("SELECT version, text, proposed_at AS at FROM plan_versions WHERE item_id = ?1 ORDER BY version")
+    Ok(sqlx::query_as("SELECT version, text, proposed_at AS at FROM plan_versions WHERE run_id = ?1 ORDER BY version")
         .bind(id)
         .fetch_all(pool)
         .await?)
@@ -1662,7 +1714,7 @@ pub async fn plan_versions(pool: &SqlitePool, id: i64) -> Result<Vec<PlanVersion
 /// The newest message of `thread` that a refinement turn has still to read:
 /// an operator message, or a Nucleus note that asks the agent to shorten a
 /// refused plan.
-pub fn pending_agent_message(thread: &[ItemMessage]) -> Option<i64> {
+pub fn pending_agent_message(thread: &[RunMessage]) -> Option<i64> {
     thread
         .iter()
         .filter(|m| m.pending_agent == 1 && matches!(m.author.as_str(), "operator" | "nucleus"))
@@ -1670,22 +1722,22 @@ pub fn pending_agent_message(thread: &[ItemMessage]) -> Option<i64> {
         .max()
 }
 
-/// Whether a refinement item with no turn running waits for the operator
+/// Whether a refinement run with no turn running waits for the operator
 /// (ADR-036): the agent has answered at least once and nothing waits for
 /// the agent. Otherwise the next work tick starts a refinement turn. The
 /// pipeline's refinement step and the "what needs you" view (ADR-046) both
 /// decide it here.
-pub fn refinement_waits_for_operator(thread: &[ItemMessage]) -> bool {
+pub fn refinement_waits_for_operator(thread: &[RunMessage]) -> bool {
     pending_agent_message(thread).is_none() && thread.iter().any(|m| m.author == "agent")
 }
 
-/// The stages in which an item can wait for the operator (ADR-046).
-pub const OPERATOR_STAGES: [Stage; 4] = [Stage::Refinement, Stage::Held, Stage::Failed, Stage::Blocked];
+/// The stages in which a run can wait for the operator (ADR-046).
+pub const OPERATOR_STAGES: [RunState; 4] = [RunState::Refinement, RunState::Held, RunState::Failed, RunState::Blocked];
 
-/// Every item in one of [`OPERATOR_STAGES`], oldest first, without a cap.
-pub async fn items_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Item>> {
+/// Every run in one of [`OPERATOR_STAGES`], oldest first, without a cap.
+pub async fn runs_in_operator_stages(pool: &SqlitePool) -> Result<Vec<Run>> {
     let stages = OPERATOR_STAGES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(",");
-    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE stage IN ({stages}) ORDER BY id"))
+    Ok(sqlx::query_as(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE stage IN ({stages}) ORDER BY id"))
         .fetch_all(pool)
         .await?)
 }
@@ -1703,10 +1755,10 @@ pub async fn open_existing_read_only(workspace_root: &Path) -> Result<Option<Sql
     Ok(None)
 }
 
-pub async fn messages(pool: &SqlitePool, id: i64) -> Result<Vec<ItemMessage>> {
+pub async fn messages(pool: &SqlitePool, id: i64) -> Result<Vec<RunMessage>> {
     Ok(sqlx::query_as(
-        "SELECT id, item_id, at, author, via, body, pending_agent, read_by_task, wa_state, notice, plan_version, details, wa_hold
-           FROM item_messages WHERE item_id = ?1 ORDER BY id",
+        "SELECT id, run_id, at, author, via, body, pending_agent, read_by_task, wa_state, notice, plan_version, details, wa_hold
+           FROM run_messages WHERE run_id = ?1 ORDER BY id",
     )
     .bind(id)
     .fetch_all(pool)
@@ -1716,8 +1768,8 @@ pub async fn messages(pool: &SqlitePool, id: i64) -> Result<Vec<ItemMessage>> {
 /// Mark the pending operator messages up to `up_to` as read by `task_id`.
 pub async fn mark_read(pool: &SqlitePool, id: i64, up_to: i64, task_id: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE item_messages SET pending_agent = 0, read_by_task = ?3
-          WHERE item_id = ?1 AND id <= ?2 AND pending_agent = 1",
+        "UPDATE run_messages SET pending_agent = 0, read_by_task = ?3
+          WHERE run_id = ?1 AND id <= ?2 AND pending_agent = 1",
     )
     .bind(id)
     .bind(up_to)
@@ -1729,7 +1781,7 @@ pub async fn mark_read(pool: &SqlitePool, id: i64, up_to: i64, task_id: &str) ->
 
 /// Messages a failed refinement turn had read become pending again.
 pub async fn unread(pool: &SqlitePool, id: i64, task_id: &str) -> Result<()> {
-    sqlx::query("UPDATE item_messages SET pending_agent = 1, read_by_task = NULL WHERE item_id = ?1 AND read_by_task = ?2")
+    sqlx::query("UPDATE run_messages SET pending_agent = 1, read_by_task = NULL WHERE run_id = ?1 AND read_by_task = ?2")
         .bind(id)
         .bind(task_id)
         .execute(pool)
@@ -1739,7 +1791,7 @@ pub async fn unread(pool: &SqlitePool, id: i64, task_id: &str) -> Result<()> {
 
 /// Record that nothing is sent for thread message `message_id`.
 pub async fn set_wa_none(pool: &SqlitePool, message_id: i64) -> Result<()> {
-    sqlx::query("UPDATE item_messages SET wa_state = 'none' WHERE id = ?1 AND wa_state IS NULL")
+    sqlx::query("UPDATE run_messages SET wa_state = 'none' WHERE id = ?1 AND wa_state IS NULL")
         .bind(message_id)
         .execute(pool)
         .await?;
@@ -1747,7 +1799,7 @@ pub async fn set_wa_none(pool: &SqlitePool, message_id: i64) -> Result<()> {
 }
 
 pub async fn set_wa_queued(pool: &SqlitePool, message_id: i64, outbound: i64) -> Result<()> {
-    sqlx::query("UPDATE item_messages SET wa_state = 'queued', wa_outbound = ?2 WHERE id = ?1")
+    sqlx::query("UPDATE run_messages SET wa_state = 'queued', wa_outbound = ?2 WHERE id = ?1")
         .bind(message_id)
         .bind(outbound)
         .execute(pool)
@@ -1830,8 +1882,8 @@ pub async fn inbound_finish(pool: &SqlitePool, msg_ref: &str, state: &str, error
 pub struct Confirmation {
     pub id: i64,
     pub scope: String,
-    /// The item; 0 for a question about an approval request.
-    pub item_id: i64,
+    /// The run; 0 for a question about an approval request.
+    pub run_id: i64,
     pub decision: String,
     pub plan_version: Option<i64>,
     pub hold_hash: Option<String>,
@@ -1849,14 +1901,14 @@ pub struct Confirmation {
     pub epoch: i64,
 }
 
-const CONFIRMATION_COLUMNS: &str = "id, scope, COALESCE(item_id, 0) AS item_id, decision, plan_version, hold_hash, question, \
+const CONFIRMATION_COLUMNS: &str = "id, scope, COALESCE(run_id, 0) AS run_id, decision, plan_version, hold_hash, question, \
      asked_by, answer_ref, state, created_at, expires_at, approval_id, action_hash, epoch";
 
 /// What a new confirmation binds to.
 pub struct NewConfirmation<'a> {
     pub scope: &'a str,
-    /// The item; `None` for a question about an approval request.
-    pub item_id: Option<i64>,
+    /// The run; `None` for a question about an approval request.
+    pub run_id: Option<i64>,
     pub approval_id: Option<i64>,
     pub action_hash: Option<&'a str>,
     pub decision: &'a str,
@@ -1882,12 +1934,12 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
         .execute(&mut *tx)
         .await?;
     let id = sqlx::query(
-        "INSERT INTO confirmations (scope, item_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at,
+        "INSERT INTO confirmations (scope, run_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at,
                                     approval_id, action_hash, epoch)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(c.scope)
-    .bind(c.item_id)
+    .bind(c.run_id)
     .bind(c.decision)
     .bind(c.plan_version)
     .bind(c.hold_hash)
@@ -2061,15 +2113,15 @@ pub enum CommentBinding {
     New,
     /// Used before with the same content.
     Same,
-    /// Used before with different content: the item must not continue.
+    /// Used before with different content: the run must not continue.
     Changed,
 }
 
-/// Bind item `id` to a trusted comment's content (by comment id). The
+/// Bind run `id` to a trusted comment's content (by comment id). The
 /// first use records its hash; a later use compares.
 pub async fn bind_comment(pool: &SqlitePool, id: i64, comment_id: &str, author: &str, body_hash: &str) -> Result<CommentBinding> {
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO item_comments (item_id, comment_id, author, body_hash, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR IGNORE INTO run_comments (run_id, comment_id, author, body_hash, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
     )
     .bind(id)
     .bind(comment_id)
@@ -2081,7 +2133,7 @@ pub async fn bind_comment(pool: &SqlitePool, id: i64, comment_id: &str, author: 
     if res.rows_affected() == 1 {
         return Ok(CommentBinding::New);
     }
-    let stored: String = sqlx::query_scalar("SELECT body_hash FROM item_comments WHERE item_id = ?1 AND comment_id = ?2")
+    let stored: String = sqlx::query_scalar("SELECT body_hash FROM run_comments WHERE run_id = ?1 AND comment_id = ?2")
         .bind(id)
         .bind(comment_id)
         .fetch_one(pool)
@@ -2089,9 +2141,9 @@ pub async fn bind_comment(pool: &SqlitePool, id: i64, comment_id: &str, author: 
     Ok(if stored == body_hash { CommentBinding::Same } else { CommentBinding::Changed })
 }
 
-/// The ids of every comment item `id` used.
+/// The ids of every comment run `id` used.
 pub async fn bound_comments(pool: &SqlitePool, id: i64) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar("SELECT comment_id FROM item_comments WHERE item_id = ?1 ORDER BY comment_id")
+    Ok(sqlx::query_scalar("SELECT comment_id FROM run_comments WHERE run_id = ?1 ORDER BY comment_id")
         .bind(id)
         .fetch_all(pool)
         .await?)
@@ -2132,7 +2184,7 @@ pub async fn meta(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT value FROM meta WHERE key = ?1").bind(key).fetch_optional(pool).await?)
 }
 
-/// Remove every `revertpoll:<id>` row of an item the revert poll no longer
+/// Remove every `revertpoll:<id>` row of a run the revert poll no longer
 /// watches (`watched`): its poll time is not needed again (review L8).
 pub async fn prune_revert_polls(pool: &SqlitePool, watched: &[i64]) -> Result<u64> {
     let keep: Vec<String> = watched.iter().map(|i| format!("'revertpoll:{i}'")).collect();
@@ -2176,11 +2228,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// An item for `ev` bound to its current text, as the gate would.
-    pub(crate) async fn new_item(pool: &SqlitePool, ev: &Event, gate: &str) -> Option<Item> {
-        create_item(
+    /// A run for `ev` bound to its current text, as the gate would.
+    pub(crate) async fn new_run(pool: &SqlitePool, ev: &Event, gate: &str) -> Option<Run> {
+        create_run(
             pool,
-            &NewItem {
+            &NewRun {
                 event: ev,
                 repo: "acme/widget",
                 rev_title: &ev.title,
@@ -2238,40 +2290,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn one_item_per_event_and_guarded_stage_changes() {
+    async fn one_run_per_event_and_guarded_stage_changes() {
         let (_d, pool) = temp_db().await;
         let (ev, _, _) = upsert_event(&pool, &issue(2, &["nucleus"], "open")).await.unwrap();
-        let it = new_item(&pool, &ev, "labeled:1").await.unwrap();
-        assert_eq!((it.stage(), it.id), (Stage::Queued, 1));
+        let it = new_run(&pool, &ev, "labeled:1").await.unwrap();
+        assert_eq!((it.stage(), it.id), (RunState::Queued, 1));
         assert_eq!(it.revision_hash.as_deref(), Some(super::super::event::revision_hash("Issue 2", "body").as_str()));
-        assert!(new_item(&pool, &ev, "labeled:1").await.is_none(), "one item per gate event");
-        assert!(new_item(&pool, &ev, "labeled:2").await.is_none(), "one open item per event");
-        assert!(advance(&pool, it.id, Stage::Queued, StageEvent::EvalStarted, "eval", vec![]).await.unwrap());
+        assert!(new_run(&pool, &ev, "labeled:1").await.is_none(), "one item per gate event");
+        assert!(new_run(&pool, &ev, "labeled:2").await.is_none(), "one open item per event");
+        assert!(advance(&pool, it.id, RunState::Queued, RunEvent::EvalStarted, "eval", vec![]).await.unwrap());
         // A second process that read `queued` loses.
-        assert!(!advance(&pool, it.id, Stage::Queued, StageEvent::EvalStarted, "eval", vec![]).await.unwrap());
+        assert!(!advance(&pool, it.id, RunState::Queued, RunEvent::EvalStarted, "eval", vec![]).await.unwrap());
         // Failing records the stage and the error; retry clears them.
-        assert!(advance(&pool, it.id, Stage::Eval, StageEvent::Failed, "boom", vec![]).await.unwrap());
-        let it = item(&pool, it.id).await.unwrap();
-        assert_eq!((it.stage(), it.failed_stage.as_deref(), it.error.as_deref()), (Stage::Failed, Some("eval"), Some("boom")));
-        assert!(advance(&pool, it.id, Stage::Failed, StageEvent::Retry { failed_in: Stage::Eval }, "retry", vec![])
+        assert!(advance(&pool, it.id, RunState::Eval, RunEvent::Failed, "boom", vec![]).await.unwrap());
+        let it = run(&pool, it.id).await.unwrap();
+        assert_eq!((it.stage(), it.failed_stage.as_deref(), it.error.as_deref()), (RunState::Failed, Some("eval"), Some("boom")));
+        assert!(advance(&pool, it.id, RunState::Failed, RunEvent::Retry { failed_in: RunState::Eval }, "retry", vec![])
             .await
             .unwrap());
-        let it = item(&pool, it.id).await.unwrap();
-        assert_eq!((it.stage(), it.failed_stage, it.error), (Stage::Queued, None, None));
+        let it = run(&pool, it.id).await.unwrap();
+        assert_eq!((it.stage(), it.failed_stage, it.error), (RunState::Queued, None, None));
         // Unknown columns are refused; allowed ones set.
-        assert!(update(&pool, it.id, Stage::Queued, vec![("stage", "closed".into())]).await.is_err());
-        assert!(update(&pool, it.id, Stage::Queued, vec![("branch", "b".into())]).await.unwrap());
-        assert!(!update(&pool, it.id, Stage::Eval, vec![("branch", "c".into())]).await.unwrap());
-        assert!(advance(&pool, it.id, Stage::Queued, StageEvent::Cancel, "stop", vec![]).await.unwrap());
-        let it = item(&pool, it.id).await.unwrap();
-        assert!(it.closed_at.is_some() && it.stage() == Stage::Cancelled);
-        // A closed item lets a new gate event start a new item; the same
+        assert!(update(&pool, it.id, RunState::Queued, vec![("stage", "closed".into())]).await.is_err());
+        assert!(update(&pool, it.id, RunState::Queued, vec![("branch", "b".into())]).await.unwrap());
+        assert!(!update(&pool, it.id, RunState::Eval, vec![("branch", "c".into())]).await.unwrap());
+        assert!(advance(&pool, it.id, RunState::Queued, RunEvent::Cancel, "stop", vec![]).await.unwrap());
+        let it = run(&pool, it.id).await.unwrap();
+        assert!(it.closed_at.is_some() && it.stage() == RunState::Cancelled);
+        // A closed run lets a new gate event start a new run; the same
         // gate event never does.
-        assert!(new_item(&pool, &ev, "labeled:1").await.is_none());
-        let second = new_item(&pool, &ev, "reopened:9").await.unwrap();
+        assert!(new_run(&pool, &ev, "labeled:1").await.is_none());
+        let second = new_run(&pool, &ev, "reopened:9").await.unwrap();
         assert_eq!(second.id, 2);
-        assert_eq!(open_item_for_event(&pool, ev.id).await.unwrap().unwrap().id, 2);
-        assert_eq!(items_for_event(&pool, ev.id).await.unwrap().len(), 2);
+        assert_eq!(open_run_for_event(&pool, ev.id).await.unwrap().unwrap().id, 2);
+        assert_eq!(runs_for_event(&pool, ev.id).await.unwrap().len(), 2);
         let log = transitions(&pool, it.id).await.unwrap();
         let path: Vec<&str> = log.iter().map(|t| t.to_stage.as_str()).collect();
         assert_eq!(path, ["queued", "eval", "failed", "queued", "cancelled"]);
@@ -2281,7 +2333,7 @@ pub(crate) mod tests {
     async fn thread_messages_dedup_and_read_marks() {
         let (_d, pool) = temp_db().await;
         let (ev, _, _) = upsert_event(&pool, &issue(3, &["nucleus"], "open")).await.unwrap();
-        let it = new_item(&pool, &ev, "labeled:1").await.unwrap();
+        let it = new_run(&pool, &ev, "labeled:1").await.unwrap();
         let m = |r: Option<&'static str>| NewMessage {
             author: "operator",
             via: "whatsapp",
@@ -2307,7 +2359,7 @@ pub(crate) mod tests {
     async fn comments_are_bound_by_content() {
         let (_d, pool) = temp_db().await;
         let (ev, _, _) = upsert_event(&pool, &issue(4, &["nucleus"], "open")).await.unwrap();
-        let it = new_item(&pool, &ev, "labeled:1").await.unwrap();
+        let it = new_run(&pool, &ev, "labeled:1").await.unwrap();
         assert_eq!(bind_comment(&pool, it.id, "55", "dev", "h1").await.unwrap(), CommentBinding::New);
         assert_eq!(bind_comment(&pool, it.id, "55", "dev", "h1").await.unwrap(), CommentBinding::Same);
         assert_eq!(bind_comment(&pool, it.id, "55", "dev", "h2").await.unwrap(), CommentBinding::Changed);
@@ -2340,7 +2392,7 @@ pub(crate) mod tests {
             ("closed", "posted", None, None),
         ];
         for (n, (stage, cs, failed, op)) in rows.into_iter().enumerate() {
-            // One event per item: an event has at most one open item.
+            // One event per run: an event has at most one open run.
             let ev = sqlx::query(
                 "INSERT INTO events (source, external_id, kind, title, body, labels_json, state, raw_json, accepted, first_seen_at, last_seen_at)
                  VALUES ('github', ?1, 'issue', 't', 'b', '[]', 'open', '{}', 1, 't', 't')",
@@ -2368,7 +2420,7 @@ pub(crate) mod tests {
         assert!(schema_ready(&pool).await);
         type Row = (String, String, Option<String>, Option<String>, Option<String>);
         let got: Vec<Row> =
-            sqlx::query_as("SELECT stage, comment_state, failed_stage, comment_op, closed_at FROM items ORDER BY id")
+            sqlx::query_as("SELECT stage, comment_state, failed_stage, comment_op, closed_at FROM runs ORDER BY id")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
@@ -2388,20 +2440,147 @@ pub(crate) mod tests {
         );
         assert!(got[2].4.is_some() && got[3].4.is_some(), "closed rows have closed_at");
         for id in 1..=7 {
-            item(&pool, id).await.expect("every migrated row reads as an Item");
+            run(&pool, id).await.expect("every migrated row reads as a Run");
         }
-        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('items')").fetch_all(&pool).await.unwrap();
+        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('runs')").fetch_all(&pool).await.unwrap();
         assert!(!cols.iter().any(|c| c == "comment_draft"));
         let log: Vec<(i64, String, String)> =
-            sqlx::query_as("SELECT item_id, from_stage, to_stage FROM item_transitions ORDER BY item_id").fetch_all(&pool).await.unwrap();
+            sqlx::query_as("SELECT run_id, from_stage, to_stage FROM run_transitions ORDER BY run_id").fetch_all(&pool).await.unwrap();
         assert_eq!(
             log,
             [(1, "review".into(), "pr".into()), (2, "review".into(), "pr".into()), (3, "review".into(), "closed".into()), (4, "review".into(), "closed".into())]
         );
-        // A retry of the blocked item resumes in pr.
-        let it = item(&pool, 6).await.unwrap();
-        assert!(advance(&pool, 6, it.stage(), StageEvent::Retry { failed_in: Stage::Pr }, "retry", vec![]).await.unwrap());
-        assert_eq!(item(&pool, 6).await.unwrap().stage(), Stage::Pr);
+        // A retry of the blocked run resumes in pr.
+        let it = run(&pool, 6).await.unwrap();
+        assert!(advance(&pool, 6, it.stage(), RunEvent::Retry { failed_in: RunState::Pr }, "retry", vec![]).await.unwrap());
+        assert_eq!(run(&pool, 6).await.unwrap().stage(), RunState::Pr);
+    }
+
+    /// Undo migration 16 on `pool`: the tables, columns and indexes take
+    /// their version-15 names again and the ledger forgets version 16, so a
+    /// test can re-run an earlier migration as the code before the rename
+    /// did, and the next [`open`] renames again.
+    pub(crate) async fn undo_v16(pool: &SqlitePool) {
+        let sql = "
+            DROP INDEX idx_runs_stage;
+            DROP INDEX idx_runs_open_event;
+            DROP INDEX idx_runs_gate;
+            DROP INDEX idx_run_messages_run;
+            ALTER TABLE runs RENAME TO items;
+            ALTER TABLE run_messages RENAME TO item_messages;
+            ALTER TABLE run_transitions RENAME TO item_transitions;
+            ALTER TABLE run_comments RENAME TO item_comments;
+            ALTER TABLE run_tasks RENAME TO item_tasks;
+            ALTER TABLE item_messages RENAME COLUMN run_id TO item_id;
+            ALTER TABLE item_transitions RENAME COLUMN run_id TO item_id;
+            ALTER TABLE item_comments RENAME COLUMN run_id TO item_id;
+            ALTER TABLE item_tasks RENAME COLUMN run_id TO item_id;
+            ALTER TABLE plan_versions RENAME COLUMN run_id TO item_id;
+            ALTER TABLE confirmations RENAME COLUMN run_id TO item_id;
+            CREATE INDEX idx_items_stage ON items(stage, id);
+            CREATE UNIQUE INDEX idx_items_open_event ON items(event_id) WHERE stage NOT IN ('closed','cancelled','stale','merged','not_merged');
+            CREATE UNIQUE INDEX idx_items_gate ON items(event_id, gate_event_id) WHERE gate_event_id IS NOT NULL;
+            CREATE INDEX idx_item_messages_item ON item_messages(item_id, id);
+            DELETE FROM schema_migrations WHERE version = 16";
+        for stmt in sql.split(';') {
+            sqlx::query(stmt).execute(pool).await.unwrap();
+        }
+    }
+
+    /// Migration 16 on a database the code before it wrote: a version-15
+    /// database built by the real migrations 1 to 15, with rows in every
+    /// table the migration renames. Every row and id is kept, reads through
+    /// the store, and the constraints and indexes hold under the new names.
+    #[tokio::test]
+    async fn items_become_runs_with_every_row_and_number_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let pool = crate::db::open(&dir.path().join(super::super::WORK_DB_PATH)).await.unwrap();
+        crate::migrate::migrate_steps(&pool, &MIGRATIONS[..15]).await.unwrap();
+        let v: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&pool).await.unwrap();
+        assert_eq!(v, 15);
+        let fixture = "
+            INSERT INTO events (id, source, external_id, project, kind, title, body, labels_json, state, raw_json, accepted, first_seen_at, last_seen_at)
+                VALUES (1, 'github', 'acme/widget#1', 'acme/widget', 'issue', 'One', 'b1', '[]', 'open', '{}', 1, 't', 't'),
+                       (2, 'github', 'acme/widget#2', 'acme/widget', 'issue', 'Two', 'b2', '[]', 'open', '{}', 1, 't', 't');
+            INSERT INTO items (id, event_id, repo, title, stage, plan_draft, plan_version, created_at, updated_at, gate_event_id, hold_hash, last_viewed_at, pushed_at)
+                VALUES (7, 1, 'acme/widget', 'One', 'refinement', 'plan two', 2, 't1', 't1', 'labeled:1', NULL, 'v', NULL),
+                       (12, 2, 'acme/widget', 'Two', 'in_review', NULL, 0, 't2', 't2', 'labeled:2', 'h', NULL, 'p');
+            INSERT INTO item_messages (id, item_id, at, author, via, body, pending_agent, wa_state, notice, plan_version, details, wa_hold)
+                VALUES (3, 7, 'a1', 'agent', 'pipeline', 'reply', 0, 'queued', 'n', 2, NULL, NULL),
+                       (4, 7, 'a2', 'operator', 'whatsapp', 'ok', 1, NULL, NULL, NULL, 'd', 'viewed:refinement:2');
+            INSERT INTO item_transitions (id, item_id, at, from_stage, to_stage, reason)
+                VALUES (5, 7, 'x1', NULL, 'queued', 'created'), (6, 12, 'x2', 'pr', 'in_review', 'pr opened');
+            INSERT INTO item_comments (item_id, comment_id, author, body_hash, recorded_at) VALUES (7, 'c1', 'maintainer', 'hash1', 'r');
+            INSERT INTO item_tasks (item_id, task_id, stage, created_at) VALUES (7, 'task-a', 'eval', 'k1'), (7, 'task-b', 'refinement', 'k2');
+            INSERT INTO plan_versions (item_id, version, text, proposed_at) VALUES (7, 1, 'plan one', 'p1'), (7, 2, 'plan two', 'p2');
+            INSERT INTO confirmations (id, scope, item_id, decision, plan_version, question, asked_by, state, created_at, expires_at, epoch)
+                VALUES (9, 'dm', 7, 'approve_plan', 2, 'Approve?', 'wa:1', 'pending', 'c', '9999', 3),
+                       (10, 'dm', NULL, 'allow', NULL, 'Allow?', 'wa:2', 'pending', 'c', '9999', 3);
+            INSERT INTO inbound_commands (msg_ref, wa_row_id, item_key, state, received_at, updated_at) VALUES ('m1', 1, '7', 'done', 'r', 'u')";
+        for stmt in fixture.split(';') {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+
+        let pool = open(dir.path()).await.unwrap();
+        assert!(schema_ready(&pool).await);
+        let v: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations").fetch_one(&pool).await.unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+
+        // Names: the old tables, columns and indexes are gone.
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(!names.iter().any(|n| n == "items" || n.starts_with("item_") || n.starts_with("idx_item")), "{names:?}");
+        for n in ["runs", "run_messages", "run_transitions", "run_comments", "run_tasks", "idx_runs_stage", "idx_runs_open_event", "idx_runs_gate", "idx_run_messages_run"] {
+            assert!(names.iter().any(|x| x == n), "{n} missing: {names:?}");
+        }
+        for t in ["run_messages", "run_transitions", "run_comments", "run_tasks", "plan_versions", "confirmations"] {
+            let cols: Vec<String> = sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{t}')")).fetch_all(&pool).await.unwrap();
+            assert!(cols.iter().any(|c| c == "run_id") && !cols.iter().any(|c| c == "item_id"), "{t}: {cols:?}");
+            let fk: Vec<(String, String, String)> =
+                sqlx::query_as(&format!("SELECT \"table\", \"from\", \"to\" FROM pragma_foreign_key_list('{t}')")).fetch_all(&pool).await.unwrap();
+            assert_eq!(fk, [("runs".to_string(), "run_id".to_string(), "id".to_string())], "{t}");
+        }
+        let broken: Vec<(String, i64)> = sqlx::query_as("SELECT \"table\", rowid FROM pragma_foreign_key_check").fetch_all(&pool).await.unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+
+        // Rows: every number and value kept, read through the store.
+        let r7 = run(&pool, 7).await.unwrap();
+        assert_eq!((r7.event_id, r7.stage(), r7.plan_version, r7.plan_draft.as_deref()), (1, RunState::Refinement, 2, Some("plan two")));
+        assert_eq!(r7.tag(), "#7");
+        let r12 = run(&pool, 12).await.unwrap();
+        assert_eq!((r12.stage(), r12.hold_hash.as_deref()), (RunState::InReview, Some("h")));
+        assert_eq!(list_runs(&pool, false, 10).await.unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [12, 7]);
+        let m = messages(&pool, 7).await.unwrap();
+        assert_eq!(m.iter().map(|m| (m.id, m.run_id, m.body.as_str())).collect::<Vec<_>>(), [(3, 7, "reply"), (4, 7, "ok")]);
+        assert_eq!((m[0].wa_state.as_deref(), m[0].plan_version, m[1].details.as_deref(), m[1].wa_hold.as_deref()), (Some("queued"), Some(2), Some("d"), Some("viewed:refinement:2")));
+        assert_eq!(pending_agent_message(&m), Some(4));
+        let log = transitions(&pool, 7).await.unwrap();
+        assert_eq!(log.iter().map(|t| (t.id, t.run_id, t.to_stage.as_str())).collect::<Vec<_>>(), [(5, 7, "queued")]);
+        assert_eq!(transitions(&pool, 12).await.unwrap()[0].reason, "pr opened");
+        assert_eq!(bound_comments(&pool, 7).await.unwrap(), ["c1"]);
+        assert_eq!(bind_comment(&pool, 7, "c1", "maintainer", "hash1").await.unwrap(), CommentBinding::Same);
+        assert_eq!(run_tasks(&pool, 7).await.unwrap().iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(), ["task-a", "task-b"]);
+        assert_eq!(plan_versions(&pool, 7).await.unwrap().iter().map(|p| (p.version, p.text.as_str())).collect::<Vec<_>>(), [(1, "plan one"), (2, "plan two")]);
+        let c = confirmation(&pool, 9).await.unwrap();
+        assert_eq!((c.run_id, c.decision.as_str(), c.plan_version), (7, "approve_plan", Some(2)));
+        assert_eq!(confirmation(&pool, 10).await.unwrap().run_id, 0, "a question about an approval request names no run");
+        assert!(inbound_state(&pool, "m1").await.unwrap().is_some());
+
+        // Constraints under the new names: one open run per event, and the
+        // numbering continues after the highest kept id.
+        let ev = event(&pool, 1).await.unwrap();
+        let new = |gate: &'static str| NewRun { event: &ev, repo: "acme/widget", rev_title: "t", rev_body: "b", gate_event_id: gate, label_event_id: None, gate_actor: "a", gate_at: "t" };
+        assert!(create_run(&pool, &new("labeled:9")).await.unwrap().is_none(), "run 7 is still open for event 1");
+        sqlx::query("UPDATE runs SET stage = 'cancelled' WHERE id = 7").execute(&pool).await.unwrap();
+        let next = create_run(&pool, &new("labeled:9")).await.unwrap().expect("a new run once the old one ended");
+        assert_eq!(next.id, 13);
+        assert!(advance(&pool, next.id, RunState::Queued, RunEvent::Cancel, "test", vec![]).await.unwrap());
+        assert_eq!(transitions(&pool, 13).await.unwrap().last().unwrap().to_stage, "cancelled");
     }
 
     /// A database at version 4, as the deployed code left it.
@@ -2426,7 +2605,7 @@ pub(crate) mod tests {
     async fn the_group_surfaces_are_migrated_to_the_dm() {
         let dir = tempfile::tempdir().unwrap();
         let pool = db_at_v4(dir.path()).await;
-        // (surface, group_jid, stage): a cancelled item whose thread ran in a
+        // (surface, group_jid, stage): a cancelled run whose thread ran in a
         // group, one waiting for its group, one in the DM, one not on
         // WhatsApp yet.
         let rows = [("group", Some("g1"), "cancelled"), ("pending", None, "refinement"), ("dm", None, "refinement"), ("none", None, "eval")];
@@ -2466,19 +2645,19 @@ pub(crate) mod tests {
         pool.close().await;
         let pool = open(dir.path()).await.unwrap();
         assert!(schema_ready(&pool).await);
-        let surfaces: Vec<String> = sqlx::query_scalar("SELECT surface FROM items ORDER BY id").fetch_all(&pool).await.unwrap();
+        let surfaces: Vec<String> = sqlx::query_scalar("SELECT surface FROM runs ORDER BY id").fetch_all(&pool).await.unwrap();
         assert_eq!(surfaces, ["dm", "dm", "dm", "none"]);
-        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('items')").fetch_all(&pool).await.unwrap();
+        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('runs')").fetch_all(&pool).await.unwrap();
         assert!(!cols.iter().any(|c| c.starts_with("group_")), "{cols:?}");
         let states: Vec<String> = sqlx::query_scalar("SELECT state FROM confirmations ORDER BY id").fetch_all(&pool).await.unwrap();
         assert_eq!(states, ["replaced", "pending", "declined"], "an open question in a group scope is closed");
         for id in 1..=4 {
-            item(&pool, id).await.expect("every migrated row reads as an Item");
+            run(&pool, id).await.expect("every migrated row reads as a Run");
         }
     }
 
     #[tokio::test]
-    async fn the_migrations_keep_every_known_plan_and_move_a_group_item_to_the_dm() {
+    async fn the_migrations_keep_every_known_plan_and_move_a_group_run_to_the_dm() {
         let dir = tempfile::tempdir().unwrap();
         let pool = db_at_v4(dir.path()).await;
         let ev = |n: i64| {
@@ -2495,7 +2674,7 @@ pub(crate) mod tests {
                 .last_insert_rowid()
             }
         };
-        // Item 1: in refinement in a group, plan v2 proposed; its thread holds
+        // Run 1: in refinement in a group, plan v2 proposed; its thread holds
         // the replies that carried v1 and v2, and an unsent message.
         let e1 = ev(1).await;
         sqlx::query(
@@ -2518,7 +2697,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
-        // Item 2: cancelled after its plan v1 was approved; no reply is left
+        // Run 2: cancelled after its plan v1 was approved; no reply is left
         // to recover it from.
         let e2 = ev(2).await;
         sqlx::query(
@@ -2534,7 +2713,7 @@ pub(crate) mod tests {
 
         let pool = open(dir.path()).await.unwrap();
         assert!(schema_ready(&pool).await);
-        let it = item(&pool, 1).await.unwrap();
+        let it = run(&pool, 1).await.unwrap();
         assert_eq!((it.surface.as_str(), it.plan_refused_chars, it.plan_refusals), ("dm", None, 0));
         let v1 = plan_versions(&pool, 1).await.unwrap();
         assert_eq!(
@@ -2549,8 +2728,12 @@ pub(crate) mod tests {
         assert_eq!(msgs[1].wa_state.as_deref(), Some("none"), "an unsent message is not sent in full after the change");
         let v2 = plan_versions(&pool, 2).await.unwrap();
         assert_eq!(v2, [PlanVersion { version: 1, text: "approved text".into(), at: "2026-09-23T09:00:00.000Z".into() }]);
-        // Running the plan step again changes nothing.
+        // Running the plan step again (on the names it was written for)
+        // changes nothing.
+        undo_v16(&pool).await;
         schema_v7(&pool).await.unwrap();
+        pool.close().await;
+        let pool = open(dir.path()).await.unwrap();
         assert_eq!(plan_versions(&pool, 1).await.unwrap(), v1);
     }
 
@@ -2625,19 +2808,19 @@ pub(crate) mod tests {
         let (_d, pool) = temp_db().await;
         let e = issue(1, &["nucleus"], "open");
         let (ev, _, _) = upsert_event(&pool, &e).await.unwrap();
-        let item = create_item(
+        let run = create_run(
             &pool,
-            &NewItem { event: &ev, repo: "acme/widget", rev_title: "t", rev_body: "b", gate_event_id: "g", label_event_id: None, gate_actor: "a", gate_at: "t" },
+            &NewRun { event: &ev, repo: "acme/widget", rev_title: "t", rev_body: "b", gate_event_id: "g", label_event_id: None, gate_actor: "a", gate_at: "t" },
         )
         .await
         .unwrap()
         .unwrap();
         for (author, body) in [("nucleus", "Line one\nmore"), ("agent", "Line one\nmore")] {
-            add_message(&pool, item.id, NewMessage { author, via: "pipeline", body, external_ref: None, pending_agent: false, notice: None })
+            add_message(&pool, run.id, NewMessage { author, via: "pipeline", body, external_ref: None, pending_agent: false, notice: None })
                 .await
                 .unwrap();
         }
-        let m = messages(&pool, item.id).await.unwrap();
+        let m = messages(&pool, run.id).await.unwrap();
         assert_eq!((m[0].body.as_str(), m[0].details.as_deref()), ("Line one", Some("more")));
         assert_eq!((m[1].body.as_str(), m[1].details.as_deref()), ("Line one\nmore", None));
     }

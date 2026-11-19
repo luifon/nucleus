@@ -6,9 +6,9 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Where an item is.
+/// Where a run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
+pub enum RunState {
     /// Accepted; the eval agent has not started.
     Queued,
     /// The eval agent runs.
@@ -18,7 +18,7 @@ pub enum Stage {
     /// The implementation agent runs, then Nucleus runs the tests.
     Implementation,
     /// Nucleus pushes the branch, opens the draft pull request and posts
-    /// its link on the issue; the item then waits for the review.
+    /// its link on the issue; the run then waits for the review.
     Pr,
     /// The draft pull request is open and waits for a review; the poll
     /// reads its state at the repo's poll interval.
@@ -34,90 +34,90 @@ pub enum Stage {
     Failed,
     Cancelled,
     /// The source changed after the gate was satisfied (the issue text, a
-    /// comment the item used, the label event): the item stops for good.
-    /// Re-adding the label starts a new item from the current text.
+    /// comment the run used, the label event): the run stops for good.
+    /// Re-adding the label starts a new run from the current text.
     Stale,
     /// A check before a privileged step stopped it: the secret guard found
     /// something in what was about to be published, or a pinned executable
     /// changed. Nothing was published; `retry` checks again, `cancel` stops
-    /// the item.
+    /// the run.
     Blocked,
-    /// The issue text or a comment the item uses has content that GitHub's
+    /// The issue text or a comment the run uses has content that GitHub's
     /// page does not show (an HTML comment, invisible characters, …). No
-    /// agent runs until the operator releases the item or cancels it.
+    /// agent runs until the operator releases the run or cancels it.
     Held,
 }
 
-impl Stage {
-    pub const ALL: [Stage; 14] = [
-        Stage::Queued,
-        Stage::Eval,
-        Stage::Refinement,
-        Stage::Implementation,
-        Stage::Pr,
-        Stage::InReview,
-        Stage::Merged,
-        Stage::NotMerged,
-        Stage::Closed,
-        Stage::Failed,
-        Stage::Cancelled,
-        Stage::Stale,
-        Stage::Blocked,
-        Stage::Held,
+impl RunState {
+    pub const ALL: [RunState; 14] = [
+        RunState::Queued,
+        RunState::Eval,
+        RunState::Refinement,
+        RunState::Implementation,
+        RunState::Pr,
+        RunState::InReview,
+        RunState::Merged,
+        RunState::NotMerged,
+        RunState::Closed,
+        RunState::Failed,
+        RunState::Cancelled,
+        RunState::Stale,
+        RunState::Blocked,
+        RunState::Held,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Stage::Queued => "queued",
-            Stage::Eval => "eval",
-            Stage::Refinement => "refinement",
-            Stage::Implementation => "implementation",
-            Stage::Pr => "pr",
-            Stage::InReview => "in_review",
-            Stage::Merged => "merged",
-            Stage::NotMerged => "not_merged",
-            Stage::Closed => "closed",
-            Stage::Failed => "failed",
-            Stage::Cancelled => "cancelled",
-            Stage::Stale => "stale",
-            Stage::Blocked => "blocked",
-            Stage::Held => "held",
+            RunState::Queued => "queued",
+            RunState::Eval => "eval",
+            RunState::Refinement => "refinement",
+            RunState::Implementation => "implementation",
+            RunState::Pr => "pr",
+            RunState::InReview => "in_review",
+            RunState::Merged => "merged",
+            RunState::NotMerged => "not_merged",
+            RunState::Closed => "closed",
+            RunState::Failed => "failed",
+            RunState::Cancelled => "cancelled",
+            RunState::Stale => "stale",
+            RunState::Blocked => "blocked",
+            RunState::Held => "held",
         }
     }
 
-    pub fn parse(s: &str) -> Option<Stage> {
-        Stage::ALL.into_iter().find(|st| st.as_str() == s)
+    pub fn parse(s: &str) -> Option<RunState> {
+        RunState::ALL.into_iter().find(|st| st.as_str() == s)
     }
 
     /// No further work and no retry.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Stage::Closed | Stage::Cancelled | Stage::Stale | Stage::Merged | Stage::NotMerged)
+        matches!(self, RunState::Closed | RunState::Cancelled | RunState::Stale | RunState::Merged | RunState::NotMerged)
     }
 
     /// The terminal stages as an SQL list: `('merged','not_merged',...)`.
     pub fn terminal_sql() -> String {
         let names: Vec<String> =
-            Stage::ALL.into_iter().filter(|s| s.is_terminal()).map(|s| format!("'{}'", s.as_str())).collect();
+            RunState::ALL.into_iter().filter(|s| s.is_terminal()).map(|s| format!("'{}'", s.as_str())).collect();
         format!("({})", names.join(","))
     }
 }
 
-/// What happened to an item.
+/// What happened to a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StageEvent {
+pub enum RunEvent {
     EvalStarted,
-    /// The eval decided the item goes straight to implementation.
+    /// The eval decided the run goes straight to implementation.
     EvalSimple,
-    /// The eval decided the item needs a plan first.
+    /// The eval decided the run needs a plan first.
     EvalNeedsPlan,
     PlanApproved,
     ImplementationDone,
     /// The pull request stage ended: the draft PR is open and its link is
     /// posted on the issue (or the source has no reply channel).
     Finished,
-    /// The poll read the item's pull request as merged.
+    /// The poll read the run's pull request as merged.
     PrMerged,
-    /// The poll read the item's pull request as closed without a merge.
+    /// The poll read the run's pull request as closed without a merge.
     PrClosed,
     /// The poll read a pull request it had seen closed as open again.
     PrReopened,
@@ -125,25 +125,25 @@ pub enum StageEvent {
     Cancel,
     /// The event was closed at its source (the issue was closed).
     SourceClosed,
-    /// The source no longer matches what the item is bound to.
+    /// The source no longer matches what the run is bound to.
     Stale,
     /// The secret guard stopped a publishing step.
     Blocked,
-    /// Resume a failed item at the stage it failed in.
-    Retry { failed_in: Stage },
-    /// Hidden content was found before an agent step: the item waits for
+    /// Resume a failed run at the stage it failed in.
+    Retry { failed_in: RunState },
+    /// Hidden content was found before an agent step: the run waits for
     /// the operator.
     Hold,
-    /// The operator released a held item; it continues at the stage it was
+    /// The operator released a held run; it continues at the stage it was
     /// held in.
-    Release { held_in: Stage },
+    Release { held_in: RunState },
 }
 
 /// The stage `from` moves to on `ev`, or an error when the event does not
 /// apply to that stage. The only place stage changes are decided.
-pub fn transition(from: Stage, ev: &StageEvent) -> Result<Stage> {
-    use Stage::*;
-    use StageEvent as E;
+pub fn transition(from: RunState, ev: &RunEvent) -> Result<RunState> {
+    use RunState::*;
+    use RunEvent as E;
     let to = match (from, ev) {
         // A pull request closed without a merge can be reopened or merged
         // later: the review poll keeps reading it for a while.
@@ -159,7 +159,7 @@ pub fn transition(from: Stage, ev: &StageEvent) -> Result<Stage> {
         (InReview, E::PrMerged) => Merged,
         (InReview, E::PrClosed) => NotMerged,
         // The work is done: only the pull request's state and the operator
-        // (cancel) move an item in review.
+        // (cancel) move a run in review.
         (InReview, E::Cancel) => Cancelled,
         (InReview, e) => bail!("{e:?} does not apply to an item in review"),
         (Failed, E::Failed) => bail!("item already failed"),
@@ -282,7 +282,7 @@ pub fn parse_eval(text: &str, min_confidence: f64) -> Result<EvalResult> {
     })
 }
 
-/// The pipeline's own rule on top of the agent's class: an item goes
+/// The pipeline's own rule on top of the agent's class: a run goes
 /// straight to implementation only when the agent says `simple` AND none of
 /// the risk criteria holds. Otherwise it goes to refinement, where the
 /// operator approves a plan. Returns the effective class and the reasons
@@ -369,7 +369,7 @@ pub fn replace_shown_plan(shown: &str, label: &str, with: &str) -> String {
     }
 }
 
-/// Branch name for an item: `nucleus/item-<n>`. Code-owned: no part of
+/// Branch name for a run: `nucleus/item-<n>`. Code-owned: no part of
 /// the issue title goes into it, because the branch name is written into
 /// the implementation agent's brief outside the data fence.
 pub fn branch_name(n: i64) -> String {
@@ -382,16 +382,16 @@ mod tests {
 
     #[test]
     fn stage_names_round_trip() {
-        for s in Stage::ALL {
-            assert_eq!(Stage::parse(s.as_str()), Some(s));
+        for s in RunState::ALL {
+            assert_eq!(RunState::parse(s.as_str()), Some(s));
         }
-        assert_eq!(Stage::parse("nope"), None);
+        assert_eq!(RunState::parse("nope"), None);
     }
 
     #[test]
     fn transitions_follow_the_pipeline() {
-        use Stage::*;
-        use StageEvent as E;
+        use RunState::*;
+        use RunEvent as E;
         let ok = |from, ev: E, to| assert_eq!(transition(from, &ev).unwrap(), to, "{from:?} + {ev:?}");
         ok(Queued, E::EvalStarted, Eval);
         ok(Eval, E::EvalSimple, Implementation);
@@ -437,8 +437,8 @@ mod tests {
 
     #[test]
     fn transitions_refuse_what_does_not_apply() {
-        use Stage::*;
-        use StageEvent as E;
+        use RunState::*;
+        use RunEvent as E;
         let bad = |from, ev: E| assert!(transition(from, &ev).is_err(), "{from:?} + {ev:?} must fail");
         // No skipping: a simple eval cannot come from refinement, a plan
         // cannot be approved before refinement, a PR not before the work.
@@ -463,7 +463,7 @@ mod tests {
         bad(Refinement, E::Release { held_in: Refinement });
         bad(Held, E::Release { held_in: Pr });
         bad(Held, E::PlanApproved);
-        // An item in review moves only on its pull request (or a cancel):
+        // A run in review moves only on its pull request (or a cancel):
         // the issue closing, the label or an edit do not change it.
         for ev in [E::SourceClosed, E::Stale, E::Failed, E::Blocked, E::Hold, E::Finished, E::Retry { failed_in: Pr }] {
             bad(InReview, ev);
@@ -484,7 +484,7 @@ mod tests {
             }
         }
         assert!(!InReview.is_terminal());
-        assert_eq!(Stage::terminal_sql(), "('merged','not_merged','closed','cancelled','stale')");
+        assert_eq!(RunState::terminal_sql(), "('merged','not_merged','closed','cancelled','stale')");
     }
 
     fn eval_text(class: &str, conf: f64, size: &str, schema: bool) -> String {
