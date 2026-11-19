@@ -424,6 +424,9 @@ max_runtime_hours = 12
 # # DISCORD_, CLAUDE_, ANTHROPIC_, GH_ or GITHUB_, and credential names
 # # (TOKEN, SECRET, PASSWORD, KEY, AUTH, ...).
 # # env_pass = ["CARGO_HOME", "RUSTUP_HOME", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY"]
+# # What a node must offer to build this repository's items on it (ADR-049
+# # P8, with [nodes] enabled); the control plane counts as a candidate too.
+# # requires = ["toolchain:cargo"]
 #
 # [work.github]
 # gh_bin = "/opt/homebrew/bin/gh"   # launchd has no shell PATH (Rule 5)

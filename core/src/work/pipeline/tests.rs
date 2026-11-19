@@ -152,6 +152,7 @@ async fn fixture() -> Fixture {
         env_pass: vec![],
         live_paths: vec![],
         allow_binary_files: false,
+        requires: vec![],
     });
     let gh = Arc::new(FakeGh::default());
     let interp = Arc::new(FakeInterpreter::default());
@@ -183,6 +184,7 @@ async fn fixture() -> Fixture {
         agents: crate::config::AgentsConfig::default(),
         merge_reviewer: None,
         test_instance: false,
+        nodes: Default::default(),
     };
     // A stand-in for tools/check-secrets.sh with the same interface: exit 2
     // and a `    - <category>:<value>` line for a hit. Like the real script
@@ -4224,6 +4226,7 @@ async fn a_revert_of_a_merged_pull_request_is_recorded_for_the_track_record() {
     assert!(store::meta(&f.ctx.db, "revertpoll:1").await.unwrap().is_none());
 }
 
+mod remote;
 mod run;
 mod run_states;
 

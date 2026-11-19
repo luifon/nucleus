@@ -2326,6 +2326,20 @@ pub async fn prune_revert_polls(pool: &SqlitePool, watched: &[i64]) -> Result<u6
     Ok(sqlx::query(&sql).execute(pool).await?.rows_affected())
 }
 
+/// Every `meta` row whose key starts with `prefix` (no `%` or `_` in it),
+/// ordered by key.
+pub async fn meta_with_prefix(pool: &SqlitePool, prefix: &str) -> Result<Vec<(String, String)>> {
+    if prefix.contains('%') || prefix.contains('_') {
+        bail!("a meta prefix may not contain % or _");
+    }
+    Ok(sqlx::query_as("SELECT key, value FROM meta WHERE key LIKE ?1 || '%' ORDER BY key").bind(prefix).fetch_all(pool).await?)
+}
+
+pub async fn delete_meta(pool: &SqlitePool, key: &str) -> Result<()> {
+    sqlx::query("DELETE FROM meta WHERE key = ?1").bind(key).execute(pool).await?;
+    Ok(())
+}
+
 pub async fn set_meta(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
     sqlx::query("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .bind(key)

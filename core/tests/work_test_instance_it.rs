@@ -95,6 +95,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         env_pass: vec![],
         live_paths: vec![],
         allow_binary_files: false,
+        requires: vec![],
     });
 
     // A repository whose remote is not a scratch repository: refused before
@@ -125,6 +126,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: true,
+        nodes: Default::default(),
     };
     let before = tools::spawn_log().len();
     let run = pipeline::start_run(&ctx, "acme/widget", "Add a health endpoint").await.unwrap();

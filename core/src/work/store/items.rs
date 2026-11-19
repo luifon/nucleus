@@ -551,12 +551,14 @@ pub async fn release_item_claim(pool: &SqlitePool, id: i64, claim: &str) -> Resu
 /// `claim`; the task id replaces the claim, and the clone and its base are
 /// recorded, in one transaction with the logged transition. False when the
 /// claim is gone.
-pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, clone_path: &str, base_sha: &str) -> Result<bool> {
+/// `host`: the node that holds the clone (ADR-049 P8); `None`: the control
+/// plane.
+pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, clone_path: &str, base_sha: &str, host: Option<&str>) -> Result<bool> {
     let to = item_transition(ItemState::Ready, ItemEvent::BuilderStarted, Who::Code)?;
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let moved = sqlx::query(
-        "UPDATE items SET state = ?2, current_task_id = ?3, clone_path = ?4, base_sha = ?5, updated_at = ?6
+        "UPDATE items SET state = ?2, current_task_id = ?3, clone_path = ?4, base_sha = ?5, updated_at = ?6, host = ?8
           WHERE id = ?1 AND state = 'ready' AND current_task_id = ?7",
     )
     .bind(id)
@@ -566,6 +568,7 @@ pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, 
     .bind(base_sha)
     .bind(&now)
     .bind(claim)
+    .bind(host)
     .execute(&mut *tx)
     .await?
     .rows_affected()

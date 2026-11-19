@@ -85,6 +85,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         env_pass: vec![],
         live_paths: vec![],
         allow_binary_files: false,
+        requires: vec![],
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -105,6 +106,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: true,
+        nodes: Default::default(),
     };
     // The live folders, as the production context registers them (P10).
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);

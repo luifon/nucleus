@@ -1770,6 +1770,69 @@ pub fn remote_workdir(cfg: &crate::config::NodesConfig, task: &Task) -> bool {
     task.workdir.is_some() && task.host_pin.as_deref().is_some_and(|p| p != cfg.name)
 }
 
+/// This machine's report as the control plane for the work pipeline's
+/// placement of an item (ADR-049 P8): the tasks queued or running here count
+/// as used session slots.
+pub async fn control_plane_report(cfg: &crate::config::NodesConfig, pool: &SqlitePool) -> Result<crate::node::capabilities::Capabilities> {
+    let here_tasks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('queued', 'running') AND (host IS NULL OR host = ?1)")
+            .bind(&cfg.name)
+            .fetch_one(pool)
+            .await?;
+    let cfg = cfg.clone();
+    let mut here = tokio::task::spawn_blocking(move || crate::node::capabilities::detect(&cfg, here_tasks as u32)).await?;
+    here.control_plane = true;
+    here.vault = true;
+    Ok(here)
+}
+
+/// Tasks queued or running on `node` (placement counts them as used slots
+/// besides the sessions the node reports).
+pub async fn tasks_on_node(pool: &SqlitePool, node: &str) -> Result<u32> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE status IN ('queued', 'running') AND host = ?1")
+        .bind(node)
+        .fetch_one(pool)
+        .await?;
+    Ok(n as u32)
+}
+
+/// A queued task pinned to `node` whose working folder is on that node
+/// (ADR-049 P8): record `node` as its host before it starts, so the signer
+/// broker can bind the node requests that make its folder to it, and set
+/// the folder once the node has reserved it. Only while the task is queued
+/// and pinned to that node.
+pub async fn set_queued_remote(pool: &SqlitePool, id: &str, node: &str, workdir: Option<&Path>) -> Result<bool> {
+    if let Some(w) = workdir {
+        if !w.is_absolute() || w.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("the task's working directory {} is not an absolute path without ..", w.display());
+        }
+    }
+    let done = sqlx::query(
+        "UPDATE tasks SET host = ?2, workdir = COALESCE(?3, workdir), heartbeat_at = ?4
+          WHERE id = ?1 AND status = 'queued' AND host_pin = ?2",
+    )
+    .bind(id)
+    .bind(node)
+    .bind(workdir.map(|w| w.to_string_lossy().into_owned()))
+    .bind(crate::timestamp::now())
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(done)
+}
+
+/// Keep a queued task from being swept as interrupted while its folder is
+/// prepared on a node (the sweep reads `heartbeat_at`).
+pub async fn touch_queued(pool: &SqlitePool, id: &str) -> Result<()> {
+    sqlx::query("UPDATE tasks SET heartbeat_at = ?2 WHERE id = ?1 AND status = 'queued'")
+        .bind(id)
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// This machine's report, as the control plane: it alone holds the
 /// databases and (until the §5 sync gate) a current vault.
 async fn local_report(cfg: &crate::config::NodesConfig, pool: &SqlitePool, task: &Task) -> Result<crate::node::capabilities::Capabilities> {

@@ -2247,7 +2247,8 @@ instance check, "Instance check" above), or the node's instance check fails.
 
 ### Open: the signer broker
 
-The broker (`core/src/node/signer.rs`) is unchanged: it signs only the routes
+**Decided in P8** (see "Package P8: items on nodes", "The signer rule").
+Until P8 the broker (`core/src/node/signer.rs`) was unchanged: it signs only the routes
 of a task's own worker, so it refuses every clone route, and in production no
 clone request can be signed yet. The callers of the clone routes are the
 pipeline's tick (P8), which the broker, running as another OS user, cannot
@@ -2932,3 +2933,179 @@ package "sandboxed commands"; this round adds its precondition.
   another vendor is recorded.
 - A run that adds or changes a binary file is blocked at the secrets gate
   unless the repository allows binary files.
+
+## Package P8: items on nodes
+
+An item's clone and builder may be placed on a node with free capacity
+(plan §4 P8), through P4's clone routes. The code is
+`core/src/work/pipeline/remote.rs` (placement, the node side of clone,
+collection, build check and deletion), called from the dispatch, collection
+and build-check steps and the run-level clean-up in
+`core/src/work/pipeline/run.rs`; the signer rule is
+`node::signer::decide_clone`. The node server code (P4) and the join are
+unchanged.
+
+### Placement
+
+- With `[nodes]` off, no peer, or no node client, every item builds on the
+  control plane, as before. A resolve item always builds there: Nucleus
+  writes the conflicted tree into its clone and imports it against that
+  tree (`git::import_tracked`), which the node routes do not do.
+- Otherwise the candidates are the control plane (its report, with the
+  tasks queued or running here counted as used session slots,
+  `tasks::control_plane_report`) and every node that answers its capability
+  read within 20 s and states this instance's kind; a node of the other
+  kind counts as not answering and is never chosen. For each node, the
+  tasks queued or running on it count as used slots when that is more than
+  the sessions it reports (`tasks::tasks_on_node`), so two items of one tick
+  do not both take a node's last slot. Nodes the item was moved away from
+  are left out (`meta` key `nodeavoid:<item>`).
+- `node::placement::place` picks by `[[work.repos]] requires` (new setting,
+  requirement keys as `--requires` takes them, checked at load): the most
+  free session slots, then RAM, then load per CPU, then the name. A further
+  turn of an item keeps the node that holds its clone while that node still
+  fits, and continues in that clone.
+- **When nothing fits** (every candidate lacks a requirement or is full),
+  the item stays ready and is placed again at the next tick. Nothing is
+  forced onto a full machine.
+- `max_parallel_items` and `[tasks] max_concurrent` still bound the
+  builders a run starts per tick.
+
+### A builder on a node
+
+1. The builder task is created with no folder and pinned to the node; its
+   host is recorded at once (`tasks::set_queued_remote`), so the signer can
+   bind the clone requests to it.
+2. The clone is made on the node with `bundle::put_clone` (the base bundle,
+   for a dependent item the integration commit), within 540 s, below the
+   item claim's stale age; the queued task is marked alive every 30 s
+   meanwhile (the task sweep interrupts a queued task without a heartbeat
+   after 180 s). Every node clone is recorded in `meta`
+   (`nodeclone:<run>:<item>:<clone id>`: node, folder, base, builder task).
+3. The task gets the node's folder as its working folder; the task worker
+   places it on that node only (P4's remote working folder) and the node
+   accepts the session only at exactly that prepared clone (P4 fix round).
+4. Collection: the node imports the clone (`git::import` there) and the
+   control plane verifies the returned bundle with
+   `bundle::verify_and_install` and the shared tree rules
+   (`git::check_tree_rules`) before any object enters the mirror, with a
+   compare-and-swap on the item ref from its current value. Unchanged from
+   P4.
+5. The build check runs on the node in the item's clone, with the node's own
+   build command (P4's run route; the window below covers it). **This
+   differs from the local check**, which P9 moved into a fresh checkout of
+   the imported commit: on a node the check runs in the builder's clone,
+   where files the import did not take (ignored files) are present. A fresh
+   checkout on the node would need a reserve and prepare after the builder
+   finished, which the signer rule does not allow.
+6. After the item is joined, its node clone is deleted
+   (`remote::drop_finished`, each tick in building); so is an earlier clone
+   of an item that moved elsewhere.
+
+### A node that fails
+
+Every node call has a time limit (capability read 20 s, clone 540 s,
+collection 1 800 s, build check its limit plus 120 s, deletion 120 s, and
+the client's own per-call limits). A builder task whose node stops
+answering ends (the task worker gives up after two minutes without an
+answer). A failed collection or build check on a node counts as an ended
+turn. In each case the node is added to the item's avoided nodes and the
+item takes one more attempt by the P5 rule (`MAX_ITEM_ATTEMPTS`) on another
+node or on the control plane, in a fresh clone; with no attempt left it
+fails and blocks the run. A failure to make the clone avoids the node too
+and leaves the item ready.
+
+### Clean-up
+
+The run-level clean-up of a finished run (P7 fix round) deletes every
+recorded node clone (`remote::drop_all`); a clone on a node is never removed
+on the control plane by its path. A record goes only when the node confirms
+the deletion (or answers that the clone does not exist). A node that does
+not answer keeps its records; the pass counts each as left over, so the run
+is not marked done, and after the clean-up's last pass (30) the run shows
+"clean-up incomplete" with the clones named. The signer signs a delete for
+7 days after the builder finished; after that a clone left on a node that
+was down is removed only by hand on that node (`DELETE /v1/clones/<id>`
+needs a signature) or with the node's records folder.
+
+### The signer rule
+
+`node::signer::decide_clone` (the broker reads origin, kind and the finish
+time from the task database as well). A clone route is signed only when all
+of these hold:
+
+- the request names a task; the task exists, has origin `pipeline` and kind
+  `work-build` (a builder; no other task kind uses clone routes in this
+  version), and is placed on the request's target node;
+- reserve, bundle upload and prepare: the task is queued or running;
+- collect, the result fetch, the run (its body must be a build run; a tests
+  run is refused) and the run's status: the task is queued or running, or
+  finished as `done` within the collect window;
+- delete: the task is queued or running, or finished in any state within 7
+  days (`CLONE_DELETE_WINDOW`);
+- a task that finished in any state other than `done` gets only delete.
+
+The collect window is `signer::clone_collect_window`: 2 hours
+(`CLONE_COLLECT_WINDOW_MIN`), or the configured build-check limit (`[work]
+test_timeout_minutes`) plus 30 minutes when that is longer, read by the
+broker from its settings at start. Everything else is refused as before;
+the session routes keep their own rule (`decide`).
+
+**Residual.** A process of the workspace user on the control plane that can
+reach the signer's socket can have these routes signed for a pipeline
+builder task that is live at that moment. It can then put content of its
+choice into that task's clone on the node (by uploading a bundle of its own
+during reserve and prepare) and start the repository's configured build
+command there, which runs code of its choice on the node as the node's
+workspace user. What limits it: the command text comes from the node's own
+settings, never from the request; the clone and its session stay inside
+the node's clone folders (P4 fix round); what such a clone yields enters
+the control plane's mirror only after the same checks as a local import
+(`bundle::verify_and_install`, `git::check_tree_rules`); and every publish
+waits for the gates (P9). The protection against a manipulated session
+reaching the socket is the session sandbox, as for the ADR-047 residual.
+
+### Not on nodes in this version
+
+The run's tests and its review still run on the control plane: they are
+code steps without a task the signer rule could bind to (and the review's
+folder needs a file Nucleus writes, which the node routes cannot). They load
+the control plane in this version. The package that creates test or review
+tasks on a node adds their routes to the signer rule, with its own review.
+
+### Tests
+
+- `node::signer::tests`: clone routes parse strictly; each route for each
+  builder state (queued, running, done within and after the window,
+  failed, cancelled, interrupted within and after 7 days); the task
+  conditions (no task, unknown task, origin, kind, another node, no host);
+  a tests run and a run with a command refused; the window follows a longer
+  configured limit; the broker signs by the rule.
+- `pipeline::remote::tests::placement_cases`: most free slots, a
+  requirement, everything full, only the control plane fits, an avoided
+  node, the node that holds the clone, a full preferred node, no node
+  answering.
+- `pipeline::tests::remote` (two in-process daemons of a test instance):
+  a two-item run builds one item on each node at the same time and its
+  joined tree equals the tree of the same run built on the control plane;
+  the node clones are deleted after the join; the builder task rows satisfy
+  the signer rule; no gh start. A node that stops during an item: the
+  collection fails, the item moves to the other node with one more attempt,
+  and the stopped node's clone stays recorded. A cancelled run's clean-up
+  deletes the clone on the answering node and keeps the other as left over.
+  A node of the other instance kind is never chosen.
+
+### Decided beyond the plan and the ruling
+
+- Placement and the node side live in a new file `pipeline/remote.rs`
+  (the plan named `run.rs`), to keep `run.rs` small for the publishing
+  package built at the same time.
+- New: `[[work.repos]] requires`; `pipeline::Ctx::nodes`;
+  `tasks::control_plane_report`, `tasks_on_node`, `set_queued_remote`,
+  `touch_queued`; `store::start_item` takes the host;
+  `store::meta_with_prefix`, `delete_meta`.
+- Resolve items build on the control plane only.
+- The build check on a node runs in the builder's clone (see above).
+- When nothing fits, the item waits; it is not built on a full control
+  plane.
+

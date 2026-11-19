@@ -90,6 +90,41 @@ pub struct Ctx {
     /// ([`super::tools::TestInstanceGuard`]); the tick reads no GitHub source
     /// and only runs `nucleus work start` created are stepped.
     pub test_instance: bool,
+    /// The nodes an item's clone and builder may be placed on (ADR-049 P8).
+    /// Disabled (the default): every item builds on the control plane.
+    pub nodes: NodeAccess,
+}
+
+/// The node settings and clients of a work context (ADR-049 P8).
+#[derive(Clone, Default)]
+pub struct NodeAccess {
+    pub cfg: crate::config::NodesConfig,
+    /// One client per configured peer; requests are signed by the signer
+    /// broker (`node::client::clients`).
+    pub clients: Vec<crate::node::client::NodeClient>,
+}
+
+impl NodeAccess {
+    /// From settings: empty when `[nodes]` is off, has no peers, or the
+    /// clients cannot be built (then items build on the control plane, and
+    /// the reason is logged).
+    pub fn from_settings(settings: &Settings) -> NodeAccess {
+        let cfg = settings.nodes.clone();
+        if !cfg.enabled || cfg.peers.is_empty() {
+            return NodeAccess { cfg, clients: vec![] };
+        }
+        match crate::node::client::clients(settings) {
+            Ok(clients) => NodeAccess { cfg, clients },
+            Err(e) => {
+                tracing::warn!(err = %format!("{e:#}"), "work: node clients unavailable; items build on the control plane");
+                NodeAccess { cfg, clients: vec![] }
+            }
+        }
+    }
+
+    pub fn client(&self, node: &str) -> Option<&crate::node::client::NodeClient> {
+        self.clients.iter().find(|c| c.node() == node)
+    }
 }
 
 /// The pinned tools and the gh client of a work context. In a test instance
@@ -169,6 +204,7 @@ impl Ctx {
             approvals: settings.approvals.clone(),
             agents: settings.agents.clone(),
             test_instance: settings.instance.test,
+            nodes: NodeAccess::from_settings(settings),
         })
     }
 }
@@ -3935,6 +3971,7 @@ async fn cleanup(ctx: &Ctx, run: &Run) -> Result<()> {
     Ok(())
 }
 
+mod remote;
 mod run;
 mod run_states;
 

@@ -1626,6 +1626,12 @@ pub struct WorkRepo {
     /// text scan. When true, UTF-16 content is decoded and scanned too.
     #[serde(default)]
     pub allow_binary_files: bool,
+    /// What a node must offer to build this repository's items (ADR-049
+    /// P8): requirement keys as `nucleus tasks start --requires` takes them
+    /// (`toolchain:cargo`, `os:linux`, `ram:8000`, …). Empty: any node, and
+    /// the control plane.
+    #[serde(default)]
+    pub requires: Vec<String>,
 }
 
 /// Why `name` may not be listed in `[[work.repos]] env_pass`; `None` when
@@ -2156,6 +2162,10 @@ impl WorkConfig {
                 if let Some(why) = env_pass_refusal(name) {
                     bail!("[[work.repos]] {}: env_pass: {why}", r.repo);
                 }
+            }
+            // ADR-049 P8: the placement requirements must parse.
+            if let Err(e) = crate::node::placement::Requirements::parse(&r.requires.join(",")) {
+                bail!("[[work.repos]] {}: requires: {e:#}", r.repo);
             }
         }
         Ok(())
@@ -3891,6 +3901,7 @@ mod work_run_settings_tests {
             env_pass: vec!["CARGO_HOME".into()],
             live_paths: vec![],
             allow_binary_files: false,
+            requires: vec![],
         });
         w.validate().unwrap();
         w.repos[0].env_pass.push("NPM_TOKEN".into());
@@ -3913,6 +3924,7 @@ mod work_run_settings_tests {
             env_pass: vec![],
             live_paths: vec![],
             allow_binary_files: false,
+            requires: vec![],
         };
         for b in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");

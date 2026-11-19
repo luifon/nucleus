@@ -255,6 +255,7 @@ pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: false,
+        nodes: Default::default(),
     }
 }
 

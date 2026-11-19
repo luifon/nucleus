@@ -172,11 +172,76 @@ pub enum Route {
     Approvals(String),
     /// The answer to one approval ask of the session.
     Answer(String),
+    // The clone routes (ADR-049 P4, signed by the P8 rule, [`decide_clone`]),
+    // each with its clone id where it has one.
+    CloneReserve,
+    CloneUpload(String),
+    ClonePrepare(String),
+    CloneRun(String),
+    CloneRunStatus(String),
+    CloneCollect(String),
+    CloneDownload(String),
+    CloneDelete(String),
+}
+
+impl Route {
+    /// One of the clone routes.
+    pub fn is_clone(&self) -> bool {
+        matches!(
+            self,
+            Route::CloneReserve
+                | Route::CloneUpload(_)
+                | Route::ClonePrepare(_)
+                | Route::CloneRun(_)
+                | Route::CloneRunStatus(_)
+                | Route::CloneCollect(_)
+                | Route::CloneDownload(_)
+                | Route::CloneDelete(_)
+        )
+    }
+}
+
+/// Parse a clone route (`/v1/clones…`). Strict: the clone id is 32
+/// lowercase hex characters, the download query exactly `offset=<digits>`.
+fn clone_route(method: &str, path: &str) -> Option<Route> {
+    if (method, path) == ("POST", "/v1/clones") {
+        return Some(Route::CloneReserve);
+    }
+    let rest = path.strip_prefix("/v1/clones/")?;
+    let cid = |s: &str| super::is_clone_id(s).then(|| s.to_string());
+    match method {
+        "POST" => {
+            let (id, what) = rest.split_once('/')?;
+            let id = cid(id)?;
+            match what {
+                "bundle" => Some(Route::CloneUpload(id)),
+                "prepare" => Some(Route::ClonePrepare(id)),
+                "run" => Some(Route::CloneRun(id)),
+                "collect" => Some(Route::CloneCollect(id)),
+                _ => None,
+            }
+        }
+        "GET" => {
+            if let Some(id) = rest.strip_suffix("/run") {
+                return cid(id).map(Route::CloneRunStatus);
+            }
+            let (id, q) = rest.split_once("/bundle?offset=")?;
+            if q.is_empty() || q.len() > 20 || !q.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            cid(id).map(Route::CloneDownload)
+        }
+        "DELETE" => cid(rest).map(Route::CloneDelete),
+        _ => None,
+    }
 }
 
 /// Parse a method and path into a [`Route`]. Strict: the transcript query
 /// is exactly `offset=<digits>`, a session id is a UUID, nothing else.
 pub fn route(method: &str, path: &str) -> Option<Route> {
+    if path == "/v1/clones" || path.starts_with("/v1/clones/") {
+        return clone_route(method, path);
+    }
     let sid = |s: &str| super::is_session_id(s).then(|| s.to_string());
     match (method, path) {
         ("GET", "/v1/capabilities") => return Some(Route::Capabilities),
@@ -214,6 +279,12 @@ pub struct TaskFacts {
     pub runner_pid: Option<i64>,
     pub host: Option<String>,
     pub session_id: Option<String>,
+    /// The task's origin (`pipeline` for the work pipeline's tasks).
+    pub origin: String,
+    /// The task's kind (`work-build` for a builder).
+    pub kind: String,
+    /// When it finished (RFC 3339), if it did.
+    pub finished_at: Option<String>,
 }
 
 #[async_trait]
@@ -232,12 +303,21 @@ impl TaskLedger for SqliteLedger {
         use sqlx::ConnectOptions;
         let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.path).read_only(true);
         let mut conn = opts.connect().await.with_context(|| format!("opening {} read-only", self.path.display()))?;
-        let row: Option<(String, Option<i64>, Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT status, runner_pid, host, session_id FROM tasks WHERE id = ?1")
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, Option<i64>, Option<String>, Option<String>, String, String, Option<String>)> =
+            sqlx::query_as("SELECT status, runner_pid, host, session_id, origin, kind, finished_at FROM tasks WHERE id = ?1")
                 .bind(id)
                 .fetch_optional(&mut conn)
                 .await?;
-        Ok(row.map(|(status, runner_pid, host, session_id)| TaskFacts { status, runner_pid, host, session_id }))
+        Ok(row.map(|(status, runner_pid, host, session_id, origin, kind, finished_at)| TaskFacts {
+            status,
+            runner_pid,
+            host,
+            session_id,
+            origin,
+            kind,
+            finished_at,
+        }))
     }
 }
 
@@ -279,6 +359,85 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
             }
         }
         Route::Capabilities | Route::Health => unreachable!(),
+        _ => bail!("a clone route is decided by the clone rule"),
+    }
+    Ok(())
+}
+
+/// The shortest window after a builder task finished as done in which its
+/// clone may still be collected, its result fetched and its build check
+/// run. It must exceed the build check's time limit (`[work]
+/// test_timeout_minutes`) plus a few ticks: the broker uses
+/// [`clone_collect_window`], which derives it from that setting when it is
+/// longer.
+pub const CLONE_COLLECT_WINDOW_MIN: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The window in which a finished builder task's clone may still be
+/// deleted (an item waits for its join; the run-level clean-up retries).
+pub const CLONE_DELETE_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The collect window for a configured build-check time limit: at least
+/// [`CLONE_COLLECT_WINDOW_MIN`], else the limit plus 30 minutes.
+pub fn clone_collect_window(test_timeout_minutes: u32) -> Duration {
+    CLONE_COLLECT_WINDOW_MIN.max(Duration::from_secs(test_timeout_minutes as u64 * 60 + 30 * 60))
+}
+
+/// The task kind whose node requests the clone rule signs: the work
+/// pipeline's builder.
+pub const BUILDER_KIND: &str = "work-build";
+
+/// The broker's rule for a clone route (ADR-049 P8). Pure. Signed only
+/// when all of these hold:
+/// - the request names a task, which exists in the task ledger, has origin
+///   `pipeline` and kind `work-build` (a builder; no other task kind uses
+///   clone routes yet), and is placed on the request's target node;
+/// - reserve, bundle upload and prepare: the task is queued or running;
+/// - collect, the result fetch, the run (its body a build run) and the
+///   run's status: the task is queued or running, or finished as `done`
+///   at most `collect_window` ago;
+/// - delete: the task is queued or running, or finished (in any state) at
+///   most [`CLONE_DELETE_WINDOW`] ago.
+///
+/// The requesting process is not checked: the work pipeline's tick asks,
+/// not the task's worker (the residual is in the ADR-049 notes, "Package
+/// P8").
+pub fn decide_clone(route: &Route, req: &SignRequest, facts: Option<&TaskFacts>, now: chrono::DateTime<chrono::Utc>, collect_window: Duration) -> Result<()> {
+    let Some(task_id) = req.task_id.as_deref().filter(|t| super::is_task_id(t)) else {
+        bail!("a clone request must name its task");
+    };
+    let Some(f) = facts else { bail!("task {task_id} is not in the ledger") };
+    if f.origin != "pipeline" {
+        bail!("task {task_id} is not a work pipeline task");
+    }
+    if f.kind != BUILDER_KIND {
+        bail!("task {task_id} is a {} task; only a builder's clone routes are signed", f.kind);
+    }
+    if f.host.as_deref() != Some(req.target.as_str()) {
+        bail!("task {task_id} is not placed on {}", req.target);
+    }
+    let live = matches!(f.status.as_str(), "queued" | "running");
+    let finished_ago = f
+        .finished_at
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| now.signed_duration_since(t.with_timezone(&chrono::Utc)))
+        .filter(|d| *d >= chrono::Duration::zero());
+    let within = |w: Duration| is_finished(&f.status) && finished_ago.is_some_and(|d| d.to_std().is_ok_and(|d| d <= w));
+    let ok = match route {
+        Route::CloneReserve | Route::CloneUpload(_) | Route::ClonePrepare(_) => live,
+        Route::CloneRun(_) => {
+            let body: super::CloneRun = serde_json::from_str(&req.body).context("the run request is not a clone run")?;
+            if body.kind != super::CommandKind::Build {
+                bail!("a builder task's clone runs only its build command");
+            }
+            live || (f.status == "done" && within(collect_window))
+        }
+        Route::CloneCollect(_) | Route::CloneDownload(_) | Route::CloneRunStatus(_) => live || (f.status == "done" && within(collect_window)),
+        Route::CloneDelete(_) => live || within(CLONE_DELETE_WINDOW),
+        _ => bail!("not a clone route"),
+    };
+    if !ok {
+        bail!("task {task_id} ({}) may no longer use this clone route", f.status);
     }
     Ok(())
 }
@@ -294,6 +453,9 @@ pub struct BrokerPolicy {
     pub ledger: Arc<dyn TaskLedger>,
     /// This broker's instance is a test instance (ADR-049 §6 step 2).
     pub test_instance: bool,
+    /// How long after a builder finished its clone may still be collected
+    /// and checked ([`clone_collect_window`]).
+    pub clone_collect_window: Duration,
 }
 
 impl BrokerPolicy {
@@ -328,7 +490,11 @@ impl BrokerPolicy {
             (_, Some(t)) if !super::is_task_id(t) => None,
             (_, Some(t)) => self.ledger.task(t).await?,
         };
-        decide(&r, req, pid, facts.as_ref())?;
+        if r.is_clone() {
+            decide_clone(&r, req, facts.as_ref(), chrono::Utc::now(), self.clone_collect_window)?;
+        } else {
+            decide(&r, req, pid, facts.as_ref())?;
+        }
         Ok(sign_now(key, req))
     }
 }
@@ -455,7 +621,7 @@ pub(crate) mod tests {
     }
 
     fn running(pid: i64) -> TaskFacts {
-        TaskFacts { status: "running".into(), runner_pid: Some(pid), host: Some("homelab".into()), session_id: Some(SID.into()) }
+        TaskFacts { status: "running".into(), runner_pid: Some(pid), host: Some("homelab".into()), session_id: Some(SID.into()), ..Default::default() }
     }
 
     #[test]
@@ -538,7 +704,7 @@ pub(crate) mod tests {
     async fn the_broker_checks_uid_caller_and_target() {
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(77))]))));
-        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false };
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
         let caps = req("GET", "/v1/capabilities", "", None);
         assert!(p.handle(&key, 501, Some(1), &caps).await.is_ok());
         assert!(p.handle(&key, 502, Some(1), &caps).await.is_err());
@@ -557,7 +723,7 @@ pub(crate) mod tests {
     async fn test_instance_broker_signs_only_test_requests() {
         let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::new())));
-        let live = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false };
+        let live = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
         let test = BrokerPolicy { test_instance: true, ..live_clone(&live) };
         let caps = req("GET", "/v1/capabilities", "", None);
         let caps_test = SignRequest { test_instance: true, ..caps.clone() };
@@ -576,7 +742,7 @@ pub(crate) mod tests {
     }
 
     fn live_clone(p: &BrokerPolicy) -> BrokerPolicy {
-        BrokerPolicy { client_uid: p.client_uid, caller: p.caller.clone(), peers: p.peers.clone(), ledger: p.ledger.clone(), test_instance: p.test_instance }
+        BrokerPolicy { client_uid: p.client_uid, caller: p.caller.clone(), peers: p.peers.clone(), ledger: p.ledger.clone(), test_instance: p.test_instance, clone_collect_window: p.clone_collect_window }
     }
 
     /// The socket round trip, with the real peer credentials of this test
@@ -589,7 +755,7 @@ pub(crate) mod tests {
         let key = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
         let me = std::process::id() as i64;
         let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(HashMap::from([(TASK.to_string(), running(me))]))));
-        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false });
+        let policy = Arc::new(BrokerPolicy { client_uid: current_uid(), caller: "mac".into(), peers: vec!["homelab".into()], ledger, test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN });
         let l = bind(&path).unwrap();
         tokio::spawn(serve(l, key.clone(), policy));
         let b = Broker { socket: path.clone(), require_other_uid: false };
@@ -616,7 +782,148 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let l = SqliteLedger { path: dir.path().join("memory/tasks.db") };
-        assert_eq!(l.task(TASK).await.unwrap(), Some(running(77)));
+        assert_eq!(l.task(TASK).await.unwrap(), Some(TaskFacts { origin: "cli".into(), kind: "general".into(), ..running(77) }));
         assert_eq!(l.task(&"e".repeat(32)).await.unwrap(), None);
+    }
+
+    // ── the clone rule (ADR-049 P8) ────────────────────────────────────
+
+    const CID: &str = "0123456789abcdef0123456789abcdef";
+    const BTASK: &str = "fedcba9876543210fedcba9876543210";
+
+    fn clone_req(method: &str, path: &str, body: &str) -> SignRequest {
+        SignRequest {
+            target: "homelab".into(),
+            caller: "mac".into(),
+            method: method.into(),
+            path: path.into(),
+            body: body.into(),
+            task_id: Some(BTASK.into()),
+            test_instance: false,
+        }
+    }
+
+    fn builder(status: &str, finished_ago: Option<i64>) -> TaskFacts {
+        let now = chrono::Utc::now();
+        TaskFacts {
+            status: status.into(),
+            runner_pid: None,
+            host: Some("homelab".into()),
+            session_id: None,
+            origin: "pipeline".into(),
+            kind: BUILDER_KIND.into(),
+            finished_at: finished_ago.map(|s| (now - chrono::Duration::seconds(s)).to_rfc3339()),
+        }
+    }
+
+    fn build_body() -> String {
+        serde_json::json!({"repo": "acme/widget", "kind": "build", "timeout_secs": 60}).to_string()
+    }
+
+    /// Every clone route, with its method, path and a body.
+    fn clone_routes() -> Vec<(&'static str, Route, SignRequest)> {
+        vec![
+            ("reserve", Route::CloneReserve, clone_req("POST", "/v1/clones", "{}")),
+            ("upload", Route::CloneUpload(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/bundle"), "{}")),
+            ("prepare", Route::ClonePrepare(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/prepare"), "{}")),
+            ("run", Route::CloneRun(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/run"), &build_body())),
+            ("run status", Route::CloneRunStatus(CID.into()), clone_req("GET", &format!("/v1/clones/{CID}/run"), "")),
+            ("collect", Route::CloneCollect(CID.into()), clone_req("POST", &format!("/v1/clones/{CID}/collect"), "{}")),
+            ("fetch", Route::CloneDownload(CID.into()), clone_req("GET", &format!("/v1/clones/{CID}/bundle?offset=0"), "")),
+            ("delete", Route::CloneDelete(CID.into()), clone_req("DELETE", &format!("/v1/clones/{CID}"), "")),
+        ]
+    }
+
+    fn signs(r: &Route, req: &SignRequest, f: &TaskFacts) -> bool {
+        decide_clone(r, req, Some(f), chrono::Utc::now(), CLONE_COLLECT_WINDOW_MIN).is_ok()
+    }
+
+    #[test]
+    fn clone_routes_parse_strictly() {
+        for (name, want, req) in clone_routes() {
+            assert_eq!(route(&req.method, &req.path), Some(want.clone()), "{name}");
+            assert!(want.is_clone(), "{name}");
+        }
+        for (m, p) in [
+            ("POST", "/v1/clones/ABC/prepare"),
+            ("POST", "/v1/clones/0123/prepare"),
+            ("GET", &*format!("/v1/clones/{CID}/bundle?offset=1&x=2")),
+            ("GET", &*format!("/v1/clones/{CID}/bundle")),
+            ("POST", &*format!("/v1/clones/{CID}/write")),
+            ("PUT", &*format!("/v1/clones/{CID}")),
+            ("DELETE", "/v1/clones"),
+        ] {
+            assert_eq!(route(m, p), None, "{m} {p}");
+        }
+    }
+
+    /// Each route per state of a builder task, as the ruling sets them.
+    #[test]
+    fn the_clone_rule_per_route_and_task_state() {
+        let window = CLONE_COLLECT_WINDOW_MIN.as_secs() as i64;
+        // (state, finished seconds ago) → routes signed
+        let cases: Vec<(TaskFacts, &[&str])> = vec![
+            (builder("queued", None), &["reserve", "upload", "prepare", "run", "run status", "collect", "fetch", "delete"]),
+            (builder("running", None), &["reserve", "upload", "prepare", "run", "run status", "collect", "fetch", "delete"]),
+            (builder("done", Some(60)), &["run", "run status", "collect", "fetch", "delete"]),
+            (builder("done", Some(window + 60)), &["delete"]),
+            (builder("done", Some(8 * 24 * 3600)), &[]),
+            (builder("failed", Some(60)), &["delete"]),
+            (builder("cancelled", Some(60)), &["delete"]),
+            (builder("interrupted", Some(6 * 24 * 3600)), &["delete"]),
+            (builder("interrupted", Some(8 * 24 * 3600)), &[]),
+            (builder("done", None), &[]),
+        ];
+        for (f, allowed) in cases {
+            for (name, r, req) in clone_routes() {
+                assert_eq!(signs(&r, &req, &f), allowed.contains(&name), "{name} for {} {:?}", f.status, f.finished_at);
+            }
+        }
+    }
+
+    /// The task conditions: named, in the ledger, a pipeline builder, on the
+    /// target node; a run of the test command is never signed for a builder.
+    #[test]
+    fn the_clone_rule_checks_the_task() {
+        let ok = builder("running", None);
+        for (name, r, req) in clone_routes() {
+            assert!(signs(&r, &req, &ok), "{name}");
+            let unnamed = SignRequest { task_id: None, ..req.clone() };
+            assert!(decide_clone(&r, &unnamed, Some(&ok), chrono::Utc::now(), CLONE_COLLECT_WINDOW_MIN).is_err(), "{name}: no task");
+            assert!(decide_clone(&r, &req, None, chrono::Utc::now(), CLONE_COLLECT_WINDOW_MIN).is_err(), "{name}: not in the ledger");
+            for bad in [
+                TaskFacts { origin: "operator".into(), ..ok.clone() },
+                TaskFacts { origin: "whatsapp-dm".into(), ..ok.clone() },
+                TaskFacts { kind: "work-review".into(), ..ok.clone() },
+                TaskFacts { kind: "general".into(), ..ok.clone() },
+                TaskFacts { host: Some("laptop".into()), ..ok.clone() },
+                TaskFacts { host: None, ..ok.clone() },
+            ] {
+                assert!(!signs(&r, &req, &bad), "{name}: {bad:?}");
+            }
+        }
+        let run = Route::CloneRun(CID.into());
+        let tests = clone_req("POST", &format!("/v1/clones/{CID}/run"), &serde_json::json!({"repo": "acme/widget", "kind": "tests", "timeout_secs": 60}).to_string());
+        assert!(!signs(&run, &tests, &ok));
+        let with_command =
+            clone_req("POST", &format!("/v1/clones/{CID}/run"), &serde_json::json!({"repo": "acme/widget", "kind": "build", "timeout_secs": 60, "command": "x"}).to_string());
+        assert!(!signs(&run, &with_command, &ok));
+        // The window follows a longer configured build-check limit.
+        assert_eq!(clone_collect_window(30), CLONE_COLLECT_WINDOW_MIN);
+        assert_eq!(clone_collect_window(240), Duration::from_secs(240 * 60 + 30 * 60));
+    }
+
+    /// Through the broker: a clone route of a live builder is signed, any
+    /// other task's is refused.
+    #[tokio::test]
+    async fn the_broker_signs_clone_routes_by_the_rule() {
+        let ledger = Arc::new(FixedLedger(std::sync::Mutex::new(Default::default())));
+        ledger.0.lock().unwrap().insert(BTASK.to_string(), builder("running", None));
+        let p = BrokerPolicy { client_uid: 501, caller: "mac".into(), peers: vec!["homelab".into()], ledger: ledger.clone(), test_instance: false, clone_collect_window: CLONE_COLLECT_WINDOW_MIN };
+        let key = Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap();
+        let req = clone_req("POST", &format!("/v1/clones/{CID}/prepare"), "{}");
+        assert!(p.handle(&key, 501, Some(4242), &req).await.is_ok());
+        ledger.0.lock().unwrap().insert(BTASK.to_string(), TaskFacts { origin: "operator".into(), ..builder("running", None) });
+        assert!(p.handle(&key, 501, Some(4242), &req).await.is_err());
     }
 }

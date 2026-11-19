@@ -63,6 +63,10 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
     if let Some(why) = join_items(ctx, run).await? {
         return run_states::block(ctx, run, RS::Building, RE::ItemFailed, &why).await;
     }
+    // Clones on nodes that are no longer needed: joined items, and items
+    // that moved elsewhere (P8). A node that does not answer keeps its
+    // record for the next pass and the run-level clean-up.
+    super::remote::drop_finished(ctx, run).await?;
     let items = store::items(&ctx.db, run.id).await?;
     if !items.is_empty() && items.iter().all(|i| i.state == ItemState::Joined.as_str()) {
         let integ = store::integration(&ctx.db, run.id).await?.integration_sha.unwrap_or_default();
@@ -144,6 +148,20 @@ async fn clear_stale_claim(ctx: &Ctx, item: &store::Item, claim: &str) -> Result
 /// when another process claimed the item first.
 async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store::Item]) -> Result<bool> {
     let Some(claim) = store::claim_item_slot(&ctx.db, item.id).await? else { return Ok(false) };
+    // Where the item builds (P8): here, on a node, or later.
+    let node = match super::remote::place_item(ctx, run, item).await {
+        Ok(super::remote::Place::Local) => None,
+        Ok(super::remote::Place::Node(n)) => Some(n),
+        Ok(super::remote::Place::Wait(why)) => {
+            tracing::info!(run = run.id, item = item.seq, why = %why, "work: no machine fits the item now; it waits");
+            store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            return Ok(false);
+        }
+        Err(e) => {
+            store::release_item_claim(&ctx.db, item.id, &claim).await?;
+            return Err(e);
+        }
+    };
     let started = async {
         let base = if deps.is_empty() && item.kind == "plan" {
             run.base_sha.clone().context("the run has no base commit")?
@@ -156,7 +174,9 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
         // A further turn of the same item (after a failed build check or an
         // ended task) continues in its clone, with the builder's work; a
         // first turn, or a changed base, gets a fresh clone.
-        let reuse = item.base_sha.as_deref() == Some(base.as_str())
+        let reuse = node.is_none()
+            && item.host.is_none()
+            && item.base_sha.as_deref() == Some(base.as_str())
             && item.clone_path.as_deref() == Some(wt.to_string_lossy().as_ref())
             && wt.is_dir();
         // A resolve item's clone gets the conflicted tree in its files, once,
@@ -167,7 +187,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 bail!("the conflict of item {} was computed on another integration commit", conflicted.seq);
             }
         }
-        if !reuse {
+        if node.is_none() && !reuse {
             git::prepare_clone_at(&mirror, &wt, &base, &item_base_ref(run, item)).await?;
             if let Some((_, c)) = &resolving {
                 git::write_tree_into_clone(&mirror, &wt, &c.conflict_ref).await?;
@@ -203,26 +223,41 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                     (crate::work::levels::LEVEL_LINK.to_string(), item.level.clone()),
                     ("claim".to_string(), claim.clone()),
                 ],
-                workdir: Some(wt.clone()),
+                // On a node: no folder yet; the node reserves it and the
+                // task gets it before it starts (P8).
+                workdir: if node.is_some() { None } else { Some(wt.clone()) },
                 profile: WorkerProfile::Code,
                 agent,
-                host_pin: None,
+                host_pin: node.clone(),
                 requirements: Default::default(),
             },
             &Scope::Operator,
         )
         .await?;
-        if !store::start_item(&ctx.db, item.id, &claim, &task.id, &wt.to_string_lossy(), &base).await? {
+        let folder = match &node {
+            None => wt.to_string_lossy().into_owned(),
+            Some(n) => match super::remote::prepare(ctx, run, item, &task.id, n, &base).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
+                    // This node failed the item: the next turn goes elsewhere.
+                    super::remote::avoid(ctx, item.id, n).await?;
+                    return Err(e.context(format!("making the clone of item {} on node {n}", item.seq)));
+                }
+            },
+        };
+        if !store::start_item(&ctx.db, item.id, &claim, &task.id, &folder, &base, node.as_deref()).await? {
             // The item moved meanwhile (a cancel): the task and the clone
-            // made here go (review P7-03).
+            // made here go (review P7-03); a clone on a node goes with the
+            // run-level clean-up, which deletes every recorded node clone.
             let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
-            if !reuse && std::fs::symlink_metadata(&wt).is_ok() {
+            if node.is_none() && !reuse && std::fs::symlink_metadata(&wt).is_ok() {
                 git::remove_clone(&wt)?;
             }
             bail!("item {} of run #{} changed while its builder was created", item.seq, run.id);
         }
         ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
-        tracing::info!(run = run.id, item = item.seq, task = task.short_id(), level = %item.level, "work: builder started");
+        tracing::info!(run = run.id, item = item.seq, task = task.short_id(), level = %item.level, node = ?node, "work: builder started");
         anyhow::Ok(())
     }
     .await;
@@ -322,13 +357,22 @@ thread_local! {
 /// `run` endpoint); until then an item always has its clone on the control
 /// plane.
 async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration) -> Result<git::CommandRun> {
-    if let Some(node) = item.host.as_deref() {
-        bail!("item {} has its clone on node {node}; the build check on a node comes with package P8", item.seq);
-    }
     let repo = repo_cfg(ctx, run)?;
     let Some(command) = repo.build_check_command() else {
         return Ok(git::CommandRun { status: "not_run", output: String::new(), sandboxed: false });
     };
+    if let Some(node) = item.host.as_deref() {
+        // On the node, in the item's clone, with the node's own command
+        // (P4's run route). A node that fails the call fails this check;
+        // the next turn goes elsewhere (P8).
+        return match super::remote::build_check(ctx, run, item, timeout).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                super::remote::avoid(ctx, item.id, node).await?;
+                Ok(git::CommandRun { status: "failed", output: format!("the build check on node {node} failed: {e:#}"), sandboxed: false })
+            }
+        };
+    }
     // The check runs on exactly the imported commit, in a checkout Nucleus
     // makes from the mirror and removes afterwards (P9): what the command
     // writes never enters the builder's clone, so a later import cannot
@@ -367,6 +411,11 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
         Err(e) => (false, e.clone()),
     };
     if !done {
+        // A builder on a node that ended without a result: its next turn
+        // goes to another place (P8, the P5 retry rule).
+        if let Some(n) = item.host.as_deref() {
+            super::remote::avoid(ctx, item.id, n).await?;
+        }
         let attempts = item.attempts + 1;
         let set = vec![
             ("attempts", Val::from(attempts)),
@@ -387,6 +436,29 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
     match collect(ctx, run, item, &id).await {
         Ok(true) => Ok(()),
         Ok(false) => store::return_collect_claim(&ctx.db, item.id, &claim).await,
+        Err(e) if item.host.is_some() => {
+            // The node failed the collection (it did not answer, or answered
+            // an error): this turn ends, and the next goes elsewhere (P8).
+            let node = item.host.clone().unwrap_or_default();
+            super::remote::avoid(ctx, item.id, &node).await?;
+            let why = format!("collecting from node {node} failed: {e:#}");
+            let attempts = item.attempts + 1;
+            let set = vec![
+                ("attempts", Val::from(attempts)),
+                ("error", Val::from(clip(&why, 2_000))),
+                ("current_task_id", Val::Text(None)),
+                ("last_task_id", Val::from(id.clone())),
+            ];
+            let (ev, reason) = if attempts < MAX_ITEM_ATTEMPTS {
+                (ItemEvent::TaskEndedAttemptsLeft, format!("{why}; attempt {attempts} of {MAX_ITEM_ATTEMPTS}"))
+            } else {
+                (ItemEvent::GaveUp, format!("{why}; no attempt left"))
+            };
+            if !store::advance_item(&ctx.db, item.id, ItemState::Building, ev, Who::Code, &clip(&reason, 2_000), set).await? {
+                store::return_collect_claim(&ctx.db, item.id, &claim).await?;
+            }
+            Ok(())
+        }
         Err(e) => {
             store::return_collect_claim(&ctx.db, item.id, &claim).await?;
             Err(e)
@@ -403,6 +475,7 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
     let mirror = git::mirror_path(&wd, &run.repo);
     let remote = remote_for(ctx, &run.repo)?;
     let wt = PathBuf::from(item.clone_path.as_deref().context("a building item has no clone")?);
+    let _ = &wt;
     let base = item.base_sha.clone().context("a building item has no base commit")?;
     let limits = git::ImportLimits {
         max_files: ctx.cfg.import_max_files,
@@ -425,7 +498,12 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
     // A resolve item's tracked paths come from the recorded conflicted tree
     // (review P7-01); its parent stays the integration commit.
     let tracked = if item.kind == "resolve" { Some(resolved_by(ctx, run, item).await?.1.tree) } else { None };
-    let moved = match git::import_tracked(&mirror, &remote, &wt, &base, tracked.as_deref(), &target, &tag, &spec, &limits).await {
+    let imported = match item.host.as_deref() {
+        // On a node: imported there, verified here (P8).
+        Some(_) => super::remote::collect(ctx, run, item, &id, &spec, &limits, &target).await,
+        None => git::import_tracked(&mirror, &remote, &wt, &base, tracked.as_deref(), &target, &tag, &spec, &limits).await,
+    };
+    let moved = match imported {
         Ok(Some(sha)) => {
             store::advance_item(
                 &ctx.db,
@@ -778,7 +856,10 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
     if let Ok(wd) = clones_dir(ctx) {
         let mut dirs = vec![tests_dir(&wd, run), review_dir(&wd, run)];
         for it in &items {
-            dirs.extend(it.clone_path.iter().map(PathBuf::from));
+            // A clone on a node is deleted on that node (below), never here.
+            if it.host.is_none() {
+                dirs.extend(it.clone_path.iter().map(PathBuf::from));
+            }
             dirs.extend(item_clone(ctx, run, it).ok());
             dirs.push(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}", run.id, it.seq)));
         }
@@ -791,6 +872,8 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
             }
         }
     }
+    // Clones on nodes (P8): what a node did not confirm is left over.
+    found.extend(super::remote::drop_all(ctx, run).await?);
     // Refs, each with the commit this run recorded for it.
     let wd = clones_dir(ctx).ok();
     let mirror = match (wd.as_ref(), remote_for(ctx, &run.repo)) {

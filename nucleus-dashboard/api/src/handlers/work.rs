@@ -342,6 +342,10 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         agents: Default::default(),
         merge_reviewer: None,
         test_instance: s.test_instance,
+        // No node clients: the dashboard's actions start `nucleus work
+        // tick`, which places and follows builders; a clean-up this context
+        // cannot finish on a node is finished by the tick.
+        nodes: Default::default(),
     })
 }
 
@@ -938,6 +942,7 @@ mod tests {
             env_pass: vec![],
             live_paths: vec![],
             allow_binary_files: false,
+            requires: vec![],
         });
         let st = Arc::new(st);
         let app = router(st.clone());

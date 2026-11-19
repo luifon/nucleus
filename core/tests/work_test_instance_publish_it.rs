@@ -94,6 +94,7 @@ async fn result_modes_on_a_test_instance() {
         env_pass: vec![],
         live_paths: vec![],
         allow_binary_files: false,
+        requires: vec![],
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -114,6 +115,7 @@ async fn result_modes_on_a_test_instance() {
         agents: Default::default(),
         merge_reviewer: Some(Arc::new(FakeMergeReviewer)),
         test_instance: true,
+        nodes: Default::default(),
     };
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);
     let before = tools::spawn_log().len();

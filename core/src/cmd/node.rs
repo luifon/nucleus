@@ -134,6 +134,9 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 peers: cfg.peers.iter().map(|p| p.name.clone()).collect(),
                 ledger: Arc::new(signer::SqliteLedger { path: crate::config::expand_home(db) }),
                 test_instance: cfg.test_instance,
+                // ADR-049 P8: the build check's time limit decides how long
+                // a finished builder's clone may still be collected.
+                clone_collect_window: signer::clone_collect_window(settings.work.test_timeout_minutes),
             });
             let path = crate::config::expand_home(socket);
             let listener = signer::bind(&path)?;
