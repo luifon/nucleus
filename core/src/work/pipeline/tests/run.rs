@@ -2446,3 +2446,75 @@ async fn an_item_built_by_two_runners_in_turn_has_no_independent_review_by_eithe
     let facts = store::gate_facts(&f.ctx.db, 1).await.unwrap();
     assert_eq!(facts.independent_high, None, "codex built part of it");
 }
+
+// ── the join of C10 and C1/C2 (ADR-049) ─────────────────────────────────
+
+/// A learned knowledge change of the run's repository, applied now (C10).
+async fn learned_change(f: &Fixture) -> sqlx::SqlitePool {
+    let pool = crate::skill_learner::open(&f.ctx.ws).await.unwrap();
+    sqlx::query(
+        "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, previous_text, new_text, reviewer, review_json, local_day, applied_at, repository)
+         VALUES ('knowledge', 'widget', 1, '/nowhere/knowledge.md', 'old', 'new', 'code', '{}', 'd', ?1, 'acme/widget')",
+    )
+    .bind(crate::timestamp::now())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
+async fn revert_state(pool: &sqlx::SqlitePool) -> (Option<String>, Option<String>) {
+    sqlx::query_as("SELECT reverted_at, revert_error FROM auto_edits").fetch_one(pool).await.unwrap()
+}
+
+/// The join: a builder stopped by an install (C1) or refused for its model
+/// (C2) is not a failed item, so no learned change is reverted (C10); a
+/// failed item does try to revert (here the file is missing, so the revert
+/// is recorded as not done).
+#[tokio::test]
+async fn only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_model_refusal() {
+    tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        // An install stops the builder.
+        let f = fixture().await;
+        let learned = learned_change(&f).await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        tick(&f).await;
+        let id = items(&f).await[0].current_task_id.clone().expect("a builder");
+        tasks::finish_for_tests(&f.ctx.tasks_db, &id, TaskStatus::Interrupted, None, Some(tasks::INTERRUPTED_BY_INSTALL)).await.unwrap();
+        tick(&f).await;
+        tick(&f).await;
+        assert_ne!(items(&f).await[0].state, ItemState::Failed.as_str());
+        assert_eq!(revert_state(&learned).await, (None, None), "an install stop reverts nothing");
+
+        // The builder's model cannot start.
+        let f = fixture().await;
+        write_fallback_table(&f);
+        let learned = learned_change(&f).await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        tick(&f).await;
+        let id = items(&f).await[0].current_task_id.clone().expect("a builder");
+        tasks::finish_for_tests(&f.ctx.tasks_db, &id, TaskStatus::Failed, None, Some(&crate::models::unavailable_text(Some("m-hard")))).await.unwrap();
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].attempts, 0);
+        assert_eq!(revert_state(&learned).await, (None, None), "a model refusal reverts nothing");
+
+        // A failed item: the revert runs.
+        let f = fixture().await;
+        let learned = learned_change(&f).await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        tick(&f).await;
+        for _ in 0..3 {
+            if let Some(id) = items(&f).await[0].current_task_id.clone() {
+                tasks::finish_for_tests(&f.ctx.tasks_db, &id, TaskStatus::Failed, None, Some("broken")).await.unwrap();
+            }
+            tick(&f).await;
+            tick(&f).await;
+        }
+        assert_eq!(items(&f).await[0].state, ItemState::Failed.as_str());
+        let (reverted, error) = revert_state(&learned).await;
+        assert!(reverted.is_some() || error.is_some(), "a failed item tries the revert");
+    })
+    .await
+    .expect("time limit");
+}

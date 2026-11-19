@@ -7584,3 +7584,36 @@ deadline, then 10/10). `npm run check:api` clean.
   --session`); restart the bots after the install.
 - `nucleus usage limits` shows the period's highest share; `--forget-period`
   is new.
+
+## The join of C8, C4 and C10 with the main branch (luifon/swarm-join)
+
+`luifon/swarm-join` starts at c8a810c9 (C11 and its fix round, C2's fix
+round, C1 with its fix round, C3) and carries the five commits of
+`luifon/swarm-c8` in order, not squashed.
+
+- Resolved by hand: `nucleus/src/main.rs`, where C1's install-gate arm (a
+  task worker refused by the install gate records it) and C4's status line
+  arm (a refused status line command prints the fixed text) both act on a
+  refused start: both are kept, the status line arm after C1's record, for
+  the restore gate and for the start gate. `docs/ADR-049-implementation-notes.md`:
+  both sides' sections kept, the main branch's first.
+- Every database these packages open goes through `db::open` or
+  `db::open_read_only`, so C1's install gate and schema fence apply
+  (`db::admit`); skill_learner.db (now versions 1–14) and usage.db (1–2) are
+  registered in `nucleus/src/schemas.rs` through their `SCHEMA` constants.
+  The files in `memory/usage-limits` and `memory/logs` are not databases
+  (`crate::memdir`).
+- The `--settings` block of `build_claude_args` (`c4_settings`) and the
+  TypeScript `sandboxSettings --session` call sit next to C2's
+  fallback-model and model-message changes; neither touches the other.
+- C10's one call in `run.rs` `step_building` is inside the failed-item
+  block. A builder stopped by an install (C1) or refused for its recorded
+  model (C2) goes back to `ready` in `follow_builder` before it can be
+  failed, so it never reverts a learned change. Test
+  `only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_model_refusal`.
+- Codex sessions (C3, windowless) are started by the Codex runner, not by
+  `build_claude_args`: they get no `--settings`, so no status line and no
+  Skill hook. A Codex run therefore adds no limit reading (Codex's own
+  limits come from its logs through `usage refresh`, ADR-034) and no skill
+  record (it loads no Claude Code skills). The guard of C5 counts only the
+  Claude Code subscription's reading.
