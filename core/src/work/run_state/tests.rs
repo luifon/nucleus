@@ -33,6 +33,9 @@ fn all_run_events() -> Vec<RunEvent> {
         E::DefaultBranchMoved,
         E::BranchPushed,
         E::DraftPrOpened,
+        E::SandboxSetup,
+        E::EarlierPrFound,
+        E::PublicationUnclear,
         E::MergePushed,
         E::PrMerged,
         E::PrClosed,
@@ -49,7 +52,7 @@ fn all_run_events() -> Vec<RunEvent> {
     }
     // Every kind is covered (a new event must be added here).
     let kinds: HashSet<RunEventKind> = v.iter().map(|e| e.kind()).collect();
-    assert_eq!(kinds.len(), 35, "a run event kind is missing from the test list");
+    assert_eq!(kinds.len(), 38, "a run event kind is missing from the test list");
     v
 }
 
@@ -71,8 +74,8 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     let code = &[Who::Code][..];
     let op = &[Who::Operator][..];
     add(&[Queued], E::Prepared, code, Planning);
-    add(&[Queued, Planning, Building], E::HiddenFound, code, Held);
-    for s in [Queued, Planning, Building] {
+    add(&[Queued, Planning, Building, Reviewing, Publishing], E::HiddenFound, code, Held);
+    for s in [Queued, Planning, Building, Reviewing, Publishing] {
         add(&[Held], E::Released { held_in: s }, op, s);
     }
     add(&[Planning], E::PlanProposed, &[Who::Lead], Planning);
@@ -97,6 +100,11 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     add(&[Publishing], E::DefaultBranchMoved, code, Building);
     add(&[Publishing], E::BranchPushed, code, Finished);
     add(&[Publishing], E::DraftPrOpened, code, InReview);
+    // The P11 fix round: a sandbox setup failure (P11-05) and migration
+    // 26's publication lookup (P11-02).
+    add(&[Building, Testing], E::SandboxSetup, code, Blocked);
+    add(&[Queued, Planning, Building, Testing, Reviewing, Publishing], E::EarlierPrFound, code, InReview);
+    add(&[Queued, Planning, Building, Testing, Reviewing, Publishing], E::PublicationUnclear, code, Blocked);
     add(&[Publishing], E::MergePushed, code, Merged);
     add(&[InReview, NotMerged], E::PrMerged, code, Merged);
     add(&[InReview], E::PrClosed, code, NotMerged);

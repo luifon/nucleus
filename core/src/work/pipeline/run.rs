@@ -223,7 +223,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 let evidence = resolve_evidence(&mirror, conflicted, c).await?;
                 briefs::resolve_brief(run, &goal, item, conflicted, &joined, &c.files, &evidence, repo.test_command.as_deref())?
             }
-            None => briefs::builder_brief(run, &goal, item, deps, repo.test_command.as_deref())?,
+            None => briefs::builder_brief(run, &goal, item, deps, repo.test_command.as_deref(), reuse || node.is_some())?,
         };
         if !source_unchanged(ctx, run, &what, &first).await? {
             return anyhow::Ok(false);
@@ -350,8 +350,16 @@ async fn check_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
         ("build_status", Val::from(res.status.to_string())),
         ("build_output", Val::from(output)),
         ("build_sandboxed", Val::from(res.sandboxed as i64)),
+        ("build_sandbox_rule", Val::from(crate::work::gates::SANDBOX_PROOF_VERSION)),
         ("current_task_id", Val::Text(None)),
     ];
+    // A failure of the sandbox's setup is not the builder's to fix (review
+    // P11-05): the item keeps its state and attempts, the run is blocked
+    // with what to set.
+    if let Some(what) = sandbox_setup_failure(&res, build_or_test(ctx, run)) {
+        store::release_item_claim(&ctx.db, item.id, &claim).await?;
+        return run_states::block(ctx, run, RS::Building, RE::SandboxSetup, &sandbox_setup_reason(&run.repo, "build check", &what)).await;
+    }
     let (ev, reason) = match res.status {
         "passed" => (ItemEvent::BuildPassed, "the build check passed".to_string()),
         // No build and no test command: allowed only for a one-item plan
@@ -897,12 +905,10 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
             }
         }
     }
-    // Leftover processes of the run's repository commands (review P9-03).
+    // Leftover processes of the run's repository commands (review P11-01):
+    // only the groups and marked processes the commands' records name.
     if let Ok(wd) = clones_dir(ctx) {
-        // By the folders' names as text (review S-06): the check and test
-        // checkouts are removed when their command returns.
-        let prefix = crate::sandbox::command::run_prefix(&git::repo_dir(&wd, &run.repo), run.id);
-        let killed = crate::sandbox::command::kill_marked(&[prefix]);
+        let killed = crate::sandbox::command::end_leftovers(&git::repo_dir(&wd, &run.repo), run.id);
         if killed > 0 {
             found.push(format!("{killed} leftover command process(es)"));
         }
@@ -1080,6 +1086,80 @@ fn short(sha: &str) -> &str {
     &sha[..12.min(sha.len())]
 }
 
+/// The command a build check runs: the repository's build command, else
+/// its test command.
+fn build_or_test<'a>(ctx: &'a Ctx, run: &Run) -> Option<&'a str> {
+    let r = ctx.cfg.repo(&run.repo)?;
+    r.build_command.as_deref().or(r.test_command.as_deref())
+}
+
+/// Why a failed command run inside the sandbox failed because of the
+/// sandbox's setup, when code can tell (review P11-05); `None` otherwise
+/// (the failure is the code's, for a builder). Recognized, only in a
+/// failed or timed-out run that ran inside the sandbox:
+/// - a line the sandbox tool itself wrote (`sandbox-exec:`, `bwrap:`);
+/// - the command's first program not found (`<program>: command not
+///   found`, `<program>: not found`, or `<program>: No such file or
+///   directory` naming exactly that program);
+/// - `Operation not permitted` or `Permission denied` on an absolute path
+///   outside the checkout (the sandbox's refusal as programs report it).
+///   A test that prints such a line about a path outside its checkout on
+///   purpose is read the same way.
+pub(super) fn sandbox_setup_failure(res: &git::CommandRun, command: Option<&str>) -> Option<String> {
+    if res.status == "passed" || res.status == "not_run" || !res.inside_sandbox {
+        return None;
+    }
+    let program = command.and_then(first_program);
+    for line in res.output.lines() {
+        let l = line.trim();
+        if l.starts_with("sandbox-exec:") || l.starts_with("bwrap:") {
+            return Some(format!("the sandbox tool reported \"{}\"", clip(l, 200)));
+        }
+        if let Some(p) = &program {
+            let named = |tail: &str| l.ends_with(&format!("{p}: {tail}")) || l.ends_with(&format!("{p}: {tail}.")) ;
+            if named("command not found") || named("not found") || named("No such file or directory") {
+                return Some(format!("the program {p} is not available inside the sandbox"));
+            }
+        }
+        if l.contains("Operation not permitted") || l.contains("Permission denied") {
+            if let Some(path) = outside_path(l) {
+                return Some(format!("the sandbox refused access to {path}"));
+            }
+        }
+    }
+    None
+}
+
+/// The first program a command line starts: its first word after leading
+/// `NAME=value` assignments and an `env` word.
+fn first_program(command: &str) -> Option<String> {
+    command
+        .split_whitespace()
+        .find(|w| !(w.contains('=') && !w.starts_with('/') && !w.starts_with('.')) && Path::new(w).file_name().is_none_or(|n| n != "env"))
+        .map(|w| w.trim_matches(|c| c == '\'' || c == '"').to_string())
+}
+
+/// The first absolute path in `line` that is not under a command checkout
+/// or its private folder (both are under the clones folder's
+/// `run-<r>-check-` / `run-<r>-tests-` names, and inside the sandbox they
+/// are the only writable places).
+fn outside_path(line: &str) -> Option<String> {
+    line.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | ')' | ','))
+        .map(|w| w.trim_end_matches(':'))
+        .find(|w| w.starts_with('/') && w.len() > 1 && !w.contains("/run-") && !w.starts_with("/dev/"))
+        .map(|w| clip(w, 200))
+}
+
+/// The reason a run is blocked for a sandbox setup failure: what failed and
+/// what to set.
+fn sandbox_setup_reason(repo: &str, what: &str, why: &str) -> String {
+    format!(
+        "sandbox-setup: the {what} failed because {why}; no builder was given this. Add the folders the command needs to \
+         sandbox_read_paths of {repo} in nucleus.toml (or sandbox_network = true when it downloads), see `nucleus sandbox \
+         doctor`, then retry"
+    )
+}
+
 /// Run the tests on the integration commit once: claim the run's slot
 /// (compare-and-set, so two ticks never run them twice), run, and record
 /// the result only while the slot and the integration commit are
@@ -1108,6 +1188,11 @@ async fn run_tests(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<boo
             return Err(e);
         }
     };
+    if let Some(what) = sandbox_setup_failure(&res, ctx.cfg.repo(&run.repo).and_then(|r| r.test_command.as_deref())) {
+        store::release_claim(&ctx.db, run.id, &claim).await?;
+        run_states::block(ctx, run, RS::Testing, RE::SandboxSetup, &sandbox_setup_reason(&run.repo, "test run", &what)).await?;
+        return Ok(false);
+    }
     let output = crate::secret_filter::CredentialRules::from_workspace(&ctx.ws).redact(&res.output).text;
     // A crash before this write leaves the claim: the tests run again
     // after it is released.
@@ -1480,12 +1565,16 @@ async fn independent_review_inner(ctx: &Ctx, run: &Run, mirror: &Path, integ: &s
     let Some(diff) = git::diff_text(mirror, &base, integ, ctx.cfg.scan_max_bytes).await? else {
         return Ok(Some(format!("the diff is larger than [work] scan_max_bytes ({} bytes)", ctx.cfg.scan_max_bytes)));
     };
-    let Some((goal, _)) = review_source(ctx, run, "the independent review").await? else {
+    let Some((goal, first)) = review_source(ctx, run, "the independent review").await? else {
         return Ok(Some("the issue changed or stopped the run before the independent review".into()));
     };
     let all = store::items(&ctx.db, run.id).await?;
     let items: Vec<&store::Item> = all.iter().collect();
     let (system, prompt) = briefs::merge_review_text(run, &goal, &items, &diff, integ);
+    // The second read, right before the reviewer is called (review P11-08).
+    if !source_unchanged(ctx, run, "the independent review", &first).await? {
+        return Ok(Some("the issue changed or stopped the run before the independent review".into()));
+    }
     use crate::skill_learner::auto_edit::ReviewerResult;
     let reply = match reviewer.review(&system, &prompt).await {
         ReviewerResult::Reply(t) => t,

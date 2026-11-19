@@ -4144,3 +4144,296 @@ async fn a_task_running_at_migration_25_is_cancelled_by_the_next_tick() {
     assert!(done.is_some());
     assert!(store::v25::pending_cancels(&f.ctx.db).await.unwrap().is_empty());
 }
+
+// ── the second live read (review P11-06) ──────────────────────────────────
+
+/// After the first live read of a step (its timeline call), the issue at
+/// GitHub is touched: only the step's second read, right before the start
+/// or the write, can see it.
+fn touch_issue_after_first_read(f: &Fixture) {
+    f.gh.after("issues/1/timeline", |gh| {
+        let touched = serde_json::json!({ "number": 1, "title": "Issue 1", "body": "body", "state": "open",
+            "labels": [{ "name": "nucleus" }], "updated_at": "2026-09-24T12:00:00Z" });
+        gh.set("repos/acme/widget/issues/1$", true, &touched.to_string(), "");
+    });
+}
+
+/// One step of run #1, without the tick's poll.
+async fn step1(f: &Fixture) {
+    super::run_states::step_run(&f.ctx, &run1(f).await, &mut TickReport::default()).await;
+}
+
+#[tokio::test]
+async fn a_change_after_the_first_read_stops_the_lead_turn() {
+    let f = fixture().await;
+    accept(&f, 1).await;
+    tick(&f).await;
+    finish_current(&f, TaskStatus::Done, Some("Which format do you want?"), None).await;
+    tick(&f).await;
+    reply(&f.ctx, 1, "JSON", "dashboard").await.unwrap();
+    touch_issue_after_first_read(&f);
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!(it.stage(), RunState::Planning);
+    assert!(it.error.as_deref().unwrap_or_default().contains("changed while Nucleus prepared the lead's turn"), "{:?}", it.error);
+    assert_eq!(kinds(&f, 1).await, ["work-lead"], "no second lead turn");
+}
+
+#[tokio::test]
+async fn a_change_after_the_first_read_stops_the_builder_start() {
+    let f = fixture().await;
+    accept(&f, 1).await;
+    to_approved(&f).await;
+    touch_issue_after_first_read(&f);
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert!(it.error.as_deref().unwrap_or_default().contains("changed while Nucleus prepared item 1's builder"), "{:?}", it.error);
+    assert_eq!(builder_count(&f).await, 0, "no builder task");
+}
+
+#[tokio::test]
+async fn a_change_after_the_first_read_stops_the_reviewer_start() {
+    let f = fixture().await;
+    accept(&f, 1).await;
+    to_building(&f).await;
+    build_item(&f, "Fixed the typo in README.md.").await;
+    for _ in 0..4 {
+        if run1(&f).await.stage() == RunState::Reviewing {
+            break;
+        }
+        step1(&f).await;
+    }
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), it.current_task_id.as_deref()), (RunState::Reviewing, None), "{:?}", it.error);
+    touch_issue_after_first_read(&f);
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert!(it.error.as_deref().unwrap_or_default().contains("changed while Nucleus prepared the review"), "{:?}", it.error);
+    assert!(!kinds(&f, 1).await.iter().any(|k| k == "work-review"), "no reviewer task");
+}
+
+#[tokio::test]
+async fn a_change_after_the_first_read_stops_the_push() {
+    let f = fixture().await;
+    to_publishing(&f).await;
+    // The clean review is recorded first; the run is then in publishing.
+    for _ in 0..3 {
+        if run1(&f).await.stage() == RunState::Publishing {
+            break;
+        }
+        step1(&f).await;
+    }
+    assert_eq!(run1(&f).await.stage(), RunState::Publishing, "{:?}", run1(&f).await.error);
+    assert!(!remote_has(&f, "nucleus/run-1"));
+    touch_issue_after_first_read(&f);
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!(it.stage(), RunState::Publishing);
+    assert!(it.error.as_deref().unwrap_or_default().contains("changed while Nucleus prepared the push"), "{:?}", it.error);
+    assert!(!remote_has(&f, "nucleus/run-1"), "nothing was pushed");
+}
+
+// ── migration 26's publication lookup (review P11-02) ────────────────────
+
+/// Run #1 in building with its builder started, marked as migration 26
+/// marks an old pull-request run without a recorded pull request.
+async fn marked_for_lookup(f: &Fixture) {
+    accept(f, 1).await;
+    to_building(f).await;
+    sqlx::query("UPDATE runs SET publication_lookup = 'nucleus/item-1', branch = 'nucleus/item-1' WHERE id = 1").execute(&f.ctx.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_earlier_pull_request_is_found_and_nothing_is_published_again() {
+    let f = fixture().await;
+    let ours = serde_json::json!([{ "url": "https://example.invalid/acme/widget/pull/41", "number": 41, "headRefName": "nucleus/item-1",
+        "headRepository": { "name": "widget" }, "headRepositoryOwner": { "login": "acme" }, "author": { "login": "nucleus-bot" } }]);
+    f.gh.set("--head nucleus/item-1", true, &ours.to_string(), "");
+    marked_for_lookup(&f).await;
+    let builder = store::items(&f.ctx.db, 1).await.unwrap()[0].current_task_id.clone();
+    assert!(builder.is_some(), "a builder runs");
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!(it.stage(), RunState::InReview, "{:?}", it.error);
+    assert_eq!((it.pr_url.as_deref(), it.branch.as_deref()), (Some("https://example.invalid/acme/widget/pull/41"), Some("nucleus/item-1")));
+    assert_eq!(store::publication_lookup(&f.ctx.db, 1).await.unwrap(), None);
+    assert!(!remote_has(&f, "nucleus/run-1"), "nothing pushed");
+    assert_eq!(f.gh.calls_with("pr create"), 0, "no second pull request");
+    assert_eq!(f.gh.calls_with("issue comment 1"), 1, "the comment the earlier build did not post");
+    let t = tasks::get(&f.ctx.tasks_db, builder.as_deref().unwrap(), &Scope::Operator).await.unwrap();
+    assert!(!matches!(t.status.as_str(), "running" | "queued"), "the builder was stopped: {}", t.status);
+}
+
+#[tokio::test]
+async fn no_earlier_pull_request_and_no_old_branch_lets_the_run_continue() {
+    let f = fixture().await;
+    marked_for_lookup(&f).await;
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), store::publication_lookup(&f.ctx.db, 1).await.unwrap()), (RunState::Building, None), "{:?}", it.error);
+    assert_eq!(f.gh.calls_with("--head nucleus/item-1"), 1);
+}
+
+#[tokio::test]
+async fn an_old_branch_without_a_pull_request_or_a_failed_lookup_blocks_the_run() {
+    // The old branch exists at the remote with no pull request.
+    let f = fixture().await;
+    marked_for_lookup(&f).await;
+    let head = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "refs/heads/main"]).current_dir(&f.remote).output().unwrap().stdout).unwrap();
+    let ok = std::process::Command::new("git").args(["update-ref", "refs/heads/nucleus/item-1", head.trim()]).current_dir(&f.remote).status().unwrap();
+    assert!(ok.success());
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!(it.stage(), RunState::Blocked, "{:?}", it.error);
+    assert!(it.error.as_deref().unwrap().contains("publication-unclear") && it.error.as_deref().unwrap().contains("exists at"), "{:?}", it.error);
+    assert_eq!(store::publication_lookup(&f.ctx.db, 1).await.unwrap().as_deref(), Some("nucleus/item-1"), "a retry looks again");
+    assert!(!remote_has(&f, "nucleus/run-1"));
+    assert_eq!(f.gh.calls_with("pr create"), 0);
+
+    // The lookup itself fails.
+    let f = fixture().await;
+    marked_for_lookup(&f).await;
+    f.gh.set("pr list", false, "", "HTTP 502");
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!(it.stage(), RunState::Blocked, "{:?}", it.error);
+    assert!(it.error.as_deref().unwrap().contains("the pull request lookup on nucleus/item-1 failed"), "{:?}", it.error);
+}
+
+// ── approval by code only for a first plan (review P11-04) ────────────────
+
+#[tokio::test]
+async fn a_plan_after_the_operator_wrote_waits_for_him() {
+    let f = fixture().await;
+    accept(&f, 1).await;
+    tick(&f).await;
+    finish_current(&f, TaskStatus::Done, Some("Which format do you want?"), None).await;
+    tick(&f).await;
+    reply(&f.ctx, 1, "JSON", "dashboard").await.unwrap();
+    tick(&f).await;
+    // A plan the auto-start rule would approve as a run's first plan.
+    finish_current(&f, TaskStatus::Done, Some(&lead_plan("simple")), None).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), it.plan_version, it.approved_version), (RunState::Planning, 1, None), "{:?}", it.error);
+    assert_eq!(builder_count(&f).await, 0);
+}
+
+#[tokio::test]
+async fn a_second_plan_version_waits_for_the_operator() {
+    let f = fixture().await;
+    accept(&f, 1).await;
+    tick(&f).await;
+    finish_current(&f, TaskStatus::Done, Some(&lead_plan("hard")), None).await;
+    tick(&f).await;
+    assert_eq!((run1(&f).await.stage(), run1(&f).await.plan_version), (RunState::Planning, 1));
+    // Another lead turn with no operator message left in the thread (a
+    // stand-in for a turn not started by him).
+    reply(&f.ctx, 1, "__nudge__", "cli").await.unwrap();
+    tick(&f).await;
+    sqlx::query("DELETE FROM run_messages WHERE body = '__nudge__'").execute(&f.ctx.db).await.unwrap();
+    finish_current(&f, TaskStatus::Done, Some(&lead_plan("simple")), None).await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), it.plan_version, it.approved_version), (RunState::Planning, 2, None), "{:?}", it.error);
+    assert_eq!(builder_count(&f).await, 0);
+}
+
+// ── sandbox setup failures (review P11-05) ────────────────────────────────
+
+#[test]
+fn a_sandbox_setup_failure_is_recognized_and_a_code_failure_is_not() {
+    use super::run::sandbox_setup_failure;
+    let ran = |status: &'static str, output: &str, inside: bool| git::CommandRun { status, output: output.into(), sandboxed: false, inside_sandbox: inside };
+    let cmd = Some("cargo test --workspace");
+    for out in [
+        "sandbox-exec: sandbox_apply: Operation not permitted",
+        "bwrap: Can't find source path /opt/x: No such file or directory",
+        "sh: cargo: command not found",
+        "sh: 1: cargo: not found",
+        "error: could not read /Users/someone/.cargo/registry/index: Operation not permitted (os error 1)",
+        "/bin/sh: /home/someone/.rustup/toolchains/x/bin/cargo: Permission denied",
+    ] {
+        assert!(sandbox_setup_failure(&ran("failed", out, true), cmd).is_some(), "{out}");
+    }
+    for out in [
+        "test parser::tests::reads_numbers ... FAILED\nassertion failed: left == right",
+        "error[E0425]: cannot find value `x` in this scope",
+        "Permission denied: /tmp/clones/acme__widget/run-4-tests-0a1b/target/x",
+        "sh: other-tool: command not found",
+    ] {
+        assert!(sandbox_setup_failure(&ran("failed", out, true), cmd).is_none(), "{out}");
+    }
+    assert!(sandbox_setup_failure(&ran("failed", "sh: cargo: command not found", false), cmd).is_none(), "outside the sandbox");
+    assert!(sandbox_setup_failure(&ran("passed", "sandbox-exec: x", true), cmd).is_none());
+}
+
+/// A fixture whose repository runs `build` as its build command and `test`
+/// as its test command.
+async fn fixture_commands(build: Option<&str>, test: &str) -> Fixture {
+    let f = fixture().await;
+    let mut cfg = f.ctx.cfg.clone();
+    cfg.repos[0].build_command = build.map(str::to_string);
+    cfg.repos[0].test_command = Some(test.to_string());
+    Fixture { ctx: Ctx { cfg, ..f.ctx }, ..f }
+}
+
+#[tokio::test]
+async fn a_sandbox_setup_failure_blocks_the_run_and_reaches_no_builder() {
+    if crate::sandbox::command::mechanism().is_none() {
+        return;
+    }
+    // The build check's program is not in the sandbox.
+    let f = fixture_commands(None, "nucleus-no-such-program --check").await;
+    accept(&f, 1).await;
+    to_building(&f).await;
+    build_item(&f, "Fixed the typo in README.md.").await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), it.failed_stage.as_deref()), (RunState::Blocked, Some("building")), "{:?}", it.error);
+    let why = it.error.unwrap();
+    assert!(why.starts_with("sandbox-setup:") && why.contains("nucleus-no-such-program") && why.contains("sandbox_read_paths of acme/widget"), "{why}");
+    let item = &store::items(&f.ctx.db, 1).await.unwrap()[0];
+    assert_eq!((item.state.as_str(), item.attempts), ("collected", 0), "no attempt used, no builder turn");
+    assert_eq!(builder_count(&f).await, 1, "no second builder");
+
+    // The test run's program is not in the sandbox: no fix round.
+    let f = fixture_commands(Some("true"), "nucleus-no-such-program --test").await;
+    accept(&f, 1).await;
+    to_building(&f).await;
+    build_item(&f, "Fixed the typo in README.md.").await;
+    tick(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), it.failed_stage.as_deref()), (RunState::Blocked, Some("testing")), "{:?}", it.error);
+    assert!(it.error.unwrap().starts_with("sandbox-setup: the test run failed"));
+    assert_eq!(store::items(&f.ctx.db, 1).await.unwrap().len(), 1, "no fix item");
+    assert_eq!(builder_count(&f).await, 1);
+}
+
+/// Review P11-08: the reviewer's input gets the hidden-content check as
+/// every other agent's does. Here the hold was off until the run reached
+/// review, then turned on: the run is held there and no reviewer starts.
+#[tokio::test]
+async fn the_reviewer_input_gets_the_hidden_content_check() {
+    let f = fixture().await;
+    let mut cfg = f.ctx.cfg.clone();
+    cfg.hidden_content_hold = false;
+    let f = Fixture { ctx: Ctx { cfg, ..f.ctx }, ..f };
+    accept_with_body(&f, 1, HIDDEN_BODY).await;
+    to_building(&f).await;
+    build_item(&f, "Fixed the typo in README.md.").await;
+    for _ in 0..4 {
+        if run1(&f).await.stage() == RunState::Reviewing {
+            break;
+        }
+        step1(&f).await;
+    }
+    assert_eq!((run1(&f).await.stage(), run1(&f).await.current_task_id), (RunState::Reviewing, None));
+    let mut cfg = f.ctx.cfg.clone();
+    cfg.hidden_content_hold = true;
+    let f = Fixture { ctx: Ctx { cfg, ..f.ctx }, ..f };
+    step1(&f).await;
+    let it = run1(&f).await;
+    assert_eq!((it.stage(), it.hold_stage.as_deref()), (RunState::Held, Some("reviewing")), "{:?}", it.error);
+    assert!(!kinds(&f, 1).await.iter().any(|k| k == "work-review"), "no reviewer task");
+}

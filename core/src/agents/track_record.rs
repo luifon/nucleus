@@ -215,10 +215,12 @@ pub async fn compute(ws: &Path, src: &Sources, cfg: &AgentsConfig, profile: &Pro
                     t.failed = scalar(w, &by(" AND stage = 'failed'"), &[&repo]).await;
                     t.tests_passed = scalar(w, &by(" AND tests_status = 'passed'"), &[&repo]).await;
                     t.tests_failed = scalar(w, &by(" AND tests_status IN ('failed','timeout')"), &[&repo]).await;
+                    // Lead turns: `refinement` before ADR-049 P11, `planning`
+                    // since (review P11-10).
                     t.refinement_rounds = scalar(
                         w,
                         "SELECT COUNT(*) FROM run_tasks t JOIN runs i ON i.id = t.run_id
-                          WHERE lower(i.repo) = lower(?1) AND t.stage = 'refinement'",
+                          WHERE lower(i.repo) = lower(?1) AND t.stage IN ('refinement', 'planning')",
                         &[&repo],
                     )
                     .await;

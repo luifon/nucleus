@@ -286,6 +286,12 @@ pub struct CloneRan {
     /// records it as the node's statement.
     #[serde(default)]
     pub sandboxed: bool,
+    /// The sandbox proof version of this node's build
+    /// ([`crate::work::gates::SANDBOX_PROOF_VERSION`], review P11-03); a node
+    /// whose build does not state it (an older build) gives `None`, and its
+    /// `sandboxed` does not count.
+    #[serde(default)]
+    pub sandbox_rule: Option<i64>,
 }
 
 /// Is `id` a clone id (32 lowercase hex characters)?

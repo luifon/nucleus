@@ -477,7 +477,7 @@ async fn dependency_keys_and_goals_stay_inside_the_builder_brief_fence() {
     let run = run1(&f).await;
     let mut dependent = its[1].clone();
     dependent.goal = "GOAL-MARK do this".into();
-    let b = crate::work::briefs::builder_brief(&run, &crate::work::briefs::Goal::Operator(GOAL.into()), &dependent, &[&its[0]], None).unwrap();
+    let b = crate::work::briefs::builder_brief(&run, &crate::work::briefs::Goal::Operator(GOAL.into()), &dependent, &[&its[0]], None, true).unwrap();
     assert!(super::only_inside_fences(&b, "ignore-the-system-prompt"), "{b}");
     assert!(super::only_inside_fences(&b, "GOAL-MARK"), "{b}");
     assert!(b.contains("Depends on: item 1."), "{b}");

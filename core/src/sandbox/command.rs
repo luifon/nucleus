@@ -774,73 +774,244 @@ pub fn network_warning(repos_with_network: &[String]) -> Option<String> {
     ))
 }
 
-/// Kill every process of this user that belongs to a run's folders
-/// (review S-06): `prefixes` are path TEXT (`<repository folder>/run-<r>-`),
-/// matched as text, so folders that were already removed still match. A
-/// process belongs when its working folder or one of its open files lies
-/// under a prefix (macOS: `lsof -a -u <uid> -Fpn`, which keeps naming a
-/// removed folder; Linux: `/proc/<pid>/cwd` and `/proc/<pid>/fd/*`), or, on
-/// Linux, when its environment carries [`crate::work::git::COMMAND_MARKER`]
-/// with such a folder. What remains on macOS: a process that left its group
-/// (`setsid`), changed its working folder to one outside the prefixes and
-/// keeps no file open there is not found; it stays inside the sandbox, and
-/// the only places it could write are its own checkout and private folder,
-/// whose names are never used again (a random part per command run).
-/// Returns the number killed.
-pub fn kill_marked(prefixes: &[String]) -> usize {
-    let me = std::process::id();
-    let under = |p: &str| prefixes.iter().any(|x| p.starts_with(x.as_str()));
-    let mut pids: Vec<u32> = Vec::new();
-    if cfg!(target_os = "linux") {
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
-                let link = |p: PathBuf| std::fs::read_link(p).is_ok_and(|c| under(c.to_string_lossy().trim_end_matches(" (deleted)")));
-                let by_cwd = link(e.path().join("cwd"));
-                let by_fd = std::fs::read_dir(e.path().join("fd")).is_ok_and(|fds| fds.flatten().any(|fd| link(fd.path())));
-                let by_env = std::fs::read(e.path().join("environ")).is_ok_and(|env| {
-                    String::from_utf8_lossy(&env).split('\0').filter_map(|kv| kv.strip_prefix(&format!("{}=", crate::work::git::COMMAND_MARKER))).any(under)
-                });
-                if by_cwd || by_fd || by_env {
-                    pids.push(pid);
-                }
-            }
+/// The record of one repository command (review P11-01): the random
+/// marker its processes carry in their environment
+/// ([`crate::work::git::COMMAND_MARKER`]), the process group the command
+/// was started in, and the start time of that group's leader. Written next
+/// to the command's checkout (`<checkout>.command`) when the command
+/// starts; the run's clean-up ([`end_leftovers`]) reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRecord {
+    pub token: String,
+    pub pgid: i32,
+    /// Microseconds since the epoch; `None` when it could not be read.
+    pub leader_start: Option<u64>,
+}
+
+/// File-name ending of a command record.
+const RECORD_SUFFIX: &str = ".command";
+
+impl CommandRecord {
+    /// A new record for a command started as group leader `pgid`.
+    pub fn new(pgid: i32) -> CommandRecord {
+        CommandRecord { token: new_token(), pgid, leader_start: process_start(pgid) }
+    }
+
+    /// The record's file for the checkout `wt`: `<wt>.command`, a sibling.
+    pub fn path(wt: &Path) -> PathBuf {
+        let mut name = wt.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        name.push(RECORD_SUFFIX);
+        wt.with_file_name(name)
+    }
+
+    pub fn write(&self, wt: &Path) -> std::io::Result<()> {
+        let start = self.leader_start.map(|t| t.to_string()).unwrap_or_else(|| "-".into());
+        std::fs::write(Self::path(wt), format!("{}\n{} {}\n", self.token, self.pgid, start))
+    }
+
+    fn parse(text: &str) -> Option<CommandRecord> {
+        let mut lines = text.lines();
+        let token = lines.next()?.trim().to_string();
+        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
-    } else {
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        if let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-a", "-u", &uid.to_string(), "-Fpn"]).output() {
-            let mut pid: Option<u32> = None;
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(p) = line.strip_prefix('p') {
-                    pid = p.parse().ok();
-                } else if let (Some(n), Some(p)) = (line.strip_prefix('n'), pid) {
-                    if under(n) {
-                        pids.push(p);
-                    }
-                }
+        let mut f = lines.next()?.split_whitespace();
+        let pgid: i32 = f.next()?.parse().ok().filter(|p| *p > 1)?;
+        let leader_start = f.next().and_then(|t| t.parse().ok());
+        Some(CommandRecord { token, pgid, leader_start })
+    }
+}
+
+/// A random marker: 32 hexadecimal characters.
+pub fn new_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The start time of process `pid` in microseconds since the epoch (macOS:
+/// `proc_pidinfo`; Linux: clock ticks since boot from `/proc/<pid>/stat`,
+/// which is enough to compare); `None` when there is no such process.
+pub fn process_start(pid: i32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: the buffer is a proc_bsdinfo of the size passed.
+        let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+        (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22, counted after the command name's closing parenthesis.
+        stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    }
+}
+
+/// Whether process `pid`'s environment holds `var=value`. macOS: the
+/// process's initial arguments and environment through
+/// `sysctl(KERN_PROCARGS2)`, which a process of the same user may read;
+/// Linux: `/proc/<pid>/environ`. Both show the environment the process
+/// was started with: a process that removed the variable after its start
+/// still shows it, one that was started again (exec) without it does not.
+/// macOS returns an empty environment for some system programs (seen for
+/// `/usr/bin/perl` and `/usr/bin/python3`): their marker is not visible.
+pub fn process_env_has(pid: i32, var: &str, value: &str) -> bool {
+    let want = format!("{var}={value}");
+    process_env(pid).is_some_and(|env| env.iter().any(|e| e == &want))
+}
+
+fn process_env(pid: i32) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut argmax: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: reads one c_int.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 2, &mut argmax as *mut _ as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; argmax.max(4096) as usize];
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut len = buf.len();
+        // SAFETY: the buffer has `len` bytes.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 || len < 4 {
+            return None;
+        }
+        let buf = &buf[..len];
+        let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?).max(0) as usize;
+        let mut rest = &buf[4..];
+        // The executable path, then NUL padding.
+        let end = rest.iter().position(|b| *b == 0)?;
+        rest = &rest[end..];
+        let start = rest.iter().position(|b| *b != 0)?;
+        rest = &rest[start..];
+        let mut parts = rest.split(|b| *b == 0);
+        for _ in 0..argc {
+            parts.next()?;
+        }
+        Some(parts.take_while(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        Some(env.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+    }
+}
+
+/// Every process id of this user except this process.
+fn own_processes() -> Vec<i32> {
+    let me = std::process::id() as i32;
+    #[cfg(target_os = "macos")]
+    let pids: Vec<i32> = {
+        // SAFETY: a null buffer asks for the count.
+        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let mut buf = vec![0i32; (n.max(0) as usize) + 64];
+        let bytes = (buf.len() * std::mem::size_of::<i32>()) as i32;
+        // SAFETY: the buffer holds `bytes` bytes.
+        let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr() as *mut libc::c_void, bytes) };
+        buf.truncate(n.max(0) as usize);
+        buf
+    };
+    #[cfg(not(target_os = "macos"))]
+    let pids: Vec<i32> = std::fs::read_dir("/proc")
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().parse().ok()).collect())
+        .unwrap_or_default();
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    pids.into_iter().filter(|p| *p > 1 && *p != me && process_uid(*p) == Some(uid)).collect()
+}
+
+fn process_uid(pid: i32) -> Option<libc::uid_t> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: the buffer is a proc_bsdinfo of the size passed.
+        let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+        (n == size).then_some(info.pbi_uid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid())
+    }
+}
+
+/// End process group `pgid`, which this code created for a command whose
+/// leader started at `leader_start` (review P11-01): only when the number
+/// is still that group's. A live process with id `pgid` must be the
+/// recorded leader (same start time); with no such process the id stays
+/// reserved for the group while any member lives, so the signal reaches
+/// only its members (an empty group: no process gets it). Returns whether
+/// the signal was sent.
+pub fn end_group(pgid: i32, leader_start: Option<u64>) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    match process_start(pgid) {
+        Some(t) if Some(t) != leader_start => false,
+        _ => {
+            // SAFETY: killpg sends a signal to the group this code created;
+            // a reused number is excluded above.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) == 0 }
+        }
+    }
+}
+
+/// End the leftovers of run `run`'s repository commands under `repo_dir`
+/// (review P11-01): for each command record (`run-<run>-*.command`) its
+/// process group ([`end_group`]) and every process of this user whose
+/// environment carries the record's marker. Nothing else is signalled: a
+/// process whose working folder or open file is in a run folder, without
+/// the marker, is not a leftover. Removes the records it read. On Linux a
+/// sandboxed command runs in its own process namespace (bubblewrap
+/// `--unshare-pid`, `--die-with-parent`): every process inside ends with
+/// the command, so this finds leftovers there only of commands run
+/// unsandboxed. What remains: a process that left the command's group
+/// (`setsid`, job control) and either was started again (exec) without the
+/// variable or, on macOS, is a system program whose environment macOS does
+/// not report (`/usr/bin/perl`, `/usr/bin/python3`), is not found; on macOS
+/// it stays inside the sandbox, which lets it write only its own checkout
+/// and private folder, whose names are not used again. Returns the number
+/// of processes and groups signalled.
+pub fn end_leftovers(repo_dir: &Path, run: i64) -> usize {
+    let prefix = format!("run-{run}-");
+    let mut records: Vec<(PathBuf, CommandRecord)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(repo_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) || !name.ends_with(RECORD_SUFFIX) {
+                continue;
+            }
+            match std::fs::read_to_string(e.path()).ok().as_deref().and_then(CommandRecord::parse) {
+                Some(r) => records.push((e.path(), r)),
+                None => tracing::warn!(path = %e.path().display(), "work: an unreadable command record was skipped"),
             }
         }
     }
-    pids.sort_unstable();
-    pids.dedup();
+    if records.is_empty() {
+        return 0;
+    }
     let mut n = 0;
-    for pid in pids.into_iter().filter(|p| *p != me) {
-        // SAFETY: kill sends a signal to a process of this user that works in
-        // a folder of the run.
-        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } == 0 {
+    for (_, r) in &records {
+        if end_group(r.pgid, r.leader_start) {
             n += 1;
         }
     }
+    let var = crate::work::git::COMMAND_MARKER;
+    for pid in own_processes() {
+        if records.iter().any(|(_, r)| process_env_has(pid, var, &r.token)) {
+            // SAFETY: the process carries a marker this code set for a
+            // command of this run.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+                n += 1;
+            }
+        }
+    }
+    for (path, _) in records {
+        let _ = std::fs::remove_file(path);
+    }
     n
-}
-
-/// The text prefix of every folder a run's commands use under
-/// `repo_dir`: `<canonical repo_dir>/run-<r>-` (the check and test
-/// checkouts, their private folders, the review clone, the item clones).
-pub fn run_prefix(repo_dir: &Path, run: i64) -> String {
-    let base = crate::work::git::canonical_lenient(repo_dir);
-    format!("{}/run-{run}-", base.display())
 }
 
 #[cfg(test)]

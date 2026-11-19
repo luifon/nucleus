@@ -131,7 +131,7 @@ fn refusal(rule: impl Into<String>) -> PlanRefusal {
 /// Characters a plan text field may not contain (review P3-07): control
 /// characters (a multi-line field keeps newline and tab) and the characters
 /// that change the display direction or hide text.
-fn unsafe_char(c: char, multiline: bool) -> bool {
+pub(crate) fn unsafe_char(c: char, multiline: bool) -> bool {
     (c.is_control() && !(multiline && (c == '\n' || c == '\t')))
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }

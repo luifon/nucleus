@@ -529,6 +529,7 @@ const ITEM_SETTABLE: &[&str] = &[
     "attempts",
     "error",
     "build_sandboxed",
+    "build_sandbox_rule",
     "builder_runner",
 ];
 
@@ -671,12 +672,14 @@ pub async fn gate_facts(pool: &SqlitePool, run_id: i64) -> Result<GateFacts> {
         "SELECT integration_sha, tested_sha, tests_status, secrets_sha, secrets_status, fix_rounds, review_refusals,
                 (SELECT sha FROM run_reviews WHERE run_id = runs.id AND task_id != 'one-shot' ORDER BY id DESC LIMIT 1) AS review_sha,
                 (SELECT high FROM run_reviews WHERE run_id = runs.id AND task_id != 'one-shot' ORDER BY id DESC LIMIT 1) AS review_high,
-                tests_sandboxed != 0 AS tests_sandboxed,
+                (tests_sandboxed != 0 AND tests_sandbox_rule IS ?2) AS tests_sandboxed,
                 NOT EXISTS (SELECT 1 FROM items i WHERE i.run_id = runs.id AND i.build_status IN ('passed', 'failed', 'timeout')
-                            AND i.build_sandboxed = 0) AS builds_sandboxed
+                            AND (i.build_sandboxed = 0 OR i.build_sandbox_rule IS NOT ?2)) AS builds_sandboxed
            FROM runs WHERE id = ?1",
     )
     .bind(run_id)
+    // A fact counts only when the current proof recorded it (review P11-03).
+    .bind(crate::work::gates::SANDBOX_PROOF_VERSION)
     .fetch_optional(pool)
     .await?
     .with_context(|| format!("no run #{run_id}"))?;
@@ -704,7 +707,8 @@ pub async fn gate_facts(pool: &SqlitePool, run_id: i64) -> Result<GateFacts> {
 #[allow(clippy::too_many_arguments)]
 pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str, status: &str, output: &str, sandboxed: bool) -> Result<bool> {
     Ok(sqlx::query(
-        "UPDATE runs SET tested_sha = ?3, tests_status = ?4, tests_output = ?5, current_task_id = NULL, updated_at = ?6, tests_sandboxed = ?7
+        "UPDATE runs SET tested_sha = ?3, tests_status = ?4, tests_output = ?5, current_task_id = NULL, updated_at = ?6, tests_sandboxed = ?7,
+                         tests_sandbox_rule = ?8
           WHERE id = ?1 AND stage = 'testing' AND current_task_id = ?2 AND integration_sha = ?3",
     )
     .bind(run_id)
@@ -714,6 +718,7 @@ pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str
     .bind(output)
     .bind(crate::timestamp::now())
     .bind(sandboxed as i64)
+    .bind(crate::work::gates::SANDBOX_PROOF_VERSION)
     .execute(pool)
     .await?
     .rows_affected()

@@ -648,7 +648,8 @@ JSON-parsed numbers.
 - Issue text and comments go into briefs only between the nonce data
   markers of `briefs::Fence`; only collaborator comments are included.
 - Before the clone and before every agent task that carries issue text
-  (each lead turn, each builder, a resolve lead), `core/src/work/hidden.rs`
+  (each lead turn, each builder, a resolve lead, the reviewer and the
+  independent reviewer), `core/src/work/hidden.rs`
   scans the bound issue title,
   body and used collaborator comments for content GitHub's page does not
   show. Markdown structure comes from comrak's GFM syntax tree (code,

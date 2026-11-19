@@ -226,6 +226,18 @@ pub enum RunEvent {
     /// Mode draft_pr: the branch was pushed, the draft pull request is open
     /// and the issue comment posted.
     DraftPrOpened,
+    /// A build check or the test run failed because of the command
+    /// sandbox's setup, recognized by code (review P11-05): no builder gets
+    /// it; the operator sets the repository's sandbox paths and retries.
+    SandboxSetup,
+    /// Migration 26's lookup (review P11-02): the pull request an earlier
+    /// build opened on the run's old branch exists; the run is in review on
+    /// it and nothing is published again.
+    EarlierPrFound,
+    /// Migration 26's lookup could not show that nothing was published
+    /// earlier (the old branch exists without a pull request, or the lookup
+    /// failed): nothing is published.
+    PublicationUnclear,
     /// Mode merge: the fast-forward push of the tested commit is done.
     MergePushed,
     /// The poll read the pull request as merged.
@@ -276,6 +288,9 @@ pub enum RunEventKind {
     DefaultBranchMoved,
     BranchPushed,
     DraftPrOpened,
+    SandboxSetup,
+    EarlierPrFound,
+    PublicationUnclear,
     MergePushed,
     PrMerged,
     PrClosed,
@@ -318,6 +333,9 @@ impl RunEvent {
             E::DefaultBranchMoved => K::DefaultBranchMoved,
             E::BranchPushed => K::BranchPushed,
             E::DraftPrOpened => K::DraftPrOpened,
+            E::SandboxSetup => K::SandboxSetup,
+            E::EarlierPrFound => K::EarlierPrFound,
+            E::PublicationUnclear => K::PublicationUnclear,
             E::MergePushed => K::MergePushed,
             E::PrMerged => K::PrMerged,
             E::PrClosed => K::PrClosed,
@@ -370,6 +388,9 @@ impl RunEventKind {
             K::DefaultBranchMoved => "default_branch_moved",
             K::BranchPushed => "branch_pushed",
             K::DraftPrOpened => "draft_pr_opened",
+            K::SandboxSetup => "sandbox_setup",
+            K::EarlierPrFound => "earlier_pr_found",
+            K::PublicationUnclear => "publication_unclear",
             K::MergePushed => "merge_pushed",
             K::PrMerged => "pr_merged",
             K::PrClosed => "pr_closed",
@@ -405,7 +426,10 @@ const BEFORE_PUBLISHING: &[RunState] =
 /// The states in which a step runs (and can fail three times).
 const STEPPING: &[RunState] = &[S::Queued, S::Planning, S::Building, S::Testing, S::Reviewing, S::Publishing];
 /// A hold happens before an agent starts.
-const HOLDABLE: &[RunState] = &[S::Queued, S::Planning, S::Building];
+// Reviewing and publishing since the P11 fix round (review P11-08): the
+// reviewer's and the independent reviewer's input gets the hidden-content
+// check too.
+const HOLDABLE: &[RunState] = &[S::Queued, S::Planning, S::Building, S::Reviewing, S::Publishing];
 
 /// The run table (ADR-049 §3, plan §2.5).
 pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
@@ -459,6 +483,14 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
           note: "mode branch: run branch pushed" },
     Row { from: &[S::Publishing], event: RunEventKind::DraftPrOpened, next: Next::To(S::InReview), who: CODE,
           note: "mode draft_pr: branch pushed, draft PR open, issue comment posted" },
+    Row { from: &[S::Building, S::Testing], event: RunEventKind::SandboxSetup, next: Next::To(S::Blocked), who: CODE,
+          note: "a build check or the test run failed because of the sandbox's setup (added in the P11 fix round)" },
+    Row { from: &[S::Queued, S::Planning, S::Building, S::Testing, S::Reviewing, S::Publishing], event: RunEventKind::EarlierPrFound,
+          next: Next::To(S::InReview), who: CODE,
+          note: "migration 26's lookup found the pull request an earlier build opened (added in the P11 fix round)" },
+    Row { from: &[S::Queued, S::Planning, S::Building, S::Testing, S::Reviewing, S::Publishing], event: RunEventKind::PublicationUnclear,
+          next: Next::To(S::Blocked), who: CODE,
+          note: "migration 26's lookup could not show that nothing was published earlier (added in the P11 fix round)" },
     Row { from: &[S::Publishing], event: RunEventKind::MergePushed, next: Next::To(S::Merged), who: CODE,
           note: "mode merge: fast-forward push of the tested commit done" },
     Row { from: &[S::InReview, S::NotMerged], event: RunEventKind::PrMerged, next: Next::To(S::Merged), who: CODE,

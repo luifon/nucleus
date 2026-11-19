@@ -2292,10 +2292,8 @@ pub(super) async fn agent_source(ctx: &Ctx, run: &Run, what: &str) -> Result<Opt
 /// The goal of a run for a reviewer's brief (the run's reviewer, the
 /// independent review of a merge), after a live read of the issue: the
 /// bound title and body inside the data fence, without the comments. The
-/// title and body cannot change under a run (a change makes it stale), and
-/// their hidden-content check ran before every earlier agent start, so the
-/// reviewer adds nothing a hold could be about; the reviewing and
-/// publishing states cannot be held.
+/// hidden-content check runs on that input as before every other agent
+/// start (review P11-08): a finding holds the run and no reviewer starts.
 pub(super) async fn review_source(ctx: &Ctx, run: &Run, what: &str) -> Result<Option<(briefs::Goal, Revision)>> {
     let ev = store::event(&ctx.db, run.event_id).await?;
     let rev = match live_gate(ctx, run, what, None).await? {
@@ -2305,7 +2303,11 @@ pub(super) async fn review_source(ctx: &Ctx, run: &Run, what: &str) -> Result<Op
     if ev.source == TERMINAL_SOURCE {
         return Ok(Some((briefs::Goal::Operator(ev.body.clone()), rev)));
     }
-    Ok(Some((briefs::Goal::Issue { event: Box::new(ev), discussion: Discussion::default() }, rev)))
+    let discussion = Discussion::default();
+    if !hold_check(ctx, run, &discussion).await? {
+        return Ok(None);
+    }
+    Ok(Some((briefs::Goal::Issue { event: Box::new(ev), discussion }, rev)))
 }
 
 /// The last read before an agent start or a write: the source must be what
@@ -2694,7 +2696,10 @@ async fn record_work_log(ctx: &Ctx, run: &Run) -> Result<()> {
         result: result.into(),
         pr_url: run.pr_url.clone(),
         tests: run.tests_status.clone(),
-        classification: run.classification.clone(),
+        classification: match &run.classification {
+            Some(c) => Some(c.clone()),
+            None => plan_classification(ctx, run).await,
+        },
         review_comments: comments,
     };
     let pool = crate::skill_learner::open(&ctx.ws).await?;
@@ -2703,6 +2708,17 @@ async fn record_work_log(ctx: &Ctx, run: &Run) -> Result<()> {
     appended?;
     store::set_meta(&ctx.db, &key, &crate::timestamp::now()).await?;
     Ok(())
+}
+
+/// A run's classification for the work log when it has no stored one (a
+/// run since ADR-049 P11, review P11-10): from its approved plan, its item
+/// levels and its result mode (`2 items (hard, simple), draft_pr`).
+async fn plan_classification(ctx: &Ctx, run: &Run) -> Option<String> {
+    let json = store::plan_json(&ctx.db, run.id, run.approved_version?).await.ok().flatten()?;
+    let plan: super::planning::Plan = serde_json::from_str(&json).ok()?;
+    let levels: Vec<&str> = plan.items.iter().map(|i| i.level.as_str()).collect();
+    let n = levels.len();
+    Some(format!("{n} item{} ({}), {}", if n == 1 { "" } else { "s" }, levels.join(", "), plan.result_mode.as_str()))
 }
 
 /// The configured remote of the run's repo (never read from a clone).
@@ -2783,7 +2799,9 @@ pub(super) async fn post_issue_comment(ctx: &Ctx, run: &Run, ev: &Event, url: &s
         Some(op) => op.clone(),
         None => {
             let op = random_hex(16)?;
-            if !store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("comment_op", op.clone().into())]).await? {
+            // Publishing, or the state migration 26's lookup runs in.
+            let state = run.run_state().unwrap_or(RS::Publishing);
+            if !store::update_run_in(&ctx.db, run.id, state, vec![("comment_op", op.clone().into())]).await? {
                 return Ok(None);
             }
             op

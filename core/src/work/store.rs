@@ -450,6 +450,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 23, name: "sandboxed commands and builder runners", step: crate::migrate::Step::Sql(SCHEMA_V23) },
     crate::migrate::Migration { version: 24, name: "push intent target", step: crate::migrate::Step::Sql(SCHEMA_V24) },
     crate::migrate::Migration { version: 25, name: "issue runs on the run states", step: crate::migrate::Step::Rust(v25::schema_v25) },
+    crate::migrate::Migration { version: 26, name: "publication lookups and the sandbox proof version", step: crate::migrate::Step::Sql(SCHEMA_V26) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -671,6 +672,39 @@ ALTER TABLE runs ADD COLUMN tests_sandboxed INTEGER NOT NULL DEFAULT 0;";
 /// ref name), stored with its commit, so its meaning does not depend on the
 /// settings or the applied mode after a restart.
 const SCHEMA_V24: &str = "ALTER TABLE runs ADD COLUMN push_target TEXT;";
+
+/// Migration 26 (ADR-049 P11 fix round):
+/// - `runs.publication_lookup` (review P11-02): the old pull-request branch
+///   (`nucleus/item-<n>`) of a run that may have opened a pull request
+///   before migration 25 moved it on without one. The migration cannot
+///   read the remote; the first tick looks the pull request up
+///   (`pipeline::run_states::look_up_publication`). Set for every run
+///   that is not finished or in review, has no recorded pull request and
+///   records an old item branch.
+/// - `runs.tests_sandbox_rule`, `items.build_sandbox_rule` (review P11-03):
+///   the version of the sandbox proof that recorded a "ran sandboxed"
+///   fact ([`crate::work::gates::SANDBOX_PROOF_VERSION`]). Every stored
+///   fact is reset to false: earlier builds wrote true on macOS.
+/// - An item migration 25 marked built without a build check (an old `pr`
+///   run's item, review P11-09) goes back to collected, so its build check
+///   runs before the join.
+const SCHEMA_V26: &str = "ALTER TABLE runs ADD COLUMN publication_lookup TEXT;
+ALTER TABLE runs ADD COLUMN tests_sandbox_rule INTEGER;
+ALTER TABLE items ADD COLUMN build_sandbox_rule INTEGER;
+UPDATE runs SET tests_sandboxed = 0;
+UPDATE items SET build_sandboxed = 0;
+UPDATE runs SET publication_lookup = branch
+ WHERE branch LIKE 'nucleus/item-%' AND pr_url IS NULL
+   AND stage NOT IN ('in_review', 'not_merged', 'merged', 'finished', 'closed', 'cancelled', 'stale');
+INSERT INTO item_transitions (item_id, at, from_state, to_state, who, reason)
+ SELECT i.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'built', 'collected', 'code',
+        'migration 26: built before migration 25 without a build check, which runs now'
+   FROM items i JOIN runs r ON r.id = i.run_id
+  WHERE i.state = 'built' AND i.build_status IS NULL AND i.head_sha IS NOT NULL
+    AND r.stage NOT IN ('in_review', 'not_merged', 'merged', 'finished', 'closed', 'cancelled', 'stale');
+UPDATE items SET state = 'collected', current_task_id = NULL
+ WHERE state = 'built' AND build_status IS NULL AND head_sha IS NOT NULL
+   AND run_id IN (SELECT id FROM runs WHERE stage NOT IN ('in_review', 'not_merged', 'merged', 'finished', 'closed', 'cancelled', 'stale'));";
 
 pub const SCHEMA_VERSION: i64 = 25;
 
@@ -1368,6 +1402,14 @@ pub async fn viewed_within(pool: &SqlitePool, id: i64, secs: i64) -> Result<bool
         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < secs))
 }
 
+/// The old pull-request branch migration 26 marked run `id` with (review
+/// P11-02), to be looked up before anything is published; `None` when
+/// there is none. Read on its own, not as a `Run` column, so that a run
+/// reads at every earlier schema version.
+pub async fn publication_lookup(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT publication_lookup FROM runs WHERE id = ?1").bind(id).fetch_optional(pool).await?.flatten())
+}
+
 /// The source of every event (`github`, `cli`, …), by event id: the run
 /// list's source filter.
 pub async fn event_sources(pool: &SqlitePool) -> Result<std::collections::HashMap<i64, String>> {
@@ -1446,6 +1488,7 @@ const SETTABLE: &[&str] = &[
     "released_via",
     "plan_refused_chars",
     "plan_refusals",
+    "publication_lookup",
     "review_refusals",
     "push_intent",
     "push_target",

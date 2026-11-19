@@ -570,12 +570,9 @@ mod tests {
                 // (The doctor's per-repository probes, review S-03, start
                 // through `git::run_command` since the Linux sandbox fix
                 // 69cd53c1: no start of their own.)
-                // The run's clean-up: `/usr/sbin/lsof -a -u <uid> -Fpn` on
-                // macOS, fixed arguments and this process's user id; it reads
-                // working folders and open files and passes nothing from an
-                // agent (reviews P9-03, S-06).
-                "../sandbox/command.rs:Command::new(",
-                "../sandbox/command.rs:std::process::Command",
+                // (The run's clean-up, review P11-01, starts no process: it
+                // reads process records through proc_pidinfo and sysctl on
+                // macOS and /proc on Linux.)
                 // The repository's own test command (`sh -c`, or the
                 // sandbox tool around it), not git or gh.
                 "git.rs:Command::new(",

@@ -765,15 +765,15 @@ async fn run_start(state: &Arc<NodeState>, caller: &str, id: &str, req: CloneRun
         let ran = if build {
             match build_checkout(&st, &root, &repo, import_number, &key, &check_dir).await {
                 Ok((dir, commit)) => match git::run_command(&dir.0, Some(&command), timeout, &env_pass, &policy).await {
-                    Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: Some(commit), sandboxed: r.sandboxed },
-                    Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: Some(commit), sandboxed: false },
+                    Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: Some(commit), sandboxed: r.sandboxed, sandbox_rule: Some(crate::work::gates::SANDBOX_PROOF_VERSION) },
+                    Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: Some(commit), sandboxed: false, sandbox_rule: None },
                 },
-                Err(e) => CloneRan { status: "failed".into(), output: format!("the checkout of the collected commit failed: {e:#}"), commit: None, sandboxed: false },
+                Err(e) => CloneRan { status: "failed".into(), output: format!("the checkout of the collected commit failed: {e:#}"), commit: None, sandboxed: false, sandbox_rule: None },
             }
         } else {
             match git::run_command(&path, Some(&command), timeout, &env_pass, &policy).await {
-                Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: None, sandboxed: r.sandboxed },
-                Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: None, sandboxed: false },
+                Ok(r) => CloneRan { status: r.status.to_string(), output: r.output, commit: None, sandboxed: r.sandboxed, sandbox_rule: Some(crate::work::gates::SANDBOX_PROOF_VERSION) },
+                Err(e) => CloneRan { status: "failed".into(), output: format!("the run did not start: {e:#}"), commit: None, sandboxed: false, sandbox_rule: None },
             }
         };
         if let Some(j) = st.runs.lock().unwrap().get_mut(&key) {

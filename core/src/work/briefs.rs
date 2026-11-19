@@ -319,16 +319,24 @@ pub fn builder_brief(
     item: &super::store::Item,
     dependencies: &[&super::store::Item],
     test_command: Option<&str>,
+    work_in_folder: bool,
 ) -> Result<String, BriefTooLong> {
     let f = Fence::new();
     let rules = data_rules(&f);
     // The build check failed on the previous turn (ADR-049 P6): its output
     // (the end, at most `git::COMMAND_OUTPUT_CHARS` characters, credentials
-    // redacted when it was stored) is data, inside the fence.
+    // redacted when it was stored) is data, inside the fence. When the
+    // folder is a new clone (`work_in_folder` false: the base changed, or the
+    // item came from before migration 25), the earlier work is not in it
+    // (review P11-09).
     let last_build = match (item.build_status.as_deref(), item.build_output.as_deref()) {
         (Some(status @ ("failed" | "timeout")), out) => format!(
-            "Your previous turn's work in this folder did not pass the build check ({status}). Fix it; the check runs \
-             again when you finish. The check's output, as data:\n{}\n\n",
+            "{} The check's output, as data:\n{}\n\n",
+            if work_in_folder {
+                format!("Your previous turn's work in this folder did not pass the build check ({status}). Fix it; the check runs again when you finish.")
+            } else {
+                format!("An earlier turn's work on this item did not pass the build check ({status}). This folder is a new clone at the base commit and does not contain that work: do the item again, taking the check's output into account; the check runs again when you finish.")
+            },
             f.wrap("build check output", &clip(out.unwrap_or(""), super::git::COMMAND_OUTPUT_CHARS))
         ),
         _ => String::new(),
@@ -818,7 +826,7 @@ pub(crate) mod tests {
         let goal = issue_goal(d);
         let it = item(1, "ITEM-TITLE", "ITEM-GOAL");
         let lead = lead_brief(&run, &goal, &[msg(1, "operator", "OPERATOR-MARK", true, None)], 1, &rules()).unwrap();
-        let builder = builder_brief(&run, &goal, &it, &[], Some("cargo test")).unwrap();
+        let builder = builder_brief(&run, &goal, &it, &[], Some("cargo test"), true).unwrap();
         let resolve = resolve_brief(&run, &goal, &item(2, "R", "resolve"), &it, &[], &["a.rs".into()], &ResolveEvidence::default(), None).unwrap();
         let review = review_brief(&run, &goal, &[&it], "abc", None).unwrap();
         let (system, merge) = merge_review_text(&run, &goal, &[&it], "diff", "abc");
@@ -883,7 +891,7 @@ pub(crate) mod tests {
         // (The data rules name the open marker once, outside any block.)
         assert_eq!(b.matches("<<<DATA-").count() - 1, b.matches("<<<END-DATA-").count());
         let it = item(1, "t", &plan_of(4_000));
-        assert!(builder_brief(&run, &goal, &it, &[], Some("cargo test")).unwrap().chars().count() <= crate::tasks::MAX_BRIEF_CHARS);
+        assert!(builder_brief(&run, &goal, &it, &[], Some("cargo test"), true).unwrap().chars().count() <= crate::tasks::MAX_BRIEF_CHARS);
     }
 
     #[test]
@@ -929,7 +937,7 @@ pub(crate) mod tests {
         assert!(!plain.contains(RELEASED_NOTE));
         run.released_hash = Some("h".into());
         let it = item(1, "t", "g");
-        for b in [lead_brief(&run, &goal, &[], 0, &rules()).unwrap(), builder_brief(&run, &goal, &it, &[], None).unwrap(), review_brief(&run, &goal, &[&it], "abc", None).unwrap()] {
+        for b in [lead_brief(&run, &goal, &[], 0, &rules()).unwrap(), builder_brief(&run, &goal, &it, &[], None, true).unwrap(), review_brief(&run, &goal, &[&it], "abc", None).unwrap()] {
             let note = b.find(RELEASED_NOTE).expect("the note is in the brief");
             assert!(note < b.find("\n<<<DATA-").unwrap(), "{b}");
             assert!(only_inside_fences(&b, "HIDDEN-MARK"), "the hidden content stays inside the data block: {b}");

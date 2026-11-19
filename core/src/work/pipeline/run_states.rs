@@ -40,6 +40,15 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
         if !state.is_terminal() && state != RS::InReview && stored_source_moved(ctx, run).await? {
             return Ok(());
         }
+        // Migration 26 (review P11-02): an earlier build may have opened a
+        // pull request on the run's old branch; it is looked up before the
+        // run takes any step.
+        if matches!(state, RS::Queued | RS::Planning | RS::Building | RS::Testing | RS::Reviewing | RS::Publishing) {
+            if let Some(old) = store::publication_lookup(&ctx.db, run.id).await? {
+                look_up_publication(ctx, run, state, old).await?;
+                return Ok(());
+            }
+        }
         match state {
             RS::Queued => step_queued(ctx, run).await,
             RS::Planning => {
@@ -210,6 +219,88 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
     }
 }
 
+/// Migration 26's lookup (review P11-02) of run `run`, in `state`, whose
+/// old pull-request branch is `old` (`runs.publication_lookup`): migration 25 moved
+/// it on without a recorded pull request, and the old code may have opened
+/// one before it stopped. With the existing lookup (the configured
+/// repository, the authenticated account, the old branch):
+/// - found: the run records it and goes to in review on it; nothing is
+///   pushed; the issue comment is posted unless it exists (by its marker);
+/// - not found, and the old branch does not exist at the remote: the
+///   lookup is cleared and the run continues as migration 25 intended;
+/// - anything else (the branch exists without a pull request, the lookup
+///   fails): the run is blocked with the reason, nothing is published, and
+///   a retry looks again.
+pub(super) async fn look_up_publication(ctx: &Ctx, run: &Run, state: RS, old: String) -> Result<()> {
+    let first = match live_gate(ctx, run, "the publication lookup", None).await? {
+        Gate::Pass { rev, .. } => rev,
+        Gate::Stopped | Gate::Changed => return Ok(()),
+    };
+    let unclear = |why: String| async move {
+        block(ctx, run, state, RE::PublicationUnclear, &format!("publication-unclear: {why}; nothing was published. Look at the branch on GitHub, delete it or open its pull request, then retry")).await
+    };
+    let viewer = match ctx.viewer().await {
+        Ok(v) => v.to_string(),
+        Err(e) => return unclear(format!("the account could not be read for the lookup of {old} ({e:#})")).await,
+    };
+    let found = match github::find_pr(&*ctx.gh, &run.repo, &old, &viewer).await {
+        Ok(f) => f,
+        Err(e) => return unclear(format!("the pull request lookup on {old} failed ({})", clip(&format!("{e:#}"), 300))).await,
+    };
+    if let Some(url) = found {
+        let ev = store::event(&ctx.db, run.event_id).await?;
+        let Some(c) = post_issue_comment(ctx, run, &ev, &url, &first).await? else {
+            // The comment was refused or the source changed: the step ends
+            // here; a refusal of the comment is retried at the next tick.
+            return Ok(());
+        };
+        let mut set = c.set;
+        set.push(("pr_url", url.clone().into()));
+        set.push(("branch", old.clone().into()));
+        set.push(("publication_lookup", Val::Text(None)));
+        set.push(("current_task_id", Val::Text(None)));
+        let why = format!("the draft pull request {url} that an earlier build opened on {old} was found; nothing is pushed again");
+        if store::advance_run(&ctx.db, run.id, state, RE::EarlierPrFound, Who::Code, &why, set, None).await? {
+            // Nothing more is built for a run whose work is in review.
+            stop_task(ctx, run).await;
+            for it in store::items(&ctx.db, run.id).await? {
+                if let Some(t) = it.current_task_id.as_deref().filter(|t| store::claim_age_secs(t).is_none()) {
+                    if let Err(e) = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, t, &tasks::Scope::Operator).await {
+                        tracing::warn!(run = run.id, err = %format!("{e:#}"), "work: cancelling a builder of a run found in review failed");
+                    }
+                }
+            }
+            let it = store::run(&ctx.db, run.id).await?;
+            note(ctx, run.id, &c.note, None).await?;
+            let notice = finished_notice(ctx, &it, &format!("draft PR {url}")).await;
+            note_once(ctx, run.id, &format!("✅ {why}."), &format!("finished:{}", run.id), Some(notice)).await?;
+        }
+        return Ok(());
+    }
+    let wd = clones_dir(ctx)?;
+    let remote = remote_for(ctx, &run.repo)?;
+    let at = match git::open_mirror(&wd, &run.repo, &remote).await {
+        Ok(mirror) => git::remote_branch(&mirror, &remote, &old).await,
+        Err(e) => Err(e),
+    };
+    match at {
+        Ok(None) => {
+            store::update_run_in(&ctx.db, run.id, state, vec![("publication_lookup", Val::Text(None))]).await?;
+            note_once(
+                ctx,
+                run.id,
+                &format!("ℹ️ No pull request and no branch {old} exist from an earlier build; the run continues."),
+                &format!("lookup:{}", run.id),
+                None,
+            )
+            .await?;
+            Ok(())
+        }
+        Ok(Some(sha)) => unclear(format!("the branch {old} that an earlier build pushed exists at {} without a pull request", &sha[..12.min(sha.len())])).await,
+        Err(e) => unclear(format!("the remote branch {old} could not be read ({})", clip(&format!("{e:#}"), 300))).await,
+    }
+}
+
 /// Block a run in `from` by `ev` (a code event that leads to blocked) and
 /// tell the operator through the existing blocked notice.
 pub(super) async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> Result<()> {
@@ -285,6 +376,12 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
     let mut set = vec![("current_task_id", Val::Text(None)), ("last_task_id", task.to_string().into())];
     let rules = plan_rules(ctx, run)?;
     let parsed = block.as_deref().map(|b| planning::parse_plan(b, &rules));
+    // Approval by code (review P11-04) applies only to the run's first plan
+    // and only while the operator has written nothing in the run: a later
+    // plan version, or one after his words, waits for him. Its inputs are
+    // the lead's assessment of the issue text, as the old evaluation's were.
+    let operator_wrote = store::messages(&ctx.db, run.id).await?.iter().any(|m| m.author == "operator");
+    let code_may_approve = next == 1 && !operator_wrote;
     // Lead text never becomes interactive (review P3-03): option blocks are
     // removed and any other canvas markup made inert before storage.
     let body = inert_lead_text(planning::replace_shown_plan(&shown, &label, "").trim());
@@ -296,7 +393,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
             set.push(("plan_version", next.into()));
             set.push(("plan_refused_chars", Val::Int(None)));
             set.push(("plan_refusals", 0i64.into()));
-            let auto = planning::approved_by_code(&plan, ctx.cfg.min_confidence);
+            let auto = code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence);
             let n = (!auto).then_some(());
             let notice = match n {
                 Some(()) => Some(plan_ready_notice(ctx, run, task, Some(next)).await),
@@ -362,7 +459,7 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
         return Ok(());
     }
     if let Some((plan, text, _)) = accepted {
-        if planning::approved_by_code(&plan, ctx.cfg.min_confidence) {
+        if code_may_approve && planning::approved_by_code(&plan, ctx.cfg.min_confidence) {
             let run = store::run(&ctx.db, run.id).await?;
             if approve_version(ctx, &run, next, &plan, &text, Who::Code, "the auto-start rule", None).await? {
                 note(ctx, run.id, &fill(&t.run_plan_approved_by_code, &[("version", &next.to_string())]), None).await?;
@@ -422,10 +519,19 @@ async fn stored_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<std::result::
 /// before migration 25 (no plan data): approved, it makes a run of one
 /// item, result mode draft pull request, whose goal is the plan's text
 /// whole (plan §2.4), at level hard, and never by the auto-start rule.
+/// Checked as `planning::check` checks a plan's fields (review P11-11): the
+/// title keeps no control or direction-changing character; a goal over
+/// `briefs::PLAN_LIMIT` characters, or with such a character, is not
+/// approvable (`None`).
 async fn text_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<Option<(Plan, String)>> {
     let text = store::plan_versions(&ctx.db, run.id).await?.into_iter().find(|p| p.version == version).map(|p| p.text);
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else { return Ok(None) };
-    let title: String = run.title.chars().filter(|c| !c.is_control()).take(planning::TITLE_MAX_CHARS).collect();
+    if text.chars().count() > briefs::PLAN_LIMIT || text.chars().any(|c| planning::unsafe_char(c, true)) {
+        tracing::warn!(run = run.id, version, "work: a text plan is over the plan limit or has an unsafe character; not approvable");
+        return Ok(None);
+    }
+    let title: String = run.title.chars().filter(|c| !planning::unsafe_char(*c, false)).take(planning::TITLE_MAX_CHARS).collect();
+    let title = if title.trim().is_empty() { format!("Run #{}", run.id) } else { title };
     let plan = Plan {
         result_mode: ResultMode::DraftPr,
         criteria: planning::PlanCriteria { change_size: "medium".into(), schema_impact: false, security_impact: false, public_api_impact: false, confidence: 0.0 },
@@ -667,7 +773,17 @@ pub(super) async fn pending(ctx: &Ctx, run: &Run) -> Option<decide::Pending> {
                     confirm_always: p.result_mode == ResultMode::Merge,
                     ..base
                 },
-                None => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },
+                // A text plan kept by migration 25 (review P11-07): approvable
+                // as one draft-pull-request item, as on the dashboard and the
+                // terminal.
+                None => decide::Pending {
+                    waits_for: fill(&t.wait_run_plan, &[("version", &v), ("count", "1"), ("mode", ResultMode::DraftPr.as_str())]),
+                    allowed: vec![Decision::ApprovePlan, Decision::Cancel],
+                    plan_version: Some(run.plan_version),
+                    waiting: true,
+                    discussion: true,
+                    ..base
+                },
             }
         }
         RS::Planning => decide::Pending { waits_for: t.wait_reply.clone(), waiting: true, discussion: true, ..base },

@@ -594,3 +594,94 @@ async fn insert_plan_items_refuses_every_invalid_plan_and_writes_nothing() {
         assert_eq!(counts(pool.clone()).await, (0, 0, 0), "{why}");
     }
 }
+
+/// Migration 26 (the P11 fix round): an old pull-request run without a
+/// recorded pull request is marked for the lookup (review P11-02); every
+/// stored "ran sandboxed" fact is reset (P11-03); an item migration 25
+/// marked built without a build check goes back to collected (P11-09).
+#[tokio::test]
+async fn migration_26_marks_lookups_resets_sandbox_facts_and_rechecks_migrated_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db_at_v16(dir.path()).await;
+    crate::migrate::migrate_steps(&pool, &MIGRATIONS[..25]).await.unwrap();
+    // 1: moved on by migration 25 without a pull request; 2: in review with
+    // one; 3: a run of the new code.
+    let b = OLD_ROWS.len() as i64 + 100;
+    for (id, stage, branch, pr) in [
+        (b + 1, "building", Some("nucleus/item-1"), None),
+        (b + 2, "in_review", Some("nucleus/item-2"), Some("https://example.com/pull/2")),
+        (b + 3, "testing", Some("nucleus/run-3"), None),
+    ] {
+        sqlx::query(
+            "INSERT INTO events (id, source, external_id, kind, title, body, labels_json, state, raw_json, accepted, first_seen_at, last_seen_at)
+             VALUES (?1, 'github', 'acme/widget#' || ?1, 'issue', 't', 'b', '[]', 'open', '{}', 1, 't', 't')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, event_id, repo, title, stage, pr_url, branch, base_sha, tests_sandboxed, created_at, updated_at)
+             VALUES (?1, ?1, 'acme/widget', 't', ?2, ?3, ?4, 'b', 1, 't', 't')",
+        )
+        .bind(id)
+        .bind(stage)
+        .bind(pr)
+        .bind(branch)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, head_sha, build_status, build_sandboxed, created_at, updated_at)
+             VALUES (?1, 1, 'item-1', 'plan', 't', 'g', 'hard', 'built', 'h', ?2, 1, 't', 't')",
+        )
+        .bind(id)
+        .bind(if id == b + 3 { Some("passed") } else { None })
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    crate::migrate::migrate_steps(&pool, MIGRATIONS).await.unwrap();
+    let lookup = |id: i64| {
+        let pool = pool.clone();
+        async move { publication_lookup(&pool, id).await.unwrap() }
+    };
+    assert_eq!(lookup(b + 1).await.as_deref(), Some("nucleus/item-1"));
+    assert_eq!(lookup(b + 2).await, None, "a recorded pull request");
+    assert_eq!(lookup(b + 3).await, None, "a run branch of the new code");
+    let facts: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT r.tests_sandboxed, i.build_sandboxed FROM runs r JOIN items i ON i.run_id = r.id ORDER BY r.id").fetch_all(&pool).await.unwrap();
+    assert!(facts.iter().all(|f| *f == (0, 0)), "every sandboxed fact is reset: {facts:?}");
+    let states: Vec<String> = sqlx::query_scalar("SELECT state FROM items WHERE run_id > ?1 ORDER BY run_id").bind(b).fetch_all(&pool).await.unwrap();
+    assert_eq!(states, ["collected", "built", "built"], "only the migrated item without a check is checked again");
+    let logged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_transitions WHERE from_state = 'built' AND to_state = 'collected' AND reason LIKE 'migration 26%'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(logged, 1);
+}
+
+/// Review P11-03: a "ran sandboxed" fact counts for a merge only when the
+/// current sandbox proof recorded it.
+#[tokio::test]
+async fn a_sandboxed_fact_counts_only_under_the_current_proof_version() {
+    let (_d, pool) = crate::work::store::tests::temp_db().await;
+    let (ev, _, _) = crate::work::store::upsert_event(&pool, &crate::work::store::tests::issue(3, &["nucleus"], "open")).await.unwrap();
+    let r = crate::work::store::tests::new_run(&pool, &ev, "labeled:1").await.unwrap();
+    sqlx::query("INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, build_status, build_sandboxed, created_at, updated_at)
+                 VALUES (?1, 1, 'a', 'plan', 't', 'g', 'hard', 'built', 'passed', 1, 't', 't')")
+        .bind(r.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET tests_sandboxed = 1 WHERE id = ?1").bind(r.id).execute(&pool).await.unwrap();
+    let f = gate_facts(&pool, r.id).await.unwrap();
+    assert!(!f.tests_sandboxed && !f.builds_sandboxed, "no proof version: an earlier build's fact");
+    let v = crate::work::gates::SANDBOX_PROOF_VERSION;
+    sqlx::query("UPDATE runs SET tests_sandbox_rule = ?2 WHERE id = ?1").bind(r.id).bind(v).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE items SET build_sandbox_rule = ?2 WHERE run_id = ?1").bind(r.id).bind(v - 1).execute(&pool).await.unwrap();
+    let f = gate_facts(&pool, r.id).await.unwrap();
+    assert!(f.tests_sandboxed && !f.builds_sandboxed, "an older proof version does not count");
+    sqlx::query("UPDATE items SET build_sandbox_rule = ?2 WHERE run_id = ?1").bind(r.id).bind(v).execute(&pool).await.unwrap();
+    assert!(gate_facts(&pool, r.id).await.unwrap().builds_sandboxed);
+}

@@ -595,3 +595,24 @@ async fn node_clones_left_by_an_incomplete_clean_up_are_deleted_later() {
     .await
     .expect("the test took longer than its time limit");
 }
+
+/// Review P11-03: a node's statement counts only under the current sandbox
+/// proof; an older node's build (no version) does not count.
+#[test]
+fn a_node_statement_counts_only_under_the_current_proof_version() {
+    let ran = |sandboxed: bool, rule: Option<i64>| crate::node::CloneRan {
+        status: "passed".into(),
+        output: String::new(),
+        commit: None,
+        sandboxed,
+        sandbox_rule: rule,
+    };
+    let v = crate::work::gates::SANDBOX_PROOF_VERSION;
+    assert!(super::super::remote::statement_counts(&ran(true, Some(v))));
+    assert!(!super::super::remote::statement_counts(&ran(true, None)), "an older node");
+    assert!(!super::super::remote::statement_counts(&ran(true, Some(v - 1))));
+    assert!(!super::super::remote::statement_counts(&ran(false, Some(v))));
+    // The field is absent in an older node's answer.
+    let old: crate::node::CloneRan = serde_json::from_str(r#"{"status":"passed","output":"","sandboxed":true}"#).unwrap();
+    assert!(!super::super::remote::statement_counts(&old));
+}

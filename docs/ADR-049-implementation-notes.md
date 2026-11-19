@@ -4205,3 +4205,146 @@ the insert) and `core/src/work/store/runs.rs` (the order in
   notices; with the index dropped a repeat goes out.
 - The pipeline's notice tests use the three texts; the blocked notice's
   key is the stop's transition id.
+
+## Package P11, fix round
+
+The review of 7a61a1bc, e9e5ce0b and d5598672 (2 high, 3 medium, 6 low).
+Every finding was confirmed against the code; none was wrong. Each high
+and medium finding has a test that failed when its fix was taken out (one
+mutation build: all eight failed).
+
+| Finding | Fix | Test |
+|---|---|---|
+| P11-01 high: the clean-up ended every process of the user with its working folder or an open file in a run folder | The clean-up signals only what this code started: the command's process group and processes carrying the command's random marker (below) | `work::git::tests::no_process_of_a_command_outlives_it` (a plain process working in a run folder and one with a file open there survive; a marked leftover outside the group is ended), `a_reused_group_number_is_not_signalled` |
+| P11-02 high: an old `pr` run without a recorded pull request was published again on a new branch | Migration 26 marks it; the first tick looks the pull request up (below) | `an_earlier_pull_request_is_found_and_nothing_is_published_again`, `no_earlier_pull_request_and_no_old_branch_lets_the_run_continue`, `an_old_branch_without_a_pull_request_or_a_failed_lookup_blocks_the_run` |
+| P11-03 medium: stored "ran sandboxed" facts from earlier builds, and older nodes' statements | Migration 26 resets every fact; each fact stores the proof version; a merge accepts only the current one; a node's statement counts only with that version | `a_sandboxed_fact_counts_only_under_the_current_proof_version`, `a_node_statement_counts_only_under_the_current_proof_version`, `migration_26_marks_lookups_resets_sandbox_facts_and_rechecks_migrated_items` |
+| P11-04 medium: approval by code on every lead turn | Only the run's first plan, and only while the operator has written nothing in the run | `a_plan_after_the_operator_wrote_waits_for_him`, `a_second_plan_version_waits_for_the_operator` |
+| P11-05 medium: setup failures went to builders; failing tests now block | Recognized setup failures block at once with what to set (below); the live list says failing tests block | `a_sandbox_setup_failure_is_recognized_and_a_code_failure_is_not`, `a_sandbox_setup_failure_blocks_the_run_and_reaches_no_builder` |
+| P11-06 low: no test of the second live read | A fake `gh` changes the issue right after a step's first read | `a_change_after_the_first_read_stops_the_lead_turn`, `…_the_builder_start`, `…_the_reviewer_start`, `…_the_push` |
+| P11-07 low: a text plan could not be approved through WhatsApp | The pending list offers its approval (one draft-PR item) | no new test |
+| P11-08 low: no hidden-content check for the reviewers; one read for the independent review | `review_source` runs the check; reviewing and publishing became holdable states (a release returns there); a second read before the independent reviewer | `the_reviewer_input_gets_the_hidden_content_check`, the run-state table test |
+| P11-09 low: a migrated item built without a build check; a new clone with a brief about "this folder" | Migration 26 moves such items back to collected; the builder brief says when the folder is a new clone without the earlier work | migration 26 test |
+| P11-10 low: refinement rounds no longer counted; empty work-log classification | Lead turns (`planning`) count; a run without a stored classification gets one from its approved plan (`1 item (simple), draft_pr`) | |
+| P11-11 low: the text plan skipped the plan checks | Title filtered as `planning::check` does (control and direction characters); a goal over `PLAN_LIMIT` or with such a character is not approvable | |
+
+### P11-01: what the clean-up may end
+
+Each repository command (`git::run_command`) gets a random marker (32
+hexadecimal characters) in `NUCLEUS_WORK_COMMAND`, and a record next to its
+checkout, `<checkout>.command`: the marker, the process group id (the
+command is started as a group leader) and the leader's start time. When
+the command returns, its group is signalled; the run's clean-up
+(`sandbox::command::end_leftovers`) reads the run's records
+(`run-<r>-*.command`), signals each recorded group, and signals every
+process of this user whose start environment holds a recorded marker.
+Nothing else is signalled; the records are removed.
+
+- A reused group number: a live process whose id is the group id must
+  have the recorded start time, otherwise nothing is sent. With no such
+  process the id stays reserved for the group while any member lives.
+- Reading another process's environment: macOS `sysctl(KERN_PROCARGS2)`
+  (a process of the same user), Linux `/proc/<pid>/environ`. Both give the
+  environment the process started with.
+- Linux: a sandboxed command runs in its own process namespace
+  (bubblewrap `--unshare-pid`, `--die-with-parent`); every process inside
+  ends with the command. The marker scan matters there only for commands
+  run unsandboxed.
+- Residual: a process that left the command's group (`setsid`, job
+  control) is not found when it was started again (exec) without the
+  variable, or, on macOS, when it is an Apple-signed program: macOS does
+  not report the start environment of Apple-signed programs to other
+  processes (seen in this run for `/bin/sleep`, `/usr/bin/perl` and the
+  `/usr/bin/python3` shim; a Homebrew program and an ad-hoc signed copy of
+  `sleep` report it). Such a process stays inside the macOS sandbox, which
+  lets it write only its own checkout and private folder, whose names are
+  not used again. A process that removed the variable after its start is
+  still found (the start environment is read).
+
+`core/src/sandbox/command.rs`, for joining with the Linux sandbox branch:
+only lines 777–845 of the cherry-picked 69cd53c1 version changed (the
+`kill_marked` and `run_prefix` functions and their doc comments, replaced
+by `CommandRecord`, `new_token`, `process_start`, `process_env_has`,
+`end_group` and `end_leftovers`, now lines 777–1016). The bubblewrap
+command line, the probe, the profile and the module's tests are unchanged.
+
+### P11-02: the publication lookup
+
+Migration 26 sets `runs.publication_lookup` to the recorded branch of every
+run that is not finished or in review, has no recorded pull request and
+records an old `nucleus/item-<n>` branch. Before any step of such a run the
+tick looks the pull request up with the existing lookup (configured
+repository, authenticated account, the old branch):
+
+- found: the run records it (`pr_url`, `branch`), cancels its running
+  tasks, posts the issue comment unless its marker shows it posted, and goes
+  to in review (`earlier_pr_found`); nothing is pushed;
+- not found and the old branch does not exist at the remote: the mark is
+  cleared and the run continues;
+- otherwise (the branch exists without a pull request, the lookup or the
+  remote read fails): blocked (`publication_unclear`) with the reason;
+  nothing is published; a retry looks again.
+
+The column is read with its own query, not as a `Run` field, so that a run
+reads at every earlier schema version (the migration tests read runs at
+version 24 and 25).
+
+### P11-03: the proof version
+
+`gates::SANDBOX_PROOF_VERSION` (1) is stored with every fact
+(`runs.tests_sandbox_rule`, `items.build_sandbox_rule`) and stated by a
+node with its build check (`CloneRan.sandbox_rule`). `gate_facts` counts a
+fact only with the current version; the node's statement counts only when
+it carries it (an older node sends none). Raise the version whenever what
+makes a command count as sandboxed changes.
+
+### P11-05: what is recognized as a setup failure
+
+Only in a failed or timed-out command that ran inside the sandbox:
+
+- a line the sandbox tool wrote (`sandbox-exec:`, `bwrap:`);
+- the command's first program not found (`<program>: command not found`,
+  `<program>: not found`, `<program>: No such file or directory`, naming
+  exactly that program; the first word after `NAME=value` assignments and
+  `env`);
+- `Operation not permitted` or `Permission denied` naming an absolute path
+  that is not in a run folder (`/run-`) or under `/dev/`.
+
+The item keeps its state and attempts (no builder turn), the run is
+blocked (`sandbox_setup`, from building or testing) with
+`sandbox-setup: the build check|test run failed because …; … add the
+folders the command needs to sandbox_read_paths of <repo> …, see nucleus
+sandbox doctor, then retry`. A missing file reported only as `No such file
+or directory` for another path (bubblewrap's view) is not told apart from
+a failing test and still goes to a builder. A test that prints such a
+refusal about an outside path on purpose is read as a setup failure.
+
+### P11-04 in the notes' terms
+
+Approval by code applies only to a run's first plan and only while the
+operator has written nothing in the run. Its inputs are the lead's
+assessment of the issue's text (result mode, items, level, criteria), as
+the old evaluation step's were, and the result of such a run is a draft
+pull request, which a person opens before anything is merged.
+
+### Changes for a live instance
+
+- Failing tests of an issue run now start fix rounds (builder turns) up to
+  `max_fix_rounds` and then block the run with the gates' reason; before
+  P11 the draft pull request opened with the failure shown.
+- A build check or test run that fails because of the sandbox's setup
+  blocks the run at once; set the repository's `sandbox_read_paths` (or
+  `sandbox_network`) and retry.
+- Migration 26 runs at the first start: it resets every stored "ran
+  sandboxed" fact (a run in review or publishing with result mode merge is
+  not merged by code until its commands run again), marks old pull-request
+  runs for the lookup, and sends migrated built items to their build check.
+- Nodes must run this build for their build checks to count for a merge.
+- A run can now be held in reviewing or publishing.
+
+### Also in this fix round
+
+- The cherry-pick of the Linux sandbox fix (69cd53c1, as 6f2f941c) left
+  the spawn-site list naming one start too many; updated in b6fd009b.
+- The run-state table test lists the three new events (`sandbox_setup`,
+  `earlier_pr_found`, `publication_unclear`) and the two new holdable
+  states.

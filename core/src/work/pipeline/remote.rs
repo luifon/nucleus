@@ -420,7 +420,16 @@ pub(super) async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeou
     // command sandbox and saw it apply (package "sandboxed commands"); the
     // primary records it as that statement: it cannot observe the node's
     // sandbox itself.
-    Ok(git::CommandRun { status, output: ran.output, sandboxed: ran.sandboxed, inside_sandbox: ran.sandboxed })
+    let counts = statement_counts(&ran);
+    Ok(git::CommandRun { status, output: ran.output, sandboxed: counts, inside_sandbox: ran.sandboxed })
+}
+
+/// Whether a node's "ran sandboxed" statement counts for a merge (review
+/// P11-03): only one made under the current sandbox proof
+/// ([`crate::work::gates::SANDBOX_PROOF_VERSION`]); an older node's build
+/// states no version.
+pub(super) fn statement_counts(ran: &crate::node::CloneRan) -> bool {
+    ran.sandboxed && ran.sandbox_rule == Some(crate::work::gates::SANDBOX_PROOF_VERSION)
 }
 
 /// Delete one recorded clone on its node; the record goes only when the

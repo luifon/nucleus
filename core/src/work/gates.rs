@@ -16,6 +16,15 @@
 
 use super::store::GateFacts;
 
+/// The version of the proof behind a "ran sandboxed" fact (review P11-03):
+/// stored with each fact (`runs.tests_sandbox_rule`,
+/// `items.build_sandbox_rule`) and stated by a node with its build check;
+/// a merge by code accepts only facts of this version. Raise it whenever
+/// what makes a command count as sandboxed changes (the profile, the
+/// bubblewrap line, the probe, `counts_for_merge`). 1: the sandbox fix
+/// round (macOS never counts; Linux only with the network off).
+pub const SANDBOX_PROOF_VERSION: i64 = 1;
+
 /// One gate's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {

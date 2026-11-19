@@ -2280,8 +2280,9 @@ pub const COMMAND_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "
 /// Most characters of a command's output kept in its result (the end).
 pub const COMMAND_OUTPUT_CHARS: usize = 4_000;
 
-/// The variable every process of a repository command carries: the folder
-/// the command ran in (review P9-03).
+/// The variable every process of a repository command carries: a random
+/// marker set for that command and kept in its record (review P11-01,
+/// [`crate::sandbox::command::CommandRecord`]).
 pub const COMMAND_MARKER: &str = "NUCLEUS_WORK_COMMAND";
 
 
@@ -2395,9 +2396,10 @@ pub async fn run_command(
             cmd.env(k, v);
         }
     }
-    // A marker every process the command starts inherits: the run-level
-    // clean-up finds leftovers by it (review P9-03).
-    cmd.env(COMMAND_MARKER, wt.as_os_str());
+    // A random marker every process the command starts inherits: the
+    // run-level clean-up finds leftovers by it (review P11-01).
+    let token = sbx::new_token();
+    cmd.env(COMMAND_MARKER, &token);
     // Inside the sandbox the temporary and cache folders are the private
     // folder's.
     if let Some(p) = &private {
@@ -2405,6 +2407,18 @@ pub async fn run_command(
     }
     let mut child = cmd.spawn().context("running the command")?;
     let pgid = child.id().map(|p| p as i32);
+    // The command's record, next to its checkout: the run's clean-up ends
+    // only what it names (review P11-01). Without it nothing could find
+    // the command's leftovers later, so the command does not go on.
+    let record = pgid.map(|g| sbx::CommandRecord { token: token.clone(), ..sbx::CommandRecord::new(g) });
+    if let Some(r) = &record {
+        if let Err(e) = r.write(&wt_c) {
+            sbx::end_group(r.pgid, r.leader_start);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(anyhow::anyhow!("writing the command record {}: {e}", sbx::CommandRecord::path(&wt_c).display()));
+        }
+    }
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Tail { buf: Default::default(), cap: TEST_OUTPUT_TAIL_BYTES }));
     let mut readers = Vec::new();
     let out: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(child.stdout.take().context("no stdout")?);
@@ -2432,14 +2446,9 @@ pub async fn run_command(
     // The whole process group ends when the command returns, in every case
     // (review P9-03): a background process of the command does not outlive
     // it. A process that left the group (`setsid`) is found by the marker
-    // at the run's clean-up ([`kill_marked`]).
-    if let Some(g) = pgid {
-        // SAFETY: killpg only sends a signal to the group this function
-        // created with `process_group(0)`; the leader is reaped above, the
-        // group id stays reserved while any member lives.
-        unsafe {
-            libc::killpg(g, libc::SIGKILL);
-        }
+    // at the run's clean-up ([`sbx::end_leftovers`]).
+    if let Some(r) = &record {
+        sbx::end_group(r.pgid, r.leader_start);
     }
     // Readers end when every writer in the group is gone; a stray process
     // that keeps a pipe open cannot hold the tick for long.
@@ -2541,34 +2550,106 @@ mod tests {
     }
 
     /// Review P9-03: a background process of the command ends when the
-    /// command returns; a process that left the group is killed by its
-    /// marker.
+    /// command returns. Review P11-01: the run's clean-up ends a process
+    /// that left the group only by the command's marker; a process of the
+    /// same user that only works in a run folder, or has a file open there,
+    /// survives it.
     #[tokio::test]
     async fn no_process_of_a_command_outlives_it() {
+        use crate::sandbox::command::{end_leftovers, CommandRecord};
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
         let d = tempfile::tempdir().unwrap();
-        let mark = d.path().join("mark");
-        let r = run_command(d.path(), Some(&format!("(sleep 2; touch '{}') &", mark.display())), Duration::from_secs(10), &[], &Default::default()).await.unwrap();
+        let repo_dir = d.path().canonicalize().unwrap().join("acme__widget");
+        let wt = repo_dir.join("run-7-tests-0123abcd");
+        std::fs::create_dir_all(&wt).unwrap();
+        let mark = wt.join("mark");
+        let r = run_command(&wt, Some("(sleep 2; touch mark) &"), Duration::from_secs(10), &[], &Default::default()).await.unwrap();
         assert_eq!(r.status, "passed");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!mark.exists(), "the background process was ended with the command");
-        // Review S-06: a process outside the group, working in a run folder
-        // that was REMOVED before the clean-up, is found by the folder's name
-        // (the clean-up never lists existing folders) and killed.
-        let repo_dir = d.path().join("acme__widget");
-        let run_dir = repo_dir.join("run-7-tests-0123abcd");
-        std::fs::create_dir_all(&run_dir).unwrap();
-        let mut child = std::process::Command::new("sleep");
+        assert!(CommandRecord::path(&wt).exists(), "the command's record is next to its checkout");
+
+        // A process of the operator's user that works in a run folder and
+        // has a file open there, with no marker: not a leftover.
+        let other_dir = repo_dir.join("run-7-item-1");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("open.txt"), "x").unwrap();
+        let spawn_plain = |args: &[&str]| {
+            let mut c = std::process::Command::new(args[0]);
+            {
+                use std::os::unix::process::CommandExt;
+                c.process_group(0);
+            }
+            c.args(&args[1..]).current_dir(&other_dir).spawn().unwrap()
+        };
+        let mut shell = spawn_plain(&["sleep", "30"]);
+        let mut reader = spawn_plain(&["tail", "-f", "open.txt"]);
+        // A leftover that left the command's group and so outlived it:
+        // found by the marker.
+        let wt2 = repo_dir.join("run-7-tests-4567cdef");
+        std::fs::create_dir_all(&wt2).unwrap();
+        // macOS does not report the start environment of Apple-signed
+        // programs to other processes (`/bin/sleep` among them): the
+        // leftover is a copy of `sleep` signed ad hoc, as a build's own
+        // programs (compilers, test binaries) are.
+        if cfg!(target_os = "macos") {
+            std::fs::copy("/bin/sleep", wt2.join("sleep")).unwrap();
+            let signed = std::process::Command::new("/usr/bin/codesign").args(["-f", "-s", "-"]).arg(wt2.join("sleep")).output().unwrap();
+            assert!(signed.status.success(), "{}", String::from_utf8_lossy(&signed.stderr));
+        }
+        let r = run_command(
+            &wt2,
+            // With job control on, the shell puts the background job in a
+            // process group of its own.
+            Some("set -m; S=sleep; [ -x ./sleep ] && S=./sleep; $S 30 >/dev/null 2>&1 &\necho $! > pid; sleep 1"),
+            Duration::from_secs(10),
+            &[],
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, "passed", "{}", r.output);
+        let leftover: i32 = std::fs::read_to_string(wt2.join("pid")).unwrap().trim().parse().unwrap();
+        // On Linux the sandbox's process namespace already ended it; on
+        // macOS it is still there.
+        if cfg!(target_os = "macos") {
+            assert!(alive(leftover), "the leftover left the group and outlived the command");
+        }
+        // The checkouts are removed as after a command; the records stay.
+        std::fs::remove_dir_all(&wt).unwrap();
+        std::fs::remove_dir_all(&wt2).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        end_leftovers(&repo_dir, 7);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!alive(leftover) || std::fs::read_to_string(format!("/proc/{leftover}/stat")).is_ok_and(|s| s.contains(") Z")), "the marked leftover was ended");
+        assert!(shell.try_wait().unwrap().is_none(), "a process that only works in a run folder survives");
+        assert!(reader.try_wait().unwrap().is_none(), "a process with a file open in a run folder survives");
+        assert!(!CommandRecord::path(&wt2).exists(), "the clean-up removes the records it read");
+        // Another run's records are not read.
+        assert_eq!(end_leftovers(&repo_dir, 70), 0);
+        let _ = shell.kill();
+        let _ = reader.kill();
+        let _ = shell.wait();
+        let _ = reader.wait();
+    }
+
+    /// Review P11-01: a group number that is now another process's is not
+    /// signalled.
+    #[test]
+    fn a_reused_group_number_is_not_signalled() {
+        use crate::sandbox::command::{end_group, process_start};
+        let mut c = std::process::Command::new("sleep");
         {
             use std::os::unix::process::CommandExt;
-            child.process_group(0);
+            c.process_group(0);
         }
-        let mut child = child.arg("30").current_dir(&run_dir).spawn().unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        std::fs::remove_dir_all(&run_dir).unwrap();
-        let prefix = crate::sandbox::command::run_prefix(&repo_dir, 7);
-        assert!(crate::sandbox::command::kill_marked(&[prefix]) >= 1);
-        let status = child.wait().unwrap();
-        assert!(!status.success(), "killed");
+        let mut child = c.arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = process_start(pid).expect("its start time");
+        assert!(!end_group(pid, Some(start + 1)), "another start time: another process");
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(end_group(pid, Some(start)));
+        assert!(!child.wait().unwrap().success());
     }
 
     /// Review P9-07: a mirror is maintained once a day.
