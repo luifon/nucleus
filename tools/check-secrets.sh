@@ -38,12 +38,22 @@
 
 set -euo pipefail
 
-# No-git mode (ADR-049 P3 review P3-01): the work pipeline runs this script
-# with NUCLEUS_GUARD_NO_GIT=1 and gives it the values it would read with git
-# (NUCLEUS_GUARD_WORKSPACE_ROOT, NUCLEUS_GUARD_MAIN_CHECKOUT,
-# NUCLEUS_GUARD_REPO_SKILLS, one name per line); the pipeline reads them
-# through its own pinned and guarded git. In this mode the script starts no
-# git: the function below refuses, and the caller's PATH has a refusing git.
+# No-git mode (ADR-049 P3 review P3-01, P5 review P5-02): the work pipeline
+# runs this script with NUCLEUS_GUARD_NO_GIT=1 and gives it the values it
+# would read with git, read through the pipeline's own pinned and guarded git:
+#   NUCLEUS_GUARD_WORKSPACE_ROOT, NUCLEUS_GUARD_MAIN_CHECKOUT,
+#   NUCLEUS_GUARD_REPO_SKILLS (one name per line),
+#   NUCLEUS_GUARD_STAGED_PATHS (the paths of the scanned change, one per line;
+#     the structural path rules below apply to them),
+#   and for the commit-guard scanner's three queries:
+#   NUCLEUS_GUARD_GIT_DIR (set only in a repository),
+#   NUCLEUS_GUARD_GUARD_ENABLED, NUCLEUS_GUARD_GUARD_ALLOW (set only when the
+#     repository sets commit-guard.enabled / commit-guard.allow).
+# The decisions are the same as in the normal mode for the same values. In
+# this mode the script starts no git: the function below refuses, the
+# scanner gets a git that answers only its three queries from the values
+# above, and the caller's PATH has a refusing git. With the variable unset,
+# nothing in this mode applies.
 NO_GIT="${NUCLEUS_GUARD_NO_GIT:-}"
 if [ "$NO_GIT" = 1 ]; then
   git() { echo "check-secrets: git is not started in no-git mode" >&2; return 1; }
@@ -150,9 +160,10 @@ case "$HAY" in
     # content matches none of the literal layers.
     # `-z` output is never quoted, so non-ASCII names (which core.quotePath
     # would print as "\303\247...") still match the path patterns below.
-    # No index is involved in no-git mode (the pipeline scans a diff it built).
-    staged_paths=""
-    if [ "$NO_GIT" != 1 ]; then
+    # In no-git mode the paths are those of the change the pipeline scans.
+    if [ "$NO_GIT" = 1 ]; then
+      staged_paths="${NUCLEUS_GUARD_STAGED_PATHS:-}"
+    else
       staged_paths="$(git -C "$WORKSPACE_ROOT" diff --cached --name-only --no-renames -z 2>/dev/null | tr '\0' '\n' || true)"
     fi
     staged_private="$(printf '%s\n' "$staged_paths" | grep -iE '^\.nucleus(/|$)' || true)"
@@ -222,7 +233,30 @@ done
 # captured here. A clone on a machine without commit-guard skips the layer.
 if [ -x "$GUARD_SCAN" ]; then
   guard_rc=0
-  guard_out="$(printf '%s\n' "$HAY" | COMMIT_GUARD_SHOW_TERMS=0 "$GUARD_SCAN" text 2>&1 >/dev/null)" || guard_rc=$?
+  if [ "$NO_GIT" = 1 ]; then
+    # The scanner's git reads, answered from the prepared values.
+    GUARD_GIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/check-secrets-git.XXXXXX")"
+    trap 'rm -rf "$GUARD_GIT_DIR"' EXIT
+    cat > "$GUARD_GIT_DIR/git" <<'ADAPTER'
+#!/bin/sh
+# The scanner starts every git command with -c core.quotePath=false.
+if [ "${1:-}" = -c ] && [ "${2:-}" = core.quotePath=false ]; then shift 2; fi
+case "$*" in
+  "rev-parse --git-dir")
+    if [ -n "${NUCLEUS_GUARD_GIT_DIR+x}" ]; then printf '%s\n' "$NUCLEUS_GUARD_GIT_DIR"; exit 0; fi
+    echo "fatal: not a git repository" >&2; exit 128 ;;
+  "config --local --type=bool --get commit-guard.enabled")
+    [ -n "${NUCLEUS_GUARD_GUARD_ENABLED+x}" ] || exit 1; printf '%s' "$NUCLEUS_GUARD_GUARD_ENABLED"; exit 0 ;;
+  "config --local --get-all commit-guard.allow")
+    [ -n "${NUCLEUS_GUARD_GUARD_ALLOW+x}" ] || exit 1; printf '%s' "$NUCLEUS_GUARD_GUARD_ALLOW"; exit 0 ;;
+  *) echo "check-secrets: git is not started in no-git mode" >&2; exit 1 ;;
+esac
+ADAPTER
+    chmod 700 "$GUARD_GIT_DIR/git"
+    guard_out="$(printf '%s\n' "$HAY" | PATH="$GUARD_GIT_DIR:$PATH" COMMIT_GUARD_SHOW_TERMS=0 "$GUARD_SCAN" text 2>&1 >/dev/null)" || guard_rc=$?
+  else
+    guard_out="$(printf '%s\n' "$HAY" | COMMIT_GUARD_SHOW_TERMS=0 "$GUARD_SCAN" text 2>&1 >/dev/null)" || guard_rc=$?
+  fi
   if [ "$guard_rc" -eq 1 ]; then
     while IFS= read -r l; do
       case "$l" in "    - "*) FOUND+=("denylist/skill:${l##*: }") ;; esac

@@ -391,7 +391,7 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
         return blocked(st, format!("the change is larger than {MAX_DIFF_BYTES} bytes")).await;
     };
     let header = git::commit_header(&mirror, &sha).await?.replace(&format!("<{}>", spec.author_email), "<configured commit author email>");
-    if let Verdict::Hit(cats) = ctx.guard.scan(&format!("{added}\n{header}\n{title}\n{body}")).await {
+    if let Verdict::Hit(cats) = ctx.guard.scan_change(&format!("{added}\n{header}\n{title}\n{body}"), &changed).await {
         return blocked(st, format!("the secret guard found: {}", cats.join(", "))).await;
     }
     let branch = git::engineer_branch(&profile.name);

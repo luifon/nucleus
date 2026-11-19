@@ -4273,3 +4273,27 @@ async fn with_the_pipeline_off_no_gh_is_started_and_every_change_is_refused() {
     assert!(!f.ctx.ws.join("gh-ran").exists());
     assert_eq!(f.gh.calls.lock().unwrap().len(), before);
 }
+
+/// P3-06, the inbound route's check alone: on an issue-stage run (where the
+/// run-states check is not reached) a DM discussion with the pipeline off is
+/// refused, stores no message and is recorded failed.
+#[tokio::test]
+async fn with_the_pipeline_off_an_inbound_discussion_is_refused_on_its_own() {
+    let mut f = fixture().await;
+    // A plan waits and a cancel question is open, so the message reaches
+    // the discussion route with the pipeline off (as in the run-states test).
+    with_plan(&f).await;
+    inbound(&f, 1, "q1", "cancel").await;
+    tick(&f).await;
+    assert!(outbound(&f).await.last().unwrap().1.contains("Answer yes or no"));
+    let before = store::messages(&f.ctx.db, 1).await.unwrap().len();
+    f.ctx.cfg.enabled = false;
+    inbound(&f, 1, "off1", "more detail on the parser please").await;
+    tick_inbound(&f.ctx).await.unwrap();
+    let after = store::messages(&f.ctx.db, 1).await.unwrap();
+    assert!(!after.iter().any(|m| m.author == "operator" && m.body.contains("parser")), "no discussion was stored");
+    assert!(after.len() <= before + 1, "at most Nucleus's answer");
+    let rows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT msg_ref, state, error FROM inbound_commands ORDER BY rowid").fetch_all(&f.ctx.db).await.unwrap();
+    assert!(rows.iter().any(|(_, s, e)| s == "failed" && e.as_deref() == Some(PIPELINE_OFF)), "{rows:?} {:?} calls={}", outbound(&f).await.last(), f.interp.calls());
+}

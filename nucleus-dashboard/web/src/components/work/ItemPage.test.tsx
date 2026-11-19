@@ -11,7 +11,7 @@ import WorkPage, { ListFilters } from "@/pages/WorkPage";
 import type { WorkItem } from "@/lib/api";
 import { fixtureDetail, fixtureItem, fixtureMessage, fixturePlans, fixtureQuestion } from "@/lib/work.fixtures";
 import { ItemScreen } from "./ItemView";
-import DecisionBoard from "./DecisionBoard";
+import DecisionBoard, { selectOption } from "./DecisionBoard";
 import ItemRow from "./ItemRow";
 import ItemThread, { Composer } from "./ItemThread";
 import PlanPanel from "./PlanPanel";
@@ -395,6 +395,44 @@ describe("decision board", () => {
     expect(options(html)).toEqual(["yes", "no"]);
   });
 
+  test("P5-05: choosing the merge approval opens the confirmation, and yes approves the shown version", async () => {
+    const run = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 2, plan_draft: "x", plan_result_mode: "merge" });
+    let step: "options" | "merge" | "cancel" = "options";
+    const approved: [number, number | null][] = [];
+    const actions = {
+      approve: async (id: number, v: number | null) => {
+        approved.push([id, v]);
+        return run;
+      },
+      release: async () => run,
+      retry: async () => run,
+      cancel: async () => run,
+      answer: async () => ({ item: run }),
+    } as unknown as Parameters<typeof selectOption>[1]["actions"];
+    const h = () => ({
+      item: run,
+      question: null,
+      step,
+      actions,
+      run: async (fn: () => Promise<typeof run>) => void (await fn()),
+      setStep: (s: typeof step) => void (step = s),
+      setError: () => {},
+      onWrite: () => {},
+      open: () => {},
+    });
+    const first = render(<DecisionBoard item={run} question={null} onWrite={noop} onChange={noop} />);
+    expect(options(first)[0]).toBe("approve_merge");
+    selectOption({ key: "approve_merge", label: "", hint: "", tone: "accent" } as never, h());
+    expect(step).toBe("merge");
+    expect(approved).toEqual([]);
+    const confirm = render(<DecisionBoard item={run} question={null} onWrite={noop} onChange={noop} initialStep={step} />);
+    expect(confirm).toContain('data-board="confirm"');
+    expect(options(confirm)).toEqual(["yes", "no"]);
+    selectOption({ key: "yes", label: "", hint: "", tone: "accent" } as never, h());
+    await Promise.resolve();
+    expect(approved).toEqual([[run.id, 2]]);
+  });
+
   test("a question Nucleus asked after typed text is a Yes / No step, also over the composer", () => {
     const q = fixtureQuestion({ decision: "approve_plan", plan_version: 2, question: "Approve plan v2 of item #4? Answer yes or no." });
     const html = thread(withPlan, { question: q, initialMode: "composer" });
@@ -447,6 +485,33 @@ describe("runs on the run states (ADR-049 P3 review)", () => {
     // The same message on an issue item keeps today's canvas rendering.
     const issue = render(<ItemThread item={fixtureItem({ stage: "refinement" })} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />);
     expect(issue).not.toContain("data-literal");
+  });
+
+  test("P5-07: no marker form in a lead's text makes an interactive element", () => {
+    const fresh = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 0, plan_draft: null });
+    const forms = [
+      // The old plan markers, with no accepted plan.
+      "Here.\n── plan v999 ──\nHIDDEN-PLAN-TEXT\n── end of plan v999 ──",
+      // A canvas block.
+      '<canvas v="1" type="decision" id="q9" title="Pick">{"options":[{"key":"a","label":"Approve now"}]}</canvas>',
+      // A canvas response.
+      '<canvas-response v="1" id="q9" type="decision">{"key":"a"}</canvas-response>',
+      // Markdown links and HTML.
+      "[Approve](http://example.invalid) <button>Approve</button>",
+    ];
+    for (const body of forms) {
+      const msg = fixtureMessage(9, { author: "agent", via: "pipeline", body, plan_version: null });
+      const html = render(<ItemThread item={fresh} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />);
+      const start = html.indexOf('data-author="agent"');
+      const agentRow = html.slice(start, html.indexOf("</li>", start));
+      expect(agentRow).toContain("data-literal");
+      expect(agentRow).not.toMatch(/<(button|a|input|select|textarea)[\s>]/);
+      expect(agentRow).not.toContain("Plan v999");
+      expect(agentRow).not.toContain("data-canvas");
+    }
+    // The old markers' text is shown, not hidden.
+    const msg = fixtureMessage(9, { author: "agent", via: "pipeline", body: forms[0], plan_version: null });
+    expect(render(<ItemThread item={fresh} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />)).toContain("HIDDEN-PLAN-TEXT");
   });
 
   test("P3-07: a run's plan text is shown literally, not as Markdown", () => {

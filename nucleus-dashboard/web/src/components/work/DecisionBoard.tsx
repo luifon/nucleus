@@ -53,6 +53,50 @@ const API_ACTIONS: BoardActions = {
 
 type Step = BoardStep;
 
+/** What choosing an option does: the board's only handler (exported so a
+ *  test without a DOM can check that each choice reaches its action or
+ *  step). */
+export function selectOption(
+  o: BoardOption,
+  h: {
+    item: WorkItem;
+    question: WorkQuestion | null;
+    step: Step;
+    actions: BoardActions;
+    run: (fn: () => Promise<WorkItem>) => void | Promise<void>;
+    setStep: (s: Step) => void;
+    setError: (e: string | null) => void;
+    onWrite: () => void;
+    open: (href: string) => void;
+  },
+): void {
+  const { item, question, actions, run } = h;
+  const c = boardChoice(o, h.step, question !== null, item);
+  switch (c.do) {
+    case "approve":
+      return void run(() => actions.approve(item.id, c.version));
+    case "release":
+      return void run(() => actions.release(item.id, c.hold));
+    case "retry":
+      return void run(() => actions.retry(item.id));
+    case "cancel":
+      return void run(() => actions.cancel(item.id));
+    case "answer":
+      if (question) return void run(async () => (await actions.answer(item.id, question.id, c.yes)).item);
+      return;
+    case "step":
+      h.setError(null);
+      return h.setStep(c.step);
+    case "open":
+      // Enter on the link option (a click follows the link itself).
+      return h.open(c.href);
+    case "write":
+      return h.onWrite();
+    case "none":
+      return;
+  }
+}
+
 export default function DecisionBoard({
   item,
   question,
@@ -121,31 +165,7 @@ export default function DecisionBoard({
 
   const select = (o: BoardOption) => {
     if (busy) return;
-    const c = boardChoice(o, step, question !== null, item);
-    switch (c.do) {
-      case "approve":
-        return void run(() => actions.approve(item.id, c.version));
-      case "release":
-        return void run(() => actions.release(item.id, c.hold));
-      case "retry":
-        return void run(() => actions.retry(item.id));
-      case "cancel":
-        return void run(() => actions.cancel(item.id));
-      case "answer":
-        if (question) return void run(async () => (await actions.answer(item.id, question.id, c.yes)).item);
-        return;
-      case "step":
-        setError(null);
-        return setStep(c.step);
-      case "open":
-        // Enter on the link option (a click follows the link itself).
-        window.open(c.href, "_blank", "noopener,noreferrer");
-        return;
-      case "write":
-        return onWrite();
-      case "none":
-        return;
-    }
+    selectOption(o, { item, question, step, actions, run, setStep, setError, onWrite, open: (href) => window.open(href, "_blank", "noopener,noreferrer") });
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {

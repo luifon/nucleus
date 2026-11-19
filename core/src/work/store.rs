@@ -17,7 +17,7 @@ mod items;
 mod runs;
 pub use runs::*;
 pub use items::{
-    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
+    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, item_cleaned, items_to_reconcile, mark_item_cleaned, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
     RunReview,
 };
@@ -442,6 +442,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 16, name: "items become runs", step: crate::migrate::Step::Sql(SCHEMA_V16) },
     crate::migrate::Migration { version: 17, name: "run data model", step: crate::migrate::Step::Rust(items::schema_v17) },
     crate::migrate::Migration { version: 18, name: "run state machine", step: crate::migrate::Step::Sql(SCHEMA_V18) },
+    crate::migrate::Migration { version: 19, name: "item cleanup", step: crate::migrate::Step::Sql(SCHEMA_V19) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -604,7 +605,13 @@ CREATE INDEX idx_run_messages_run ON run_messages(run_id, id)";
 const SCHEMA_V18: &str = "ALTER TABLE runs ADD COLUMN machine TEXT NOT NULL DEFAULT 'issue_stages'";
 
 /// The schema version this code writes.
-pub const SCHEMA_VERSION: i64 = 18;
+/// The time a finished run's item was reconciled (review P5-04): its tasks
+/// stopped, its clone and refs removed. Items of the old stages have nothing
+/// to reconcile and are marked at once.
+const SCHEMA_V19: &str = "ALTER TABLE items ADD COLUMN cleaned_at TEXT;
+UPDATE items SET cleaned_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE run_id IN (SELECT id FROM runs WHERE machine = 'issue_stages');";
+
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -2522,7 +2529,8 @@ pub(crate) mod tests {
 
     /// Undo migration 17 on `pool` (the run data model): the clone path and
     /// the imported commit go back to `runs`, the new tables and columns are
-    /// dropped, and the ledger forgets version 17.
+    /// dropped, and the ledger forgets version 17 (and 19, which adds a
+    /// column to the dropped `items`).
     pub(crate) async fn undo_v17(pool: &SqlitePool) {
         let sql = "
             ALTER TABLE runs ADD COLUMN worktree TEXT;
@@ -2548,7 +2556,7 @@ pub(crate) mod tests {
             ALTER TABLE runs DROP COLUMN fix_rounds;
             ALTER TABLE runs DROP COLUMN merged_sha;
             ALTER TABLE runs DROP COLUMN merged_at;
-            DELETE FROM schema_migrations WHERE version = 17";
+            DELETE FROM schema_migrations WHERE version IN (17, 19)";
         for stmt in sql.split(';') {
             sqlx::query(stmt).execute(pool).await.unwrap();
         }

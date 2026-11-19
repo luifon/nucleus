@@ -41,6 +41,7 @@ import {
   threadBlocks,
   threadOrder,
   agentReplyParts,
+  runReplyParts,
   noteParts,
   prNumberLink,
   detailsPrUrl,
@@ -280,7 +281,8 @@ export function ThreadMessage({
   if (m.author === "agent") {
     // The plan never appears in the conversation: one compact line names
     // its version; the plan panel shows it.
-    const { text, planVersion } = agentReplyParts(m);
+    // A run's lead text is literal: nothing in it makes a plan line.
+    const { text, planVersion } = literalAgent ? runReplyParts(m) : agentReplyParts(m);
     return (
       <div data-author="agent">
         <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-widest text-[var(--color-nucleus-faint)] opacity-70">

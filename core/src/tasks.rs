@@ -1583,6 +1583,24 @@ pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A builder task of a run carries its item's level (ADR-049 P5): its
+/// session starts in the runner and model the level maps to
+/// ([`crate::work::levels::session_for_level`]). Other tasks keep `profile`.
+async fn with_task_level(pool: &SqlitePool, task_id: &str, profile: SessionProfile) -> Result<SessionProfile> {
+    let level: Option<String> = sqlx::query_scalar("SELECT target FROM task_links WHERE task_id = ?1 AND rel = ?2")
+        .bind(task_id)
+        .bind(crate::work::levels::LEVEL_LINK)
+        .fetch_optional(pool)
+        .await?;
+    Ok(match level {
+        Some(level) => {
+            let (runner, model) = crate::work::levels::session_for_level(&level);
+            profile.runner_and_model(runner, model)
+        }
+        None => profile,
+    })
+}
+
 async fn drive_session(
     settings: &Settings,
     workspace_root: &Path,
@@ -1608,17 +1626,7 @@ async fn drive_session(
         sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
     let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });
     let mut profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
-    // A builder task of a run carries its item's level (ADR-049 P5): the
-    // session starts in the runner and model the level maps to.
-    let level: Option<String> = sqlx::query_scalar("SELECT target FROM task_links WHERE task_id = ?1 AND rel = ?2")
-        .bind(&task.id)
-        .bind(crate::work::levels::LEVEL_LINK)
-        .fetch_optional(pool)
-        .await?;
-    if let Some(level) = level {
-        let (runner, model) = crate::work::levels::session_for_level(&level);
-        profile = profile.runner_and_model(runner, model);
-    }
+    profile = with_task_level(pool, &task.id, profile).await?;
     let brief = worker_message(task);
 
     // Spawn and type the brief under supervision: a cancel, the runtime
@@ -3104,6 +3112,45 @@ mod tests {
         let body = discord_body(&outcome, &delivered, |b| b.replace('x', "[REDACTED]"));
         assert!(body.chars().count() <= DISCORD_HARD_LIMIT, "{}", body.chars().count());
         assert!(body.ends_with(&delivered.join("\n")), "{body}");
+    }
+
+    /// Review P5 (weak test): a distinct level mapping, injected, reaches the
+    /// options the builder's session starts with; a task without a level
+    /// keeps its profile's runner.
+    #[tokio::test]
+    async fn the_level_mapping_reaches_the_session_start() {
+        let (_d, pool) = temp_pool().await;
+        let mk = |links: Vec<(String, String)>| NewTask {
+            kind: "work-build".into(),
+            title: "t".into(),
+            brief: "b".into(),
+            origin: "pipeline".into(),
+            origin_ref: None,
+            parent_id: None,
+            requested_by: "pipeline".into(),
+            links,
+            workdir: None,
+            profile: WorkerProfile::Code,
+            agent: None,
+            host_pin: None,
+            requirements: Default::default(),
+        };
+        let with = create(&pool, mk(vec![(crate::work::levels::LEVEL_LINK.into(), "hard".into())]), &Scope::Operator).await.unwrap();
+        let without = create(&pool, mk(vec![]), &Scope::Operator).await.unwrap();
+        let ws = std::path::PathBuf::from("/tmp/ws");
+        let claude = crate::config::ClaudeConfig {
+            binary: "claude".into(),
+            permission_mode: "auto".into(),
+            disallowed_tools: vec![],
+            sandbox: Default::default(),
+        };
+        let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
+        crate::work::levels::OVERRIDE.with(|o| o.set(Some(|l| (crate::runner::RunnerId::Codex, Some(format!("model-for-{l}"))))));
+        let (spawn, _) = with_task_level(&pool, &with.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap().into_parts();
+        assert_eq!((spawn.runner, spawn.model.as_deref()), (crate::runner::RunnerId::Codex, Some("model-for-hard")));
+        let (spawn, _) = with_task_level(&pool, &without.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap().into_parts();
+        assert_eq!((spawn.runner, spawn.model), (crate::runner::RunnerId::ClaudeCode, None));
+        crate::work::levels::OVERRIDE.with(|o| o.set(None));
     }
 
     // ── nodes (ADR-047) ──

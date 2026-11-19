@@ -20,8 +20,21 @@ pub const LEVELS: [&str; 3] = ["lead", "hard", "simple"];
 /// of models per level and its fallbacks. Until then every level starts in
 /// today's runner with no model, as every other session does.
 pub fn session_for_level(level: &str) -> (RunnerId, Option<String>) {
+    #[cfg(test)]
+    if let Some(f) = OVERRIDE.with(|o| o.get()) {
+        return f(level);
+    }
     let _ = level;
     (RunnerId::ClaudeCode, None)
+}
+
+/// Tests replace the mapping to see it reach the session start.
+#[cfg(test)]
+pub(crate) type Mapping = fn(&str) -> (RunnerId, Option<String>);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OVERRIDE: std::cell::Cell<Option<Mapping>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

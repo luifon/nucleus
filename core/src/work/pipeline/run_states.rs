@@ -480,8 +480,11 @@ pub(super) async fn cancel(ctx: &Ctx, run: &Run, via: &str, cause: Option<&str>)
         return refuse(format!("#{n} changed while cancelling; look at it again."));
     }
     let it = store::run(&ctx.db, n).await?;
-    // Its running builders stop and their clones go.
-    super::run::stop_items(ctx, &it).await?;
+    // Its builders stop, their clones and refs are removed; what a crash or
+    // a concurrent bind leaves here the next tick reconciles (P5-04).
+    if let Err(e) = super::run::reconcile_finished(ctx, &it).await {
+        tracing::warn!(run = n, "work: reconciling the cancelled run's items failed; the next tick repeats it: {e:#}");
+    }
     note(ctx, n, &fill_vars(&ctx.cfg.texts.item_cancelled, &run_vars(ctx, &it)), None).await?;
     if let Err(e) = cleanup(ctx, &it).await {
         tracing::warn!(run = n, "work: removing the lead's clone failed: {e:#}");

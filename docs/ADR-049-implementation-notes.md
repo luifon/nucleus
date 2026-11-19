@@ -1801,3 +1801,186 @@ back.
 - `nucleus-core` lib filtered to the work, tasks and session-profile
   filters: 428 passed; the three integration tests pass; `npm run check:api`
   no diff. No web code changed.
+
+## Package P5, fix round
+
+Review of P5 and the P3 fixes (commits 458fc385, c4a035c6): 3 high, 2
+medium, 2 low, and the tests that passed with a guard removed. Every finding
+was confirmed against the code. Each high and medium test was run once
+against the unfixed code and failed there.
+
+### P5-01: the environment of a work git command
+
+`git_command` (`core/src/work/git.rs`) builds the environment in this order:
+every inherited `GIT_*` variable is removed first, then the final values are
+set (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`,
+`GIT_ATTR_NOSYSTEM`, `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1`,
+`GIT_NO_LAZY_FETCH=1`). Before, an inherited `GIT_NO_LAZY_FETCH` removed the
+value just set. Every command also gets `--no-lazy-fetch`. A command that is
+not a network command gets `git::LOCAL_ONLY` on its command line: the
+general `protocol.allow=never` and `protocol.<name>.allow=never` for `file`,
+`http`, `https`, `ssh`, `git` and `ext`.
+
+This relies on the precedence git documents for `-c` (git 2.55.0,
+`git(1)`): "Pass a configuration parameter to the command. The value given
+will override values from configuration files." So a repository's own
+`protocol.file.allow=always` does not apply. `git-config(1)` on
+`protocol.<name>.allow`: "Set a policy to be used by protocol <name> with
+clone/fetch/push commands." On `--no-lazy-fetch` (`git(1)`): "Do not fetch
+missing objects from the promisor remote on demand. … This is equivalent to
+setting the GIT_NO_LAZY_FETCH environment variable to 1."
+
+Test: `publish::tests::an_inherited_variable_and_a_per_protocol_allowance_start_no_transport`
+(a partial repository with `protocol.file.allow=always` and
+`protocol.allow=always`, `GIT_NO_LAZY_FETCH` inherited: the promisor's
+upload-pack recorder does not run). `git::tests` checks that each protocol
+is named in `LOCAL_ONLY`.
+
+### P5-03: partial and shallow repositories
+
+Automatic fetches stay off for every instance; this is deliberate. There is
+no hydration step.
+
+- A failed read of the secret check's inputs is an error with a named reason
+  (`secret-guard-input-unreadable: …`); the check then reports
+  `guard-unavailable` and refuses. The listing of committed skills fails
+  closed: only an unborn HEAD gives an empty list.
+- Every mirror Nucleus creates is a complete clone: `reset_mirror` makes it
+  with `git init --bare`, and `sync_mirror` fetches with no `--filter`, no
+  `--depth` and no `--shallow-*` option (no such option exists in
+  `git.rs`). `git::refuse_partial` refuses a git folder with a `shallow`
+  file, a `.promisor` pack or a partial-clone setting
+  (`partial-or-shallow-repository: …`, type `git::PartialRepository`). It
+  runs when a mirror is prepared (`reset_mirror`) and when the workspace
+  repository is opened for the secret check (`secret_guard_inputs`, both the
+  repository's git folder and its common folder).
+
+Tests: `a_partial_workspace_is_refused_with_the_named_error` (partial and
+shallow), `a_complete_workspace_reads_without_a_transport` (a complete
+repository whose configuration allows the file protocol is read, its skill
+names listed and scanned, and no transport starts),
+`git::tests::a_partial_or_shallow_mirror_is_refused`. They replace the test
+that asserted a failed read.
+
+### P5-02: the secret check in the pipeline's mode
+
+The pipeline's mode (`NUCLEUS_GUARD_NO_GIT=1`) now decides what the normal
+mode decides for the same change. The predicates are unchanged; their
+inputs are supplied:
+
+- The paths of the scanned change: `SecretGuard::scan_change(text, paths)`.
+  The publish step and the engineer's pull request pass the change's paths,
+  read with `git::changed_files` (the guarded git, in the mirror). The script
+  takes them from `NUCLEUS_GUARD_STAGED_PATHS` and applies its structural
+  rules (`.nucleus/`, `claude-config/`, repository skill names) to them, as
+  the normal mode applies them to the staged paths. Texts that are not a
+  change (comments, replies) have no paths, as a commit with nothing staged.
+- The commit-guard scanner's three repository reads (`rev-parse --git-dir`,
+  `commit-guard.enabled`, `commit-guard.allow`) are read by
+  `secret_guard_inputs` through the guarded git and passed as
+  `NUCLEUS_GUARD_GIT_DIR`, `NUCLEUS_GUARD_GUARD_ENABLED`,
+  `NUCLEUS_GUARD_GUARD_ALLOW` (each set only when the value exists). In this
+  mode the script puts a small `git` in front of the scanner's PATH that
+  answers exactly those three queries from these values (after the
+  scanner's own leading `-c core.quotePath=false`) and refuses everything
+  else. `run_script` removes inherited `NUCLEUS_GUARD_*` variables first.
+- With `NUCLEUS_GUARD_NO_GIT` unset nothing changes: every change in the
+  script is inside a branch of that mode. The script's own tests
+  (`tools/tests/test-deploy-scripts.sh`) are unchanged and pass: 48 of 48
+  with `NUCLEUS_TEST_REAL_BIN` set (without it, 35 fail the same way with
+  the committed script, because they need a built `nucleus`).
+
+Test: `publish::tests::both_modes_of_the_secret_check_decide_the_same` runs a
+clean change, a `.nucleus/` path, a `claude-config/` path, a denylist term,
+an allowed term and a disabled scanner through both modes (the normal mode
+as a commit hook runs it, the pipeline's mode through `run_script`) and
+asserts equal exit codes.
+
+### P5-04: reconcile of a finished run
+
+`run::reconcile_finished` is idempotent. The cancel runs it, and every tick
+runs it first for each run in a terminal state, until each of its items is
+marked reconciled (`items.cleaned_at`, migration 19). For each item:
+
+- every builder task still queued or running, found by the task's `work` and
+  `item` links (not only the one the item row records), is cancelled;
+- the clone is removed: the recorded path and the code-derived path (a clone
+  made before its task was bound is not recorded);
+- the item's two mirror refs, `refs/nucleus/run-<r>-items/<key>` and
+  `refs/nucleus/run-<r>-bases/<key>`, by these exact names from the item
+  row, each deleted only while it points to the recorded commit
+  (`head_sha`, `base_sha`; `git::delete_ref` uses `update-ref -d <ref>
+  <old>`); no pattern is used;
+- in a cancelled run, an item that is not cancelled or failed moves to
+  cancelled.
+
+An item is marked only when none of its tasks is queued or running, so a
+cancel request that has not yet stopped a worker is repeated by the next
+tick. Migration 19 marks the items of issue-stage runs at once (they have
+nothing to reconcile). `cleanup_candidates` includes a terminal run-states
+run with an unmarked item.
+
+Tests: `a_crash_after_the_cancel_transition_is_reconciled_by_the_next_tick`
+(exactly the durable transition, then a tick: tasks stopped, clones and the
+three refs removed, items cancelled and marked; a further tick changes
+nothing) and `a_builder_bound_or_finishing_after_the_cancel_is_stopped_and_not_collected`.
+
+### P5-07: lead text in the plan view
+
+On a run (the run state machine) the lead's message is shown whole and
+literally, and its plan version comes only from the message's code-owned
+`plan_version` (`runReplyParts` in `lib/work.ts`). The old `── plan vN ──`
+marker parser is used only for issue-stage messages. Test (`ItemPage.test`):
+the old plan markers with no accepted plan, a canvas block, a canvas
+response, a Markdown link and raw HTML each produce no button, link, input,
+select or text area in the agent row, no "Plan v999" line, and the marked
+text stays visible.
+
+### Low findings
+
+- P5-05: `DecisionBoard`'s option handler is the exported `selectOption`,
+  which the component calls. The test chooses the first merge-approval
+  option (the step becomes `merge`), renders the confirmation step, chooses
+  yes and checks the approved version. The web project has no DOM library
+  and `package.json` may not change, so the click itself is not simulated.
+- P5-06: the unfenced "Depends on:" line names items by their sequence
+  numbers only; the keys are inside the dependency data fence. Test:
+  `dependency_keys_and_goals_stay_inside_the_builder_brief_fence`.
+
+### Tests that passed with a guard removed
+
+- Level mapping: the level lookup of `tasks.rs` is `with_task_level`, which
+  `drive_session` calls. `tasks::tests::the_level_mapping_reaches_the_session_start`
+  injects a distinct mapping (`levels::OVERRIDE`, test-only) and checks
+  that the session options carry its runner and model, and that a task
+  without a level keeps its runner. A Settings value cannot be built in a
+  unit test, so `drive_session`'s one call line is not covered by it.
+- The approval's SQL guard alone:
+  `an_approval_paused_across_a_withdrawal_is_refused_by_the_store` (an
+  approval that read version 1 before a withdrawal writes after it).
+- Each pipeline-off check alone:
+  `with_the_pipeline_off_a_direct_run_message_is_refused_on_its_own` (the
+  run-states check, called directly) and
+  `with_the_pipeline_off_an_inbound_discussion_is_refused_on_its_own` (the
+  inbound route's check, on an issue-stage run, where the run-states check
+  is not reached).
+- The real-path P5-01 test above covers the lazy-fetch case.
+
+### Behaviour changes for a live instance
+
+- A workspace repository or a mirror that is a partial or shallow clone is
+  not supported: the secret check refuses (`partial-or-shallow-repository`,
+  the guard reports `guard-unavailable`), and preparing a mirror fails with
+  the same error. Make it a complete clone.
+- No work git command fetches a missing object automatically, and a
+  repository's own `protocol.*.allow` setting cannot allow a transport for
+  a local command.
+- A read of the secret check's inputs that fails stops the check (it was an
+  empty value before); in particular a failed listing of committed skills.
+- In the pipeline the secret check now applies the `.nucleus/` and
+  `claude-config/` path rules to the paths of the published change, and the
+  repository's `commit-guard.allow` and `commit-guard.enabled` apply again.
+- A finished run's leftover builders are cancelled, and its item clones and
+  item refs are removed, on every tick until done; item refs of finished
+  runs are no longer kept.
+- Migration 19 adds `items.cleaned_at`.

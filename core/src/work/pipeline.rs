@@ -297,6 +297,13 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if ctx.test_instance && !store::run(&ctx.db, id).await?.on_run_states() {
             continue;
         }
+        // A finished run's items are reconciled first (review P5-04).
+        let first = store::run(&ctx.db, id).await?;
+        if first.on_run_states() && first.run_state().is_some_and(|s| s.is_terminal()) {
+            if let Err(e) = run::reconcile_finished(ctx, &first).await {
+                r.errors.push(format!("#{id} reconciling items: {e:#}"));
+            }
+        }
         for _ in 0..4 {
             let run = store::run(&ctx.db, id).await?;
             if run.on_run_states() {
@@ -3352,7 +3359,7 @@ async fn step_pr(ctx: &Ctx, run: &Run) -> Result<()> {
     // normalize them (an `@` becomes `＠`), which would hide an address from
     // the guard's patterns.
     let raw = format!("{}\n{} {}", run.rev_title.as_deref().unwrap_or(&run.title), ev.source, ev.external_id);
-    if let Verdict::Hit(cats) = ctx.guard.scan(&format!("{raw}\n{title}\n{body}\n{header}\n{added}")).await {
+    if let Verdict::Hit(cats) = ctx.guard.scan_change(&format!("{raw}\n{title}\n{body}\n{header}\n{added}"), &files).await {
         return block(ctx, run, "the commit or the pull request text", &cats).await;
     }
     // Each write gets its own fresh read right before it (GitHub has no

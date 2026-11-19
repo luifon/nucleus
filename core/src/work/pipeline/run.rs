@@ -390,33 +390,76 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
     Ok(moved)
 }
 
-/// Cancel of the run: every running builder task is cancelled, every item
-/// clone removed, and every item that is not cancelled moves to cancelled
-/// (the item table's `run_cancelled`, operator).
-pub(super) async fn stop_items(ctx: &Ctx, run: &Run) -> Result<()> {
-    for it in store::items(&ctx.db, run.id).await? {
-        let Some(from) = ItemState::parse(&it.state) else { continue };
-        if from == ItemState::Cancelled {
-            continue;
-        }
-        if let Some(t) = it.current_task_id.as_deref().filter(|t| store::claim_age_secs(t).is_none()) {
+/// Reconcile a finished run's items (review P5-04). Idempotent; the cancel
+/// runs it, and every tick runs it again for a run in a terminal state until
+/// each item is marked reconciled, so a crash after the run's transition or
+/// a builder bound concurrently with the cancel is still handled:
+/// - every builder task of the item still queued or running (found by its
+///   `work` and `item` links, whatever the item row records) is cancelled;
+/// - the item's clone is removed: the recorded path and the code-derived
+///   path (a clone made before its task was bound is not recorded);
+/// - the item's two mirror refs, by their exact code-derived names, each
+///   only while it points to the recorded commit;
+/// - in a cancelled run, an item that is not finished moves to cancelled.
+///
+/// An item is marked reconciled only when none of its tasks is still queued
+/// or running.
+pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
+    let cancelled = run.run_state() == Some(RS::Cancelled);
+    let mirror = match (clones_dir(ctx), remote_for(ctx, &run.repo)) {
+        (Ok(wd), Ok(remote)) if git::mirror_path(&wd, &run.repo).is_dir() => Some(git::open_mirror(&wd, &run.repo, &remote).await?),
+        _ => None,
+    };
+    for it in store::items_to_reconcile(&ctx.db, run.id).await? {
+        for t in &live_item_tasks(ctx, run, &it).await? {
             let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, t, &Scope::Operator).await;
         }
-        if let Some(p) = &it.clone_path {
-            git::remove_clone(Path::new(p))?;
+        let derived = item_clone(ctx, run, &it).ok();
+        for p in it.clone_path.iter().map(PathBuf::from).chain(derived) {
+            if std::fs::symlink_metadata(&p).is_ok() {
+                git::remove_clone(&p)?;
+            }
         }
-        store::advance_item(
-            &ctx.db,
-            it.id,
-            from,
-            ItemEvent::RunCancelled,
-            Who::Operator,
-            "the run was cancelled",
-            vec![("current_task_id", Val::Text(None)), ("clone_path", Val::Text(None))],
-        )
-        .await?;
+        if let Some(m) = &mirror {
+            git::delete_ref(m, &item_commit_ref(run, &it), it.head_sha.as_deref()).await?;
+            git::delete_ref(m, &item_base_ref(run, &it), it.base_sha.as_deref()).await?;
+        }
+        let finished = |s: ItemState| matches!(s, ItemState::Cancelled | ItemState::Failed);
+        if cancelled {
+            if let Some(from) = ItemState::parse(&it.state).filter(|s| !finished(*s)) {
+                store::advance_item(
+                    &ctx.db,
+                    it.id,
+                    from,
+                    ItemEvent::RunCancelled,
+                    Who::Operator,
+                    "the run was cancelled",
+                    vec![("current_task_id", Val::Text(None)), ("clone_path", Val::Text(None))],
+                )
+                .await?;
+            }
+        }
+        let moved_on = !cancelled || ItemState::parse(&store::item(&ctx.db, it.id).await?.state).is_some_and(finished);
+        if moved_on && live_item_tasks(ctx, run, &it).await?.is_empty() {
+            store::mark_item_cleaned(&ctx.db, it.id).await?;
+        }
     }
     Ok(())
+}
+
+/// The item's builder tasks still queued or running, by their `work` and
+/// `item` links.
+async fn live_item_tasks(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT t.id FROM tasks t
+           JOIN task_links w ON w.task_id = t.id AND w.rel = 'work' AND w.target = ?1
+           JOIN task_links i ON i.task_id = t.id AND i.rel = 'item' AND i.target = ?2
+          WHERE t.status IN ('queued', 'running')",
+    )
+    .bind(run.tag())
+    .bind(item.seq.to_string())
+    .fetch_all(&ctx.tasks_db)
+    .await?)
 }
 
 /// Retry of a run blocked in building: its failed items start again with

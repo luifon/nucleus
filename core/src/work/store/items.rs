@@ -577,10 +577,35 @@ pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, 
 
 /// Runs in a terminal stage whose clone is to be removed or whose notices
 /// are still to be settled (the cleanup pass of the tick).
+/// The items of a finished run (on the run state machine) that are not yet
+/// reconciled (review P5-04).
+pub async fn items_to_reconcile(pool: &SqlitePool, run_id: i64) -> Result<Vec<Item>> {
+    Ok(sqlx::query_as(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE run_id = ?1 AND cleaned_at IS NULL ORDER BY seq"))
+        .bind(run_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Mark an item reconciled: no task, no clone.
+pub async fn mark_item_cleaned(pool: &SqlitePool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE items SET cleaned_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), current_task_id = NULL, clone_path = NULL WHERE id = ?1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether an item was reconciled.
+pub async fn item_cleaned(pool: &SqlitePool, id: i64) -> Result<bool> {
+    let v: Option<String> = sqlx::query_scalar("SELECT cleaned_at FROM items WHERE id = ?1").bind(id).fetch_one(pool).await?;
+    Ok(v.is_some())
+}
+
 pub async fn cleanup_candidates(pool: &SqlitePool) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar(&format!(
         "SELECT id FROM runs WHERE stage IN {}
             AND (EXISTS (SELECT 1 FROM items it WHERE it.run_id = runs.id AND it.clone_path IS NOT NULL)
+                 OR (runs.machine = 'run_states' AND EXISTS (SELECT 1 FROM items it WHERE it.run_id = runs.id AND it.cleaned_at IS NULL))
                  OR EXISTS (SELECT 1 FROM run_messages m WHERE m.run_id = runs.id AND m.wa_state IS NULL))",
         OldStage::terminal_sql()
     ))

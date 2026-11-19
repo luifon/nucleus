@@ -875,6 +875,13 @@ const PLAN_BLOCK = /── plan v(\d+) ──[\s\S]*?── end of plan v\1 ─�
 /** An agent reply without its plan: the text, and the plan version it
  *  proposed (the message's `plan_version`, or, for a reply stored before
  *  plans left the thread, the version of the plan block in its text). */
+/** A lead's reply on a run (the run state machine; review P5-07): its whole
+ *  body as literal text, and the plan version only from the message's
+ *  code-owned `plan_version`. No marker in the text is read. */
+export function runReplyParts(m: Pick<WorkMessage, "body" | "plan_version">): { text: string; planVersion: number | null } {
+  return { text: m.body, planVersion: m.plan_version ?? null };
+}
+
 export function agentReplyParts(m: Pick<WorkMessage, "body" | "plan_version">): { text: string; planVersion: number | null } {
   const found = PLAN_BLOCK.exec(m.body);
   const text = (found ? m.body.replace(PLAN_BLOCK, "") : m.body).replace(/\n{3,}/g, "\n\n").trim();

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Output of one git command.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GitOut {
     pub ok: bool,
     pub stdout: String,
@@ -74,33 +74,111 @@ pub const HARDENING: &[&str] = &[
 /// every transport refused.
 pub const NETWORK_SUBCOMMANDS: &[&str] = &["fetch", "push", "ls-remote", "clone", "pull"];
 
-/// What the secret-check script would read with git, read here through the
-/// pinned and guarded git (review P3-01): the repository's top folder, its
-/// main checkout (the common git dir's parent), and the skill folder names
-/// in the committed `.claude/skills` (one per line).
+/// A repository Nucleus reads is a partial or shallow clone (review P5-03):
+/// its missing objects would need a fetch, and Nucleus starts no automatic
+/// fetch. Not supported for the workspace repository or a mirror.
+#[derive(Debug)]
+pub struct PartialRepository(pub String);
+
+impl std::fmt::Display for PartialRepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "partial-or-shallow-repository: {} is a partial or shallow clone, which Nucleus does not support; make it a complete clone", self.0)
+    }
+}
+impl std::error::Error for PartialRepository {}
+
+/// Refuse a git directory that is shallow (`shallow` file) or partial (a
+/// promisor pack, or `extensions.partialClone` in its configuration file).
+pub fn refuse_partial(git_dir: &Path) -> Result<()> {
+    let partial_config = std::fs::read_to_string(git_dir.join("config"))
+        .map(|c| c.to_ascii_lowercase().contains("partialclone") || c.to_ascii_lowercase().contains("promisor = true"))
+        .unwrap_or(false);
+    let promisor_pack = std::fs::read_dir(git_dir.join("objects/pack"))
+        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".promisor")))
+        .unwrap_or(false);
+    if git_dir.join("shallow").exists() || partial_config || promisor_pack {
+        return Err(anyhow::Error::new(PartialRepository(git_dir.display().to_string())));
+    }
+    Ok(())
+}
+
+/// What the secret-check script and the machine-wide commit-guard scanner
+/// would read with git, read here through the pinned and guarded git
+/// (reviews P3-01, P5-02): the script's top folder, main checkout and
+/// committed skill names, and the scanner's three queries (is this a
+/// repository, `commit-guard.enabled`, `commit-guard.allow`), with their
+/// output and whether they succeeded. A read that fails is an error, never
+/// an empty value (review P5-03); a workspace that is not a git repository
+/// gets the values the script's normal mode computes for one.
+#[derive(Debug, Default)]
 pub struct SecretGuardInputs {
     pub workspace_root: String,
     pub main_checkout: String,
     pub repo_skills: String,
+    /// The scanner's `git rev-parse --git-dir` output; `None` when the
+    /// workspace is not a repository.
+    pub git_dir: Option<String>,
+    /// `git config --local --type=bool --get commit-guard.enabled`; `None`
+    /// when unset.
+    pub guard_enabled: Option<String>,
+    /// `git config --local --get-all commit-guard.allow`; `None` when unset.
+    pub guard_allow: Option<String>,
+}
+
+/// A read of the guard inputs failed.
+fn read_failed(what: &str, out: &GitOut) -> anyhow::Error {
+    anyhow::anyhow!("secret-guard-input-unreadable: {what} failed: {}", out.stderr.trim())
 }
 
 pub async fn secret_guard_inputs(ws: &Path) -> Result<SecretGuardInputs> {
+    let gd = git(ws, &["rev-parse", "--git-dir"]).await?;
+    if !gd.ok {
+        if gd.stderr.contains("not a git repository") {
+            return Ok(SecretGuardInputs { workspace_root: ws.to_string_lossy().into_owned(), ..Default::default() });
+        }
+        return Err(read_failed("git rev-parse --git-dir", &gd));
+    }
+    let git_dir = gd.stdout.trim().to_string();
+    let abs_git_dir = git(ws, &["rev-parse", "--absolute-git-dir"]).await?;
+    if !abs_git_dir.ok {
+        return Err(read_failed("git rev-parse --absolute-git-dir", &abs_git_dir));
+    }
+    refuse_partial(Path::new(abs_git_dir.stdout.trim()))?;
     let top = git(ws, &["rev-parse", "--show-toplevel"]).await?;
     let workspace_root = if top.ok && !top.stdout.trim().is_empty() { top.stdout.trim().to_string() } else { ws.to_string_lossy().into_owned() };
     let root = Path::new(&workspace_root);
     let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
-    let main_checkout = if common.ok { common.stdout.trim().trim_end_matches("/.git").to_string() } else { String::new() };
-    let mut repo_skills = String::new();
-    if git(root, &["rev-parse", "-q", "--verify", "HEAD^{tree}"]).await?.ok {
-        let listed = git(root, &["ls-tree", "-r", "--name-only", "HEAD", "--", ".claude/skills"]).await?;
-        if listed.ok {
-            let mut names: Vec<&str> = listed.stdout.lines().filter_map(|l| l.split('/').nth(2)).collect();
-            names.sort_unstable();
-            names.dedup();
-            repo_skills = names.join("\n");
-        }
+    if !common.ok {
+        return Err(read_failed("git rev-parse --git-common-dir", &common));
     }
-    Ok(SecretGuardInputs { workspace_root, main_checkout, repo_skills })
+    let main_checkout = common.stdout.trim().trim_end_matches("/.git").to_string();
+    refuse_partial(Path::new(common.stdout.trim()))?;
+    // Committed skill names: an unborn HEAD has none; any other failure
+    // stops the check (fail closed).
+    let mut repo_skills = String::new();
+    if git(root, &["rev-parse", "-q", "--verify", "HEAD"]).await?.ok {
+        let listed = git(root, &["ls-tree", "-r", "--name-only", "HEAD", "--", ".claude/skills"]).await?;
+        if !listed.ok {
+            return Err(read_failed("listing the committed skills (git ls-tree HEAD -- .claude/skills)", &listed));
+        }
+        let mut names: Vec<&str> = listed.stdout.lines().filter_map(|l| l.split('/').nth(2)).collect();
+        names.sort_unstable();
+        names.dedup();
+        repo_skills = names.join("\n");
+    }
+    // The scanner's own queries, from the folder it runs in; exit 1 = unset.
+    let setting = |out: GitOut, what: &str| -> Result<Option<String>> {
+        if out.ok {
+            Ok(Some(out.stdout))
+        } else if out.stderr.trim().is_empty() {
+            Ok(None)
+        } else {
+            Err(read_failed(what, &out))
+        }
+    };
+    let guard_enabled = setting(git(ws, &["config", "--local", "--type=bool", "--get", "commit-guard.enabled"]).await?, "reading commit-guard.enabled")?;
+    let guard_allow = setting(git(ws, &["config", "--local", "--get-all", "commit-guard.allow"]).await?, "reading commit-guard.allow")?;
+    Ok(SecretGuardInputs { workspace_root, main_checkout, repo_skills, git_dir: Some(git_dir), guard_enabled, guard_allow })
 }
 
 /// The identity and message of the one commit Nucleus publishes for an
@@ -188,16 +266,9 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// inherited `GIT_*` variable, then `env`.
 fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
     let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
-    // No automatic network activity (review P3-01): no lazy fetch of a
-    // promisor's missing objects, no submodule recursion, and every transport
-    // refused for a command that is not a network command, so a local read
-    // cannot become a fetch whatever the repository's own configuration says.
-    cmd.env("GIT_NO_LAZY_FETCH", "1");
-    let network = args.iter().find(|a| !a.starts_with('-')).is_some_and(|s| NETWORK_SUBCOMMANDS.contains(s));
-    let mut extra: Vec<&str> = vec!["-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "fetch.writeCommitGraph=false"];
-    if !network {
-        extra.extend(["-c", "protocol.allow=never"]);
-    }
+    // The environment, in this order (review P5-01): every inherited `GIT_*`
+    // variable is removed first, then the final values are set, so an
+    // inherited variable can never remove one of them.
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
         if k.starts_with("GIT_") {
@@ -208,13 +279,46 @@ fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) 
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LFS_SKIP_SMUDGE", "1");
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_NO_LAZY_FETCH", "1");
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    // No automatic network activity (reviews P3-01, P5-01): no lazy fetch of
+    // a promisor's missing objects (the variable above and the option), no
+    // submodule recursion, and for a command that is not a network command
+    // every transport denied on the command line, the general setting and
+    // each protocol by name: a command-line setting overrides the
+    // repository's configuration files, so a repository's own
+    // `protocol.<name>.allow` cannot turn one back on.
+    let network = args.iter().find(|a| !a.starts_with('-')).is_some_and(|s| NETWORK_SUBCOMMANDS.contains(s));
+    let mut extra: Vec<&str> =
+        vec!["--no-lazy-fetch", "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "fetch.writeCommitGraph=false"];
+    if !network {
+        extra.extend(LOCAL_ONLY);
     }
     cmd.current_dir(cwd).args(HARDENING).args(&extra).args(pre).args(args).kill_on_drop(true);
     Ok(cmd)
 }
+
+/// The settings that deny every transport to a command that is not a
+/// network command: the general policy and each protocol git names.
+pub const LOCAL_ONLY: &[&str] = &[
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.http.allow=never",
+    "-c",
+    "protocol.https.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "protocol.git.allow=never",
+    "-c",
+    "protocol.ext.allow=never",
+];
 
 /// Run git in `cwd` with [`HARDENING`], extra `-c` options and extra
 /// environment (see [`git_command`]).
@@ -400,6 +504,10 @@ pub async fn reset_mirror(mirror: &Path, remote: &Remote) -> Result<bool> {
     if changed {
         tracing::warn!(mirror = %mirror.display(), "work: the mirror's remote was changed; it was reset to the configured URL");
     }
+    // A mirror Nucleus made is a complete clone (`init --bare`, a fetch with
+    // no filter and no depth); a partial or shallow one is refused (review
+    // P5-03).
+    refuse_partial(mirror)?;
     sweep_scratch(mirror)?;
     Ok(changed)
 }
@@ -1183,6 +1291,25 @@ pub async fn commit_header(mirror: &Path, sha: &str) -> Result<String> {
 }
 
 /// Paths the commit `sha` changes relative to its parent `base_sha`.
+/// Delete the mirror ref `name`: only while it points to `expected` when a
+/// commit is given (a ref that points elsewhere is not Nucleus's record and
+/// is kept); a ref that does not exist is not an error.
+pub async fn delete_ref(mirror: &Path, name: &str, expected: Option<&str>) -> Result<()> {
+    let exists = mirror_git(mirror, &[], &["rev-parse", "-q", "--verify", name], &[]).await?;
+    if !exists.ok {
+        return Ok(());
+    }
+    let mut args = vec!["update-ref", "-d", name];
+    if let Some(e) = expected {
+        args.push(e);
+    }
+    let out = mirror_git(mirror, &[], &args, &[]).await?;
+    if !out.ok {
+        tracing::warn!(r#ref = name, "work: a ref was kept: it does not point to the recorded commit");
+    }
+    Ok(())
+}
+
 pub async fn changed_files(mirror: &Path, base_sha: &str, sha: &str) -> Result<Vec<String>> {
     let out = mirror_ok(mirror, &["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, sha]).await?;
     Ok(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
@@ -1691,6 +1818,24 @@ mod tests {
 
     fn remote_branches(root: &Path) -> String {
         out(&root.join("remote.git"), &["branch", "--list"])
+    }
+
+    /// Review P5-03: a mirror that is partial or shallow is refused with the
+    /// named error when it is prepared.
+    #[tokio::test]
+    async fn a_partial_or_shallow_mirror_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None };
+        let mirror = root.join("m.git");
+        reset_mirror(&mirror, &remote).await.unwrap();
+        std::fs::write(mirror.join("shallow"), "0000000000000000000000000000000000000000\n").unwrap();
+        let e = reset_mirror(&mirror, &remote).await.unwrap_err();
+        assert!(e.downcast_ref::<PartialRepository>().is_some(), "{e:#}");
+        std::fs::remove_file(mirror.join("shallow")).unwrap();
+        std::fs::write(mirror.join("objects/pack/pack-1.promisor"), "").unwrap();
+        let e = reset_mirror(&mirror, &remote).await.unwrap_err();
+        assert!(format!("{e:#}").contains("partial-or-shallow-repository"), "{e:#}");
     }
 
     #[tokio::test]
@@ -2242,6 +2387,12 @@ mod tests {
         t.push(b"ab");
         assert_eq!(t.buf.iter().copied().collect::<Vec<_>>(), b"456789ab");
         assert_eq!(run_command(d.path(), None, Duration::from_secs(1)).await.unwrap().status, "not_run");
+        // (P5-01) every protocol git names is denied by name for a local
+        // command, besides the general setting.
+        for proto in ["file", "http", "https", "ssh", "git", "ext"] {
+            assert!(LOCAL_ONLY.contains(&format!("protocol.{proto}.allow=never").as_str()), "{proto}");
+        }
+        assert!(LOCAL_ONLY.contains(&"protocol.allow=never"));
         // A minimal environment (ADR-049 P6): only the listed variables, plus
         // what the shell sets itself.
         let r = run_command(d.path(), Some("env"), Duration::from_secs(10)).await.unwrap();

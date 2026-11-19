@@ -441,3 +441,57 @@ async fn a_refused_plans_detail_reaches_the_lead_only_inside_the_fence() {
     assert!(next.brief.contains(sentinel), "the detail reaches the lead");
     assert!(super::only_inside_fences(&next.brief, sentinel), "{}", next.brief);
 }
+
+/// P3-05, the transaction's own guard: an approval that passed its checks
+/// before a withdrawal and writes after it (paused between the two) is
+/// refused by the store, whatever the outer check saw.
+#[tokio::test]
+async fn an_approval_paused_across_a_withdrawal_is_refused_by_the_store() {
+    let f = fixture().await;
+    planned(&f, &three()).await;
+    // The paused approval read version 1 while the run was in planning.
+    let json = store::plan_json(&f.ctx.db, 1, 1).await.unwrap().unwrap();
+    let plan: crate::work::planning::Plan = serde_json::from_str(&json).unwrap();
+    let text = crate::work::planning::render(&plan);
+    // Meanwhile another approval wins and the operator withdraws it.
+    approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    reply(&f.ctx, 1, "Change c", "dashboard").await.unwrap();
+    let it = run1(&f).await;
+    assert_eq!((it.run_state(), it.plan_version, it.plan_draft.as_deref()), (Some(RS::Planning), 1, None));
+    // The paused approval writes now.
+    let moved = store::approve_run_plan(
+        &f.ctx.db,
+        1,
+        store::PlanApproval {
+            version: 1,
+            who: crate::work::run_state::Who::Operator,
+            via: "cli",
+            cause: None,
+            result_mode: plan.result_mode.as_str(),
+            result_applied: plan.result_mode.as_str(),
+            text: &text,
+            items: crate::work::planning::new_items(&plan),
+            max_items: f.ctx.cfg.max_items_per_run,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved, "the withdrawn version was approved");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Planning));
+    assert!(store::items(&f.ctx.db, 1).await.unwrap().is_empty());
+}
+
+/// P3-06, the run-states check alone: a direct operator message on a run
+/// with the pipeline off is refused and stores nothing, without the inbound
+/// route's check in front of it.
+#[tokio::test]
+async fn with_the_pipeline_off_a_direct_run_message_is_refused_on_its_own() {
+    let mut f = fixture().await;
+    planned(&f, &three()).await;
+    let before = store::messages(&f.ctx.db, 1).await.unwrap().len();
+    f.ctx.cfg.enabled = false;
+    let run = run1(&f).await;
+    let e = super::super::run_states::message(&f.ctx, &run, "more detail please", "dashboard", None, None).await.unwrap_err();
+    assert_eq!(e.downcast_ref::<Refusal>().map(|r| r.to_string()).as_deref(), Some(super::super::PIPELINE_OFF));
+    assert_eq!(store::messages(&f.ctx.db, 1).await.unwrap().len(), before);
+}

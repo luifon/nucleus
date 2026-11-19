@@ -468,9 +468,11 @@ pub fn builder_brief(
     let deps = if dependencies.is_empty() {
         "none".to_string()
     } else {
-        dependencies.iter().map(|d| format!("item {} ({})", d.seq, d.key)).collect::<Vec<_>>().join(", ")
+        // Code-owned sequence numbers only; the lead's keys are data
+        // (review P5-06).
+        dependencies.iter().map(|d| format!("item {}", d.seq)).collect::<Vec<_>>().join(", ")
     };
-    let dep_titles: String = dependencies.iter().map(|d| format!("item {}: {}\n", d.seq, d.title)).collect();
+    let dep_titles: String = dependencies.iter().map(|d| format!("item {} (key {}): {}\n", d.seq, d.key, d.title)).collect();
     let tests = match test_command {
         Some(t) => format!("Run the tests with `{t}` and fix failures your change causes."),
         None => "No test command is configured; run the tests the repository documents, if any.".into(),
