@@ -3682,3 +3682,95 @@ The migration-17 tests now stop at version 17.
   the sandbox (the sandboxed-commands package), and publishes on
   `nucleus/run-<n>`.
 - `[work.texts]` overrides of the removed or renamed keys are ignored.
+
+## Package: sandboxed commands, Linux corrections
+
+The first run of the Linux half on a real machine (kernel 7.2, bubblewrap
+0.11.2, unprivileged user namespaces available) found that the probe
+refused every repository command there: bubblewrap's root is a tmpfs, and
+the probe's "outside" file was created on it (no file reached the host), so
+the code concluded that the sandbox did not apply.
+
+### Changes
+
+- **The root is read-only.** `--remount-ro /` after the last `--bind` and
+  before `--chdir` (bwrap(1): "--remount-ro DEST  Remount the path DEST as
+  readonly. It works only on the specified mount point, without changing
+  any other mount point under the specified path"). The checkout, the
+  private folder and the extra binds are their own mount points and stay
+  writable. Test (every platform, the command line as text):
+  `the_bubblewrap_line_makes_the_root_read_only_after_the_last_bind`; Linux:
+  `linux_the_root_is_read_only_and_the_binds_writable`.
+- **The probe tests what it claims on both platforms.** Inside the sandbox
+  it writes two host paths outside every allowed folder: one next to the
+  private folder (on Linux its parent is a folder bubblewrap makes for the
+  bind) and one in a host folder the probe makes and does not bind. The
+  command must refuse both, and afterwards neither may exist on the host,
+  checked from outside. A file on the host and a write that succeeded
+  inside give separate reasons.
+- **The home-folder test reads a planted file.** The test plants a
+  temporary file in the real home folder (removed when the test ends) and
+  expects reading it to fail; on Linux `ls "$HOME"` succeeds because the
+  home folder exists inside as the skeleton of the binds and shows nothing
+  of the real folder.
+- **Abstract unix sockets with the network on (Linux).** No bubblewrap
+  option closes them: they belong to the network namespace that
+  `--share-net` keeps (bwrap(1): "Retain the network namespace"). With
+  `sandbox_network = true` a command can connect to the host's abstract
+  sockets. Stated here, next to the setting in `nucleus.toml.example`, and
+  by `nucleus sandbox doctor` (`command-sandbox-network`, a warning naming
+  every repository with the setting on, on Linux). Which services listen on
+  abstract sockets on a typical machine: not determined (not verified on a
+  Linux machine from here). With the network off they are unreachable.
+- **`/etc` (decision).** The package's properties say a command reads the
+  system paths; `/etc` holds host-specific material (service settings,
+  keys readable by the user) that a build does not need. On Linux `/etc` is
+  no longer bound whole: only the files and folders a build reads are bound
+  read-only (`sandbox::command::ETC_READ`: user and group names, name
+  service and resolver settings, the hosts file, the CA certificates of the
+  common distributions, the time zone, the dynamic linker's cache and
+  settings, Debian's `alternatives` links, the release file, `mime.types`),
+  each only when it exists. On macOS the profile still reads `/private/etc`
+  whole (residual; the macOS fix round is separate). Linux test:
+  `linux_etc_shows_only_what_a_build_reads`.
+- **`--disable-userns`.** Added, with `--unshare-user` asked for, not
+  tried (bwrap(1), quoted by the run's report: "Prevent the process in the
+  sandbox from creating further user namespaces, so that it cannot
+  rearrange the filesystem namespace or do other more complex namespace
+  modification"). The option exists since bubblewrap 0.8.0; the machine
+  has 0.11.2. The code requires no version: a bubblewrap without the option
+  or without user namespaces fails the probe, and the command does not run
+  (fail closed); the doctor's fix text names both causes.
+- **The doctor's fix text.** With no tool it names the package to install;
+  with bubblewrap installed and a failed probe it names the user-namespace
+  settings, the version and a command line that shows bubblewrap's error.
+- **The P9-01 regression asserts that the command ran.** The test command
+  prints a marker, runs the attack and prints sqlite3's exit status; the
+  test requires the run's tests to be recorded as sandboxed, the marker in
+  the output, and a non-zero exit of a started sqlite3 (not 127), besides
+  no row written.
+
+### Linux properties: verified by a run, or written from the manual
+
+| Property | Status |
+|---|---|
+| Probe refused with `--remount-ro /`; checkout and private folder writable; root and bind parents not | verified by a run (the report's `fixed` mode, the same line by hand) |
+| Host files outside the binds unreadable (a planted home file, a fake work.db, an unlisted toolchain) | verified by a run |
+| A path unix socket outside unreachable; abstract socket unreachable with the network off, reachable with it on | verified by a run |
+| Signals to outside processes refused; no process left behind (PID namespace) | verified by a run |
+| Network off by default, on with the setting | verified by a run |
+| `--disable-userns` with `--unshare-user` | written from the manual |
+| `/etc` bound file by file (`ETC_READ`); toolchains run with it | written from the manual and the distributions' file layouts; not run |
+| The new probe (two host paths) on Linux | written; not run |
+
+The Linux-only tests are compiled for Linux only and were not compiled or
+run here (macOS). On the Linux machine:
+
+```text
+cargo test -p nucleus-core --lib -- sandbox::command work::pipeline::tests::run::test_code_cannot_write_the_gate_rows work::pipeline::tests::run::without_a_sandbox_the_build_check_fails_closed work::pipeline::tests::run::a_merge_needs_commands_recorded_as_sandboxed
+```
+
+(`sandbox::command` includes `linux_the_root_is_read_only_and_the_binds_writable`,
+`linux_etc_shows_only_what_a_build_reads` and
+`linux_abstract_sockets_are_closed_without_the_network`, which need
+`python3` inside the sandbox.)

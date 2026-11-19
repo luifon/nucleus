@@ -229,13 +229,21 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let mut checks = doctor::run(&doctor::Real, sb.as_ref());
             // Repository commands (package "sandboxed commands"): whether a
             // command sandbox can be set up and applies on this machine.
-            let (ok, detail) = crate::sandbox::command::doctor_line().await;
+            let (ok, detail, fix) = crate::sandbox::command::doctor_line().await;
             checks.push(doctor::Check {
                 name: "command-sandbox".into(),
                 status: if ok { doctor::Status::Ok } else { doctor::Status::Missing },
                 detail,
-                fix: (!ok).then(|| "macOS: /usr/bin/sandbox-exec; Linux: install bubblewrap (apt-get install bubblewrap)".into()),
+                fix,
             });
+            // Linux: repositories whose commands have the network reach the
+            // host's abstract unix sockets.
+            if let Ok(settings) = crate::config::Settings::load() {
+                let open: Vec<String> = settings.work.repos.iter().filter(|r| r.sandbox_network).map(|r| r.repo.clone()).collect();
+                if let Some(w) = crate::sandbox::command::network_warning(&open) {
+                    checks.push(doctor::Check { name: "command-sandbox-network".into(), status: doctor::Status::Warn, detail: w, fix: None });
+                }
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&checks)?);
             } else {

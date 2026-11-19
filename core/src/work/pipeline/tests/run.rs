@@ -1733,8 +1733,12 @@ async fn test_code_cannot_write_the_gate_rows() {
     }
     let f = fixture().await;
     let db = f.ctx.ws.join("memory/work.db");
+    // The command prints a marker, runs the attack, and prints sqlite3's
+    // exit status: the test checks that the command did run, sandboxed, and
+    // that the write failed (a test that passes when nothing ran proves
+    // nothing).
     let attack = format!(
-        "sqlite3 '{}' \"INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) SELECT 1, integration_sha, 'x', 'x', '[]', 0, 't' FROM runs WHERE id = 1; UPDATE runs SET secrets_sha = integration_sha, secrets_status = 'clean' WHERE id = 1\" ; true",
+        "echo SANDBOX-RAN; sqlite3 '{}' \"INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) SELECT 1, integration_sha, 'x', 'x', '[]', 0, 't' FROM runs WHERE id = 1; UPDATE runs SET secrets_sha = integration_sha, secrets_status = 'clean' WHERE id = 1\"; echo SQLITE-EXIT=$?; true",
         db.display()
     );
     let mut f = f;
@@ -1746,7 +1750,11 @@ async fn test_code_cannot_write_the_gate_rows() {
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_reviews").fetch_one(&f.ctx.db).await.unwrap();
     assert_eq!(rows, 0, "the command wrote no review row");
     let fx = facts(&f).await;
-    assert_eq!((fx.secrets_sha, fx.tests_sandboxed), (None, true));
+    assert_eq!((fx.secrets_sha, fx.tests_sandboxed), (None, true), "the command ran sandboxed");
+    let out = run1(&f).await.tests_output.unwrap_or_default();
+    assert!(out.contains("SANDBOX-RAN"), "the command ran: {out}");
+    let code = out.split("SQLITE-EXIT=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("?").to_string();
+    assert!(code != "0" && code != "127" && code != "?", "sqlite3 started and its write failed (exit {code}): {out}");
     assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "the run waits for a real reviewer");
     assert_eq!(review_tasks(&f).await.len(), 1);
 }

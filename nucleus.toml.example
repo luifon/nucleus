@@ -434,6 +434,17 @@ max_runtime_hours = 12
 # # What a node must offer to build this repository's items on it (ADR-049
 # # P8, with [nodes] enabled); the control plane counts as a candidate too.
 # # requires = ["toolchain:cargo"]
+# # The build and test commands run in the operating system's sandbox
+# # (macOS Seatbelt, Linux bubblewrap): they write only their checkout and a
+# # private temporary folder, and read the system folders and these paths.
+# # sandbox_read_paths = ["~/.cargo", "~/.rustup"]
+# # The network for the commands (dependency downloads). On Linux it also
+# # gives them the host's abstract unix sockets: --share-net keeps the host's
+# # network namespace and no bubblewrap option separates them.
+# # sandbox_network = false
+# # Run the commands without a sandbox where none can be set up; such a run is
+# # never merged by code.
+# # allow_unsandboxed_commands = false
 #
 # [work.github]
 # gh_bin = "/opt/homebrew/bin/gh"   # launchd has no shell PATH (Rule 5)

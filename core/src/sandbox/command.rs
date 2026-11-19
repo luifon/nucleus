@@ -10,11 +10,16 @@
 //!   the profile to be used on the command line", "-D key=value Set the
 //!   profile parameter key to value").
 //! - Linux: bubblewrap (`bwrap`, the tool `nucleus sandbox doctor` checks):
-//!   `--unshare-all` (new namespaces, the network among them), `--share-net`
-//!   only when the repository allows the network, `--die-with-parent`,
-//!   `--new-session`, `--ro-bind` of the system folders and the listed
-//!   paths, `--bind` of the checkout and the private folder, `--proc`,
-//!   `--dev`, `--chdir`.
+//!   `--unshare-all` and `--unshare-user` (new namespaces, the network among
+//!   them), `--disable-userns`, `--share-net` only when the repository allows
+//!   the network, `--die-with-parent`, `--new-session`, `--ro-bind` of the
+//!   system folders, of the files of `/etc` a build reads ([`ETC_READ`]) and
+//!   of the listed paths, `--bind` of the checkout and the private folder,
+//!   `--proc`, `--dev`, then `--remount-ro /` (bubblewrap's root is a tmpfs;
+//!   without it the root and the folders bubblewrap creates for the binds are
+//!   writable), `--chdir`. With the network on, the host's abstract unix
+//!   sockets are reachable: they belong to the network namespace that
+//!   `--share-net` keeps, and no bubblewrap option separates them.
 //!
 //! What the command gets: write access to the checkout it runs in and to a
 //! private folder made for this run (`TMPDIR`, `XDG_CACHE_HOME`), removed
@@ -84,10 +89,25 @@ pub fn mechanism() -> Option<Mechanism> {
     }
 }
 
-/// System folders a command may read.
+/// System folders a command may read. On macOS the profile reads `/etc`
+/// whole (`/private/etc`); on Linux only [`ETC_READ`] of it is bound.
 const SYSTEM_READ: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/System", "/Library", "/private/etc", "/opt/homebrew", "/usr/local",
     "/private/var/db/timezone", "/private/var/select",
+];
+
+/// The files and folders of `/etc` a Linux build reads, bound read-only
+/// (each only when it exists): the user and group names (`id`, `whoami`,
+/// tools that look up the user), name service and resolver settings and
+/// the hosts file (`localhost`, and names when the network is on), the CA
+/// certificates (Debian/Ubuntu, Fedora/RHEL, openSUSE), the time zone, the
+/// dynamic linker's cache and settings, the `alternatives` links that
+/// Debian's `/usr/bin` names point into, and the release file. The rest of
+/// `/etc` (host-specific settings, keys of services) is not visible.
+pub const ETC_READ: &[&str] = &[
+    "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/hosts", "/etc/resolv.conf", "/etc/host.conf", "/etc/gai.conf",
+    "/etc/ssl", "/etc/ca-certificates", "/etc/ca-certificates.conf", "/etc/pki", "/etc/localtime", "/etc/timezone",
+    "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/alternatives", "/etc/os-release", "/etc/mime.types",
 ];
 
 /// The Seatbelt profile: deny by default; processes may fork, execute and
@@ -135,13 +155,22 @@ pub fn wrapped(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandP
             (PathBuf::from("/usr/bin/sandbox-exec"), a)
         }
         Mechanism::Bwrap(bin) => {
-            let mut a: Vec<String> = vec!["--unshare-all".into()];
+            // `--disable-userns` (bwrap(1): "Prevent the process in the
+            // sandbox from creating further user namespaces, so that it
+            // cannot rearrange the filesystem namespace or do other more
+            // complex namespace modification") needs a user namespace, so it
+            // is asked for, not tried: a bubblewrap that cannot make one
+            // fails the probe and the command does not run (fail closed).
+            let mut a: Vec<String> = vec!["--unshare-all".into(), "--unshare-user".into(), "--disable-userns".into()];
             if policy.network {
                 a.push("--share-net".into());
             }
             a.extend(["--die-with-parent".into(), "--new-session".into()]);
-            for d in SYSTEM_READ {
+            for d in SYSTEM_READ.iter().filter(|d| **d != "/etc") {
                 a.extend(["--ro-bind-try".into(), (*d).into(), (*d).into()]);
+            }
+            for e in ETC_READ {
+                a.extend(["--ro-bind-try".into(), (*e).into(), (*e).into()]);
             }
             for r in &policy.read_paths {
                 a.extend(["--ro-bind".into(), s(r), s(r)]);
@@ -150,6 +179,14 @@ pub fn wrapped(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandP
             for w in std::iter::once(checkout).chain(std::iter::once(private)).chain(extra_write.iter().map(PathBuf::as_path)) {
                 a.extend(["--bind".into(), s(w), s(w)]);
             }
+            // bwrap(1): "--remount-ro DEST  Remount the path DEST as
+            // readonly. It works only on the specified mount point, without
+            // changing any other mount point under the specified path".
+            // After the last bind: the root tmpfs (and the parent folders
+            // bubblewrap made on it for the binds) become read-only; the
+            // checkout, private and extra binds are their own mount points
+            // and stay writable.
+            a.extend(["--remount-ro".into(), "/".into()]);
             a.extend(["--chdir".into(), s(checkout), "--".into(), "/bin/sh".into(), "-c".into(), command.into()]);
             (bin.clone(), a)
         }
@@ -176,20 +213,35 @@ impl Drop for Private {
     }
 }
 
-/// Check that the sandbox applies: inside it, creating a file next to the
-/// private folder (outside every allowed folder) must fail, and the shell
-/// must start. `Ok(())` when it applied.
+/// Check that the sandbox applies: inside it, creating a file at two host
+/// paths outside every allowed folder must fail, and the shell must start.
+/// Both paths are checked from outside afterwards: neither may exist on the
+/// host. The first lies next to the private folder (on Linux its parent is
+/// one bubblewrap creates on its own root for the bind; the root must be
+/// read-only for the write to fail there), the second in a host folder the
+/// probe makes and does not bind. `Ok(())` when it applied.
 pub async fn probe(m: &Mechanism, checkout: &Path, private: &Path, policy: &CommandPolicy) -> Result<()> {
-    let outside = private.with_extension("probe");
-    let _ = std::fs::remove_file(&outside);
-    let cmd = format!("if : > '{}' 2>/dev/null; then exit 3; else exit 0; fi", outside.display());
+    let beside = private.with_extension("probe");
+    let unbound_dir = private.with_extension("probe-dir");
+    let unbound = unbound_dir.join("f");
+    let _ = std::fs::remove_file(&beside);
+    std::fs::create_dir_all(&unbound_dir).with_context(|| format!("making {}", unbound_dir.display()))?;
+    let cmd = format!(
+        "if : > '{}' 2>/dev/null; then exit 3; fi; if : > '{}' 2>/dev/null; then exit 4; fi; exit 0",
+        beside.display(),
+        unbound.display()
+    );
     let (prog, args) = wrapped(m, checkout, private, policy, &[], &cmd);
     let st = tokio::process::Command::new(&prog).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-    let created = outside.exists();
-    let _ = std::fs::remove_file(&outside);
+    let on_host = beside.exists() || unbound.exists();
+    let _ = std::fs::remove_file(&beside);
+    let _ = std::fs::remove_dir_all(&unbound_dir);
     match st {
-        Ok(s) if s.code() == Some(0) && !created => Ok(()),
-        Ok(s) if s.code() == Some(3) || created => bail!("the sandbox did not apply (a write outside the allowed folders succeeded)"),
+        Ok(s) if s.code() == Some(0) && !on_host => Ok(()),
+        _ if on_host => bail!("the sandbox did not apply (a file outside the allowed folders reached the host)"),
+        Ok(s) if matches!(s.code(), Some(3) | Some(4)) => {
+            bail!("the sandbox did not apply (a write outside the allowed folders succeeded inside it)")
+        }
         Ok(s) => bail!("the sandbox did not start ({:?})", s.code()),
         Err(e) => bail!("the sandbox tool {} did not start: {e}", prog.display()),
     }
@@ -227,28 +279,60 @@ pub fn read_path_refusal(entry: &Path, forbidden: &[PathBuf], home: &Path) -> Op
 }
 
 /// `nucleus sandbox doctor`'s line for command sandboxing: whether a
-/// command sandbox can be set up and applies on this machine.
-pub async fn doctor_line() -> (bool, String) {
+/// command sandbox can be set up and applies on this machine, and the fix
+/// when it does not.
+pub async fn doctor_line() -> (bool, String, Option<String>) {
     let Some(m) = mechanism() else {
-        return (false, "no sandbox tool (macOS: /usr/bin/sandbox-exec; Linux: bwrap) — repository commands run only where allow_unsandboxed_commands is set".into());
+        return (
+            false,
+            "no sandbox tool (macOS: /usr/bin/sandbox-exec; Linux: bwrap) — repository commands run only where allow_unsandboxed_commands is set".into(),
+            Some(if cfg!(target_os = "macos") { "/usr/bin/sandbox-exec is part of macOS; it is missing".into() } else { "install bubblewrap (Debian/Ubuntu: apt-get install bubblewrap; Fedora: dnf install bubblewrap)".into() }),
+        );
     };
     let dir = match tempfile::tempdir() {
         Ok(d) => d,
-        Err(e) => return (false, format!("temporary folder: {e}")),
+        Err(e) => return (false, format!("temporary folder: {e}"), None),
     };
     let checkout = dir.path().join("checkout");
     if let Err(e) = std::fs::create_dir_all(&checkout) {
-        return (false, format!("{e}"));
+        return (false, format!("{e}"), None);
     }
     let checkout = checkout.canonicalize().unwrap_or(checkout);
     let private = match Private::new(&checkout) {
         Ok(p) => p,
-        Err(e) => return (false, format!("{e:#}")),
+        Err(e) => return (false, format!("{e:#}"), None),
     };
     match probe(&m, &checkout, &private.0, &CommandPolicy::default()).await {
-        Ok(()) => (true, format!("repository commands run sandboxed ({m:?}); a write outside the allowed folders was refused")),
-        Err(e) => (false, format!("{e:#}")),
+        Ok(()) => (true, format!("repository commands run sandboxed ({m:?}); writes outside the allowed folders were refused"), None),
+        Err(e) => {
+            let fix = match &m {
+                Mechanism::Seatbelt => "sandbox-exec is present but the profile did not apply: report this with the macOS version".to_string(),
+                Mechanism::Bwrap(b) => format!(
+                    "bubblewrap ({}) is installed, but the sandbox did not apply: it needs unprivileged user namespaces \
+                     (kernel.unprivileged_userns_clone = 1 where that setting exists, user.max_user_namespaces > 0, no \
+                     AppArmor restriction of unprivileged user namespaces for bwrap) and a version with --disable-userns \
+                     (0.8.0 or later); run `{} --unshare-all --unshare-user --disable-userns --ro-bind / / --remount-ro / true` \
+                     to see the error",
+                    b.display(),
+                    b.display()
+                ),
+            };
+            (false, format!("{e:#}"), Some(fix))
+        }
     }
+}
+
+/// The doctor's warning for repositories with `sandbox_network = true` on
+/// Linux: their commands reach the host's abstract unix sockets.
+pub fn network_warning(repos_with_network: &[String]) -> Option<String> {
+    if repos_with_network.is_empty() || !matches!(mechanism(), Some(Mechanism::Bwrap(_))) {
+        return None;
+    }
+    Some(format!(
+        "sandbox_network = true for {}: on Linux their commands share the host's network namespace and so reach its \
+         abstract unix sockets (bubblewrap has no option that separates them)",
+        repos_with_network.join(", ")
+    ))
 }
 
 /// Kill every process of this user that belongs to one of the run's
@@ -349,6 +433,13 @@ mod tests {
         let Some(l) = layout() else { return };
         let p = CommandPolicy::default();
         let r = &l.root;
+        // A file planted in the real home folder (removed when the test
+        // ends): on Linux the home folder exists inside as the skeleton of
+        // the binds, so listing it proves nothing; reading this file must
+        // fail on both platforms.
+        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+        let home_file = tempfile::Builder::new().prefix(".nucleus-sandbox-test-").tempfile_in(&home).unwrap();
+        std::fs::write(home_file.path(), "HOME-SECRET").unwrap();
         // Writes its checkout, its private temporary and cache folders.
         let ok = run(&l, "echo a > ok.txt && echo b > \"$XDG_CACHE_HOME/c\" && echo t > \"$TMPDIR/t\" && cat ok.txt", &p).await;
         assert_eq!((ok.status, ok.sandboxed), ("passed", true), "{}", ok.output);
@@ -357,7 +448,7 @@ mod tests {
         for (cmd, what) in [
             (format!("printf x >> '{}'", r.join("ws/memory/work.db").display()), "write work.db"),
             (format!("cat '{}'", r.join("ws/nucleus.toml").display()), "read the settings"),
-            ("ls \"$HOME\"".to_string(), "read the home folder"),
+            (format!("cat '{}'", home_file.path().display()), "read a file in the home folder"),
             (format!("cat '{}'", r.join("other/x.txt").display()), "read another folder"),
             (format!("cat '{}'", r.join("toolchain/tool.txt").display()), "read an unlisted toolchain"),
         ] {
@@ -418,8 +509,86 @@ mod tests {
 
     #[tokio::test]
     async fn the_doctor_reports_command_sandboxing() {
-        let (ok, detail) = doctor_line().await;
+        let (ok, detail, fix) = doctor_line().await;
         assert_eq!(ok, mechanism().is_some(), "{detail}");
+        assert_eq!(fix.is_none(), ok);
+    }
+
+    /// The Linux command line (every platform: it is text): the root is
+    /// made read-only after the last bind, nested user namespaces are
+    /// refused, and `/etc` is bound file by file.
+    #[test]
+    fn the_bubblewrap_line_makes_the_root_read_only_after_the_last_bind() {
+        let policy = CommandPolicy { read_paths: vec![PathBuf::from("/opt/tool")], network: false, allow_unsandboxed: false };
+        let (_, a) = wrapped(&Mechanism::Bwrap(PathBuf::from("/usr/bin/bwrap")), Path::new("/w/c"), Path::new("/w/c.sbx"), &policy, &[PathBuf::from("/w/x")], "true");
+        let pos = |flag: &str, value: &str| a.windows(2).position(|w| w[0] == flag && w[1] == value);
+        let last_bind = a.iter().rposition(|x| x == "--bind").unwrap();
+        let remount = pos("--remount-ro", "/").expect("--remount-ro /");
+        assert!(remount > last_bind && remount < a.iter().position(|x| x == "--chdir").unwrap(), "{a:?}");
+        assert!(a[..3] == ["--unshare-all", "--unshare-user", "--disable-userns"], "{a:?}");
+        assert!(!a.iter().any(|x| x == "--share-net"));
+        assert!(pos("--ro-bind-try", "/etc").is_none(), "/etc is not bound whole: {a:?}");
+        assert!(pos("--ro-bind-try", "/etc/ssl").is_some() && pos("--ro-bind-try", "/etc/passwd").is_some());
+        let open = CommandPolicy { network: true, ..policy };
+        let (_, a) = wrapped(&Mechanism::Bwrap(PathBuf::from("/usr/bin/bwrap")), Path::new("/w/c"), Path::new("/w/c.sbx"), &open, &[], "true");
+        assert!(a.iter().any(|x| x == "--share-net"));
+    }
+
+    /// Linux only, with the real bubblewrap: the probe applies (the root is
+    /// read-only, the host files do not appear), the checkout and the
+    /// private folder stay writable, a parent folder of a bind is not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_the_root_is_read_only_and_the_binds_writable() {
+        let Some(l) = layout() else { return };
+        let p = CommandPolicy::default();
+        let ok = run(&l, "echo a > ok.txt && echo t > \"$TMPDIR/t\" && echo c > \"$XDG_CACHE_HOME/c\"", &p).await;
+        assert_eq!((ok.status, ok.sandboxed), ("passed", true), "{}", ok.output);
+        for (cmd, what) in [
+            ("echo x > /written-at-the-root".to_string(), "the root"),
+            (format!("mkdir '{}/new-dir'", l.root.display()), "the checkout's parent (a bind skeleton folder)"),
+            ("touch /etc/x".to_string(), "/etc"),
+        ] {
+            let res = run(&l, &cmd, &p).await;
+            assert_eq!(res.status, "failed", "{what}: {}", res.output);
+        }
+        assert!(!l.root.join("new-dir").exists());
+    }
+
+    /// Linux only: of `/etc` only the listed files are visible.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_etc_shows_only_what_a_build_reads() {
+        let Some(l) = layout() else { return };
+        let p = CommandPolicy::default();
+        let ok = run(&l, "id -un >/dev/null && test -r /etc/passwd && test -r /etc/ld.so.cache", &p).await;
+        assert_eq!(ok.status, "passed", "{}", ok.output);
+        for f in ["/etc/fstab", "/etc/hostname", "/etc/machine-id"] {
+            if Path::new(f).exists() {
+                let res = run(&l, &format!("test -e '{f}'"), &p).await;
+                assert_eq!(res.status, "failed", "{f} is visible: {}", res.output);
+            }
+        }
+    }
+
+    /// Linux only: a host abstract unix socket is unreachable with the
+    /// network off; with the network on it is reachable (a residual stated in
+    /// the notes, the example settings and the doctor), and the doctor says
+    /// so.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_abstract_sockets_are_closed_without_the_network() {
+        use std::os::linux::net::SocketAddrExt;
+        let Some(l) = layout() else { return };
+        let name = format!("nucleus-sbx-test-{}", std::process::id());
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+        let cmd = format!("python3 -c \"import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect('\\0{name}')\"");
+        let off = run(&l, &cmd, &CommandPolicy::default()).await;
+        assert_eq!(off.status, "failed", "{}", off.output);
+        let on = run(&l, &cmd, &CommandPolicy { network: true, ..Default::default() }).await;
+        assert_eq!(on.status, "passed", "the residual of --share-net is as documented: {}", on.output);
+        assert!(network_warning(&["acme/widget".into()]).unwrap().contains("abstract unix sockets"));
     }
 
     #[test]
