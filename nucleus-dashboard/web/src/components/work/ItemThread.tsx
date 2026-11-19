@@ -15,18 +15,16 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import Markdown from "@/components/Markdown";
-import CanvasBlock, { CanvasFallback } from "@/components/chat/CanvasBlock";
 import {
-  replyToItem,
+  replyToRun,
   type WorkHiddenFinding,
-  type WorkItem,
+  type WorkRun,
   type WorkMessage,
   type WorkQuestion,
   type WorkReplyKind,
   type WorkReplyResult,
 } from "@/lib/api";
-import { parseMessage, parseResponses, type CanvasBlockData } from "@/lib/canvas";
+import { parseResponses, type CanvasBlockData } from "@/lib/canvas";
 import {
   boardFor,
   boardKey,
@@ -35,12 +33,9 @@ import {
   composerHint,
   composerPlaceholder,
   enterSends,
-  isTerminal,
   sendReply,
-  threadAnsweredIds,
   threadBlocks,
   threadOrder,
-  agentReplyParts,
   runReplyParts,
   noteParts,
   prNumberLink,
@@ -73,19 +68,19 @@ export default function ItemThread({
   onSent,
   question = null,
   findings = [],
-  post = replyToItem,
+  post = replyToRun,
   boardActions,
   initialMode = "board",
   onViewPlan,
   onApprovePlan,
   canApprove,
 }: {
-  item: WorkItem;
+  item: WorkRun;
   messages: readonly WorkMessage[];
   /** Whether the phone layout shows this pane; a change re-checks the
    *  scroll position (a hidden pane cannot be scrolled). */
   visible: boolean;
-  onSent: (item: WorkItem) => void;
+  onSent: (item: WorkRun) => void;
   /** The page's open confirmation question. */
   question?: WorkQuestion | null;
   /** A held item's hidden-content findings, shown on the board. */
@@ -103,10 +98,7 @@ export default function ItemThread({
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const lastId = ordered.length > 0 ? ordered[ordered.length - 1].id : 0;
-  const answered = useMemo(() => threadAnsweredIds(ordered), [ordered]);
   const blocks = useMemo(() => threadBlocks(ordered), [ordered]);
-  const [canvasBusy, setCanvasBusy] = useState(false);
-  const [canvasError, setCanvasError] = useState<string | null>(null);
 
   // "board" shows the decision board, "composer" the text box. The board
   // comes back whenever what it offers changes (a new stage, plan or hold,
@@ -118,15 +110,6 @@ export default function ItemThread({
     setSeenKey(resetKey);
     setMode("board");
   }
-
-  const answerCanvas = async (text: string) => {
-    setCanvasBusy(true);
-    setCanvasError(null);
-    const r = await sendReply(item.id, text, post, "canvas");
-    setCanvasBusy(false);
-    if (r.kind === "sent") onSent(r.item);
-    else setCanvasError(r.message);
-  };
 
   const board = boardFor(item);
   let bottom: React.ReactNode;
@@ -183,24 +166,15 @@ export default function ItemThread({
               <li key={m.id}>
                 <ThreadMessage
                   message={m}
-                  answered={answered}
                   blocks={blocks}
-                  canvasDisabled={canvasBusy || isTerminal(item.stage)}
-                  onCanvasSubmit={(text) => void answerCanvas(text)}
                   onViewPlan={onViewPlan}
                   onApprovePlan={onApprovePlan}
                   canApprove={canApprove}
                   prUrl={item.pr_url}
-                  literalAgent
                 />
               </li>
             ))}
           </ul>
-        )}
-        {canvasError && (
-          <div role="alert" className="mt-3 text-xs text-[var(--color-status-down)]">
-            {canvasError}
-          </div>
         )}
       </div>
       {bottom}
@@ -213,30 +187,20 @@ function viaLabel(via: WorkMessage["via"]): string {
   return via === "whatsapp-session" ? "whatsapp" : via;
 }
 
-const NO_IDS: ReadonlySet<string> = new Set();
 const NO_BLOCKS: ReadonlyMap<string, CanvasBlockData> = new Map();
 
 export function ThreadMessage({
   message: m,
-  answered = NO_IDS,
   blocks = NO_BLOCKS,
-  canvasDisabled = true,
-  onCanvasSubmit = () => {},
   onViewPlan,
   onApprovePlan,
   canApprove = () => false,
   prUrl = null,
-  literalAgent = false,
 }: {
   message: WorkMessage;
-  /** Ids of the canvas blocks a later operator message answered. */
-  answered?: ReadonlySet<string>;
-  /** The agent's canvas blocks by id, to name the options an answer chose. */
+  /** Canvas blocks found in older agent replies, by id: an older stored
+   *  canvas answer names the options it chose (as plain text). */
   blocks?: ReadonlyMap<string, CanvasBlockData>;
-  /** A canvas answer is being sent, or the item is finished. */
-  canvasDisabled?: boolean;
-  /** Posts a canvas block's response as the operator's reply. */
-  onCanvasSubmit?: (text: string) => void;
   /** "view" on a plan line: open the plan panel on that version. */
   onViewPlan?: (version: number) => void;
   /** "approve" on a plan line; shown only when `canApprove` allows it. */
@@ -244,10 +208,6 @@ export function ThreadMessage({
   canApprove?: (version: number) => boolean;
   /** The item's PR URL, for a note that names the PR. */
   prUrl?: string | null;
-  /** A run on the run states (ADR-049): the lead's text is shown as plain
-   *  text, never as Markdown or interactive canvas blocks; the only options
-   *  are the code-built decision board. */
-  literalAgent?: boolean;
 }) {
   if (m.author === "operator") {
     const responses = m.body.includes("<canvas-response") ? parseResponses(m.body) : [];
@@ -282,7 +242,10 @@ export function ThreadMessage({
     // The plan never appears in the conversation: one compact line names
     // its version; the plan panel shows it.
     // A run's lead text is literal: nothing in it makes a plan line.
-    const { text, planVersion } = literalAgent ? runReplyParts(m) : agentReplyParts(m);
+    // Agent text is literal (ADR-049 P3/P5 fix rounds): never Markdown,
+    // never an interactive element; the only options are the code-built
+    // decision board.
+    const { text, planVersion } = runReplyParts(m);
     return (
       <div data-author="agent">
         <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-widest text-[var(--color-nucleus-faint)] opacity-70">
@@ -290,32 +253,9 @@ export function ThreadMessage({
           <span>·</span>
           <span title={m.at}>{shortTime(m.at)}</span>
         </div>
-        {literalAgent ? (
-          <div className="whitespace-pre-wrap break-words text-sm text-[var(--color-nucleus-text)]" data-literal>
-            {text}
-          </div>
-        ) : text.includes("<canvas") ? (
-          // The agent's questions as canvas blocks (ADR-012). Its labels
-          // are model text and render as plain text; a choice posts back
-          // as a discussion reply, never as a decision.
-          parseMessage(text).map((seg, i) =>
-            seg.kind === "text" ? (
-              <Markdown key={i} source={seg.text} />
-            ) : seg.kind === "canvas-fallback" ? (
-              <CanvasFallback key={i} reason={seg.reason} raw={seg.raw} />
-            ) : (
-              <CanvasBlock
-                key={seg.block.id}
-                block={seg.block}
-                answered={answered.has(seg.block.id)}
-                disabled={canvasDisabled}
-                onSubmit={onCanvasSubmit}
-              />
-            ),
-          )
-        ) : (
-          text && <Markdown source={text} />
-        )}
+        <div className="whitespace-pre-wrap break-words text-sm text-[var(--color-nucleus-text)]" data-literal>
+          {text}
+        </div>
         {planVersion !== null && (
           <PlanLine version={planVersion} onView={onViewPlan} onApprove={canApprove(planVersion) ? onApprovePlan : undefined} />
         )}
@@ -423,13 +363,13 @@ function coarsePointer(): boolean {
 export function Composer({
   item,
   onSent,
-  post = replyToItem,
+  post = replyToRun,
   initialNotice = null,
   onBack,
   autoFocus = false,
 }: {
-  item: WorkItem;
-  onSent: (item: WorkItem) => void;
+  item: WorkRun;
+  onSent: (item: WorkRun) => void;
   /** The reply call; tests pass a fake. */
   post?: (id: number, text: string, kind?: WorkReplyKind) => Promise<WorkReplyResult>;
   /** A notice to show from the start (tests). */

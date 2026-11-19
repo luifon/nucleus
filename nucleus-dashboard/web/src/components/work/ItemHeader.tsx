@@ -2,8 +2,8 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ChevronLeft, ExternalLink, GitBranch, GitPullRequest, RotateCcw, X } from "lucide-react";
 import InlineConfirm from "@/components/InlineConfirm";
-import { cancelItem, retryItem, type WorkEvent, type WorkItem } from "@/lib/api";
-import { canCancelItem, canRetry, waitingOn, type NextStep } from "@/lib/work";
+import { cancelRun, retryRun, type WorkEvent, type WorkRun } from "@/lib/api";
+import { canCancelRun, canRetry, waitingOn, type NextStep } from "@/lib/work";
 import { ActionButton, StageBadge } from "./parts";
 
 // Top of the item page: number, title and stage; the source issue, the
@@ -18,10 +18,10 @@ export default function ItemHeader({
   act,
   step = null,
 }: {
-  item: WorkItem;
+  item: WorkRun;
   event: WorkEvent;
   busy: boolean;
-  act: (fn: () => Promise<WorkItem>) => Promise<boolean>;
+  act: (fn: () => Promise<WorkRun>) => Promise<boolean>;
   /** Whose turn it is (`nextStep`); the stage's waiting text when absent. */
   step?: NextStep | null;
 }) {
@@ -29,7 +29,7 @@ export default function ItemHeader({
   const waitingText = waitingOn(item);
   const shown: NextStep | null = step ?? (waitingText ? { text: waitingText, tone: "mine" } : null);
   const retry = canRetry(item);
-  const cancel = canCancelItem(item);
+  const cancel = canCancelRun(item);
 
   return (
     <header className="shrink-0 border-b border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)]">
@@ -37,7 +37,7 @@ export default function ItemHeader({
         <div className="flex items-start gap-2">
           <Link
             to="/work"
-            aria-label="back to items"
+            aria-label="back to runs"
             className="-ml-1 mt-0.5 shrink-0 text-[var(--color-nucleus-faint)] hover:text-[var(--color-nucleus-accent)] lg:hidden"
           >
             <ChevronLeft size={18} strokeWidth={1.75} />
@@ -87,7 +87,7 @@ export default function ItemHeader({
             {shown && <NextStepLine step={shown} />}
             <div className="ml-auto flex shrink-0 items-center gap-1.5">
               {retry && (
-                <ActionButton onClick={() => void act(() => retryItem(item.id))} disabled={busy}>
+                <ActionButton onClick={() => void act(() => retryRun(item.id))} disabled={busy}>
                   <RotateCcw size={11} strokeWidth={1.75} />
                   retry
                 </ActionButton>
@@ -103,7 +103,7 @@ export default function ItemHeader({
         )}
 
         {item.stale_reason ? (
-          <ErrorText>{`${item.stale_reason}\nNothing more is done for this item. Remove and add the label again on the issue to start a new item from its current text.`}</ErrorText>
+          <ErrorText>{`${item.stale_reason}\nNothing more is done for this run. Remove and add the label again on the issue to start a new run from its current text.`}</ErrorText>
         ) : (
           item.error && (
             <ErrorText
@@ -124,10 +124,10 @@ export default function ItemHeader({
       {confirmCancel && cancel && (
         <InlineConfirm
           className="px-4 py-2 md:px-5"
-          message={`Cancel item #${item.id}? Its running task stops. A cancelled item cannot be resumed.`}
-          confirmLabel={busy ? "cancelling…" : "cancel item"}
+          message={`Cancel run #${item.id}? Its running tasks stop. A cancelled run cannot be resumed.`}
+          confirmLabel={busy ? "cancelling…" : "cancel run"}
           busy={busy}
-          onConfirm={() => void act(() => cancelItem(item.id)).then((ok) => ok && setConfirmCancel(false))}
+          onConfirm={() => void act(() => cancelRun(item.id)).then((ok) => ok && setConfirmCancel(false))}
           onCancel={() => setConfirmCancel(false)}
         />
       )}

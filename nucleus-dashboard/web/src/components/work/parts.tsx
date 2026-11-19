@@ -1,6 +1,6 @@
 import { type ReactNode } from "react";
 import type { StatusKind } from "@/components/StatusPill";
-import type { WorkItem } from "@/lib/api";
+import type { WorkRun } from "@/lib/api";
 import { stageKind, stageLabel } from "@/lib/work";
 
 // Small shared pieces of the work item page.
@@ -45,7 +45,7 @@ const STAGE_COLOR: Record<StatusKind, string> = {
 
 /** An item's stage as a plain label ("In review"), coloured by its kind
  *  (`stageKind`): the operator reads words, not code names. */
-export function StageBadge({ item }: { item: Pick<WorkItem, "stage" | "pr_url" | "current_task_id"> }) {
+export function StageBadge({ item }: { item: Pick<WorkRun, "stage" | "pr_url" | "current_task_id"> }) {
   return (
     <span data-stage={item.stage} className={`whitespace-nowrap rounded border border-current px-1.5 py-px text-[11px] ${STAGE_COLOR[stageKind(item)]}`}>
       {stageLabel(item.stage)}

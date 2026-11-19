@@ -573,7 +573,7 @@ test("full work messages queued by an earlier version are withdrawn at start and
     .all() as Array<{ target: string; body: string; source: string }>;
   assert.deepEqual(
     added.map((r) => ({ ...r })),
-    ["4", "5", "6"].map((n) => ({ target: "dm", body: `Item #${n} has messages on the dashboard. https://dash.example.invalid/work?item=${n}`, source: `work:${n}` })),
+    ["4", "5", "6"].map((n) => ({ target: "dm", body: `Item #${n} has messages on the dashboard. https://dash.example.invalid/work?run=${n}`, source: `work:${n}` })),
   );
   // A second start withdraws nothing more and queues no second notice; with
   // no public URL the notice has no link.

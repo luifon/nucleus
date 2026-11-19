@@ -15,7 +15,8 @@ describe("sidebar", () => {
 
 describe("old links", () => {
   test("/intake?item=n goes to /work?item=n", () => {
-    expect(legacyWorkTarget("?item=7")).toBe("/work?item=7");
+    expect(legacyWorkTarget("?item=7")).toBe("/work?run=7");
+    expect(legacyWorkTarget("?item=7&status=open")).toBe("/work?run=7&status=open");
     expect(legacyWorkTarget("")).toBe("/work");
   });
 });

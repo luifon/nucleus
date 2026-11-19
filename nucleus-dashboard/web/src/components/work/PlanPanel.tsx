@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import InlineConfirm from "@/components/InlineConfirm";
 import Select from "@/components/Select";
-import { approvePlan, type WorkItem, type WorkPlanVersion } from "@/lib/api";
+import { approvePlan, type WorkRun, type WorkPlanVersion } from "@/lib/api";
 import { canApproveShown, planStatus } from "@/lib/work";
 import DiffView, { DiffCount } from "@/components/DiffView";
 import ViewTab from "@/components/ViewTab";
@@ -33,10 +33,10 @@ export default function PlanPanel({
   defaultView = "plan",
   focus = null,
 }: {
-  item: WorkItem;
+  item: WorkRun;
   versions: readonly WorkPlanVersion[];
   busy: boolean;
-  act: (fn: () => Promise<WorkItem>) => Promise<boolean>;
+  act: (fn: () => Promise<WorkRun>) => Promise<boolean>;
   /** The version shown first; the latest when absent. */
   defaultVersion?: number;
   defaultView?: View;
@@ -142,7 +142,7 @@ export default function PlanPanel({
   );
 }
 
-function PlanStatus({ status, item }: { status: ReturnType<typeof planStatus>; item: WorkItem }) {
+function PlanStatus({ status, item }: { status: ReturnType<typeof planStatus>; item: WorkRun }) {
   if (status === "approved") {
     return (
       <span className="text-xs text-[var(--color-status-ok)]">

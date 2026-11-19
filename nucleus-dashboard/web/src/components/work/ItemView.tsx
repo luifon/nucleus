@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { ChevronLeft } from "lucide-react";
 import Tabs from "@/components/Tabs";
 import { useFetch, usePollWhile } from "@/lib/hooks";
-import { approvePlan, getWorkDetail, markViewed, type WorkDetail, type WorkItem } from "@/lib/api";
+import { approvePlan, getWorkDetail, markViewed, type WorkDetail, type WorkRun } from "@/lib/api";
 import { canApproveShown, isOpenItem, nextStep, planVersions, stageSince, threadOrder } from "@/lib/work";
 import ItemDetails from "./ItemDetails";
 import ItemHeader from "./ItemHeader";
@@ -27,9 +27,9 @@ export const VIEWED_PING_MS = 10_000;
 type Pane = "thread" | "plan" | "details";
 type Side = "plan" | "details";
 
-export default function ItemView({ itemId, onChange }: { itemId: number; onChange: (item: WorkItem) => void }) {
+export default function ItemView({ itemId, onChange }: { itemId: number; onChange: (item: WorkRun) => void }) {
   const detail = useFetch((signal) => getWorkDetail(itemId, signal), [itemId]);
-  const item = detail.data?.item;
+  const item = detail.data?.run;
   usePollWhile(detail.refetch, !!item && isOpenItem(item.stage), DETAIL_POLL_MS);
 
   // "The operator is looking": now and every 10 s while the page is open
@@ -43,14 +43,14 @@ export default function ItemView({ itemId, onChange }: { itemId: number; onChang
     return () => clearInterval(t);
   }, [itemId]);
 
-  if (!detail.data || detail.data.item.id !== itemId) {
+  if (!detail.data || detail.data.run.id !== itemId) {
     return (
       <div className="flex h-full flex-col" data-item-id={itemId}>
         <div className="flex items-center gap-2 border-b border-[var(--color-nucleus-border)] px-4 py-3 text-sm md:px-5">
-          <Link to="/work" aria-label="back to items" className="text-[var(--color-nucleus-faint)] hover:text-[var(--color-nucleus-accent)] lg:hidden">
+          <Link to="/work" aria-label="back to runs" className="text-[var(--color-nucleus-faint)] hover:text-[var(--color-nucleus-accent)] lg:hidden">
             <ChevronLeft size={18} strokeWidth={1.75} />
           </Link>
-          <code className="text-[var(--color-nucleus-faint)]">item #{itemId}</code>
+          <code className="text-[var(--color-nucleus-faint)]">run #{itemId}</code>
         </div>
         <div className={`px-4 py-4 text-xs md:px-5 ${detail.error ? "text-[var(--color-status-down)]" : "text-[var(--color-nucleus-faint)]"}`}>
           {detail.error ?? "fetching…"}
@@ -83,12 +83,12 @@ export function ItemScreen({
 }: {
   detail: WorkDetail;
   refreshError?: string | null;
-  onChange: (item: WorkItem) => void;
+  onChange: (item: WorkRun) => void;
   defaultPane?: Pane;
   /** The clock (tests). */
   now?: number;
 }) {
-  const { item } = detail;
+  const { run: item } = detail;
   const versions = planVersions(detail);
   const messages = threadOrder(detail.messages);
   const initialSide: Side = item.stage === "held" || versions.length === 0 ? "details" : "plan";
@@ -100,7 +100,7 @@ export function ItemScreen({
   const [focus, setFocus] = useState<PlanFocus | null>(null);
   const step = nextStep(item, { now, since: stageSince(detail.transitions, item.stage), question: detail.question });
 
-  const act = async (fn: () => Promise<WorkItem>): Promise<boolean> => {
+  const act = async (fn: () => Promise<WorkRun>): Promise<boolean> => {
     setBusy(true);
     setErr(null);
     try {

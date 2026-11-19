@@ -4,13 +4,14 @@ import type { WorkEval } from "./WorkEval";
 import type { WorkEvent } from "./WorkEvent";
 import type { WorkHiddenFinding } from "./WorkHiddenFinding";
 import type { WorkHiddenSource } from "./WorkHiddenSource";
-import type { WorkItem } from "./WorkItem";
 import type { WorkMessage } from "./WorkMessage";
 import type { WorkPlanVersion } from "./WorkPlanVersion";
 import type { WorkQuestion } from "./WorkQuestion";
+import type { WorkRun } from "./WorkRun";
+import type { WorkRunView } from "./WorkRunView";
 import type { WorkTransition } from "./WorkTransition";
 
-export type WorkDetail = { item: WorkItem, event: WorkEvent, eval: WorkEval | null,
+export type WorkDetail = { run: WorkRun, event: WorkEvent, eval: WorkEval | null,
 /**
  * What the item was last held for: content in the issue text or a
  * comment that GitHub's page does not show. Empty when never held.
@@ -35,4 +36,8 @@ tasks: Array<Task>, transitions: Array<WorkTransition>,
  * The confirmation question open on this item's page (asked after
  * text typed there), shown on the board as a Yes / No step.
  */
-question: WorkQuestion | null, };
+question: WorkQuestion | null,
+/**
+ * The run's parts and their progress (ADR-049 P12).
+ */
+run_view: WorkRunView, };

@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import { ChevronRight, Clock, GitPullRequest } from "lucide-react";
 import { StageBadge } from "./parts";
-import { type WorkItem } from "@/lib/api";
+import { type WorkRun } from "@/lib/api";
 import { itemHref, waitingOn } from "@/lib/work";
 import { shortTime } from "@/lib/tasks";
 
@@ -16,7 +16,7 @@ export default function ItemRow({
   compact = false,
   search = null,
 }: {
-  item: WorkItem;
+  item: WorkRun;
   selected?: boolean;
   compact?: boolean;
   /** The list's query: the link keeps its filters. */

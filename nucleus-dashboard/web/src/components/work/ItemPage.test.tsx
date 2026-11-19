@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactElement } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import WorkPage, { ListFilters } from "@/pages/WorkPage";
-import type { WorkItem } from "@/lib/api";
+import type { WorkRun } from "@/lib/api";
 import { fixtureDetail, fixtureItem, fixtureMessage, fixturePlans, fixtureQuestion } from "@/lib/work.fixtures";
 import { ItemScreen } from "./ItemView";
 import DecisionBoard, { selectOption } from "./DecisionBoard";
@@ -40,32 +40,35 @@ describe("deep link", () => {
       url,
     );
 
-  test("/work?item=<n> opens that item", () => {
-    const html = page("/work?item=7");
-    expect(html).toContain('data-item-id="7"');
-    expect(html).toContain("item #7");
-    // The way back to the list (shown below the lg breakpoint).
-    expect(html).toContain('aria-label="back to items"');
-    // The list column beside the item (shown from the lg breakpoint).
-    expect(html).toContain('aria-label="items"');
+  test("/work?run=<n> opens that run; an old /work?item=<n> link opens the same run", () => {
+    for (const url of ["/work?run=7", "/work?item=7"]) {
+      const html = page(url);
+      expect(html).toContain('data-item-id="7"');
+      expect(html).toContain("run #7");
+      // The way back to the list (shown below the lg breakpoint).
+      expect(html).toContain('aria-label="back to runs"');
+      // The list column beside the run (shown from the lg breakpoint).
+      expect(html).toContain('aria-label="runs"');
+    }
   });
 
   test("/work without an item is the list", () => {
     const html = page("/work");
     expect(html).not.toContain("data-item-id");
-    expect(html).toContain("work items");
+    expect(html).toContain("/ runs");
     expect(html).toContain('aria-label="filters"');
     expect(html).toContain("Open, In review");
   });
 
   test("an invalid item parameter falls back to the list", () => {
+    expect(page("/work?run=abc")).not.toContain("data-item-id");
     expect(page("/work?item=abc")).not.toContain("data-item-id");
   });
 });
 
 describe("actions shown per stage", () => {
   const plans = fixturePlans("# Plan\n\nfirst", "# Plan\n\nsecond");
-  const screen = (it: WorkItem, extra: Parameters<typeof fixtureDetail>[1] = {}) =>
+  const screen = (it: WorkRun, extra: Parameters<typeof fixtureDetail>[1] = {}) =>
     buttons(render(<ItemScreen detail={fixtureDetail(it, { plans, ...extra })} onChange={noop} />));
 
   test("refinement with a proposed plan: approve that version, cancel", () => {
@@ -321,7 +324,7 @@ describe("decision board", () => {
   const withPlan = fixtureItem({ stage: "planning", plan_version: 2, plan_draft: "# Plan\n\nsecond" });
   /** The board's options, in order. */
   const options = (html: string) => [...html.matchAll(/data-option="(\w+)"/g)].map((m) => m[1]);
-  const thread = (it: WorkItem, extra: Partial<Parameters<typeof ItemThread>[0]> = {}) =>
+  const thread = (it: WorkRun, extra: Partial<Parameters<typeof ItemThread>[0]> = {}) =>
     render(<ItemThread item={it} messages={[]} visible onSent={noop} {...extra} />);
 
   test("a proposed plan puts the board in place of the composer, on every layout", () => {
@@ -378,7 +381,7 @@ describe("decision board", () => {
   test("Cancel item asks a second step on the board", () => {
     const html = render(<DecisionBoard item={withPlan} question={null} onWrite={noop} onChange={noop} initialStep="cancel" />);
     expect(html).toContain('data-board="confirm"');
-    expect(html).toContain("Cancel item #4? Its running task stops.");
+    expect(html).toContain("Cancel run #4? Its running tasks stop.");
     expect(options(html)).toEqual(["yes", "no"]);
     expect(buttons(html).some((t) => t.includes("Yes, cancel it"))).toBe(true);
     expect(buttons(html).some((t) => t.includes("No, keep it"))).toBe(true);
@@ -437,7 +440,7 @@ describe("decision board", () => {
     const q = fixtureQuestion({ decision: "approve_plan", plan_version: 2, question: "Approve plan v2 of item #4? Answer yes or no." });
     const html = thread(withPlan, { question: q, initialMode: "composer" });
     expect(options(html)).toEqual(["yes", "no"]);
-    expect(html).toContain("Approve plan v2 of item #4? Implementation starts from that version.");
+    expect(html).toContain("Approve plan v2 of run #4? The build starts from that version.");
     expect(html).not.toContain("<textarea");
   });
 });

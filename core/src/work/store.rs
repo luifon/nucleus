@@ -922,14 +922,13 @@ pub async fn list_events(pool: &SqlitePool, limit: i64) -> Result<Vec<Event>> {
 
 // ── runs ────────────────────────────────────────────────────────────────
 
-// The doc comments of the five wire types below (WorkItem, WorkMessage,
-// WorkPlanVersion, WorkTransition, WorkItemTask) are copied into the
-// generated TypeScript, so they keep the word "item" until the dashboard's
-// types are renamed (ADR-049 P12).
-/// One pipeline item (`#id`). `stage` is the text form of [`Stage`]; the
-/// dashboard narrows it to a union.
+// The doc comments of the five wire types below (WorkRun, WorkMessage,
+// WorkPlanVersion, WorkTransition, WorkRunTask) are copied into the
+// generated TypeScript.
+/// One run (`#id`). `stage` is the text form of
+/// [`super::run_state::RunState`]; the dashboard narrows it to a union.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
-#[ts(export, rename = "WorkItem")]
+#[ts(export, rename = "WorkRun")]
 pub struct Run {
     #[ts(type = "number")]
     pub id: i64,
@@ -1059,8 +1058,6 @@ impl Run {
 pub struct RunMessage {
     #[ts(type = "number")]
     pub id: i64,
-    // Wire name kept until the dashboard's types are renamed (ADR-049 P12).
-    #[serde(rename = "item_id")]
     #[ts(type = "number")]
     pub run_id: i64,
     pub at: String,
@@ -1135,8 +1132,6 @@ pub struct PlanVersion {
 pub struct RunTransition {
     #[ts(type = "number")]
     pub id: i64,
-    // Wire name kept until the dashboard's types are renamed (ADR-049 P12).
-    #[serde(rename = "item_id")]
     #[ts(type = "number")]
     pub run_id: i64,
     pub at: String,
@@ -1145,12 +1140,10 @@ pub struct RunTransition {
     pub reason: String,
 }
 
-/// A task of an item (every stage task, oldest first).
+/// A task of a run (oldest first).
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
-#[ts(export, rename = "WorkItemTask")]
+#[ts(export, rename = "WorkRunTask")]
 pub struct RunTask {
-    // Wire name kept until the dashboard's types are renamed (ADR-049 P12).
-    #[serde(rename = "item_id")]
     #[ts(type = "number")]
     pub run_id: i64,
     pub task_id: String,

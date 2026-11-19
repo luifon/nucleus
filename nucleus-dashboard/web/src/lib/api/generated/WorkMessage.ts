@@ -3,7 +3,7 @@
 /**
  * A message of an item's thread.
  */
-export type WorkMessage = { id: number, item_id: number, at: string,
+export type WorkMessage = { id: number, run_id: number, at: string,
 /**
  * `operator`, `agent` or `nucleus`.
  */

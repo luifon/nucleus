@@ -3893,3 +3893,112 @@ cargo test -p nucleus-core --test work_test_instance_publish_it
   later).
 - A node runs its build check with no read paths and no network, whatever
   the repository's settings (unchanged; the node's statement counts).
+
+## Package P12: the run page
+
+The dashboard's work page shows runs. The wire types and the page address
+say run; the run page shows the plan's items, the join, the gates, the
+result, why a run is not merged by code, and the reviews. Every text from a
+lead, a builder, a reviewer or the repository is plain text.
+
+### Renamed names
+
+| Before | After | Where |
+|---|---|---|
+| page `/work?item=<n>` | `/work?run=<n>` | `WorkPage`, `itemHref`, the bot's notice link (`messaging/whatsapp/src/work.ts`) |
+| `/intake?item=<n>` → `/work?item=<n>` | `/intake?item=<n>` → `/work?run=<n>` | `App.tsx` `legacyWorkTarget` |
+| wire type `WorkItem` | `WorkRun` | `core/src/work/store.rs` derive |
+| `WorkItemTask` | `WorkRunTask` | same |
+| `WorkListItem` | `WorkListRun` | handler |
+| `WorkItemReq` | `WorkRunReq` | handler |
+| `WorkDetail.item`, `WorkReplyResult.item` | `.run` | handler |
+| `WorkMessage.item_id`, `WorkTransition.item_id`, `WorkRunTask.item_id` | `run_id` (the `#[serde(rename)]` is removed) | store derives |
+| web `listWorkItems`, `replyToItem`, `cancelItem`, `retryItem`, `releaseItem`, `canCancelItem` | `listWorkRuns`, `replyToRun`, `cancelRun`, `retryRun`, `releaseRun`, `canCancelRun` | `lib/api/work.ts`, `lib/work.ts` |
+| web texts "item #n", "Cancel item", "work items", "back to items" | "run #n", "Cancel run", "runs", "back to runs" | the work components |
+
+New wire types: `WorkRunView` (in `WorkDetail.run_view`), `WorkRunItem`,
+`WorkIntegration`, `WorkGate`, `WorkReview`, `WorkFinding`.
+
+An old link `/work?item=<n>` opens run `n` at once and the address is
+replaced by `/work?run=<n>`, keeping the rest of the query
+(`legacyRunSearch`); a `run` parameter already present wins.
+
+Not renamed:
+
+- The API routes `/work/api/*`: none contains "item".
+- Stored keys: none changes. The package may not change Rust outside the
+  handler and the DTO derives, so the confirmation scope `dashboard:<n>`,
+  the DM rows' `item_key = chat`, the `[work.texts]` keys and the link that
+  `pipeline::run_link` writes into WhatsApp notices stay. That link still
+  says `/work?item=<n>` until P13 (which changes `pipeline.rs`); the
+  redirect opens it. The needs-you routes (`core/src/needs_you`) keep
+  `/work?item=<n>` for the same reason, also opened by the redirect.
+- Names on GitHub (`nucleus/item-<n>` branches, the comment marker).
+- The component file names (`ItemView.tsx`, `ItemThread.tsx`, …) and the
+  web code's local variables named `item` that hold a run: renaming them
+  changes no behaviour and touches every line of the work components.
+
+### What the run page shows
+
+In the details pane, after a hold's findings (`components/work/RunParts.tsx`):
+
+- **Plan**: the approved (or latest) version, the number of items and the
+  result mode; per item its position, title, kind and level, dependencies
+  (`after #1, #2`), node (`control plane` when none), runner and model
+  (`not recorded` when the store has none; the model is always `not
+  recorded` until a model table exists), state, attempts, build status,
+  head commit, join commit, and its error.
+- **Join**: the integration commit and the fix rounds; per conflicted item
+  the integration commit the merge was computed on and every conflicted
+  path; each resolve item with its state.
+- **Gates**: tests, review and secret scan, and for a merge the independent
+  review, each with its state and the commit it is about.
+- **Result**: the applied mode, the run branch, the pushed commit, the merge
+  commit, the pull request link.
+- **Not merged by code**: for a run whose plan asked for a merge, every
+  reason from the stored facts and the settings, as code-owned texts:
+  a forced mode with its stored cause; the repository no longer configured;
+  `allow_merge = false`; another repository allowing unsandboxed commands
+  (`merge_blocked_by_unsandboxed`, sandbox fix round S-09); tests failed,
+  not run, or not on the current joined work; a command not recorded as
+  sandboxed; no command sandbox on the machine; macOS (launchd not shown
+  closed, S-05) or Linux with network on (S-01) not counting as sandboxed;
+  the independent review missing or with high findings. The handler
+  computes these with the same conditions as `decide_mode`
+  (`merge_blockers` in the handler, since no Rust outside it may change).
+- **Reviews**: newest first, reviewer or independent, runner, high count,
+  and at most 30 findings each, every summary cut at 600 characters and
+  every path at 300, rendered as plain text.
+
+### Agent text is literal everywhere
+
+The thread's Markdown and canvas branch for agent replies is removed (every
+run already set `literalAgent`): `agentReplyParts`, `threadAnsweredIds`,
+`PLAN_BLOCK`, the canvas answer path and the `literalAgent` prop are gone.
+The builder summary (`impl_summary`) is plain text instead of Markdown.
+An older stored canvas answer of the operator is still shown as the option
+it chose, as text. The server keeps treating `kind: "canvas"` as discussion
+only.
+
+### Decision board
+
+`boardFor` is unchanged except that the non-merge approval names its result
+mode (`Approve plan v3 (branch)`, `(draft PR)`); the merge approval keeps
+the P3 second step. A test lists the options of every run state.
+
+### Tests
+
+- Web: `components/work/RunParts.test.tsx` — the three-item run (each
+  item's node and state, the conflict and its resolve item, the three gates
+  with their commits, the result), the pull request link and the merge
+  commit, the merge blockers, the board for every run state, every approval
+  naming its version and result mode, and literal rendering of item titles,
+  conflicted paths, item errors, review findings, the lead's replies, the
+  plan, the builder summary and the test output (Markdown, HTML, a link and
+  a canvas block stay text). The literal test fails when the builder
+  summary is rendered with `Markdown` again. `lib/work.test.ts`: the run
+  link and the old-link redirect.
+- API: `the_detail_shows_the_run_view_with_run_names_and_why_it_is_not_merged`.
+- The acceptance on a running test instance (the page during a real build)
+  was not run: the brief allows no service start. The component and API
+  tests cover the same fields from stored rows.

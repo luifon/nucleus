@@ -7,7 +7,7 @@ import type { StatusKind } from "@/components/StatusPill";
 import type {
   WorkDecision,
   WorkHiddenFinding,
-  WorkItem,
+  WorkRun,
   WorkMessage,
   WorkPlanVersion,
   WorkQuestion,
@@ -15,8 +15,10 @@ import type {
   WorkReplyOutcome,
   WorkReplyResult,
   WorkStage,
+  WorkGate,
+  WorkRunItem,
 } from "@/lib/api/work";
-import { answeredIds, describeResponse, parseMessage, type CanvasBlockData, type ParsedResponse } from "@/lib/canvas";
+import { describeResponse, parseMessage, type CanvasBlockData, type ParsedResponse } from "@/lib/canvas";
 
 /** The run states in order, for the stage track. */
 export const STAGE_TRACK: readonly WorkStage[] = ["queued", "planning", "building", "testing", "reviewing", "publishing", "in_review", "merged"];
@@ -72,7 +74,7 @@ export function isOpenItem(stage: WorkStage): boolean {
 }
 
 /** Stages where an agent or Nucleus is working and the list should refresh. */
-export function isWorking(item: Pick<WorkItem, "stage" | "current_task_id">): boolean {
+export function isWorking(item: Pick<WorkRun, "stage" | "current_task_id">): boolean {
   if (item.stage === "queued" || item.stage === "building" || item.stage === "testing" || item.stage === "reviewing" || item.stage === "publishing") {
     return true;
   }
@@ -81,7 +83,7 @@ export function isWorking(item: Pick<WorkItem, "stage" | "current_task_id">): bo
 
 /** Amber while work runs, red for a failure, green when closed with a PR,
  *  accent while the operator is expected to act, faint otherwise. */
-export function stageKind(item: Pick<WorkItem, "stage" | "pr_url" | "current_task_id">): StatusKind {
+export function stageKind(item: Pick<WorkRun, "stage" | "pr_url" | "current_task_id">): StatusKind {
   switch (item.stage) {
     case "failed":
     case "blocked":
@@ -106,13 +108,13 @@ export function stageKind(item: Pick<WorkItem, "stage" | "pr_url" | "current_tas
 }
 
 /** What the operator is expected to do next, or null. */
-export function waitingOn(item: WorkItem): string | null {
+export function waitingOn(item: WorkRun): string | null {
   if (item.stage === "planning" && !item.current_task_id) {
     return item.plan_version > 0 ? `plan v${item.plan_version} waits for approval or a reply` : "the lead asked for a reply";
   }
   if (item.stage === "failed") return "failed — retry or cancel";
   if (item.stage === "blocked") return "blocked by the secret guard — fix, then retry or cancel";
-  if (item.stage === "stale") return "stale — the issue changed; add the label again for a new item";
+  if (item.stage === "stale") return "stale — the issue changed; add the label again for a new run";
   if (item.stage === "held") return "held — the issue has content GitHub's page does not show; review, then release or cancel";
   if (item.stage === "in_review") return "the draft PR waits for your review";
   return null;
@@ -120,21 +122,21 @@ export function waitingOn(item: WorkItem): string | null {
 
 /** A plan can be approved in planning, when one exists and no lead turn
  *  is running (its reply may replace the plan). */
-export function canApprovePlan(item: Pick<WorkItem, "stage" | "plan_version" | "current_task_id">): boolean {
+export function canApprovePlan(item: Pick<WorkRun, "stage" | "plan_version" | "current_task_id">): boolean {
   return item.stage === "planning" && item.plan_version > 0 && item.current_task_id === null;
 }
 
 /** The dashboard reply box is open in planning only. */
-export function canReply(item: Pick<WorkItem, "stage">): boolean {
+export function canReply(item: Pick<WorkRun, "stage">): boolean {
   return item.stage === "planning";
 }
 
-export function canRetry(item: Pick<WorkItem, "stage">): boolean {
+export function canRetry(item: Pick<WorkRun, "stage">): boolean {
   return item.stage === "failed" || item.stage === "blocked";
 }
 
 /** A held item can be released (after reading its findings) or cancelled. */
-export function canRelease(item: Pick<WorkItem, "stage">): boolean {
+export function canRelease(item: Pick<WorkRun, "stage">): boolean {
   return item.stage === "held";
 }
 
@@ -210,7 +212,7 @@ export function findingPlace(f: Pick<WorkHiddenFinding, "location" | "line" | "c
   return `${f.location} ${f.line}:${f.column}`;
 }
 
-export function canCancelItem(item: Pick<WorkItem, "stage">): boolean {
+export function canCancelRun(item: Pick<WorkRun, "stage">): boolean {
   return isOpenItem(item.stage);
 }
 
@@ -233,7 +235,7 @@ export function authorLabel(m: Pick<WorkMessage, "author" | "via">): string {
 }
 
 /** Where the item's WhatsApp thread runs, in words. */
-export function surfaceLabel(item: Pick<WorkItem, "surface" | "id">): string {
+export function surfaceLabel(item: Pick<WorkRun, "surface" | "id">): string {
   return item.surface === "dm" ? `WhatsApp DM, marked #${item.id}` : "not on WhatsApp yet";
 }
 
@@ -243,15 +245,26 @@ export function isTerminal(stage: WorkStage): boolean {
   return !isOpenItem(stage);
 }
 
-/** The deep link to an item's page (`/work?item=<n>`), which the
- *  WhatsApp notices carry. */
+/** The deep link to a run's page (`/work?run=<n>`), which the WhatsApp
+ *  notices carry. */
 export function itemHref(id: number, search: URLSearchParams | null = null): string {
   const p = new URLSearchParams(search ?? undefined);
-  p.set("item", String(id));
-  // `item` first: the address WhatsApp notices use.
-  const rest = [...p.entries()].filter(([k]) => k !== "item");
+  // `run` first: the address WhatsApp notices use.
+  const rest = [...p.entries()].filter(([k]) => k !== "run" && k !== "item");
   const tail = rest.map(([k, v]) => `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("");
-  return `/work?item=${id}${tail}`;
+  return `/work?run=${id}${tail}`;
+}
+
+/** The query an old run link (`/work?item=<n>`, before ADR-049 P12) is
+ *  redirected to: the same query with `item` renamed `run`; null when the
+ *  query has no `item` parameter. A `run` parameter already present wins. */
+export function legacyRunSearch(params: URLSearchParams): URLSearchParams | null {
+  const old = params.get("item");
+  if (old === null) return null;
+  const p = new URLSearchParams();
+  p.set("run", params.get("run") ?? old);
+  for (const [k, v] of params.entries()) if (k !== "item" && k !== "run") p.append(k, v);
+  return p;
 }
 
 // ── list filters ────────────────────────────────────────────────────────
@@ -362,10 +375,10 @@ export function filterSummary(labels: readonly string[], total: number, allLabel
   return `${labels.length} of ${total}`;
 }
 
-/** The item a `/work` URL opens: a positive integer `item` parameter,
- *  or null for the list. */
+/** The run a `/work` URL opens: a positive integer `run` parameter, or
+ *  null for the list. */
 export function itemFromSearch(params: URLSearchParams): number | null {
-  const raw = params.get("item")?.trim();
+  const raw = params.get("run")?.trim();
   if (!raw || !/^\d+$/.test(raw)) return null;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n > 0 ? n : null;
@@ -379,7 +392,7 @@ export function planVersions(detail: { plans: readonly WorkPlanVersion[] }): Wor
 
 /** How a plan version stands: approved, the proposal waiting for a
  *  decision, or an earlier proposal a later one replaced. */
-export function planStatus(version: number, item: Pick<WorkItem, "approved_version" | "plan_version">): "approved" | "proposed" | "replaced" {
+export function planStatus(version: number, item: Pick<WorkRun, "approved_version" | "plan_version">): "approved" | "proposed" | "replaced" {
   if (item.approved_version === version) return "approved";
   if (item.approved_version === null && version === item.plan_version) return "proposed";
   return "replaced";
@@ -388,7 +401,7 @@ export function planStatus(version: number, item: Pick<WorkItem, "approved_versi
 /** The approve button shows only for the version on screen, when that is
  *  the item's current proposal and the item can take an approval. */
 export function canApproveShown(
-  item: Pick<WorkItem, "stage" | "plan_version" | "current_task_id">,
+  item: Pick<WorkRun, "stage" | "plan_version" | "current_task_id">,
   shownVersion: number | null,
 ): boolean {
   return shownVersion !== null && shownVersion === item.plan_version && canApprovePlan(item);
@@ -397,7 +410,7 @@ export function canApproveShown(
 /** The composer is open while the item is not finished. A reply is saved
  *  in every stage; outside refinement no agent reads it, and the server
  *  says so in `note`. */
-export function canCompose(item: Pick<WorkItem, "stage">): boolean {
+export function canCompose(item: Pick<WorkRun, "stage">): boolean {
   return isOpenItem(item.stage);
 }
 
@@ -421,7 +434,7 @@ export function composerHint(stage: WorkStage): string | null {
   if (stage === "held") {
     return "Nucleus reads your message: a decision in your own words (release, cancel) is taken as on the board, with a confirmation first; anything else is saved in the thread.";
   }
-  return `saved in the thread; the lead reads replies only in planning, and this item is in ${stage}`;
+  return `saved in the thread; the lead reads replies only in planning, and this run is in ${stage}`;
 }
 
 /** What a reply attempt ended in. `sent` carries what the server did
@@ -429,7 +442,7 @@ export function composerHint(stage: WorkStage): string | null {
  *  needs saying: a message the refinement agent reads). `error` is any
  *  non-2xx answer (an empty message is a 409). */
 export type ReplyOutcome =
-  | { kind: "sent"; item: WorkItem; outcome: WorkReplyOutcome; note: string | null }
+  | { kind: "sent"; item: WorkRun; outcome: WorkReplyOutcome; note: string | null }
   | { kind: "error"; message: string };
 
 export async function sendReply(
@@ -440,7 +453,7 @@ export async function sendReply(
 ): Promise<ReplyOutcome> {
   try {
     const r = await post(id, text, kind);
-    return { kind: "sent", item: r.item, outcome: r.outcome, note: replyNotice(r) };
+    return { kind: "sent", item: r.run, outcome: r.outcome, note: replyNotice(r) };
   } catch (e) {
     return { kind: "error", message: e instanceof Error ? e.message : String(e) };
   }
@@ -466,7 +479,7 @@ export function decisionDone(d: WorkDecision | null): string {
     case "approve_plan":
       return "Plan approved. Implementation starts.";
     case "release":
-      return "Released. The item continues where it was held.";
+      return "Released. The run continues where it was held.";
     case "cancel":
       return "Item cancelled.";
     default:
@@ -507,14 +520,14 @@ export type Board =
   | { kind: "board"; title: string; options: BoardOption[] };
 
 const DISCUSS: BoardOption = { key: "discuss", label: "Continue discussing", hint: "write a message instead" };
-const CANCEL: BoardOption = { key: "cancel", label: "Cancel item", hint: "the item stops; asks once more", tone: "down" };
+const CANCEL: BoardOption = { key: "cancel", label: "Cancel run", hint: "the run stops; asks once more", tone: "down" };
 const WRITE: BoardOption = { key: "write", label: "Write a message", hint: "saved in the thread" };
 
 /** What runs while an agent or Nucleus works on the item. */
-export function workingStatus(item: Pick<WorkItem, "stage" | "plan_version">): string {
+export function workingStatus(item: Pick<WorkRun, "stage" | "plan_version">): string {
   switch (item.stage) {
     case "queued":
-      return "Nucleus is preparing the item.";
+      return "Nucleus is preparing the run.";
     case "planning":
       return item.plan_version > 0
         ? `The lead is writing a reply (plan v${item.plan_version} is proposed).`
@@ -528,14 +541,19 @@ export function workingStatus(item: Pick<WorkItem, "stage" | "plan_version">): s
     case "publishing":
       return "Nucleus publishes the result.";
     default:
-      return `The item is in ${item.stage}.`;
+      return `The run is in ${item.stage}.`;
   }
 }
 
 /** The board for an item, from its stage and data. */
+/** A result mode in words. */
+export function resultModeLabel(mode: string): string {
+  return mode === "draft_pr" ? "draft PR" : mode;
+}
+
 export function boardFor(
-  item: Pick<WorkItem, "id" | "stage" | "plan_version" | "plan_draft" | "current_task_id" | "hold_hash" | "failed_stage" | "pr_url"> &
-    Partial<Pick<WorkItem, "plan_result_mode" | "approved_version">>,
+  item: Pick<WorkRun, "id" | "stage" | "plan_version" | "plan_draft" | "current_task_id" | "hold_hash" | "failed_stage" | "pr_url"> &
+    Partial<Pick<WorkRun, "plan_result_mode" | "approved_version">>,
 ): Board {
   switch (item.stage) {
     case "closed":
@@ -556,7 +574,12 @@ export function boardFor(
           options: [
             merge
               ? { key: "approve_merge", label: `Approve plan v${item.plan_version} (merge)`, hint: "asks once more: Nucleus merges into the main branch", tone: "accent" }
-              : { key: "approve", label: `Approve plan v${item.plan_version}`, hint: "the items wait for the build step", tone: "accent" },
+              : {
+                  key: "approve",
+                  label: `Approve plan v${item.plan_version}${item.plan_result_mode ? ` (${resultModeLabel(item.plan_result_mode)})` : ""}`,
+                  hint: "Nucleus builds the items",
+                  tone: "accent",
+                },
             DISCUSS,
             CANCEL,
           ],
@@ -603,7 +626,7 @@ export function boardFor(
 
 /** Changes whenever what the board offers changes; the thread shows the
  *  board again (instead of the composer) when it does. */
-export function boardKey(item: Pick<WorkItem, "stage" | "plan_version" | "current_task_id" | "hold_hash">): string {
+export function boardKey(item: Pick<WorkRun, "stage" | "plan_version" | "current_task_id" | "hold_hash">): string {
   return [item.stage, item.plan_version, item.current_task_id ?? "", item.hold_hash ?? ""].join("|");
 }
 
@@ -629,7 +652,7 @@ export function boardChoice(
   o: Pick<BoardOption, "key" | "href">,
   step: BoardStep,
   hasQuestion: boolean,
-  item: Pick<WorkItem, "plan_version" | "hold_hash">,
+  item: Pick<WorkRun, "plan_version" | "hold_hash">,
 ): BoardChoice {
   switch (o.key) {
     case "approve":
@@ -668,10 +691,10 @@ export function mergeStep(id: number, version: number): { title: string; options
   };
 }
 
-/** The second step of "Cancel item". */
+/** The second step of "Cancel run". */
 export function cancelStep(id: number): { title: string; options: BoardOption[] } {
   return {
-    title: `Cancel item #${id}? Its running task stops. A cancelled item cannot be resumed.`,
+    title: `Cancel run #${id}? Its running tasks stop. A cancelled run cannot be resumed.`,
     options: [
       { key: "yes", label: "Yes, cancel it", tone: "down" },
       { key: "no", label: "No, keep it" },
@@ -685,10 +708,10 @@ export function cancelStep(id: number): { title: string; options: BoardOption[] 
 export function questionStep(id: number, q: Pick<WorkQuestion, "decision" | "plan_version" | "hold_hash">): { title: string; options: BoardOption[] } {
   const title =
     q.decision === "approve_plan"
-      ? `Approve plan v${q.plan_version ?? "?"} of item #${id}? Implementation starts from that version.`
+      ? `Approve plan v${q.plan_version ?? "?"} of run #${id}? The build starts from that version.`
       : q.decision === "release"
-        ? `Release item #${id} (hold ${holdCode(q.hold_hash)})? The agent reads the hidden content as data.`
-        : `Cancel item #${id}? Its running task stops. A cancelled item cannot be resumed.`;
+        ? `Release run #${id} (hold ${holdCode(q.hold_hash)})? The agent reads the hidden content as data.`
+        : `Cancel run #${id}? Its running tasks stop. A cancelled run cannot be resumed.`;
   return {
     title,
     options: [
@@ -721,12 +744,6 @@ export function moveHighlight(current: number, key: string, count: number): numb
 }
 
 // ── canvas questions in agent replies (ADR-012) ─────────────────────────
-
-/** The ids of the canvas blocks the operator answered: a later operator
- *  message carries a canvas response for the id (the chat's derivation). */
-export function threadAnsweredIds(messages: readonly Pick<WorkMessage, "author" | "body">[]): Set<string> {
-  return answeredIds(messages.map((m) => ({ role: m.author === "operator" ? "user" : "assistant", content: m.body })));
-}
 
 /** One line for an operator's canvas response: the option labels of the
  *  block it answers when that block is known, the raw keys otherwise. */
@@ -781,7 +798,7 @@ function oneLine(text: string, max = 120): string {
  *  text). `since` is when the item entered its current stage (the last
  *  transition to it), for the working time. */
 export function nextStep(
-  item: Pick<WorkItem, "stage" | "plan_version" | "plan_draft" | "current_task_id" | "pr_url" | "error" | "stale_reason" | "failed_stage">,
+  item: Pick<WorkRun, "stage" | "plan_version" | "plan_draft" | "current_task_id" | "pr_url" | "error" | "stale_reason" | "failed_stage">,
   opts: { now: number; since: string | null; question: { decision: WorkDecision } | null },
 ): NextStep {
   if (opts.question && isOpenItem(item.stage)) return { text: "Your turn: answer the question below with Yes or No", tone: "mine" };
@@ -838,22 +855,11 @@ export function stageSince(transitions: readonly { to_stage: string; at: string 
 
 // ── compact thread entries ──────────────────────────────────────────────
 
-const PLAN_BLOCK = /── plan v(\d+) ──[\s\S]*?── end of plan v\1 ──/;
-
-/** An agent reply without its plan: the text, and the plan version it
- *  proposed (the message's `plan_version`, or, for a reply stored before
- *  plans left the thread, the version of the plan block in its text). */
 /** A lead's reply on a run (the run state machine; review P5-07): its whole
  *  body as literal text, and the plan version only from the message's
  *  code-owned `plan_version`. No marker in the text is read. */
 export function runReplyParts(m: Pick<WorkMessage, "body" | "plan_version">): { text: string; planVersion: number | null } {
   return { text: m.body, planVersion: m.plan_version ?? null };
-}
-
-export function agentReplyParts(m: Pick<WorkMessage, "body" | "plan_version">): { text: string; planVersion: number | null } {
-  const found = PLAN_BLOCK.exec(m.body);
-  const text = (found ? m.body.replace(PLAN_BLOCK, "") : m.body).replace(/\n{3,}/g, "\n\n").trim();
-  return { text, planVersion: m.plan_version ?? (found ? Number(found[1]) : null) };
 }
 
 /** The kind of a Nucleus note, for its icon: from the code-owned text's
@@ -921,4 +927,72 @@ export function prNumberLink(line: string, url: string | null): { before: string
 export function detailsPrUrl(details: string | null): string | null {
   const m = details ? /https?:\/\/\S+\/pull\/\d+/.exec(details) : null;
   return m ? m[0] : null;
+}
+
+// ── the run's parts (ADR-049 P12) ───────────────────────────────────────
+//
+// Every text below is code-owned. Item titles, conflicted paths and review
+// findings come from a lead, a builder, a reviewer or the repository: the
+// page renders them as plain text only.
+
+/** The colour kind of an item's state. */
+export function itemStateKind(state: string): StatusKind {
+  switch (state) {
+    case "built":
+    case "collected":
+    case "joined":
+      return "ok";
+    case "conflict":
+      return "warn";
+    case "failed":
+      return "down";
+    default:
+      return "idle";
+  }
+}
+
+/** Where an item's clone is: a node's name, or the control plane. */
+export function nodeLabel(node: string | null): string {
+  return node ?? "control plane";
+}
+
+/** A value the run did not record yet (runner, model). */
+export function recordedLabel(value: string | null): string {
+  return value ?? "not recorded";
+}
+
+/** The first 10 characters of a commit id. */
+export function shortSha(sha: string | null | undefined): string {
+  return sha ? sha.slice(0, 10) : "—";
+}
+
+/** An item's dependencies in words, by plan position. */
+export function dependsLabel(item: Pick<WorkRunItem, "depends_on">): string {
+  return item.depends_on.length === 0 ? "no dependencies" : `after ${item.depends_on.map((n) => `#${n}`).join(", ")}`;
+}
+
+const GATE_NAMES: Record<string, string> = {
+  tests: "tests",
+  review: "review",
+  secrets: "secret scan",
+  independent: "independent review",
+};
+
+const GATE_STATES: Record<string, string> = {
+  passed: "passed",
+  failed: "failed",
+  not_run: "no test command",
+  pending: "no result for this commit",
+};
+
+/** One gate in words, and its colour kind. */
+export function gateLine(g: Pick<WorkGate, "name" | "state">): { label: string; state: string; kind: StatusKind } {
+  const kind: StatusKind = g.state === "passed" ? "ok" : g.state === "failed" ? "down" : g.state === "not_run" ? "warn" : "idle";
+  return { label: GATE_NAMES[g.name] ?? g.name, state: GATE_STATES[g.state] ?? g.state, kind };
+}
+
+/** The resolve items of a run that resolve a conflict: an item of kind
+ *  `resolve` (ADR-049 P7). */
+export function resolveItems(items: readonly WorkRunItem[]): WorkRunItem[] {
+  return items.filter((i) => i.kind === "resolve");
 }

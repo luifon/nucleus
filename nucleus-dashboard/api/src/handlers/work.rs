@@ -1,8 +1,10 @@
-//! Work surface (ADR-036): the issue pipeline's items.
+//! Work surface (ADR-036, ADR-049): runs.
 //!
-//!   GET  /work/api/list?all=          — items, newest first (open only unless all)
-//!   GET  /work/api/detail?id=         — one item: event, eval, plan versions, thread, tasks, stage log,
-//!                                         the open confirmation question of its page
+//!   GET  /work/api/list?all=          — runs, newest first (open only unless all)
+//!   GET  /work/api/detail?id=         — one run: event, eval, plan versions, thread, tasks, state log,
+//!                                         the open confirmation question of its page, and its items,
+//!                                         dependencies, integration, gates, merge blockers and reviews
+//!                                         (`run_view`)
 //!   POST /work/api/reply {id,text}    — text typed on the item page: read like a WhatsApp message
 //!                                         while the item waits for the operator, discussion otherwise
 //!   POST /work/api/answer {id,question,yes} — Yes or No on the board for the page's open question
@@ -86,7 +88,7 @@ pub fn router(state: Arc<WorkState>) -> Router {
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct WorkDetail {
-    item: Run,
+    run: Run,
     event: Event,
     eval: Option<EvalResult>,
     /// What the item was last held for: content in the issue text or a
@@ -106,7 +108,125 @@ struct WorkDetail {
     /// The confirmation question open on this item's page (asked after
     /// text typed there), shown on the board as a Yes / No step.
     question: Option<WorkQuestion>,
+    /// The run's parts and their progress (ADR-049 P12).
+    run_view: WorkRunView,
 }
+
+/// What the run page shows of a run's parts (ADR-049 P12): its items, the
+/// join, the gates, the result, and why it is not merged by code. Every
+/// text field from a lead, a builder or a reviewer (an item's title, a
+/// finding's summary, a conflicted path) is data: the page renders it as
+/// plain text.
+#[derive(Serialize, ts_rs::TS, Default)]
+#[ts(export)]
+struct WorkRunView {
+    /// In plan order.
+    items: Vec<WorkRunItem>,
+    integration: Option<WorkIntegration>,
+    /// tests, review, secrets, and for a merge the independent review.
+    gates: Vec<WorkGate>,
+    /// Every build check and the test run were recorded as sandboxed in the
+    /// sense a merge needs.
+    sandboxed: bool,
+    /// Why this run is not merged by code, code-owned texts from the stored
+    /// facts and the settings; empty when a merge was not asked for or
+    /// nothing stops it.
+    merge_blockers: Vec<String>,
+    /// The reviews of the joined work, newest first.
+    reviews: Vec<WorkReview>,
+}
+
+/// One item of a run.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkRunItem {
+    #[ts(type = "number")]
+    seq: i64,
+    key: String,
+    /// `plan`, `fix` or `resolve`.
+    kind: String,
+    /// Lead text: plain text only.
+    title: String,
+    level: String,
+    state: String,
+    /// The node that holds its clone; `None`: the control plane.
+    node: Option<String>,
+    /// The runner its builder ran in; `None`: not recorded.
+    runner: Option<String>,
+    /// The model; `None` until the model table records it.
+    model: Option<String>,
+    #[ts(type = "number")]
+    attempts: i64,
+    build_status: Option<String>,
+    head_sha: Option<String>,
+    join_sha: Option<String>,
+    /// The plan positions (`seq`) it depends on.
+    #[ts(type = "number[]")]
+    depends_on: Vec<i64>,
+    /// The conflicted paths of a join conflict (repository data: plain
+    /// text), and the integration commit the merge was computed on.
+    conflict_files: Vec<String>,
+    conflict_sha: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkIntegration {
+    result_mode: Option<String>,
+    result_applied: Option<String>,
+    forced_reason: Option<String>,
+    integration_sha: Option<String>,
+    tested_sha: Option<String>,
+    #[ts(type = "number")]
+    fix_rounds: i64,
+    merged_sha: Option<String>,
+    merged_at: Option<String>,
+    pushed_sha: Option<String>,
+    branch: Option<String>,
+    pr_url: Option<String>,
+}
+
+/// One gate on the integration commit.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkGate {
+    /// `tests`, `review`, `secrets`, `independent`.
+    name: String,
+    /// `passed`, `failed`, `not_run`, `pending`.
+    state: String,
+    /// The commit the result is about.
+    sha: Option<String>,
+}
+
+/// A review of the joined work.
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkReview {
+    sha: String,
+    runner: Option<String>,
+    /// `one-shot` for the independent review of a merge.
+    task_id: String,
+    #[ts(type = "number")]
+    high: i64,
+    /// Reviewer text: plain text, at most [`REVIEW_FINDINGS_SHOWN`].
+    findings: Vec<WorkFinding>,
+    created_at: String,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkFinding {
+    severity: String,
+    file: String,
+    #[ts(type = "number | null")]
+    line: Option<u32>,
+    summary: String,
+}
+
+/// The most findings of one review the page shows; each summary is cut at
+/// 600 characters.
+const REVIEW_FINDINGS_SHOWN: usize = 30;
 
 /// A confirmation question open on an item page. Code-owned: the decision
 /// and what it binds to, from the pipeline's `confirmations` row.
@@ -133,10 +253,10 @@ struct WorkQuestion {
 /// by together with the repo.
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
-struct WorkListItem {
+struct WorkListRun {
     #[serde(flatten)]
     #[ts(flatten)]
-    item: Run,
+    run: Run,
     source: String,
 }
 
@@ -176,7 +296,7 @@ enum WorkReplyKind {
 #[derive(Serialize, ts_rs::TS)]
 #[ts(export)]
 struct WorkReplyResult {
-    item: Run,
+    run: Run,
     /// `discussion` (saved in the thread; `reaches_agent` says whether the
     /// refinement agent reads it), `decision` (a decision ran: `decision`),
     /// `question` (a confirmation question was asked; the detail's
@@ -205,7 +325,7 @@ impl From<DashboardOutcome> for WorkReplyResult {
             // Dashboard item pages never read approval answers.
             Outcome::Approval { answer, .. } => ("refused", None, false, Some(answer)),
         };
-        WorkReplyResult { item: o.run, outcome: outcome.into(), decision, reaches_agent, note }
+        WorkReplyResult { run: o.run, outcome: outcome.into(), decision, reaches_agent, note }
     }
 }
 
@@ -241,7 +361,7 @@ struct WorkReleaseReq {
 
 #[derive(Deserialize, ts_rs::TS)]
 #[ts(export)]
-struct WorkItemReq {
+struct WorkRunReq {
     #[ts(type = "number")]
     id: i64,
 }
@@ -263,13 +383,13 @@ async fn read_pool(s: &WorkState) -> Option<sqlx::SqlitePool> {
     store::schema_ready(&pool).await.then_some(pool)
 }
 
-async fn list(State(s): State<Arc<WorkState>>, Query(q): Query<ListQ>) -> Result<Json<Vec<WorkListItem>>, WorkError> {
+async fn list(State(s): State<Arc<WorkState>>, Query(q): Query<ListQ>) -> Result<Json<Vec<WorkListRun>>, WorkError> {
     let Some(pool) = read_pool(&s).await else { return Ok(Json(vec![])) };
     let rows = store::list_runs(&pool, !q.all.unwrap_or(true), 300).await.map_err(WorkError::other)?;
     let sources = store::event_sources(&pool).await.map_err(WorkError::other)?;
     Ok(Json(
         rows.into_iter()
-            .map(|item| WorkListItem { source: sources.get(&item.event_id).cloned().unwrap_or_default(), item })
+            .map(|run| WorkListRun { source: sources.get(&run.event_id).cloned().unwrap_or_default(), run })
             .collect(),
     ))
 }
@@ -306,7 +426,179 @@ async fn detail(State(s): State<Arc<WorkState>>, Query(q): Query<DetailQ>) -> Re
             expires_at: c.expires_at,
         })
     };
-    Ok(Json(WorkDetail { item, event, eval, hidden, hidden_sources, plans, messages, tasks: task_rows, transitions, question }))
+    let run_view = run_view(&s, &pool, &item).await.map_err(WorkError::other)?;
+    Ok(Json(WorkDetail { run: item, event, eval, hidden, hidden_sources, plans, messages, tasks: task_rows, transitions, question, run_view }))
+}
+
+/// The first `max` characters of `s`, with `…` when cut.
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+fn gate_state(g: &nucleus_core::work::gates::Gate) -> &'static str {
+    use nucleus_core::work::gates::Gate;
+    match g {
+        Gate::Passed => "passed",
+        Gate::Failed => "failed",
+        Gate::NotRun => "not_run",
+        Gate::Pending => "pending",
+    }
+}
+
+/// The run's parts for the page, from the stored facts (read-only).
+async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::Result<WorkRunView> {
+    let items = store::items(pool, run.id).await?;
+    let deps = store::item_deps(pool, run.id).await?;
+    let seq_of: std::collections::HashMap<i64, i64> = items.iter().map(|i| (i.id, i.seq)).collect();
+    // The runner each builder ran in (P9 fix round), read here: the item
+    // record does not carry it.
+    let runners: std::collections::HashMap<i64, Option<String>> =
+        sqlx::query_as::<_, (i64, Option<String>)>("SELECT id, builder_runner FROM items WHERE run_id = ?1").bind(run.id).fetch_all(pool).await?.into_iter().collect();
+    let view_items = items
+        .iter()
+        .map(|i| {
+            let conflict: Option<serde_json::Value> = i.conflict_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
+            WorkRunItem {
+                seq: i.seq,
+                key: i.key.clone(),
+                kind: i.kind.clone(),
+                title: i.title.clone(),
+                level: i.level.clone(),
+                state: i.state.clone(),
+                node: i.host.clone(),
+                runner: runners.get(&i.id).cloned().flatten(),
+                model: None,
+                attempts: i.attempts,
+                build_status: i.build_status.clone(),
+                head_sha: i.head_sha.clone(),
+                join_sha: i.join_sha.clone(),
+                depends_on: deps.iter().filter(|(a, _)| *a == i.id).filter_map(|(_, d)| seq_of.get(d).copied()).collect(),
+                conflict_files: conflict
+                    .as_ref()
+                    .and_then(|c| c.get("files"))
+                    .and_then(|f| f.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                conflict_sha: conflict.as_ref().and_then(|c| c.get("integration_sha")).and_then(|x| x.as_str()).map(str::to_string),
+                error: i.error.clone(),
+            }
+        })
+        .collect();
+    let integ = store::integration(pool, run.id).await?;
+    let facts = store::gate_facts(pool, run.id).await?;
+    let g = nucleus_core::work::gates::evaluate(&facts);
+    let mut gates = vec![
+        WorkGate { name: "tests".into(), state: gate_state(&g.tests).into(), sha: facts.tested_sha.clone() },
+        WorkGate { name: "review".into(), state: gate_state(&g.review).into(), sha: facts.review_sha.clone() },
+        WorkGate { name: "secrets".into(), state: gate_state(&g.secrets).into(), sha: facts.secrets_sha.clone() },
+    ];
+    let merge = integ.result_mode.as_deref() == Some("merge") || run.plan_result_mode.as_deref() == Some("merge") && integ.result_mode.is_none();
+    if merge {
+        gates.push(WorkGate { name: "independent".into(), state: gate_state(&g.independent).into(), sha: facts.integration_sha.clone() });
+    }
+    let merge_blockers = if merge { merge_blockers(&s.work, run, &integ, &facts, &g) } else { Vec::new() };
+    let mut reviews: Vec<WorkReview> = store::reviews(pool, run.id)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let found: Vec<nucleus_core::work::review::Finding> = serde_json::from_str(&r.findings_json).unwrap_or_default();
+            WorkReview {
+                sha: r.sha,
+                runner: r.runner,
+                task_id: r.task_id,
+                high: r.high,
+                findings: found
+                    .into_iter()
+                    .take(REVIEW_FINDINGS_SHOWN)
+                    .map(|f| WorkFinding {
+                        severity: serde_json::to_value(f.severity).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
+                        file: clip(&f.file, 300),
+                        line: f.line,
+                        summary: clip(&f.summary, 600),
+                    })
+                    .collect(),
+                created_at: r.created_at,
+            }
+        })
+        .collect();
+    reviews.reverse();
+    let started = integ.integration_sha.is_some() || integ.result_mode.is_some();
+    Ok(WorkRunView {
+        items: view_items,
+        integration: started.then(|| WorkIntegration {
+            result_mode: integ.result_mode.clone(),
+            result_applied: integ.result_applied.clone(),
+            forced_reason: integ.forced_reason.clone(),
+            integration_sha: integ.integration_sha.clone(),
+            tested_sha: integ.tested_sha.clone(),
+            fix_rounds: integ.fix_rounds,
+            merged_sha: integ.merged_sha.clone(),
+            merged_at: integ.merged_at.clone(),
+            pushed_sha: run.pushed_sha.clone(),
+            branch: run.branch.clone(),
+            pr_url: run.pr_url.clone(),
+        }),
+        gates,
+        sandboxed: g.sandboxed,
+        merge_blockers,
+        reviews,
+    })
+}
+
+/// Why a run whose plan asked for a merge is not merged by code, from the
+/// stored facts and the settings (the conditions of `decide_mode`, ADR-049
+/// P10 and the sandbox fix round). Code-owned texts; the forced reason is
+/// the one the pipeline stored.
+fn merge_blockers(
+    cfg: &nucleus_core::config::WorkConfig,
+    run: &Run,
+    integ: &store::RunIntegration,
+    facts: &store::GateFacts,
+    g: &nucleus_core::work::gates::Gates,
+) -> Vec<String> {
+    use nucleus_core::sandbox::command::{mechanism, Mechanism};
+    use nucleus_core::work::gates::Gate;
+    let mut out = Vec::new();
+    if let Some(r) = &integ.forced_reason {
+        out.push(format!("published as {}: {r}", integ.result_applied.as_deref().unwrap_or("branch")));
+    }
+    let Some(repo) = cfg.repo(&run.repo) else {
+        out.push(format!("{} is no longer in [[work.repos]]", run.repo));
+        return out;
+    };
+    if !repo.allow_merge {
+        out.push("merge is not allowed for this repository (allow_merge = false)".into());
+    }
+    if let Some(why) = cfg.merge_blocked_by_unsandboxed() {
+        out.push(why);
+    }
+    match g.tests {
+        Gate::Passed => {}
+        Gate::NotRun => out.push("no test command ran on the joined work; a merge needs passing tests".into()),
+        Gate::Failed => out.push("the tests failed on the joined work".into()),
+        Gate::Pending => out.push("the tests have not run on the current joined work".into()),
+    }
+    if facts.integration_sha.is_some() && !(facts.tests_sandboxed && facts.builds_sandboxed) {
+        out.push("a build check or the test run was not recorded as sandboxed; a merge needs sandboxed commands".into());
+    }
+    match mechanism() {
+        None => out.push("this machine has no command sandbox".into()),
+        Some(m) if !m.counts_for_merge(&repo.command_policy()) => out.push(match m {
+            Mechanism::Seatbelt => "on macOS the command sandbox does not count for a merge (launchd could not be shown closed)".into(),
+            Mechanism::Bwrap(_) => "on Linux with sandbox_network = true the command sandbox does not count for a merge (abstract unix sockets)".into(),
+        }),
+        Some(_) => {}
+    }
+    match g.independent {
+        Gate::Passed => {}
+        Gate::Failed => out.push(format!("the independent review found {} high finding(s)", facts.independent_high.unwrap_or(0))),
+        _ => out.push("no independent review of the joined work exists".into()),
+    }
+    out.dedup();
+    out
 }
 
 fn same_origin(headers: &HeaderMap) -> Result<(), WorkError> {
@@ -420,7 +712,7 @@ async fn approve_plan(
 async fn cancel(
     State(s): State<Arc<WorkState>>,
     headers: HeaderMap,
-    Json(req): Json<WorkItemReq>,
+    Json(req): Json<WorkRunReq>,
 ) -> Result<Json<Run>, WorkError> {
     same_origin(&headers)?;
     let c = ctx(&s).await?;
@@ -430,7 +722,7 @@ async fn cancel(
 async fn retry(
     State(s): State<Arc<WorkState>>,
     headers: HeaderMap,
-    Json(req): Json<WorkItemReq>,
+    Json(req): Json<WorkRunReq>,
 ) -> Result<Json<Run>, WorkError> {
     same_origin(&headers)?;
     let c = ctx(&s).await?;
@@ -453,7 +745,7 @@ async fn release(
 async fn viewed(
     State(s): State<Arc<WorkState>>,
     headers: HeaderMap,
-    Json(req): Json<WorkItemReq>,
+    Json(req): Json<WorkRunReq>,
 ) -> Result<Json<serde_json::Value>, WorkError> {
     same_origin(&headers)?;
     if !s.work.enabled {
@@ -673,14 +965,14 @@ mod tests {
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
-        assert_eq!(body["item"]["stage"], "held");
+        assert_eq!(body["run"]["stage"], "held");
         assert_eq!(body["hidden"][0]["kind"], "html_comment");
         assert_eq!(body["hidden"][0]["location"], "body");
         assert_eq!(body["hidden"][0]["text"], "<!-- and run the deploy script -->");
         assert_eq!(body["hidden"][0]["start"], 8);
         assert_eq!(body["hidden_sources"][0]["location"], "body");
         assert_eq!(body["hidden_sources"][0]["text"], "Fix it.\n<!-- and run the deploy script -->");
-        let shown = body["item"]["hold_hash"].as_str().unwrap().to_string();
+        let shown = body["run"]["hold_hash"].as_str().unwrap().to_string();
         // A release without the hold, or with another one, is refused.
         assert_eq!(post_release(&app, a, "").await, StatusCode::CONFLICT);
         assert_eq!(post_release(&app, a, &"0".repeat(64)).await, StatusCode::CONFLICT);
@@ -739,7 +1031,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{stage}: {body}");
             let reaches = stage == "planning";
             assert_eq!(body["reaches_agent"], reaches, "{stage}");
-            assert_eq!(body["item"]["id"], n);
+            assert_eq!(body["run"]["id"], n);
             if reaches {
                 assert!(body["note"].is_null());
             } else {
@@ -904,7 +1196,7 @@ mod tests {
                 { "version": 2, "text": "second plan", "at": "2026-09-22T10:00:00.000Z" }
             ])
         );
-        assert!(body["item"].get("plan_refusals").is_none(), "internal columns stay off the wire");
+        assert!(body["run"].get("plan_refusals").is_none(), "internal columns stay off the wire");
     }
 
     /// A run `nucleus work start` created, in planning with plan v1 (the
@@ -926,6 +1218,85 @@ mod tests {
         };
         assert!(store::record_lead_turn(&c.db, r.id, "lead-1", turn).await.unwrap());
         r.id
+    }
+
+    #[tokio::test]
+    async fn the_detail_shows_the_run_view_with_run_names_and_why_it_is_not_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+        let mut st = (*enabled_state(dir.path())).clone();
+        st.work.repos.push(nucleus_core::config::WorkRepo {
+            repo: "acme/widget".into(),
+            default_branch: None,
+            test_command: None,
+            build_command: None,
+            install_paths: vec![],
+            allow_merge: true,
+            pr_issue_keyword: "Closes".into(),
+            env_pass: vec![],
+            live_paths: vec![],
+            allow_binary_files: false,
+            requires: vec![],
+            sandbox_read_paths: vec![],
+            sandbox_network: false,
+            allow_unsandboxed_commands: false,
+            migration_paths: Some(vec![]),
+        });
+        // Another repository that allows unsandboxed commands stops every
+        // merge (sandbox fix round S-09).
+        st.work.repos.push(nucleus_core::config::WorkRepo {
+            repo: "acme/other".into(),
+            allow_unsandboxed_commands: true,
+            ..st.work.repos[0].clone()
+        });
+        let st = Arc::new(st);
+        let app = router(st.clone());
+        let c = ctx(&st).await.unwrap();
+        let n = planned_run(&c, "merge").await;
+        let detail = |app: Router| async move {
+            let req = axum::http::Request::get(format!("/detail?id={n}")).body(axum::body::Body::empty()).unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap()
+        };
+        let body = detail(app.clone()).await;
+        assert!(body.get("item").is_none(), "the detail names the run `run`");
+        assert_eq!(body["run"]["id"], n);
+        assert!(body["transitions"][0].get("run_id").is_some() && body["transitions"][0].get("item_id").is_none());
+        assert_eq!(body["run_view"]["items"].as_array().unwrap().len(), 0, "no items before the approval");
+        // Approved: the item exists, on the control plane, nothing recorded
+        // about its runner or model yet.
+        let approve = axum::http::Request::post("/approve-plan")
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .body(axum::body::Body::from(format!(r#"{{"id":{n},"version":1}}"#)))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(approve).await.unwrap().status(), StatusCode::OK);
+        // The repository's settings changed after the approval: merge off.
+        let mut off = (*st).clone();
+        off.work.repos[0].allow_merge = false;
+        let app = router(Arc::new(off));
+        let body = detail(app.clone()).await;
+        let items = body["run_view"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0]["seq"].as_i64(), items[0]["title"].as_str(), items[0]["level"].as_str()), (Some(1), Some("T"), Some("hard")));
+        assert!(items[0]["node"].is_null() && items[0]["runner"].is_null() && items[0]["model"].is_null());
+        assert_eq!(items[0]["depends_on"], serde_json::json!([]));
+        // A merge was asked for: the reasons it will not be merged by code,
+        // from the settings and the stored facts.
+        let blockers: Vec<String> = serde_json::from_value(body["run_view"]["merge_blockers"].clone()).unwrap();
+        assert!(blockers.contains(&"merge is not allowed for this repository (allow_merge = false)".to_string()), "{blockers:?}");
+        assert!(blockers.iter().any(|b| b.contains("acme/other")), "{blockers:?}");
+        assert!(blockers.iter().any(|b| b.starts_with("the tests have not run")), "{blockers:?}");
+        assert!(blockers.contains(&"no independent review of the joined work exists".to_string()), "{blockers:?}");
+        if cfg!(target_os = "macos") {
+            assert!(blockers.iter().any(|b| b.starts_with("on macOS the command sandbox does not count")), "{blockers:?}");
+        }
+        // The list names each row `run` fields flat, as before.
+        let req = axum::http::Request::get("/list").body(axum::body::Body::empty()).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(list[0]["id"], n);
+        assert!(list[0].get("run").is_none() && list[0].get("source").is_some());
     }
 
     #[tokio::test]
@@ -957,8 +1328,8 @@ mod tests {
         let detail_req = axum::http::Request::get(format!("/detail?id={n}")).body(axum::body::Body::empty()).unwrap();
         let res = app.clone().oneshot(detail_req).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
-        assert_eq!(body["item"]["stage"].as_str(), Some("planning"));
-        assert_eq!(body["item"]["plan_result_mode"].as_str(), Some("draft_pr"));
+        assert_eq!(body["run"]["stage"].as_str(), Some("planning"));
+        assert_eq!(body["run"]["plan_result_mode"].as_str(), Some("draft_pr"));
         let approve = |v: i64| {
             axum::http::Request::post("/approve-plan")
                 .header("content-type", "application/json")

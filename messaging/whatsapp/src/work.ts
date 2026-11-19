@@ -624,7 +624,7 @@ export class WorkStore {
         if (n) items.add(n);
       }
       for (const n of items) {
-        const link = publicUrl ? `${publicUrl.replace(/\/+$/, "")}/work?item=${n}` : "";
+        const link = publicUrl ? `${publicUrl.replace(/\/+$/, "")}/work?run=${n}` : "";
         const body = withdrawn.replace(/\{n\}/g, n).replace(/\{link\}/g, link).replace(/\s+/g, " ").trim();
         this.db
           .prepare(

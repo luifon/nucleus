@@ -6,7 +6,7 @@ import PageShell from "@/components/PageShell";
 import ItemRow from "@/components/work/ItemRow";
 import ItemView from "@/components/work/ItemView";
 import { useFetch, usePollWhile } from "@/lib/hooks";
-import { listWorkItems, type WorkListItem } from "@/lib/api";
+import { listWorkRuns, type WorkListRun } from "@/lib/api";
 import {
   applyFilter,
   filterFromSearch,
@@ -15,6 +15,7 @@ import {
   isOpenItem,
   isWorking,
   itemFromSearch,
+  legacyRunSearch,
   sourceOptions,
   STATUS_FILTERS,
   type ListFilter,
@@ -23,7 +24,7 @@ import {
 
 // Work items (ADR-036). `/work` is the list with stage, repo and what
 // waits on the operator, filtered by status and source (both kept in the
-// URL query). `/work?item=<n>` is the item page (components/work/ItemView):
+// URL query). `/work?run=<n>` is the run page (old `/work?item=<n>` links redirect) (components/work/ItemView):
 // the conversation with the refinement agent, the plan with its versions
 // and approval, and the item's details and actions. WhatsApp notices link
 // there. On a phone the item page takes the whole screen and links back to
@@ -34,21 +35,27 @@ const POLL_MS = 5_000;
 
 export default function WorkPage() {
   const [params, setParams] = useSearchParams();
-  const selected = itemFromSearch(params);
+  // An old link (`/work?item=<n>`) opens the same run under `?run=<n>`.
+  const legacy = legacyRunSearch(params);
+  const legacyQuery = legacy?.toString() ?? null;
+  useEffect(() => {
+    if (legacyQuery !== null) setParams(new URLSearchParams(legacyQuery), { replace: true });
+  }, [legacyQuery, setParams]);
+  const selected = itemFromSearch(legacy ?? params);
   const filter = filterFromSearch(params);
   const setFilter = (f: ListFilter) => setParams(filterToSearch(params, f), { replace: true });
-  const items = useFetch((signal) => listWorkItems({ all: true }, signal));
+  const items = useFetch((signal) => listWorkRuns({ all: true }, signal));
 
   // Row returned by an action, shown until the next list response.
-  const [optimistic, setOptimistic] = useState<Record<number, Partial<WorkListItem>>>({});
+  const [optimistic, setOptimistic] = useState<Record<number, Partial<WorkListRun>>>({});
   useEffect(() => setOptimistic({}), [items.data]);
-  const onChange = (i: Partial<WorkListItem> & { id: number }) => {
+  const onChange = (i: Partial<WorkListRun> & { id: number }) => {
     setOptimistic((m) => ({ ...m, [i.id]: i }));
     items.refetch();
   };
 
   const all = useMemo(
-    () => (items.data ?? []).map((i) => (optimistic[i.id] ? ({ ...i, ...optimistic[i.id] } as WorkListItem) : i)),
+    () => (items.data ?? []).map((i) => (optimistic[i.id] ? ({ ...i, ...optimistic[i.id] } as WorkListRun) : i)),
     [items.data, optimistic],
   );
   const shown = applyFilter(all, filter);
@@ -74,11 +81,11 @@ export default function WorkPage() {
     return (
       <div className="flex h-full overflow-hidden">
         <aside
-          aria-label="items"
+          aria-label="runs"
           className="hidden w-72 shrink-0 flex-col border-r border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] lg:flex"
         >
           <div className="flex items-center justify-between px-3 pt-2">
-            <span className="text-xs uppercase tracking-widest text-[var(--color-nucleus-faint)] opacity-70">items</span>
+            <span className="text-xs uppercase tracking-widest text-[var(--color-nucleus-faint)] opacity-70">runs</span>
             <button onClick={() => items.refetch()} title="refresh" className="text-[var(--color-nucleus-faint)] hover:text-[var(--color-nucleus-accent)]">
               <RefreshCw size={12} strokeWidth={1.75} />
             </button>
@@ -99,7 +106,7 @@ export default function WorkPage() {
     <PageShell
       title={
         <>
-          work <span className="text-[var(--color-nucleus-faint)]">/ work items</span>
+          work <span className="text-[var(--color-nucleus-faint)]">/ runs</span>
         </>
       }
       actions={refresh}
@@ -129,7 +136,7 @@ export function ListFilters({
   className = "",
   initialOpen = null,
 }: {
-  items: readonly WorkListItem[];
+  items: readonly WorkListRun[];
   filter: ListFilter;
   onChange: (f: ListFilter) => void;
   className?: string;
@@ -176,8 +183,8 @@ function ItemList({
   search,
   compact = false,
 }: {
-  items: { data: WorkListItem[] | null; error: string | null };
-  shown: WorkListItem[];
+  items: { data: WorkListRun[] | null; error: string | null };
+  shown: WorkListRun[];
   /** The filter hides some items. */
   filtered: boolean;
   selected: number | null;
@@ -197,7 +204,7 @@ function ItemList({
     return (
       <div className="flex items-center gap-2 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-3 py-6 text-sm text-[var(--color-nucleus-faint)]">
         <Inbox size={14} strokeWidth={1.75} />
-        {filtered ? "no items match the filters" : "no items recorded yet"}
+        {filtered ? "no runs match the filters" : "no runs recorded yet"}
       </div>
     );
   }

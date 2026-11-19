@@ -1,17 +1,19 @@
 import { useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import InlineConfirm from "@/components/InlineConfirm";
-import Markdown from "@/components/Markdown";
 import StatusPill from "@/components/StatusPill";
-import { releaseItem, type WorkDetail, type WorkItem } from "@/lib/api";
+import { releaseRun, type WorkDetail, type WorkRun } from "@/lib/api";
 import { canRelease, findingKindLabel, findingPlace, holdCode, markRanges, stageLabel, surfaceLabel } from "@/lib/work";
 import { clockTime, shortId, shortTime, taskDuration, taskStatusKind } from "@/lib/tasks";
 import { ActionButton, Field, Pre } from "./parts";
+import RunParts from "./RunParts";
 
-// Everything about an item besides the conversation and the plan: the
+// Everything about a run besides the conversation and the plan text: the
 // hidden-content findings with the release action (first, when held), the
-// source issue, the gate, the eval, the implementation and test output,
-// the pull request link on the issue, the stage tasks and the stage log.
+// run's parts (items, join, gates, result, merge blockers, reviews), the
+// source issue, the label gate, an older run's eval, the builder summary
+// and test output, the pull request link on the issue, the tasks and the
+// state log. Builder text is plain text, never Markdown.
 
 export default function ItemDetails({
   detail,
@@ -22,9 +24,9 @@ export default function ItemDetails({
   detail: WorkDetail;
   now: number;
   busy: boolean;
-  act: (fn: () => Promise<WorkItem>) => Promise<boolean>;
+  act: (fn: () => Promise<WorkRun>) => Promise<boolean>;
 }) {
-  const { item, event, eval: ev, hidden, hidden_sources, tasks, transitions } = detail;
+  const { run: item, event, eval: ev, hidden, hidden_sources, tasks, transitions, run_view } = detail;
   const [confirmRelease, setConfirmRelease] = useState(false);
   // The hold this view shows; a release names it, so a newer hold refuses.
   const shownHold = item.hold_hash ?? "";
@@ -79,15 +81,17 @@ export default function ItemDetails({
           {canRelease(item) && confirmRelease && (
             <InlineConfirm
               className="mt-2 px-0 py-2"
-              message={`Release item #${item.id} (hold ${holdCode(shownHold)})? The agent reads this hidden content as data. Refused if the item was held again or the issue changed since.`}
+              message={`Release run #${item.id} (hold ${holdCode(shownHold)})? The agent reads this hidden content as data. Refused if the run was held again or the issue changed since.`}
               confirmLabel={busy ? "releasing…" : "release"}
               busy={busy}
-              onConfirm={() => void act(() => releaseItem(item.id, shownHold)).then((ok) => ok && setConfirmRelease(false))}
+              onConfirm={() => void act(() => releaseRun(item.id, shownHold)).then((ok) => ok && setConfirmRelease(false))}
               onCancel={() => setConfirmRelease(false)}
             />
           )}
         </Field>
       )}
+
+      <RunParts run={item} view={run_view} />
 
       <Field label="source">
         <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[var(--color-nucleus-faint)]">
@@ -142,7 +146,7 @@ export default function ItemDetails({
 
       {item.impl_summary && (
         <Field label={`implementation · branch ${item.branch ?? "—"}`}>
-          <Markdown source={item.impl_summary} />
+          <Pre>{item.impl_summary}</Pre>
         </Field>
       )}
 

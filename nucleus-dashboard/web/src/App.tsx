@@ -40,6 +40,7 @@ import { usePolling } from "./lib/hooks";
 import { getNeedsYou } from "./lib/api";
 import { badgeText, waitingCount } from "./lib/needsYou";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { legacyRunSearch } from "@/lib/work";
 
 type RouteEntry = {
   path: string;
@@ -74,8 +75,8 @@ export const ROUTES: RouteEntry[] = [
   { path: "/usage",     label: "usage",     icon: Gauge,           group: "observability", impl: "scaffolded" },
 ];
 
-/** `/intake?item=n` (the page's address before the rename) → `/work?item=n`,
- *  keeping the query. */
+/** `/intake?item=n` (the page's address before the rename) → `/work?run=n`,
+ *  keeping the rest of the query. */
 export function LegacyWorkRedirect() {
   const { search } = useLocation();
   return <Navigate to={legacyWorkTarget(search)} replace />;
@@ -83,7 +84,8 @@ export function LegacyWorkRedirect() {
 
 /** Where an old `/intake` address goes: the same query under `/work`. */
 export function legacyWorkTarget(search: string): string {
-  return `/work${search}`;
+  const renamed = legacyRunSearch(new URLSearchParams(search));
+  return renamed ? `/work?${renamed.toString()}` : `/work${search}`;
 }
 
 function PendingPage({ label, Icon }: { label: string; Icon: LucideIcon }) {

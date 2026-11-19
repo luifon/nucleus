@@ -3,11 +3,11 @@ import CanvasFrame from "@/components/chat/CanvasFrame";
 import {
   answerQuestion,
   approvePlan,
-  cancelItem,
-  releaseItem,
-  retryItem,
+  cancelRun,
+  releaseRun,
+  retryRun,
   type WorkHiddenFinding,
-  type WorkItem,
+  type WorkRun,
   type WorkQuestion,
   type WorkReplyResult,
 } from "@/lib/api";
@@ -28,7 +28,7 @@ import {
 // place of the composer, while the item waits for the operator. The
 // options come from code (`boardFor`), never from model text. It works like
 // Claude Code's option prompts: the arrow keys move the highlight, Enter
-// selects it, a tap or a click selects an option directly. "Cancel item"
+// selects it, a tap or a click selects an option directly. "Cancel run"
 // asks a second step; approve, release and retry run at once (the option
 // names the version or the hold). A confirmation question the server asked
 // after text typed on the page is a Yes / No step. After an action the page
@@ -36,18 +36,18 @@ import {
 
 /** The routes the board calls; tests pass fakes. */
 export interface BoardActions {
-  approve: (id: number, version: number) => Promise<WorkItem>;
-  release: (id: number, hold: string) => Promise<WorkItem>;
-  retry: (id: number) => Promise<WorkItem>;
-  cancel: (id: number) => Promise<WorkItem>;
+  approve: (id: number, version: number) => Promise<WorkRun>;
+  release: (id: number, hold: string) => Promise<WorkRun>;
+  retry: (id: number) => Promise<WorkRun>;
+  cancel: (id: number) => Promise<WorkRun>;
   answer: (id: number, question: number, yes: boolean) => Promise<WorkReplyResult>;
 }
 
 const API_ACTIONS: BoardActions = {
   approve: approvePlan,
-  release: releaseItem,
-  retry: retryItem,
-  cancel: cancelItem,
+  release: releaseRun,
+  retry: retryRun,
+  cancel: cancelRun,
   answer: answerQuestion,
 };
 
@@ -59,11 +59,11 @@ type Step = BoardStep;
 export function selectOption(
   o: BoardOption,
   h: {
-    item: WorkItem;
+    item: WorkRun;
     question: WorkQuestion | null;
     step: Step;
     actions: BoardActions;
-    run: (fn: () => Promise<WorkItem>) => void | Promise<void>;
+    run: (fn: () => Promise<WorkRun>) => void | Promise<void>;
     setStep: (s: Step) => void;
     setError: (e: string | null) => void;
     onWrite: () => void;
@@ -82,7 +82,7 @@ export function selectOption(
     case "cancel":
       return void run(() => actions.cancel(item.id));
     case "answer":
-      if (question) return void run(async () => (await actions.answer(item.id, question.id, c.yes)).item);
+      if (question) return void run(async () => (await actions.answer(item.id, question.id, c.yes)).run);
       return;
     case "step":
       h.setError(null);
@@ -107,7 +107,7 @@ export default function DecisionBoard({
   autoFocus = true,
   findings = [],
 }: {
-  item: WorkItem;
+  item: WorkRun;
   /** The page's open confirmation question: shown as a Yes / No step. */
   question: WorkQuestion | null;
   /** The hidden-content findings of a held item: listed above the options,
@@ -116,7 +116,7 @@ export default function DecisionBoard({
   /** "Continue discussing" / "Write a message": show the composer. */
   onWrite: () => void;
   /** Receives the item an action returned; the page refetches. */
-  onChange: (item: WorkItem) => void;
+  onChange: (item: WorkRun) => void;
   actions?: BoardActions;
   /** The step shown first (tests). */
   initialStep?: Step;
@@ -149,7 +149,7 @@ export default function DecisionBoard({
     mounted.current = true;
   }, [view.key, autoFocus]);
 
-  const run = async (fn: () => Promise<WorkItem>) => {
+  const run = async (fn: () => Promise<WorkRun>) => {
     setBusy(true);
     setError(null);
     try {

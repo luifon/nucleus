@@ -1,8 +1,8 @@
 // Synthetic work records for tests (the repo is public: no real values).
 
-import type { WorkDetail, WorkEvent, WorkItem, WorkMessage, WorkQuestion, WorkReplyResult } from "@/lib/api/work";
+import type { WorkDetail, WorkEvent, WorkRun, WorkMessage, WorkQuestion, WorkReplyResult, WorkRunItem, WorkRunView } from "@/lib/api/work";
 
-export function fixtureItem(over: Partial<WorkItem> = {}): WorkItem {
+export function fixtureItem(over: Partial<WorkRun> = {}): WorkRun {
   return {
     id: 4,
     event_id: 1,
@@ -85,7 +85,7 @@ export function fixtureEvent(over: Partial<WorkEvent> = {}): WorkEvent {
 export function fixtureMessage(id: number, over: Partial<WorkMessage> = {}): WorkMessage {
   return {
     id,
-    item_id: 4,
+    run_id: 4,
     at: "2026-09-24T10:05:00.000Z",
     author: "agent",
     via: "pipeline",
@@ -99,9 +99,9 @@ export function fixtureMessage(id: number, over: Partial<WorkMessage> = {}): Wor
   };
 }
 
-export function fixtureDetail(item: WorkItem = fixtureItem(), over: Partial<WorkDetail> = {}): WorkDetail {
+export function fixtureDetail(run: WorkRun = fixtureItem(), over: Partial<WorkDetail> = {}): WorkDetail {
   return {
-    item,
+    run,
     event: fixtureEvent(),
     eval: null,
     hidden: [],
@@ -111,6 +111,36 @@ export function fixtureDetail(item: WorkItem = fixtureItem(), over: Partial<Work
     tasks: [],
     transitions: [],
     question: null,
+    run_view: fixtureRunView(),
+    ...over,
+  };
+}
+
+/** A run view with no items yet. */
+export function fixtureRunView(over: Partial<WorkRunView> = {}): WorkRunView {
+  return { items: [], integration: null, gates: [], sandboxed: false, merge_blockers: [], reviews: [], ...over };
+}
+
+/** One item of a run's plan. */
+export function fixtureRunItem(over: Partial<WorkRunItem> = {}): WorkRunItem {
+  return {
+    seq: 1,
+    key: "a",
+    kind: "plan",
+    title: "Add the parser",
+    level: "standard",
+    state: "building",
+    node: null,
+    runner: null,
+    model: null,
+    attempts: 1,
+    build_status: null,
+    head_sha: null,
+    join_sha: null,
+    depends_on: [],
+    conflict_files: [],
+    conflict_sha: null,
+    error: null,
     ...over,
   };
 }
@@ -120,7 +150,7 @@ export function fixturePlans(...texts: string[]): WorkDetail["plans"] {
 }
 
 export function fixtureReplyResult(over: Partial<WorkReplyResult> = {}): WorkReplyResult {
-  return { item: fixtureItem(), outcome: "discussion", decision: null, reaches_agent: true, note: null, ...over };
+  return { run: fixtureItem(), outcome: "discussion", decision: null, reaches_agent: true, note: null, ...over };
 }
 
 export function fixtureQuestion(over: Partial<WorkQuestion> = {}): WorkQuestion {

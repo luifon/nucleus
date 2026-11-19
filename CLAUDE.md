@@ -744,12 +744,12 @@ JSON-parsed numbers.
   same binding and confirmation rules (questions in scope `dashboard:<n>`,
   answered by words or `POST /work/api/answer`, ordered by stored times,
   never by WhatsApp timestamps). Otherwise it is discussion and no
-  interpreter starts. A lead's reply is shown as literal text: a canvas
-  block in it is made inert, never an option; a click on an older one
-  is discussion only, whatever its keys contain: the page sends it with
-  `kind: "canvas"`, and as a second guard any text with a canvas-response
-  tag (parsed by `decide::canvas_text` with a real JSON payload, or
-  malformed) never reaches the interpreter.
+  interpreter starts. Every text from a lead, a builder or a reviewer
+  (replies, plans, item titles, findings) is shown as literal text, never
+  as Markdown, a link or an option; a canvas block in it is text. A reply
+  sent with `kind: "canvas"` is discussion only, and as a second guard any
+  text with a canvas-response tag (parsed by `decide::canvas_text` with a
+  real JSON payload, or malformed) never reaches the interpreter.
 - Every write to `memory/work.db` goes through `nucleus_core::work`.
   Nucleus keeps one bare mirror per repo and one clone per item under
   `[work] clones_dir`, outside this checkout. Nucleus's own git commands

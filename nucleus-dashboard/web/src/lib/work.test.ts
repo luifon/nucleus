@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { ApiError } from "@/lib/api/client";
-import type { WorkItem } from "@/lib/api";
+import type { WorkRun } from "@/lib/api";
 import { parseResponses } from "@/lib/canvas";
 import { fixtureItem, fixtureMessage, fixtureReplyResult } from "./work.fixtures";
 import {
@@ -13,21 +13,21 @@ import {
   moveHighlight,
   questionStep,
   replyNotice,
-  threadAnsweredIds,
   threadBlocks,
+  runReplyParts,
   authorLabel,
   canApprovePlan,
   canApproveShown,
-  canCancelItem,
+  canCancelRun,
   canCompose,
   composerPlaceholder,
   enterSends,
   itemFromSearch,
   itemHref,
+  legacyRunSearch,
   nextStep,
   stageLabel,
   stageSince,
-  agentReplyParts,
   noteParts,
   applyFilter,
   filterFromSearch,
@@ -72,7 +72,7 @@ describe("stage labels", () => {
 
 describe("next step", () => {
   const at = Date.parse("2026-09-26T12:00:00.000Z");
-  const step = (over: Partial<WorkItem>, since: string | null = null, question: { decision: "cancel" } | null = null) =>
+  const step = (over: Partial<WorkRun>, since: string | null = null, question: { decision: "cancel" } | null = null) =>
     nextStep(item(over), { now: at, since, question });
 
   test("the operator's turn, highlighted", () => {
@@ -112,11 +112,10 @@ describe("next step", () => {
 });
 
 describe("compact thread entries", () => {
-  test("a reply stored without its plan keeps its version; an old one loses the block", () => {
-    expect(agentReplyParts({ body: "Here it is.", plan_version: 2 })).toEqual({ text: "Here it is.", planVersion: 2 });
-    const old = "Better.\n\n── plan v3 ──\n1. step\n2. step\n── end of plan v3 ──\n\nPlan v3 is ready. When it is right…";
-    expect(agentReplyParts({ body: old, plan_version: null })).toEqual({ text: "Better.\n\nPlan v3 is ready. When it is right…", planVersion: 3 });
-    expect(agentReplyParts({ body: "No plan.", plan_version: null })).toEqual({ text: "No plan.", planVersion: null });
+  test("a lead's reply is its whole body; the plan version comes only from the stored field", () => {
+    expect(runReplyParts({ body: "Here it is.", plan_version: 2 })).toEqual({ text: "Here it is.", planVersion: 2 });
+    const old = "Better.\n\n── plan v3 ──\n1. step\n── end of plan v3 ──";
+    expect(runReplyParts({ body: old, plan_version: null })).toEqual({ text: old, planVersion: null });
   });
 
   test("a note is an icon, one line and collapsed details", () => {
@@ -140,7 +139,7 @@ describe("compact thread entries", () => {
 });
 
 describe("list filters", () => {
-  const row = (id: number, stage: WorkItem["stage"], source = "github", repo = "acme/widget") => ({ ...item({ id, stage, repo }), source });
+  const row = (id: number, stage: WorkRun["stage"], source = "github", repo = "acme/widget") => ({ ...item({ id, stage, repo }), source });
   const rows = [
     row(1, "planning"),
     row(2, "in_review"),
@@ -182,23 +181,32 @@ describe("list filters", () => {
   });
 
   test("both selections live in the URL query and survive a round trip", () => {
-    const base = new URLSearchParams("item=4");
+    const base = new URLSearchParams("run=4");
     const f: ListFilter = { status: ["merged"], source: ["github:acme/widget"] };
     const p = filterToSearch(base, f);
-    expect(p.get("item")).toBe("4");
+    expect(p.get("run")).toBe("4");
     expect(p.get("status")).toBe("merged");
     expect(p.get("source")).toBe("github:acme/widget");
     expect(filterFromSearch(p)).toEqual(f);
     // The default leaves no status key; "all" is written explicitly.
-    expect(filterToSearch(base, { status: ["in_review", "open"], source: null }).toString()).toBe("item=4");
+    expect(filterToSearch(base, { status: ["in_review", "open"], source: null }).toString()).toBe("run=4");
     expect(filterToSearch(base, { status: null, source: null }).get("status")).toBe("all");
     expect(filterFromSearch(new URLSearchParams("status=all")).status).toBeNull();
     expect(filterFromSearch(new URLSearchParams("status=open,bogus")).status).toEqual(["open"]);
   });
 
-  test("an item link keeps the filters, with the item first", () => {
-    expect(itemHref(4)).toBe("/work?item=4");
-    expect(itemHref(4, new URLSearchParams("status=merged&item=2"))).toBe("/work?item=4&status=merged");
+  test("a run link keeps the filters, with the run first", () => {
+    expect(itemHref(4)).toBe("/work?run=4");
+    expect(itemHref(4, new URLSearchParams("status=merged&run=2"))).toBe("/work?run=4&status=merged");
+    // An old parameter is not carried along.
+    expect(itemHref(4, new URLSearchParams("item=2&status=merged"))).toBe("/work?run=4&status=merged");
+  });
+
+  test("an old run link (?item=<n>) is redirected to ?run=<n> with the rest of its query", () => {
+    expect(legacyRunSearch(new URLSearchParams("item=7"))?.toString()).toBe("run=7");
+    expect(legacyRunSearch(new URLSearchParams("status=merged&item=7"))?.toString()).toBe("run=7&status=merged");
+    expect(legacyRunSearch(new URLSearchParams("item=7&run=9"))?.toString()).toBe("run=9");
+    expect(legacyRunSearch(new URLSearchParams("run=7"))).toBeNull();
   });
 
   test("the summary names up to two choices", () => {
@@ -234,9 +242,9 @@ describe("actions by stage", () => {
   test("retry for failed items, cancel for open ones", () => {
     expect(canRetry(item({ stage: "failed" }))).toBe(true);
     expect(canRetry(item())).toBe(false);
-    expect(canCancelItem(item({ stage: "failed" }))).toBe(true);
-    expect(canCancelItem(item({ stage: "closed" }))).toBe(false);
-    expect(canCancelItem(item({ stage: "cancelled" }))).toBe(false);
+    expect(canCancelRun(item({ stage: "failed" }))).toBe(true);
+    expect(canCancelRun(item({ stage: "closed" }))).toBe(false);
+    expect(canCancelRun(item({ stage: "cancelled" }))).toBe(false);
   });
 });
 
@@ -262,7 +270,7 @@ describe("display", () => {
     expect(authorLabel({ author: "nucleus", via: "pipeline" })).toBe("nucleus");
     const m = (id: number) => ({
       id,
-      item_id: 4,
+      run_id: 4,
       at: "t",
       author: "agent" as const,
       via: "pipeline" as const,
@@ -281,7 +289,7 @@ describe("held items", () => {
   test("a held item can be released or cancelled, never retried", () => {
     const h = item({ stage: "held", hold_stage: "queued" });
     expect(canRelease(h)).toBe(true);
-    expect(canCancelItem(h)).toBe(true);
+    expect(canCancelRun(h)).toBe(true);
     expect(canRetry(h)).toBe(false);
     expect(isWorking(h)).toBe(false);
     expect(stageKind(h)).toBe("warn");
@@ -310,29 +318,29 @@ describe("stale and blocked items", () => {
   test("a blocked item can be retried or cancelled", () => {
     const b = item({ stage: "blocked", error: "the secret guard found pii-email in the branch or the pull request text" });
     expect(canRetry(b)).toBe(true);
-    expect(canCancelItem(b)).toBe(true);
+    expect(canCancelRun(b)).toBe(true);
     expect(stageKind(b)).toBe("down");
     expect(waitingOn(b)).toMatch(/secret guard/);
   });
   test("a stale item is finished and says how to start again", () => {
     const s = item({ stage: "stale", stale_reason: "the issue title or body changed after the gate was satisfied" });
     expect(canRetry(s)).toBe(false);
-    expect(canCancelItem(s)).toBe(false);
+    expect(canCancelRun(s)).toBe(false);
     expect(stageKind(s)).toBe("down");
     expect(waitingOn(s)).toMatch(/add the label again/);
   });
 });
 
 describe("item page", () => {
-  test("the deep link parameter names a positive item number", () => {
+  test("the deep link parameter names a positive run number", () => {
     const at = (q: string) => itemFromSearch(new URLSearchParams(q));
-    expect(at("item=12")).toBe(12);
-    expect(at("item= 7 ")).toBe(7);
+    expect(at("run=12")).toBe(12);
+    expect(at("run= 7 ")).toBe(7);
     expect(at("")).toBeNull();
-    expect(at("item=0")).toBeNull();
-    expect(at("item=-3")).toBeNull();
-    expect(at("item=4x")).toBeNull();
-    expect(at("item=99999999999999999999")).toBeNull();
+    expect(at("run=0")).toBeNull();
+    expect(at("run=-3")).toBeNull();
+    expect(at("run=4x")).toBeNull();
+    expect(at("run=99999999999999999999")).toBeNull();
   });
 
   test("plan versions come from `plans`, oldest first", () => {
@@ -387,7 +395,7 @@ describe("item page", () => {
   test("a reply saved outside refinement carries the server's note", async () => {
     const note = "Saved. Item #4 is in implementation; the agent does not read it now.";
     const saved = await sendReply(4, "x", async () =>
-      fixtureReplyResult({ item: item({ stage: "building" }), reaches_agent: false, note }),
+      fixtureReplyResult({ run: item({ stage: "building" }), reaches_agent: false, note }),
     );
     expect(saved).toEqual({ kind: "sent", item: item({ stage: "building" }), outcome: "discussion", note });
     const noNote = await sendReply(4, "x", async () => fixtureReplyResult({ reaches_agent: false, note: null }));
@@ -440,14 +448,14 @@ describe("decision board", () => {
     expect(keys(b)).toEqual(["approve", "discuss", "cancel"]);
     expect(b.kind === "board" && b.options[0].label).toBe("Approve plan v2");
     expect(b.kind === "board" && b.options[1].label).toBe("Continue discussing");
-    expect(b.kind === "board" && b.options[2].label).toBe("Cancel item");
+    expect(b.kind === "board" && b.options[2].label).toBe("Cancel run");
   });
 
   test("a run in planning (ADR-049): approve the shown version, continue discussing, cancel; merge asks once more", () => {
-    const run = (over: Partial<WorkItem>) => item({ stage: "planning", plan_version: 3, plan_draft: "Result mode: branch", ...over });
+    const run = (over: Partial<WorkRun>) => item({ stage: "planning", plan_version: 3, plan_draft: "Result mode: branch", ...over });
     const b = boardFor(run({ plan_result_mode: "branch" }));
     expect(keys(b)).toEqual(["approve", "discuss", "cancel"]);
-    expect(b.kind === "board" && b.options[0].label).toBe("Approve plan v3");
+    expect(b.kind === "board" && b.options[0].label).toBe("Approve plan v3 (branch)");
     expect(b.kind === "board" && b.title).toBe("Plan v3 waits for your decision (result mode branch).");
     const m = boardFor(run({ plan_result_mode: "merge" }));
     expect(keys(m)).toEqual(["approve_merge", "discuss", "cancel"]);
@@ -486,7 +494,7 @@ describe("decision board", () => {
   });
 
   test("while an agent works: the status line and Write a message", () => {
-    const cases: [Partial<WorkItem>, string][] = [
+    const cases: [Partial<WorkRun>, string][] = [
       [{ stage: "planning", current_task_id: "t", plan_version: 2, plan_draft: "x" }, "writing a reply (plan v2"],
       [{ stage: "testing" }, "runs the tests"],
       [{ stage: "reviewing" }, "reviewer"],
@@ -524,9 +532,9 @@ describe("decision board", () => {
   });
 
   test("steps: cancel asks once more; a server question binds what it names", () => {
-    expect(cancelStep(4).title).toMatch(/^Cancel item #4\?/);
+    expect(cancelStep(4).title).toMatch(/^Cancel run #4\?/);
     expect(cancelStep(4).options.map((o) => o.key)).toEqual(["yes", "no"]);
-    expect(questionStep(4, { decision: "approve_plan", plan_version: 3, hold_hash: null }).title).toMatch(/^Approve plan v3 of item #4\?/);
+    expect(questionStep(4, { decision: "approve_plan", plan_version: 3, hold_hash: null }).title).toMatch(/^Approve plan v3 of run #4\?/);
     expect(questionStep(4, { decision: "release", plan_version: null, hold_hash: "ffeedd001122" }).title).toContain("hold ffeedd");
     expect(questionStep(4, { decision: "cancel", plan_version: null, hold_hash: null }).options.map((o) => o.label)).toEqual(["Yes", "No"]);
   });
@@ -551,17 +559,10 @@ describe("decision board", () => {
   });
 });
 
-describe("canvas questions in the thread", () => {
+describe("older canvas answers in the thread", () => {
   const block = `<canvas v="1" type="decision" id="fmt" title="Output format">{"options":[{"key":"j","label":"JSON"},{"key":"y","label":"YAML"}]}</canvas>`;
   const agent = fixtureMessage(1, { author: "agent", body: `Which format?\n${block}` });
   const answer = fixtureMessage(2, { author: "operator", via: "dashboard", body: `<canvas-response v="1" id="fmt" type="decision">\n{"choice":"y"}\n</canvas-response>` });
-
-  test("a block is answered once a later operator message carries its response", () => {
-    expect(threadAnsweredIds([agent]).has("fmt")).toBe(false);
-    expect(threadAnsweredIds([agent, answer]).has("fmt")).toBe(true);
-    // An agent quoting the response does not answer it.
-    expect(threadAnsweredIds([agent, { ...answer, author: "agent" }]).has("fmt")).toBe(false);
-  });
 
   test("the operator's answer names the option label", () => {
     const blocks = threadBlocks([agent, answer]);
