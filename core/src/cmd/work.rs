@@ -309,7 +309,9 @@ async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hid
         writeln!(out, "pull request link on the issue: {}", it.comment_state)?;
     }
     writeln!(out, "WhatsApp thread: {}", it.surface)?;
-    out.push_str(&render_run_parts(&integ, &parts, &deps));
+    let sessions = store::item_sessions(db, n).await?;
+    let lead = store::lead_choice(db, n).await?;
+    out.push_str(&render_run_parts(&integ, &parts, &deps, &sessions, lead.as_ref()));
     // Review S-09: why no repository is merged by code.
     if let Some(why) = merge_note {
         writeln!(out, "merge by code: off — {why}")?;
@@ -330,7 +332,13 @@ async fn render_show(db: &sqlx::SqlitePool, n: i64, json: bool, label: &str, hid
 }
 
 /// The run's result mode, integration branch and items, for `work show`.
-fn render_run_parts(integ: &store::RunIntegration, parts: &[store::Item], deps: &[(i64, i64)]) -> String {
+fn render_run_parts(
+    integ: &store::RunIntegration,
+    parts: &[store::Item],
+    deps: &[(i64, i64)],
+    sessions: &std::collections::HashMap<i64, (Option<String>, Option<String>)>,
+    lead: Option<&(String, String)>,
+) -> String {
     let short = |s: &Option<String>| s.as_deref().map(|h| h[..12.min(h.len())].to_string()).unwrap_or_else(|| "-".into());
     let mut out = String::new();
     let mode = match (&integ.result_mode, &integ.result_applied) {
@@ -350,6 +358,15 @@ fn render_run_parts(integ: &store::RunIntegration, parts: &[store::Item], deps: 
     if let Some(m) = &integ.merged_sha {
         let _ = writeln!(out, "merged: {} at {}", short(&Some(m.clone())), integ.merged_at.as_deref().unwrap_or("?"));
     }
+    // ADR-049 C2: the runner and model of the lead and of each item.
+    match lead {
+        Some((r, m)) => {
+            let _ = writeln!(out, "lead: runner {r}; model {m}");
+        }
+        None => {
+            let _ = writeln!(out, "lead: runner not recorded; model not recorded");
+        }
+    }
     let _ = writeln!(out, "\nitems ({}):", parts.len());
     let key_of: std::collections::HashMap<i64, &str> = parts.iter().map(|p| (p.id, p.key.as_str())).collect();
     for p in parts {
@@ -366,9 +383,11 @@ fn render_run_parts(integ: &store::RunIntegration, parts: &[store::Item], deps: 
         );
         let _ = writeln!(
             out,
-            "     depends on: {}; node: {}; commit: {}; build: {}; attempts: {}{}",
+            "     depends on: {}; node: {}; runner: {}; model: {}; commit: {}; build: {}; attempts: {}{}",
             if on.is_empty() { "-".to_string() } else { on.join(", ") },
             p.host.as_deref().unwrap_or("control plane"),
+            sessions.get(&p.id).and_then(|s| s.0.as_deref()).unwrap_or("not recorded"),
+            sessions.get(&p.id).and_then(|s| s.1.as_deref()).unwrap_or("not recorded"),
             short(&p.head_sha),
             p.build_status.as_deref().unwrap_or("-"),
             p.attempts,

@@ -66,7 +66,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
         }
         Cmd::Check => {
-            let report = crate::instance::check()?;
+            // A refused nucleus.toml (a broken rule of the table of models,
+            // ADR-049 C2, or any other setting) is a finding of the check:
+            // printed with its rule's text, exit 1.
+            let report = match crate::instance::check() {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{}", settings_refused(&e));
+                    std::process::exit(1);
+                }
+            };
             print!("{}", report.render());
             if !report.passes() {
                 std::process::exit(1);
@@ -74,6 +83,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The check's line for a settings file the load refused.
+fn settings_refused(e: &anyhow::Error) -> String {
+    format!("Settings refused: nucleus.toml does not load: {e:#}")
 }
 
 /// The `instance names` answer for `root`: the live names, or a test
@@ -104,4 +118,16 @@ pub fn names_lines(
         }
     }
     Ok(n::names_for(prefix.as_deref(), os).shell_lines("live"))
+}
+
+#[cfg(test)]
+mod settings_tests {
+    /// ADR-049 C2: a refused table of models is reported by its rule.
+    #[test]
+    fn a_refused_table_is_reported_with_its_rule() {
+        let table: crate::models::ModelsConfig = toml::from_str("[[level]]\nlevel = \"hard\"\nuse = [{ provider = \"p\" }]\n").unwrap();
+        let e = anyhow::Error::new(table.validate().unwrap_err()).context("loading nucleus.toml");
+        let line = super::settings_refused(&e);
+        assert!(line.starts_with("Settings refused: nucleus.toml does not load: loading nucleus.toml: models-level-missing:"), "{line}");
+    }
 }

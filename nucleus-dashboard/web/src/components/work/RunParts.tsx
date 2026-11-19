@@ -41,6 +41,9 @@ export default function RunParts({ run, view }: { run: Pick<WorkRun, "plan_resul
   return (
     <>
       <Field label={`plan v${run.approved_version ?? run.plan_version} · ${items.length} item${items.length === 1 ? "" : "s"} · result mode ${mode ? resultModeLabel(mode) : "not set"}`}>
+        <div className={`mb-1.5 text-[10px] ${FAINT}`} data-lead>
+          lead: runner {recordedLabel(view.lead_runner)} · model {recordedLabel(view.lead_model)}
+        </div>
         {items.length === 0 ? (
           <span className={FAINT}>no items yet</span>
         ) : (

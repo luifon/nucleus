@@ -2590,6 +2590,28 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
     })
 }
 
+/// The runner and model for a run session of `level` (ADR-049 C2): the
+/// workspace's table of models (`[models]` in `nucleus.toml`) over the
+/// sessions each provider runs now. Made at dispatch; the task's links
+/// record it and the worker starts exactly it. `None`: every provider of
+/// the level is at its session limit; the session waits for a later tick.
+pub(super) async fn choose_session(ctx: &Ctx, level: &str) -> Result<Option<crate::models::Choice>> {
+    let table = crate::models::table_at(&ctx.ws)?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT l.target, COUNT(*) FROM task_links l JOIN tasks t ON t.id = l.task_id
+          WHERE l.rel = ?1 AND t.status IN ('queued','running') GROUP BY l.target",
+    )
+    .bind(crate::models::PROVIDER_LINK)
+    .fetch_all(&ctx.tasks_db)
+    .await?;
+    let facts = crate::models::Facts { sessions: rows.into_iter().map(|(p, n)| (p, n.max(0) as u32)).collect() };
+    let choice = crate::models::choose(&table, level, &facts);
+    if choice.is_none() {
+        tracing::info!(level, "work: every provider of the level is at its session limit; the session waits");
+    }
+    Ok(choice)
+}
+
 /// Another process claimed the run's task slot first: this step creates
 /// nothing (review P2-02). Not a step error.
 #[derive(Debug)]

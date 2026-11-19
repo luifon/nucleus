@@ -62,12 +62,53 @@ exclude_title_regex = ""
 root = "memory/diaries"
 retain_days = 7
 
+# ADR-049 §4.1–§4.2 (package C2): the one table of models. Which runner and
+# model each level (lead, hard, simple) uses, with its fallbacks. Nothing else
+# in Nucleus names a model. Without [[models.level]] entries every level
+# starts in Claude Code with the account's default model. Sessions without a
+# level (the bots, reminder fires, reviews by the learners) keep the
+# program's default model. Model ids are examples. Checked at load; `nucleus
+# instance check` names a broken rule; `nucleus models show` prints the table.
+[models]
+# The Claude Code runner's fallback: a session whose model cannot serve is
+# started again once with it. Must be an allowed model of a claude-code
+# provider. Unset: no fallback retry.
+claude_code_fallback = "claude-opus-4-8"
+
+# One provider per runner program account. no_training: when its terms were
+# read and found to exclude training on the operator's content, and where;
+# required. main_vendor: may serve lead and hard. max_sessions: sessions at a
+# time (0 = no limit beyond [tasks]).
+[[models.provider]]
+name = "anthropic"
+runner = "claude-code"
+main_vendor = true
+no_training = { checked_on = "2026-11-20", source = "https://example.com/the-provider-terms-you-read" }
+allowed = ["claude-opus-4-8"]
+max_sessions = 0
+
+# Each level's entries, first choice first; the next is used while a
+# provider is at its session limit. An entry without `model` uses the
+# account's default. An entry that names a model is a pin: it needs `reason`
+# and `review_on` (YYYY-MM-DD), e.g.
+#   { provider = "anthropic", model = "claude-opus-4-8", reason = "plans", review_on = "2027-02-20" }
+[[models.level]]
+level = "lead"
+use = [{ provider = "anthropic" }]
+
+[[models.level]]
+level = "hard"
+use = [{ provider = "anthropic" }]
+
+[[models.level]]
+level = "simple"
+use = [{ provider = "anthropic" }]
+
 [distiller]
 # ADR-016: one consolidated daily pass (extract → judge → archive → prune),
 # replacing the old hourly-metabolism + weekly-contemplation split. The real
 # schedule lives in tools/launchd/distiller.plist.example; this is documentary.
 cron = "0 4 * * *"
-# model = "claude-sonnet-4-6"   # optional override (reserved; unused today)
 
 [skill_learner]
 # ADR-017 / ADR-038: the skill-gap learner. The nightly `learn` run reviews the
@@ -124,8 +165,6 @@ unreadable = "⚠️ Could not read {source}; check the dashboard."
 [gmail]
 # Daily inbox metabolism (ADR-007). 5am local; cron evaluated in NUCLEUS_TZ.
 metabolism_cron = "0 5 * * *"
-# Cheap classifier — taxonomy is small and the rubric is fixed.
-classifier_model = "claude-haiku-4-5"
 # Auto-promote a sender to the kill-list after this many junk hits.
 killlist_auto_promote_threshold = 3
 # Default duration applied to calendar events scheduled via the

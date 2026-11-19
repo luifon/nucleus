@@ -1,0 +1,383 @@
+//! The one table of models (ADR-049 §4.1, §4.2; package C2): which runner
+//! and model each level (`lead`, `hard`, `simple`) uses, with its
+//! fallbacks, the providers and their allowed models, and the Claude Code
+//! runner's fallback model. Nothing else in Nucleus names a model: the
+//! test `no_source_outside_the_table_names_a_model` keeps it so.
+//!
+//! The table is `[models]` in `nucleus.toml` (ruling D2.3). Without
+//! `[[models.level]]` entries every level starts in Claude Code with the
+//! program's default model, as before the table existed (ruling D2.1).
+//! Sessions without a level (the bots, reminder fires, the learners'
+//! reviews, interpreters) keep the program's default model; only the
+//! fallback model comes from here (ruling D2.2).
+//!
+//! The choice is made at dispatch ([`choose`]) by the run driver, which
+//! writes it into the task's links ([`RUNNER_LINK`], [`MODEL_LINK`],
+//! [`PROVIDER_LINK`] and the level); the task worker starts exactly the
+//! recorded runner and model ([`recorded`]) and refuses one it cannot run.
+
+use crate::runner::{Operation, RunnerId};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// The task link with the runner the task's session starts in.
+pub const RUNNER_LINK: &str = "runner";
+/// The task link with the model; [`DEFAULT_MODEL`] for the program's
+/// default.
+pub const MODEL_LINK: &str = "model";
+/// The task link with the provider the choice came from (no link: the
+/// built-in default table).
+pub const PROVIDER_LINK: &str = "provider";
+/// The model link's value for the program's default model.
+pub const DEFAULT_MODEL: &str = "default";
+
+/// `[models]` in `nucleus.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelsConfig {
+    /// The Claude Code runner's fallback model: a session whose model
+    /// cannot serve is started again once with it. Must be an allowed model
+    /// of a `claude-code` provider. Unset: no fallback retry.
+    #[serde(default)]
+    pub claude_code_fallback: Option<String>,
+    #[serde(default, rename = "provider")]
+    pub providers: Vec<Provider>,
+    #[serde(default, rename = "level")]
+    pub levels: Vec<LevelEntry>,
+}
+
+/// `[[models.provider]]`: one provider per runner program account.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub name: String,
+    /// `claude-code` or `codex` (a runner id).
+    pub runner: String,
+    /// One of the two main vendors: may serve `lead` and `hard` (§4.1).
+    #[serde(default)]
+    pub main_vendor: bool,
+    /// When its terms were read and found to exclude training on the
+    /// operator's content, and where (§4.2). Required.
+    #[serde(default)]
+    pub no_training: Option<NoTraining>,
+    /// The models of this provider the table may name.
+    #[serde(default)]
+    pub allowed: Vec<String>,
+    /// Sessions of this provider at a time; 0 = no limit beyond `[tasks]`.
+    #[serde(default)]
+    pub max_sessions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoTraining {
+    /// `YYYY-MM-DD`.
+    pub checked_on: String,
+    pub source: String,
+}
+
+/// `[[models.level]]`: the entries of one level, first choice first.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelEntry {
+    pub level: String,
+    #[serde(rename = "use")]
+    pub entries: Vec<Use>,
+}
+
+/// One entry of a level. An entry that names a model is a pin: it has a
+/// `reason` and a `review_on` date (ruling D2.4).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Use {
+    pub provider: String,
+    /// `None`: the program's default model.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub review_on: Option<String>,
+}
+
+/// Why a table is refused. Code-owned texts; each starts with its rule's
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableError {
+    LevelMissing(String),
+    LevelUnknown(String),
+    LevelTwice(String),
+    LevelEmpty(String),
+    ProviderUnnamed,
+    ProviderTwice(String),
+    ProviderUnknown { level: String, provider: String },
+    RunnerUnknown { provider: String, runner: String },
+    RunnerNoTasks { provider: String, runner: String },
+    NoTraining(String),
+    BadDate { what: String, value: String },
+    ModelNotAllowed { level: String, provider: String, model: String },
+    PinWithoutReason { level: String, model: String },
+    NotMainVendor { level: String, provider: String },
+    FallbackNotAllowed(String),
+}
+
+impl std::fmt::Display for TableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use TableError::*;
+        match self {
+            LevelMissing(l) => write!(f, "models-level-missing: [[models.level]] has no entry for level {l}; every level (lead, hard, simple) needs one"),
+            LevelUnknown(l) => write!(f, "models-level-unknown: [[models.level]] names the level {l:?}; the levels are lead, hard and simple"),
+            LevelTwice(l) => write!(f, "models-level-twice: level {l} has two [[models.level]] entries"),
+            LevelEmpty(l) => write!(f, "models-level-empty: level {l} has no `use` entry"),
+            ProviderUnnamed => write!(f, "models-provider-unnamed: a [[models.provider]] has an empty name"),
+            ProviderTwice(p) => write!(f, "models-provider-twice: two [[models.provider]] entries are named {p}"),
+            ProviderUnknown { level, provider } => write!(f, "models-provider-unknown: level {level} names the provider {provider}, which no [[models.provider]] defines"),
+            RunnerUnknown { provider, runner } => write!(f, "models-runner-unknown: provider {provider} names the runner {runner:?}; the runners are claude-code and codex"),
+            RunnerNoTasks { provider, runner } => write!(f, "models-runner-no-tasks: provider {provider} uses the runner {runner}, which cannot run task sessions in this build"),
+            NoTraining(p) => write!(f, "models-no-training: provider {p} has no no_training = {{ checked_on, source }}: a provider is used only after its terms were read and exclude training on the operator's content"),
+            BadDate { what, value } => write!(f, "models-bad-date: {what} is {value:?}, not a date YYYY-MM-DD"),
+            ModelNotAllowed { level, provider, model } => write!(f, "models-model-not-allowed: level {level} names the model {model} of provider {provider}, which is not in its `allowed` list"),
+            PinWithoutReason { level, model } => write!(f, "models-pin-without-reason: level {level} names the model {model} without both `reason` and `review_on`"),
+            NotMainVendor { level, provider } => write!(f, "models-not-main-vendor: level {level} names the provider {provider}, which has main_vendor = false; lead and hard run only on a main vendor"),
+            FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
+        }
+    }
+}
+
+impl std::error::Error for TableError {}
+
+/// The levels of the table, in order.
+pub const LEVELS: [&str; 3] = crate::work::levels::LEVELS;
+
+fn is_date(s: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+/// The runner a provider names, when it can run task sessions.
+fn task_runner(p: &Provider) -> Result<RunnerId, TableError> {
+    let r = RunnerId::parse(&p.runner).ok_or_else(|| TableError::RunnerUnknown { provider: p.name.clone(), runner: p.runner.clone() })?;
+    if !r.supports(Operation::Window) {
+        return Err(TableError::RunnerNoTasks { provider: p.name.clone(), runner: p.runner.clone() });
+    }
+    Ok(r)
+}
+
+impl ModelsConfig {
+    /// Check the table; the first rule it breaks.
+    pub fn validate(&self) -> Result<(), TableError> {
+        let mut by_name: HashMap<&str, &Provider> = HashMap::new();
+        for p in &self.providers {
+            if p.name.trim().is_empty() {
+                return Err(TableError::ProviderUnnamed);
+            }
+            if by_name.insert(p.name.as_str(), p).is_some() {
+                return Err(TableError::ProviderTwice(p.name.clone()));
+            }
+            task_runner(p)?;
+            match &p.no_training {
+                None => return Err(TableError::NoTraining(p.name.clone())),
+                Some(n) if n.source.trim().is_empty() => return Err(TableError::NoTraining(p.name.clone())),
+                Some(n) if !is_date(&n.checked_on) => {
+                    return Err(TableError::BadDate { what: format!("no_training.checked_on of provider {}", p.name), value: n.checked_on.clone() })
+                }
+                Some(_) => {}
+            }
+        }
+        if !self.levels.is_empty() {
+            for l in &self.levels {
+                if !LEVELS.contains(&l.level.as_str()) {
+                    return Err(TableError::LevelUnknown(l.level.clone()));
+                }
+            }
+            for level in LEVELS {
+                let found: Vec<&LevelEntry> = self.levels.iter().filter(|l| l.level == level).collect();
+                match found.as_slice() {
+                    [] => return Err(TableError::LevelMissing(level.into())),
+                    [_] => {}
+                    _ => return Err(TableError::LevelTwice(level.into())),
+                }
+                if found[0].entries.is_empty() {
+                    return Err(TableError::LevelEmpty(level.into()));
+                }
+                for u in &found[0].entries {
+                    let p = by_name
+                        .get(u.provider.as_str())
+                        .ok_or_else(|| TableError::ProviderUnknown { level: level.into(), provider: u.provider.clone() })?;
+                    if matches!(level, "lead" | "hard") && !p.main_vendor {
+                        return Err(TableError::NotMainVendor { level: level.into(), provider: p.name.clone() });
+                    }
+                    if let Some(m) = &u.model {
+                        if !p.allowed.contains(m) {
+                            return Err(TableError::ModelNotAllowed { level: level.into(), provider: p.name.clone(), model: m.clone() });
+                        }
+                        let reason = u.reason.as_deref().is_some_and(|r| !r.trim().is_empty());
+                        let Some(on) = u.review_on.as_deref().filter(|_| reason) else {
+                            return Err(TableError::PinWithoutReason { level: level.into(), model: m.clone() });
+                        };
+                        if !is_date(on) {
+                            return Err(TableError::BadDate { what: format!("review_on of {m} for level {level}"), value: on.into() });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fb) = &self.claude_code_fallback {
+            let ok = self.providers.iter().any(|p| RunnerId::parse(&p.runner) == Some(RunnerId::ClaudeCode) && p.allowed.contains(fb));
+            if !ok {
+                return Err(TableError::FallbackNotAllowed(fb.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What code knows at dispatch about the providers: the sessions of each
+/// that run now (tasks queued or running with its provider link).
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub sessions: HashMap<String, u32>,
+}
+
+/// The choice for one session of a level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// `None`: the built-in default (no `[[models.level]]` table).
+    pub provider: Option<String>,
+    pub runner: RunnerId,
+    /// `None`: the program's default model.
+    pub model: Option<String>,
+    /// 0 = the level's first entry; n = its n-th fallback.
+    pub position: usize,
+    /// Code-owned: why this entry.
+    pub why: String,
+}
+
+impl Choice {
+    /// The task links that record this choice (with the level's link).
+    pub fn links(&self, level: &str) -> Vec<(String, String)> {
+        let mut l = vec![
+            (crate::work::levels::LEVEL_LINK.to_string(), level.to_string()),
+            (RUNNER_LINK.to_string(), self.runner.as_str().to_string()),
+            (MODEL_LINK.to_string(), self.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into())),
+        ];
+        if let Some(p) = &self.provider {
+            l.push((PROVIDER_LINK.to_string(), p.clone()));
+        }
+        l
+    }
+
+    /// The model in words (`default` for the program's default).
+    pub fn model_label(&self) -> &str {
+        self.model.as_deref().unwrap_or(DEFAULT_MODEL)
+    }
+}
+
+/// The choice for a session of `level`: the level's first entry whose
+/// provider has a free session (`max_sessions`), else the next; `None`
+/// when every entry's provider is at its limit (the caller waits). A table
+/// without levels gives today's behaviour: Claude Code, the program's
+/// default model. `table` must have passed [`ModelsConfig::validate`].
+pub fn choose(table: &ModelsConfig, level: &str, facts: &Facts) -> Option<Choice> {
+    let Some(entry) = table.levels.iter().find(|l| l.level == level) else {
+        return Some(Choice {
+            provider: None,
+            runner: RunnerId::ClaudeCode,
+            model: None,
+            position: 0,
+            why: "no [[models.level]] table: Claude Code with the program's default model".into(),
+        });
+    };
+    let mut full: Vec<&str> = Vec::new();
+    for (i, u) in entry.entries.iter().enumerate() {
+        let p = table.providers.iter().find(|p| p.name == u.provider)?;
+        let running = facts.sessions.get(&p.name).copied().unwrap_or(0);
+        if p.max_sessions > 0 && running >= p.max_sessions {
+            full.push(p.name.as_str());
+            continue;
+        }
+        let runner = RunnerId::parse(&p.runner)?;
+        let why = if i == 0 {
+            format!("the first entry of level {level}")
+        } else {
+            format!("fallback {i} of level {level}: {} at its session limit", full.join(", "))
+        };
+        return Some(Choice { provider: Some(p.name.clone()), runner, model: u.model.clone(), position: i, why });
+    }
+    None
+}
+
+/// Why a recorded choice is not started (code-owned texts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedError {
+    RunnerUnknown(String),
+    RunnerNoTasks(String),
+}
+
+impl std::fmt::Display for RecordedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RecordedError::RunnerUnknown(r) => {
+                write!(f, "task-runner-unknown: the task records the runner {r:?}, which this build does not know; it is not started on another runner")
+            }
+            RecordedError::RunnerNoTasks(r) => write!(
+                f,
+                "task-runner-no-tasks: the task records the runner {r}, which cannot run task sessions in this build; it is not started on another runner"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecordedError {}
+
+/// The runner and model a task's links record. `Ok(None)`: no choice is
+/// recorded (a task outside the run pipeline). A task with only a level
+/// link (created before the table) starts as it did then: Claude Code, the
+/// program's default model.
+pub fn recorded(links: &[(String, String)]) -> Result<Option<(RunnerId, Option<String>)>, RecordedError> {
+    let get = |rel: &str| links.iter().find(|(r, _)| r == rel).map(|(_, t)| t.as_str());
+    let Some(runner) = get(RUNNER_LINK) else {
+        return Ok(get(crate::work::levels::LEVEL_LINK).map(|_| (RunnerId::ClaudeCode, None)));
+    };
+    let id = RunnerId::parse(runner).ok_or_else(|| RecordedError::RunnerUnknown(runner.to_string()))?;
+    if !id.supports(Operation::Window) {
+        return Err(RecordedError::RunnerNoTasks(runner.to_string()));
+    }
+    let model = get(MODEL_LINK).filter(|m| *m != DEFAULT_MODEL && !m.trim().is_empty()).map(str::to_string);
+    Ok(Some((id, model)))
+}
+
+/// The `[models]` table of the workspace at `root` (its `nucleus.toml`),
+/// checked. `Ok(default)` when the file or the table is absent.
+pub fn table_at(root: &Path) -> anyhow::Result<ModelsConfig> {
+    let path = root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ModelsConfig::default()),
+        Err(e) => return Err(anyhow::anyhow!("reading {}: {e}", path.display())),
+    };
+    let v: toml::Value = toml::from_str(&text).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+    let Some(m) = v.get("models") else { return Ok(ModelsConfig::default()) };
+    let t: ModelsConfig = m.clone().try_into().map_err(|e| anyhow::anyhow!("reading [models] of {}: {e}", path.display()))?;
+    t.validate()?;
+    Ok(t)
+}
+
+/// The Claude Code runner's fallback model for sessions of the workspace at
+/// `root` (`[models] claude_code_fallback`); `None` when it is unset or the
+/// table is refused (a refused table is reported at load and by `nucleus
+/// instance check`).
+pub fn claude_code_fallback(root: &Path) -> Option<String> {
+    match table_at(root) {
+        Ok(t) => t.claude_code_fallback,
+        Err(e) => {
+            tracing::warn!("models: no fallback model: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "models/tests.rs"]
+mod tests;

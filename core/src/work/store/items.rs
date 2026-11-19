@@ -275,6 +275,9 @@ pub struct RunReview {
     pub task_id: String,
     /// The runner the reviewer's session ran in (ruling Q16).
     pub runner: Option<String>,
+    /// The model it started with (ADR-049 C2; `default`: the program's).
+    #[sqlx(default)]
+    pub model: Option<String>,
     pub findings_json: String,
     pub high: i64,
     pub created_at: String,
@@ -531,6 +534,7 @@ const ITEM_SETTABLE: &[&str] = &[
     "build_sandboxed",
     "build_sandbox_rule",
     "builder_runner",
+    "builder_model",
 ];
 
 async fn log_item(tx: &mut Tx<'_>, id: i64, from: Option<ItemState>, to: ItemState, who: Who, reason: &str, now: &str) -> Result<()> {
@@ -730,7 +734,16 @@ pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str
 /// task and `sha` its integration commit; the slot is released and the
 /// refusal count reset. False when any of them changed.
 #[allow(clippy::too_many_arguments)]
-pub async fn record_review(pool: &SqlitePool, run_id: i64, task_id: &str, sha: &str, runner: &str, findings_json: &str, high: i64) -> Result<bool> {
+pub async fn record_review(
+    pool: &SqlitePool,
+    run_id: i64,
+    task_id: &str,
+    sha: &str,
+    runner: &str,
+    model: Option<&str>,
+    findings_json: &str,
+    high: i64,
+) -> Result<bool> {
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let moved = sqlx::query(
@@ -749,7 +762,7 @@ pub async fn record_review(pool: &SqlitePool, run_id: i64, task_id: &str, sha: &
         tx.rollback().await?;
         return Ok(false);
     }
-    sqlx::query("INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+    sqlx::query("INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at, model) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
         .bind(run_id)
         .bind(sha)
         .bind(task_id)
@@ -757,6 +770,7 @@ pub async fn record_review(pool: &SqlitePool, run_id: i64, task_id: &str, sha: &
         .bind(findings_json)
         .bind(high)
         .bind(&now)
+        .bind(model)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

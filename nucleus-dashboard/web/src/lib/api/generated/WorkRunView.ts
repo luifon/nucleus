@@ -34,4 +34,9 @@ merge_blockers: Array<string>,
 /**
  * The reviews of the joined work, newest first.
  */
-reviews: Array<WorkReview>, };
+reviews: Array<WorkReview>,
+/**
+ * The lead's runner and model (ADR-049 C2); `None` before its first
+ * turn or for a run from before the table.
+ */
+lead_runner: string | null, lead_model: string | null, };

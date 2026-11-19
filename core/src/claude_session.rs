@@ -40,17 +40,12 @@ pub fn claude_bin() -> String {
         .unwrap_or_else(|| "claude".into())
 }
 
-/// Fallback model used when a spawned session's configured/default model is
-/// unavailable (fable-5 incident 2026-06-13: a bad default left every
-/// spawned session hung at the model-error banner for the full timeout —
-/// the banner isn't an assistant turn, so transcript-tailing never sees it).
-/// Read from `NUCLEUS_CLAUDE_FALLBACK_MODEL`; default the current stable
-/// Opus, which is exactly what the error banner itself recommends.
-pub fn fallback_model() -> String {
-    std::env::var("NUCLEUS_CLAUDE_FALLBACK_MODEL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "claude-opus-4-8".into())
+/// The Claude Code runner's fallback model for a session of the workspace
+/// at `root` (fable-5 incident 2026-06-13): `[models] claude_code_fallback`
+/// in its `nucleus.toml` (ADR-049 C2: the one table names every model).
+/// `None`: no fallback retry; the session fails with the original error.
+pub fn fallback_model(root: &Path) -> Option<String> {
+    crate::models::claude_code_fallback(root)
 }
 
 /// True if the pane shows a fatal model-unavailable banner — the session
@@ -511,14 +506,20 @@ impl Session {
                 anyhow::bail!("ask: {} — no reply was produced", kind.describe());
             }
             InfraError::ModelUnavailable => {
-                let fb = fallback_model();
+                let Run::ClaudeCode(run) = &mut self.run else {
+                    anyhow::bail!("ask: {} — no reply was produced", kind.describe());
+                };
+                let Some(fb) = fallback_model(run.opts.state_root.as_deref().unwrap_or(&run.opts.workspace_root)) else {
+                    anyhow::bail!(
+                        "ask: {} — no reply was produced, and no fallback model is set ([models] claude_code_fallback)",
+                        kind.describe()
+                    );
+                };
                 tracing::warn!(
                     "ask: {} — relaunching on fallback model {fb} and re-asking once",
                     kind.describe()
                 );
-                if let Run::ClaudeCode(run) = &mut self.run {
-                    run.respawn_on_fallback(&fb).await?;
-                }
+                run.respawn_on_fallback(&fb).await?;
             }
             InfraError::Api => {
                 // Transient. The window is fine — wait for the far side to
@@ -767,10 +768,15 @@ impl ClaudeCodeRun {
         ensure_tmux_session(&opts.tmux_session).await?;
         let transcript_path = transcript_path_for(&opts.workspace_root, &session_id);
 
-        let fb = fallback_model();
         let target = match launch_window(opts, &session_id, resuming, &window_name, None).await? {
             Some(t) => t,
             None => {
+                let Some(fb) = fallback_model(opts.state_root.as_deref().unwrap_or(&opts.workspace_root)) else {
+                    anyhow::bail!(
+                        "session spawn: the configured/default model is unavailable and no fallback \
+                         model is set ([models] claude_code_fallback in nucleus.toml)"
+                    );
+                };
                 tracing::warn!(
                     "session spawn: configured/default model unavailable — retrying with fallback model {fb}"
                 );
@@ -778,7 +784,7 @@ impl ClaudeCodeRun {
                     Some(t) => t,
                     None => anyhow::bail!(
                         "session spawn: both the configured/default model and the fallback \
-                         model {fb} are unavailable (set NUCLEUS_CLAUDE_FALLBACK_MODEL to a \
+                         model {fb} are unavailable (set [models] claude_code_fallback to a \
                          model you can use)"
                     ),
                 }
@@ -4018,13 +4024,20 @@ mod tests {
     }
 
     #[test]
-    fn fallback_model_defaults_to_stable_opus() {
-        // Default when the env var is unset/empty (don't mutate the global
-        // env in a parallel test run — just assert the documented default
-        // shape when unset by reading through the helper in a clean-ish env).
-        // We can't safely unset env here, so assert the helper returns a
-        // non-empty model id (the default or an operator override).
-        assert!(!fallback_model().trim().is_empty());
+    fn the_fallback_model_comes_from_the_table() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(fallback_model(d.path()), None, "no nucleus.toml: no fallback");
+        std::fs::write(
+            d.path().join("nucleus.toml"),
+            "[models]\nclaude_code_fallback = \"fb-model\"\n[[models.provider]]\nname = \"anthropic\"\nrunner = \"claude-code\"\n\
+             main_vendor = true\nno_training = { checked_on = \"2026-11-20\", source = \"https://example.com/terms\" }\nallowed = [\"fb-model\"]\n",
+        )
+        .unwrap();
+        assert_eq!(fallback_model(d.path()).as_deref(), Some("fb-model"));
+        // A fallback that is not an allowed model: the table is refused, no
+        // fallback.
+        std::fs::write(d.path().join("nucleus.toml"), "[models]\nclaude_code_fallback = \"fb-model\"\n").unwrap();
+        assert_eq!(fallback_model(d.path()), None);
     }
 
     async fn tmux_kill(session: &str) {

@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  fallbackModel,
   paneShowsModelError,
   classifyInfraReply,
   INFRA_ERROR_REPLY_MAX_LEN,
@@ -97,4 +101,22 @@ test("classifyInfraReply leaves real answers alone", () => {
     "Detail follows. ".repeat(30);
   assert.ok(recovered.length > INFRA_ERROR_REPLY_MAX_LEN);
   assert.equal(classifyInfraReply(recovered), null);
+});
+
+test("the fallback model comes from the table of models in nucleus.toml (ADR-049 C2)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fallback-"));
+  assert.equal(fallbackModel(dir), null, "no nucleus.toml: no fallback retry");
+  const provider =
+    '[[models.provider]]\nname = "anthropic"\nrunner = "claude-code"\nmain_vendor = true\n' +
+    'no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }\nallowed = ["fb-model"]\n';
+  writeFileSync(join(dir, "nucleus.toml"), `[models]\nclaude_code_fallback = "fb-model"\n${provider}`);
+  assert.equal(fallbackModel(dir), "fb-model");
+  // A model the claude-code provider does not allow is not used.
+  writeFileSync(join(dir, "nucleus.toml"), `[models]\nclaude_code_fallback = "other"\n${provider}`);
+  assert.equal(fallbackModel(dir), null);
+  // The removed variable is not read.
+  process.env.NUCLEUS_CLAUDE_FALLBACK_MODEL = "from-env";
+  writeFileSync(join(dir, "nucleus.toml"), "[other]\nx = 1\n");
+  assert.equal(fallbackModel(dir), null);
+  delete process.env.NUCLEUS_CLAUDE_FALLBACK_MODEL;
 });

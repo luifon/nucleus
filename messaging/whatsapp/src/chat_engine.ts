@@ -54,7 +54,6 @@ import {
   MAX_TYPED_PROMPT_BYTES,
   arrivedPasted,
   classifyInfraReply,
-  fallbackModel,
   paneAwaitingChoice,
   sanitizeForTyping,
   splitRotationReply,
@@ -112,6 +111,9 @@ export interface EngineSession {
   close(): Promise<void>;
   sendKey(key: string): Promise<void>;
   capturePane(): Promise<string>;
+  /** The fallback model of the session's workspace ([models]
+   *  claude_code_fallback); null: none, the session is dropped. */
+  fallback(): string | null;
   respawnOnFallback(model: string): Promise<void>;
 }
 
@@ -1215,7 +1217,9 @@ class ChatActor {
         try {
           await this.pumpIdle();
           if (infra === "model-unavailable" && this.session) {
-            await this.session.respawnOnFallback(fallbackModel()).catch(() => this.dropSession());
+            const fb = this.session.fallback();
+            if (fb === null) this.dropSession();
+            else await this.session.respawnOnFallback(fb).catch(() => this.dropSession());
             if (this.session) {
               // The relaunch killed the window and its background commands.
               this.loseBackground("relaunched on the fallback model");

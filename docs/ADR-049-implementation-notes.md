@@ -1,5 +1,16 @@
 # ADR-049 implementation notes
 
+## Rules for builders
+
+- One cargo target folder per checkout (`CARGO_TARGET_DIR`). Cargo names a
+  workspace's build units by paths relative to the workspace root and
+  decides freshness by file times, so two checkouts of this workspace that
+  share a target folder can each run the other's test binaries. Found
+  during package C2 (2026-11-19): a test run in one worktree listed the
+  other worktree's tests. Results produced with a shared folder are run
+  again in a folder of their own.
+- One heavy build at a time on a machine; every test run has a time limit.
+
 ## The test instance (§6 step 2)
 
 A test instance is a second, complete Nucleus instance on another machine,
@@ -4348,3 +4359,189 @@ pull request, which a person opens before anything is merged.
 - The run-state table test lists the three new events (`sandbox_setup`,
   `earlier_pr_found`, `publication_unclear`) and the two new holdable
   states.
+
+## Package C2: the model table
+
+One table says which runner and model each level uses (ADR-049 §4.1,
+§4.2). Built from the capacity plan's C2 with rulings D2.1–D2.4.
+
+### The settings as built
+
+`[models]` in `nucleus.toml` (D2.3), checked at load by
+`models::ModelsConfig::validate` (`core/src/models.rs`):
+
+- `claude_code_fallback`: the Claude Code runner's fallback model; must be
+  in the `allowed` list of a `claude-code` provider. Unset: no fallback
+  retry.
+- `[[models.provider]]`: `name`, `runner` (`claude-code`, `codex`),
+  `main_vendor`, `no_training = { checked_on, source }` (required),
+  `allowed`, `max_sessions` (0 = no limit beyond `[tasks]`).
+- `[[models.level]]`: `level` and `use = [{ provider, model?, reason?,
+  review_on? }]`, first choice first. An entry that names a model needs
+  `reason` and `review_on` (D2.4); one without a model uses the program's
+  default.
+- Without `[[models.level]]` every level is Claude Code with the program's
+  default model (D2.1). The committed example is that table plus the
+  fallback model.
+- Refusals, each a code-owned text that starts with its rule:
+  `models-level-missing`, `-level-unknown`, `-level-twice`,
+  `-level-empty`, `-provider-unnamed`, `-provider-twice`,
+  `-provider-unknown`, `-runner-unknown`, `-runner-no-tasks` (a runner
+  without a window: Codex until C3), `-no-training`, `-bad-date`,
+  `-model-not-allowed`, `-pin-without-reason`, `-not-main-vendor` (lead and
+  hard only on a main vendor), `-fallback-not-allowed`. Unknown keys in
+  `[models]` are refused too. `nucleus instance check` prints a refused
+  `nucleus.toml` as `Settings refused: …` and exits 1.
+- Removed: `[distiller] model`, `[gmail] classifier_model` (an older file
+  that sets them loads; the keys are ignored), `NUCLEUS_CLAUDE_FALLBACK_MODEL`
+  and the literal fallback model in `claude_session.rs` and
+  `claude_session.ts`, `work::levels::session_for_level` and its test
+  override. `work::levels` keeps the level names and the level link.
+
+### Where the choice is made and stored
+
+- Made at dispatch by `pipeline::choose_session(ctx, level)`, which reads
+  the workspace's table and the sessions each provider runs now (tasks
+  queued or running with its `provider` link) and calls
+  `models::choose`: the level's first entry whose provider is under
+  `max_sessions`, else the next. When every entry is full the start
+  waits for a later tick (the lead through `SlotTaken`, a builder and the
+  reviewer by not claiming).
+- Callers: the lead task (`run_states::start_lead_task`, level `lead`; the
+  lead had no level before), every builder (`run::start_builder`, the
+  item's level: plan items `hard`/`simple`, fix items `hard`, resolve items
+  `lead`), the reviewer (`run::start_reviewer`, `hard`).
+- Stored in the task's links `level`, `runner`, `model` (`default` for the
+  program's default), `provider` (absent for the built-in default), in
+  tasks.db, which is cloned to workers; and in work.db `level_choices`
+  (run, item, task, role, level, provider, runner, model, position, why,
+  time) and, for the lead, `runs.lead_runner`, `runs.lead_model`.
+- The worker (`tasks::with_recorded_choice`, which replaces
+  `with_task_level`) starts exactly the recorded runner and model
+  (`models::recorded`). A recorded runner this build does not know, or one
+  that cannot run task sessions, fails the task with
+  `task-runner-unknown:` / `task-runner-no-tasks:`; nothing is started on
+  another runner. A task with only a level link (created before C2) starts
+  as before: Claude Code, the default model.
+- Recorded after the start: `tasks.model` (the started model), written
+  with `tasks.runner`; `tasks.answered_model`, from the first assistant
+  record of the transcript; `items.builder_model` and `run_reviews.model`,
+  copied from the task as the runner is.
+- Shown: `nucleus work show` (lead and per item: runner, model), the run
+  page (lead line and per item, plain text), `nucleus models show` (the
+  table and the latest choice per level).
+
+### Sessions without a level and the fallback
+
+Bots, reminder fires, learner reviews, interpreters and the second reviewer
+keep the program's default model (D2.2). Their only use of the table is
+the fallback model: Rust `claude_session::fallback_model(root)` and the
+bot's `fallbackModel(workspaceRoot)` read `[models] claude_code_fallback`
+of the session's workspace (the state root for task sessions). The bot
+reads the key itself and accepts it only when a `claude-code` provider
+allows it.
+
+### Tasks on nodes
+
+A node starts its worker with no runner or model in the request
+(`node::SpawnWorker`; `node/` is unchanged by this package). The worker
+therefore refuses to send a task to a node when its recorded choice is
+anything other than Claude Code with the default model
+(`task-choice-on-node:`). Before C2 a builder on a node ignored its level
+the same way, without a refusal.
+
+### "Nothing else names a model"
+
+`models::tests::no_source_outside_the_table_names_a_model` reads every
+Rust and TypeScript file of the repository and refuses a model id
+(`claude-<family>-<n>`, `gpt-<n>`, `gemini-<n>`, `o<n>-mini|pro`,
+`codex-mini`) and the removed names `session_for_level` and
+`NUCLEUS_CLAUDE_FALLBACK_MODEL`. Exempt, and why:
+
+- `core/src/models.rs` and its tests: the table.
+- Every test: files named `tests.rs` or `*.test.ts(x)`, folders named
+  `tests`, and a Rust file from its first `#[cfg(test)]` on (the test
+  module). The Claude Code error banners that tests reproduce name a
+  model, and the usage readers' tests read transcripts that name one.
+- `core/src/usage/pricing.rs`: prices per model as the vendors publish
+  them, not a choice of model.
+- Generated files, `target`, `node_modules`, `.nucleus`, `memory`.
+
+The first run found two places: a comment in the bot that quoted an error
+banner with a model id, and a doc comment that named the removed function;
+both were changed.
+
+### Functions changed in shared files (for the join with C1)
+
+- `core/src/tasks.rs`: `SCHEMA_V11` and its `MIGRATIONS` entry (tasks.db
+  version 11: `model`, `answered_model`), `with_task_level` replaced by
+  `with_recorded_choice`, new `answered_model` and `node_cannot_start`,
+  `drive_session` (the recorded choice and the `model` column at the
+  start), `drive_remote` (the node refusal), `follow` (the answered
+  model), and the test `the_recorded_choice_reaches_the_session_start…`
+  (replaces `the_level_mapping_reaches_the_session_start`).
+- `core/src/work/store/items.rs`: `RunReview` (field `model`),
+  `ITEM_SETTABLE` (`builder_model`), `record_review` (a `model` argument).
+- work.db migration 27 in `core/src/work/store.rs` (with `record_choice`,
+  `level_choices`, `latest_choices`, `lead_choice`, `item_sessions`).
+
+### Where the plan differs from the code
+
+- "Without a `[models]` table … a live instance does not change at the
+  move": the fallback model does change. The literal fallback is removed,
+  so an instance without `[models] claude_code_fallback` has no fallback
+  retry. The live list below says to set it.
+- The node path: the plan lists `node/` under "must not change" and says
+  the worker starts the recorded choice; a node cannot, so such tasks are
+  refused for nodes (above).
+- The repository-wide test's exemptions: the plan names "the tests and the
+  pricing table"; the test modules inside source files had to be exempt
+  too, and two non-test lines had to change.
+- The model column: the plan's "requested model and the model that
+  answered" are two columns (`model`, `answered_model`).
+- Migration numbers: work.db 27 (26 is the P11 fix round's), tasks.db 11.
+- Every other "exists" statement of the plan that C2 relies on was
+  confirmed (the stub, the links at run.rs and run_states.rs, the
+  worker's level read, the fallback sites, the two unused settings, the
+  run page's `model: None`).
+
+### Decisions beyond the plan
+
+- The table is read from the workspace's `nucleus.toml` at each dispatch
+  (`models::table_at`), since the pipeline context carries only `[work]`;
+  a refused table makes the dispatch step fail with the rule's text.
+- A `provider` link records the provider, for the session counts of
+  `max_sessions`.
+- When every provider of a level is full the session waits; no new state.
+- The reviewer's and the lead's choices are in `level_choices` too (role
+  column).
+
+### Tests
+
+`models::tests` (parsing, every refusal, `choose` over cases, links and
+the recorded read, the workspace read, the committed example, the
+repository-wide test), `tasks::tests::the_recorded_choice_reaches_the_session_start_and_an_unrunnable_runner_is_refused`
+(also the node refusal and the answered model),
+`claude_session::tests::the_fallback_model_comes_from_the_table`,
+`work::pipeline::tests::run::every_run_task_records_the_choice_of_its_level`
+(lead, hard and simple builders, resolve, reviewer, `level_choices`, the
+lead columns), `…::a_fix_item_records_hard_and_without_a_table_the_default`,
+`cmd::instance::settings_tests::a_refused_table_is_reported_with_its_rule`,
+the bot's `model_fallback.test.ts` (the fallback from the table) and a web
+test of the lead and item lines as plain text. The byte-identical
+live-argument tests (Rust and TypeScript) are unchanged and pass.
+
+### Changes for a live instance
+
+- To keep the fallback retry, set `[models] claude_code_fallback` with a
+  `claude-code` provider that allows it; `NUCLEUS_CLAUDE_FALLBACK_MODEL` in
+  `.env` is no longer read.
+- `[distiller] model` and `[gmail] classifier_model` are ignored.
+- tasks.db migration 11 and work.db migration 27 run at the first start.
+- Lead tasks carry `level:lead`; every run task carries `runner`, `model`
+  (and `provider` with a table). The run page and `work show` show runner
+  and model.
+- With a table that names a model other than the default, run tasks are
+  not sent to nodes.
+- The dashboard API and web are deployed together; the WhatsApp bot is
+  rebuilt (its fallback reads `nucleus.toml`).

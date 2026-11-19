@@ -1976,3 +1976,127 @@ async fn a_symbolic_target_or_an_unintended_ref_change_blocks_the_push() {
     assert_eq!(r.run_state(), Some(RS::Blocked));
     assert!(r.error.as_deref().unwrap().contains("push-unverified") && r.error.as_deref().unwrap().contains("refs/heads/side"), "{:?}", r.error);
 }
+
+// ── the table of models at dispatch (ADR-049 C2) ─────────────────────────
+
+/// A table naming one model per level (fake ids).
+fn write_table(f: &Fixture) {
+    std::fs::write(
+        f.ctx.ws.join("nucleus.toml"),
+        r#"[models]
+[[models.provider]]
+name = "main"
+runner = "claude-code"
+main_vendor = true
+no_training = { checked_on = "2026-11-20", source = "https://example.com/terms" }
+allowed = ["m-lead", "m-hard", "m-simple"]
+
+[[models.level]]
+level = "lead"
+use = [{ provider = "main", model = "m-lead", reason = "test", review_on = "2027-01-01" }]
+
+[[models.level]]
+level = "hard"
+use = [{ provider = "main", model = "m-hard", reason = "test", review_on = "2027-01-01" }]
+
+[[models.level]]
+level = "simple"
+use = [{ provider = "main", model = "m-simple", reason = "test", review_on = "2027-01-01" }]
+"#,
+    )
+    .unwrap();
+}
+
+/// The links of task `id` that record its choice.
+async fn choice_links(f: &Fixture, id: &str) -> Vec<(String, String)> {
+    let mut l: Vec<(String, String)> = tasks::links(&f.ctx.tasks_db, id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|l| matches!(l.rel.as_str(), "level" | "runner" | "model" | "provider"))
+        .map(|l| (l.rel, l.target))
+        .collect();
+    l.sort();
+    l
+}
+
+fn expect(level: &str, model: &str) -> Vec<(String, String)> {
+    let mut l = vec![
+        ("level".to_string(), level.to_string()),
+        ("model".to_string(), model.to_string()),
+        ("provider".to_string(), "main".to_string()),
+        ("runner".to_string(), "claude-code".to_string()),
+    ];
+    l.sort();
+    l
+}
+
+/// Every run task records the runner and model of its level, chosen at
+/// dispatch: the lead (level lead), each builder (its item's level), the
+/// resolve item (lead), the reviewer (hard); `level_choices` and the run's
+/// lead columns record them.
+#[tokio::test]
+async fn every_run_task_records_the_choice_of_its_level() {
+    let f = fixture().await;
+    write_table(&f);
+    start_run(&f.ctx, "acme/widget", GOAL).await.unwrap();
+    tick(&f).await;
+    let lead = run1(&f).await.current_task_id.unwrap();
+    assert_eq!(choice_links(&f, &lead).await, expect("lead", "m-lead"));
+    assert_eq!(store::lead_choice(&f.ctx.db, 1).await.unwrap(), Some(("claude-code".to_string(), "m-lead".to_string())));
+    finish_current(&f, TaskStatus::Done, Some(&plan(&[("a", "hard", &[]), ("b", "simple", &[])])), None).await;
+    tick(&f).await;
+    approve_plan(&f.ctx, 1, Some(1), "cli").await.unwrap();
+    tick(&f).await;
+    let its = items(&f).await;
+    assert_eq!(choice_links(&f, its[0].current_task_id.as_deref().unwrap()).await, expect("hard", "m-hard"));
+    assert_eq!(choice_links(&f, its[1].current_task_id.as_deref().unwrap()).await, expect("simple", "m-simple"));
+    // A conflict: the resolve item's builder is of level lead.
+    build_files(&f, "a", &[("shared.txt", Some(b"alpha\n"))]).await;
+    build_files(&f, "b", &[("shared.txt", Some(b"beta\n"))]).await;
+    tick(&f).await;
+    let its = items(&f).await;
+    assert_eq!(its[2].kind, "resolve");
+    assert_eq!(choice_links(&f, its[2].current_task_id.as_deref().unwrap()).await, expect("lead", "m-lead"));
+    build_files(&f, "resolve_2", &[("shared.txt", Some(b"alpha and beta\n"))]).await;
+    tick(&f).await;
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+    let reviewer = run1(&f).await.current_task_id.unwrap();
+    assert_eq!(choice_links(&f, &reviewer).await, expect("hard", "m-hard"));
+    let roles: Vec<(String, String, String)> =
+        store::level_choices(&f.ctx.db, 1).await.unwrap().into_iter().map(|c| (c.role, c.level, c.model)).collect();
+    let r = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(
+        roles,
+        [r("lead", "lead", "m-lead"), r("builder", "hard", "m-hard"), r("builder", "simple", "m-simple"), r("builder", "lead", "m-lead"), r("reviewer", "hard", "m-hard")]
+    );
+}
+
+/// A fix item (failed tests) is of level hard; without a table every task
+/// records Claude Code and the program's default model.
+#[tokio::test]
+async fn a_fix_item_records_hard_and_without_a_table_the_default() {
+    // The build check passes; the tests fail on the joined work.
+    let f = with_build(Some("true"), Some("test ! -f fail.txt")).await;
+    write_table(&f);
+    approved(&f, &plan(&[("a", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("fail.txt", Some(b"x\n"))]).await;
+    tick(&f).await;
+    tick(&f).await;
+    let fix = items(&f).await.into_iter().find(|i| i.kind == "fix").expect("a fix item");
+    assert_eq!(fix.level, "hard");
+    assert_eq!(choice_links(&f, fix.current_task_id.as_deref().expect("its builder runs")).await, expect("hard", "m-hard"));
+
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    let task = items(&f).await[0].current_task_id.clone().unwrap();
+    let mut want = vec![
+        ("level".to_string(), "hard".to_string()),
+        ("model".to_string(), "default".to_string()),
+        ("runner".to_string(), "claude-code".to_string()),
+    ];
+    want.sort();
+    assert_eq!(choice_links(&f, &task).await, want, "no provider link without a table");
+}

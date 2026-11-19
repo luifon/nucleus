@@ -317,7 +317,13 @@ pub(super) async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> 
 /// task. Its title is code-owned.
 async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) -> Result<String> {
     let ev = store::event(&ctx.db, run.event_id).await?;
-    let links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
+    // The lead's session is of level lead (ADR-049 §4.1, C2): the choice
+    // is made here and recorded in the task's links.
+    let Some(choice) = choose_session(ctx, "lead").await? else {
+        return Err(anyhow::Error::new(SlotTaken));
+    };
+    let mut links = vec![("work".to_string(), run.tag()), ("event".to_string(), event_ref(&ev))];
+    links.extend(choice.links("lead"));
     let agent = engineer_agent(ctx, run).await?;
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Planning.as_str()).await? else {
         return Err(anyhow::Error::new(SlotTaken));
@@ -354,6 +360,7 @@ async fn start_lead_task(ctx: &Ctx, run: &Run, brief: String, workdir: &Path) ->
         bail!("run #{} left planning while its lead task was created", run.id);
     }
     store::add_lead_task(&ctx.db, run.id, &task.id).await?;
+    store::record_choice(&ctx.db, run.id, None, &task.id, store::ChoiceRole::Lead, "lead", &choice).await?;
     ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
     tracing::info!(run = run.id, task = task.short_id(), "work: lead task started");
     Ok(task.id)

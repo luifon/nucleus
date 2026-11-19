@@ -47,6 +47,8 @@ pub struct Settings {
     /// `[instance]`: whether this is a test instance (ADR-049 §6 step 2,
     /// `crate::instance`). Off by default.
     pub instance: crate::instance::InstanceConfig,
+    /// `[models]`: the one table of models (ADR-049 §4.2, `crate::models`).
+    pub models: crate::models::ModelsConfig,
 }
 
 /// Public-facing URLs for each tunnel-fronted service. All optional —
@@ -140,15 +142,12 @@ pub struct DiaryConfig {
 pub struct DistillerConfig {
     #[serde(default = "default_distiller_cron")]
     pub cron: String,
-    #[serde(default)]
-    pub model: Option<String>,
 }
 
 impl Default for DistillerConfig {
     fn default() -> Self {
         Self {
             cron: default_distiller_cron(),
-            model: None,
         }
     }
 }
@@ -384,7 +383,6 @@ fn default_news_exclude_title_regex() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GmailConfig {
     pub metabolism_cron: String,
-    pub classifier_model: String,
     pub killlist_auto_promote_threshold: u32,
     pub calendar_default_duration_min: u32,
     /// The Gmail trash account JARVIS operates on. Sourced from
@@ -2936,6 +2934,8 @@ struct TomlConfig {
     sandbox: crate::sandbox::SandboxConfig,
     #[serde(default)]
     instance: crate::instance::InstanceConfig,
+    #[serde(default)]
+    models: crate::models::ModelsConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -3027,6 +3027,7 @@ impl Settings {
         gmail.personal_email = std::env::var("NUCLEUS_PERSONAL_EMAIL").unwrap_or_default();
 
         toml.needs_you.validate().context("loading nucleus.toml")?;
+        toml.models.validate().context("loading nucleus.toml")?;
         toml.work.validate().context("loading nucleus.toml")?;
         toml.work
             .validate_sandbox(&identity.workspace_root, &dirs_home())
@@ -3096,6 +3097,7 @@ impl Settings {
             nodes: crate::config::NodesConfig { test_instance: toml.instance.test, ..toml.nodes },
             vault_sync: toml.vault_sync,
             instance: toml.instance,
+            models: toml.models,
         })
     }
 
@@ -3667,10 +3669,10 @@ mod distiller_config_tests {
 
     #[test]
     fn new_distiller_shape_loads() {
-        let cfg: DistillerConfig =
-            toml::from_str("cron = \"30 3 * * *\"\nmodel = \"claude-sonnet-4-6\"").unwrap();
+        // The removed `model` key (ADR-049 C2: no setting outside the table
+        // names a model) is ignored in an older file.
+        let cfg: DistillerConfig = toml::from_str("cron = \"30 3 * * *\"\nmodel = \"x\"").unwrap();
         assert_eq!(cfg.cron, "30 3 * * *");
-        assert_eq!(cfg.model.as_deref(), Some("claude-sonnet-4-6"));
     }
 
     #[test]

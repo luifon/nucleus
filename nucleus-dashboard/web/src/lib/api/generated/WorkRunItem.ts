@@ -17,11 +17,12 @@ title: string, level: string, state: string,
  */
 node: string | null,
 /**
- * The runner its builder ran in; `None`: not recorded.
+ * The runner of its latest builder (the choice made at dispatch, or the
+ * recorded builder's); `None`: not recorded.
  */
 runner: string | null,
 /**
- * The model; `None` until the model table records it.
+ * The model the same way (`default`: the program's default model).
  */
 model: string | null, attempts: number, build_status: string | null, head_sha: string | null, join_sha: string | null,
 /**

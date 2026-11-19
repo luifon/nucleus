@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
+import { parse as parseTomlStrict } from "smol-toml";
 import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
 
 const execAsync = promisify(exec);
@@ -210,9 +211,15 @@ export class Session implements AgentRun {
     // error banner for the full timeout — the banner isn't an assistant
     // turn, so transcript-tailing never sees it). Both attempts kill their
     // window on any failure so retries can't leak windows.
-    const fb = fallbackModel();
     let target = await launchWindow(opts, sessionId, resuming, windowName, undefined);
     if (target === null) {
+      const fb = fallbackModel(opts.workspaceRoot);
+      if (fb === null) {
+        throw new Error(
+          "session spawn: the configured/default model is unavailable and no fallback model is set " +
+            "([models] claude_code_fallback in nucleus.toml)",
+        );
+      }
       console.error(
         `whatsapp: session spawn — configured/default model unavailable, retrying with fallback ${fb}`,
       );
@@ -220,7 +227,7 @@ export class Session implements AgentRun {
       if (target === null) {
         throw new Error(
           `session spawn: both the configured/default model and the fallback model ${fb} are ` +
-            `unavailable (set NUCLEUS_CLAUDE_FALLBACK_MODEL to a model you can use)`,
+            `unavailable (set [models] claude_code_fallback to a model you can use)`,
         );
       }
     }
@@ -282,7 +289,7 @@ export class Session implements AgentRun {
     // The session booted clean and died at INFERENCE time, so launchWindow's
     // boot-pane check saw nothing wrong and the banner arrived as the turn's
     // reply. Callers then posted it as content: on 2026-08-24 one fire sent
-    // "issue with the selected model (claude-fable-5)" and another sent an
+    // "issue with the selected model (<model id>)" and another sent an
     // ENOTFOUND, each in place of the report it owed the operator.
     //
     // Fix what can be fixed, re-ask once, and never return the banner.
@@ -299,7 +306,10 @@ export class Session implements AgentRun {
       throw new Error(`ask: ${what} — no reply was produced`);
     }
     if (kind === "model-unavailable") {
-      const fb = fallbackModel();
+      const fb = this.fallback();
+      if (fb === null) {
+        throw new Error(`ask: ${what} — no reply was produced, and no fallback model is set ([models] claude_code_fallback)`);
+      }
       console.error(`whatsapp: ${what} — relaunching on fallback ${fb} and re-asking once`);
       await this.respawnOnFallback(fb);
     } else {
@@ -319,6 +329,11 @@ export class Session implements AgentRun {
       );
     }
     return retry;
+  }
+
+  /** The fallback model for this session's workspace (`fallbackModel`). */
+  fallback(): string | null {
+    return fallbackModel(this.workspaceRoot);
   }
 
   /** Kill this session's window and relaunch it on `model`, resuming the same
@@ -531,12 +546,27 @@ export async function ensureTmuxAccountEnv(server: string[], account: string | n
   }
 }
 
-/** Fallback model for spawned sessions when the configured/default model is
- *  unavailable (fable-5 incident 2026-06-13). Mirrors core's fallback_model;
- *  default is the stable Opus the error banner itself recommends. */
-export function fallbackModel(): string {
-  const v = process.env.NUCLEUS_CLAUDE_FALLBACK_MODEL?.trim();
-  return v ? v : "claude-opus-4-8";
+/** The Claude Code runner's fallback model for sessions of the workspace at
+ *  `workspaceRoot` (fable-5 incident 2026-06-13): `[models]
+ *  claude_code_fallback` in its nucleus.toml, the one table of models
+ *  (ADR-049 C2; core's `models::claude_code_fallback`). Only a model listed
+ *  in the `allowed` of a claude-code provider counts. null: no fallback
+ *  retry (no file, no key, a model not allowed, an unreadable file). */
+export function fallbackModel(workspaceRoot: string): string | null {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseTomlStrict(readFileSync(path.join(workspaceRoot, "nucleus.toml"), "utf-8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const models = parsed.models as Record<string, unknown> | undefined;
+  const fb = models?.claude_code_fallback;
+  if (typeof fb !== "string" || fb.trim() === "") return null;
+  const providers = Array.isArray(models?.provider) ? (models!.provider as Record<string, unknown>[]) : [];
+  const allowed = providers.some(
+    (p) => p?.runner === "claude-code" && Array.isArray(p.allowed) && (p.allowed as unknown[]).includes(fb),
+  );
+  return allowed ? fb : null;
 }
 
 /** True if the pane shows a fatal model-unavailable banner — booted but

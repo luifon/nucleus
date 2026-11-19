@@ -141,6 +141,9 @@ class FakeSession implements EngineSession {
   async capturePane(): Promise<string> {
     return "❯ ";
   }
+  fallback(): string | null {
+    return null;
+  }
   async respawnOnFallback(): Promise<void> {}
 }
 

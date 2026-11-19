@@ -451,6 +451,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 24, name: "push intent target", step: crate::migrate::Step::Sql(SCHEMA_V24) },
     crate::migrate::Migration { version: 25, name: "issue runs on the run states", step: crate::migrate::Step::Rust(v25::schema_v25) },
     crate::migrate::Migration { version: 26, name: "publication lookups and the sandbox proof version", step: crate::migrate::Step::Sql(SCHEMA_V26) },
+    crate::migrate::Migration { version: 27, name: "the model table's choices", step: crate::migrate::Step::Sql(SCHEMA_V27) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -672,6 +673,33 @@ ALTER TABLE runs ADD COLUMN tests_sandboxed INTEGER NOT NULL DEFAULT 0;";
 /// ref name), stored with its commit, so its meaning does not depend on the
 /// settings or the applied mode after a restart.
 const SCHEMA_V24: &str = "ALTER TABLE runs ADD COLUMN push_target TEXT;";
+
+/// Migration 27 (ADR-049 C2, the model table):
+/// - `items.builder_model`, `run_reviews.model`: the model the builder's or
+///   reviewer's session started with, copied from its task as the runner is;
+/// - `runs.lead_runner`, `runs.lead_model`: the latest lead turn's choice;
+/// - `level_choices`: every choice made at dispatch (run, item, task, role,
+///   level, provider, runner, model, position in the level's entries, why),
+///   for the per-model record and the fallback rule (C6).
+const SCHEMA_V27: &str = "ALTER TABLE items ADD COLUMN builder_model TEXT;
+ALTER TABLE run_reviews ADD COLUMN model TEXT;
+ALTER TABLE runs ADD COLUMN lead_runner TEXT;
+ALTER TABLE runs ADD COLUMN lead_model TEXT;
+CREATE TABLE level_choices (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id     INTEGER NOT NULL REFERENCES runs(id),
+    item_id    INTEGER REFERENCES items(id),
+    task_id    TEXT NOT NULL,
+    role       TEXT NOT NULL CHECK (role IN ('lead', 'builder', 'reviewer')),
+    level      TEXT NOT NULL CHECK (level IN ('lead', 'hard', 'simple')),
+    provider   TEXT,
+    runner     TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    position   INTEGER NOT NULL,
+    why        TEXT NOT NULL,
+    chosen_at  TEXT NOT NULL
+);
+CREATE INDEX idx_level_choices_run ON level_choices(run_id, id);";
 
 /// Migration 26 (ADR-049 P11 fix round):
 /// - `runs.publication_lookup` (review P11-02): the old pull-request branch
@@ -1400,6 +1428,128 @@ pub async fn viewed_within(pool: &SqlitePool, id: i64, secs: i64) -> Result<bool
     Ok(at
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() < secs))
+}
+
+/// The session a run task was dispatched with (ADR-049 C2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceRole {
+    Lead,
+    Builder,
+    Reviewer,
+}
+
+impl ChoiceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChoiceRole::Lead => "lead",
+            ChoiceRole::Builder => "builder",
+            ChoiceRole::Reviewer => "reviewer",
+        }
+    }
+}
+
+/// Record a choice made at dispatch (`level_choices`), in one transaction
+/// with, for a lead turn, the run's `lead_runner` and `lead_model`.
+pub async fn record_choice(
+    pool: &SqlitePool,
+    run_id: i64,
+    item_id: Option<i64>,
+    task_id: &str,
+    role: ChoiceRole,
+    level: &str,
+    choice: &crate::models::Choice,
+) -> Result<()> {
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO level_choices (run_id, item_id, task_id, role, level, provider, runner, model, position, why, chosen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )
+    .bind(run_id)
+    .bind(item_id)
+    .bind(task_id)
+    .bind(role.as_str())
+    .bind(level)
+    .bind(&choice.provider)
+    .bind(choice.runner.as_str())
+    .bind(choice.model_label())
+    .bind(choice.position as i64)
+    .bind(&choice.why)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    if role == ChoiceRole::Lead {
+        sqlx::query("UPDATE runs SET lead_runner = ?2, lead_model = ?3 WHERE id = ?1")
+            .bind(run_id)
+            .bind(choice.runner.as_str())
+            .bind(choice.model_label())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A recorded choice (`level_choices`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LevelChoice {
+    pub run_id: i64,
+    pub item_id: Option<i64>,
+    pub task_id: String,
+    pub role: String,
+    pub level: String,
+    pub provider: Option<String>,
+    pub runner: String,
+    pub model: String,
+    pub position: i64,
+    pub why: String,
+    pub chosen_at: String,
+}
+
+/// Every choice of run `run_id`, oldest first.
+pub async fn level_choices(pool: &SqlitePool, run_id: i64) -> Result<Vec<LevelChoice>> {
+    Ok(sqlx::query_as(
+        "SELECT run_id, item_id, task_id, role, level, provider, runner, model, position, why, chosen_at
+           FROM level_choices WHERE run_id = ?1 ORDER BY id",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The latest choice per level, over every run (`nucleus models show`).
+pub async fn latest_choices(pool: &SqlitePool) -> Result<Vec<LevelChoice>> {
+    Ok(sqlx::query_as(
+        "SELECT run_id, item_id, task_id, role, level, provider, runner, model, position, why, chosen_at
+           FROM level_choices WHERE id IN (SELECT MAX(id) FROM level_choices GROUP BY level) ORDER BY level",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The runner and model of each item of run `run_id`, by item id: the
+/// latest choice made for it at dispatch, else (an item from before the
+/// table) the recorded builder's runner and model; `None` parts are not
+/// recorded.
+pub async fn item_sessions(pool: &SqlitePool, run_id: i64) -> Result<std::collections::HashMap<i64, (Option<String>, Option<String>)>> {
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT i.id, COALESCE(c.runner, i.builder_runner), COALESCE(c.model, i.builder_model)
+           FROM items i LEFT JOIN level_choices c ON c.id = (SELECT MAX(id) FROM level_choices WHERE item_id = i.id)
+          WHERE i.run_id = ?1",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id, r, m)| (id, (r, m))).collect())
+}
+
+/// The lead's runner and model of run `id` (`runs.lead_runner`,
+/// `lead_model`); `None` before its first lead turn. Read on its own, as
+/// [`publication_lookup`] is.
+pub async fn lead_choice(pool: &SqlitePool, id: i64) -> Result<Option<(String, String)>> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT lead_runner, lead_model FROM runs WHERE id = ?1").bind(id).fetch_optional(pool).await?;
+    Ok(row.and_then(|(r, m)| Some((r?, m.unwrap_or_else(|| crate::models::DEFAULT_MODEL.into())))))
 }
 
 /// The old pull-request branch migration 26 marked run `id` with (review

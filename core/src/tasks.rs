@@ -583,6 +583,13 @@ ALTER TABLE tasks ADD COLUMN requirements TEXT";
 /// task on a node, or before v10).
 const SCHEMA_V10: &str = "ALTER TABLE tasks ADD COLUMN runner TEXT";
 
+/// v11 (ADR-049 C2, the model table): `model`, the model the task's
+/// session was started with (`default`: the program's default), written
+/// with `runner` at the start; `answered_model`, the model named by the
+/// session's first assistant record in its transcript.
+const SCHEMA_V11: &str = "ALTER TABLE tasks ADD COLUMN model TEXT;
+ALTER TABLE tasks ADD COLUMN answered_model TEXT;";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
@@ -642,6 +649,11 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
         version: 10,
         name: "the runner a task's session started with",
         step: crate::migrate::Step::Sql(SCHEMA_V10),
+    },
+    crate::migrate::Migration {
+        version: 11,
+        name: "the model a task's session started with and the one that answered",
+        step: crate::migrate::Step::Sql(SCHEMA_V11),
     },
 ];
 
@@ -1602,21 +1614,61 @@ pub fn worker_posture(settings: &Settings, profile: WorkerProfile) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A builder task of a run carries its item's level (ADR-049 P5): its
-/// session starts in the runner and model the level maps to
-/// ([`crate::work::levels::session_for_level`]). Other tasks keep `profile`.
-async fn with_task_level(pool: &SqlitePool, task_id: &str, profile: SessionProfile) -> Result<SessionProfile> {
-    let level: Option<String> = sqlx::query_scalar("SELECT target FROM task_links WHERE task_id = ?1 AND rel = ?2")
+/// A run task records the runner and model chosen at dispatch in its links
+/// (ADR-049 C2, `crate::models`): its session starts with exactly those. A
+/// task that records a runner this build cannot run is refused with the
+/// named reason, never started on another runner. Other tasks keep
+/// `profile`.
+async fn with_recorded_choice(pool: &SqlitePool, task_id: &str, profile: SessionProfile) -> Result<SessionProfile> {
+    let links: Vec<(String, String)> = sqlx::query_as(
+        "SELECT rel, target FROM task_links WHERE task_id = ?1 AND rel IN (?2, ?3, ?4)",
+    )
+    .bind(task_id)
+    .bind(crate::work::levels::LEVEL_LINK)
+    .bind(crate::models::RUNNER_LINK)
+    .bind(crate::models::MODEL_LINK)
+    .fetch_all(pool)
+    .await?;
+    Ok(match crate::models::recorded(&links)? {
+        Some((runner, model)) => profile.runner_and_model(runner, model),
+        None => profile,
+    })
+}
+
+/// Why a node cannot start task `task_id` as recorded (ADR-049 C2): a
+/// recorded runner other than Claude Code, or a model other than the
+/// program's default; `None` when it can.
+async fn node_cannot_start(pool: &SqlitePool, task_id: &str) -> Result<Option<String>> {
+    let links: Vec<(String, String)> = sqlx::query_as("SELECT rel, target FROM task_links WHERE task_id = ?1 AND rel IN (?2, ?3, ?4)")
         .bind(task_id)
         .bind(crate::work::levels::LEVEL_LINK)
-        .fetch_optional(pool)
+        .bind(crate::models::RUNNER_LINK)
+        .bind(crate::models::MODEL_LINK)
+        .fetch_all(pool)
         .await?;
-    Ok(match level {
-        Some(level) => {
-            let (runner, model) = crate::work::levels::session_for_level(&level);
-            profile.runner_and_model(runner, model)
+    Ok(match crate::models::recorded(&links)? {
+        None | Some((crate::runner::RunnerId::ClaudeCode, None)) => None,
+        Some((runner, model)) => Some(format!(
+            "task-choice-on-node: the task records the runner {} and the model {}, which a node cannot start in this build \
+             (a node starts Claude Code with the program's default model); it is not started on another runner or model",
+            runner.as_str(),
+            model.as_deref().unwrap_or(crate::models::DEFAULT_MODEL)
+        )),
+    })
+}
+
+/// The model named by the first assistant record in `chunk` (a transcript
+/// part), as the usage reader reads it (`usage::claude`).
+fn answered_model(chunk: &str) -> Option<String> {
+    chunk.lines().find_map(|l| {
+        if !l.contains("\"assistant\"") {
+            return None;
         }
-        None => profile,
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        if v.get("type")?.as_str()? != "assistant" {
+            return None;
+        }
+        v.get("message")?.get("model")?.as_str().filter(|m| !m.is_empty() && !m.starts_with('<')).map(str::to_string)
     })
 }
 
@@ -1645,12 +1697,13 @@ async fn drive_session(
         sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
     let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });
     let mut profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
-    profile = with_task_level(pool, &task.id, profile).await?;
+    profile = with_recorded_choice(pool, &task.id, profile).await?;
     let brief = worker_message(task);
 
     // The runner this session starts with, recorded with the session
     // (review P9-06).
     let runner = profile.spawn_options().runner.as_str();
+    let model = profile.spawn_options().model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into());
     // Spawn and type the brief under supervision: a cancel, the runtime
     // limit or a lost row stops the setup too, and the heartbeat continues.
     let setup = async {
@@ -1664,13 +1717,14 @@ async fn drive_session(
             }
         };
         let recorded = sqlx::query(
-            "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4, runner = ?5 WHERE id = ?1",
+            "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4, runner = ?5, model = ?6 WHERE id = ?1",
         )
         .bind(&task.id)
         .bind(session.session_id())
         .bind(tmux_target)
         .bind(transcript_path)
         .bind(runner)
+        .bind(&model)
         .execute(pool)
         .await;
         if let Err(e) = recorded {
@@ -2007,6 +2061,13 @@ async fn drive_remote(
         tokio::fs::create_dir_all(dir).await?;
     }
     let brief = worker_message(task);
+    // A node starts its worker in Claude Code with the program's default
+    // model: its request carries no runner and no model (ADR-049 C2 leaves
+    // `node/` unchanged). A task that records another choice is refused
+    // here, never started on another runner or model.
+    if let Some(why) = node_cannot_start(pool, &task.id).await? {
+        bail!("{why}");
+    }
     // A task with a working directory reaches a node only when that folder
     // is on the node (`remote_workdir`); the node checks it against its
     // `[nodes] workdir_roots`.
@@ -2310,11 +2371,22 @@ async fn follow(
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
     let mut turns = Turns::new(session.session_id());
+    let mut answered = false;
     loop {
         // Read what the session appended.
         match read_from(&transcript, offset, identity).await {
             Read::Data(chunk, end) => {
                 offset = end;
+                if !answered {
+                    if let Some(m) = answered_model(&chunk) {
+                        sqlx::query("UPDATE tasks SET answered_model = ?2 WHERE id = ?1 AND answered_model IS NULL")
+                            .bind(&task.id)
+                            .bind(&m)
+                            .execute(pool)
+                            .await?;
+                        answered = true;
+                    }
+                }
                 for ev in tracker.feed(&chunk) {
                     if let Some(o) = turns.on(workspace_root, pool, task, ev).await? {
                         return Ok(o);
@@ -3210,13 +3282,15 @@ mod tests {
         assert!(body.ends_with(&delivered.join("\n")), "{body}");
     }
 
-    /// Review P5 (weak test): a distinct level mapping, injected, reaches the
-    /// options the builder's session starts with; a task without a level
-    /// keeps its profile's runner.
+    /// ADR-049 C2: the runner and model recorded in a task's links at
+    /// dispatch reach the session start exactly; a task with only a level
+    /// link (from before the table) starts as before; a task without links
+    /// keeps its profile; a recorded runner this build cannot run is refused
+    /// with the named reason and nothing is started on another runner.
     #[tokio::test]
-    async fn the_level_mapping_reaches_the_session_start() {
+    async fn the_recorded_choice_reaches_the_session_start_and_an_unrunnable_runner_is_refused() {
         let (_d, pool) = temp_pool().await;
-        let mk = |links: Vec<(String, String)>| NewTask {
+        let mk = |links: Vec<(&str, &str)>| NewTask {
             kind: "work-build".into(),
             title: "t".into(),
             brief: "b".into(),
@@ -3224,15 +3298,21 @@ mod tests {
             origin_ref: None,
             parent_id: None,
             requested_by: "pipeline".into(),
-            links,
+            links: links.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
             workdir: None,
             profile: WorkerProfile::Code,
             agent: None,
             host_pin: None,
             requirements: Default::default(),
         };
-        let with = create(&pool, mk(vec![(crate::work::levels::LEVEL_LINK.into(), "hard".into())]), &Scope::Operator).await.unwrap();
+        use crate::models::{MODEL_LINK, RUNNER_LINK};
+        use crate::work::levels::LEVEL_LINK;
+        let chosen = create(&pool, mk(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "model-of-hard")]), &Scope::Operator).await.unwrap();
+        let default = create(&pool, mk(vec![(LEVEL_LINK, "simple"), (RUNNER_LINK, "claude-code"), (MODEL_LINK, "default")]), &Scope::Operator).await.unwrap();
+        let level_only = create(&pool, mk(vec![(LEVEL_LINK, "hard")]), &Scope::Operator).await.unwrap();
         let without = create(&pool, mk(vec![]), &Scope::Operator).await.unwrap();
+        let unknown = create(&pool, mk(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "a-runner-of-a-later-build"), (MODEL_LINK, "m")]), &Scope::Operator).await.unwrap();
+        let no_tasks = create(&pool, mk(vec![(LEVEL_LINK, "hard"), (RUNNER_LINK, "codex"), (MODEL_LINK, "m")]), &Scope::Operator).await.unwrap();
         let ws = std::path::PathBuf::from("/tmp/ws");
         let claude = crate::config::ClaudeConfig {
             binary: "claude".into(),
@@ -3241,12 +3321,32 @@ mod tests {
             sandbox: Default::default(),
         };
         let ctx = crate::session_profile::ProfileContext { workspace_root: &ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
-        crate::work::levels::OVERRIDE.with(|o| o.set(Some(|l| (crate::runner::RunnerId::Codex, Some(format!("model-for-{l}"))))));
-        let (spawn, _) = with_task_level(&pool, &with.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap().into_parts();
-        assert_eq!((spawn.runner, spawn.model.as_deref()), (crate::runner::RunnerId::Codex, Some("model-for-hard")));
-        let (spawn, _) = with_task_level(&pool, &without.id, SessionProfile::one_shot_utility(&ctx)).await.unwrap().into_parts();
-        assert_eq!((spawn.runner, spawn.model), (crate::runner::RunnerId::ClaudeCode, None));
-        crate::work::levels::OVERRIDE.with(|o| o.set(None));
+        let start = |id: String| {
+            let pool = pool.clone();
+            let p = SessionProfile::one_shot_utility(&ctx);
+            async move { with_recorded_choice(&pool, &id, p).await.map(|p| p.into_parts().0) }
+        };
+        let s = start(chosen.id.clone()).await.unwrap();
+        assert_eq!((s.runner, s.model.as_deref()), (crate::runner::RunnerId::ClaudeCode, Some("model-of-hard")));
+        let s = start(default.id.clone()).await.unwrap();
+        assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
+        let s = start(level_only.id.clone()).await.unwrap();
+        assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
+        let s = start(without.id.clone()).await.unwrap();
+        assert_eq!((s.runner, s.model), (crate::runner::RunnerId::ClaudeCode, None));
+        let Err(e) = start(unknown.id.clone()).await else { panic!("an unknown runner is refused") };
+        assert!(format!("{e:#}").starts_with("task-runner-unknown:"), "{e:#}");
+        let Err(e) = start(no_tasks.id.clone()).await else { panic!("a runner without task sessions is refused") };
+        assert!(format!("{e:#}").starts_with("task-runner-no-tasks:"), "{e:#}");
+        // A node starts only Claude Code with the default model.
+        assert!(node_cannot_start(&pool, &chosen.id).await.unwrap().unwrap().starts_with("task-choice-on-node:"));
+        assert_eq!(node_cannot_start(&pool, &default.id).await.unwrap(), None);
+        assert_eq!(node_cannot_start(&pool, &without.id).await.unwrap(), None);
+        assert_eq!(
+            answered_model("{\"type\":\"user\"}\n{\"type\":\"assistant\",\"message\":{\"model\":\"m-1\",\"content\":[]}}\n").as_deref(),
+            Some("m-1")
+        );
+        assert_eq!(answered_model("{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\"}}\n"), None);
     }
 
     // ── nodes (ADR-047) ──

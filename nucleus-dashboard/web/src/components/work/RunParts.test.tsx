@@ -74,6 +74,7 @@ describe("the run's parts", () => {
     expect(html).toContain("runner claude");
     expect(html).toContain("runner not recorded");
     expect(html).toContain("model not recorded");
+    expect(html).toContain("lead: runner not recorded · model not recorded");
     expect([...html.matchAll(/data-item-state[^>]*>([a-z]+)</g)].map((m) => m[1])).toEqual(["joined", "conflict", "building"]);
     expect(html).toContain("after #1");
     expect(html).toContain("2 attempts");
@@ -224,5 +225,20 @@ describe("agent-produced text is rendered literally", () => {
     const html = render(<ItemDetails detail={detail} now={Date.parse("2026-11-19T10:00:00Z")} busy={false} act={async () => true} />);
     noMarkup(html);
     expect(html.split("&lt;b&gt;tag&lt;/b&gt;").length - 1).toBe(3);
+  });
+});
+
+describe("runner and model (ADR-049 C2)", () => {
+  test("each item's and the lead's runner and model are plain text", () => {
+    const v = fixtureRunView({
+      items: [fixtureRunItem({ runner: "claude-code", model: "m-<b>hard</b>" })],
+      lead_runner: "claude-code",
+      lead_model: "default",
+    });
+    const html = render(<RunParts run={fixtureItem()} view={v} />);
+    expect(html).toContain("lead: runner claude-code · model default");
+    expect(html).toContain("runner claude-code");
+    expect(html).toContain("model m-&lt;b&gt;hard&lt;/b&gt;");
+    expect(html).not.toContain("<b>hard");
   });
 });

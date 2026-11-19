@@ -151,7 +151,8 @@ async fn clear_stale_claim(ctx: &Ctx, item: &store::Item, claim: &str) -> Result
 
 /// Start the builder of a ready item: claim its slot (compare-and-set), make
 /// its clone at its base, create the task (engineer profile, profile `code`,
-/// the level as the link `level:<level>`, the claim as the link
+/// the level and the runner and model chosen for it as the links `level:`,
+/// `runner:`, `model:` and `provider:` (ADR-049 C2), the claim as the link
 /// `claim:<claim>`), record it (`ready → building`) and launch it. False
 /// when another process claimed the item first.
 async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store::Item]) -> Result<bool> {
@@ -159,6 +160,9 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
     // builder's brief is built; a second read right before its task starts.
     let what = format!("item {}'s builder", item.seq);
     let Some((goal, first)) = agent_source(ctx, run, &what).await? else { return Ok(false) };
+    // The runner and model of the item's level (ADR-049 C2), chosen here
+    // and recorded in the task's links; none free: the item waits.
+    let Some(choice) = choose_session(ctx, &item.level).await? else { return Ok(false) };
     let Some(claim) = store::claim_item_slot(&ctx.db, item.id).await? else { return Ok(false) };
     // Where the item builds (P8): here, on a node, or later.
     let node = match super::remote::place_item(ctx, run, item).await {
@@ -240,13 +244,16 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
                 origin_ref: Some(format!("work:{}", run.id)),
                 parent_id: run.last_task_id.clone(),
                 requested_by: "pipeline".into(),
-                links: vec![
-                    ("work".to_string(), run.tag()),
-                    ("event".to_string(), event_ref(&ev)),
-                    ("item".to_string(), item.seq.to_string()),
-                    (crate::work::levels::LEVEL_LINK.to_string(), item.level.clone()),
-                    ("claim".to_string(), claim.clone()),
-                ],
+                links: [
+                    vec![
+                        ("work".to_string(), run.tag()),
+                        ("event".to_string(), event_ref(&ev)),
+                        ("item".to_string(), item.seq.to_string()),
+                        ("claim".to_string(), claim.clone()),
+                    ],
+                    choice.links(&item.level),
+                ]
+                .concat(),
                 // On a node: no folder yet; the node reserves it and the
                 // task gets it before it starts (P8).
                 workdir: if node.is_some() { None } else { Some(wt.clone()) },
@@ -280,6 +287,7 @@ async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store:
             }
             bail!("item {} of run #{} changed while its builder was created", item.seq, run.id);
         }
+        store::record_choice(&ctx.db, run.id, Some(item.id), &task.id, store::ChoiceRole::Builder, &item.level, &choice).await?;
         ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
         tracing::info!(run = run.id, item = item.seq, task = task.short_id(), level = %item.level, node = ?node, "work: builder started");
         anyhow::Ok(true)
@@ -567,6 +575,7 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
                     ("current_task_id", Val::Text(None)),
                     ("last_task_id", id.clone().into()),
                     ("builder_runner", Val::Text(task_runner(ctx, &id).await?)),
+                    ("builder_model", Val::Text(task_model(ctx, &id).await?)),
                 ],
             )
             .await?
@@ -1309,7 +1318,8 @@ async fn finish_review(ctx: &Ctx, run: &Run, facts: &store::GateFacts, task: &st
     // The runner the reviewer's session actually started with (review
     // P9-06); `unknown` when the worker did not record one.
     let runner = task_runner(ctx, task).await?.unwrap_or_else(|| "unknown".into());
-    if store::record_review(&ctx.db, run.id, task, &integ, &runner, &serde_json::to_string(&findings)?, high).await? {
+    let model = task_model(ctx, task).await?;
+    if store::record_review(&ctx.db, run.id, task, &integ, &runner, model.as_deref(), &serde_json::to_string(&findings)?, high).await? {
         if let Ok(wd) = clones_dir(ctx) {
             drop(git::RemoveOnDrop(review_dir(&wd, run)));
         }
@@ -1321,6 +1331,12 @@ async fn finish_review(ctx: &Ctx, run: &Run, facts: &store::GateFacts, task: &st
 /// The runner a task's session started with, as the worker recorded it.
 async fn task_runner(ctx: &Ctx, task: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar::<_, Option<String>>("SELECT runner FROM tasks WHERE id = ?1").bind(task).fetch_optional(&ctx.tasks_db).await?.flatten())
+}
+
+/// The model a task's session started with (ADR-049 C2; `default`: the
+/// program's), as the worker recorded it.
+async fn task_model(ctx: &Ctx, task: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT model FROM tasks WHERE id = ?1").bind(task).fetch_optional(&ctx.tasks_db).await?.flatten())
 }
 
 /// A reviewer output that is no review: counted; the next reviewer starts
@@ -1347,6 +1363,8 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
     // The issue read live before the reviewer's brief, and again right
     // before its task starts (Rule 14).
     let Some((goal, first)) = review_source(ctx, run, "the review").await? else { return Ok(()) };
+    // The reviewer's session is of level hard (ADR-049 C2).
+    let Some(choice) = choose_session(ctx, "hard").await? else { return Ok(()) };
     let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Reviewing.as_str()).await? else { return Ok(()) };
     let started = async {
         let wd = clones_dir(ctx)?;
@@ -1382,13 +1400,16 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
                 origin_ref: Some(format!("work:{}", run.id)),
                 parent_id: run.last_task_id.clone(),
                 requested_by: "pipeline".into(),
-                links: vec![
-                    ("work".to_string(), run.tag()),
-                    ("event".to_string(), event_ref(&ev)),
-                    (crate::work::levels::LEVEL_LINK.to_string(), "hard".to_string()),
-                    ("sha".to_string(), integ.clone()),
-                    ("claim".to_string(), claim.clone()),
-                ],
+                links: [
+                    vec![
+                        ("work".to_string(), run.tag()),
+                        ("event".to_string(), event_ref(&ev)),
+                        ("sha".to_string(), integ.clone()),
+                        ("claim".to_string(), claim.clone()),
+                    ],
+                    choice.links("hard"),
+                ]
+                .concat(),
                 workdir: Some(dir.clone()),
                 profile: WorkerProfile::ReadOnly,
                 agent,
@@ -1402,6 +1423,7 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
             let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
             bail!("run #{} left reviewing while its reviewer was created", run.id);
         }
+        store::record_choice(&ctx.db, run.id, None, &task.id, store::ChoiceRole::Reviewer, "hard", &choice).await?;
         ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
         tracing::info!(run = run.id, task = task.short_id(), "work: reviewer started");
         anyhow::Ok(None)

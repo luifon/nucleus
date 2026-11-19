@@ -42,6 +42,7 @@ pub mod instance_names;
 pub mod work;
 pub mod memory;
 pub mod migrate;
+pub mod models;
 pub mod needs_you;
 pub mod node;
 pub mod ntfy;

@@ -134,6 +134,10 @@ struct WorkRunView {
     merge_blockers: Vec<String>,
     /// The reviews of the joined work, newest first.
     reviews: Vec<WorkReview>,
+    /// The lead's runner and model (ADR-049 C2); `None` before its first
+    /// turn or for a run from before the table.
+    lead_runner: Option<String>,
+    lead_model: Option<String>,
 }
 
 /// One item of a run.
@@ -151,9 +155,10 @@ struct WorkRunItem {
     state: String,
     /// The node that holds its clone; `None`: the control plane.
     node: Option<String>,
-    /// The runner its builder ran in; `None`: not recorded.
+    /// The runner of its latest builder (the choice made at dispatch, or the
+    /// recorded builder's); `None`: not recorded.
     runner: Option<String>,
-    /// The model; `None` until the model table records it.
+    /// The model the same way (`default`: the program's default model).
     model: Option<String>,
     #[ts(type = "number")]
     attempts: i64,
@@ -453,10 +458,9 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
     let items = store::items(pool, run.id).await?;
     let deps = store::item_deps(pool, run.id).await?;
     let seq_of: std::collections::HashMap<i64, i64> = items.iter().map(|i| (i.id, i.seq)).collect();
-    // The runner each builder ran in (P9 fix round), read here: the item
-    // record does not carry it.
-    let runners: std::collections::HashMap<i64, Option<String>> =
-        sqlx::query_as::<_, (i64, Option<String>)>("SELECT id, builder_runner FROM items WHERE run_id = ?1").bind(run.id).fetch_all(pool).await?.into_iter().collect();
+    // The runner and model of each item (ADR-049 C2).
+    let sessions = store::item_sessions(pool, run.id).await?;
+    let lead = store::lead_choice(pool, run.id).await?;
     let view_items = items
         .iter()
         .map(|i| {
@@ -469,8 +473,8 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
                 level: i.level.clone(),
                 state: i.state.clone(),
                 node: i.host.clone(),
-                runner: runners.get(&i.id).cloned().flatten(),
-                model: None,
+                runner: sessions.get(&i.id).and_then(|s| s.0.clone()),
+                model: sessions.get(&i.id).and_then(|s| s.1.clone()),
                 attempts: i.attempts,
                 build_status: i.build_status.clone(),
                 head_sha: i.head_sha.clone(),
@@ -545,6 +549,8 @@ async fn run_view(s: &WorkState, pool: &sqlx::SqlitePool, run: &Run) -> anyhow::
         sandboxed: g.sandboxed,
         merge_blockers,
         reviews,
+        lead_runner: lead.as_ref().map(|l| l.0.clone()),
+        lead_model: lead.map(|l| l.1),
     })
 }
 
