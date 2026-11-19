@@ -206,6 +206,9 @@ pub enum RunEvent {
     ReviewHighRoundLeft,
     /// The review has a high finding and no fix round is left.
     ReviewHighNoRound,
+    /// The reviewer's output failed validation and no return is left
+    /// (`review::MAX_REVIEW_RETURNS` in a row; added in P9).
+    ReviewInvalidNoRetry,
     /// The secrets check found something in what would be published.
     SecretsFound,
     /// Mode merge: the default branch moved since the tested base; the run
@@ -260,6 +263,7 @@ pub enum RunEventKind {
     ReviewClean,
     ReviewHighRoundLeft,
     ReviewHighNoRound,
+    ReviewInvalidNoRetry,
     SecretsFound,
     DefaultBranchMoved,
     BranchPushed,
@@ -300,6 +304,7 @@ impl RunEvent {
             E::ReviewClean => K::ReviewClean,
             E::ReviewHighRoundLeft => K::ReviewHighRoundLeft,
             E::ReviewHighNoRound => K::ReviewHighNoRound,
+            E::ReviewInvalidNoRetry => K::ReviewInvalidNoRetry,
             E::SecretsFound => K::SecretsFound,
             E::DefaultBranchMoved => K::DefaultBranchMoved,
             E::BranchPushed => K::BranchPushed,
@@ -350,6 +355,7 @@ impl RunEventKind {
             K::ReviewClean => "review_clean",
             K::ReviewHighRoundLeft => "review_high_round_left",
             K::ReviewHighNoRound => "review_high_no_round",
+            K::ReviewInvalidNoRetry => "review_invalid_no_retry",
             K::SecretsFound => "secrets_found",
             K::DefaultBranchMoved => "default_branch_moved",
             K::BranchPushed => "branch_pushed",
@@ -429,6 +435,8 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
           note: "review on integration_sha has no high finding" },
     Row { from: &[S::Reviewing], event: RunEventKind::ReviewHighRoundLeft, next: Next::To(S::Building), who: CODE,
           note: "high finding and a round left: a fix item is added (from the reviewer's findings)" },
+    Row { from: &[S::Reviewing], event: RunEventKind::ReviewInvalidNoRetry, next: Next::To(S::Blocked), who: CODE,
+          note: "the reviewer's output failed validation and no return is left (added in P9)" },
     Row { from: &[S::Reviewing], event: RunEventKind::ReviewHighNoRound, next: Next::To(S::Blocked), who: CODE,
           note: "high finding, no round left" },
     Row { from: &[S::Publishing], event: RunEventKind::SecretsFound, next: Next::To(S::Blocked), who: CODE,

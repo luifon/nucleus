@@ -44,6 +44,10 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
             }
             // The run driver dispatches the items of a building run (P5).
             RS::Building => super::run::step_building(ctx, run).await,
+            // Tests, review and the gates on the joined work (P9).
+            RS::Testing => super::run::step_testing(ctx, run).await,
+            RS::Reviewing => super::run::step_reviewing(ctx, run).await,
+            RS::Publishing => super::run::step_publishing(ctx, run).await,
             _ => Ok(()),
         }
     }
@@ -510,7 +514,7 @@ pub(super) async fn retry(ctx: &Ctx, run: &Run, via: &str) -> Result<Run> {
         RE::Retry { stopped_in },
         Who::Operator,
         &format!("retry via {via}"),
-        vec![("step_errors", 0i64.into()), ("plan_refusals", 0i64.into()), ("current_task_id", Val::Text(None))],
+        vec![("step_errors", 0i64.into()), ("plan_refusals", 0i64.into()), ("review_refusals", 0i64.into()), ("current_task_id", Val::Text(None))],
         None,
     )
     .await?;

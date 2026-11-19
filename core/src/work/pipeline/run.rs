@@ -18,7 +18,7 @@
 //! and `store::advance_item` for items, `store::advance_run` for the run.
 //! Nothing here builds, joins or publishes.
 
-use crate::work::join;
+use crate::work::{gates, join, review};
 use super::run_states;
 use super::*;
 use crate::work::run_state::{ItemEvent, ItemState, RunEvent as RE, RunState as RS, Who};
@@ -138,7 +138,7 @@ async fn clear_stale_claim(ctx: &Ctx, item: &store::Item, claim: &str) -> Result
 async fn start_builder(ctx: &Ctx, run: &Run, item: &store::Item, deps: &[&store::Item]) -> Result<bool> {
     let Some(claim) = store::claim_item_slot(&ctx.db, item.id).await? else { return Ok(false) };
     let started = async {
-        let base = if deps.is_empty() && item.kind != "resolve" {
+        let base = if deps.is_empty() && item.kind == "plan" {
             run.base_sha.clone().context("the run has no base commit")?
         } else {
             store::integration(&ctx.db, run.id).await?.integration_sha.context("the run has no integration commit for a dependent item")?
@@ -302,8 +302,19 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
         bail!("item {} has its clone on node {node}; the build check on a node comes with package P8", item.seq);
     }
     let repo = repo_cfg(ctx, run)?;
-    let wt = PathBuf::from(item.clone_path.as_deref().context("a collected item has no clone")?);
-    git::run_command(&wt, repo.build_check_command(), timeout, &repo.env_pass).await
+    let Some(command) = repo.build_check_command() else {
+        return Ok(git::CommandRun { status: "not_run", output: String::new() });
+    };
+    // The check runs on exactly the imported commit, in a checkout Nucleus
+    // makes from the mirror and removes afterwards (P9): what the command
+    // writes never enters the builder's clone, so a later import cannot
+    // collect it (the P6 open item).
+    let head = item.head_sha.as_deref().context("a collected item has no commit")?;
+    let wd = clones_dir(ctx)?;
+    let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
+    let dir = git::RemoveOnDrop(git::repo_dir(&wd, &run.repo).join(format!("run-{}-check-{}", run.id, item.seq)));
+    git::prepare_clone_at(&mirror, &dir.0, head, &check_pin_ref(run, item)).await?;
+    git::run_command(&dir.0, Some(command), timeout, &repo.env_pass).await
 }
 
 /// Follow a building item's task: done → the import collects its commit
@@ -611,6 +622,14 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
         (Ok(wd), Ok(remote)) if git::mirror_path(&wd, &run.repo).is_dir() => Some(git::open_mirror(&wd, &run.repo, &remote).await?),
         _ => None,
     };
+    // The run's own checkouts (tests, review; P9).
+    if let Ok(wd) = clones_dir(ctx) {
+        for dir in [tests_dir(&wd, run), review_dir(&wd, run)] {
+            if std::fs::symlink_metadata(&dir).is_ok() {
+                git::remove_clone(&dir)?;
+            }
+        }
+    }
     for it in store::items_to_reconcile(&ctx.db, run.id).await? {
         for t in &live_item_tasks(ctx, run, &it).await? {
             let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, t, &Scope::Operator).await;
@@ -683,4 +702,350 @@ pub(super) async fn retry_failed_items(ctx: &Ctx, run: &Run) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+// ── P9: tests, review and the gates ────────────────────────────────────
+
+/// The folder of the run's test checkout (next to the item clones, outside
+/// every agent clone).
+fn tests_dir(wd: &Path, run: &Run) -> PathBuf {
+    git::repo_dir(wd, &run.repo).join(format!("run-{}-tests", run.id))
+}
+
+/// The mirror refs that pin the commit of a Nucleus-made checkout (P9): the
+/// checkouts are made with `git::prepare_clone_at`, the clone function P4
+/// uses on a node, so P8 moves them to a node without a second path.
+fn check_pin_ref(run: &Run, item: &store::Item) -> String {
+    format!("refs/nucleus/run-{}-checks/{}", run.id, item.key)
+}
+
+fn tests_pin_ref(run: &Run) -> String {
+    format!("refs/nucleus/run-{}-tests", run.id)
+}
+
+fn review_pin_ref(run: &Run) -> String {
+    format!("refs/nucleus/run-{}-review", run.id)
+}
+
+/// The folder of the reviewer's read-only clone.
+fn review_dir(wd: &Path, run: &Run) -> PathBuf {
+    git::repo_dir(wd, &run.repo).join(format!("run-{}-review", run.id))
+}
+
+fn gates_of(f: &store::GateFacts) -> gates::Gates {
+    gates::evaluate(f)
+}
+
+/// One step of a run in testing: the tests run once per integration commit
+/// in a checkout Nucleus makes (ruling Q3); the result is stored bound to
+/// that commit, and the run moves by the tests gate.
+pub(super) async fn step_testing(ctx: &Ctx, run: &Run) -> Result<()> {
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    if gates_of(&facts).tests == gates::Gate::Pending && !run_tests(ctx, run, &facts).await? {
+        return Ok(());
+    }
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    let integ = facts.integration_sha.clone().unwrap_or_default();
+    match gates_of(&facts).tests {
+        gates::Gate::Passed => {
+            let why = format!("tests {} on {}", facts.tests_status.as_deref().unwrap_or("?"), short(&integ));
+            store::advance_run(&ctx.db, run.id, RS::Testing, RE::TestsPassed, Who::Code, &why, vec![], None).await?;
+            Ok(())
+        }
+        gates::Gate::Failed => {
+            let status = facts.tests_status.clone().unwrap_or_default();
+            let output = store::run(&ctx.db, run.id).await?.tests_output.unwrap_or_default();
+            let fix = FixCause {
+                title: format!("Fix the failed tests (round {})", facts.fix_rounds + 1),
+                goal: briefs::fix_goal_from_tests(&status, &output),
+                reason: format!("tests {status} on {}", short(&integ)),
+            };
+            fix_round(ctx, run, &facts, RS::Testing, fix).await
+        }
+        gates::Gate::Pending => Ok(()),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..12.min(sha.len())]
+}
+
+/// Run the tests on the integration commit once: claim the run's slot
+/// (compare-and-set, so two ticks never run them twice), run, and record
+/// the result only while the slot and the integration commit are
+/// unchanged. True when a result was recorded. A claim left by a crash is
+/// released after the test time limit plus a minute and the tests run
+/// again.
+async fn run_tests(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<bool> {
+    let timeout = Duration::from_secs(ctx.cfg.test_timeout_minutes.max(1) as u64 * 60);
+    if let Some(claim) = run.current_task_id.as_deref() {
+        if store::claim_age_secs(claim).is_some_and(|age| age > timeout.as_secs() as i64 + 60) {
+            store::release_claim(&ctx.db, run.id, claim).await?;
+        }
+        return Ok(false);
+    }
+    let integ = facts.integration_sha.clone().context("a run in testing has no integration commit")?;
+    let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Testing.as_str()).await? else { return Ok(false) };
+    let res = match tests_on(ctx, run, &integ, timeout).await {
+        Ok(r) => r,
+        Err(e) => {
+            store::release_claim(&ctx.db, run.id, &claim).await?;
+            return Err(e);
+        }
+    };
+    let output = crate::secret_filter::CredentialRules::from_workspace(&ctx.ws).redact(&res.output).text;
+    // A crash before this write leaves the claim: the tests run again
+    // after it is released.
+    store::record_tests(&ctx.db, run.id, &claim, &integ, res.status, &output).await
+}
+
+/// The tests of commit `integ` in a checkout Nucleus makes from the mirror
+/// (the integration ref, checked to point to `integ`), with the P6
+/// environment rules, removed afterwards. This is the one place where the
+/// tests on a node are added (P8); until then they run on the control
+/// plane.
+async fn tests_on(ctx: &Ctx, run: &Run, integ: &str, timeout: Duration) -> Result<git::CommandRun> {
+    let repo = repo_cfg(ctx, run)?;
+    let wd = clones_dir(ctx)?;
+    let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
+    let dir = git::RemoveOnDrop(tests_dir(&wd, run));
+    git::prepare_clone_at(&mirror, &dir.0, integ, &tests_pin_ref(run)).await?;
+    git::run_command(&dir.0, repo.test_command.as_deref(), timeout, &repo.env_pass).await
+}
+
+/// Why a fix item is added.
+struct FixCause {
+    title: String,
+    goal: String,
+    reason: String,
+}
+
+/// Add a fix item (ruling Q8: code adds it, level hard, `max_fix_rounds`
+/// rounds) and return the run to building, or block the run when no round
+/// is left.
+async fn fix_round(ctx: &Ctx, run: &Run, facts: &store::GateFacts, from: RS, fix: FixCause) -> Result<()> {
+    let max = ctx.cfg.max_fix_rounds as i64;
+    let (left, none) = match from {
+        RS::Testing => (RE::TestsFailedRoundLeft, RE::TestsFailedNoRound),
+        _ => (RE::ReviewHighRoundLeft, RE::ReviewHighNoRound),
+    };
+    if facts.fix_rounds >= max {
+        let why = format!("{}; no fix round is left ({} of {max} used)", fix.reason, facts.fix_rounds);
+        return run_states::block(ctx, run, from, none, &why).await;
+    }
+    let reason = format!("{}; fix round {} of {max}", fix.reason, facts.fix_rounds + 1);
+    store::start_fix_round(&ctx.db, run.id, from, &left, facts.fix_rounds, &reason, &fix.title, &fix.goal).await?;
+    Ok(())
+}
+
+/// One step of a run in reviewing: one reviewer task per integration commit
+/// (read-only, level hard, a fresh clone with the diff Nucleus wrote); its
+/// output is validated and stored bound to the commit it reviewed; the run
+/// moves by the review gate, which reads only the stored row.
+pub(super) async fn step_reviewing(ctx: &Ctx, run: &Run) -> Result<()> {
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    if gates_of(&facts).review == gates::Gate::Pending {
+        match task_state(ctx, run).await? {
+            TaskState::Running => return Ok(()),
+            TaskState::None => return start_reviewer(ctx, run, &facts, None).await,
+            TaskState::Ended { id, why } => {
+                let r = review::ReviewRefusal { rule: "the review task did not end normally".into(), detail: Some(why) };
+                return review_refused(ctx, run, &facts, &id, r).await;
+            }
+            TaskState::Done { id, result } => {
+                if let Err(r) = finish_review(ctx, run, &facts, &id, &result).await? {
+                    return review_refused(ctx, run, &facts, &id, r).await;
+                }
+            }
+        }
+    }
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    let integ = facts.integration_sha.clone().unwrap_or_default();
+    match gates_of(&facts).review {
+        gates::Gate::Passed => {
+            let why = format!("the review of {} has no high finding", short(&integ));
+            store::advance_run(&ctx.db, run.id, RS::Reviewing, RE::ReviewClean, Who::Code, &why, vec![], None).await?;
+            Ok(())
+        }
+        gates::Gate::Failed => {
+            let json: String = sqlx::query_scalar("SELECT findings_json FROM run_reviews WHERE run_id = ?1 ORDER BY id DESC LIMIT 1")
+                .bind(run.id)
+                .fetch_one(&ctx.db)
+                .await?;
+            let findings: Vec<review::Finding> = serde_json::from_str(&json)?;
+            let fix = FixCause {
+                title: format!("Fix the review's high findings (round {})", facts.fix_rounds + 1),
+                goal: briefs::fix_goal_from_review(&findings),
+                reason: format!("the review of {} has {} high finding(s)", short(&integ), facts.review_high.unwrap_or(0)),
+            };
+            fix_round(ctx, run, &facts, RS::Reviewing, fix).await
+        }
+        gates::Gate::Pending => Ok(()),
+    }
+}
+
+/// Validate a done reviewer task's output and store it. `Ok(Err(refusal))`
+/// when it is no review.
+async fn finish_review(ctx: &Ctx, run: &Run, facts: &store::GateFacts, task: &str, result: &str) -> Result<std::result::Result<(), review::ReviewRefusal>> {
+    let integ = facts.integration_sha.clone().context("a run in reviewing has no integration commit")?;
+    // The commit the task reviewed, from its code-written link.
+    let reviewed: Option<String> = sqlx::query_scalar("SELECT target FROM task_links WHERE task_id = ?1 AND rel = 'sha'")
+        .bind(task)
+        .fetch_optional(&ctx.tasks_db)
+        .await?;
+    if reviewed.as_deref() != Some(integ.as_str()) {
+        return Ok(Err(review::ReviewRefusal { rule: "the review task reviewed another commit".into(), detail: None }));
+    }
+    let findings = match review::parse_review(result) {
+        Ok(f) => f,
+        Err(r) => return Ok(Err(r)),
+    };
+    let rules = crate::secret_filter::CredentialRules::from_workspace(&ctx.ws);
+    let findings: Vec<review::Finding> = findings
+        .into_iter()
+        .map(|f| review::Finding { file: rules.redact(&f.file).text, summary: rules.redact(&f.summary).text, ..f })
+        .collect();
+    let high = review::high_count(&findings);
+    let runner = crate::work::levels::session_for_level("hard").0.as_str();
+    if store::record_review(&ctx.db, run.id, task, &integ, runner, &serde_json::to_string(&findings)?, high).await? {
+        if let Ok(wd) = clones_dir(ctx) {
+            drop(git::RemoveOnDrop(review_dir(&wd, run)));
+        }
+        tracing::info!(run = run.id, high, findings = findings.len(), "work: review recorded");
+    }
+    Ok(Ok(()))
+}
+
+/// A reviewer output that is no review: counted; the next reviewer starts
+/// with the refusal's rule while returns are left (`MAX_REVIEW_RETURNS` in a
+/// row), then the run is blocked.
+async fn review_refused(ctx: &Ctx, run: &Run, facts: &store::GateFacts, task: &str, r: review::ReviewRefusal) -> Result<()> {
+    let Some(count) = store::review_refused(&ctx.db, run.id, task).await? else { return Ok(()) };
+    tracing::warn!(run = run.id, count, rule = %r.rule, "work: a review output was refused");
+    if count >= review::MAX_REVIEW_RETURNS {
+        let why = format!("the review output was refused {count} times in a row; the last: {}", r.rule);
+        return run_states::block(ctx, run, RS::Reviewing, RE::ReviewInvalidNoRetry, &why).await;
+    }
+    let now = store::run(&ctx.db, run.id).await?;
+    start_reviewer(ctx, &now, facts, Some(&r)).await
+}
+
+/// Start the run's reviewer: claim the slot, make a fresh clone at the
+/// integration commit, write the diff `base..integration` into it, create
+/// the read-only task (level hard, its reviewed commit as the link `sha`)
+/// and launch it.
+async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused: Option<&review::ReviewRefusal>) -> Result<()> {
+    let integ = facts.integration_sha.clone().context("a run in reviewing has no integration commit")?;
+    let base = run.base_sha.clone().context("the run has no base commit")?;
+    let Some(claim) = store::claim_task_slot(&ctx.db, run.id, RS::Reviewing.as_str()).await? else { return Ok(()) };
+    let started = async {
+        let wd = clones_dir(ctx)?;
+        let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
+        let Some(diff) = git::diff_text(&mirror, &base, &integ, ctx.cfg.scan_max_bytes).await? else {
+            return Ok(Some(format!("the run's diff is larger than [work] scan_max_bytes ({} bytes); it cannot be reviewed", ctx.cfg.scan_max_bytes)));
+        };
+        let dir = review_dir(&wd, run);
+        git::prepare_clone_at(&mirror, &dir, &integ, &review_pin_ref(run)).await?;
+        std::fs::write(dir.join(briefs::REVIEW_DIFF_FILE), diff)?;
+        let ev = store::event(&ctx.db, run.event_id).await?;
+        let all = store::items(&ctx.db, run.id).await?;
+        let items: Vec<&store::Item> = all.iter().collect();
+        let brief = briefs::review_brief(run, &ev.body, &items, &integ, refused)?;
+        let agent = engineer_agent(ctx, run).await?;
+        let task = tasks::create(
+            &ctx.tasks_db,
+            NewTask {
+                kind: "work-review".into(),
+                title: format!("Run #{} — review", run.id),
+                brief,
+                origin: "pipeline".into(),
+                origin_ref: Some(format!("work:{}", run.id)),
+                parent_id: run.last_task_id.clone(),
+                requested_by: "pipeline".into(),
+                links: vec![
+                    ("work".to_string(), run.tag()),
+                    ("event".to_string(), event_ref(&ev)),
+                    (crate::work::levels::LEVEL_LINK.to_string(), "hard".to_string()),
+                    ("sha".to_string(), integ.clone()),
+                    ("claim".to_string(), claim.clone()),
+                ],
+                workdir: Some(dir.clone()),
+                profile: WorkerProfile::ReadOnly,
+                agent,
+                host_pin: None,
+                requirements: Default::default(),
+            },
+            &Scope::Operator,
+        )
+        .await?;
+        if !store::bind_claimed_task(&ctx.db, run.id, &claim, &task.id).await? {
+            let _ = tasks::request_cancel(&ctx.ws, &ctx.tasks_db, &ctx.tasks_cfg, &task.id, &Scope::Operator).await;
+            bail!("run #{} left reviewing while its reviewer was created", run.id);
+        }
+        ctx.launcher.launch(&ctx.ws, &ctx.tasks_db, &task.id).await?;
+        tracing::info!(run = run.id, task = task.short_id(), "work: reviewer started");
+        anyhow::Ok(None)
+    }
+    .await;
+    match started {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => {
+            store::release_claim(&ctx.db, run.id, &claim).await?;
+            run_states::block(ctx, run, RS::Reviewing, RE::ReviewInvalidNoRetry, &why).await
+        }
+        Err(e) => {
+            store::release_claim(&ctx.db, run.id, &claim).await?;
+            Err(e)
+        }
+    }
+}
+
+/// One step of a run in publishing (P9's part): the secrets gate runs once
+/// per integration commit over the added lines of `base..integration` and
+/// every join commit's header; a finding blocks the run. When all three
+/// gates passed on the integration commit, the run waits here for P10's
+/// publishing. Nothing here pushes, opens a pull request, comments or
+/// merges.
+pub(super) async fn step_publishing(ctx: &Ctx, run: &Run) -> Result<()> {
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    let g = gates_of(&facts);
+    if g.tests != gates::Gate::Passed || g.review != gates::Gate::Passed {
+        let why = "the tests or the review did not pass on the integration commit".to_string();
+        return run_states::block(ctx, run, RS::Publishing, RE::SecretsFound, &why).await;
+    }
+    if g.secrets == gates::Gate::Pending {
+        let integ = facts.integration_sha.clone().context("no integration commit")?;
+        let status = secrets_scan(ctx, run, &integ).await?;
+        store::record_secrets(&ctx.db, run.id, &integ, &status).await?;
+    }
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    if gates_of(&facts).secrets == gates::Gate::Failed {
+        let why = format!("the secrets check of the joined work found: {}", facts.secrets_status.as_deref().unwrap_or("?").trim_start_matches("hit: "));
+        return run_states::block(ctx, run, RS::Publishing, RE::SecretsFound, &why).await;
+    }
+    Ok(())
+}
+
+/// The secrets guard over what publishing would push: the added lines of
+/// `base..integ` (with the paths of the change, for the structural rules)
+/// and every join commit's header. `clean`, or `hit: <categories>`.
+async fn secrets_scan(ctx: &Ctx, run: &Run, integ: &str) -> Result<String> {
+    let base = run.base_sha.clone().context("the run has no base commit")?;
+    let wd = clones_dir(ctx)?;
+    let mirror = git::open_mirror(&wd, &run.repo, &remote_for(ctx, &run.repo)?).await?;
+    let Some(added) = git::added_text(&mirror, &base, integ, ctx.cfg.scan_max_bytes).await? else {
+        return Ok(format!("hit: the diff is larger than [work] scan_max_bytes ({} bytes)", ctx.cfg.scan_max_bytes));
+    };
+    let commits = git::rev_list(&mirror, &base, integ).await?;
+    let email = configured_author_email(ctx);
+    let mut text = added;
+    for c in &commits {
+        text.push('\n');
+        text.push_str(&header_for_guard(&git::commit_header(&mirror, c).await?, &email));
+    }
+    let paths = git::changed_files(&mirror, &base, integ).await?;
+    Ok(match ctx.guard.scan_change(&text, &paths).await {
+        publish::Verdict::Clean => gates::SECRETS_CLEAN.to_string(),
+        publish::Verdict::Hit(cats) => format!("hit: {}", cats.join(", ")),
+    })
 }

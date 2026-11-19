@@ -1,8 +1,9 @@
 //! ADR-049 P5 and P7: a test instance with a scratch work repository
 //! dispatches the items of an approved plan: the two independent builders
 //! run at the same time, are collected, pass the build check and are joined;
-//! the dependent item is built on the integration commit and joined; no
-//! gh starts, and git talks only to the scratch remote and the clones
+//! the dependent item is built on the integration commit and joined; the
+//! run's tests, review (a fake reviewer) and gates pass and it stops before
+//! publishing; no gh starts, and git talks only to the scratch remote and the clones
 //! folder. A separate test binary: the test-instance spawn guard is for the
 //! whole process.
 
@@ -45,6 +46,11 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
     let ws = d.path().canonicalize().unwrap();
     let clones = clones.path().canonicalize().unwrap();
     std::fs::create_dir_all(ws.join("memory")).unwrap();
+    // The secret guard the publishing gate runs (P9).
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    std::fs::create_dir_all(ws.join("tools/deploy")).unwrap();
+    std::fs::copy(repo_root.join("tools/check-secrets.sh"), ws.join("tools/check-secrets.sh")).unwrap();
+    std::fs::copy(repo_root.join("tools/deploy/instance-names.sh"), ws.join("tools/deploy/instance-names.sh")).unwrap();
     sh(&ws, "mkdir -p .nucleus && cd .nucleus && git init -q && git -c user.email=t@example.invalid -c user.name=T commit -q --allow-empty -m init");
     sh(&ws, "mkdir scratch && git init -q --bare -b main scratch/remote.git && git clone -q scratch/remote.git seed 2>/dev/null");
     sh(
@@ -149,8 +155,21 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
     tick().await;
     let items = store::items(&ctx.db, run.id).await.unwrap();
     assert!(items.iter().all(|i| i.state == "joined"), "{:?}", items.iter().map(|i| &i.state).collect::<Vec<_>>());
+    // Every item joined: the tests passed in a Nucleus checkout (P9) and the
+    // reviewer runs. The fake reviewer session ends with an empty review.
     let r = store::run(&ctx.db, run.id).await.unwrap();
-    assert_eq!(r.stage, "testing", "every item joined: the run goes to testing");
+    assert_eq!(r.stage, "reviewing", "every item joined and the tests passed: the reviewer runs");
+    let reviewer = r.current_task_id.clone().unwrap();
+    let kind: String = sqlx::query_scalar("SELECT kind FROM tasks WHERE id = ?1").bind(&reviewer).fetch_one(&ctx.tasks_db).await.unwrap();
+    assert_eq!(kind, "work-review");
+    finish(reviewer, "No problems found.\n===REVIEW===\n{\"findings\":[]}\n===END REVIEW===".into()).await;
+    tick().await;
+    let r = store::run(&ctx.db, run.id).await.unwrap();
+    assert_eq!(r.stage, "publishing", "tests, review and secrets passed: the run waits for publishing (P10): {:?}", r.error);
+    let facts = store::gate_facts(&ctx.db, run.id).await.unwrap();
+    assert!(nucleus_core::work::gates::evaluate(&facts).all_passed(), "{facts:?}");
+    tick().await;
+    assert_eq!(store::run(&ctx.db, run.id).await.unwrap().stage, "publishing", "nothing is published by P9");
     let head = store::integration(&ctx.db, run.id).await.unwrap().integration_sha.unwrap();
     assert_eq!(git_in_mirror(&["rev-parse", &format!("refs/nucleus/run-{}", run.id)]), head);
     let base = r.base_sha.unwrap();

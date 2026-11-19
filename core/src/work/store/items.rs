@@ -577,6 +577,182 @@ pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, 
 
 /// Runs in a terminal stage whose clone is to be removed or whose notices
 /// are still to be settled (the cleanup pass of the tick).
+/// What the gates of a run read (ADR-049 P9): only stored results, each
+/// bound to the commit it is about.
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
+pub struct GateFacts {
+    pub integration_sha: Option<String>,
+    pub tested_sha: Option<String>,
+    pub tests_status: Option<String>,
+    pub secrets_sha: Option<String>,
+    pub secrets_status: Option<String>,
+    pub fix_rounds: i64,
+    pub review_refusals: i64,
+    /// The latest review: the commit it reviewed and its high findings.
+    pub review_sha: Option<String>,
+    pub review_high: Option<i64>,
+}
+
+pub async fn gate_facts(pool: &SqlitePool, run_id: i64) -> Result<GateFacts> {
+    sqlx::query_as(
+        "SELECT integration_sha, tested_sha, tests_status, secrets_sha, secrets_status, fix_rounds, review_refusals,
+                (SELECT sha FROM run_reviews WHERE run_id = runs.id ORDER BY id DESC LIMIT 1) AS review_sha,
+                (SELECT high FROM run_reviews WHERE run_id = runs.id ORDER BY id DESC LIMIT 1) AS review_high
+           FROM runs WHERE id = ?1",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?
+    .with_context(|| format!("no run #{run_id}"))
+}
+
+/// Record the run's test result for commit `sha`, only while the run is in
+/// testing, `sha` is still its integration commit and `claim` still holds
+/// its slot; the slot is released. False when any of them changed.
+pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str, status: &str, output: &str) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE runs SET tested_sha = ?3, tests_status = ?4, tests_output = ?5, current_task_id = NULL, updated_at = ?6
+          WHERE id = ?1 AND stage = 'testing' AND current_task_id = ?2 AND integration_sha = ?3",
+    )
+    .bind(run_id)
+    .bind(claim)
+    .bind(sha)
+    .bind(status)
+    .bind(output)
+    .bind(crate::timestamp::now())
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Record a validated review of commit `sha` by task `task_id`, in one
+/// transaction: only while the run is reviewing, `task_id` is its current
+/// task and `sha` its integration commit; the slot is released and the
+/// refusal count reset. False when any of them changed.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_review(pool: &SqlitePool, run_id: i64, task_id: &str, sha: &str, runner: &str, findings_json: &str, high: i64) -> Result<bool> {
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let moved = sqlx::query(
+        "UPDATE runs SET current_task_id = NULL, last_task_id = ?2, review_refusals = 0, updated_at = ?4
+          WHERE id = ?1 AND stage = 'reviewing' AND current_task_id = ?2 AND integration_sha = ?3",
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .bind(sha)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !moved {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    sqlx::query("INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+        .bind(run_id)
+        .bind(sha)
+        .bind(task_id)
+        .bind(runner)
+        .bind(findings_json)
+        .bind(high)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// A reviewer task's output was refused (or the task did not end
+/// normally): its slot is released and the refusal count raised. Returns
+/// the new count; `None` when the task was no longer the run's.
+pub async fn review_refused(pool: &SqlitePool, run_id: i64, task_id: &str) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE runs SET current_task_id = NULL, last_task_id = ?2, review_refusals = review_refusals + 1, updated_at = ?3
+          WHERE id = ?1 AND stage = 'reviewing' AND current_task_id = ?2 RETURNING review_refusals",
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .bind(crate::timestamp::now())
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Record the secrets gate's result for commit `sha`, only while `sha` is
+/// the run's integration commit.
+pub async fn record_secrets(pool: &SqlitePool, run_id: i64, sha: &str, status: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE runs SET secrets_sha = ?2, secrets_status = ?3, updated_at = ?4 WHERE id = ?1 AND integration_sha = ?2")
+        .bind(run_id)
+        .bind(sha)
+        .bind(status)
+        .bind(crate::timestamp::now())
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// Start a fix round (ADR-049 P9, ruling Q8), in one transaction: the run
+/// moves `from → building` by `ev` (code), `fix_rounds` goes from
+/// `rounds` to `rounds + 1`, and a `fix` item is inserted after the last
+/// item, `ready`, level `hard`, depending on nothing, key `fix_<round>` (an
+/// underscore: plan keys cannot have it), with the code-built `title` and
+/// `goal`. Returns the item's id; `None`, with nothing changed, when the run
+/// moved or its round count changed meanwhile.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_fix_round(
+    pool: &SqlitePool,
+    run_id: i64,
+    from: crate::work::run_state::RunState,
+    ev: &crate::work::run_state::RunEvent,
+    rounds: i64,
+    reason: &str,
+    title: &str,
+    goal: &str,
+) -> Result<Option<i64>> {
+    let to = crate::work::run_state::run_transition(from, ev, Who::Code)?;
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let moved = sqlx::query(
+        "UPDATE runs SET stage = ?3, fix_rounds = fix_rounds + 1, current_task_id = NULL, updated_at = ?5
+          WHERE id = ?1 AND stage = ?2 AND machine = 'run_states' AND fix_rounds = ?4",
+    )
+    .bind(run_id)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .bind(rounds)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !moved {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    super::runs::log(&mut tx, run_id, Some(from), to, reason, &now).await?;
+    let plan_version: i64 = sqlx::query_scalar("SELECT COALESCE(approved_version, plan_version) FROM runs WHERE id = ?1").bind(run_id).fetch_one(&mut *tx).await?;
+    let next: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE run_id = ?1").bind(run_id).fetch_one(&mut *tx).await?;
+    let id = sqlx::query(
+        "INSERT INTO items (run_id, seq, key, kind, title, goal, level, state, plan_version, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'fix', ?4, ?5, 'hard', 'ready', ?6, ?7, ?7)",
+    )
+    .bind(run_id)
+    .bind(next)
+    .bind(format!("fix_{}", rounds + 1))
+    .bind(title)
+    .bind(goal)
+    .bind(plan_version)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
+    log_item(&mut tx, id, None, ItemState::Ready, Who::Code, &format!("fix round {}", rounds + 1), &now).await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
 /// Record the run's integration ref and its first commit (the run's base),
 /// once (ADR-049 §3.2). False when the run already has one.
 pub async fn set_integration(pool: &SqlitePool, run_id: i64, integration_ref: &str, sha: &str) -> Result<bool> {

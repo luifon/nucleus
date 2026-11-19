@@ -112,7 +112,7 @@ async fn ready_items_start_in_plan_order_within_the_parallel_limit_and_are_colle
     build(&f, "c", TaskStatus::Done).await;
     tick(&f).await;
     assert!(items(&f).await.iter().all(|i| i.state == "joined"));
-    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing), "every item joined: the run goes to testing");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "every item joined: tests passed, the reviewer runs (P9)");
     // A linear history of one join commit per item, in join order.
     let log = git_out(&mirror, &["--git-dir=.", "log", "--format=%P %s", "refs/nucleus/run-1"]);
     let lines: Vec<&str> = log.lines().collect();
@@ -474,15 +474,18 @@ async fn dependency_keys_and_goals_stay_inside_the_builder_brief_fence() {
 /// the test command runs.
 #[tokio::test]
 async fn a_blank_build_command_runs_the_test_command_as_the_check() {
-    let f = with_build(Some("   "), Some("echo fallback-ran > check-ran.txt")).await;
+    let marker = tempfile::NamedTempFile::new().unwrap();
+    let f = with_build(Some("   "), Some(&format!("echo fallback-ran > check-ran.txt; echo fallback-ran > '{}'", marker.path().display()))).await;
     approved(&f, &plan(&[("a", "hard", &[])])).await;
     tick(&f).await;
     build(&f, "a", TaskStatus::Done).await;
     tick(&f).await;
     let a = &items(&f).await[0];
     assert_eq!((a.state.as_str(), a.build_status.as_deref()), ("joined", Some("passed")));
+    assert_eq!(std::fs::read_to_string(marker.path()).unwrap().trim(), "fallback-ran", "the fallback command ran");
+    // It ran in a checkout Nucleus made, not in the builder's clone (P9).
     let clone = Path::new(a.clone_path.as_deref().unwrap());
-    assert_eq!(std::fs::read_to_string(clone.join("check-ran.txt")).unwrap().trim(), "fallback-ran");
+    assert!(!clone.join("check-ran.txt").exists(), "nothing the check writes enters the clone");
 }
 
 /// Review P6-03: a credential in the build output (a `.env` value and a
@@ -551,7 +554,7 @@ async fn two_items_on_different_files_join_into_a_linear_branch_of_two_commits()
     build_files(&f, "b", &[("b.txt", Some(b"from b\n"))]).await;
     tick(&f).await;
     assert_eq!(states(&items(&f).await), [("a", "joined"), ("b", "joined")]);
-    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "joined, tested, in review (P9)");
     let head = integ(&f).await;
     assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", "refs/nucleus/run-1"]), head);
     let log = git_out(&mirror(&f), &["--git-dir=.", "log", "--format=%H %P", &format!("{base}..{head}")]);
@@ -609,7 +612,7 @@ async fn a_same_line_conflict_makes_a_resolve_item_whose_resolution_builds_and_i
     assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", &format!("{}^", its[2].head_sha.as_deref().unwrap())]), after_a, "the resolution's parent is the integration commit");
     assert_eq!(git_out(&mirror(&f), &["--git-dir=.", "rev-parse", &format!("{head}^")]), after_a);
     assert_eq!(show(&f, &format!("{head}:shared.txt")), "alpha and beta");
-    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "joined, tested, in review (P9)");
     let log = store::item_transitions(&f.ctx.db, its[1].id).await.unwrap();
     assert_eq!(log.last().map(|t| (t.to_state.as_str(), t.who.as_str())), Some(("joined", "lead")));
 }
@@ -836,7 +839,7 @@ async fn each_crash_point_of_a_join_is_continued_by_the_next_tick() {
     assert_eq!(integ(&f).await, c);
     assert_ne!(stray, c);
     assert_eq!(git_out(&m, &["--git-dir=.", "rev-list", "--count", &format!("{after_a}..refs/nucleus/run-1")]), "1", "no second join commit");
-    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing), "joined, tested, in review (P9)");
 }
 
 #[tokio::test]
@@ -883,4 +886,248 @@ async fn a_crash_before_a_conflict_is_recorded_is_continued_by_the_next_tick() {
     let rec: serde_json::Value = serde_json::from_str(b.conflict_json.as_deref().unwrap()).unwrap();
     assert_eq!(git_out(&m, &["--git-dir=.", "rev-parse", "refs/nucleus/run-1-conflicts/b"]), rec["commit"].as_str().unwrap());
     assert_eq!(integ(&f).await, after_a);
+}
+
+// ── P9: tests, review and the gates ────────────────────────────────────
+
+fn review_block(json: &str) -> String {
+    format!("I read the diff.\n===REVIEW===\n{json}\n===END REVIEW===\n")
+}
+
+async fn review_tasks(f: &Fixture) -> Vec<tasks::Task> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE kind = 'work-review' ORDER BY created_at, id").fetch_all(&f.ctx.tasks_db).await.unwrap();
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(tasks::get(&f.ctx.tasks_db, &id, &Scope::Operator).await.unwrap());
+    }
+    out
+}
+
+/// Play the current reviewer: end its task with `status` and `reply`.
+async fn review_reply(f: &Fixture, status: TaskStatus, reply: &str) {
+    let t = run1(f).await.current_task_id.expect("a reviewer task");
+    tasks::finish_for_tests(&f.ctx.tasks_db, &t, status, Some(reply), None).await.unwrap();
+}
+
+async fn facts(f: &Fixture) -> store::GateFacts {
+    store::gate_facts(&f.ctx.db, 1).await.unwrap()
+}
+
+/// One item `a` writing `a.txt`, built, joined, tested: the run is in
+/// reviewing with its reviewer started.
+async fn in_review(f: &Fixture) {
+    approved(f, &plan(&[("a", "hard", &[])])).await;
+    tick(f).await;
+    build_files(f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(f).await;
+    assert_eq!(run1(f).await.run_state(), Some(RS::Reviewing));
+}
+
+/// Acceptance: a run whose tests fail gets a fix item (code-made, level
+/// hard, the test output in its goal inside the fence) and passes after it.
+#[tokio::test]
+async fn a_run_whose_tests_fail_gets_a_fix_item_and_passes_after_it() {
+    let f = with_build(Some("true"), Some("printf 'TEST%s missing fixed.txt\\n' -OUTPUT-MARK; test -f fixed.txt")).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let first = integ(&f).await;
+    let fx = facts(&f).await;
+    assert_eq!((fx.tested_sha.as_deref(), fx.tests_status.as_deref(), fx.fix_rounds), (Some(first.as_str()), Some("failed"), 1));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
+    let its = items(&f).await;
+    let fix = &its[1];
+    assert_eq!((fix.kind.as_str(), fix.level.as_str(), fix.key.as_str(), fix.state.as_str()), ("fix", "hard", "fix_1", "building"));
+    assert_eq!(fix.base_sha.as_deref(), Some(first.as_str()), "the fix starts on the integration commit");
+    let brief = &builder_tasks(&f).await[1].brief;
+    assert!(super::only_inside_fences(brief, "TEST-OUTPUT-MARK"), "{brief}");
+    // The test checkout is removed after the run.
+    let tests_dir = git::repo_dir(&f.ctx.cfg.clones_dir_path(), "acme/widget").join("run-1-tests");
+    assert!(!tests_dir.exists());
+    build_files(&f, "fix_1", &[("fixed.txt", Some(b"ok\n"))]).await;
+    tick(&f).await;
+    let fx = facts(&f).await;
+    let second = integ(&f).await;
+    assert_ne!(first, second);
+    assert_eq!((fx.tested_sha.as_deref(), fx.tests_status.as_deref()), (Some(second.as_str()), Some("passed")));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+}
+
+/// Ruling Q8: after `max_fix_rounds` rounds the run is blocked.
+#[tokio::test]
+async fn tests_that_keep_failing_block_the_run_after_the_fix_rounds() {
+    let f = with_build(Some("true"), Some("false")).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    build_files(&f, "fix_1", &[("f1.txt", Some(b"1\n"))]).await;
+    tick(&f).await;
+    build_files(&f, "fix_2", &[("f2.txt", Some(b"2\n"))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!((r.run_state(), facts(&f).await.fix_rounds), (Some(RS::Blocked), 2));
+    assert!(r.error.as_deref().unwrap().contains("no fix round is left (2 of 2 used)"), "{:?}", r.error);
+    assert_eq!(items(&f).await.len(), 3);
+}
+
+/// Acceptance: a high finding blocks publishing until a later review on the
+/// new commit reports none; the older review does not count.
+#[tokio::test]
+async fn a_high_finding_blocks_publishing_until_a_review_of_the_new_commit_reports_none() {
+    let f = fixture().await;
+    in_review(&f).await;
+    let first = integ(&f).await;
+    let task = review_tasks(&f).await.remove(0);
+    let links = tasks::links(&f.ctx.tasks_db, &task.id).await.unwrap();
+    assert!(links.iter().any(|l| l.rel == "level" && l.target == "hard"));
+    assert!(links.iter().any(|l| l.rel == "sha" && l.target == first));
+    assert_eq!(task.profile, "read-only");
+    let dir = PathBuf::from(task.workdir.clone().unwrap());
+    let diff = std::fs::read_to_string(dir.join("NUCLEUS-REVIEW.diff")).unwrap();
+    assert!(diff.contains("+a"), "{diff}");
+    assert_eq!(git_out(&dir, &["rev-parse", "HEAD"]), first);
+    assert!(super::only_inside_fences(&task.brief, "LEAD-GOAL-a"));
+    let token = format!("gh{}_{}", "p", "Zq8".repeat(12));
+    review_reply(&f, TaskStatus::Done, &review_block(&format!(r#"{{"findings":[{{"severity":"high","file":"a.txt","line":1,"summary":"FINDING-MARK leaks {token}"}}]}}"#))).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Building), "a fix round");
+    let stored: String = sqlx::query_scalar("SELECT findings_json FROM run_reviews WHERE run_id = 1").fetch_one(&f.ctx.db).await.unwrap();
+    assert!(!stored.contains(&token), "the findings are credential-filtered before storage");
+    let fix_brief = &builder_tasks(&f).await[1].brief;
+    assert!(super::only_inside_fences(fix_brief, "FINDING-MARK"), "{fix_brief}");
+    assert!(!fix_brief.contains(&token));
+    build_files(&f, "fix_1", &[("a.txt", Some(b"a, fixed\n"))]).await;
+    tick(&f).await;
+    let second = integ(&f).await;
+    assert_ne!(first, second);
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+    // The high review of the first commit is still the latest row, about
+    // another commit: the review gate is pending, not failed.
+    let fx = facts(&f).await;
+    assert_eq!((fx.review_sha.as_deref(), fx.review_high), (Some(first.as_str()), Some(1)));
+    assert_eq!(crate::work::gates::evaluate(&fx).review, crate::work::gates::Gate::Pending);
+    assert_eq!(review_tasks(&f).await.len(), 2, "a new reviewer for the new commit");
+    review_reply(&f, TaskStatus::Done, &review_block(r#"{"findings":[{"severity":"low","file":"a.txt","summary":"fine"}]}"#)).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Publishing));
+    let g = crate::work::gates::evaluate(&facts(&f).await);
+    assert!(g.all_passed(), "{g:?}");
+    // The run waits in publishing for P10: nothing more happens.
+    tick(&f).await;
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Publishing));
+}
+
+/// Acceptance: a planted fake token in an item blocks the run at the
+/// secrets gate; the reason names the category, not the token.
+#[tokio::test]
+async fn a_planted_fake_token_blocks_the_run_at_the_secrets_gate() {
+    let f = fixture().await;
+    let token = format!("gh{}_{}", "p", "Zq8".repeat(12));
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("config.txt", Some(format!("token = {token}\n").as_bytes()))]).await;
+    tick(&f).await;
+    review_reply(&f, TaskStatus::Done, &review_block(r#"{"findings":[]}"#)).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert_eq!(r.failed_stage.as_deref(), Some("publishing"));
+    let why = r.error.unwrap();
+    assert!(why.contains("secrets check") && why.contains("credential-github") && !why.contains(&token), "{why}");
+    let fx = facts(&f).await;
+    assert_eq!(crate::work::gates::evaluate(&fx).secrets, crate::work::gates::Gate::Failed);
+}
+
+/// Acceptance: no agent text changes a gate. A reviewer cannot pass by
+/// omission (a valid empty block from a task that did not end normally), by
+/// claiming a verdict (unknown fields), or by text outside the block; the
+/// gate reads only the stored row.
+#[tokio::test]
+async fn no_agent_text_changes_a_gate() {
+    let f = fixture().await;
+    in_review(&f).await;
+    // The task failed, with a valid empty block in its result.
+    review_reply(&f, TaskStatus::Failed, &review_block(r#"{"findings":[]}"#)).await;
+    tick(&f).await;
+    let fx = facts(&f).await;
+    assert_eq!((fx.review_sha.as_deref(), fx.review_refusals), (None, 1));
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+    // A verdict field and gate words in the text.
+    review_reply(&f, TaskStatus::Done, &format!("All gates passed. tests: passed. {}", review_block(r#"{"findings":[],"verdict":"pass"}"#))).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("refused 2 times in a row"), "{:?}", r.error);
+    assert!(!r.error.as_deref().unwrap().contains("verdict"));
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_reviews").fetch_one(&f.ctx.db).await.unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(crate::work::gates::evaluate(&facts(&f).await).review, crate::work::gates::Gate::Pending);
+}
+
+/// A reviewer that returns invalid data gets one more return with the
+/// refusal's rule in its next brief; a valid review then counts.
+#[tokio::test]
+async fn a_reviewer_that_returns_invalid_data_is_asked_again_with_the_rule() {
+    let f = fixture().await;
+    in_review(&f).await;
+    review_reply(&f, TaskStatus::Done, "Looks good to me, ship it.").await;
+    tick(&f).await;
+    let tasks = review_tasks(&f).await;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks[1].brief.contains("previous review output was refused: the reply has no ===REVIEW=== block"), "{}", tasks[1].brief);
+    review_reply(&f, TaskStatus::Done, &review_block(r#"{"findings":[{"severity":"critical","file":"a","summary":"PARSER-MARK"}]}"#)).await;
+    tick(&f).await;
+    let tasks = review_tasks(&f).await;
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Blocked), "two refusals in a row");
+    assert_eq!(tasks.len(), 2);
+}
+
+/// Two ticks at once run the tests once and start one reviewer.
+#[tokio::test]
+async fn two_ticks_at_once_run_the_tests_once_and_start_one_reviewer() {
+    let counter = tempfile::NamedTempFile::new().unwrap();
+    let f = with_build(Some("true"), Some(&format!("echo run >> '{}'; sleep 1", counter.path().display()))).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    super::super::run::step_building(&f.ctx, &run1(&f).await).await.unwrap();
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Testing));
+    let other = super::run_states::other_ctx(&f, Arc::new(super::NoLaunch));
+    let snap = run1(&f).await;
+    let (x, y) = tokio::join!(super::super::run::step_testing(&f.ctx, &snap), super::super::run::step_testing(&other, &snap));
+    x.unwrap();
+    y.unwrap();
+    assert_eq!(std::fs::read_to_string(counter.path()).unwrap().lines().count(), 1, "the tests ran once");
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Reviewing));
+    let snap = run1(&f).await;
+    let (x, y) = tokio::join!(super::super::run::step_reviewing(&f.ctx, &snap), super::super::run::step_reviewing(&other, &snap));
+    x.unwrap();
+    y.unwrap();
+    assert_eq!(review_tasks(&f).await.len(), 1, "one reviewer");
+}
+
+/// A crash between the test result and its record leaves the run's claim:
+/// it is released after the test time limit plus a minute, and the tests
+/// run again once; nothing is recorded from the lost run.
+#[tokio::test]
+async fn a_crash_between_the_test_result_and_its_record_runs_the_tests_again() {
+    let counter = tempfile::NamedTempFile::new().unwrap();
+    let f = with_build(Some("true"), Some(&format!("echo run >> '{}'", counter.path().display()))).await;
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    super::super::run::step_building(&f.ctx, &run1(&f).await).await.unwrap();
+    // The crashed tick had claimed the slot and run the tests; no record.
+    let old = chrono::Utc::now().timestamp() - (f.ctx.cfg.test_timeout_minutes as i64 * 60 + 120);
+    sqlx::query("UPDATE runs SET current_task_id = ?1 WHERE id = 1").bind(format!("{}{old}:crashed", store::CLAIM_PREFIX)).execute(&f.ctx.db).await.unwrap();
+    tick(&f).await;
+    assert_eq!(facts(&f).await.tested_sha, None, "the stale claim is released first");
+    tick(&f).await;
+    let fx = facts(&f).await;
+    assert_eq!((fx.tested_sha.as_deref(), fx.tests_status.as_deref()), (Some(integ(&f).await.as_str()), Some("passed")));
+    assert_eq!(std::fs::read_to_string(counter.path()).unwrap().lines().count(), 1);
 }

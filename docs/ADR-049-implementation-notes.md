@@ -2454,3 +2454,144 @@ thing, the main branch's form was kept and P4 adapted:
 - **Names.** P4's clone and record code uses no run or item store types;
   the node's import number and `refs/nucleus/base/<id>` are node-local
   names and did not change.
+
+## Package P9: tests, review and the gates
+
+After every item is joined (P7) the run goes through testing, reviewing and
+the gates on its integration commit. The steps are `step_testing`,
+`step_reviewing` and `step_publishing` in `core/src/work/pipeline/run.rs`;
+the gate function is `core/src/work/gates.rs`; the review's format and its
+validation are `core/src/work/review.rs`; the briefs are
+`briefs::review_brief`, `fix_goal_from_tests` and `fix_goal_from_review`.
+
+### The test checkout (ruling Q3)
+
+The tests run in `<clones_dir>/<owner>__<name>/run-<r>-tests`, a folder next
+to the item clones and outside every agent clone. `git::prepare_clone_at`
+(the clone function P4 uses on a node, so P8 moves the checkout to a node
+without a second path) pins the integration commit under
+`refs/nucleus/run-<r>-tests`, clones the mirror into the folder, fetches that
+ref and checks the commit out detached. The review clone uses
+`refs/nucleus/run-<r>-review`, the build check `refs/nucleus/run-<r>-checks/<key>`.
+`git::RemoveOnDrop` removes the folder when the run of the command ends, on
+every path; the reconcile of a finished run removes it too. The command is
+`test_command` with the P6 rules (`run_command`: `sh -c`, own process group,
+`test_timeout_minutes`, the default environment list plus `env_pass`). The
+result (`passed`, `failed`, `timeout`, `not_run`) and the credential-filtered
+output tail are stored with `tested_sha` = the integration commit, through
+`store::record_tests`, only while the run is in testing, its slot holds this
+run's claim and the integration commit is unchanged. `tests_on` is the one
+place where the tests on a node are added (P8).
+
+**The P6 open item is closed.** The build check now runs the same way, in
+`run-<r>-check-<seq>`, a checkout of the item's imported commit
+(`head_sha`), made the same way and removed afterwards. Nothing the build
+command writes is in the builder's clone, so a later import of that clone
+cannot collect it, and the check tests exactly the imported commit. The
+tests run on exactly the integration commit, so a file that was never
+imported cannot make them pass.
+
+### The review
+
+A reviewer task per integration commit: kind `work-review`, profile
+`read-only`, level `hard` (the level link; the session's runner comes from
+`levels::session_for_level`, and the stored row records that runner, ruling
+Q16), the link `sha` = the commit it reviews. Its folder `run-<r>-review` is
+a fresh checkout of the integration commit made like the test checkout;
+Nucleus writes the diff `base..integration` (`git::diff_text`, bounded by
+`[work] scan_max_bytes`; a larger diff blocks the run) into
+`NUCLEUS-REVIEW.diff`. Nothing from that folder is imported. The brief
+fences the items' titles and goals.
+
+The reviewer ends its reply with one block:
+
+```text
+===REVIEW===
+{"findings":[{"severity":"high|medium|low","file":"path","line":12,"summary":"…"}]}
+===END REVIEW===
+```
+
+`review::parse_review` validates it as the lead's plan is validated: one
+block, at most 64 000 characters, a JSON object with only `findings`, each
+finding only `severity`, `file`, `line` (optional) and `summary`, at most 50
+findings, a file of at most 300 characters on one line, a summary of at most
+2 000 characters, no control or direction characters. A refusal names the
+rule; the parser's detail goes only fenced into the next brief. A refused
+output, or a task that did not end normally, counts as a refusal; after
+`review::MAX_REVIEW_RETURNS` (2) in a row the run is blocked (new run event
+`review_invalid_no_retry`, reviewing → blocked, code; added to the table
+because the plan's table had no row for it). An operator retry resets the
+count.
+
+An empty or missing list is stored only for a task that ended `done`, whose
+`sha` link is exactly the integration commit, and only while that task is
+the run's current task (`store::record_review`, one transaction). The
+findings' file and summary are credential-filtered before storage. The
+gate reads the stored row, never the session's text.
+
+### The gate function
+
+`gates::evaluate(&GateFacts)` is pure. Its inputs, all stored values:
+`integration_sha`; `tested_sha` and `tests_status`; the latest review's `sha`
+and `high`; `secrets_sha` and `secrets_status`. Each gate is `Passed` or
+`Failed` only for a result about exactly the integration commit, else
+`Pending`. Tests pass on `passed`, and on `not_run` (the repository has no
+test command; P10 must refuse merge for such a run). The review passes when
+its row has `high = 0`. Secrets pass on `clean`. The table test covers all
+200 combinations, including a test and a review of another commit.
+
+The secrets gate runs in publishing: `ScriptGuard::scan_change` over the
+added lines of `base..integration` (`git::added_text`) and every commit's
+header in that range (`git::rev_list`, `commit_header`, the author email
+replaced as for pull requests), with the change's paths; stored as `clean`
+or `hit: <categories>` bound to the commit (`secrets_sha`, migration 20).
+
+### Fix items (ruling Q8)
+
+A failed test result or a review with a high finding starts a fix round
+while `fix_rounds < max_fix_rounds` (default 2): `store::start_fix_round`
+moves the run to building and inserts a `fix` item in one transaction
+(code-made, level `hard`, key `fix_<round>`, `ready`, depending on nothing,
+starting on the integration commit). Its goal is built by code from the
+stored test output tail (credential-filtered when stored, at most 4 000
+characters) or from the stored findings (each bounded); the builder brief
+puts the goal inside the data fence. When no round is left the run is
+blocked (`tests_failed_no_round`, `review_high_no_round`). After the fix
+item is joined, the run tests and reviews the new integration commit; the
+results about the earlier commit no longer count.
+
+### Two ticks, crashes, and where the run stops
+
+The tests and the reviewer start each claim the run's task slot
+(compare-and-set). A crash after the tests ran and before the record leaves
+the claim; it is released after the test time limit plus a minute and the
+tests run again (the lost result is never recorded). Nothing in P9 pushes,
+opens a pull request, comments or merges: a run whose three gates passed
+stays in `publishing`, where P10 publishes.
+
+### Tests
+
+- `gates::tests`: the table over 200 combinations.
+- `review::tests`: valid reviews, and 13 refused forms, each by rule
+  without the reviewer's text.
+- `pipeline/tests/run.rs` (8 new): failing tests get a fix item and pass
+  after it; tests that keep failing block after two rounds; a high finding
+  blocks publishing until a review of the new commit reports none (the older
+  review does not count); a planted fake token blocks the run at the secrets
+  gate; no agent text changes a gate (a failed task with a valid empty
+  block, a verdict field, gate words in the text); a reviewer returning
+  invalid data is asked again with the rule, then blocked; two ticks at once
+  run the tests once and start one reviewer; a crash between the test result
+  and its record runs the tests again once.
+- `work_test_instance_dispatch_it`: the three-item run passes tests, the
+  review (a fake reviewer) and the secrets gate and stops in publishing,
+  with no gh start.
+
+### Decided beyond the plan and the rulings
+
+- `not_run` passes the tests gate (a repository without a test command;
+  ruling Q4 allows one-item runs there). P10 must refuse merge for it.
+- The run event `review_invalid_no_retry` was added to the run table.
+- The build check moved into a Nucleus-made checkout of the item's commit
+  (the P6 open item).
+- A diff larger than `scan_max_bytes` blocks the run in reviewing.

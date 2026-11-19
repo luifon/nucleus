@@ -630,6 +630,19 @@ pub async fn prepare_clone_at(mirror: &Path, wt: &Path, base_sha: &str, base_ref
     Ok(())
 }
 
+/// Remove a folder Nucleus made when the value goes out of scope.
+pub struct RemoveOnDrop(pub PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.0).is_ok() {
+            if let Err(e) = remove_clone(&self.0) {
+                tracing::warn!(dir = %self.0.display(), "work: removing a checkout failed: {e:#}");
+            }
+        }
+    }
+}
+
 /// Point the Nucleus ref `name` at `sha` in the mirror.
 pub async fn set_ref(mirror: &Path, name: &str, sha: &str) -> Result<()> {
     if !name.starts_with("refs/nucleus/") || name.contains("..") {
@@ -1416,6 +1429,12 @@ pub(super) async fn run_capped(cwd: &Path, pre: &[String], args: &[&str], env: &
 
 /// The author line and message of `sha` (what the push would publish
 /// besides the diff).
+/// The commits of `base..sha`, oldest first.
+pub async fn rev_list(mirror: &Path, base: &str, sha: &str) -> Result<Vec<String>> {
+    let out = mirror_ok(mirror, &["rev-list", "--reverse", &format!("{base}..{sha}")]).await?;
+    Ok(out.split_whitespace().map(str::to_string).collect())
+}
+
 pub async fn commit_header(mirror: &Path, sha: &str) -> Result<String> {
     mirror_ok(mirror, &["log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", sha]).await
 }

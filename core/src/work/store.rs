@@ -17,7 +17,7 @@ mod items;
 mod runs;
 pub use runs::*;
 pub use items::{
-    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, item_cleaned, record_conflict, record_join, set_integration, items_to_reconcile, mark_item_cleaned, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
+    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, item_cleaned, record_conflict, record_join, set_integration, gate_facts, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, items_to_reconcile, mark_item_cleaned, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
     RunReview,
 };
@@ -443,6 +443,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 17, name: "run data model", step: crate::migrate::Step::Rust(items::schema_v17) },
     crate::migrate::Migration { version: 18, name: "run state machine", step: crate::migrate::Step::Sql(SCHEMA_V18) },
     crate::migrate::Migration { version: 19, name: "item cleanup", step: crate::migrate::Step::Sql(SCHEMA_V19) },
+    crate::migrate::Migration { version: 20, name: "gates", step: crate::migrate::Step::Sql(SCHEMA_V20) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -611,7 +612,13 @@ const SCHEMA_V18: &str = "ALTER TABLE runs ADD COLUMN machine TEXT NOT NULL DEFA
 const SCHEMA_V19: &str = "ALTER TABLE items ADD COLUMN cleaned_at TEXT;
 UPDATE items SET cleaned_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE run_id IN (SELECT id FROM runs WHERE machine = 'issue_stages');";
 
-pub const SCHEMA_VERSION: i64 = 19;
+/// The secrets gate's result bound to the commit it scanned, and the count
+/// of reviewer outputs refused in a row (ADR-049 P9).
+const SCHEMA_V20: &str = "ALTER TABLE runs ADD COLUMN secrets_sha TEXT;
+ALTER TABLE runs ADD COLUMN secrets_status TEXT;
+ALTER TABLE runs ADD COLUMN review_refusals INTEGER NOT NULL DEFAULT 0;";
+
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -1433,6 +1440,7 @@ const SETTABLE: &[&str] = &[
     "released_via",
     "plan_refused_chars",
     "plan_refusals",
+    "review_refusals",
 ];
 
 fn set_clause(set: &[(&str, Val)], first_param: usize) -> Result<String> {

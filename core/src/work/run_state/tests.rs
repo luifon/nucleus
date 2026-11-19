@@ -27,6 +27,7 @@ fn all_run_events() -> Vec<RunEvent> {
         E::ReviewClean,
         E::ReviewHighRoundLeft,
         E::ReviewHighNoRound,
+        E::ReviewInvalidNoRetry,
         E::SecretsFound,
         E::DefaultBranchMoved,
         E::BranchPushed,
@@ -47,7 +48,7 @@ fn all_run_events() -> Vec<RunEvent> {
     }
     // Every kind is covered (a new event must be added here).
     let kinds: HashSet<RunEventKind> = v.iter().map(|e| e.kind()).collect();
-    assert_eq!(kinds.len(), 33, "a run event kind is missing from the test list");
+    assert_eq!(kinds.len(), 34, "a run event kind is missing from the test list");
     v
 }
 
@@ -89,6 +90,7 @@ fn expected_run() -> BTreeSet<(RunKey, &'static str)> {
     add(&[Reviewing], E::ReviewClean, code, Publishing);
     add(&[Reviewing], E::ReviewHighRoundLeft, code, Building);
     add(&[Reviewing], E::ReviewHighNoRound, code, Blocked);
+    add(&[Reviewing], E::ReviewInvalidNoRetry, code, Blocked);
     add(&[Publishing], E::SecretsFound, code, Blocked);
     add(&[Publishing], E::DefaultBranchMoved, code, Building);
     add(&[Publishing], E::BranchPushed, code, Finished);

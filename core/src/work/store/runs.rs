@@ -56,7 +56,7 @@ pub async fn create_started_run(pool: &SqlitePool, n: &NewStartedRun<'_>) -> Res
     run(pool, id).await
 }
 
-async fn log(tx: &mut Tx<'_>, id: i64, from: Option<RunState>, to: RunState, reason: &str, now: &str) -> Result<()> {
+pub(super) async fn log(tx: &mut Tx<'_>, id: i64, from: Option<RunState>, to: RunState, reason: &str, now: &str) -> Result<()> {
     sqlx::query("INSERT INTO run_transitions (run_id, at, from_stage, to_stage, reason) VALUES (?1, ?2, ?3, ?4, ?5)")
         .bind(id)
         .bind(now)

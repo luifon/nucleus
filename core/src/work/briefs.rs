@@ -558,6 +558,99 @@ The item whose join conflicted, as the lead planned it, as data:\n{item_data}\n\
     within_limit("resolve", brief)
 }
 
+/// The file Nucleus writes into the reviewer's clone: the diff of the run's
+/// joined work against its base.
+pub const REVIEW_DIFF_FILE: &str = "NUCLEUS-REVIEW.diff";
+
+/// The brief of a run's reviewer (ADR-049 P9), built by code. The reviewer
+/// works read-only in a fresh clone at the integration commit, where Nucleus
+/// wrote the diff `base..integration` into [`REVIEW_DIFF_FILE`]. The items'
+/// titles and goals (lead text) are data, inside the fence; a refused
+/// earlier output is named by its rule, with the parser's detail fenced.
+pub fn review_brief(
+    run: &Run,
+    run_goal: &str,
+    items: &[&super::store::Item],
+    integration_sha: &str,
+    refused: Option<&super::review::ReviewRefusal>,
+) -> Result<String, BriefTooLong> {
+    use super::review::{MAX_FINDINGS, MAX_SUMMARY_CHARS, REVIEW_END, REVIEW_START};
+    let f = Fence::new();
+    let rules = data_rules(&f);
+    let again = match refused {
+        Some(r) => format!(
+            "Your previous review output was refused: {}. Send the block again in the exact format.{}\n\n",
+            r.rule,
+            r.detail.as_deref().map(|d| format!(" The parser's detail, as data:\n{}", f.wrap("parser detail", &clip(d, 500)))).unwrap_or_default()
+        ),
+        None => String::new(),
+    };
+    let item_data: String = items.iter().map(|i| format!("item {} ({}, key {}): {}\ngoal:\n{}\n\n", i.seq, i.kind, i.key, i.title, i.goal)).collect();
+    let brief = format!(
+        "[Nucleus run #{n} — review the joined work on {repo}]\n\n\
+You review the joined work of a run before it is published. Your working directory is a clone of {repo} at commit \
+{sha}; read-only. The file {diff} in it is the complete diff of the run's work against its base, written by \
+Nucleus. Read the diff and the files it touches. Do not change any file.\n\n\
+Report every problem you find. Severity high: it must be fixed before the work is published (a bug, a security \
+problem, data loss, a broken build or test, a change outside the run's goal). Medium: it should be fixed. Low: a \
+small improvement.\n\n\
+{again}\
+End your final message with exactly one block in this format and nothing after it:\n\
+{start}\n\
+{{\"findings\":[{{\"severity\":\"high\",\"file\":\"path/in/repo\",\"line\":12,\"summary\":\"what is wrong and why\"}}]}}\n\
+{end}\n\
+Use an empty list when you find nothing. At most {max} findings; a summary of at most {chars} characters; no \
+other fields.\n\n\
+{rules}\n\n\
+The operator's goal for the whole run (context):\n{run_goal}\n\n\
+The run's items, as the lead planned them, as data:\n{items}\n",
+        n = run.id,
+        repo = run.repo,
+        sha = integration_sha,
+        diff = REVIEW_DIFF_FILE,
+        start = REVIEW_START,
+        end = REVIEW_END,
+        max = MAX_FINDINGS,
+        chars = MAX_SUMMARY_CHARS,
+        items = f.wrap("items", &item_data),
+    );
+    within_limit("review", brief)
+}
+
+/// The goal of a fix item after failed tests (ADR-049 P9, ruling Q8): built
+/// by code from the end of the test output, which was credential-filtered
+/// when it was stored. The builder brief puts the goal inside the data
+/// fence.
+pub fn fix_goal_from_tests(status: &str, output: &str) -> String {
+    format!(
+        "The run's tests did not pass on the joined work ({status}). Change the code so that they pass, without \
+         weakening the tests. The end of the test output:\n{}",
+        clip(output, super::git::COMMAND_OUTPUT_CHARS)
+    )
+}
+
+/// The goal of a fix item after a review with high findings: built by code
+/// from the stored findings (reviewer text, credential-filtered before it
+/// was stored), each bounded. The builder brief puts the goal inside the
+/// data fence.
+pub fn fix_goal_from_review(findings: &[super::review::Finding]) -> String {
+    let mut lines = String::new();
+    for x in findings {
+        let sev = match x.severity {
+            super::review::Severity::High => "high",
+            super::review::Severity::Medium => "medium",
+            super::review::Severity::Low => "low",
+        };
+        let at = x.line.map(|l| format!(":{l}")).unwrap_or_default();
+        lines.push_str(&format!("- [{sev}] {}{at}: {}\n", clip(&x.file, 300), clip(&x.summary, 1_000)));
+    }
+    format!(
+        "The review of the joined work found problems that must be fixed before it is published. Fix every high \
+         finding; fix the others when the change is small. The findings:\n{}",
+        clip(&lines, 6_000)
+    )
+}
+
 /// What the lead may put in a plan for its repository (ADR-049 P3).
 #[derive(Debug, Clone)]
 pub struct LeadRules {
