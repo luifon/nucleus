@@ -16,6 +16,7 @@ import {
   Cpu,
   FileText,
   Trash2,
+  Users,
 } from "lucide-react";
 import InlineConfirm from "@/components/InlineConfirm";
 import StatusPill from "@/components/StatusPill";
@@ -29,6 +30,7 @@ import {
   shortPath,
   skillActions,
   tierLabel,
+  usedByText,
 } from "@/lib/skills";
 
 // One row per skill. Collapsed shows name + description + key meta
@@ -248,11 +250,16 @@ function MetaRow({ skill }: { skill: Skill }) {
   if (skill.tags && skill.tags.length > 0) {
     items.push({ Icon: Tag, text: skill.tags.join(" · ") });
   }
+  // From the record of skill use (ADR-049 §4.4). Labels are session data:
+  // rendered as text only.
   items.push({
     Icon: skill.last_used ? Bell : AlertOctagon,
-    text: skill.last_used ? `last used ${shortDate(skill.last_used)}` : "never fired",
+    text: skill.last_used ? `last used ${shortDate(skill.last_used)}` : "no recorded use",
     kind: skill.last_used ? "ok" : undefined,
   });
+  if (skill.used_by.length > 0) {
+    items.push({ Icon: Users, text: `used by ${usedByText(skill.used_by)}` });
+  }
   if (skill.notify_on_failure && skill.notify_on_failure.length > 0) {
     items.push({
       Icon: Bell,

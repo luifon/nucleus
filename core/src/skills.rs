@@ -220,13 +220,37 @@ pub struct Skill {
     /// dashboard also refuses to archive a pinned skill.
     pub pinned: bool,
     pub mcp_needed: Option<Vec<String>>,
+    /// The latest use in the record of skill use (`skill_learner::uses`,
+    /// ADR-049 §4.4), an imported frontmatter stamp included. Null for a
+    /// skill without a recorded use and for every tier other than
+    /// `personal` and `repo`. Filled by the reader that has the store
+    /// ([`crate::skill_learner::uses::attach`]); [`read_skills`] leaves it
+    /// null. The `last_used` frontmatter field is no longer read or written.
     pub last_used: Option<String>,
+    /// The profiles (agent labels) that used this skill, from the same
+    /// record, most uses first. Empty where `last_used` is null for the
+    /// same reasons, and for a skill whose only evidence is an imported
+    /// stamp.
+    pub used_by: Vec<SkillUser>,
     pub last_failure: Option<String>,
     #[ts(type = "number | null")]
     pub failure_count_30d: Option<i64>,
     pub notify_on_failure: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub trigger: Option<String>,
+}
+
+/// One profile's use of a skill, from the record of skill use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct SkillUser {
+    /// The agent label of the sessions (`operator` for the operator's own,
+    /// `unknown` when the session could not be identified). Data from a
+    /// session: show it as text.
+    pub label: String,
+    #[ts(type = "number")]
+    pub uses: i64,
+    pub last_used: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -239,7 +263,6 @@ pub struct Frontmatter {
     pub pinned: bool,
     #[serde(default, deserialize_with = "string_or_vec")]
     pub mcp_needed: Option<Vec<String>>,
-    pub last_used: Option<String>,
     pub last_failure: Option<String>,
     pub failure_count_30d: Option<i64>,
     #[serde(default, deserialize_with = "string_or_vec")]
@@ -319,7 +342,6 @@ fn parse_frontmatter_lenient(yaml: &str) -> Frontmatter {
             "created_by" => fm.created_by = Some(value),
             "pinned" => fm.pinned = value == "true",
             "trigger" => fm.trigger = Some(value),
-            "last_used" => fm.last_used = Some(value),
             "last_failure" => fm.last_failure = Some(value),
             _ => {}
         }
@@ -388,7 +410,8 @@ pub fn read_skills(root: &Path, tier: SkillTier) -> Vec<Skill> {
             created_by: fm.created_by,
             pinned: fm.pinned,
             mcp_needed: fm.mcp_needed,
-            last_used: fm.last_used,
+            last_used: None,
+            used_by: Vec::new(),
             last_failure: fm.last_failure,
             failure_count_30d: fm.failure_count_30d,
             notify_on_failure: fm.notify_on_failure,

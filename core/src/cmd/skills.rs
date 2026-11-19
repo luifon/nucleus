@@ -18,6 +18,8 @@
 //!   nucleus skills suggestions reject 12 --reason "too narrow"
 //!   nucleus skills suggestions edit 12 --file draft.md
 //!   nucleus skills revert 3            # undo automatic edit 3 (ADR-042)
+//!   nucleus skills uses --profile engineer-acme --days 30
+//!   nucleus skills record-use < hook.json   # run by the Skill hook only
 //!   nucleus skills suggest --kind patch --name some-skill --base <sha256> \
 //!     --rationale "step 3 uses the old flag" --file - <<'EOF'
 //!   …full SKILL.md…
@@ -104,7 +106,31 @@ enum Cmd {
     /// restore the text it replaced and turn automatic mode off for that
     /// target. The id is the one in the automatic-edit digest.
     Revert { id: i64 },
+    /// The record of skill use (ADR-049 §4.4): per skill and profile, the
+    /// number of uses, tasks and the last use in the window.
+    Uses {
+        /// Only this profile (agent label; `operator` for your own sessions,
+        /// `unknown` for sessions that could not be identified).
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record one use of a skill. Run by the `Skill` PostToolUse hook
+    /// (`tools/stamp-skill-last-used.py`) with the hook payload on stdin.
+    /// Always exits 0 and prints nothing; it gives up after
+    /// `RECORD_DEADLINE`.
+    #[command(hide = true)]
+    RecordUse,
 }
+
+/// The recorder stops after this long, whatever it was doing, so the hook
+/// never holds a session longer.
+pub const RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+/// The most of the hook payload the recorder reads.
+const RECORD_MAX_PAYLOAD: u64 = 1024 * 1024;
 
 #[derive(Subcommand)]
 enum SuggestionsCmd {
@@ -181,6 +207,18 @@ fn require_operator(caller: &Caller, what: &str) -> Result<()> {
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    if matches!(cli.cmd, Cmd::RecordUse) {
+        // Called inside every session's tool call: bounded, silent, exit 0.
+        match tokio::time::timeout(RECORD_DEADLINE, record_use()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::debug!("skills record-use: {e:#}"),
+            Err(_) => {
+                // A blocking read may still run; do not wait for it.
+                std::process::exit(0);
+            }
+        }
+        return Ok(());
+    }
     let ws = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
     let roots = LibraryRoots::for_workspace(&ws);
     match cli.cmd {
@@ -192,6 +230,30 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
             let pool = skill_learner::open(&ws).await?;
             println!("{}", skill_learner::auto_edit::revert(&ws, &pool, id).await?);
+            Ok(())
+        }
+        Cmd::RecordUse => Ok(()),
+        Cmd::Uses { profile, days, json } => {
+            let Some(pool) = skill_learner::open_read_only(&ws).await? else {
+                println!("no record of skill use yet ({} does not exist)", skill_learner::DB_PATH);
+                return Ok(());
+            };
+            let since = (chrono::Utc::now() - chrono::Duration::days(days.into()))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let (lines, unknown) = skill_learner::uses::uses(&pool, profile.as_deref(), &since).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "uses": lines, "unknown_skill_uses": unknown }))?);
+                return Ok(());
+            }
+            if lines.is_empty() {
+                println!("no recorded skill use in the last {days} days");
+            }
+            for l in &lines {
+                println!("{:<32} {:<8} {:<24} uses {:>4}  tasks {:>3}  last {}", l.skill, l.tree, l.agent_label, l.uses, l.tasks, l.last_used);
+            }
+            if unknown > 0 {
+                println!("uses of names that are not a skill of the two trees: {unknown}");
+            }
             Ok(())
         }
         Cmd::Suggest { kind, name, rationale, file, edits, base, session, quotes, overrides_rejected, why_new } => {
@@ -255,6 +317,29 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// One hook call: read the payload, identify the session from the process
+/// tree, and store one row (or one unknown-skill count) through the store's
+/// owner.
+async fn record_use() -> Result<skill_learner::uses::Recorded> {
+    use skill_learner::uses;
+    let payload = tokio::task::spawn_blocking(|| {
+        let mut payload = String::new();
+        std::io::stdin().take(RECORD_MAX_PAYLOAD).read_to_string(&mut payload).map(|_| payload)
+    })
+    .await?
+    .context("reading the hook payload")?;
+    let fields = uses::parse_hook(&payload);
+    if !fields.is_skill {
+        return Ok(uses::Recorded::NotASkillCall);
+    }
+    let ws = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
+    let origin = tokio::task::spawn_blocking(crate::proc_tree::origin).await?;
+    let who = uses::who(&origin, fields.session_id.as_deref());
+    let roots = LibraryRoots::for_workspace(&ws);
+    let pool = skill_learner::open(&ws).await?;
+    uses::record(&pool, &roots, &fields, &who).await
 }
 
 async fn suggestions_cmd(ws: &Path, roots: &LibraryRoots, cmd: SuggestionsCmd) -> Result<()> {

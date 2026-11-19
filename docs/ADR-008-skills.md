@@ -64,7 +64,6 @@ trigger: manual | reminder    # how it gets invoked
 allowed-tools: [Bash, mcp__plugin_playwright_playwright__browser_*]
 arguments: [workspace]        # optional positional args (Claude Code feature)
 mcp_needed: [playwright]      # informational — MCPs the body assumes are wired
-last_used: <date>
 last_failure: null            # RFC3339 of last failure, or null
 failure_count_30d: 0          # rolling 30-day count
 notify_on_failure:            # channels to ping when this skill errors
@@ -97,7 +96,8 @@ reminder fires with this skill referenced.
 
 - `flavor` — `recipe` (hand-written, Phase 1) or `learned` (distiller-promoted, Phase 2)
 - `mcp_needed` — informational list of MCPs the body assumes
-- `last_used`, `last_failure`, `failure_count_30d` — bot/system updates these where feasible; manual edit also fine
+- `last_failure`, `failure_count_30d` — bot/system updates these where feasible; manual edit also fine
+- `last_used` — no longer a frontmatter field (ADR-049 §4.4, 2026-11-19). The `Skill` PostToolUse hook records each use in `memory/skill_learner.db` (`skill_uses`: skill, tree, profile, task, session); the dashboard and the learner's idle archive read the last use from there. Stamps already in files were imported once and are no longer read.
 - `notify_on_failure` — channels to alert when the skill errors out (see [Failure handling](#failure-handling))
 
 Claude Code ignores unknown frontmatter; the bot reads it as part of its system context.
@@ -202,7 +202,7 @@ Phase 2 isn't a blocker. The schema and frontmatter are forward-compatible.
 
 Weekly contemplation gains skill-maintenance routes, reusing the existing PROMOTE / MERGE / ARCHIVE vocabulary from ADR-004:
 
-- **ARCHIVE** — `last_used > 60 days`. Move the directory out of the `skills/` tree entirely:
+- **ARCHIVE** — last use > 60 days (since ADR-049 §4.4 the last use comes from the record of skill use). Move the directory out of the `skills/` tree entirely:
   - `~/.claude/skills/<name>/` → `~/.claude/archive/skills/<name>/` (pre-ADR-032 location; the ADR-017 curator archives to `.archive/` inside the operator tree)
   - `.claude/skills/<name>/` → `.claude/archive/skills/<name>/`
   - Claude Code's recursive auto-discovery includes nested subdirectories within `skills/`, so renaming to `skills/_archive/` would still load them. Moving out of `skills/` is the safe pattern. Restore by moving back.

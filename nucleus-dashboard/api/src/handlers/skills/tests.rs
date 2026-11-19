@@ -142,6 +142,54 @@ async fn list_returns_every_group() {
     assert!(tiers.contains(&"personal-archive") && tiers.contains(&"global-archive"));
 }
 
+/// ADR-049 §4.4: each personal and repo skill carries its last use and the
+/// profiles that used it, from the record of skill use; the frontmatter
+/// stamp is not read. Without a store the list still answers.
+#[tokio::test]
+async fn list_shows_the_record_of_skill_use() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let f = Fixture::new().await;
+        write_skill(&f.roots.personal, "mine", "last_used: 2026-01-02\n");
+        write_skill(&f.roots.repo, "shared", "");
+        write_skill(&f.global(), "machine-wide", "last_used: 2026-01-02\n");
+        std::fs::create_dir_all(f.ws.join("memory")).unwrap();
+
+        let Json(lib) = list_skills(State(f.state())).await.unwrap();
+        assert!(lib.personal[0].last_used.is_none(), "no store: the stamp is not read");
+
+        let pool = nucleus_core::skill_learner::open(&f.ws).await.unwrap();
+        let roots = f.roots.clone();
+        let use_ = |label: &str| nucleus_core::skill_learner::uses::Who {
+            agent_label: label.into(),
+            task_id: None,
+            session_id: None,
+        };
+        let call = |name: &str| nucleus_core::skill_learner::uses::HookFields {
+            is_skill: true,
+            skill: Some(name.into()),
+            session_id: None,
+        };
+        for (name, label) in [("shared", "engineer-acme"), ("shared", "engineer-acme"), ("shared", "<b>x</b>")] {
+            let who = use_(&nucleus_core::skill_learner::uses::clean_label(Some(label)));
+            nucleus_core::skill_learner::uses::record(&pool, &roots, &call(name), &who).await.unwrap();
+        }
+
+        let Json(lib) = list_skills(State(f.state())).await.unwrap();
+        let json = serde_json::to_value(&lib).unwrap();
+        let shared = &json["repo"][0];
+        assert_eq!(shared["used_by"][0]["label"], "engineer-acme");
+        assert_eq!(shared["used_by"][0]["uses"], 2, "a number, not a string");
+        assert_eq!(shared["used_by"][1]["label"], "unknown");
+        assert!(shared["last_used"].is_string());
+        let mine = &json["personal"][0];
+        assert_eq!(mine["last_used"], "2026-01-02T00:00:00.000Z", "the imported stamp");
+        assert_eq!(mine["used_by"], serde_json::json!([]));
+        assert!(json["global"][0]["last_used"].is_null(), "the machine-wide tree has no record");
+    })
+    .await
+    .expect("test timed out");
+}
+
 #[tokio::test]
 async fn body_reads_listed_skills_and_refuses_everything_else() {
     let f = Fixture::new().await;

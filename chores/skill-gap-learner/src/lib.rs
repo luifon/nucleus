@@ -568,9 +568,17 @@ async fn learn(workspace_root: &Path, settings: &Settings) -> Result<()> {
 
     // 4. Pure auto-transitions (no model), under the library write lock so
     // an accept never writes a skill this moves.
-    let (stale, archived) = match skill_learner::library_lock(workspace_root, Duration::from_secs(120)).await {
-        Ok(_library) => apply_auto_transitions(&operator_root, cfg.stale_after_days, cfg.archive_after_days),
-        Err(e) => {
+    // The last use comes from the record of skill use (ADR-049 §4.4,
+    // ruling D8.1); without the record nothing is archived.
+    let activity = match skill_learner::open(workspace_root).await {
+        Ok(pool) => skill_learner::uses::activity(&pool, skills::SkillTier::Personal).await,
+        Err(e) => Err(e),
+    };
+    let (stale, archived) = match (activity, skill_learner::library_lock(workspace_root, Duration::from_secs(120)).await) {
+        (Ok(activity), Ok(_library)) => {
+            apply_auto_transitions(&operator_root, &activity, cfg.stale_after_days, cfg.archive_after_days)
+        }
+        (Err(e), _) | (_, Err(e)) => {
             tracing::warn!("learn: stale-skill archive skipped: {e:#}");
             (0, Vec::new())
         }
@@ -775,9 +783,19 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
 
 /// Archive agent-created, unpinned skills whose last activity is older than
 /// `archive_days`; return (stale_count, archived_names). "Activity" = the
-/// later of frontmatter `last_used` and the SKILL.md mtime. Hand-written
-/// skills (created_by != "agent") and pinned skills are never auto-managed.
-fn apply_auto_transitions(root: &Path, stale_days: u32, archive_days: u32) -> (usize, Vec<String>) {
+/// later of the skill's latest use in the record of skill use (an imported
+/// frontmatter stamp included), the start of that record, and the SKILL.md
+/// mtime (`skill_learner::uses::Activity::evidence`). The start of the
+/// record counts as a use, so a skill without a row is not archived before
+/// `archive_days` have passed since the record started; a record that has
+/// not started archives nothing. Hand-written skills (created_by != "agent")
+/// and pinned skills are never auto-managed.
+fn apply_auto_transitions(
+    root: &Path,
+    activity: &skill_learner::uses::Activity,
+    stale_days: u32,
+    archive_days: u32,
+) -> (usize, Vec<String>) {
     let mut stale = 0usize;
     let mut archived = Vec::new();
     let entries = match std::fs::read_dir(root) {
@@ -800,7 +818,8 @@ fn apply_auto_transitions(root: &Path, stale_days: u32, archive_days: u32) -> (u
         if fm.created_by.as_deref() != Some("agent") || fm.pinned {
             continue;
         }
-        let age_days = skill_age_days(&fm, &skill_md, now);
+        let Some(evidence) = activity.evidence(&name) else { continue };
+        let age_days = skill_age_days(evidence, &skill_md, now);
         if age_days >= archive_days as i64 {
             let ts = now.format("%Y%m%dT%H%M%S");
             let dest = root.join(skills::ARCHIVE_DIR).join(format!("{name}-{ts}"));
@@ -817,27 +836,16 @@ fn apply_auto_transitions(root: &Path, stale_days: u32, archive_days: u32) -> (u
     (stale, archived)
 }
 
-/// Days since a skill's last activity: max(last_used, mtime).
-fn skill_age_days(fm: &skills::Frontmatter, skill_md: &Path, now: chrono::DateTime<chrono::Utc>) -> i64 {
-    let mut newest: Option<chrono::DateTime<chrono::Utc>> = None;
-    if let Some(lu) = &fm.last_used {
-        // accept YYYY-MM-DD or RFC3339
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(lu.trim(), "%Y-%m-%d") {
-            newest = d.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc());
-        } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lu.trim()) {
-            newest = Some(dt.with_timezone(&chrono::Utc));
-        }
-    }
+/// Days since a skill's last activity: max(the record's evidence, mtime).
+fn skill_age_days(evidence: chrono::DateTime<chrono::Utc>, skill_md: &Path, now: chrono::DateTime<chrono::Utc>) -> i64 {
+    let mut newest = evidence;
     if let Ok(meta) = std::fs::metadata(skill_md) {
         if let Ok(modified) = meta.modified() {
             let dt: chrono::DateTime<chrono::Utc> = modified.into();
-            newest = Some(newest.map_or(dt, |n| n.max(dt)));
+            newest = newest.max(dt);
         }
     }
-    match newest {
-        Some(n) => (now - n).num_days(),
-        None => 0,
-    }
+    (now - newest).num_days()
 }
 
 
@@ -945,21 +953,29 @@ mod tests {
         }
     }
 
+    /// A record that started long ago and has no rows.
+    fn old_record() -> skill_learner::uses::Activity {
+        skill_learner::uses::Activity {
+            since: Some(chrono::Utc::now() - chrono::Duration::days(1000)),
+            last: Default::default(),
+        }
+    }
+
     #[test]
     fn auto_transitions_archive_old_agent_skills_only() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
 
         // old + agent + unpinned → archived
-        write_skill(&root, "old-agent", "created_by: agent\nlast_used: 2020-01-01", true);
+        write_skill(&root, "old-agent", "created_by: agent", true);
         // old + agent + pinned → skipped
-        write_skill(&root, "pinned-agent", "created_by: agent\npinned: true\nlast_used: 2020-01-01", true);
+        write_skill(&root, "pinned-agent", "created_by: agent\npinned: true", true);
         // old + hand-written (no created_by) → skipped
-        write_skill(&root, "hand-written", "last_used: 2020-01-01", true);
+        write_skill(&root, "hand-written", "", true);
         // fresh agent → skipped (not old)
         write_skill(&root, "fresh-agent", "created_by: agent", false);
 
-        let (_stale, archived) = apply_auto_transitions(&root, 30, 90);
+        let (_stale, archived) = apply_auto_transitions(&root, &old_record(), 30, 90);
 
         assert_eq!(archived, vec!["old-agent".to_string()], "only the old unpinned agent skill archives");
         assert!(root.join(".archive").exists(), "archive dir created");
@@ -967,6 +983,72 @@ mod tests {
         assert!(root.join("pinned-agent").exists(), "pinned skill stays");
         assert!(root.join("hand-written").exists(), "hand-written skill stays");
         assert!(root.join("fresh-agent").exists(), "fresh skill stays");
+    }
+
+    /// ADR-049 §4.4, ruling D8.1: the idle archive reads the last use from
+    /// the record. A recorded use keeps an old file; a record that has not
+    /// started archives nothing.
+    #[test]
+    fn auto_transitions_read_the_last_use_from_the_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        write_skill(&root, "used-agent", "created_by: agent", true);
+        write_skill(&root, "idle-agent", "created_by: agent", true);
+        let mut activity = old_record();
+        activity.last.insert("used-agent".into(), chrono::Utc::now() - chrono::Duration::days(2));
+        let (_, archived) = apply_auto_transitions(&root, &activity, 30, 90);
+        assert_eq!(archived, vec!["idle-agent".to_string()]);
+
+        write_skill(&root, "idle-agent", "created_by: agent", true);
+        let (_, archived) = apply_auto_transitions(&root, &skill_learner::uses::Activity::default(), 30, 90);
+        assert!(archived.is_empty(), "no record: nothing is archived");
+    }
+
+    /// On the day the record starts (this package installed), a skill with
+    /// no row is not archived, however old its file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_without_a_row_is_not_archived_on_the_day_the_record_starts() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let root = skills::personal_skills_root(&ws);
+            write_skill(&root, "never-recorded", "created_by: agent", true);
+            let pool = skill_learner::open(&ws).await.unwrap();
+            let activity = skill_learner::uses::activity(&pool, skills::SkillTier::Personal).await.unwrap();
+            let (_, archived) = apply_auto_transitions(&root, &activity, 30, 90);
+            assert!(archived.is_empty(), "{archived:?}");
+            assert!(root.join("never-recorded").exists());
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// The old `last_used` stamps are imported into the record once, when
+    /// the store is migrated: an agent-created skill used yesterday by its
+    /// old stamp is not archived after the change, even with the record's
+    /// start moved far back so that only the imported row protects it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_skill_used_yesterday_by_its_old_stamp_is_not_archived_after_the_change() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            let root = skills::personal_skills_root(&ws);
+            let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
+            write_skill(&root, "stamped-recently", &format!("created_by: agent\nlast_used: {yesterday}"), true);
+            write_skill(&root, "stamped-long-ago", "created_by: agent\nlast_used: 2020-01-01", true);
+            let pool = skill_learner::open(&ws).await.unwrap();
+            sqlx::query("UPDATE store_meta SET value = '2020-01-01T00:00:00.000Z' WHERE key = ?1")
+                .bind(skill_learner::uses::SINCE_KEY)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let activity = skill_learner::uses::activity(&pool, skills::SkillTier::Personal).await.unwrap();
+            let (_, archived) = apply_auto_transitions(&root, &activity, 30, 90);
+            assert_eq!(archived, vec!["stamped-long-ago".to_string()]);
+            assert!(root.join("stamped-recently").exists());
+        })
+        .await
+        .expect("test timed out");
     }
 
     /// Workspace with the personal + repo trees and a separate machine-wide

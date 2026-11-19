@@ -536,10 +536,12 @@ Authoring discipline:
    one signals the skill hasn't been thought through. Reviewers
    (the user, or future-you) should bounce skills that skip it.
 3. **Frontmatter additions on top of Claude Code's contract** (per
-   ADR-008): `flavor: recipe|learned`, `mcp_needed`, `last_used`,
+   ADR-008): `flavor: recipe|learned`, `mcp_needed`,
    `last_failure`, `failure_count_30d`, `notify_on_failure`. These
    are bot/operator-edited; Claude Code ignores unknown frontmatter,
-   the bot reads them as part of its system context.
+   the bot reads them as part of its system context. The last use of a
+   skill is not a frontmatter field: the `Skill` hook records each use in
+   `memory/skill_learner.db` (`nucleus skills uses`, ADR-049 §4.4).
 4. **Fires from a reminder**: the spawned session's reply is what
    posts. The persona at `chores/reminders/persona.md` enforces the
    ready-to-send-reply contract — don't undo it.

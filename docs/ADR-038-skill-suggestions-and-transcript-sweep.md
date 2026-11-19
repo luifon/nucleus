@@ -387,7 +387,8 @@ does, through the same review (no tools, JSON items, the same checks):
 
 The pure stale-skill archive (no model: agent-created, unpinned skills
 idle past `archive_after_days`) stays as ADR-017 describes it, now under
-the library lock.
+the library lock. Since ADR-049 §4.4 it reads the last use from the record
+of skill use (`skill_uses`), not from the `last_used` frontmatter stamp.
 
 ### Backlog check
 

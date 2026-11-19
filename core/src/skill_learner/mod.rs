@@ -24,7 +24,11 @@
 //! - `candidates`, `candidate_evidence` — candidate workflows: work the
 //!   reviews saw repeated, with the session parts and local dates it was
 //!   seen on, until code promotes it to a suggestion ([`candidates`]).
-//! - `store_meta` — the store's random id ([`store_id`]).
+//! - `store_meta` — the store's random id ([`store_id`]) and the time the
+//!   record of skill use started ([`uses::SINCE_KEY`]).
+//! - `skill_uses`, `skill_use_unknown` — the record of skill use: one row per
+//!   use of a skill of the two skill trees, and a per-day count of names that
+//!   are not such a skill ([`uses`], ADR-049 §4.4).
 //!
 //! Losing this file loses the pending suggestions and makes the next sweep
 //! review every session again. It is not rebuilt from anything.
@@ -36,6 +40,7 @@ pub mod knowledge;
 pub mod ledger;
 pub mod skill_text;
 pub mod suggestions;
+pub mod uses;
 
 use anyhow::Result;
 use sqlx::SqlitePool;
@@ -400,6 +405,14 @@ crate::migrate::Migration {
         );
         CREATE INDEX IF NOT EXISTS knowledge_sources_profile ON knowledge_sources(profile)",
     ),
+},
+// ADR-049 §4.4: the record of skill use, its start time, and the one-time
+// import of the `last_used` frontmatter stamps (ruling D8.1: the stamp is no
+// longer written).
+crate::migrate::Migration {
+    version: 12,
+    name: "adr049-skill-uses",
+    step: crate::migrate::Step::Rust(uses::migrate_v12),
 }];
 
 /// This database and its migrations (ADR-043).

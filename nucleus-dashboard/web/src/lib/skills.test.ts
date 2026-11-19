@@ -8,6 +8,7 @@ import {
   shortPath,
   skillActions,
   tierLabel,
+  usedByText,
 } from "./skills";
 
 function skill(over: Partial<Skill> = {}): Skill {
@@ -26,6 +27,7 @@ function skill(over: Partial<Skill> = {}): Skill {
     pinned: false,
     mcp_needed: null,
     last_used: null,
+    used_by: [],
     last_failure: null,
     failure_count_30d: null,
     notify_on_failure: null,
@@ -210,4 +212,16 @@ test("tierLabel and reminderLine", () => {
   expect(tierLabel("global-archive")).toBe("global archive");
   expect(reminderLine({ id: 12, title: "digest", field: "system_prompt" })).toBe("#12 digest (system_prompt)");
   expect(reminderLine({ id: 3, title: null, field: "fallback_cmd" })).toBe("#3 (no title) (fallback_cmd)");
+});
+
+describe("usedByText", () => {
+  test("lists each profile with its number of uses, as plain text", () => {
+    expect(
+      usedByText([
+        { label: "engineer-acme", uses: 3, last_used: "2026-11-18T10:00:00.000Z" },
+        { label: "<b>unknown</b>", uses: 1, last_used: "2026-11-17T10:00:00.000Z" },
+      ]),
+    ).toBe("engineer-acme ×3 · <b>unknown</b> ×1");
+    expect(usedByText([])).toBe("");
+  });
 });

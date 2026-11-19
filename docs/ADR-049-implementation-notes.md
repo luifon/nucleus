@@ -6782,3 +6782,163 @@ cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_
 - `reminders add --agent` only from the operator's terminal.
 - The `services-check` units no longer set `NUCLEUS_JOB` (regenerate and
   reinstall the units).
+
+## Package C8: the record of skill use
+
+ADR-049 §4.4 first version, ruling D8.1: Nucleus records which profile uses
+which skill; the `last_used` frontmatter stamp is no longer written, and the
+dashboard and the learner's idle archive read the last use from the record.
+
+### What was built
+
+- **Table** (`memory/skill_learner.db`, migration 12, owner
+  `core/src/skill_learner/uses.rs`): `skill_uses (id, skill, tree, agent_label,
+  task_id, session_id, source, used_at)`, `tree` in (`personal`, `repo`),
+  `source` in (`hook`, `import`); `skill_use_unknown (local_day, uses)`;
+  `store_meta` key `skill_uses_since` (when the record started).
+- **Commands.** `nucleus skills record-use` (hidden; the hook payload on
+  stdin) and `nucleus skills uses [--profile <label>] [--days n] [--json]`
+  (per skill and profile: uses, distinct tasks, last use; and the
+  unknown-skill count of the window).
+- **Hook.** `tools/stamp-skill-last-used.py` keeps its name (the committed
+  `.claude/settings.json` calls it by that name and was not changed). For a
+  `Skill` call it runs `<workspace>/target/release/nucleus skills record-use`
+  from the workspace with the payload on stdin. The workspace is resolved as
+  before: the main checkout for a live linked worktree, the worktree itself
+  for a test instance. It writes no SKILL.md.
+- **Dashboard.** `GET /skills/api/list` fills each personal and repo skill's
+  `last_used` and the new `used_by` (`SkillUser { label, uses: number,
+  last_used }`) from the record, read-only; a missing or older store leaves
+  them empty. The skills page shows "last used <date>" or "no recorded use",
+  and "used by <label> ×<n> · …" in the same meta line, as text.
+- **Learner.** `apply_auto_transitions` takes the record's activity of the
+  personal tree. Activity = max(latest row of the skill, any source; the
+  record's start; the SKILL.md mtime). A record that cannot be read or has
+  not started archives nothing.
+
+### Where each rule is enforced
+
+- One row per call, nothing else: `uses::record` (one `INSERT`, or one
+  `INSERT … ON CONFLICT` on the day's count). Migration 12 runs on the first
+  open after install, from whichever program opens the store first.
+- Only a real skill is stored: `uses::resolve_skill` accepts a name only if
+  it passes `skills::validate_dir_name` and `<tree root>/<name>/SKILL.md`
+  exists in the committed or the private tree at record time (repo first,
+  Claude Code's precedence). Plugin skills (`plugin:name`), machine-wide
+  skills (`~/.claude/skills`, Rule 11: Nucleus tooling does not read that
+  tree) and anything else add one to `skill_use_unknown` for the local day;
+  their text is not stored.
+- Labels and ids: `uses::clean_label` (1–64 of `A-Z a-z 0-9 . _ : -`, else
+  `unknown`), `uses::clean_id` (1–64 of `A-Z a-z 0-9 _ -`, else NULL).
+- Who: `uses::who` from `proc_tree::origin` — the outermost ancestor that
+  carries `NUCLEUS_SESSION` gives `NUCLEUS_AGENT` and `NUCLEUS_TASK_WORKER`
+  from its start environment; the operator's terminal or own session is
+  `operator`; a detached or unreadable tree is `unknown` (recorded, not
+  dropped). The session id is the payload's `session_id`, else the one the
+  tree read from the `claude` arguments.
+- Bounds: the binary's subcommand stops after 3 s (`RECORD_DEADLINE`,
+  `process::exit(0)` if a blocking read is still running) and reads at most
+  1 MiB of payload; the script gives git 2 s and the binary 5 s (killed after
+  that). The hook returns within about 7 s plus Python's start in the worst
+  case; a normal call took under 0.1 s in the test. The script and the
+  subcommand print nothing and exit 0 on every failure. The binary's own
+  start gates (restore gate, test-instance gate) still apply; when they
+  refuse, the script still exits 0.
+- Markup: labels are data from a session; the web renders them as React
+  text (`usedByText`), never as Markdown or a link.
+
+### The old stamps and the archive rule
+
+Migration 12 imports, once, every `last_used` stamp in a SKILL.md of the two
+trees (a date taken as 00:00 UTC, as the old rule read it, or an RFC 3339
+time; values that do not parse and dates after the migration are skipped)
+as rows with `source = 'import'`, label `unknown`, no task, no session, in
+the same `BEGIN IMMEDIATE` transaction that sets `skill_uses_since`; a store
+that has `skill_uses_since` is not imported again. Imported rows count for
+the last use (dashboard, archive), not for the profiles. A store outside
+`<workspace>/memory/` (a dry-run snapshot) imports nothing. The stamp lines
+stay in the files and are no longer read (`Frontmatter.last_used` removed).
+
+Archive rule: a skill without a row is never archived before
+`archive_after_days` have passed since the record started (the start counts
+as a use), so nothing is archived on the day of the install because of the
+change of source; after that, the latest row (an imported stamp included)
+or the file's mtime decides as before.
+
+### Places where the plan was wrong or incomplete
+
+- The plan has the recorder read `NUCLEUS_AGENT` and
+  `crate::caller::ENV_TASK_WORKER` from its environment. Both variables
+  exist (`agent_msg::ENV_AGENT`, `caller::ENV_TASK_WORKER`), but a tool
+  command can set them; the recorder reads them from the process tree's
+  start environment, as the Rule 13 callers do.
+- The hook is wired only in this repository's `.claude/settings.json`
+  (`cd "$CLAUDE_PROJECT_DIR" && python3 tools/stamp-skill-last-used.py`). A
+  task session in an item clone loads the clone repository's project
+  settings, so the hook does not run there; and a skill of the clone's
+  repository is in neither recorded tree. The acceptance step "a builder
+  task that runs a repository skill adds a row with the engineer's label
+  and the task id" cannot pass with this package alone. It needs the hook in
+  the settings Nucleus passes to the sessions it starts (`--settings`,
+  which C4 also changes) and a decision on recording clone-repository
+  skills. Sessions whose project is the workspace (reminder fires, bots,
+  workspace tasks, the operator's sessions) are recorded.
+- The plan names three skill trees; the old hook also stamped the
+  machine-wide tree. The record covers the committed and the private tree
+  only (the task's rule; Rule 11).
+- The plan's `--name <skill>` argument was not built: the recorder takes the
+  name and the session id from the payload, so one input is validated in one
+  place.
+- The plan lists `core/src/skills.rs:322` as a reader of the stamp; it is
+  the lenient frontmatter parser. The readers were the dashboard
+  (`Skill.last_used`, `SkillRow`) and the learner.
+- The payload's `session_id` field was not read by any code before; it is
+  the common hook input field of Claude Code. The skill name fields
+  (`tool_input.skill`, `tool_response.commandName`) are the ones the old
+  script read.
+
+### Tests
+
+- `core/src/skill_learner/uses_tests.rs` (9, each with a 60 s limit where
+  async): bounds of labels and ids; tree resolution and refusals; payload
+  parsing; `who` with and without each variable and for each origin; one
+  row per use and one count per unknown name without its text; the import
+  of stamps, marked, once; no import outside a workspace; readers by
+  profile without imports; a stamp-only skill.
+- `chores/skill-gap-learner` (3 new, 1 changed): the archive reads the
+  record; no row on the day the record starts is not archived; an
+  agent-created skill used yesterday by its old stamp is not archived after
+  the change (with the record's start moved back, so only the imported row
+  protects it).
+- Dashboard API: `list_shows_the_record_of_skill_use`. Web:
+  `usedByText`.
+- `tools/tests/test-skill-use-hook.sh` (new, 7 cases; the last runs the
+  real recorder with `NUCLEUS_TEST_REAL_BIN`): the recorder call, no call
+  for other tools or bad input, exit 0 on a failing, missing or hanging
+  recorder (the hang returns within the limit), live and test worktrees,
+  one row and one unknown count with the real binary and no SKILL.md
+  change. The two stamp cases in `test-deploy-scripts.sh` (package 2 and
+  P2-06) moved there; the `CLAUDE_CONFIG_DIR` stamp case was removed with
+  the machine-wide stamp.
+- Runs: `skill_learner` filter 77 passed, `skills::` 13, learner 36,
+  dashboard `skills` 42, web 288 and the build, hook script 7, deploy
+  scripts 46. The complete core library: 1,488 passed, 2 failed, 17
+  ignored; the two
+  (`claude_session::tests::the_auto_mode_notice_is_waited_out_without_a_key`,
+  a timing check, and `work::git::tests::the_agent_clone_is_never_run_as_a_repository`,
+  recorded above as failing once under load) passed three times alone.
+  `npm run check:api` clean.
+
+### Changes for a live instance
+
+- skill_learner.db migration 12 runs on the first open by the new binary
+  (the hook, the dashboard or the learner) and imports the current stamps.
+- `last_used` is no longer written into SKILL.md files; existing stamp
+  lines stay and are not read.
+- The learner archives no skill in the first `archive_after_days` (90)
+  after the install, because the record's start counts as a use.
+- The hook needs `target/release/nucleus` of the workspace to be this
+  build; until it is, the old binary refuses `record-use` and the hook does
+  nothing (exit 0).
+- The dashboard's API and web bundle are deployed together (`Skill.used_by`
+  is new).

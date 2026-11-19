@@ -51,7 +51,10 @@ tools.
 
 The `skill-gap-learner` maintenance agent (launchd-cron daily). `learn` runs:
 1. **auto-transitions** (pure, no LLM): archive agent-created, unpinned skills
-   idle past `archive_after_days` (activity = max(last_used, mtime)); count the
+   idle past `archive_after_days` (activity = max(last use, mtime); since
+   ADR-049 §4.4 the last use is the latest row of the record of skill use,
+   never earlier than the start of that record, and the frontmatter stamp
+   is not read); count the
    merely-stale. Never touches hand-written (`created_by != agent`) or pinned.
 2. **gap detection**: read the last 7 days of every agent's diary, propose +
    create skills for recurring patterns that lack one. Since 2026-11-07
@@ -90,8 +93,9 @@ just by prompt.
   handler so both read skills identically.
 - `[skill_learner]` config: `nudge_interval` (12, removed by ADR-038), `cron`, `stale_after_days`
   (30), `archive_after_days` (90), `enabled` — all serde-defaulted.
-- Frontmatter-based staleness (`created_by`, `pinned`, `last_used`),
-  markdown-canonical — no `.usage.json` sidecar (ADR-004 footgun).
+- Frontmatter-based staleness (`created_by`, `pinned`), markdown-canonical.
+  The last use moved from the `last_used` field to the record of skill use
+  in `memory/skill_learner.db` (ADR-049 §4.4).
 
 ## Verified
 

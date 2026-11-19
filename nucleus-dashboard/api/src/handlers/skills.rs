@@ -6,7 +6,8 @@
 //!
 //! Read:
 //!   - `GET  /skills/api/list`  → `SkillLibrary` (personal, repo, global,
-//!     archived)
+//!     archived); each personal and repo skill carries its last use and the
+//!     profiles that used it, from the record of skill use (ADR-049 §4.4)
 //!   - `GET  /skills/api/body?path=<Skill.path>` → raw SKILL.md text
 //!
 //! Write (JSON in, `SkillActionResp` out; refusals are `SkillsErrorBody`):
@@ -271,7 +272,26 @@ pub struct SkillsErrorBody {
 
 async fn list_skills(State(s): State<Arc<SkillsState>>) -> Result<Json<SkillLibrary>, SkillsError> {
     let roots = s.roots.clone();
-    blocking(move || Ok(read_library(&roots))).await.map(Json)
+    let mut library = blocking(move || Ok(read_library(&roots))).await?;
+    // The last use and the profiles come from the record of skill use
+    // (ADR-049 §4.4). A store that is missing, not migrated yet or
+    // unreadable leaves them empty: the list itself does not depend on it.
+    match record_of_use(s.workspace_root()).await {
+        Ok(records) => nucleus_core::skill_learner::uses::attach(&mut library, &records),
+        Err(e) => tracing::debug!("skills: the record of skill use was not read: {e:#}"),
+    }
+    Ok(Json(library))
+}
+
+async fn record_of_use(
+    workspace_root: &Path,
+) -> anyhow::Result<std::collections::HashMap<(SkillTier, String), nucleus_core::skill_learner::uses::SkillRecord>> {
+    let Some(pool) = nucleus_core::skill_learner::open_read_only(workspace_root).await? else {
+        return Ok(Default::default());
+    };
+    let records = nucleus_core::skill_learner::uses::records(&pool).await;
+    pool.close().await;
+    records
 }
 
 #[derive(Deserialize)]

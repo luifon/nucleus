@@ -446,7 +446,8 @@ The bot **should not author a skill in one shot.** The recommended flow
    `/reload-plugins`. Invoke `/skill-creator create` and let it
    scaffold `SKILL.md`. Hand-edit the Nucleus-specific frontmatter
    additions (`flavor: recipe`, `mcp_needed`, `notify_on_failure`,
-   `last_used` / `last_failure` / `failure_count_30d`).
+   `last_failure` / `failure_count_30d`). The last use is recorded by
+   the `Skill` hook, not written in the file (`nucleus skills uses`).
 4. **Test** from a fresh session — close the exploratory one, open a
    new one, invoke the skill or fire a one-shot reminder against it.
 5. **Iterate** via `/skill-creator improve` after observing real fires.

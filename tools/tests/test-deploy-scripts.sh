@@ -875,19 +875,6 @@ assert_contains "$rendered" "ExecStart=/usr/local/lib/test.copy-signer/nucleus n
 # the script itself.
 assert_not_contains "$OUT" "sh -c sed"
 
-test_case "skill-use hook: a session with CLAUDE_CONFIG_DIR stamps the skill in that folder, not in ~/.claude (ADR-049 package 2)"
-new_box
-for d in "$H/.claude" "$BOX/claude-config"; do
-  mkdir -p "$d/skills/probe"
-  printf -- '---\nname: probe\ndescription: "x"\n---\nbody\n' > "$d/skills/probe/SKILL.md"
-done
-payload='{"tool_name":"Skill","tool_input":{"skill":"probe"}}'
-printf '%s' "$payload" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_CONFIG_DIR="$BOX/claude-config" CLAUDE_PROJECT_DIR="$BOX" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
-assert_contains "$(cat "$BOX/claude-config/skills/probe/SKILL.md")" "last_used:"
-assert_not_contains "$(cat "$H/.claude/skills/probe/SKILL.md")" "last_used:"
-printf '%s' "$payload" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$BOX" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
-assert_contains "$(cat "$H/.claude/skills/probe/SKILL.md")" "last_used:"
-
 # ── package 2 fix round ────────────────────────────────────────────────────
 mark_test() { printf '[instance]\ntest = true\n' > "$R/nucleus.toml"; }
 
@@ -986,22 +973,9 @@ guard() { (cd "$R" && printf '%s\n' "$1" | env -i HOME="$H" PATH="$B:/usr/bin:/b
 guard "mentions ownprivname here"; [ "$?" != 0 ] || fail_test "the instance's own private skill name is not blocked"
 guard "mentions liveprivname here"; assert_eq "$?" 0 "the OS user's skill names are not read"
 
-test_case "P2-06: a test worktree never stamps the main checkout's private skills"
-new_box
-main="$BOX/main"; wt="$BOX/wt"
-git init -q "$main" && git -C "$main" commit -q --allow-empty -m init && git -C "$main" worktree add -q "$wt" 2>/dev/null
-for d in "$main" "$wt"; do
-  mkdir -p "$d/.nucleus/.claude/skills/probe"
-  printf -- '---\nname: probe\ndescription: "x"\n---\nbody\n' > "$d/.nucleus/.claude/skills/probe/SKILL.md"
-done
-printf '[instance]\ntest = true\n' > "$wt/nucleus.toml"
-printf '{"tool_name":"Skill","tool_input":{"skill":"probe"}}' | env -i HOME="$H" PATH=/usr/bin:/bin:/opt/homebrew/bin CLAUDE_CONFIG_DIR="$wt/claude-config" CLAUDE_PROJECT_DIR="$wt" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
-assert_not_contains "$(cat "$main/.nucleus/.claude/skills/probe/SKILL.md")" "last_used:"
-assert_contains "$(cat "$wt/.nucleus/.claude/skills/probe/SKILL.md")" "last_used:"
-# A live worktree keeps the main checkout's tree.
-rm "$wt/nucleus.toml"
-printf '{"tool_name":"Skill","tool_input":{"skill":"probe"}}' | env -i HOME="$H" PATH=/usr/bin:/bin:/opt/homebrew/bin CLAUDE_PROJECT_DIR="$wt" python3 "$REAL_REPO/tools/stamp-skill-last-used.py"
-assert_contains "$(cat "$main/.nucleus/.claude/skills/probe/SKILL.md")" "last_used:"
+# P2-06 (the skill-use hook of a test worktree uses its own workspace) is
+# tested in tools/tests/test-skill-use-hook.sh since the record of skill use
+# replaced the frontmatter stamp (ADR-049 §4.4).
 
 test_case "P2-08: one OS user does not get signers of both kinds"
 new_box

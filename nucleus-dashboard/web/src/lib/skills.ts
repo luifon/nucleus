@@ -14,6 +14,13 @@ import type {
   SkillTier,
 } from "@/lib/api/skills";
 
+/** The profiles that used a skill, from the record of skill use
+ *  (ADR-049 §4.4): `label ×uses`, most uses first as the API sends them.
+ *  Labels are session data; the caller renders the result as text. */
+export function usedByText(users: Skill["used_by"]): string {
+  return users.map((u) => `${u.label} ×${u.uses}`).join(" · ");
+}
+
 /** Operator-facing tier name. `personal` shows as "private" (the
  *  `.nucleus` tree is operator-private). */
 export function tierLabel(tier: SkillTier): string {
