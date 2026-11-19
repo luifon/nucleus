@@ -909,6 +909,79 @@ pub async fn abandon_join_intent(pool: &SqlitePool, run_id: i64, new: &str) -> R
     Ok(())
 }
 
+/// A rejoin intent (ADR-049 P10, ruling Q11).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RejoinIntent {
+    pub run_id: i64,
+    pub old_integration: String,
+    pub new_integration: String,
+    pub new_base: String,
+    /// `[[item id, new join commit], …]`.
+    pub joins_json: String,
+}
+
+/// Record the rejoin a run is about to make, before the integration ref
+/// moves.
+pub async fn put_rejoin_intent(pool: &SqlitePool, r: &RejoinIntent) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO rejoin_intents (run_id, old_integration, new_integration, new_base, joins_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(r.run_id)
+    .bind(&r.old_integration)
+    .bind(&r.new_integration)
+    .bind(&r.new_base)
+    .bind(&r.joins_json)
+    .bind(crate::timestamp::now())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn rejoin_intent(pool: &SqlitePool, run_id: i64) -> Result<Option<RejoinIntent>> {
+    Ok(sqlx::query_as("SELECT run_id, old_integration, new_integration, new_base, joins_json FROM rejoin_intents WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Record a rejoin onto a moved default branch (ruling Q11), in one
+/// transaction: the run moves publishing → building (`default_branch_moved`,
+/// code) with its base and integration commit replaced and `rejoins` raised,
+/// only while its integration commit is still the intent's old one; each
+/// item's join commit becomes its replayed one; the intent is finished.
+pub async fn record_rejoin(pool: &SqlitePool, r: &RejoinIntent, reason: &str) -> Result<bool> {
+    use crate::work::run_state::{run_transition, RunEvent, RunState};
+    let to = run_transition(RunState::Publishing, &RunEvent::DefaultBranchMoved, Who::Code)?;
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let moved = sqlx::query(
+        "UPDATE runs SET stage = ?2, base_sha = ?3, integration_sha = ?4, rejoins = rejoins + 1, push_intent = NULL, updated_at = ?6
+          WHERE id = ?1 AND stage = 'publishing' AND integration_sha = ?5",
+    )
+    .bind(r.run_id)
+    .bind(to.as_str())
+    .bind(&r.new_base)
+    .bind(&r.new_integration)
+    .bind(&r.old_integration)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !moved {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    super::runs::log(&mut tx, r.run_id, Some(RunState::Publishing), to, reason, &now).await?;
+    let joins: Vec<(i64, String)> = serde_json::from_str(&r.joins_json)?;
+    for (item, sha) in joins {
+        sqlx::query("UPDATE items SET join_sha = ?2, updated_at = ?3 WHERE id = ?1 AND run_id = ?4").bind(item).bind(sha).bind(&now).bind(r.run_id).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM rejoin_intents WHERE run_id = ?1").bind(r.run_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// The clean-up state of a finished run (review P7-03).
 pub async fn cleanup_state(pool: &SqlitePool, run_id: i64) -> Result<(Option<String>, i64)> {
     Ok(sqlx::query_as("SELECT cleanup_state, cleanup_passes FROM runs WHERE id = ?1").bind(run_id).fetch_one(pool).await?)

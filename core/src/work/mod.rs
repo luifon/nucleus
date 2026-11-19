@@ -44,6 +44,7 @@ pub mod github;
 pub mod hidden;
 pub mod join;
 pub mod levels;
+pub mod merge;
 pub mod pipeline;
 pub mod planning;
 pub mod publish;

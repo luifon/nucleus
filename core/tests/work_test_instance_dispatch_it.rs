@@ -2,8 +2,8 @@
 //! dispatches the items of an approved plan: the two independent builders
 //! run at the same time, are collected, pass the build check and are joined;
 //! the dependent item is built on the integration commit and joined; the
-//! run's tests, review (a fake reviewer) and gates pass and it stops before
-//! publishing; no gh starts, and git talks only to the scratch remote and the clones
+//! run's tests, review (a fake reviewer) and gates pass and it is published
+//! as mode branch (only nucleus/run-<r> is created); no gh starts, and git talks only to the scratch remote and the clones
 //! folder. A separate test binary: the test-instance spawn guard is for the
 //! whole process.
 
@@ -37,6 +37,15 @@ impl decide::Interpreter for NoInterpreter {
 fn sh(dir: &Path, script: &str) {
     let out = std::process::Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Every ref of a bare repository, sorted.
+fn remote_refs(repo: &Path) -> Vec<(String, String)> {
+    let out = std::process::Command::new("git").args(["--git-dir=.", "for-each-ref", "--format=%(refname) %(objectname)"]).current_dir(repo).output().unwrap();
+    let mut v: Vec<(String, String)> =
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string()))).collect();
+    v.sort();
+    v
 }
 
 #[tokio::test]
@@ -74,6 +83,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         allow_merge: false,
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
+        live_paths: vec![],
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -94,7 +104,10 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         agents: Default::default(),
         test_instance: true,
     };
+    // The live folders, as the production context registers them (P10).
+    pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);
     let before = tools::spawn_log().len();
+    let refs_before = remote_refs(std::path::Path::new(&remote));
     // The worker's part, played through the ledger: end a task with a result.
     let finish = |id: String, result: String| {
         let pool = ctx.tasks_db.clone();
@@ -165,11 +178,16 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
     finish(reviewer, "No problems found.\n===REVIEW===\n{\"findings\":[]}\n===END REVIEW===".into()).await;
     tick().await;
     let r = store::run(&ctx.db, run.id).await.unwrap();
-    assert_eq!(r.stage, "publishing", "tests, review and secrets passed: the run waits for publishing (P10): {:?}", r.error);
+    // P10 acceptance, mode branch: nucleus/run-<r> is created at the tested
+    // commit and nothing else changes at the remote.
+    assert_eq!(r.stage, "finished", "tests, review and secrets passed; published as branch: {:?}", r.error);
     let facts = store::gate_facts(&ctx.db, run.id).await.unwrap();
     assert!(nucleus_core::work::gates::evaluate(&facts).all_passed(), "{facts:?}");
-    tick().await;
-    assert_eq!(store::run(&ctx.db, run.id).await.unwrap().stage, "publishing", "nothing is published by P9");
+    let refs_after = remote_refs(std::path::Path::new(&remote));
+    let mut expected = refs_before.clone();
+    expected.push((format!("refs/heads/nucleus/run-{}", run.id), facts.integration_sha.clone().unwrap()));
+    expected.sort();
+    assert_eq!(refs_after, expected, "only the run branch was created");
     let head = store::integration(&ctx.db, run.id).await.unwrap().integration_sha.unwrap();
     assert_eq!(git_in_mirror(&["rev-parse", &format!("refs/nucleus/run-{}", run.id)]), head);
     let base = r.base_sha.unwrap();

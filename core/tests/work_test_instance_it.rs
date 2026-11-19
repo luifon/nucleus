@@ -93,6 +93,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         allow_merge: false,
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
+        live_paths: vec![],
     });
 
     // A repository whose remote is not a scratch repository: refused before

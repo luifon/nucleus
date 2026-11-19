@@ -133,6 +133,8 @@ impl Ctx {
     pub async fn open(ws: &Path, settings: &Settings) -> Result<Ctx> {
         // Pinned first, before this process reads anything a worker wrote.
         let (tools, gh) = work_tools(ws, &settings.work, settings.instance.test)?;
+        // The folders git never runs in (ADR-049 P10).
+        register_live_folders(ws, &settings.generations.dir_path(ws), &settings.work);
         Ok(Ctx {
             ws: ws.to_path_buf(),
             cfg: settings.work.clone(),
@@ -152,6 +154,15 @@ impl Ctx {
             test_instance: settings.instance.test,
         })
     }
+}
+
+/// Register the folders a live system runs from (the workspace root, the
+/// generation folder, every repository's `live_paths`) with the guarded git
+/// start ([`git::add_live_folders`]).
+pub fn register_live_folders(ws: &Path, generations: &Path, cfg: &WorkConfig) {
+    let mut v = vec![ws.to_path_buf(), generations.to_path_buf()];
+    v.extend(cfg.live_paths());
+    git::add_live_folders(v);
 }
 
 /// An error the operator caused and can read (a refused approval): shown

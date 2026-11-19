@@ -150,6 +150,7 @@ async fn fixture() -> Fixture {
         allow_merge: false,
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
+        live_paths: vec![],
     });
     let gh = Arc::new(FakeGh::default());
     let interp = Arc::new(FakeInterpreter::default());

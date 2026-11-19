@@ -17,7 +17,7 @@ mod items;
 mod runs;
 pub use runs::*;
 pub use items::{
-    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
+    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, put_rejoin_intent, rejoin_intent, record_rejoin, RejoinIntent, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
     RunReview,
 };
@@ -445,6 +445,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 19, name: "item cleanup", step: crate::migrate::Step::Sql(SCHEMA_V19) },
     crate::migrate::Migration { version: 20, name: "gates", step: crate::migrate::Step::Sql(SCHEMA_V20) },
     crate::migrate::Migration { version: 21, name: "join intents and run clean-up", step: crate::migrate::Step::Sql(SCHEMA_V21) },
+    crate::migrate::Migration { version: 22, name: "result modes", step: crate::migrate::Step::Sql(SCHEMA_V22) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -637,7 +638,23 @@ ALTER TABLE runs ADD COLUMN cleanup_passes INTEGER NOT NULL DEFAULT 0;
 UPDATE runs SET cleanup_state = 'done' WHERE machine = 'issue_stages';
 ALTER TABLE items DROP COLUMN cleaned_at;";
 
-pub const SCHEMA_VERSION: i64 = 21;
+/// Publishing (ADR-049 P10): the commit a push is about to send
+/// (`push_intent`, written before the push, so the next tick recognizes
+/// its own push by that recorded id), the count of rejoins onto a moved
+/// default branch, and the rejoin intent (the integration commit a rejoin
+/// is about to put under the integration ref).
+const SCHEMA_V22: &str = "ALTER TABLE runs ADD COLUMN push_intent TEXT;
+ALTER TABLE runs ADD COLUMN rejoins INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE rejoin_intents (
+    run_id          INTEGER PRIMARY KEY REFERENCES runs(id),
+    old_integration TEXT NOT NULL,
+    new_integration TEXT NOT NULL,
+    new_base        TEXT NOT NULL,
+    joins_json      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);";
+
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -1460,6 +1477,11 @@ const SETTABLE: &[&str] = &[
     "plan_refused_chars",
     "plan_refusals",
     "review_refusals",
+    "push_intent",
+    "result_applied",
+    "forced_reason",
+    "merged_sha",
+    "merged_at",
 ];
 
 fn set_clause(set: &[(&str, Val)], first_param: usize) -> Result<String> {

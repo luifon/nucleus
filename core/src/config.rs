@@ -1613,6 +1613,13 @@ pub struct WorkRepo {
     /// load (ADR-049 P6 review P6-01).
     #[serde(default)]
     pub env_pass: Vec<String>,
+    /// Folders a live system of this repository runs from (absolute, or
+    /// starting with `~/`): publishing is refused while the clones folder,
+    /// the mirror or a clone is inside one, and Nucleus runs no git command
+    /// in one (ADR-049 P10). The workspace root and the generation folder
+    /// are always such folders.
+    #[serde(default)]
+    pub live_paths: Vec<String>,
 }
 
 /// Why `name` may not be listed in `[[work.repos]] env_pass`; `None` when
@@ -2126,9 +2133,19 @@ impl Default for WorkGithubConfig {
 }
 
 impl WorkConfig {
+    /// The `live_paths` of every repository, as paths.
+    pub fn live_paths(&self) -> Vec<PathBuf> {
+        self.repos.iter().flat_map(|r| r.live_paths.iter().map(|p| PathBuf::from(expand_home(p)))).collect()
+    }
+
     /// Settings that are refused at load.
     pub fn validate(&self) -> Result<()> {
         for r in &self.repos {
+            for p in &r.live_paths {
+                if !(p.starts_with('/') || p.starts_with("~/")) {
+                    bail!("[[work.repos]] {}: live_paths: {p:?} is not an absolute path or ~/…", r.repo);
+                }
+            }
             for name in &r.env_pass {
                 if let Some(why) = env_pass_refusal(name) {
                     bail!("[[work.repos]] {}: env_pass: {why}", r.repo);
@@ -3866,6 +3883,7 @@ mod work_run_settings_tests {
             allow_merge: false,
             pr_issue_keyword: "Closes".into(),
             env_pass: vec!["CARGO_HOME".into()],
+            live_paths: vec![],
         });
         w.validate().unwrap();
         w.repos[0].env_pass.push("NPM_TOKEN".into());
@@ -3886,6 +3904,7 @@ mod work_run_settings_tests {
             allow_merge: false,
             pr_issue_keyword: "Closes".into(),
             env_pass: vec![],
+            live_paths: vec![],
         };
         for b in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");

@@ -206,6 +206,10 @@ pub enum RunEvent {
     ReviewHighRoundLeft,
     /// The review has a high finding and no fix round is left.
     ReviewHighNoRound,
+    /// Publishing was refused by a code check (the live-folder rule, the
+    /// gate's commit not under the integration ref, a remote branch this run
+    /// did not record, no rejoin left; added in P10).
+    PublishRefused,
     /// The reviewer's output failed validation and no return is left
     /// (`review::MAX_REVIEW_RETURNS` in a row; added in P9).
     ReviewInvalidNoRetry,
@@ -264,6 +268,7 @@ pub enum RunEventKind {
     ReviewHighRoundLeft,
     ReviewHighNoRound,
     ReviewInvalidNoRetry,
+    PublishRefused,
     SecretsFound,
     DefaultBranchMoved,
     BranchPushed,
@@ -305,6 +310,7 @@ impl RunEvent {
             E::ReviewHighRoundLeft => K::ReviewHighRoundLeft,
             E::ReviewHighNoRound => K::ReviewHighNoRound,
             E::ReviewInvalidNoRetry => K::ReviewInvalidNoRetry,
+            E::PublishRefused => K::PublishRefused,
             E::SecretsFound => K::SecretsFound,
             E::DefaultBranchMoved => K::DefaultBranchMoved,
             E::BranchPushed => K::BranchPushed,
@@ -356,6 +362,7 @@ impl RunEventKind {
             K::ReviewHighRoundLeft => "review_high_round_left",
             K::ReviewHighNoRound => "review_high_no_round",
             K::ReviewInvalidNoRetry => "review_invalid_no_retry",
+            K::PublishRefused => "publish_refused",
             K::SecretsFound => "secrets_found",
             K::DefaultBranchMoved => "default_branch_moved",
             K::BranchPushed => "branch_pushed",
@@ -439,6 +446,8 @@ pub const RUN_TRANSITIONS: &[Row<RunState, RunEventKind>] = &[
           note: "the reviewer's output failed validation and no return is left (added in P9)" },
     Row { from: &[S::Reviewing], event: RunEventKind::ReviewHighNoRound, next: Next::To(S::Blocked), who: CODE,
           note: "high finding, no round left" },
+    Row { from: &[S::Publishing], event: RunEventKind::PublishRefused, next: Next::To(S::Blocked), who: CODE,
+          note: "a publishing check refused (added in P10)" },
     Row { from: &[S::Publishing], event: RunEventKind::SecretsFound, next: Next::To(S::Blocked), who: CODE,
           note: "the secrets check finds something" },
     Row { from: &[S::Publishing], event: RunEventKind::DefaultBranchMoved, next: Next::To(S::Building), who: CODE,

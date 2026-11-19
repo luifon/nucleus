@@ -1030,12 +1030,11 @@ async fn a_high_finding_blocks_publishing_until_a_review_of_the_new_commit_repor
     review_reply(&f, TaskStatus::Done, &review_block(r#"{"findings":[{"severity":"low","file":"a.txt","summary":"fine"}]}"#)).await;
     tick(&f).await;
     let r = run1(&f).await;
-    assert_eq!(r.run_state(), Some(RS::Publishing));
     let g = crate::work::gates::evaluate(&facts(&f).await);
     assert!(g.all_passed(), "{g:?}");
-    // The run waits in publishing for P10: nothing more happens.
-    tick(&f).await;
-    assert_eq!(run1(&f).await.run_state(), Some(RS::Publishing));
+    // The gates passed: the run is published (P10; this plan asks for mode
+    // branch).
+    assert_eq!(r.run_state(), Some(RS::Finished));
 }
 
 /// Acceptance: a planted fake token in an item blocks the run at the
@@ -1372,4 +1371,174 @@ async fn the_resolve_brief_carries_both_diffs_inside_the_fence() {
         assert!(super::only_inside_fences(&brief, mark), "{mark} outside a fence");
     }
     assert!(brief.contains("shared.txt: base absent; item 100644"), "{brief}");
+}
+
+// ── P10: result modes ──────────────────────────────────────────────────
+
+fn plan_mode(items: &[(&str, &str, &[&str])], mode: &str) -> String {
+    plan(items).replace("\"result_mode\":\"branch\"", &format!("\"result_mode\":\"{mode}\""))
+}
+
+fn remote_ref(f: &Fixture, name: &str) -> Option<String> {
+    let out = git_out(&f.remote, &["--git-dir=.", "rev-parse", "-q", "--verify", name]);
+    (!out.is_empty()).then_some(out)
+}
+
+/// One item writing `files`, up to the clean review's tick (not run).
+async fn reviewed(f: &Fixture, mode: &str, files: &[(&str, Option<&[u8]>)]) {
+    approved(f, &plan_mode(&[("a", "hard", &[])], mode)).await;
+    tick(f).await;
+    build_files(f, "a", files).await;
+    tick(f).await;
+    assert_eq!(run1(f).await.run_state(), Some(RS::Reviewing));
+    review_reply(f, TaskStatus::Done, &review_block(r#"{"findings":[]}"#)).await;
+}
+
+#[tokio::test]
+async fn a_push_is_refused_when_the_integration_ref_is_not_the_gated_commit() {
+    let f = fixture().await;
+    reviewed(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    let base = run1(&f).await.base_sha.unwrap();
+    sh(&mirror(&f), &format!("git --git-dir=. update-ref refs/nucleus/run-1 {base}"));
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("integration ref does not point"), "{:?}", r.error);
+    assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), None, "nothing was pushed");
+}
+
+#[tokio::test]
+async fn a_run_whose_tests_did_not_run_is_never_merged() {
+    let mut f = with_build(None, None).await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    let main = remote_ref(&f, "refs/heads/main");
+    reviewed(&f, "merge", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Finished), "{:?}", r.error);
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!(integ.result_applied.as_deref(), Some("branch"));
+    assert!(integ.forced_reason.as_deref().unwrap().contains("no test command ran"), "{:?}", integ.forced_reason);
+    assert_eq!(remote_ref(&f, "refs/heads/main"), main, "the default branch is unchanged");
+    assert!(remote_ref(&f, "refs/heads/nucleus/run-1").is_some());
+}
+
+#[tokio::test]
+async fn an_added_migration_forces_branch() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    let main = remote_ref(&f, "refs/heads/main");
+    reviewed(&f, "merge", &[("core/src/x/store.rs", Some(b"const M: &[Migration] = &[\n    crate::migrate::Migration { version: 9, name: \"x\", step: S },\n];\n"))]).await;
+    tick(&f).await;
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!(run1(&f).await.run_state(), Some(RS::Finished));
+    assert_eq!(integ.result_applied.as_deref(), Some("branch"));
+    assert!(integ.forced_reason.as_deref().unwrap().contains("adds a database migration in core/src/x/store.rs"), "{:?}", integ.forced_reason);
+    assert_eq!(remote_ref(&f, "refs/heads/main"), main);
+}
+
+/// The first push only creates: a remote run branch this run did not
+/// record is never overwritten.
+#[tokio::test]
+async fn the_first_push_only_creates_the_run_branch() {
+    let f = fixture().await;
+    reviewed(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    let base = run1(&f).await.base_sha.unwrap();
+    sh(&f.remote, &format!("git --git-dir=. update-ref refs/heads/nucleus/run-1 {base}"));
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("which this run did not record"), "{:?}", r.error);
+    assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), Some(base));
+}
+
+/// A later push is leased on the commit this run recorded: with the remote
+/// at that commit it moves; with the remote moved elsewhere nothing changes.
+#[tokio::test]
+async fn a_later_push_is_leased_on_the_recorded_commit() {
+    for moved in [false, true] {
+        let f = fixture().await;
+        reviewed(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+        let base = run1(&f).await.base_sha.unwrap();
+        // An earlier push of this run recorded `base`.
+        sh(&f.remote, &format!("git --git-dir=. update-ref refs/heads/nucleus/run-1 {base}"));
+        sqlx::query("UPDATE runs SET pushed_sha = ?1 WHERE id = 1").bind(&base).execute(&f.ctx.db).await.unwrap();
+        if moved {
+            let other = git_out(&f.remote, &["--git-dir=.", "commit-tree", &format!("{base}^{{tree}}"), "-p", &base, "-m", "other"]);
+            sh(&f.remote, &format!("git --git-dir=. update-ref refs/heads/nucleus/run-1 {other}"));
+        }
+        tick(&f).await;
+        let r = run1(&f).await;
+        if moved {
+            assert_eq!(r.run_state(), Some(RS::Blocked), "moved");
+            assert_ne!(remote_ref(&f, "refs/heads/nucleus/run-1").as_deref(), facts(&f).await.integration_sha.as_deref());
+        } else {
+            assert_eq!(r.run_state(), Some(RS::Finished), "{:?}", r.error);
+            assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), facts(&f).await.integration_sha);
+        }
+    }
+}
+
+/// A crash after the push and before its record: the next tick recognizes
+/// the push by the recorded `push_intent`, never by matching contents.
+#[tokio::test]
+async fn a_push_before_a_crash_is_recognized_by_its_recorded_id() {
+    for recorded in [true, false] {
+        let f = fixture().await;
+        reviewed(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+        // Bring the run to publishing with the gates passed, then simulate
+        // the crashed tick's push.
+        let snap = run1(&f).await;
+        super::super::run::step_reviewing(&f.ctx, &snap).await.unwrap();
+        let snap = run1(&f).await;
+        assert_eq!(snap.run_state(), Some(RS::Publishing));
+        let integ = facts(&f).await.integration_sha.unwrap();
+        if recorded {
+            sqlx::query("UPDATE runs SET push_intent = ?1, secrets_sha = ?1, secrets_status = 'clean' WHERE id = 1").bind(&integ).execute(&f.ctx.db).await.unwrap();
+        } else {
+            sqlx::query("UPDATE runs SET secrets_sha = ?1, secrets_status = 'clean' WHERE id = 1").bind(&integ).execute(&f.ctx.db).await.unwrap();
+        }
+        sh(&mirror(&f), &format!("git --git-dir=. push -q '{}' {integ}:refs/heads/nucleus/run-1", f.remote.display()));
+        tick(&f).await;
+        let r = run1(&f).await;
+        if recorded {
+            assert_eq!(r.run_state(), Some(RS::Finished), "{:?}", r.error);
+            assert_eq!(r.pushed_sha.as_deref(), Some(integ.as_str()));
+        } else {
+            assert_eq!(r.run_state(), Some(RS::Blocked), "matching contents are not a record");
+        }
+    }
+}
+
+/// The live-folder rule: a recorded clone inside a live folder refuses the
+/// publish step; the guarded start refuses git in a live folder.
+#[tokio::test]
+async fn a_clone_inside_a_live_folder_refuses_publishing() {
+    let f = fixture().await;
+    reviewed(&f, "branch", &[("a.txt", Some(b"a\n"))]).await;
+    let clone = PathBuf::from(items(&f).await[0].clone_path.clone().unwrap());
+    crate::work::git::add_live_folders([clone.clone()]);
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().starts_with("live-folder:"), "{:?}", r.error);
+    assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), None);
+    let e = crate::work::git::git(&clone, &["status"]).await.unwrap_err();
+    assert!(e.downcast_ref::<crate::work::git::LiveFolderRefused>().is_some(), "{e:#}");
+    assert!(crate::work::git::git(&clone, &["rev-parse", "--git-dir"]).await.unwrap().ok, "the secret check's reads stay allowed");
+}
+
+/// Mode draft_pr: the run branch, then the draft pull request through the
+/// (fake) gh; the run is in review.
+#[tokio::test]
+async fn draft_pr_pushes_the_run_branch_and_opens_a_draft_pull_request() {
+    let f = fixture().await;
+    reviewed(&f, "draft_pr", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::InReview), "{:?}", r.error);
+    assert_eq!(r.pr_url.as_deref(), Some("https://example.invalid/acme/widget/pull/5"));
+    assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), facts(&f).await.integration_sha);
+    let calls = f.gh.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|c| c.contains("pr create") && c.contains("nucleus/run-1")), "{calls:?}");
 }

@@ -308,6 +308,7 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// right before), [`HARDENING`], no system or global configuration, no
 /// inherited `GIT_*` variable, then `env`.
 pub(super) fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
+    check_live_folders(cwd, pre, args)?;
     let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
     // The environment, in this order (review P5-01): every inherited `GIT_*`
     // variable is removed first, then the final values are set, so an
@@ -459,6 +460,80 @@ pub fn check_clones_dir(clones_dir: &Path, workspace_root: &Path) -> Result<()> 
     let wd = canonical_lenient(clones_dir);
     if wd.starts_with(&ws) {
         bail!("[work] clones_dir {} is inside the Nucleus checkout; choose a directory outside it", wd.display());
+    }
+    Ok(())
+}
+
+/// Folders a live system runs from (ADR-049 P10): the workspace root, the
+/// generation folder (ADR-043) and every `[[work.repos]] live_paths` entry,
+/// registered when a pipeline context is built. The set only grows within a
+/// process.
+static LIVE_FOLDERS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Register folders git must never run in ([`check_live_folders`]).
+pub fn add_live_folders(paths: impl IntoIterator<Item = PathBuf>) {
+    let mut v = LIVE_FOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    for p in paths {
+        let c = canonical_lenient(&p);
+        if !v.contains(&c) {
+            v.push(c);
+        }
+    }
+}
+
+/// Whether `p` (links resolved) is a registered live folder or inside one.
+pub fn in_live_folder(p: &Path) -> Option<PathBuf> {
+    let c = canonical_lenient(p);
+    LIVE_FOLDERS.read().unwrap_or_else(|e| e.into_inner()).iter().find(|l| c.starts_with(l)).cloned()
+}
+
+/// A git command would run in a live folder (ADR-049 P10).
+#[derive(Debug)]
+pub struct LiveFolderRefused(pub String);
+
+impl std::fmt::Display for LiveFolderRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "live-folder: {}", self.0)
+    }
+}
+impl std::error::Error for LiveFolderRefused {}
+
+/// The guarded start's live-folder rule (ADR-049 P10): no git command runs
+/// in a live folder: its working folder, `--git-dir`, `--work-tree` and a
+/// clone's destination must be outside every registered live folder. The
+/// only exception is the reads the secret check makes in the workspace
+/// repository (`rev-parse`, `ls-tree`, and `config` with a `--get` form),
+/// which change nothing. A remote named as an argument (a URL, or a test
+/// instance's scratch repository) is not a folder git runs in; the
+/// test-instance guard decides it.
+fn check_live_folders(cwd: &Path, pre: &[String], args: &[&str]) -> Result<()> {
+    let sub = args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or("");
+    let read_only = matches!(sub, "rev-parse" | "ls-tree")
+        || (sub == "config" && args.iter().any(|a| matches!(*a, "--get" | "--get-all" | "--get-regexp")));
+    if read_only {
+        return Ok(());
+    }
+    let mut places: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    for p in pre {
+        for flag in ["--git-dir=", "--work-tree="] {
+            if let Some(v) = p.strip_prefix(flag) {
+                places.push(PathBuf::from(v));
+            }
+        }
+    }
+    if sub == "clone" {
+        if let Some(dst) = args.iter().rev().find(|a| !a.starts_with('-')) {
+            places.push(PathBuf::from(dst));
+        }
+    }
+    for p in places {
+        if let Some(live) = in_live_folder(&p) {
+            return Err(anyhow::Error::new(LiveFolderRefused(format!(
+                "git {sub} would run in {}, inside the live folder {}; Nucleus runs no git there",
+                p.display(),
+                live.display()
+            ))));
+        }
     }
     Ok(())
 }
@@ -1688,6 +1763,60 @@ pub async fn push(
             "--no-verify",
             "--no-follow-tags",
             &format!("--force-with-lease=refs/heads/{branch}:{}", last_pushed.unwrap_or("")),
+            &remote.url,
+            &format!("{sha}:refs/heads/{branch}"),
+        ],
+        &[],
+    )
+    .await?;
+    if !out.ok {
+        bail!("pushing {branch} failed: {}", out.stderr);
+    }
+    Ok(())
+}
+
+/// The branch a run publishes to (ADR-049 P10, modes `branch` and
+/// `draft_pr`).
+pub fn run_branch(run: i64) -> String {
+    format!("nucleus/run-{run}")
+}
+
+/// Refuse to push a run anywhere but its own branch `nucleus/run-<r>`, and
+/// never to the remote's default branch or a protected name.
+pub fn check_run_push_target(branch: &str, run: i64, default_branch: &str) -> Result<()> {
+    check_branch_name(branch)?;
+    if branch != run_branch(run) {
+        bail!("refusing to push to {branch:?}: a run publishes only to {}", run_branch(run));
+    }
+    let leaf = branch.rsplit('/').next().unwrap_or(branch);
+    if branch.eq_ignore_ascii_case(default_branch)
+        || PROTECTED_BRANCHES.iter().any(|p| branch.eq_ignore_ascii_case(p) || leaf.eq_ignore_ascii_case(p))
+    {
+        bail!("refusing to push to the protected branch {branch:?}");
+    }
+    Ok(())
+}
+
+/// Push exactly `sha` to `refs/heads/<branch>` at the configured URL, no
+/// other ref, no hook, leased on `lease` (`""`: the branch must not exist).
+/// The caller has checked the target; the mirror is reset first.
+pub async fn push_leased(mirror: &Path, remote: &Remote, sha: &str, branch: &str, lease: &str) -> Result<()> {
+    reset_mirror(mirror, remote).await?;
+    check_branch_name(branch)?;
+    for id in std::iter::once(sha).chain((!lease.is_empty()).then_some(lease)) {
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() < 40 {
+            bail!("{id:?} is not a commit id");
+        }
+    }
+    let out = mirror_git(
+        mirror,
+        &remote.credential_args()?,
+        &[
+            "push",
+            "--quiet",
+            "--no-verify",
+            "--no-follow-tags",
+            &format!("--force-with-lease=refs/heads/{branch}:{lease}"),
             &remote.url,
             &format!("{sha}:refs/heads/{branch}"),
         ],

@@ -2706,3 +2706,152 @@ the join refuses an older git with `git-too-old`.
   or test command.
 - Refs of a finished run with no commit recorded for them are kept and
   reported, not deleted.
+
+## Package P10: result modes
+
+A run whose three gates passed is published from `publishing` by
+`publish` in `core/src/work/pipeline/run.rs`; the forcing rule and the rejoin
+are `core/src/work/merge.rs`; the push helpers and the live-folder rule are
+in `core/src/work/git.rs`.
+
+### The mode and the forcing rule (rulings Q6, Q7)
+
+The requested mode is the approved plan's `result_mode`. Code decides the
+applied mode on every publish step, so on every new integration commit
+(`decide_mode`), stores it with its reason in `result_applied` and
+`forced_reason` (shown by `work show` as `result mode merge (applied:
+branch, <reason>)`, and noted once in the thread). A requested `merge`
+becomes `branch` when:
+
+- the repository does not allow merge (`allow_merge = false`);
+- a changed path of `base..integration` matches one of the repository's
+  `install_paths` globs (`**` any parts, `*` within a part), or an added line
+  in a `.rs` file defines a migration (`… Migration { version: …` /
+  `migrate::Migration {`) — `merge::forced_branch`;
+- the tests did not pass by a command that ran (`tests_status` is not
+  `passed`; `not_run` is never merged).
+
+Nothing from a plan or a lead switches this off. `branch` and `draft_pr`
+are not changed by the forcing rule: neither merges.
+
+### What each mode runs
+
+The commit is the gate's `integration_sha` (from `store::gate_facts`),
+never a ref read later. Immediately before each push, in the same step,
+`gate_holds` evaluates the gates again on that commit, checks that it is
+still the run's integration commit and that the integration ref points to
+it, checks the live-folder rule and the pinned executables; any failure
+blocks the run (`publish_refused`, a run event added to the table) and
+nothing is pushed. Before the push the commit is stored in `push_intent`.
+
+- **branch**: `git ls-remote --symref <url> HEAD` (the default, refused as a
+  target), `git ls-remote <url> refs/heads/nucleus/run-<r>`, then `git push
+  --quiet --no-verify --no-follow-tags
+  --force-with-lease=refs/heads/nucleus/run-<r>:<lease> <url>
+  <integration>:refs/heads/nucleus/run-<r>`, where `<lease>` is empty (the
+  first push only creates) or the `pushed_sha` this run recorded. The target
+  is checked by `check_run_push_target` (exactly `nucleus/run-<r>`, never the
+  default or a protected name). Then `branch_pushed` → `finished`.
+- **draft_pr**: the same push, then the issue path's `github::find_pr` and
+  `github::create_draft_pr` (title and body from `publish::pr_title`/`pr_body`,
+  scanned by the secret guard); `draft_pr_opened` → `in_review` with
+  `pr_url`. A `work start` run has no issue, so no comment is posted.
+- **merge**: `git ls-remote --symref <url> HEAD` (must still be the run's
+  `base_ref`), `git ls-remote <url> refs/heads/<default>` (must be the run's
+  `base_sha`, the base the gates passed on), then `git push --quiet
+  --no-verify --no-follow-tags
+  --force-with-lease=refs/heads/<default>:<base_sha> <url>
+  <integration>:refs/heads/<default>` — a fast-forward of exactly the tested
+  commit, since the integration commit descends from the base. Never `gh pr
+  merge`. Then `merge_pushed` → `merged` with `merged_sha`.
+
+### The lease, and a crash between push and record
+
+A remote run branch that this run did not record blocks the run (the first
+push never overwrites). A later push is leased on the recorded commit; a
+remote that moved refuses it, nothing changes, and the run is blocked. A
+merge whose lease is refused (the default moved between the read and the
+push) changes nothing and follows ruling Q11. A push that succeeded before
+the process stopped leaves `push_intent`: the next tick finds the remote
+branch at that recorded commit and records it (`pushed_sha`, or `merged`),
+without pushing again. A remote at a matching commit with no recorded
+intent is not recognized: the run is blocked.
+
+### The default branch moved (ruling Q11)
+
+When the default is not at the run's base, the run rejoins while
+`rejoins < max_fix_rounds`: the mirror fetches, and every commit of
+`base..integration` (the join commits, oldest first) is replayed onto the new
+tip by `merge-tree` (attributes from the commit it lands on), each as one
+single-parent commit with its own code-owned message (ruling Q13). A conflict
+blocks the run (`rejoin-conflict`). A rejoin intent (table `rejoin_intents`,
+migration 22: old and new integration commit, new base, the items' new join
+commits) is stored before the integration ref moves; then one transaction
+moves the run `publishing → building` (`default_branch_moved`) with the new
+base and integration commit, raises `rejoins` and updates the items' join
+commits. Building finds every item joined, so the run is tested and
+reviewed again on the new commit. A crash after the ref moved is recorded
+from the intent on the next publish step. After `max_fix_rounds` rejoins
+the run is blocked.
+
+### The live-folder rule
+
+Live folders are the workspace root, the generation folder (ADR-043,
+`[generations] dir`) and every `[[work.repos]] live_paths` entry (new
+setting, absolute or `~/`; checked at load), registered with the guarded
+start when the pipeline context is built (`register_live_folders`).
+- The guarded git start (`git_command`) refuses a command whose working
+  folder, `--git-dir`, `--work-tree` or clone destination is inside a live
+  folder (links resolved), with `live-folder: …`. The only exception is the
+  secret check's reads in the workspace repository (`rev-parse`, `ls-tree`,
+  `config` with a `--get` form). A remote named as an argument is not a
+  folder git runs in (a test instance's scratch repository is inside its
+  workspace by design); the test-instance guard decides it.
+- Publishing is refused at its start and immediately before every push
+  when the clones folder, the mirror or a recorded clone is inside a live
+  folder.
+
+### Existing runs
+
+The issue path (`machine = issue_stages`) keeps its stage `pr` and its
+`step_pr` with the branch `nucleus/item-<n>`, `check_push_target`, its
+pull request and its comment until P11 moves issue intake onto runs; the
+push, pull request and secret-guard code both paths use is the same
+(`git::push_leased`/`git::push`, `github::find_pr`, `github::create_draft_pr`,
+`ScriptGuard`). A run created before this package with a branch
+`nucleus/item-<n>` or an open pull request is an issue-stage run and is
+published, polled and finished exactly as before; its names on GitHub stay
+valid. Runs on the run state machine created before this package reached
+at most `publishing`; they now publish on their next tick.
+
+### Tests
+
+- `work_test_instance_publish_it` (new binary, a test instance with a
+  scratch bare remote): merge moves the default branch to exactly the
+  tested commit; the default moved by hand between the gates and the push:
+  nothing is pushed, the run rejoins, tests and is reviewed again, then
+  merges as a fast-forward of the hand commit; a change to `tools/jobs.toml`
+  in a merge-mode run ends as branch with the reason; no gh start.
+- `work_test_instance_dispatch_it`: mode branch creates
+  `nucleus/run-<r>` at the tested commit and nothing else at the remote.
+- `pipeline/tests/run.rs` (8 new): the integration ref not at the gated
+  commit refuses the push; `not_run` is never merged; an added migration
+  forces branch; the first push only creates; a later push is leased on the
+  recorded commit (moved: refused); a push before a crash is recognized by
+  its recorded id and not by contents; a clone inside a live folder refuses
+  publishing and the guarded start refuses git there; draft_pr with the
+  fake gh.
+- `merge::tests`: globs and the migration rule.
+
+### Decided beyond the plan and the rulings
+
+- The issue path's `step_pr` stays for issue-stage runs until P11 (moving
+  it now would break issue intake, which is still on the old stages); both
+  paths call the same push, pull-request and guard functions.
+- The forcing rule changes only `merge`; `branch` and `draft_pr` do not
+  merge.
+- A rejoin replays each join commit (one commit per item); a replay
+  conflict blocks the run rather than creating a resolve item.
+- The run events `publish_refused` (publishing → blocked) was added.
+- The secret check's read-only git commands are allowed in the workspace
+  root under the live-folder rule.
