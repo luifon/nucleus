@@ -16,14 +16,7 @@ import { randomUUID } from "node:crypto";
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
-import {
-  StartError,
-  autoModeNoticePossible,
-  classifyScreen,
-  failingScreen,
-  firstLines,
-  showsAutoModeNotice,
-} from "./start_screens.js";
+import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
 
 const execAsync = promisify(exec);
 
@@ -33,11 +26,12 @@ const execAsync = promisify(exec);
 export type RunnerId = "claude-code";
 
 export interface SpawnOptions {
-  /** Which runner starts the session; default "claude-code". */
+  /** Which runner starts the session. Required at a start (`StartOptions`). */
   runner?: RunnerId;
   /** The model the session starts with (`--model`). Unset = the program's
    *  configured default, which is what every caller passes today; the
-   *  fallback-model retry overrides it. */
+   *  fallback-model retry overrides it. Required at a start, as a value or
+   *  `undefined` (`StartOptions`). */
   model?: string;
   workspaceRoot: string;
   appendSystemPrompt?: string;
@@ -160,11 +154,16 @@ export interface AgentRun {
   close(): Promise<void>;
 }
 
+/** The options of a session start: every caller names the runner and the
+ *  model (`undefined` = the program's configured default), so a caller's
+ *  choice is visible in its start options (ADR-049 §4.2). */
+export type StartOptions = SpawnOptions & { runner: RunnerId; model: string | undefined };
+
 /** One runner: starts a session and returns it once it can take its first
  *  prompt, or throws a StartError with the window closed. */
 export interface Runner {
   readonly id: RunnerId;
-  start(opts: SpawnOptions): Promise<Session>;
+  start(opts: StartOptions): Promise<Session>;
 }
 
 /** A live tmux-hosted claude session: the Claude Code implementation of
@@ -190,15 +189,15 @@ export class Session implements AgentRun {
   /** Start a session in the runner `opts.runner` names (default Claude
    *  Code) and return it once it can take its first prompt. A failed start
    *  throws a StartError (start_screens.ts) and leaves no window behind. */
-  static async spawn(opts: SpawnOptions): Promise<Session> {
-    const id = opts.runner ?? "claude-code";
+  static async spawn(opts: StartOptions): Promise<Session> {
+    const id = opts.runner;
     const runner = RUNNERS[id];
     if (!runner) throw new Error(`unknown session runner: ${JSON.stringify(id)}`);
     return runner.start(opts);
   }
 
   /** The Claude Code runner's start + readiness. */
-  static async startClaudeCode(opts: SpawnOptions): Promise<Session> {
+  static async startClaudeCode(opts: StartOptions): Promise<Session> {
     const resuming = !!opts.resumeSessionId;
     const sessionId = opts.resumeSessionId ?? randomUUID();
     const windowName = opts.windowName ?? sessionId.slice(0, 8);
@@ -789,8 +788,10 @@ async function launchWindow(
   }
 
   try {
-    await dismissTrustPrompt(target, 5_000);
-    await waitForTuiReady(target, opts.readyTimeoutMs ?? 20_000);
+    // Once a ready input prompt was seen, no start-screen rule is evaluated
+    // again (start_screens.ts).
+    const ready = await dismissTrustPrompt(target, 5_000);
+    if (!ready) await waitForTuiReady(target, opts.readyTimeoutMs ?? 20_000);
     // Extra beat for cursor positioning — also lets the model-unavailable
     // banner finish rendering before we check.
     await sleep(500);
@@ -855,8 +856,10 @@ const AUTO_NOTICE_MAX_MS = 15_000;
 
 /** Wait until the one-time auto-mode notice has rendered and the screen has
  *  been unchanged for `settleMs` (true), or the notice did not appear within
- *  `appearMs` (false). Ends at `maxMs` in any case. A failing start screen
- *  throws its StartError. The notice takes no key; nothing is typed here.
+ *  `appearMs` (false). Ends at `maxMs` in any case. The start has already
+ *  seen a ready input prompt, so no failure rule of the start-screen table
+ *  is evaluated here (a resumed conversation on screen can quote their
+ *  texts). The notice takes no key; nothing is typed here.
  *  Mirror of core's wait_out_auto_mode_notice. */
 export async function waitOutAutoModeNotice(
   target: string,
@@ -870,8 +873,6 @@ export async function waitOutAutoModeNotice(
   let lastChange = Date.now();
   for (;;) {
     const { stdout: pane } = await tmux(["capture-pane", "-t", target, "-p"]).catch(() => ({ stdout: "", stderr: "" }));
-    const failing = failingScreen(pane);
-    if (failing) throw failing;
     if (pane !== last) {
       last = pane;
       lastChange = Date.now();
@@ -1506,7 +1507,9 @@ async function waitForInputSettled(
   }
 }
 
-async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<void> {
+/** Answer the folder trust screen if it shows. Resolves true when the screen
+ *  showed a ready input prompt (the readiness wait is then not needed). */
+async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<boolean> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const { stdout } = await tmux(["capture-pane", "-t", target, "-p"]).catch(() => ({
@@ -1514,10 +1517,15 @@ async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<vo
       stderr: "",
     }));
     // A start screen that must fail ends the start at once, before any key
-    // is sent (start_screens.ts).
-    const failing = failingScreen(stdout);
-    if (failing) throw failing;
-    if (classifyScreen(stdout)?.action === "answer-trust") {
+    // is sent; a ready input prompt ends the start-screen checks
+    // (start_screens.ts).
+    const assessed = assess(stdout);
+    if (assessed.kind === "ready") return true;
+    if (assessed.kind === "screen") {
+      const failing = startErrorOf(assessed.screen);
+      if (failing) throw failing;
+    }
+    if (assessed.kind === "screen" && assessed.screen.action === "answer-trust") {
       // Claude Code 2.1.26x+ opens the picker with "❯ No, exit" highlighted;
       // a blind Enter exits claude. Move to "Yes" and press Enter only once
       // the screen SHOWS the highlight on "Yes": a Down sent while the
@@ -1531,12 +1539,13 @@ async function dismissTrustPrompt(target: string, timeoutMs: number): Promise<vo
       }
       if (row && row.includes("Yes")) {
         await tmux(["send-keys", "-t", target, "Enter"]).catch(() => {});
-        return;
+        return false;
       }
     }
-    if (stdout.includes("❯") && !stdout.includes("trust")) return;
+    if (stdout.includes("❯") && !stdout.includes("trust")) return false;
     await sleep(200);
   }
+  return false;
 }
 
 // Some pre-input screens look "ready" in the naive sense (they have the
@@ -1559,15 +1568,19 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
       stderr: "",
     }));
     lastPane = stdout;
-    // A start screen that must fail (not logged in, the login picker, a
-    // directory confirmation without a rule) ends the start at once, also
-    // when it shows an input row: a prompt typed into it would wait forever.
-    const failing = failingScreen(stdout);
-    if (failing) throw failing;
-    if (stdout.includes("❯") && (stdout.includes("auto mode") || stdout.includes("Try "))) {
-      return;
+    // One decision per screen (start_screens.ts assess): a status line of a
+    // failing screen below the input row (not logged in) throws at once; a
+    // ready input prompt returns; a failing dialog (the login picker, a
+    // directory confirmation without a rule) throws at once. The rules are
+    // bound to where their screen appears, so a resumed conversation that
+    // quotes their texts is not that screen.
+    const assessed = assess(stdout);
+    if (assessed.kind === "ready") return;
+    if (assessed.kind === "screen") {
+      const failing = startErrorOf(assessed.screen);
+      if (failing) throw failing;
     }
-    const action = classifyScreen(stdout)?.action;
+    const action = assessed.kind === "screen" ? assessed.screen.action : undefined;
     // A cold claude can take longer than dismissTrustPrompt's window to show
     // the trust picker; answer it here too (Down onto "Yes", then Enter once
     // the highlight is visibly there).
@@ -1593,7 +1606,10 @@ export async function waitForTuiReady(target: string, timeoutMs: number): Promis
     }
     await sleep(200);
   }
-  throw new StartError("not-ready", firstLines(lastPane));
+  // The screen goes to the local log only (review R2): it can hold an
+  // account, a URL with a credential or restored conversation text.
+  console.error(`whatsapp: session start: no ready input prompt within ${timeoutMs} ms (not-ready); screen: ${screenForLog(lastPane)}`);
+  throw new StartError("not-ready", String(Math.round(timeoutMs / 1000)));
 }
 
 /** Poll `path` until its size stops changing for `settleMs`, then return that

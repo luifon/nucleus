@@ -65,10 +65,18 @@ mod tests {
 
     #[test]
     fn the_account_name_comes_from_the_account_database() {
-        // Whatever the test's environment holds, the name is the database's.
+        // Whatever the test's environment holds, the name is the database's:
+        // `id -un` reads the same database for the real user id and ignores
+        // USER and LOGNAME, given misleading values here.
         let name = account_name().expect("this user has an account entry");
-        assert!(!name.is_empty());
-        assert!(!name.contains('='));
+        let id = std::process::Command::new("id")
+            .arg("-un")
+            .env("USER", "not-the-account")
+            .env("LOGNAME", "not-the-account")
+            .output()
+            .unwrap();
+        assert_eq!(name, String::from_utf8_lossy(&id.stdout).trim());
+        assert_ne!(name, "not-the-account");
     }
 
     #[test]

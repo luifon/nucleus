@@ -1,15 +1,27 @@
 //! The screens Claude Code can show before its input prompt, in one table
 //! (ADR-049 package "runner"). The TypeScript bot has the same table in
-//! `messaging/whatsapp/src/start_screens.ts`; the shared fixtures are in
-//! `core/testdata/start_screens.json`.
+//! `messaging/whatsapp/src/start_screens.ts`; both languages read the one
+//! fixture file `core/testdata/start_screens.json` and must decide the same
+//! for every screen in it.
 //!
 //! Every marker is text of the screen itself: taken from screens seen on
 //! real machines (the evidence of the test-instance runs, the existing
 //! tests) or from the string table of the installed Claude Code binary
-//! (2.1.327). No marker is invented. A screen not in the table that keeps
-//! the prompt from showing fails the start after the readiness timeout with
-//! [`super::StartError::NotReady`], which carries the first lines of the
-//! screen.
+//! (2.1.327). No marker is invented.
+//!
+//! A rule matches only where its screen appears, never anywhere in the
+//! visible text: a resumed conversation shows earlier messages, and those
+//! can quote any of these texts. Each rule is bound to the layout of its
+//! screen ([`Rule`]): a status line below the input row, a dialog with its
+//! option rows at the bottom of the screen, or the message directly above
+//! the input row. A screen that shows a ready input prompt is ready, and no
+//! dialog rule is evaluated on it; after a start has seen a ready input
+//! prompt, no failure rule is evaluated again.
+//!
+//! A screen not in the table that keeps the prompt from showing fails the
+//! start after the readiness timeout with [`super::StartError::NotReady`].
+//! Its screen text goes only to the local log ([`screen_for_log`]), never
+//! into the error.
 
 use super::StartError;
 
@@ -39,108 +51,311 @@ pub enum ScreenId {
     AutoModeNotice,
 }
 
-/// How a marker is matched.
-#[derive(Debug, Clone, Copy)]
-pub enum Marker {
-    /// Anywhere on the screen (the trust and resume rules before the table).
-    Anywhere(&'static str),
-    /// A screen line that starts with the text, after the line's leading
-    /// spaces and box or status glyphs. A conversation shown again on
-    /// `--resume` that quotes the text inside a sentence does not match.
-    LineStart(&'static str),
-    /// A screen line that starts with the first text and contains the second.
-    LineStartWith(&'static str, &'static str),
+impl ScreenId {
+    /// The name used in the shared fixtures and by the TypeScript table.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "not-logged-in",
+            Self::LoginPicker => "login-picker",
+            Self::AddedFolderConfirmation => "added-folder-confirmation",
+            Self::FolderTrust => "folder-trust",
+            Self::ResumeFromSummary => "resume-from-summary",
+            Self::AutoModeNotice => "auto-mode-notice",
+        }
+    }
 }
 
+/// How an option row of a dialog is matched (its text after the highlight
+/// `❯` and the number).
+#[derive(Debug, Clone, Copy)]
+pub enum Row {
+    Starts(&'static str),
+    Contains(&'static str),
+}
+
+/// Where on the screen a rule matches.
+#[derive(Debug, Clone, Copy)]
+pub enum Rule {
+    /// A status line below a complete input box (see [`Layout`]) that
+    /// contains every text. Conversation lines are never below the input
+    /// row, so a quoted line of a resumed conversation cannot match.
+    FooterStatus(&'static [&'static str]),
+    /// A dialog at the bottom of the screen: at least two consecutive option
+    /// rows (`[❯] <n>. <text>`), each [`Row`] matching one of them, one row
+    /// highlighted with `❯` when `highlight`, and below the rows no input row
+    /// and no conversation line. With a `heading`, the rows directly follow
+    /// (blank lines between are allowed) a line that starts with the heading
+    /// after spaces only. Only evaluated when the screen has no ready input
+    /// prompt.
+    Dialog { heading: Option<&'static str>, rows: &'static [Row], highlight: bool },
+    /// The message directly above the input row (the last block of
+    /// non-blank lines, joined with spaces) contains the text.
+    AboveInput(&'static str),
+}
+
+#[derive(Debug)]
 pub struct StartScreen {
     pub id: ScreenId,
-    pub marker: Marker,
+    pub rule: Rule,
     pub action: ScreenAction,
     /// Where the marker text comes from.
     pub source: &'static str,
 }
 
-/// The table, in the order it is checked: the screens that fail first, so
-/// a screen that also shows an input row never counts as ready.
+/// The table. [`assess`] checks the status rules first, then whether the
+/// input prompt is ready, then the dialogs in this order.
 pub const START_SCREENS: &[StartScreen] = &[
     StartScreen {
         id: ScreenId::NotLoggedIn,
-        marker: Marker::LineStartWith("Not logged in", "Please run /login"),
+        rule: Rule::FooterStatus(&["Not logged in", "Please run /login"]),
         action: ScreenAction::Fail,
-        source: "seen on a macOS session without USER; also the binary's string table",
+        source: "seen on a macOS session without USER, below the input row; also the binary's string table",
     },
     StartScreen {
         id: ScreenId::LoginPicker,
-        marker: Marker::LineStart("Select login method:"),
+        rule: Rule::Dialog {
+            heading: Some("Select login method:"),
+            rows: &[Row::Starts("Claude account with subscription"), Row::Starts("Anthropic Console account")],
+            highlight: true,
+        },
         action: ScreenAction::Fail,
         source: "Claude Code 2.1.327 string table (login screen)",
     },
     StartScreen {
         id: ScreenId::AddedFolderConfirmation,
-        marker: Marker::LineStart("Adding a new directory:"),
+        rule: Rule::Dialog {
+            heading: Some("Adding a new directory:"),
+            rows: &[Row::Starts("Yes, add it"), Row::Starts("No, leave it out")],
+            highlight: true,
+        },
         action: ScreenAction::Fail,
         source: "Claude Code 2.1.327 string table (AddedFolderTrustPrompt: \"Yes, add it\" / \"No, leave it out\")",
     },
     StartScreen {
         id: ScreenId::FolderTrust,
-        marker: Marker::Anywhere("trust this folder"),
+        rule: Rule::Dialog { heading: None, rows: &[Row::Contains("trust this folder"), Row::Starts("No, exit")], highlight: true },
         action: ScreenAction::AnswerTrust,
-        source: "existing rule and tests",
+        source: "existing rule and tests; string table 2.1.327 (\"Yes, I trust this folder\" / \"No, exit\")",
     },
     StartScreen {
         id: ScreenId::ResumeFromSummary,
-        marker: Marker::Anywhere("Resume from summary"),
+        rule: Rule::Dialog { heading: None, rows: &[Row::Starts("Resume from summary")], highlight: false },
         action: ScreenAction::AnswerResumeFromSummary,
-        source: "existing rule and tests",
+        source: "existing rule and tests; string table 2.1.327",
     },
     StartScreen {
         id: ScreenId::AutoModeNotice,
-        marker: Marker::Anywhere("Auto mode lets Claude handle permission prompts automatically"),
+        rule: Rule::AboveInput("Auto mode lets Claude handle permission prompts automatically"),
         action: ScreenAction::WaitOut,
         source: "test-instance evidence, fourth run (transcript notice); Claude Code 2.1.327 appends it as a notice \
                  message 800 ms after the start and records hasSeenAutoModeEntryWarning",
     },
 ];
 
-/// A screen line without its leading spaces and non-text glyphs (box
-/// drawing, `⎿`, `✗`, `·`, `>`).
-fn line_body(line: &str) -> &str {
-    line.trim_start_matches(|c: char| !c.is_alphanumeric())
+/// The first characters of a conversation line: the message bullets, the
+/// echoed input caret, and quote marks. None of them starts a status line.
+const CONVERSATION_GLYPHS: &[char] = &['●', '⏺', '⎿', '❯', '>', '"', '“', '\''];
+
+fn is_conversation_line(line: &str) -> bool {
+    line.trim_start().starts_with(CONVERSATION_GLYPHS)
 }
 
-impl Marker {
-    pub fn matches(&self, screen: &str) -> bool {
-        match *self {
-            Marker::Anywhere(t) => screen.contains(t),
-            Marker::LineStart(t) => screen.lines().any(|l| line_body(l).starts_with(t)),
-            Marker::LineStartWith(a, b) => screen.lines().any(|l| line_body(l).starts_with(a) && l.contains(b)),
+fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
+/// A line of only box-drawing rule characters (the input box's borders).
+fn is_rule_line(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && t.chars().all(|c| matches!(c, '─' | '━' | '═' | '╌' | '-'))
+}
+
+/// An option row `[❯] <digits>. <text>`: whether it is highlighted, and
+/// its text.
+fn option_row(line: &str) -> Option<(bool, &str)> {
+    let t = line.trim_start();
+    let (highlighted, rest) = match t.strip_prefix('❯') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, t),
+    };
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return None;
+    }
+    let after = rest[digits..].strip_prefix('.')?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((highlighted, after.trim()))
+}
+
+/// The input row: a line that starts with `❯` and is not an option row.
+fn is_input_row(line: &str) -> bool {
+    line.trim_start().starts_with('❯') && option_row(line).is_none()
+}
+
+/// The parts of a screen the rules are bound to.
+pub struct Layout<'a> {
+    lines: Vec<&'a str>,
+    /// The last input row; Claude Code keeps its input box at the bottom.
+    input_row: Option<usize>,
+    /// An input row whose footer (the lines below it) holds no conversation
+    /// line, with a ready marker: "Try " in the input row (the placeholder)
+    /// or "auto mode" in the footer (the mode line).
+    complete_box: bool,
+}
+
+impl<'a> Layout<'a> {
+    pub fn of(screen: &'a str) -> Self {
+        let lines: Vec<&str> = screen.lines().collect();
+        let input_row = lines.iter().rposition(|l| is_input_row(l));
+        let complete_box = input_row.is_some_and(|i| {
+            let footer = &lines[i + 1..];
+            footer.iter().all(|l| is_blank(l) || !is_conversation_line(l))
+                && (lines[i].contains("Try ") || footer.iter().any(|l| l.contains("auto mode")))
+        });
+        Self { lines, input_row, complete_box }
+    }
+
+    fn footer(&self) -> &[&'a str] {
+        match self.input_row {
+            Some(i) => &self.lines[i + 1..],
+            None => &[],
+        }
+    }
+
+    fn matches(&self, rule: &Rule) -> bool {
+        match *rule {
+            Rule::FooterStatus(texts) => {
+                self.complete_box && self.footer().iter().any(|l| texts.iter().all(|t| l.contains(t)))
+            }
+            Rule::Dialog { heading, rows, highlight } => self.dialog_blocks(heading).any(|(start, end)| {
+                let block: Vec<(bool, &str)> = self.lines[start..end].iter().filter_map(|l| option_row(l)).collect();
+                block.len() >= 2
+                    && rows.iter().all(|r| {
+                        block.iter().any(|(_, text)| match *r {
+                            Row::Starts(t) => text.starts_with(t),
+                            Row::Contains(t) => text.contains(t),
+                        })
+                    })
+                    && (!highlight || block.iter().any(|(h, _)| *h))
+                    && self.lines[end..].iter().all(|l| is_blank(l) || !(is_input_row(l) || is_conversation_line(l)))
+            }),
+            Rule::AboveInput(text) => {
+                let Some(i) = self.input_row else { return false };
+                let mut k = i;
+                while k > 0 && (is_blank(self.lines[k - 1]) || is_rule_line(self.lines[k - 1])) {
+                    k -= 1;
+                }
+                let end = k;
+                while k > 0 && !is_blank(self.lines[k - 1]) && !is_rule_line(self.lines[k - 1]) {
+                    k -= 1;
+                }
+                let message = self.lines[k..end].iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ");
+                message.contains(text)
+            }
+        }
+    }
+
+    /// The candidate blocks of option rows `(start, end)` of a dialog: with
+    /// a heading, the run of option rows after each heading line; without,
+    /// every run of consecutive option rows.
+    fn dialog_blocks(&self, heading: Option<&'static str>) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let n = self.lines.len();
+        let run_from = move |start: usize| {
+            let mut end = start;
+            while end < n && option_row(self.lines[end]).is_some() {
+                end += 1;
+            }
+            (start, end)
+        };
+        (0..n).filter_map(move |j| match heading {
+            Some(h) => {
+                if !self.lines[j].trim_start().starts_with(h) {
+                    return None;
+                }
+                let mut k = j + 1;
+                while k < n && is_blank(self.lines[k]) {
+                    k += 1;
+                }
+                Some(run_from(k))
+            }
+            None => {
+                let starts_run = option_row(self.lines[j]).is_some() && (j == 0 || option_row(self.lines[j - 1]).is_none());
+                starts_run.then(|| run_from(j))
+            }
+        })
+    }
+}
+
+/// What a start does with one captured screen.
+#[derive(Debug, Clone, Copy)]
+pub enum Assessment {
+    /// A ready input prompt: the start can type.
+    Ready,
+    /// A screen of the table (never a [`ScreenAction::WaitOut`] one).
+    Screen(&'static StartScreen),
+    /// Neither: keep polling until the readiness timeout.
+    Unknown,
+}
+
+impl Assessment {
+    /// The name used in the shared fixtures: `ready`, a screen id, or
+    /// `unknown`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Screen(s) => s.id.as_str(),
+            Self::Unknown => "unknown",
         }
     }
 }
 
-/// The first screen of the table that `screen` shows.
-pub fn classify(screen: &str) -> Option<&'static StartScreen> {
-    START_SCREENS.iter().find(|s| s.marker.matches(screen))
+/// Decide one captured screen: a status rule first (a status line below the
+/// input row means the prompt is not usable), then a ready input prompt,
+/// then the dialogs, which are never evaluated on a ready screen.
+pub fn assess(screen: &str) -> Assessment {
+    let layout = Layout::of(screen);
+    let rules = START_SCREENS.iter().filter(|s| s.action != ScreenAction::WaitOut);
+    if let Some(s) = rules.clone().find(|s| matches!(s.rule, Rule::FooterStatus(_)) && layout.matches(&s.rule)) {
+        return Assessment::Screen(s);
+    }
+    if layout.complete_box {
+        return Assessment::Ready;
+    }
+    match rules.clone().find(|s| matches!(s.rule, Rule::Dialog { .. }) && layout.matches(&s.rule)) {
+        Some(s) => Assessment::Screen(s),
+        None => Assessment::Unknown,
+    }
 }
 
-/// The named error when `screen` shows a screen whose action is to fail.
+/// The named error of a failing screen.
+pub fn start_error_of(s: &StartScreen) -> Option<StartError> {
+    match s.id {
+        ScreenId::NotLoggedIn => Some(StartError::NotLoggedIn),
+        ScreenId::LoginPicker => Some(StartError::LoginPicker),
+        ScreenId::AddedFolderConfirmation => Some(StartError::AddedFolderConfirmation),
+        ScreenId::FolderTrust | ScreenId::ResumeFromSummary | ScreenId::AutoModeNotice => None,
+    }
+}
+
+/// The named error when [`assess`] finds a screen whose action is to fail.
 pub fn failing(screen: &str) -> Option<StartError> {
-    START_SCREENS.iter().filter(|s| s.action == ScreenAction::Fail).find(|s| s.marker.matches(screen)).map(|s| match s.id {
-        ScreenId::NotLoggedIn => StartError::NotLoggedIn,
-        ScreenId::LoginPicker => StartError::LoginPicker,
-        ScreenId::AddedFolderConfirmation => StartError::AddedFolderConfirmation,
-        // Not failing screens; the filter above keeps them out.
-        ScreenId::FolderTrust | ScreenId::ResumeFromSummary | ScreenId::AutoModeNotice => unreachable!(),
-    })
+    match assess(screen) {
+        Assessment::Screen(s) if s.action == ScreenAction::Fail => start_error_of(s),
+        _ => None,
+    }
 }
 
-/// True when the screen shows the one-time auto-mode notice.
+/// True when the message directly above the input row is the one-time
+/// auto-mode notice.
 pub fn shows_auto_mode_notice(screen: &str) -> bool {
-    START_SCREENS.iter().any(|s| s.id == ScreenId::AutoModeNotice && s.marker.matches(screen))
+    let layout = Layout::of(screen);
+    START_SCREENS.iter().any(|s| s.id == ScreenId::AutoModeNotice && layout.matches(&s.rule))
 }
 
-/// The first non-empty lines of a screen, for [`StartError::NotReady`]:
-/// at most `lines` lines and `chars` characters, joined with " | ".
+/// The first non-empty lines of a screen: at most `lines` lines and `chars`
+/// characters, joined with " | ".
 pub fn first_lines(screen: &str, lines: usize, chars: usize) -> String {
     let joined = screen.lines().map(str::trim).filter(|l| !l.is_empty()).take(lines).collect::<Vec<_>>().join(" | ");
     if joined.chars().count() <= chars {
@@ -150,10 +365,20 @@ pub fn first_lines(screen: &str, lines: usize, chars: usize) -> String {
     }
 }
 
-/// How many lines and characters of an unknown screen a failed start
-/// reports.
+/// How many lines and characters of an unknown screen go to the log.
 pub const SCREEN_LINES: usize = 8;
 pub const SCREEN_CHARS: usize = 600;
+
+/// The screen of a failed start for the local log only: redacted with the
+/// repository's log redaction (credential shapes and URL queries,
+/// [`crate::broker::service::redact_for_log`]; identifiers and home folders,
+/// [`crate::diary::redact`]) before it is cut to [`SCREEN_LINES`] lines and
+/// [`SCREEN_CHARS`] characters. Never put it in an error, a database row or
+/// a message.
+pub fn screen_for_log(screen: &str) -> String {
+    let redacted = crate::diary::redact(&crate::broker::service::redact_for_log(screen));
+    first_lines(&redacted, SCREEN_LINES, SCREEN_CHARS)
+}
 
 /// Whether this start can show the one-time auto-mode notice: the session
 /// runs in auto mode (or in Claude Code's default mode, which is auto in
@@ -180,54 +405,89 @@ mod tests {
     struct Fixture {
         name: String,
         screen: String,
-        expect: Option<String>,
+        expect: String,
+        notice: bool,
     }
 
-    fn id_name(id: ScreenId) -> &'static str {
-        match id {
-            ScreenId::NotLoggedIn => "not-logged-in",
-            ScreenId::LoginPicker => "login-picker",
-            ScreenId::AddedFolderConfirmation => "added-folder-confirmation",
-            ScreenId::FolderTrust => "folder-trust",
-            ScreenId::ResumeFromSummary => "resume-from-summary",
-            ScreenId::AutoModeNotice => "auto-mode-notice",
-        }
-    }
-
-    /// The shared fixtures (also read by the TypeScript test).
-    #[test]
-    fn every_fixture_screen_is_classified_as_recorded() {
+    fn fixtures() -> Vec<Fixture> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/start_screens.json");
-        let fixtures: Vec<Fixture> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert!(fixtures.len() >= 9);
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// The shared fixtures (the TypeScript test reads the same file and
+    /// asserts the same decisions).
+    #[test]
+    fn every_fixture_screen_is_decided_as_recorded() {
+        let fixtures = fixtures();
+        assert!(fixtures.len() >= 20);
         for f in &fixtures {
-            let got = classify(&f.screen).map(|s| id_name(s.id).to_string());
-            assert_eq!(got, f.expect, "{}", f.name);
+            assert_eq!(assess(&f.screen).name(), f.expect, "{}", f.name);
+            assert_eq!(shows_auto_mode_notice(&f.screen), f.notice, "{} (notice)", f.name);
+        }
+        // Every screen of the table, ready and unknown have a fixture.
+        for s in START_SCREENS.iter().filter(|s| s.action != ScreenAction::WaitOut) {
+            assert!(fixtures.iter().any(|f| f.expect == s.id.as_str()), "{}", s.id.as_str());
+        }
+        assert!(fixtures.iter().any(|f| f.notice));
+    }
+
+    /// Review R1: each marker text inside conversation content of a resumed
+    /// session, beside a ready input prompt, is a ready screen, never a
+    /// failing one.
+    #[test]
+    fn conversation_text_with_a_marker_is_never_a_failing_screen() {
+        let ready = "\n\n❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)";
+        for line in [
+            "● Not logged in · Please run /login",
+            "❯ Not logged in · Please run /login",
+            "  \"Not logged in · Please run /login\"",
+            "● Select login method:",
+            "❯ Select login method:",
+            "❯ Adding a new directory: /some/project",
+            "● Adding a new directory:",
+        ] {
+            let screen = format!("● Earlier answer.\n{line}{ready}");
+            assert_eq!(assess(&screen).name(), "ready", "{line}");
+            assert_eq!(failing(&screen), None, "{line}");
         }
     }
 
     #[test]
     fn failing_screens_map_to_their_named_errors() {
-        assert_eq!(failing("  Not logged in · Please run /login"), Some(StartError::NotLoggedIn));
-        assert_eq!(failing("Select login method:\n ❯ 1. Claude account with subscription"), Some(StartError::LoginPicker));
+        assert_eq!(failing("❯ \n  Not logged in · Please run /login\n⏵⏵ auto mode on (shift+tab to cycle)"), Some(StartError::NotLoggedIn));
+        assert_eq!(
+            failing(" Select login method:\n\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account"),
+            Some(StartError::LoginPicker)
+        );
         assert_eq!(failing(" Adding a new directory:\n ❯ 1. Yes, add it\n   2. No, leave it out"), Some(StartError::AddedFolderConfirmation));
+        // A heading without its option rows is not the dialog.
+        assert_eq!(failing(" Select login method:"), None);
+        assert_eq!(failing(" Adding a new directory: /some/project"), None);
         assert_eq!(failing("❯ \n⏵⏵ auto mode on (shift+tab to cycle)"), None);
-        assert_eq!(failing("Do you trust this folder?"), None);
+        assert_eq!(failing(" Do you trust this folder?\n ❯ 1. Yes, I trust this folder\n   2. No, exit"), None);
     }
 
     #[test]
-    fn a_resumed_conversation_that_quotes_a_failing_screen_is_not_that_screen() {
-        let history = "● The fire failed: the pane said \"Not logged in · Please run /login\".\n\
-                       ● Then it showed Select login method: in the window.\n❯ \n⏵⏵ auto mode on";
-        assert_eq!(failing(history), None);
+    fn the_notice_counts_only_directly_above_the_input_row() {
+        let n = "Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call.";
+        let wrapped = "Auto mode lets Claude handle permission\nprompts automatically — Claude checks each tool call.";
+        let ready = "❯ \n⏵⏵ auto mode on (shift+tab to cycle)";
+        assert!(shows_auto_mode_notice(&format!("{n}\n\n{ready}")));
+        assert!(shows_auto_mode_notice(&format!("● Hello.\n\n{wrapped}\n\n─────\n{ready}")));
+        assert!(!shows_auto_mode_notice(&format!("{n}\n\n● A later answer.\n\n{ready}")));
+        assert!(!shows_auto_mode_notice(&format!("{ready}\n{n}")));
     }
 
     #[test]
-    fn unknown_screens_report_their_first_lines() {
-        let s = "\n  Choose the credential to use:\n  1. account-a\n\n  2. account-b\n";
-        assert_eq!(first_lines(s, 8, 600), "Choose the credential to use: | 1. account-a | 2. account-b");
+    fn the_log_text_of_a_screen_is_redacted_and_bounded() {
+        let s = "\n  Choose the credential to use:\n  1. someone@example.com\n\n  2. https://h.example/cb?code=SECRET_SENTINEL\n";
+        let log = screen_for_log(s);
+        assert!(log.starts_with("Choose the credential to use: | 1. <email> | 2. https://h.example/cb?…"), "{log}");
+        assert!(!log.contains("SECRET_SENTINEL") && !log.contains("someone@"), "{log}");
         assert_eq!(first_lines(s, 1, 600), "Choose the credential to use:");
         assert_eq!(first_lines(s, 8, 6), "Choose");
+        let long = "x".repeat(5000);
+        assert_eq!(screen_for_log(&long).chars().count(), SCREEN_CHARS);
     }
 
     #[test]

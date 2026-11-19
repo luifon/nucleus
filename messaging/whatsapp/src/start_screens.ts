@@ -1,13 +1,28 @@
 // The screens Claude Code can show before its input prompt, in one table
 // (ADR-049 package "runner"). Mirror of core/src/runner/start_screens.rs;
-// the shared fixtures are core/testdata/start_screens.json.
+// both languages read the one fixture file core/testdata/start_screens.json
+// and must decide the same for every screen in it.
 //
 // Every marker is text of the screen itself: from screens seen on real
 // machines (the test-instance evidence, the existing tests) or from the
 // string table of the installed Claude Code binary (2.1.327). No marker is
-// invented. A screen not in the table that keeps the prompt from showing
-// fails the start after the readiness timeout with the "not-ready" error,
-// which carries the first lines of the screen.
+// invented.
+//
+// A rule matches only where its screen appears, never anywhere in the
+// visible text: a resumed conversation shows earlier messages, and those can
+// quote any of these texts. Each rule is bound to the layout of its screen
+// (`Rule`): a status line below the input row, a dialog with its option rows
+// at the bottom of the screen, or the message directly above the input row.
+// A screen that shows a ready input prompt is ready, and no dialog rule is
+// evaluated on it; after a start has seen a ready input prompt, no failure
+// rule is evaluated again.
+//
+// A screen not in the table that keeps the prompt from showing fails the
+// start after the readiness timeout with the "not-ready" error. Its screen
+// text goes only to the local log (`screenForLog`), never into the error.
+
+import { redact as redactIdentifiers } from "./diary.js";
+import { redactCredentials } from "./secret_filter.js";
 
 export type ScreenAction = "answer-trust" | "answer-resume-from-summary" | "wait-out" | "fail";
 
@@ -19,47 +34,205 @@ export type ScreenId =
   | "resume-from-summary"
   | "auto-mode-notice";
 
-/** How a marker is matched: anywhere on the screen; or a line that starts
- *  with `start` after its leading spaces and glyphs (and contains `with`
- *  when given), so a conversation shown again on --resume that quotes the
- *  text inside a sentence does not match. */
-export type Marker = { anywhere: string } | { lineStart: string; with?: string };
+/** How an option row of a dialog is matched (its text after the highlight
+ *  `❯` and the number). */
+export type Row = { starts: string } | { contains: string };
+
+/** Where on the screen a rule matches. Mirror of core's `Rule`:
+ *  - footerStatus: a status line below a complete input box that contains
+ *    every text;
+ *  - dialog: at least two consecutive option rows (`[❯] <n>. <text>`), each
+ *    row rule matching one, one highlighted when `highlight`, below them no
+ *    input row and no conversation line; with a heading, the rows directly
+ *    follow (blank lines allowed) a line that starts with it after spaces;
+ *  - aboveInput: the message directly above the input row (its last block
+ *    of non-blank lines, joined with spaces) contains the text. */
+export type Rule =
+  | { footerStatus: string[] }
+  | { dialog: { heading: string | null; rows: Row[]; highlight: boolean } }
+  | { aboveInput: string };
 
 export interface StartScreen {
   id: ScreenId;
-  marker: Marker;
+  rule: Rule;
   action: ScreenAction;
 }
 
-/** The table, in the order it is checked: failing screens first. */
+/** The table. `assess` checks the status rules first, then whether the input
+ *  prompt is ready, then the dialogs in this order. */
 export const START_SCREENS: readonly StartScreen[] = [
-  { id: "not-logged-in", marker: { lineStart: "Not logged in", with: "Please run /login" }, action: "fail" },
-  { id: "login-picker", marker: { lineStart: "Select login method:" }, action: "fail" },
-  { id: "added-folder-confirmation", marker: { lineStart: "Adding a new directory:" }, action: "fail" },
-  { id: "folder-trust", marker: { anywhere: "trust this folder" }, action: "answer-trust" },
-  { id: "resume-from-summary", marker: { anywhere: "Resume from summary" }, action: "answer-resume-from-summary" },
+  { id: "not-logged-in", rule: { footerStatus: ["Not logged in", "Please run /login"] }, action: "fail" },
+  {
+    id: "login-picker",
+    rule: {
+      dialog: {
+        heading: "Select login method:",
+        rows: [{ starts: "Claude account with subscription" }, { starts: "Anthropic Console account" }],
+        highlight: true,
+      },
+    },
+    action: "fail",
+  },
+  {
+    id: "added-folder-confirmation",
+    rule: { dialog: { heading: "Adding a new directory:", rows: [{ starts: "Yes, add it" }, { starts: "No, leave it out" }], highlight: true } },
+    action: "fail",
+  },
+  {
+    id: "folder-trust",
+    rule: { dialog: { heading: null, rows: [{ contains: "trust this folder" }, { starts: "No, exit" }], highlight: true } },
+    action: "answer-trust",
+  },
+  {
+    id: "resume-from-summary",
+    rule: { dialog: { heading: null, rows: [{ starts: "Resume from summary" }], highlight: false } },
+    action: "answer-resume-from-summary",
+  },
   {
     id: "auto-mode-notice",
-    marker: { anywhere: "Auto mode lets Claude handle permission prompts automatically" },
+    rule: { aboveInput: "Auto mode lets Claude handle permission prompts automatically" },
     action: "wait-out",
   },
 ];
 
-/** A screen line without its leading spaces and non-text glyphs. */
-function lineBody(line: string): string {
-  return line.replace(/^[^\p{L}\p{N}]+/u, "");
+/** The first characters of a conversation line: message bullets, the echoed
+ *  input caret, quote marks. None of them starts a status line. */
+const CONVERSATION_GLYPHS = ["●", "⏺", "⎿", "❯", ">", '"', "“", "'"];
+
+function isConversationLine(line: string): boolean {
+  const t = line.trimStart();
+  return CONVERSATION_GLYPHS.some((g) => t.startsWith(g));
 }
 
-export function markerMatches(m: Marker, screen: string): boolean {
-  if ("anywhere" in m) return screen.includes(m.anywhere);
-  return screen
-    .split("\n")
-    .some((l) => lineBody(l).startsWith(m.lineStart) && (m.with === undefined || l.includes(m.with)));
+function isBlank(line: string): boolean {
+  return line.trim() === "";
 }
 
-/** The first screen of the table that `screen` shows. */
-export function classifyScreen(screen: string): StartScreen | null {
-  return START_SCREENS.find((s) => markerMatches(s.marker, screen)) ?? null;
+function isRuleLine(line: string): boolean {
+  const t = line.trim();
+  return t !== "" && /^[─━═╌-]+$/u.test(t);
+}
+
+/** An option row `[❯] <digits>. <text>`: whether it is highlighted, and its
+ *  text; null for any other line. */
+function optionRow(line: string): { highlighted: boolean; text: string } | null {
+  let t = line.trimStart();
+  let highlighted = false;
+  if (t.startsWith("❯")) {
+    highlighted = true;
+    t = t.slice("❯".length).trimStart();
+  }
+  const m = /^[0-9]+\.(\s.*|)$/su.exec(t);
+  if (!m || m[1] === "") return null;
+  return { highlighted, text: m[1].trim() };
+}
+
+function isInputRow(line: string): boolean {
+  return line.trimStart().startsWith("❯") && optionRow(line) === null;
+}
+
+/** The parts of a screen the rules are bound to. Mirror of core's Layout. */
+class Layout {
+  readonly lines: string[];
+  readonly inputRow: number | null;
+  readonly completeBox: boolean;
+
+  constructor(screen: string) {
+    // Rust's str::lines: split on \n, drop one trailing empty line, strip \r.
+    const lines = screen.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    this.lines = lines;
+    let input: number | null = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (isInputRow(lines[i])) {
+        input = i;
+        break;
+      }
+    }
+    this.inputRow = input;
+    if (input === null) {
+      this.completeBox = false;
+    } else {
+      const footer = lines.slice(input + 1);
+      this.completeBox =
+        footer.every((l) => isBlank(l) || !isConversationLine(l)) &&
+        (lines[input].includes("Try ") || footer.some((l) => l.includes("auto mode")));
+    }
+  }
+
+  footer(): string[] {
+    return this.inputRow === null ? [] : this.lines.slice(this.inputRow + 1);
+  }
+
+  matches(rule: Rule): boolean {
+    if ("footerStatus" in rule) {
+      return this.completeBox && this.footer().some((l) => rule.footerStatus.every((t) => l.includes(t)));
+    }
+    if ("aboveInput" in rule) {
+      if (this.inputRow === null) return false;
+      let k = this.inputRow;
+      while (k > 0 && (isBlank(this.lines[k - 1]) || isRuleLine(this.lines[k - 1]))) k--;
+      const end = k;
+      while (k > 0 && !isBlank(this.lines[k - 1]) && !isRuleLine(this.lines[k - 1])) k--;
+      return this.lines
+        .slice(k, end)
+        .map((l) => l.trim())
+        .join(" ")
+        .includes(rule.aboveInput);
+    }
+    const { heading, rows, highlight } = rule.dialog;
+    return this.dialogBlocks(heading).some(([start, end]) => {
+      const block = this.lines.slice(start, end).map(optionRow).filter((r): r is { highlighted: boolean; text: string } => r !== null);
+      return (
+        block.length >= 2 &&
+        rows.every((r) => block.some((b) => ("starts" in r ? b.text.startsWith(r.starts) : b.text.includes(r.contains)))) &&
+        (!highlight || block.some((b) => b.highlighted)) &&
+        this.lines.slice(end).every((l) => isBlank(l) || !(isInputRow(l) || isConversationLine(l)))
+      );
+    });
+  }
+
+  private dialogBlocks(heading: string | null): [number, number][] {
+    const n = this.lines.length;
+    const runFrom = (start: number): [number, number] => {
+      let end = start;
+      while (end < n && optionRow(this.lines[end]) !== null) end++;
+      return [start, end];
+    };
+    const out: [number, number][] = [];
+    for (let j = 0; j < n; j++) {
+      if (heading !== null) {
+        if (!this.lines[j].trimStart().startsWith(heading)) continue;
+        let k = j + 1;
+        while (k < n && isBlank(this.lines[k])) k++;
+        out.push(runFrom(k));
+      } else if (optionRow(this.lines[j]) !== null && (j === 0 || optionRow(this.lines[j - 1]) === null)) {
+        out.push(runFrom(j));
+      }
+    }
+    return out;
+  }
+}
+
+/** What a start does with one captured screen. */
+export type Assessment = { kind: "ready" } | { kind: "screen"; screen: StartScreen } | { kind: "unknown" };
+
+/** The fixture name of an assessment: `ready`, a screen id, or `unknown`. */
+export function assessmentName(a: Assessment): string {
+  return a.kind === "screen" ? a.screen.id : a.kind;
+}
+
+/** Decide one captured screen: a status rule first, then a ready input
+ *  prompt, then the dialogs, which are never evaluated on a ready screen.
+ *  Mirror of core's `assess`. */
+export function assess(screen: string): Assessment {
+  const layout = new Layout(screen);
+  const rules = START_SCREENS.filter((s) => s.action !== "wait-out");
+  const status = rules.find((s) => "footerStatus" in s.rule && layout.matches(s.rule));
+  if (status) return { kind: "screen", screen: status };
+  if (layout.completeBox) return { kind: "ready" };
+  const dialog = rules.find((s) => "dialog" in s.rule && layout.matches(s.rule));
+  return dialog ? { kind: "screen", screen: dialog } : { kind: "unknown" };
 }
 
 /** The named reasons a session start fails (mirror of core's StartError). */
@@ -70,7 +243,8 @@ export type StartErrorName =
   | "resume-from-summary-stuck"
   | "not-ready";
 
-/** Code-owned English text for the operator, per reason. */
+/** Code-owned English text for the operator, per reason. `detail` is a
+ *  number from code (answers, seconds), never screen text. */
 export function startErrorText(name: StartErrorName, detail?: string): string {
   switch (name) {
     case "not-logged-in":
@@ -85,14 +259,18 @@ export function startErrorText(name: StartErrorName, detail?: string): string {
     case "resume-from-summary-stuck":
       return `the resume-from-summary screen came back after ${detail ?? "2"} answers`;
     case "not-ready":
-      return `the input prompt did not become ready in time; its screen shows: ${detail ?? ""}`;
+      return (
+        `the session did not become ready within ${detail ?? "the readiness timeout"} s; ` +
+        "its screen, redacted, is in the local log of the process that started it"
+      );
   }
 }
 
 /** A failed session start. Its message is the operator-facing notice (the
  *  name and the code-owned text), so every caller that shows
- *  `(e as Error).message` shows the named reason. The window is closed
- *  before it is thrown, so no prompt is ever typed into a waiting session. */
+ *  `(e as Error).message` shows the named reason and never screen text. The
+ *  window is closed before it is thrown, so no prompt is ever typed into a
+ *  waiting session. */
 export class StartError extends Error {
   constructor(
     public readonly reason: StartErrorName,
@@ -103,15 +281,22 @@ export class StartError extends Error {
   }
 }
 
-/** The named error when `screen` shows a screen whose action is to fail. */
-export function failingScreen(screen: string): StartError | null {
-  const s = START_SCREENS.find((x) => x.action === "fail" && markerMatches(x.marker, screen));
-  if (!s) return null;
-  return new StartError(s.id as StartErrorName);
+/** The named error of a failing screen. */
+export function startErrorOf(s: StartScreen): StartError | null {
+  return s.action === "fail" ? new StartError(s.id as StartErrorName) : null;
 }
 
+/** The named error when `assess` finds a screen whose action is to fail. */
+export function failingScreen(screen: string): StartError | null {
+  const a = assess(screen);
+  return a.kind === "screen" ? startErrorOf(a.screen) : null;
+}
+
+/** True when the message directly above the input row is the one-time
+ *  auto-mode notice. */
 export function showsAutoModeNotice(screen: string): boolean {
-  return START_SCREENS.some((s) => s.id === "auto-mode-notice" && markerMatches(s.marker, screen));
+  const layout = new Layout(screen);
+  return START_SCREENS.some((s) => s.id === "auto-mode-notice" && layout.matches(s.rule));
 }
 
 export const SCREEN_LINES = 8;
@@ -126,6 +311,17 @@ export function firstLines(screen: string, lines = SCREEN_LINES, chars = SCREEN_
     .slice(0, lines)
     .join(" | ");
   return [...joined].slice(0, chars).join("");
+}
+
+/** The screen of a failed start for the local log only: credential shapes
+ *  redacted (secret_filter), the query and fragment of every URL dropped
+ *  (as core's broker::service::redact_for_log), identifiers and home folders
+ *  redacted (diary.redact), then cut to SCREEN_LINES lines and SCREEN_CHARS
+ *  characters. Never put it in an error, a database row or a message. */
+export function screenForLog(screen: string): string {
+  const shapes = redactCredentials(screen, { credentials: [] }).text;
+  const urls = shapes.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/giu, "$1?…");
+  return firstLines(redactIdentifiers(urls));
 }
 
 /** Whether this start can show the one-time auto-mode notice: auto mode (or

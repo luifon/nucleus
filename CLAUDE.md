@@ -125,7 +125,11 @@ missing: in the session's start environment, in the environment of a tmux
 server it starts, and with `tmux set-environment -g` in a server that was
 started earlier without them (`core/src/runner/account.rs`,
 `messaging/whatsapp/src/claude_session.ts` `ensureTmuxAccountEnv`). Do not
-add a plist or unit variable for them.
+add a plist or unit variable for them. Precedence, for every runner in both
+languages (one environment builder each, `runner::session_env` and
+`launchEnvWith`): a value the caller supplies in the session's `env` wins,
+then the starting process's own value, and the account database fills only
+what both lack.
 
 ## Rule 6 — Outbound messages to shared audiences need explicit user authorization
 

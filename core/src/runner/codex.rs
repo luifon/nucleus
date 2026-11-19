@@ -110,6 +110,12 @@ impl CodexRun {
     /// Start + readiness: check the binary's hash, start `codex exec`, which
     /// then waits for its prompt on stdin.
     pub async fn start(opts: &SpawnOptions) -> Result<Self> {
+        Self::start_with(opts, super::account::missing_in_process()).await
+    }
+
+    /// [`Self::start`] with the account variables the starting process
+    /// lacks given (tests inject them).
+    pub(crate) async fn start_with(opts: &SpawnOptions, account: Vec<(String, String)>) -> Result<Self> {
         if opts.resume_session_id.is_some() {
             return Err(RunnerError::Unsupported { runner: RunnerId::Codex, op: Operation::Resume }.into());
         }
@@ -121,8 +127,8 @@ impl CodexRun {
         let out_file = out_dir.path().join("last-message.txt");
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.args(exec_args(opts, &out_file))
-            .envs(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .envs(super::account::missing_in_process())
+            // The one session environment of every runner (review R3).
+            .envs(super::session_env(opts, vec![], account))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -243,7 +249,7 @@ mod tests {
             None => ":".into(),
         };
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{d}/args\"\ncat > \"{d}/stdin\"\nout=''\nprev=''\nfor a in \"$@\"; do [ \"$prev\" = '-o' ] && out=\"$a\"; prev=\"$a\"; done\nsleep {sleep_s}\n{write}\nprintf '%s' '{stderr}' >&2\nexit {code}\n",
+            "#!/bin/sh\necho $$ > \"{d}/pid\"\nenv > \"{d}/env\"\nprintf '%s\\n' \"$@\" > \"{d}/args\"\ncat > \"{d}/stdin\"\nout=''\nprev=''\nfor a in \"$@\"; do [ \"$prev\" = '-o' ] && out=\"$a\"; prev=\"$a\"; done\nsleep {sleep_s}\n{write}\nprintf '%s' '{stderr}' >&2\nexit {code}\n",
             d = dir.display()
         );
         std::fs::write(&bin, script).unwrap();
@@ -319,6 +325,40 @@ mod tests {
         let e = run.wait_turn_end(&mark, wait(1)).await.unwrap_err();
         assert!(t.elapsed() < Duration::from_secs(10));
         assert_eq!(e.downcast_ref::<CodexRunError>(), Some(&CodexRunError::TimedOut { secs: 1 }));
+        // The process itself is gone (kill_on_drop), not only the wait.
+        let pid: i32 = std::fs::read_to_string(d.path().join("pid")).unwrap().trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: kill with signal 0 only checks that the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "codex process {pid} still runs after the timeout");
+    }
+
+    /// Review R3: the run gets the one session environment of every runner:
+    /// the caller's USER is kept, the account database fills only what the
+    /// caller did not supply, and the session marker and agent are set.
+    #[tokio::test]
+    async fn the_run_gets_the_common_session_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = fake_codex(d.path(), Some("A"), "", 0, 0);
+        let mut o = opts(d.path(), Some(super::super::Program { path: bin, sha256: None }));
+        o.env = vec![("USER".into(), "chosen-account".into())];
+        o.agent_label = Some("reviewer".into());
+        // As if the starting process had neither USER nor LOGNAME.
+        let account = vec![("USER".to_string(), "acct".to_string()), ("LOGNAME".to_string(), "acct".to_string())];
+        let mut run = CodexRun::start_with(&o, account).await.unwrap();
+        let mark = run.submit("p", Duration::ZERO).await.unwrap();
+        run.wait_turn_end(&mark, wait(10)).await.unwrap();
+        let env = std::fs::read_to_string(d.path().join("env")).unwrap();
+        let lines: Vec<&str> = env.lines().collect();
+        for want in ["USER=chosen-account", "LOGNAME=acct", "NUCLEUS_SESSION=agent", "NUCLEUS_AGENT=reviewer"] {
+            assert!(lines.contains(&want), "{want} missing in:\n{env}");
+        }
     }
 
     #[tokio::test]
@@ -347,5 +387,18 @@ mod tests {
         let m = args.iter().position(|a| a == "-m").unwrap();
         assert_eq!(args[m + 1], "model-x");
         assert!(m < args.iter().position(|a| a == "-C").unwrap());
+        // The code profile with tools writes in its working folder; every
+        // other profile, and no tools, is read-only.
+        let spec = |profile| crate::sandbox::SandboxSpec { sandbox: std::sync::Arc::new(crate::sandbox::Sandbox::default()), profile };
+        o.no_tools = false;
+        o.sandbox = Some(spec(WriteProfile::Code));
+        assert_eq!(&exec_args(&o, std::path::Path::new("/o"))[1..3], &["--sandbox", "workspace-write"]);
+        o.no_tools = true;
+        assert_eq!(sandbox_mode(&o), "read-only");
+        o.no_tools = false;
+        o.sandbox = Some(spec(WriteProfile::Utility));
+        assert_eq!(sandbox_mode(&o), "read-only");
+        o.sandbox = None;
+        assert_eq!(sandbox_mode(&o), "read-only");
     }
 }

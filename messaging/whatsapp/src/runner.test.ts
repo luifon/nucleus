@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   RUNNERS,
+  Session,
   accountName,
   addDirsWithPrivateSkills,
   buildClaudeArgs,
@@ -24,15 +25,19 @@ import {
   waitForTuiReady,
   waitOutAutoModeNotice,
   type SpawnOptions,
+  type StartOptions,
 } from "./claude_session.js";
 import { sandboxSettings } from "./sandbox.js";
 import { sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import {
   StartError,
+  assess,
+  assessmentName,
   autoModeNoticePossible,
-  classifyScreen,
   failingScreen,
   firstLines,
+  screenForLog,
+  showsAutoModeNotice,
 } from "./start_screens.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -60,29 +65,54 @@ function tmp(prefix: string): string {
 
 // ── start screens ────────────────────────────────────────────────────────
 
-test("runner: every shared fixture screen is classified as recorded", () => {
-  const fixtures = JSON.parse(fs.readFileSync(FIXTURES, "utf8")) as { name: string; screen: string; expect: string | null }[];
-  assert.ok(fixtures.length >= 9);
+test("runner: every shared fixture screen is decided as recorded (the same file and decisions as core)", () => {
+  const fixtures = JSON.parse(fs.readFileSync(FIXTURES, "utf8")) as { name: string; screen: string; expect: string; notice: boolean }[];
+  assert.ok(fixtures.length >= 20);
   for (const f of fixtures) {
-    assert.equal(classifyScreen(f.screen)?.id ?? null, f.expect, f.name);
+    assert.equal(assessmentName(assess(f.screen)), f.expect, f.name);
+    assert.equal(showsAutoModeNotice(f.screen), f.notice, `${f.name} (notice)`);
   }
 });
 
-test("runner: failing screens are named errors with code-owned text; quoted history is not a screen", () => {
+// Review R1: each marker text inside conversation content of a resumed
+// session, beside a ready input prompt, is never a failing screen.
+test("runner: conversation text with a marker is never a failing screen", () => {
+  const ready = "\n\n❯ \n~/work/project | main | Opus 4.8\n⏵⏵ auto mode on (shift+tab to cycle)";
+  for (const line of [
+    "● Not logged in · Please run /login",
+    "❯ Not logged in · Please run /login",
+    '  "Not logged in · Please run /login"',
+    "● Select login method:",
+    "❯ Select login method:",
+    "❯ Adding a new directory: /some/project",
+    "● Adding a new directory:",
+  ]) {
+    assert.equal(failingScreen(`● Earlier answer.\n${line}${ready}`), null, line);
+  }
+});
+
+test("runner: failing screens are named errors with code-owned text", () => {
   const e = failingScreen("❯ \n  Not logged in · Please run /login\n⏵⏵ auto mode on");
   assert.ok(e instanceof StartError);
   assert.equal(e.reason, "not-logged-in");
   assert.match(e.message, /^The session did not start \(not-logged-in\): Claude Code says it is not logged in/);
-  assert.equal(failingScreen("Select login method:\n ❯ 1. Claude account with subscription")?.reason, "login-picker");
-  assert.equal(failingScreen(" Adding a new directory:\n ❯ 1. Yes, add it")?.reason, "added-folder-confirmation");
-  assert.equal(failingScreen('● The pane said "Not logged in · Please run /login".\n❯ \n⏵⏵ auto mode on'), null);
-  assert.equal(failingScreen("Do you trust this folder?"), null);
+  assert.equal(
+    failingScreen(" Select login method:\n\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account")?.reason,
+    "login-picker",
+  );
+  assert.equal(failingScreen(" Adding a new directory:\n ❯ 1. Yes, add it\n   2. No, leave it out")?.reason, "added-folder-confirmation");
+  assert.equal(failingScreen(" Select login method:"), null);
+  assert.equal(failingScreen(" Adding a new directory: /some/project"), null);
+  assert.equal(failingScreen(" Do you trust this folder?\n ❯ 1. Yes, I trust this folder\n   2. No, exit"), null);
 });
 
-test("runner: an unknown screen is reported by its first lines", () => {
-  const s = "\n  Choose the credential to use:\n  1. account-a\n\n  2. account-b\n";
-  assert.equal(firstLines(s), "Choose the credential to use: | 1. account-a | 2. account-b");
+test("runner: the log text of a screen is redacted and bounded", () => {
+  const s = "\n  Choose the credential to use:\n  1. someone@example.com\n\n  2. https://h.example/cb?code=SECRET_SENTINEL\n";
+  const log = screenForLog(s);
+  assert.ok(log.startsWith("Choose the credential to use: | 1. <email> | 2. https://h.example/cb?…"), log);
+  assert.ok(!log.includes("SECRET_SENTINEL") && !log.includes("someone@"), log);
   assert.equal(firstLines(s, 8, 6), "Choose");
+  assert.equal([...screenForLog("x".repeat(5000))].length, 600);
 });
 
 test("runner: the auto-mode notice is awaited only when it can still show", () => {
@@ -115,15 +145,31 @@ test("runner: not logged in ends the readiness wait at once with its named error
   });
 });
 
-test("runner: an unknown screen fails at the timeout as not-ready with the screen's first lines", async () => {
-  await withPane("nucleus-ts-runner-unk", "Choose the credential to use:\n  1. account-a\n  2. account-b\n", async (target) => {
-    await assert.rejects(waitForTuiReady(target, 800), (e: unknown) => {
+// Review R2: the screen of an unknown start screen never reaches the error
+// (what the chat, jobs and brain-dump paths store and send), only the log.
+test("runner: an unknown screen fails at the timeout as not-ready, without its screen text", async () => {
+  await withPane("nucleus-ts-runner-unk", "Choose the credential to use:\n  1. account-a SECRET_SENTINEL\n  2. account-b\n", async (target) => {
+    const t = Date.now();
+    await assert.rejects(waitForTuiReady(target, 1_000), (e: unknown) => {
       assert.ok(e instanceof StartError);
       assert.equal(e.reason, "not-ready");
-      assert.match(e.message, /did not become ready/);
-      assert.match(e.message, /Choose the credential to use: \| 1\. account-a \| 2\. account-b/);
+      assert.match(e.message, /did not become ready within 1 s/);
+      assert.match(e.message, /local log/);
+      const all = `${e.message} ${JSON.stringify(e)} ${String(e.detail)}`;
+      assert.ok(!all.includes("SECRET_SENTINEL") && !all.includes("Choose the credential"), all);
       return true;
     });
+    assert.ok(Date.now() - t >= 1_000, "not before the readiness timeout");
+  });
+});
+
+// Review R1: a resumed conversation that quotes the failing screens, beside a
+// ready input prompt, is ready.
+test("runner: a resumed conversation quoting failing screens is ready", async () => {
+  const seed =
+    '● Not logged in · Please run /login\n❯ Select login method: showed up\n  "Adding a new directory: /some/project"\n\n❯ \n⏵⏵ auto mode on (shift+tab to cycle)\n';
+  await withPane("nucleus-ts-runner-quote", seed, async (target) => {
+    await waitForTuiReady(target, 3_000);
   });
 });
 
@@ -133,7 +179,9 @@ test("runner: the auto-mode notice is waited out without a key, and bounded", as
     // The notice arrives 1 s after the wait starts.
     const painter = (async () => {
       await sleep(1_000);
-      await tmuxRun(["send-keys", "-t", target, "Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call.\n"]);
+      // Drawn as the message above the input row, as Claude Code does.
+      await tmuxRun(["send-keys", "-t", target, "C-l"]);
+      await tmuxRun(["send-keys", "-t", target, `Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call.\n\n${ready}`]);
     })();
     const t = Date.now();
     assert.equal(await waitOutAutoModeNotice(target, 5_000, 500, 10_000), true);
@@ -144,6 +192,25 @@ test("runner: the auto-mode notice is waited out without a key, and bounded", as
     const t = Date.now();
     assert.equal(await waitOutAutoModeNotice(target, 700, 500, 10_000), false);
     assert.ok(Date.now() - t < 3_000);
+  });
+  // A notice whose screen keeps changing ends at the whole bound.
+  const notice = "Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call.";
+  await withPane("nucleus-ts-runner-auto3", "", async (target) => {
+    let stop = false;
+    const painter = (async () => {
+      for (let i = 0; !stop; i++) {
+        await tmuxRun(["send-keys", "-t", target, "C-l"]);
+        await tmuxRun(["send-keys", "-t", target, `${notice}\n\n❯ ${i}\n⏵⏵ auto mode on\n`]);
+        await sleep(150);
+      }
+    })();
+    await sleep(400);
+    const t = Date.now();
+    assert.equal(await waitOutAutoModeNotice(target, 5_000, 1_000, 2_000), true);
+    const took = Date.now() - t;
+    stop = true;
+    await painter;
+    assert.ok(took >= 1_900 && took < 4_000, `${took}`);
   });
 });
 
@@ -204,9 +271,25 @@ test("runner: a tmux server started without USER gets it, and later windows carr
 
 // ── the runner table and the byte-identical live start ───────────────────
 
-test("runner: sessions start through the runner table; claude-code is the only bot runner", () => {
+test("runner: sessions start through the runner table; claude-code is the only bot runner", async () => {
   assert.deepEqual(Object.keys(RUNNERS), ["claude-code"]);
   assert.equal(RUNNERS["claude-code"].id, "claude-code");
+  // Session.spawn dispatches to the table's entry with the caller's options.
+  const entry = RUNNERS["claude-code"];
+  const original = entry.start;
+  const seen: StartOptions[] = [];
+  const marker = {} as Session;
+  (entry as { start: (o: StartOptions) => Promise<Session> }).start = async (o) => {
+    seen.push(o);
+    return marker;
+  };
+  try {
+    const opts: StartOptions = { runner: "claude-code", model: undefined, workspaceRoot: "/w", tmuxSession: "t" };
+    assert.equal(await Session.spawn(opts), marker);
+    assert.deepEqual(seen, [opts]);
+  } finally {
+    (entry as { start: (o: StartOptions) => Promise<Session> }).start = original;
+  }
 });
 
 /** buildClaudeArgs as it was before package "runner" (copied from bb0b84fd). */

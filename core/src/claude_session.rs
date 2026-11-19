@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::process::Command;
 
 use crate::claude::PermissionMode;
-use crate::runner::start_screens::{self, ScreenAction};
+use crate::runner::start_screens::{self, Assessment, ScreenAction};
 use crate::runner::{AgentRun, Operation, RunnerError, RunnerId, StartError, TurnMark, TurnWait};
 pub use crate::runner::Program;
 
@@ -971,16 +971,22 @@ async fn launch_window(
     // First-time visits to a cwd show a "trust this folder?" prompt that
     // blocks claude from booting. Any readiness failure must kill the
     // window we just created or repeated retries leak windows.
-    if let Err(e) = dismiss_trust_prompt_if_present(&target, Duration::from_secs(5)).await {
-        kill(target).await;
-        return Err(e);
-    }
+    let ready = match dismiss_trust_prompt_if_present(&target, Duration::from_secs(5)).await {
+        Ok(ready) => ready,
+        Err(e) => {
+            kill(target).await;
+            return Err(e);
+        }
+    };
     // Claude only creates the transcript file when it gets its first
     // message. Wait instead for the TUI to render the input prompt — at
-    // that point send-keys is safe.
-    if let Err(e) = wait_for_tui_ready(&target, opts.ready_timeout).await {
-        kill(target).await;
-        return Err(e);
+    // that point send-keys is safe. Once a ready input prompt was seen, no
+    // start-screen rule is evaluated again (crate::runner::start_screens).
+    if !ready {
+        if let Err(e) = wait_for_tui_ready(&target, opts.ready_timeout).await {
+            kill(target).await;
+            return Err(e);
+        }
     }
     // Small extra beat for cursor positioning — also lets the
     // model-unavailable banner finish rendering before we check.
@@ -1802,49 +1808,25 @@ pub(crate) fn transcript_path_for(workspace_root: &Path, session_id: &str) -> Pa
     crate::instance::claude_projects_dir(workspace_root).join(encoded).join(format!("{}.jsonl", session_id))
 }
 
-/// The start environment of a session's `claude` process, with `USER` and
-/// `LOGNAME` from the account database when this process lacks them
-/// ([`crate::runner::account`], CLAUDE.md Rule 5).
+/// The start environment of a session's `claude` process: the one
+/// environment of every runner ([`crate::runner::session_env`]) with this
+/// runner's own variable, `CLAUDE_CONFIG_DIR` of a test instance.
 pub(crate) fn session_env(opts: &SpawnOptions) -> Result<Vec<(String, String)>> {
     session_env_with(opts, crate::runner::account::missing_in_process())
 }
 
-/// [`session_env`] with the account variables this process lacks given:
-/// added after everything else, never over a variable the caller set.
+/// [`session_env`] with the account variables this process lacks given
+/// (tests inject them).
 pub(crate) fn session_env_with(opts: &SpawnOptions, account: Vec<(String, String)>) -> Result<Vec<(String, String)>> {
-    let mut env = session_env_base(opts)?;
-    for (k, v) in account {
-        if !env.iter().any(|(e, _)| *e == k) {
-            env.push((k, v));
-        }
-    }
-    Ok(env)
-}
-
-fn session_env_base(opts: &SpawnOptions) -> Result<Vec<(String, String)>> {
-    // Every session knows which registry agent it runs as; the operator
-    // CLIs attribute its sends and scope its task access by it
-    // (crate::agent_msg::ENV_AGENT, crate::caller).
-    let mut env = opts.env.clone();
-    if let Some(agent) = &opts.agent_label {
-        if !env.iter().any(|(k, _)| k == crate::agent_msg::ENV_AGENT) {
-            env.push((crate::agent_msg::ENV_AGENT.to_string(), agent.clone()));
-        }
-    }
-    // Every Nucleus session is marked in its `claude` start environment,
-    // which its tool commands cannot change (crate::proc_tree).
-    if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
-        env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
-    }
     // ADR-049 package 2: a test instance's sessions use their own Claude
     // Code configuration folder inside the workspace root (settings, hooks,
     // login, transcripts, skills, CLAUDE.md, .claude.json), whatever the
     // caller passed. A live session's environment is not touched (P2-07).
-    if let Some(dir) = session_config_dir(opts)? {
-        env.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
-        env.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned()));
-    }
-    Ok(env)
+    let runner_vars = match session_config_dir(opts)? {
+        Some(dir) => vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned())],
+        None => vec![],
+    };
+    Ok(crate::runner::session_env(opts, runner_vars, account))
 }
 
 /// The `CLAUDE_CONFIG_DIR` of a session (a test instance only), created
@@ -2006,9 +1988,10 @@ const AUTO_NOTICE_MAX: Duration = Duration::from_secs(15);
 /// Wait until the one-time auto-mode notice has rendered and the screen has
 /// been unchanged for `settle`; return `Ok(true)`. `Ok(false)` when the
 /// notice did not appear within `appear` (nothing to wait for). The wait
-/// ends at `max` in any case. A failing start screen
-/// ([`crate::runner::start_screens::failing`]) ends it with its named error.
-/// The notice takes no key, and nothing is typed or pressed here.
+/// ends at `max` in any case. The start has already seen a ready input
+/// prompt, so no failure rule of the start-screen table is evaluated here
+/// (a resumed conversation on screen can quote their texts). The notice
+/// takes no key, and nothing is typed or pressed here.
 async fn wait_out_auto_mode_notice(target: &str, appear: Duration, settle: Duration, max: Duration) -> Result<bool> {
     let start = Instant::now();
     let mut seen = false;
@@ -2021,9 +2004,6 @@ async fn wait_out_auto_mode_notice(target: &str, appear: Duration, settle: Durat
             .await
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        if let Some(e) = crate::runner::start_screens::failing(&pane) {
-            return Err(e.into());
-        }
         if pane != last {
             last = pane;
             last_change = Instant::now();
@@ -2753,7 +2733,9 @@ pub(crate) async fn type_and_submit_verified(
 /// Poll the pane content; if claude's "trust this folder" prompt is showing,
 /// send Enter (default answer = trust). Returns Ok whether the prompt was
 /// found or not — the absence is the common case after first run.
-async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Result<()> {
+/// `Ok(true)`: the screen showed a ready input prompt
+/// ([`start_screens::assess`]), so the readiness wait is not needed.
+async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Result<bool> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         let out = Command::new("tmux")
@@ -2762,11 +2744,19 @@ async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Res
             .await?;
         let pane = String::from_utf8_lossy(&out.stdout);
         // A start screen that must fail ends the start at once, before any
-        // key is sent (crate::runner::start_screens).
-        if let Some(e) = start_screens::failing(&pane) {
-            return Err(e.into());
+        // key is sent; a ready input prompt ends the start-screen checks
+        // (crate::runner::start_screens).
+        let assessed = start_screens::assess(&pane);
+        match assessed {
+            Assessment::Ready => return Ok(true),
+            Assessment::Screen(s) if s.action == ScreenAction::Fail => {
+                if let Some(e) = start_screens::start_error_of(s) {
+                    return Err(e.into());
+                }
+            }
+            _ => {}
         }
-        if start_screens::classify(&pane).map(|s| s.action) == Some(ScreenAction::AnswerTrust) {
+        if matches!(assessed, Assessment::Screen(s) if s.action == ScreenAction::AnswerTrust) {
             // Move the highlight onto the "Yes" row before confirming. The
             // default changed between CLI versions: 2.1.263 opens with
             // "❯ No, exit" highlighted, and a blind Enter there exits claude
@@ -2789,16 +2779,16 @@ async fn dismiss_trust_prompt_if_present(target: &str, timeout: Duration) -> Res
                     .args(["send-keys", "-t", target, "Enter"])
                     .output()
                     .await;
-                return Ok(());
+                return Ok(false);
             }
         }
         // If the transcript-creation phase has started, the prompt didn't fire.
         if pane.contains("│") && pane.contains(">") && !pane.contains("trust") {
-            return Ok(());
+            return Ok(false);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Poll the pane until consecutive captures stay identical for `settle_window`.
@@ -2846,8 +2836,9 @@ async fn wait_for_input_settled(
 /// screens and their actions are the table in
 /// [`crate::runner::start_screens`]: a screen that must fail ends the start
 /// at once with its named [`StartError`]; any other screen that keeps the
-/// prompt away fails at the timeout with [`StartError::NotReady`], which
-/// carries the screen's first lines.
+/// prompt away fails at the timeout with [`StartError::NotReady`]. The
+/// screen text of that failure goes only to this process's log, redacted
+/// and bounded ([`start_screens::screen_for_log`]), never into the error.
 async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
     let start = Instant::now();
     let mut resume_dismiss_attempts: u8 = 0;
@@ -2860,21 +2851,30 @@ async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
             .await?;
         let pane = String::from_utf8_lossy(&out.stdout).into_owned();
 
-        // A start screen that must fail (not logged in, the login picker, a
-        // directory confirmation without a rule) ends the start at once,
-        // also when the screen shows an input row: typing into it would
-        // leave the prompt waiting forever.
-        if let Some(e) = start_screens::failing(&pane) {
-            return Err(e.into());
+        // One decision per screen (crate::runner::start_screens::assess):
+        // a status line of a failing screen below the input row (not logged
+        // in) fails at once; a ready input prompt (the input row with a
+        // marker that we're past boot: "auto mode on", a "Try ..." hint)
+        // returns; a failing dialog (the login picker, a directory
+        // confirmation without a rule) fails at once. The rules are bound
+        // to where their screen appears, so a resumed conversation that
+        // quotes their texts is not that screen.
+        let assessed = start_screens::assess(&pane);
+        match assessed {
+            Assessment::Ready => return Ok(()),
+            Assessment::Screen(s) if s.action == ScreenAction::Fail => {
+                if let Some(e) = start_screens::start_error_of(s) {
+                    return Err(e.into());
+                }
+            }
+            _ => {}
         }
 
-        // Ready: input row + a marker that we're past boot. Status-line
-        // text varies across versions ("auto mode on", "Try ..." hints).
-        if pane.contains("❯") && (pane.contains("auto mode") || pane.contains("Try ")) {
-            return Ok(());
-        }
-
-        match start_screens::classify(&pane).map(|s| s.action) {
+        let action = match assessed {
+            Assessment::Screen(s) => Some(s.action),
+            _ => None,
+        };
+        match action {
             // A cold claude can take longer than the trust-prompt dismisser's
             // window to show the trust picker; answer it here too (Down onto
             // "Yes", then Enter once the highlight is visibly there).
@@ -2921,11 +2921,14 @@ async fn wait_for_tui_ready(target: &str, timeout: Duration) -> Result<()> {
         last_pane = pane;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Err(StartError::NotReady {
-        waited: timeout,
-        screen: start_screens::first_lines(&last_pane, start_screens::SCREEN_LINES, start_screens::SCREEN_CHARS),
-    }
-    .into())
+    // The screen goes to the local log only (review R2): it can hold an
+    // account, a URL with a credential or restored conversation text.
+    tracing::warn!(
+        target,
+        screen = %start_screens::screen_for_log(&last_pane),
+        "session start: no ready input prompt within {timeout:?} (not-ready)"
+    );
+    Err(StartError::NotReady { waited: timeout }.into())
 }
 
 /// Poll the transcript file's size until it's been unchanged for
@@ -4144,12 +4147,22 @@ mod tests {
     }
 
     /// A fake `claude` for the start-screen tests: prints `first`, waits
-    /// `pause` seconds, prints `then`, and stays up. Never a real session.
+    /// `pause` seconds, then (when `then` is not empty) clears the screen and
+    /// prints `then`, and stays up. Every key typed into its window is
+    /// recorded in `<dir>/keys` (the terminal does not echo them). Never a
+    /// real session.
     fn fake_claude(dir: &Path, first: &str, pause: u32, then: &str) -> crate::runner::Program {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-claude");
+        let keys = dir.join("keys");
+        let redraw = if then.is_empty() {
+            String::new()
+        } else {
+            format!("printf '\\033[H\\033[2J'\ncat <<'EOF2'\n{then}\nEOF2\n")
+        };
         let script = format!(
-            "#!/bin/sh\ncat <<'EOF1'\n{first}\nEOF1\nsleep {pause}\ncat <<'EOF2'\n{then}\nEOF2\nsleep 60\n"
+            "#!/bin/sh\nstty -icanon -echo min 1\ncat <<'EOF1'\n{first}\nEOF1\nsleep {pause}\n{redraw}exec cat > '{}'\n",
+            keys.display()
         );
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4200,16 +4213,42 @@ mod tests {
         }
         let ws = tempfile::tempdir().unwrap();
         let session = format!("nucleus-test-runner-unk-{}", std::process::id());
-        let screen = "Choose the credential to use:\n  1. account-a\n  2. account-b";
+        let screen = "Choose the credential to use:\n  1. account-a SECRET_SENTINEL\n  2. account-b";
         let o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
+        let t = Instant::now();
         let e = Session::spawn(o).await.err().expect("the start must fail");
-        match crate::runner::start_error(&e) {
-            Some(StartError::NotReady { screen, .. }) => {
-                assert!(screen.starts_with("Choose the credential to use: | 1. account-a | 2. account-b"), "{screen}")
-            }
-            other => panic!("{other:?} / {e:#}"),
+        assert!(t.elapsed() >= Duration::from_secs(2), "not before the readiness timeout: {:?}", t.elapsed());
+        assert!(matches!(crate::runner::start_error(&e), Some(StartError::NotReady { .. })), "{e:#}");
+        // Review R2: no screen text in the error chain (what reminders,
+        // tasks, the node daemon and the logs of their callers show and
+        // store) nor in the operator notice.
+        let chain = format!("{e:#} / {e:?}");
+        let notice = crate::runner::start_failure_notice(&e).unwrap();
+        for text in [chain.as_str(), notice.as_str()] {
+            assert!(!text.contains("SECRET_SENTINEL") && !text.contains("Choose the credential"), "{text}");
         }
+        assert!(notice.contains("local log"), "{notice}");
         assert_eq!(window_count(&session).await, 1);
+        tmux_kill(&session).await;
+    }
+
+    /// Review R1: a resumed conversation whose lines quote a failing start
+    /// screen (at the start of an assistant line, an echoed input line, a
+    /// quoted line), beside a ready input prompt, starts normally.
+    #[tokio::test]
+    async fn a_resumed_conversation_quoting_failing_screens_starts() {
+        if Command::new("tmux").arg("-V").output().await.is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let session = format!("nucleus-test-runner-quote-{}", std::process::id());
+        let screen = format!(
+            "● Not logged in · Please run /login\n❯ Select login method: showed up\n  \"Adding a new directory: /some/project\"\n\n{READY_FRAME}"
+        );
+        let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), &screen, 0, ""));
+        o.permission_mode = Some(PermissionMode::Default);
+        let s = Session::spawn(o).await.expect("a healthy resumed screen starts");
+        let _ = s.close().await;
         tmux_kill(&session).await;
     }
 
@@ -4224,7 +4263,9 @@ mod tests {
         let screen = " Adding a new directory:\n\n ❯ 1. Yes, add it\n   2. No, leave it out";
         let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), screen, 0, ""));
         o.ready_timeout = Duration::from_secs(30);
+        let t = Instant::now();
         let e = Session::spawn(o).await.err().expect("the start must fail");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(crate::runner::start_error(&e), Some(&StartError::AddedFolderConfirmation), "{e:#}");
         assert_eq!(window_count(&session).await, 1);
         tmux_kill(&session).await;
@@ -4247,10 +4288,11 @@ mod tests {
                 std::fs::write(conf.join(".claude.json"), "{\"hasSeenAutoModeEntryWarning\": true}").unwrap();
             }
             let session = format!("nucleus-test-runner-auto-{}-{seen}", std::process::id());
-            // The trust dismisser polls for up to 5 s on this frame, then the
-            // input prompt counts as ready; the notice comes after that.
-            let pause = if seen { 30 } else { 7 };
-            let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), READY_FRAME, pause, notice));
+            // The input prompt is ready at once; the notice comes 3 s later,
+            // drawn as the message above the input row, as Claude Code does.
+            let pause = if seen { 30 } else { 3 };
+            let redrawn = format!("{notice}\n\n{READY_FRAME}");
+            let mut o = fake_opts(ws.path(), &session, fake_claude(ws.path(), READY_FRAME, pause, &redrawn));
             o.permission_mode = Some(PermissionMode::Auto);
             o.env = vec![("CLAUDE_CONFIG_DIR".into(), conf.to_string_lossy().into_owned())];
             let t = Instant::now();
@@ -4259,10 +4301,16 @@ mod tests {
             let pane = pane_content(s.tmux_target().unwrap()).await;
             if seen {
                 assert!(!pane.contains("Auto mode lets"), "no wait when the notice was recorded: {took:?}");
+                assert!(took < Duration::from_secs(3), "the recorded notice adds no wait: {took:?}");
             } else {
                 assert!(pane.contains("Auto mode lets"), "returned before the notice: {took:?}");
-                assert!(took >= Duration::from_secs(7), "{took:?}");
+                // Appears at 3 s, then the screen must be still for 1 s.
+                assert!(took >= Duration::from_secs(4), "{took:?}");
+                assert!(took < Duration::from_secs(8), "{took:?}");
             }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let keys = std::fs::read(ws.path().join("keys")).unwrap_or_default();
+            assert!(keys.is_empty(), "no key was sent: {keys:?}");
             let _ = s.close().await;
             tmux_kill(&session).await;
         }

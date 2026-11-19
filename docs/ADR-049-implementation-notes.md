@@ -781,6 +781,120 @@ run against the code with the changes reverted.
   `launchWindow` (window closed) is covered through `waitForTuiReady` and
   the code path, the end-to-end window check only in Rust.
 
+## Package: runner, fix round
+
+The fixes of the one review of the runner commit (R1 to R5). Where this
+section and "Package: runner" differ, this section holds.
+
+### R1: start-screen rules bound to their screen
+
+A rule now matches only where its screen appears. Each language decides a
+captured screen with one function (`start_screens::assess`, TypeScript
+`assess`) that returns `ready`, a screen of the table, or `unknown`. The
+layout it reads: the input row is the last line that starts with `❯` and is
+not an option row (`[❯] <n>. <text>`); the footer is the lines below it; the
+input box is complete when the footer holds no conversation line (one that
+starts with `●`, `⏺`, `⎿`, `❯`, `>` or a quote mark) and shows a ready marker
+("Try " in the input row or "auto mode" in the footer).
+
+| Screen | Rule |
+|---|---|
+| not logged in | a footer line of a complete input box contains "Not logged in" and "Please run /login" |
+| login picker | a line that starts with "Select login method:" after spaces only, directly followed by at least two option rows that include "Claude account with subscription" and "Anthropic Console account", one highlighted |
+| added directory confirmation | the same with the heading "Adding a new directory:" and the rows "Yes, add it" and "No, leave it out" |
+| folder trust | a run of at least two option rows, one containing "trust this folder", one starting "No, exit", one highlighted |
+| resume from summary | a run of at least two option rows, one starting "Resume from summary" |
+| auto-mode notice | the message directly above the input row (its last block of non-blank lines, joined) contains the notice text |
+
+Below a dialog's option rows there may be no input row and no conversation
+line. The order: the status rule (not logged in) first, then a ready input
+prompt, then the dialogs, which are never evaluated on a ready screen. Once
+a start has seen a ready input prompt, no failure rule runs again: the trust
+dismisser returns as soon as it sees one and the readiness wait is skipped,
+and the auto-mode notice wait no longer evaluates the failure rules. The
+login and added-directory rows are the binary's strings; their line order
+is still assumed.
+
+The shared fixture file `core/testdata/start_screens.json` now records, per
+screen, the decision (`ready`, a screen id, `unknown`) and whether the notice
+shows. It has 22 screens, among them 12 healthy screens with each marker text
+inside conversation content (at the start of an assistant line, an echoed
+input line, a quoted line, a wrapped line, a quoted whole dialog) beside a
+ready input prompt, all `ready`, and a resumed conversation drawn before its
+input box, `unknown`. Rust and TypeScript assert the same decision and notice
+value for every fixture.
+
+### R2: no screen text outside the local log
+
+`StartError::NotReady` carries only the wait (`waited`); the TypeScript
+`not-ready` error carries only the seconds. The operator text for an unknown
+screen is "the session did not become ready within N s; its screen,
+redacted, is in the local log of the process that started it". The screen
+goes only to that log (Rust `tracing::warn!`, TypeScript `console.error`),
+through `screen_for_log` / `screenForLog`: credential shapes and URL queries
+redacted (`broker::service::redact_for_log`; the TypeScript credential
+shapes of `secret_filter` and the same URL rule), identifiers and home
+folders redacted (`diary::redact`), then cut to 8 lines and 600 characters.
+The callers the review names (reminder fire alert and reminders.db, task
+error and digest, node daemon HTTP error, daily-session resume log, WhatsApp
+chat, jobs and brain-dump paths) receive the error or its message, so none
+of them gets screen text any more; none needed a change.
+
+### R3: one environment builder
+
+`runner::session_env(opts, runner_vars, account)` builds the start
+environment of every Rust runner: the caller's `env`, `NUCLEUS_AGENT` from
+the agent label and `NUCLEUS_SESSION=agent` unless the caller set them, the
+runner's own variables (Claude Code: `CLAUDE_CONFIG_DIR` of a test
+instance), then `USER` and `LOGNAME` from the account database only when the
+caller did not supply them and the starting process lacks them. The Claude
+Code runner and the Codex runner both use it, so a Codex run keeps a
+caller's `USER` and now carries the session marker and agent name. The
+TypeScript bot has one runner; its builder is `launchEnvWith`, with the same
+precedence. CLAUDE.md Rule 5 states it.
+
+### R4: TypeScript starts name the runner and the model
+
+`Session.spawn` and `Runner.start` take `StartOptions` (`SpawnOptions` with
+required `runner` and `model: string | undefined`). The chat options builder,
+the job start, and the brain-dump planner, its retry and the interpreter pass
+`runner: "claude-code", model: undefined`.
+
+### R5: tests that guard what they claim
+
+- Codex timeout: the fake process's pid is gone after the timeout.
+- Codex profile: the code profile with tools is `workspace-write`; no tools,
+  the utility profile and no sandbox are `read-only`.
+- Account name: compared with `id -un`, given misleading `USER` and `LOGNAME`.
+- TypeScript runner table: `Session.spawn` dispatches to a substituted entry
+  with the caller's options.
+- Notice wait: TypeScript, a notice screen that keeps changing ends at the
+  whole bound; Rust, the recorded notice adds no wait (under 3 s), an awaited
+  notice ends between 4 and 8 s (3 s to appear, 1 s still), and the fake
+  `claude` records every key typed into its window, which must be none.
+- Rust unknown screen: fails no earlier than the readiness timeout; added
+  directory: fails within 10 s.
+
+### Tests
+
+New or changed for R1 and R2, each run once against the unfixed code (the
+commit's implementation with only the new tests added, not committed), where
+each failed: Rust `claude_session::a_resumed_conversation_quoting_failing_screens_starts`
+(R1) and `an_unknown_screen_fails_at_the_timeout_with_its_first_lines`
+(R2, a sentinel on the screen); TypeScript, the same checks in a temporary
+file (two R1 checks, one R2 check), all three failed. The fixed suites:
+`runner.test.ts` "conversation text with a marker is never a failing
+screen", "a resumed conversation quoting failing screens is ready", "an
+unknown screen fails at the timeout as not-ready, without its screen text".
+
+Runs: `nucleus-core` lib filtered to `runner::`, `claude_session::`,
+`skill_learner::auto_edit`, `session_profile`, `tasks::`, `node::` (192
+passed, including the byte-identical comparison of a live start and the
+tmux start-screen tests), `reminders` lib (67 passed), `cargo check
+--workspace --tests`, TypeScript `runner` (13 passed) and `claude_session`,
+`instance`, `chat_engine`, `jobs`, `model_fallback`, `braindump` (126
+passed). No real agent session was started.
+
 ## Package P1: items become runs
 
 What ADR-036 calls a work item is a run in `memory/work.db` and in the Rust

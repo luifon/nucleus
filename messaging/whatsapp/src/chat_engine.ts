@@ -62,7 +62,7 @@ import {
   transcriptPathFor,
   withDatePreamble,
   type CompactionStats,
-  type SpawnOptions,
+  type StartOptions,
   type SubmitResult,
 } from "./claude_session.js";
 import { TurnTracker, turnsSinceCompaction, type TrackEvent } from "./turn_tracker.js";
@@ -203,7 +203,7 @@ export interface EngineDeps {
   /** A reply request's answer will not come (the producer sends its own
    *  notice; the bot runs the task sweep so it does not wait). */
   onReplyFailed?: (inboxId: number) => void;
-  spawn?: (opts: SpawnOptions) => Promise<EngineSession>;
+  spawn?: (opts: StartOptions) => Promise<EngineSession>;
   /** The transcript path of a stored session that is not open (default:
    *  Claude Code's path, `transcriptPathFor`). */
   transcriptPath?: (workspaceRoot: string, sessionId: string) => string;
@@ -653,7 +653,7 @@ class ChatActor {
   /** Spawn options and the session's task scope token. The token is not
    *  recorded here: a spawn that fails must leave nothing valid behind, so
    *  the caller records it with `activateScope` once the session is up. */
-  private async spawnOptions(resume: string | undefined): Promise<{ opts: SpawnOptions; scope: string | null }> {
+  private async spawnOptions(resume: string | undefined): Promise<{ opts: StartOptions; scope: string | null }> {
     const env: Record<string, string> = {};
     let scope: string | null = null;
     if (this.pool.taskScope) {
@@ -663,6 +663,8 @@ class ChatActor {
       env.NUCLEUS_TASK_SCOPE = scope;
     }
     return { scope, opts: {
+      runner: "claude-code",
+      model: undefined,
       workspaceRoot: this.pool.workspaceRoot,
       appendSystemPrompt: await this.startText(),
       permissionMode: this.pool.permissionMode,
@@ -724,7 +726,7 @@ class ChatActor {
     this.spawning = (async () => {
       const resume = this.e.sessions.lookup(this.chatId) ?? undefined;
       if (resumeOnly && !resume) throw new Error("no stored session to resume");
-      const spawn = this.e.spawn ?? ((o: SpawnOptions) => Session.spawn(o));
+      const spawn = this.e.spawn ?? ((o: StartOptions) => Session.spawn(o));
       let s: EngineSession;
       let first = await this.spawnOptions(resume);
       try {

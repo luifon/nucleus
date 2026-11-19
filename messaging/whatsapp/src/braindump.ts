@@ -26,7 +26,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { Session, resolveTz, type SpawnOptions } from "./claude_session.js";
+import { Session, resolveTz, type StartOptions } from "./claude_session.js";
 import {
   PendingPlansStore,
   shortPlanId,
@@ -201,7 +201,9 @@ export async function planCapture(
     today,
   );
 
-  const spawnOpts: SpawnOptions = {
+  const spawnOpts: StartOptions = {
+    runner: "claude-code",
+    model: undefined,
     workspaceRoot: config.workspaceRoot,
     appendSystemPrompt: config.appendSystemPromptBraindump,
     permissionMode: config.permissionMode,
@@ -324,7 +326,9 @@ export async function interpretResponse(
   const prompt = buildInterpretPrompt(plan.summary, withIds, replyText);
   const windowSuffix = shortPlanId(plan.id);
 
-  const spawnOpts: SpawnOptions = {
+  const spawnOpts: StartOptions = {
+    runner: "claude-code",
+    model: undefined,
     workspaceRoot: config.workspaceRoot,
     appendSystemPrompt: config.appendSystemPromptBraindump,
     permissionMode: config.permissionMode,

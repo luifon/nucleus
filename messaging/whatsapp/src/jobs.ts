@@ -245,6 +245,8 @@ export function startJob(o: StartJobOpts): { jobId: string; promise: Promise<Job
   const promise = (async (): Promise<JobOutcome> => {
     try {
       const session = await Session.spawn({
+        runner: "claude-code",
+        model: undefined,
         workspaceRoot: o.config.workspaceRoot,
         appendSystemPrompt: o.appendSystemPrompt,
         permissionMode: o.config.permissionMode,

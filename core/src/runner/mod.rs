@@ -199,10 +199,12 @@ pub enum StartError {
     /// The resume-from-summary picker came back after the allowed answers.
     #[error("TUI blocked at interactive prompt: ResumeFromSummary (auto-dismiss failed after {attempts} attempts)")]
     ResumePickerStuck { attempts: u8 },
-    /// No input prompt within the readiness timeout. `screen`: the first
-    /// lines of the screen text.
-    #[error("TUI did not become ready within {waited:?} (not-ready); the screen shows: {screen}")]
-    NotReady { waited: Duration, screen: String },
+    /// No input prompt within the readiness timeout. The screen text is
+    /// never part of the error: it goes, redacted and bounded, only to the
+    /// local log of the process that started the session
+    /// ([`start_screens::screen_for_log`]).
+    #[error("TUI did not become ready within {} s (not-ready); its screen is in the local log of the process that started the session", waited.as_secs())]
+    NotReady { waited: Duration },
     /// The runner's program could not be started.
     #[error("session start failed (program-not-started): {detail}")]
     ProgramNotStarted { detail: String },
@@ -240,9 +242,11 @@ impl StartError {
             Self::ResumePickerStuck { attempts } => {
                 format!("the resume-from-summary screen came back after {attempts} answers")
             }
-            Self::NotReady { waited, screen } => {
-                format!("the session showed no input prompt within {} s; its screen shows: {screen}", waited.as_secs())
-            }
+            Self::NotReady { waited } => format!(
+                "the session did not become ready within {} s; its screen, redacted, is in the local log of the \
+                 process that started it",
+                waited.as_secs()
+            ),
             Self::ProgramNotStarted { detail } => format!("the program could not be started: {detail}"),
             Self::ProgramChanged { path } => format!("{path} changed since its hash was recorded, so it was not started"),
         }
@@ -253,6 +257,42 @@ impl StartError {
     pub fn notice(&self) -> String {
         format!("The session did not start ({}): {}.", self.name(), self.operator_text())
     }
+}
+
+/// The start environment of a session, for every runner (review R3): the
+/// caller's `env`; `NUCLEUS_AGENT` from the agent label and the session
+/// marker `NUCLEUS_SESSION=agent` unless the caller set them (the operator
+/// CLIs attribute and scope a session's commands by them,
+/// [`crate::caller`], [`crate::proc_tree`]); then `runner_vars`, the
+/// runner's own variables, which replace a caller's value; then each
+/// account variable of `account` (the ones the starting process lacks,
+/// [`account::missing_in_process`]) only when the caller did not supply it.
+/// Precedence for `USER` and `LOGNAME`: the caller's `env`, then the
+/// starting process's environment (inherited), then the account database.
+pub fn session_env(
+    opts: &crate::claude_session::SpawnOptions,
+    runner_vars: Vec<(String, String)>,
+    account: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut env = opts.env.clone();
+    if let Some(agent) = &opts.agent_label {
+        if !env.iter().any(|(k, _)| k == crate::agent_msg::ENV_AGENT) {
+            env.push((crate::agent_msg::ENV_AGENT.to_string(), agent.clone()));
+        }
+    }
+    if !env.iter().any(|(k, _)| k == crate::proc_tree::ENV_SESSION) {
+        env.push((crate::proc_tree::ENV_SESSION.to_string(), crate::proc_tree::SESSION_AGENT.to_string()));
+    }
+    for (k, v) in runner_vars {
+        env.retain(|(e, _)| *e != k);
+        env.push((k, v));
+    }
+    for (k, v) in account {
+        if !env.iter().any(|(e, _)| *e == k) {
+            env.push((k, v));
+        }
+    }
+    env
 }
 
 /// The [`StartError`] in `e`'s chain, if a failed start caused it.
@@ -292,8 +332,12 @@ mod tests {
         let n = start_failure_notice(&e).unwrap();
         assert!(n.starts_with("The session did not start (not-logged-in): Claude Code says it is not logged in"), "{n}");
         assert_eq!(start_failure_notice(&anyhow::anyhow!("other")), None);
-        let nr = StartError::NotReady { waited: Duration::from_millis(800), screen: "a | b".into() };
-        assert!(nr.to_string().contains("did not become ready"));
-        assert!(nr.notice().contains("its screen shows: a | b"));
+        let nr = StartError::NotReady { waited: Duration::from_secs(60) };
+        assert!(nr.to_string().contains("did not become ready within 60 s"));
+        assert_eq!(
+            nr.notice(),
+            "The session did not start (not-ready): the session did not become ready within 60 s; its screen, \
+             redacted, is in the local log of the process that started it."
+        );
     }
 }
