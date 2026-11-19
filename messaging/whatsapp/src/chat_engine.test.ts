@@ -19,6 +19,7 @@ import {
   DEFAULT_TEXTS,
   extractRefs,
   WORK_HANDLED,
+  INTAKE_HANDLED,
   MAX_CONTEXT_CHARS,
   neutralizeMarkers,
   readNew,
@@ -1776,4 +1777,18 @@ test("a digest that restates the result's actions gets no extra note", async () 
   injectDigest(t, inbox, () => {}, null, TASK_START);
   await t.until(() => keyed(t.dbPath) !== undefined);
   assert.equal(keyed(t.dbPath)!.body, "Done: I pushed item #4.");
+});
+
+test("a turn intake answered sends no reply (ADR-049 C12)", async () => {
+  const t = setup(async (s, payload) => {
+    s.prompt(payload);
+    s.tool("t1");
+    s.say(INTAKE_HANDLED, "end_turn");
+    s.end();
+  });
+  t.engine.receive(msg("fix the flaky test", "I1"));
+  await t.until(() => t.turns.unanswered(CHAT).length === 0);
+  await sleep(100);
+  await t.engine.tick();
+  assert.equal(t.sent().filter((m) => m.source === "chat-reply").length, 0, JSON.stringify(t.sent()));
 });

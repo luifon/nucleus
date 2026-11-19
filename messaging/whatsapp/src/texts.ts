@@ -109,10 +109,17 @@ export interface BotTexts {
   workGroupLeaveFailed: string;
   /** An old group creation whose outcome is unknown: {n} {nonce} {count} */
   workGroupRequestUnresolved: string;
+  /** ADR-049 C12: the line the DM chat session gets with every operator
+   *  message, telling it when to run `nucleus intake latest` (no text
+   *  argument: the command reads his stored messages) and how to end its
+   *  turn. {handled} is the command's handled line. */
+  intakeInstruction: string;
 }
 
 export const DEFAULT_TEXTS: BotTexts = {
   workWithdrawn: "Item #{n} has messages on the dashboard. {link}",
+  intakeInstruction:
+    "When the operator asks for new work in this message (a change, a task or a question for one of his agents), run `./target/release/nucleus intake latest` (it takes no text; it reads his stored message) and do not start the work yourself. When its last line is \"{handled}\", end your turn with exactly that line: intake already answered him.",
   workGroupLeaveFailed:
     "Item #{n}: leaving its old WhatsApp group failed {count} times ({error}). Issue-pipeline items no longer use groups; leave the group by hand. The bot tries again at its next start.",
   workGroupRequestUnresolved:

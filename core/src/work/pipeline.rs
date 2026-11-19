@@ -1335,7 +1335,7 @@ async fn handle_message(
     if pending.is_empty() && approvals.is_empty() && open.is_none() {
         // Nothing waits for a decision: no model is asked.
         if matches!(trigger, Trigger::ChatSession { .. }) {
-            return not_a_decision("nothing waits for a decision; the chat session answers").await;
+            return not_a_decision(store::FOR_THE_SESSION[0]).await;
         }
         let body = paragraphs(&[late.as_deref(), Some(&options_all(ctx, &pending, &approvals))]);
         answer(ctx, origin, &body, msg_ref, false).await?;
@@ -1392,7 +1392,7 @@ async fn handle_message(
         if !(answer || (asked.is_none() && decision)) {
             // Not for the pipeline now; a question asked earlier in this
             // turn stays open.
-            return not_a_decision("not a decision for the pipeline now; the chat session answers").await;
+            return not_a_decision(store::FOR_THE_SESSION[1]).await;
         }
     }
     let outcome = match (reading, open) {
@@ -1426,6 +1426,41 @@ async fn handle_message(
 /// bound to what the question showed (the plan version, the hold
 /// fingerprint), no declines it. `text` is his answer, kept in the thread.
 #[allow(clippy::too_many_arguments)]
+/// Intake's answer to the operator's DM message `msg_ref` (ADR-049 C12): a
+/// code-owned text through the outbound queue, once per message.
+pub async fn intake_reply(ctx: &Ctx, text: &str, msg_ref: &str) -> Result<()> {
+    answer(ctx, &Origin::Dm { run: None }, text, msg_ref, false).await
+}
+
+/// Ask the operator to confirm intake arrival `arrival` (his voice note or a
+/// forwarded message, ADR-049 C12) with the work interpreter's confirmation
+/// rule: one `confirmations` row in the DM scope for 15 minutes; his answer
+/// reaches the work interpreter (an answer within the window), which calls
+/// [`crate::intake::surfaces::confirmed`].
+pub async fn ask_intake_confirmation(ctx: &Ctx, arrival: i64, question: &str, msg_ref: &str) -> Result<()> {
+    answer(ctx, &Origin::Dm { run: None }, question, msg_ref, true).await?;
+    let expires = (chrono::Utc::now() + chrono::Duration::minutes(CONFIRMATION_MINUTES)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    store::ask_confirmation(
+        &ctx.db,
+        &store::NewConfirmation {
+            scope: &Origin::Dm { run: None }.scope(),
+            run_id: None,
+            approval_id: None,
+            action_hash: None,
+            decision: "intake",
+            plan_version: None,
+            hold_hash: None,
+            question,
+            asked_by: msg_ref,
+            expires_at: &expires,
+            epoch: epoch(ctx)?,
+            arrival_id: Some(arrival),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn settle(
     ctx: &Ctx,
     origin: &Origin,
@@ -1451,6 +1486,17 @@ async fn settle(
         let allow = c.decision == "allow";
         let Some(hash) = c.action_hash.as_deref() else { bail!("confirmation {} has no action hash", c.id) };
         return run_approval(ctx, origin, request, allow, hash, msg_ref).await;
+    }
+    if let Some(arrival) = c.arrival_id {
+        // A question about an intake arrival (ADR-049 C12).
+        if !yes {
+            store::decline_confirmation(&ctx.db, c.id, msg_ref).await?;
+        } else if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
+            return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
+        }
+        let body = crate::intake::surfaces::confirmed(ctx, arrival, yes).await?;
+        answer(ctx, origin, &body, msg_ref, false).await?;
+        return Ok(Outcome::Declined { answer: body });
     }
     keep_message(ctx, origin, c.run_id, text, msg_ref).await?;
     if !yes {
@@ -1644,6 +1690,7 @@ async fn decided(
             asked_by: msg_ref,
             expires_at: &expires,
             epoch: epoch(ctx)?,
+            arrival_id: None,
         },
     )
     .await?;
@@ -1893,6 +1940,7 @@ async fn approval_decided(
             asked_by: msg_ref,
             expires_at: &expires,
             epoch: epoch(ctx)?,
+            arrival_id: None,
         },
     )
     .await?;

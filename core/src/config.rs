@@ -1912,6 +1912,17 @@ pub struct WorkTexts {
     pub intake_failed: String,
     /// `intake show` with `[work] enabled = false` (review C11-07).
     pub intake_pipeline_off: String,
+    /// The same message reached intake before (ADR-049 C12).
+    pub intake_already: String,
+    /// The question before the reading of a voice note or a forwarded
+    /// message starts work (`{kind}`, `{profile}`; ADR-049 C12).
+    pub intake_confirm: String,
+    /// The operator declined such a reading, or did not answer in time.
+    pub intake_declined: String,
+    /// The line `intake latest` ends the chat session's turn with when it
+    /// took a message and answered the operator itself (the session sends
+    /// nothing more). Mirrors the issue pipeline's handled line.
+    pub intake_handled: String,
     /// Runs on the run states (ADR-049 P3). Thread note when `nucleus work
     /// start` created the run (`{n}`, `{repo}`).
     pub run_started: String,
@@ -2049,13 +2060,17 @@ impl Default for WorkTexts {
             intake_no_engineer: "No engineer takes this repository; nothing was started.".into(),
             intake_no_owner: "No agent owns this service (services in the registry); nothing was started.".into(),
             intake_no_agent: "No agent has that name; nothing was started.".into(),
-            intake_started_run: "Run #{n} started for {profile}. Its plan waits for your approval.".into(),
-            intake_started_task: "Task {task} started for {profile}.".into(),
+            intake_started_run: "Run #{n} started for {profile}. Its plan waits for your approval. {link}".into(),
+            intake_started_task: "Task {task} started for {profile}. {link}".into(),
             intake_retry: "I could not read that just now; nothing was started. Please say it again.".into(),
             intake_alert_not_allowed: "This alert came from a caller that may not start work (only your terminal and Nucleus's own jobs may); it is recorded, nothing was started.".into(),
             intake_kind_not_allowed: "The service's owner does not take this kind of work (allowed in the registry); nothing was started.".into(),
             intake_failed: "Starting this work failed three times; it is given up. Check the profile and the repository, then give the work again.".into(),
             intake_pipeline_off: "The pipeline is off ([work] enabled = false): arrivals are stored and wait.".into(),
+            intake_already: "This message was already taken; nothing new was started.".into(),
+            intake_confirm: "Your voice note or forwarded message reads as a {kind} for {profile}. Start it? Answer yes or no within 15 minutes.".into(),
+            intake_declined: "Nothing was started.".into(),
+            intake_handled: "[handled by intake]".into(),
             run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
             wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
             wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),

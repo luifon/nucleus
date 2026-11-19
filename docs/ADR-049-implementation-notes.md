@@ -5879,3 +5879,129 @@ its oldest row); intake.db migration 2 (the tables rebuilt for the state
 - `nucleus intake show` and `--words` refuse every caller but the
   operator's own terminal.
 - `tasks start --link intake=…` is refused.
+
+## Package C12: intake from every surface
+
+Rulings D12.1 (the DM chat session calls intake on the stored rows), D12.2
+(the dashboard field), D12.3 (reminders' `--agent`). Texts are in
+`[work.texts]` (an `[intake]` table is refused at start).
+
+### One command, three surfaces
+
+Every surface calls `intake::surfaces::from_words` with the operator's own
+words: one arrival (origin `words`, `UNIQUE (source, external_id)`), read by
+intake's model (C11's request and validation), started or held for his
+confirmation. The answer to him is a code-owned text with the run or task
+number and its dashboard link (`intake_started_run`, `intake_started_task`,
+`{link}`); nothing of the model's answer is sent or rendered (C11's reading
+has no question field; an unclear reading gets `intake_unclear`).
+
+- **WhatsApp.** The bot adds the code-owned line `intakeInstruction`
+  (`messaging/whatsapp/src/texts.ts`) to the block of every operator DM
+  message. When he asks for new work the DM chat session runs
+  `nucleus intake latest`, which takes no text: it reads the stored
+  operator DM rows the session's current turn covers
+  (`whatsapp_queue::current_turn_messages`: `work_inbound` rows with
+  `sender = operator` as `isOperatorId` decided, stamped before the message
+  was handled), each once, in order. Intake's answer goes through the
+  outbound queue (`pipeline::intake_reply`); when it took every row the
+  command's last line is `[handled by intake]`, and the engine sends no
+  reply for a turn that ends with exactly that line.
+- **Dashboard.** `POST /work/api/start {text}` (an operator-mutation route:
+  JSON only, cross-site refused, as every work route), the field on the work
+  page. The text is the operator's, as the reply field's is; a text with a
+  canvas-response tag never reaches intake (`decide::is_canvas_discussion`).
+  The answer is shown as plain text.
+- **Terminal.** `nucleus intake --words -` from the operator's own terminal.
+
+### Who may run each command
+
+- `intake latest`: the WhatsApp DM chat session (a chat session with a
+  valid task scope for the operator's DM; its own chat) and the operator's
+  own terminal (the newest stored DM message of the last 15 minutes). A turn
+  that read an agent message, a worker, any other session, an unscoped chat
+  and a detached process are refused (`cmd::intake::latest_caller`).
+- `intake --words` and `intake show`: only the operator's own terminal.
+- `POST /work/api/start`: the dashboard's existing authorization.
+As ADR-033 says of every caller check: these are not isolation.
+
+### The rule that separates intake from the work interpreter
+
+One DM message is taken by at most one of them
+(`work::store::claim_for_intake`, one transaction on `inbound_commands`):
+
+- A message the bot routes to the pipeline (a `#n` message, a quote of a
+  pipeline message, an answer within 15 minutes of a DM question) never
+  reaches the chat session, so never intake.
+- A message the work interpreter handled (a decision, an answer, a failure,
+  or one it is handling) is never claimed by intake.
+- A message the work interpreter read and left to the session ("not a
+  decision", `store::FOR_THE_SESSION`) may be claimed by intake.
+- A message intake claims is recorded final in `inbound_commands`
+  (`applied`, `taken by intake`), so a later `work interpret-latest` finds
+  it interpreted and leaves it.
+
+Tests: `a_message_goes_to_the_work_interpreter_or_to_intake_never_both`.
+
+### Voice notes and forwarded messages
+
+A row whose input kind is not `text` (a transcription, a forwarded message)
+may not be his words: its reading is stored (intake.db migration 3,
+`arrivals.confirm`) and starts nothing until he confirms, with the work
+interpreter's confirmation rule: a `confirmations` row in the DM scope for
+15 minutes (work.db migration 29, `confirmations.arrival_id`), the
+code-owned question `intake_confirm` (the kind and the profile, never the
+message's text). His answer within the window goes to the work interpreter
+(the bot's answer routing); `settle` calls `intake::surfaces::confirmed`:
+yes starts the stored reading, no drops it. Test:
+`a_voice_note_is_confirmed_before_it_starts_work`.
+
+### Reminders with an agent (D12.3)
+
+`reminders add --system-prompt … --agent <profile>`: each fire becomes that
+agent's task through intake's rule for scheduled jobs (C11), not a
+skill-fire session; fires without an agent keep today's path. The existing
+rule for reminders lets every caller add a skill-fire reminder (only its
+condition and fallback commands need the operator, ADR-041 M7); `--agent`
+follows that rule, and reminders.db migration 11 records who wrote the
+text: `operator` (his own terminal) or `session` (anyone else). The
+operator's text is the agent's request; a session's text reaches the agent
+only as data inside the fence. The agent's allowed list must contain the
+kind the rule starts (`task` for an area, `reply` for an engineer), as for
+alerts. The channels get a code-owned line naming the agent and the
+arrival; the task's result is on the dashboard. Test:
+`a_reminder_fire_with_an_agent_becomes_its_task`.
+
+### Tests
+
+`a_dm_message_becomes_a_run_with_one_code_owned_answer` (the acceptance:
+the stored row only, one run, one code-owned outbound line with the link),
+`a_message_goes_to_the_work_interpreter_or_to_intake_never_both`,
+`a_voice_note_is_confirmed_before_it_starts_work`,
+`intake_latest_has_two_callers_and_no_text`,
+`a_reminder_fire_with_an_agent_becomes_its_task`; the dashboard's
+`the_new_work_route_refuses_cross_site_canvas_and_empty_text`; the bot's
+`a turn intake answered sends no reply` and
+`the operator's DM block carries the code-owned intake line`.
+
+### Where the plan was wrong or silent
+
+- "the answer to the operator is code-owned (`[intake.texts]`)": `[work.texts]`.
+- The plan names no rule for a message both mechanisms could read; the rule
+  above is new.
+- The plan's dashboard route is on the work API, whose context needs
+  `[work] enabled`; with the pipeline off the field answers that work is
+  disabled.
+- A reminder fire's channels expect the session's reply; an agent fire
+  posts a code-owned line instead, and the task's result stays on the
+  dashboard (a task of origin `cli` has no chat to deliver to).
+
+### Changes for a live instance
+
+- The WhatsApp bot is rebuilt: every operator DM message carries the intake
+  line; the DM session may run `nucleus intake latest`.
+- work.db migration 29, intake.db migration 3, reminders.db migration 11 run
+  at the first start.
+- The dashboard API and web are deployed together (new route and field).
+- `intake_started_run` and `intake_started_task` gained `{link}`; an
+  operator override without it keeps working, without the link.

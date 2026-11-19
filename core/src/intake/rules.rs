@@ -78,7 +78,15 @@ pub fn rule_for(a: &Arrival, profiles: &[Profile]) -> Ruled {
         Some(Origin::Scheduled) => {
             let agent = a.agent.as_deref().and_then(|n| profiles.iter().find(|p| p.kind != ProfileKind::Venue && (p.name == n || p.agent_label == n)));
             match agent {
-                Some(p) => Ruled::Assign(work_for(p), "scheduled-agent"),
+                // The agent's allowed list must contain the kind (ADR-049
+                // C12, as for alerts).
+                Some(p) => {
+                    let w = work_for(p);
+                    if !p.allowed.iter().any(|k| k == w.kind.as_str()) {
+                        return Ruled::Unassigned(Unassigned::KindNotAllowed);
+                    }
+                    Ruled::Assign(w, "scheduled-agent")
+                }
                 None => Ruled::Unassigned(Unassigned::NoAgent),
             }
         }

@@ -6,7 +6,7 @@ import PageShell from "@/components/PageShell";
 import ItemRow from "@/components/work/ItemRow";
 import ItemView from "@/components/work/ItemView";
 import { useFetch, usePollWhile } from "@/lib/hooks";
-import { listWorkRuns, type WorkListRun } from "@/lib/api";
+import { listWorkRuns, startWork, type WorkListRun } from "@/lib/api";
 import {
   applyFilter,
   filterFromSearch,
@@ -111,6 +111,7 @@ export default function WorkPage() {
       }
       actions={refresh}
     >
+      <NewWork onStarted={() => items.refetch()} />
       {filters}
       {items.data && all.length > 0 && (
         <div className="mb-5 flex flex-wrap items-center gap-2 text-xs text-[var(--color-nucleus-faint)]">
@@ -125,6 +126,57 @@ export default function WorkPage() {
       )}
       <ItemList items={items} shown={shown} filtered={shown.length < all.length} selected={null} search={params} />
     </PageShell>
+  );
+}
+
+/** New work in the operator's words (ADR-049 C12). The answer is
+ *  code-owned and shown as plain text. */
+export function NewWork({ onStarted }: { onStarted: () => void }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [answer, setAnswer] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await startWork(text);
+      setAnswer(r.text);
+      setText("");
+      onStarted();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mb-5" data-new-work>
+      <div className="flex gap-2">
+        <textarea
+          aria-label="new work"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="new work, in your words"
+          rows={2}
+          className="min-w-0 flex-1 rounded border border-[var(--color-nucleus-border)] bg-[var(--color-nucleus-surface)] px-2 py-1 text-xs"
+        />
+        <button
+          onClick={submit}
+          disabled={busy || !text.trim()}
+          className="rounded border border-[var(--color-nucleus-border)] px-2.5 py-1 text-xs hover:text-[var(--color-nucleus-accent)] disabled:opacity-50"
+        >
+          {busy ? "reading…" : "start"}
+        </button>
+      </div>
+      {answer && (
+        <p className="mt-1.5 whitespace-pre-wrap break-words text-xs text-[var(--color-nucleus-faint)]" data-literal>
+          {answer}
+        </p>
+      )}
+      {error && <p className="mt-1.5 text-xs text-[var(--color-status-down)]">{error}</p>}
+    </div>
   );
 }
 

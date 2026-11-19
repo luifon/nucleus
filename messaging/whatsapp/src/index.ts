@@ -21,7 +21,7 @@ import fs from "node:fs";
 
 import { loadConfig, normalizeSenderId, type Config } from "./config.js";
 import { DAILY_COMPACTION_BUDGET_MS, waitForDailyCompaction } from "./compaction_lock.js";
-import { ChatEngine } from "./chat_engine.js";
+import { INTAKE_HANDLED, ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance, requireInstanceCheck } from "./instance.js";
 import { botTransport } from "./file_transport.js";
@@ -1414,6 +1414,7 @@ async function dispatchInbound(
       operator: botOperatorIds(config),
       pnForLid,
       chatBlock: () => bot.workStore.chatBlock(),
+      intakeLine: fill(texts.intakeInstruction, { handled: INTAKE_HANDLED }),
     });
     workBlock = work.block;
     if (work.record) {

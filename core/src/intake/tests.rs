@@ -37,6 +37,7 @@ fn arrival(origin: Origin, repo: Option<&str>, service: Option<&str>, agent: Opt
         note: None,
         may_start: true,
         failures: 0,
+        confirm: false,
     }
 }
 
@@ -131,7 +132,7 @@ async fn arrivals_are_deduplicated_assigned_once_and_started_once() {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(d.path().join("memory")).unwrap();
     let db = store::open(d.path()).await.unwrap();
-    let new = NewArrival { source: "watcher", external_id: "e1", origin: Origin::Alert, words: None, event_id: None, repo: None, service: Some("disk-watch"), agent: None, may_start: true };
+    let new = NewArrival { source: "watcher", external_id: "e1", origin: Origin::Alert, words: None, event_id: None, repo: None, service: Some("disk-watch"), agent: None, may_start: true, confirm: false };
     let (id, first) = store::arrive(&db, &new).await.unwrap();
     let (again, second) = store::arrive(&db, &new).await.unwrap();
     assert_eq!((id, first, second), (again, true, false), "the same (source, id) is one arrival");

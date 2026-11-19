@@ -1,18 +1,25 @@
-//! `nucleus intake` (ADR-049 C11): the operator's own words from his
-//! terminal, and what intake recorded.
+//! `nucleus intake` (ADR-049 C11, C12): work in the operator's own words.
 //!
-//!   nucleus intake --words - <<'EOF'
+//!   nucleus intake --words - <<'EOF'      # the operator's terminal
 //!   …what he wants…
 //!   EOF
+//!   nucleus intake latest                 # the WhatsApp DM chat session, or his terminal
 //!   nucleus intake show [--limit 30] [--json]
 //!
-//! The words become an arrival (origin `words`, source `terminal`); intake
-//! runs at once: the model reads only those words, and code accepts its
-//! reading only for a profile that exists and a kind in its allowed list.
-//! A run it starts begins in planning; the plan's approval stays his.
+//! - `--words` and `show`: only the operator at his own terminal (no Claude
+//!   session in the process tree, no agent message read).
+//! - `latest` takes no text: it reads the stored operator DM rows (see
+//!   `intake::surfaces::latest`). The DM chat session (a chat session with
+//!   a valid task scope for the operator's DM) reads the rows its current
+//!   turn covers; the operator's terminal reads the newest of the last 15
+//!   minutes. Every other caller is refused.
+//!
+//! The model reads only those words; code accepts its reading only for a
+//! profile that exists and a kind in its allowed list. A run it starts
+//! begins in planning and waits for the operator's approval of its plan.
 
-use crate::caller;
-use crate::intake::{self, store};
+use crate::caller::{self, Role};
+use crate::intake::{self, store, surfaces};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::Read;
@@ -36,6 +43,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Read the operator's stored DM messages (no text argument): the DM
+    /// chat session's current turn, or from his terminal the newest one.
+    Latest,
 }
 
 /// Only the operator at his own terminal gives work in words or reads the
@@ -47,13 +57,50 @@ pub fn check_operator(c: &caller::Caller) -> Result<()> {
     Ok(())
 }
 
+/// Who may run `intake latest` (ADR-049 C12): the DM chat session (its chat
+/// id), or the operator at his own terminal (`None`). A turn that read an
+/// agent message, a worker, any other session and a detached process are
+/// refused. As ADR-033 says, these checks are not isolation.
+pub fn latest_caller(c: &caller::Caller) -> Result<Option<String>> {
+    if c.inbound_hop > 0 {
+        bail!("this turn read a message from another agent; intake latest needs the operator's own message");
+    }
+    match &c.role {
+        Role::Chat { origin, chat } if origin == "whatsapp-dm" => Ok(Some(chat.clone())),
+        _ if c.is_human_terminal() => Ok(None),
+        role => bail!("only the WhatsApp DM chat session and the operator's terminal may run intake latest (caller: {role:?})"),
+    }
+}
+
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     let settings = crate::config::Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
-    check_operator(&caller::detect(&ws).await?)?;
+    let c = caller::detect(&ws).await?;
     match (cli.cmd, cli.words) {
+        (Some(Cmd::Latest), _) => {
+            let chat = latest_caller(&c)?;
+            let work = crate::work::pipeline::Ctx::open(&ws, &settings).await?;
+            let lock = intake::lock(&ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;
+            let ictx = intake::IntakeCtx::open(&work).await?.with_session_interpreter(&settings);
+            let rows = surfaces::latest(&ictx, &lock, chat.as_deref()).await?;
+            let taken = rows.iter().filter(|r| matches!(r, surfaces::LatestRow::Taken(_))).count();
+            for (i, r) in rows.iter().enumerate() {
+                match r {
+                    surfaces::LatestRow::NotTaken => println!("message {}: not taken (the issue pipeline handled it, or intake before)", i + 1),
+                    surfaces::LatestRow::Taken(o) => println!("message {}: {}", i + 1, surfaces::outcome_text(o)),
+                }
+            }
+            if rows.is_empty() {
+                println!("no stored operator message waits");
+            } else if taken == rows.len() {
+                // The operator got intake's answers: the session sends no reply.
+                println!("{}", settings.work.texts.intake_handled);
+            }
+            Ok(())
+        }
         (Some(Cmd::Show { limit, json }), _) => {
+            check_operator(&c)?;
             if !settings.work.enabled && !json {
                 println!("{}", settings.work.texts.intake_pipeline_off);
             }
@@ -83,6 +130,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         (None, Some(words)) => {
+            check_operator(&c)?;
             let words = if words == "-" {
                 let mut s = String::new();
                 std::io::stdin().take(64 * 1024).read_to_string(&mut s)?;
@@ -99,35 +147,10 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             let lock = intake::lock(&ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;
             let ictx = intake::IntakeCtx::open(&work).await?.with_session_interpreter(&settings);
             let external = format!("words:{}", uuid::Uuid::new_v4().simple());
-            let (id, _) = store::arrive(
-                &ictx.db,
-                &store::NewArrival {
-                    source: "terminal",
-                    external_id: &external,
-                    origin: store::Origin::Words,
-                    words: Some(words),
-                    event_id: None,
-                    repo: None,
-                    service: None,
-                    agent: None,
-                    may_start: true,
-                },
-            )
-            .await?;
-            // Only this call's words are read (review C11-05).
-            for o in intake::run_once(&ictx, &lock, Some(id)).await? {
-                let (arrival, text) = match o {
-                    intake::Outcome::Started { arrival, text }
-                    | intake::Outcome::Unassigned { arrival, text }
-                    | intake::Outcome::Unclear { arrival, text }
-                    | intake::Outcome::Failed { arrival, text } => (arrival, text),
-                };
-                if arrival == id {
-                    println!("{text}");
-                }
-            }
+            let (_, o) = surfaces::from_words(&ictx, &lock, "terminal", &external, words, "text").await?;
+            println!("{}", surfaces::outcome_text(&o));
             Ok(())
         }
-        (None, None) => bail!("give --words <text> (or - for stdin), or a subcommand (show)"),
+        (None, None) => bail!("give --words <text> (or - for stdin), or a subcommand (show, latest)"),
     }
 }

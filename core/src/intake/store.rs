@@ -92,9 +92,15 @@ DROP TABLE arrivals_v1;
 CREATE INDEX idx_arrivals_state ON arrivals(state, id);
 CREATE UNIQUE INDEX idx_assignments_started ON assignments(started_ref) WHERE started_ref IS NOT NULL;";
 
+/// Migration 3 (ADR-049 C12): an arrival whose reading waits for the
+/// operator's confirmation (his voice note or a forwarded message) is not
+/// started until he confirms.
+const SCHEMA_V3: &str = "ALTER TABLE arrivals ADD COLUMN confirm INTEGER NOT NULL DEFAULT 0;";
+
 pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 1, name: "arrivals and assignments", step: crate::migrate::Step::Sql(SCHEMA_V1) },
     crate::migrate::Migration { version: 2, name: "failed arrivals, alert emitters, one start per arrival", step: crate::migrate::Step::Sql(SCHEMA_V2) },
+    crate::migrate::Migration { version: 3, name: "arrivals that wait for a confirmation", step: crate::migrate::Step::Sql(SCHEMA_V3) },
 ];
 
 /// This database and its migrations.
@@ -152,6 +158,8 @@ pub struct NewArrival<'a> {
     pub agent: Option<&'a str>,
     /// See [`Arrival::may_start`].
     pub may_start: bool,
+    /// See [`Arrival::confirm`].
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -173,6 +181,8 @@ pub struct Arrival {
     pub may_start: bool,
     /// Failed starts so far (review C11-04).
     pub failures: i64,
+    /// The reading waits for the operator's confirmation (ADR-049 C12).
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -189,15 +199,15 @@ pub struct AssignmentRow {
     pub started_at: Option<String>,
 }
 
-const ARRIVAL_COLUMNS: &str = "id, source, external_id, origin, words, event_id, repo, service, agent, received_at, state, note, may_start, failures";
+const ARRIVAL_COLUMNS: &str = "id, source, external_id, origin, words, event_id, repo, service, agent, received_at, state, note, may_start, failures, confirm";
 
 /// Record an arrival; `(id, true)` when it is new, `(id, false)` when the
 /// same `(source, external_id)` arrived before (nothing changes).
 pub async fn arrive(pool: &SqlitePool, a: &NewArrival<'_>) -> Result<(i64, bool)> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO arrivals (source, external_id, origin, words, event_id, repo, service, agent, received_at, state, may_start)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', ?10)",
+        "INSERT OR IGNORE INTO arrivals (source, external_id, origin, words, event_id, repo, service, agent, received_at, state, may_start, confirm)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', ?10, ?11)",
     )
     .bind(a.source)
     .bind(a.external_id)
@@ -209,6 +219,7 @@ pub async fn arrive(pool: &SqlitePool, a: &NewArrival<'_>) -> Result<(i64, bool)
     .bind(a.agent)
     .bind(crate::timestamp::now())
     .bind(a.may_start)
+    .bind(a.confirm)
     .execute(&mut *tx)
     .await?;
     let inserted = res.rows_affected() == 1;
@@ -238,7 +249,7 @@ pub async fn new_arrivals(pool: &SqlitePool) -> Result<Vec<Arrival>> {
 /// between the two), oldest first.
 pub async fn assigned_unstarted(pool: &SqlitePool) -> Result<Vec<(Arrival, AssignmentRow)>> {
     let arrivals: Vec<Arrival> =
-        sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE state = 'assigned' ORDER BY id")).fetch_all(pool).await?;
+        sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE state = 'assigned' AND confirm = 0 ORDER BY id")).fetch_all(pool).await?;
     let mut out = Vec::new();
     for a in arrivals {
         if let Some(s) = assignment(pool, a.id).await? {
@@ -309,6 +320,24 @@ pub async fn settle(pool: &SqlitePool, id: i64, state: &str, note: &str) -> Resu
         == 1;
     tx.commit().await?;
     Ok(moved)
+}
+
+/// The operator confirmed arrival `id` (ADR-049 C12): its assigned work may
+/// start. False when it does not wait for a confirmation.
+pub async fn confirm_arrival(pool: &SqlitePool, id: i64) -> Result<bool> {
+    Ok(sqlx::query("UPDATE arrivals SET confirm = 0 WHERE id = ?1 AND state = 'assigned' AND confirm = 1").bind(id).execute(pool).await?.rows_affected() == 1)
+}
+
+/// The operator declined arrival `id`, or its question expired: nothing
+/// starts.
+pub async fn decline_arrival(pool: &SqlitePool, id: i64, note: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE arrivals SET state = 'unassigned', note = ?2 WHERE id = ?1 AND state = 'assigned' AND confirm = 1")
+        .bind(id)
+        .bind(note)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 /// Count a failed start of arrival `id` (review C11-04); at `limit` failures

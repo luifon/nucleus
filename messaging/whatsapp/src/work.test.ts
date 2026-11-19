@@ -29,6 +29,7 @@ import {
   type LegacyGroupApi,
 } from "./work.js";
 import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_TEXTS, fill } from "./texts.js";
 
 // Synthetic identifiers built at runtime (the committed-secrets scanner
 // reads literal JIDs and phone numbers as real identifiers).
@@ -583,4 +584,16 @@ test("full work messages queued by an earlier version are withdrawn at start and
   new WorkStore(db2).withdrawLegacyThreadMessages("Item #{n} has messages on the dashboard. {link}", null);
   const body = (new DatabaseSync(db2).prepare(`SELECT body FROM outbound_queue WHERE dedup_key = 'work:withdrawn:3'`).get() as { body: string }).body;
   assert.equal(body, "Item #3 has messages on the dashboard.");
+});
+
+test("the operator's DM block carries the code-owned intake line; another sender gets none (ADR-049 C12)", async () => {
+  const noMap = async () => null;
+  const intakeLine = fill(DEFAULT_TEXTS.intakeInstruction, { handled: "[handled by intake]" });
+  const op = await dmChatWork({ chatId: `${OP}@${WA}`, operator: ops(), pnForLid: noMap, chatBlock: () => "", intakeLine });
+  assert.equal(op.block, intakeLine);
+  assert.ok(op.block.includes("nucleus intake latest") && op.block.includes("it takes no text"), op.block);
+  const withWork = await dmChatWork({ chatId: `${OP}@${WA}`, operator: ops(), pnForLid: noMap, chatBlock: () => "WORK", intakeLine });
+  assert.equal(withWork.block, `WORK\n${intakeLine}`);
+  const other = await dmChatWork({ chatId: `${STRANGER}@${WA}`, operator: ops(), pnForLid: noMap, chatBlock: () => "WORK", intakeLine });
+  assert.deepEqual(other, { record: false, block: "" });
 });

@@ -17,6 +17,16 @@ title: string | null, body: string, cron: string, one_shot: boolean, status: str
  */
 system_prompt: string | null,
 /**
+ * ADR-049 C12 (D12.3): the agent whose task a fire becomes (through
+ * intake's rule for scheduled jobs); None = today's skill-fire path.
+ */
+agent: string | null,
+/**
+ * Who wrote `system_prompt` of an agent fire: `operator` (his
+ * terminal) or `session`.
+ */
+text_by: string | null,
+/**
  * ADR-024: shell command gating fires (exit 0 = fire). None = ungated.
  */
 condition_cmd: string | null,

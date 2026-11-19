@@ -222,9 +222,12 @@ export async function dmChatWork(input: {
   operator: OperatorIds;
   pnForLid: (lid: string) => Promise<string | null | undefined>;
   chatBlock: () => string;
+  /** ADR-049 C12: the code-owned intake line (texts.ts `intakeInstruction`). */
+  intakeLine?: string;
 }): Promise<{ record: boolean; block: string }> {
   if (!(await isOperatorId(input.chatId, input.operator, input.pnForLid))) return { record: false, block: "" };
-  return { record: true, block: input.chatBlock() };
+  const block = [input.chatBlock(), input.intakeLine ?? ""].filter((b) => b.trim() !== "").join("\n");
+  return { record: true, block };
 }
 
 const MARKER = /^\s*#(\d{1,6})(?:\s+|$)/;

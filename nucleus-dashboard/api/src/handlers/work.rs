@@ -7,6 +7,8 @@
 //!                                         (`run_view`)
 //!   POST /work/api/reply {id,text}    — text typed on the item page: read like a WhatsApp message
 //!                                         while the item waits for the operator, discussion otherwise
+//!   POST /work/api/start {text}       — new work in the operator's words (ADR-049 C12): the same command as
+//!                                         `nucleus intake --words`; a canvas reply never reaches intake
 //!   POST /work/api/answer {id,question,yes} — Yes or No on the board for the page's open question
 //!   POST /work/api/viewed {id}          — the item page is open (every 10 s); no WhatsApp notice for it meanwhile
 //!   POST /work/api/approve-plan {id,version}
@@ -67,6 +69,9 @@ pub struct WorkState {
     /// `[instance] test`: the work context enters the test-instance spawn
     /// guard.
     pub test_instance: bool,
+    /// Intake's model for the "new work" field (ADR-049 C12;
+    /// `intake::model::SessionInterpreter` in production).
+    pub intake_interpreter: Arc<dyn nucleus_core::intake::model::Interpreter>,
 }
 
 pub fn router(state: Arc<WorkState>) -> Router {
@@ -74,6 +79,7 @@ pub fn router(state: Arc<WorkState>) -> Router {
         .route("/list", get(list))
         .route("/detail", get(detail))
         .route("/reply", post(reply))
+        .route("/start", post(start))
         .route("/answer", post(answer))
         .route("/viewed", post(viewed))
         .route("/approve-plan", post(approve_plan))
@@ -280,6 +286,19 @@ struct ListQ {
 #[derive(Deserialize)]
 struct DetailQ {
     id: i64,
+}
+
+#[derive(Deserialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkStartReq {
+    text: String,
+}
+
+/// The code-owned answer to new work (the run or task number and its link).
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export)]
+struct WorkStartResult {
+    text: String,
 }
 
 #[derive(Deserialize, ts_rs::TS)]
@@ -664,6 +683,37 @@ async fn reply(
     outcome(r, &s.workspace_root)
 }
 
+/// New work in the operator's words (ADR-049 C12): text typed on the work
+/// page is his, as the reply field's is; it goes through the same command
+/// as `nucleus intake --words` (`intake::surfaces::from_words`). A text with
+/// a canvas-response tag never reaches intake. The answer is code-owned.
+async fn start(
+    State(s): State<Arc<WorkState>>,
+    headers: HeaderMap,
+    Json(req): Json<WorkStartReq>,
+) -> Result<Json<WorkStartResult>, WorkError> {
+    same_origin(&headers)?;
+    let text = req.text.trim();
+    if text.is_empty() || text.chars().count() > nucleus_core::intake::model::MAX_WORDS_CHARS {
+        return Err(WorkError::Conflict("the text is empty or too long".into()));
+    }
+    if nucleus_core::work::decide::is_canvas_discussion(text) {
+        return Err(WorkError::Conflict("an answer to an agent's question is not new work".into()));
+    }
+    let c = ctx(&s).await?;
+    let lock = nucleus_core::intake::lock(&s.workspace_root, std::time::Duration::from_secs(120))
+        .await
+        .map_err(WorkError::other)?
+        .ok_or_else(|| WorkError::Conflict("intake is busy; try again".into()))?;
+    let mut ictx = nucleus_core::intake::IntakeCtx::open(&c).await.map_err(WorkError::other)?;
+    ictx.interpreter = Some(s.intake_interpreter.clone());
+    let external = format!("dashboard:{}", uuid::Uuid::new_v4().simple());
+    let r = nucleus_core::intake::surfaces::from_words(&ictx, &lock, "dashboard", &external, text, "text")
+        .await
+        .map(|(_, o)| WorkStartResult { text: nucleus_core::intake::surfaces::outcome_text(&o).to_string() });
+    outcome(r, &s.workspace_root)
+}
+
 async fn answer(
     State(s): State<Arc<WorkState>>,
     headers: HeaderMap,
@@ -810,6 +860,16 @@ mod tests {
         }
     }
 
+    /// An intake model that is never asked.
+    struct NoIntake;
+
+    #[async_trait::async_trait]
+    impl nucleus_core::intake::model::Interpreter for NoIntake {
+        async fn interpret(&self, _: &nucleus_core::intake::model::Request) -> anyhow::Result<String> {
+            anyhow::bail!("no intake model in this test")
+        }
+    }
+
     fn state(dir: &std::path::Path) -> Arc<WorkState> {
         Arc::new(WorkState {
             workspace_root: dir.to_path_buf(),
@@ -819,7 +879,29 @@ mod tests {
             interpreter: Arc::new(Rules::default()),
             approvals: Default::default(),
             test_instance: false,
+            intake_interpreter: Arc::new(NoIntake),
         })
+    }
+
+    /// ADR-049 C12: the "new work" field is an operator-mutation route: a
+    /// cross-site request is refused, a canvas reply never reaches intake,
+    /// an empty text is refused, and with the pipeline off nothing starts.
+    #[tokio::test]
+    async fn the_new_work_route_refuses_cross_site_canvas_and_empty_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let post = |text: &str, cross: bool| {
+            let mut h = HeaderMap::new();
+            if cross {
+                h.insert("sec-fetch-site", "cross-site".parse().unwrap());
+            }
+            start(State(state(dir.path())), h, Json(WorkStartReq { text: text.into() }))
+        };
+        assert!(matches!(post("fix the build", true).await, Err(WorkError::Forbidden(_))));
+        assert!(matches!(post("   ", false).await, Err(WorkError::Conflict(_))));
+        let canvas = "<canvas-response>{\"choice\":\"a\"}</canvas-response>";
+        assert!(nucleus_core::work::decide::is_canvas_discussion(canvas));
+        assert!(matches!(post(canvas, false).await, Err(WorkError::Conflict(m)) if m.contains("not new work")));
+        assert!(matches!(post("fix the build", false).await, Err(WorkError::Conflict(m)) if m.contains("disabled")));
     }
 
     #[tokio::test]
@@ -890,6 +972,7 @@ mod tests {
             interpreter,
             approvals: Default::default(),
             test_instance: false,
+            intake_interpreter: Arc::new(NoIntake),
         })
     }
 

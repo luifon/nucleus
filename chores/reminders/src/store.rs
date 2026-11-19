@@ -214,6 +214,14 @@ pub const MIGRATIONS: &[nucleus_core::migrate::Migration] = &[
         name: "channel-attempt-started",
         step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminder_channels ADD COLUMN attempt_started_at TEXT"),
     },
+    nucleus_core::migrate::Migration {
+        version: 11,
+        name: "agent-fires",
+        // ADR-049 C12 (D12.3): a skill-fire may name an agent; its fire
+        // becomes that agent's task through intake. `text_by`: who wrote
+        // the text (`operator` at his terminal, `session` otherwise).
+        step: nucleus_core::migrate::Step::Sql("ALTER TABLE reminders ADD COLUMN agent TEXT; ALTER TABLE reminders ADD COLUMN text_by TEXT"),
+    },
 ];
 
 /// The text a held channel carries in `last_error` (code-owned English).
@@ -535,6 +543,12 @@ pub struct Reminder {
     /// --append-system-prompt). XOR with `body`: exactly one is
     /// non-empty, enforced at CLI insert time.
     pub system_prompt: Option<String>,
+    /// ADR-049 C12 (D12.3): the agent whose task a fire becomes (through
+    /// intake's rule for scheduled jobs); None = today's skill-fire path.
+    pub agent: Option<String>,
+    /// Who wrote `system_prompt` of an agent fire: `operator` (his
+    /// terminal) or `session`.
+    pub text_by: Option<String>,
     /// ADR-024: shell command gating fires (exit 0 = fire). None = ungated.
     pub condition_cmd: Option<String>,
     /// ADR-024: 'while-true' (default when None) or 'change'.
@@ -607,6 +621,8 @@ fn row_to_reminder(r: sqlx::sqlite::SqliteRow) -> Reminder {
         created_at: r.get("created_at"),
         created_by: r.try_get::<Option<String>, _>("created_by").ok().flatten().unwrap_or_else(|| "user".into()),
         system_prompt: r.try_get::<Option<String>, _>("system_prompt").ok().flatten(),
+        agent: r.try_get::<Option<String>, _>("agent").ok().flatten(),
+        text_by: r.try_get::<Option<String>, _>("text_by").ok().flatten(),
         condition_cmd: r.try_get::<Option<String>, _>("condition_cmd").ok().flatten(),
         condition_mode: r.try_get::<Option<String>, _>("condition_mode").ok().flatten(),
         condition_state: r
@@ -703,6 +719,18 @@ pub async fn set_fallback_cmd(pool: &SqlitePool, id: i64, cmd: Option<&str>) -> 
         .execute(pool)
         .await?;
     Ok(res.rows_affected())
+}
+
+/// Name the agent of skill-fire reminder `id` and who wrote its text
+/// (ADR-049 C12, D12.3).
+pub async fn set_agent(pool: &SqlitePool, id: i64, agent: &str, text_by: &str) -> Result<()> {
+    sqlx::query("UPDATE reminders SET agent = ?2, text_by = ?3 WHERE id = ?1 AND system_prompt IS NOT NULL")
+        .bind(id)
+        .bind(agent)
+        .bind(text_by)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Insert a reminder + its channel rows in a single transaction.

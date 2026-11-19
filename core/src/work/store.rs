@@ -453,6 +453,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 26, name: "publication lookups and the sandbox proof version", step: crate::migrate::Step::Sql(SCHEMA_V26) },
     crate::migrate::Migration { version: 27, name: "the model table's choices", step: crate::migrate::Step::Sql(SCHEMA_V27) },
     crate::migrate::Migration { version: 28, name: "choice outcomes, waits and unlisted models", step: crate::migrate::Step::Sql(SCHEMA_V28) },
+    crate::migrate::Migration { version: 29, name: "confirmations of intake arrivals", step: crate::migrate::Step::Sql(SCHEMA_V29) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -675,6 +676,11 @@ ALTER TABLE runs ADD COLUMN tests_sandboxed INTEGER NOT NULL DEFAULT 0;";
 /// settings or the applied mode after a restart.
 const SCHEMA_V24: &str = "ALTER TABLE runs ADD COLUMN push_target TEXT;";
 
+/// Migration 29 (ADR-049 C12): a confirmation may be about an intake
+/// arrival (the operator's voice note or forwarded message, asked before it
+/// starts work).
+const SCHEMA_V29: &str = "ALTER TABLE confirmations ADD COLUMN arrival_id INTEGER;";
+
 /// Migration 28 (ADR-049 C2 fix round):
 /// - `level_choices.outcome`: how the chosen session ended (`unavailable`:
 ///   its model could not start or another model answered, review C2-01;
@@ -766,7 +772,7 @@ UPDATE items SET state = 'collected', current_task_id = NULL
 /// The highest migration of work.db (review P11F-02): a reader (the
 /// dashboard) treats a database below it as not ready.
 /// `schema_version_is_the_highest_migration` keeps it equal to the ledger.
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.
@@ -2168,6 +2174,54 @@ impl InboundState {
     }
 }
 
+/// The notes of an operator message the work interpreter read and left to
+/// the chat session (not a decision). Only such a message, or one the work
+/// interpreter never read, may become an intake arrival (ADR-049 C12).
+pub const FOR_THE_SESSION: [&str; 2] =
+    ["nothing waits for a decision; the chat session answers", "not a decision for the pipeline now; the chat session answers"];
+
+/// The note of an operator message intake took (ADR-049 C12).
+pub const TAKEN_BY_INTAKE: &str = "taken by intake";
+
+/// Claim operator DM message `msg_ref` for intake (ADR-049 C12): the one
+/// rule that keeps a message from being taken by both the work interpreter
+/// and intake. In one transaction: a message the work interpreter never
+/// read is recorded final (`applied`, [`TAKEN_BY_INTAKE`]), so a later
+/// `work interpret-latest` finds it interpreted and leaves it; a message it
+/// read and left to the session ([`FOR_THE_SESSION`]) is marked taken; any
+/// other state (handled as a decision or an answer, being handled, failed,
+/// or taken by intake before) refuses. False when refused.
+pub async fn claim_for_intake(pool: &SqlitePool, msg_ref: &str, row_id: i64, item_key: &str) -> Result<bool> {
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO inbound_commands (msg_ref, wa_row_id, item_key, state, attempts, error, received_at, updated_at)
+         VALUES (?1, ?2, ?3, 'applied', 0, ?4, ?5, ?5)",
+    )
+    .bind(msg_ref)
+    .bind(row_id)
+    .bind(item_key)
+    .bind(TAKEN_BY_INTAKE)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let taken = inserted
+        || sqlx::query("UPDATE inbound_commands SET error = ?2, updated_at = ?3 WHERE msg_ref = ?1 AND state = 'applied' AND error IN (?4, ?5)")
+            .bind(msg_ref)
+            .bind(TAKEN_BY_INTAKE)
+            .bind(&now)
+            .bind(FOR_THE_SESSION[0])
+            .bind(FOR_THE_SESSION[1])
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+    tx.commit().await?;
+    Ok(taken)
+}
+
 /// Record that operator message `msg_ref` (WhatsApp row `row_id`; 0 for a
 /// message typed on the dashboard, which has no WhatsApp row) was read;
 /// returns its state (a message read before keeps its state).
@@ -2243,10 +2297,12 @@ pub struct Confirmation {
     pub action_hash: Option<String>,
     /// The authorization epoch it was asked in (ADR-043 §4).
     pub epoch: i64,
+    /// A question about intake arrival `arrival_id` (ADR-049 C12).
+    pub arrival_id: Option<i64>,
 }
 
 const CONFIRMATION_COLUMNS: &str = "id, scope, COALESCE(run_id, 0) AS run_id, decision, plan_version, hold_hash, question, \
-     asked_by, answer_ref, state, created_at, expires_at, approval_id, action_hash, epoch";
+     asked_by, answer_ref, state, created_at, expires_at, approval_id, action_hash, epoch, arrival_id";
 
 /// What a new confirmation binds to.
 pub struct NewConfirmation<'a> {
@@ -2264,6 +2320,8 @@ pub struct NewConfirmation<'a> {
     pub expires_at: &'a str,
     /// The current authorization epoch (`authz_epoch::current`).
     pub epoch: u64,
+    /// A question about intake arrival `arrival_id` (ADR-049 C12).
+    pub arrival_id: Option<i64>,
 }
 
 /// Ask a confirmation: an earlier open question in the same scope is
@@ -2279,8 +2337,8 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
         .await?;
     let id = sqlx::query(
         "INSERT INTO confirmations (scope, run_id, decision, plan_version, hold_hash, question, asked_by, state, created_at, expires_at,
-                                    approval_id, action_hash, epoch)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12)",
+                                    approval_id, action_hash, epoch, arrival_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12, ?13)",
     )
     .bind(c.scope)
     .bind(c.run_id)
@@ -2294,6 +2352,7 @@ pub async fn ask_confirmation(pool: &SqlitePool, c: &NewConfirmation<'_>) -> Res
     .bind(c.approval_id)
     .bind(c.action_hash)
     .bind(epoch_i64(c.epoch)?)
+    .bind(c.arrival_id)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();

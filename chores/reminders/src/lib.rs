@@ -98,6 +98,12 @@ enum Cmd {
         /// the content has a deterministic source the fire merely dresses up.
         #[arg(long = "fallback-cmd", requires = "system_prompt")]
         fallback_cmd: Option<String>,
+        /// ADR-049 C12: the agent (an engineer or area profile) whose task
+        /// each fire becomes, through intake's rule for scheduled jobs,
+        /// instead of a skill-fire session. Its allowed list must contain
+        /// the kind the rule starts (task for an area, reply for an engineer).
+        #[arg(long, requires = "system_prompt")]
+        agent: Option<String>,
     },
     /// Record the condition and fallback commands reminder ID holds now so
     /// the tick runs them (ADR-041 M7). From the operator's terminal (no
@@ -201,6 +207,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             condition_mode,
             condition_timeout,
             fallback_cmd,
+            agent,
         } => {
             add(
                 &settings,
@@ -215,6 +222,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 condition_mode.as_deref(),
                 condition_timeout,
                 fallback_cmd.as_deref(),
+                agent.as_deref(),
             )
             .await
         }
@@ -261,6 +269,7 @@ async fn add(
     condition_mode: Option<&str>,
     condition_timeout: Option<u64>,
     fallback_cmd: Option<&str>,
+    agent: Option<&str>,
 ) -> Result<()> {
     // ADR-041 M7: who sets a command decides whether it is recorded at once
     // (the operator's terminal) or waits for his approval.
@@ -358,6 +367,16 @@ async fn add(
         fallback_cmd,
     )
     .await?;
+    // ADR-049 C12 (D12.3): an agent fire. The existing rule for reminders
+    // lets every caller add a skill-fire reminder; an agent fire follows
+    // it, and records who wrote the text: the operator at his own terminal,
+    // or a session. A session's text reaches the agent only as data inside
+    // the fence; the operator's is his request.
+    if let Some(agent) = agent {
+        let caller = nucleus_core::caller::detect(workspace_root).await?;
+        let text_by = if caller.is_human_terminal() { "operator" } else { "session" };
+        store::set_agent(&pool, id, agent, text_by).await?;
+    }
     // ADR-041 M7: record the commands (the operator's terminal) or file
     // their approval requests. A reminder whose commands could be neither
     // recorded nor requested because of an error is cancelled, not left
@@ -1272,6 +1291,20 @@ async fn deliver_skill_fire(
         .system_prompt
         .as_deref()
         .ok_or_else(|| anyhow!("reminder #{} has no system_prompt", r.id))?;
+
+    // ADR-049 C12 (D12.3): a fire with an agent becomes that agent's task
+    // through intake's rule for scheduled jobs; the channels get a
+    // code-owned line, the task's result is on the dashboard.
+    if let Some(agent) = r.agent.as_deref() {
+        let fire = format!("reminder:{}:{}", r.id, Utc::now().format("%Y%m%dT%H%M"));
+        let text_by = r.text_by.as_deref().unwrap_or("session");
+        let arrival = nucleus_core::intake::record_scheduled(workspace_root, &fire, agent, system_prompt, text_by).await?;
+        let link = settings.public_urls.nucleus.as_deref().map(|u| format!(" {}/needs-you", u.trim_end_matches('/'))).unwrap_or_default();
+        return Ok(SkillFireResult {
+            msg_id: format!("intake:arrival-{arrival}"),
+            reply: format!("Reminder #{}: its work went to the agent {agent} (intake arrival #{arrival}); the task's result is on the dashboard.{link}", r.id),
+        });
+    }
 
     let persona_path = workspace_root.join("chores/reminders/persona.md");
     let persona = tokio::fs::read_to_string(&persona_path)

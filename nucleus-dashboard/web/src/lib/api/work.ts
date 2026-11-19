@@ -7,6 +7,8 @@ import type { WorkRun as WorkRunWire } from "./generated/WorkRun";
 import type { WorkMessage as WorkMessageWire } from "./generated/WorkMessage";
 import type { WorkDetail as WorkDetailWire } from "./generated/WorkDetail";
 import type { WorkReplyReq } from "./generated/WorkReplyReq";
+import type { WorkStartReq } from "./generated/WorkStartReq";
+import type { WorkStartResult } from "./generated/WorkStartResult";
 import type { WorkReplyKind } from "./generated/WorkReplyKind";
 import type { WorkReplyResult as WorkReplyResultWire } from "./generated/WorkReplyResult";
 import type { WorkApprovePlanReq } from "./generated/WorkApprovePlanReq";
@@ -123,6 +125,12 @@ export const getWorkDetail = (id: number, signal?: AbortSignal) =>
  *  message could not be read. */
 export const replyToRun = (id: number, text: string, kind: WorkReplyKind = "text") =>
   jsonPost<WorkReplyResult, WorkReplyReq>("/work/api/reply", { id, text, kind });
+
+/** New work in the operator's words (ADR-049 C12): the same command as
+ *  `nucleus intake --words`. The answer is a code-owned line with the run
+ *  or task number and its link, shown as text. 409 for an empty or
+ *  too-long text, a canvas answer, or when intake is busy. */
+export const startWork = (text: string) => jsonPost<WorkStartResult, WorkStartReq>("/work/api/start", { text });
 
 /** The item page is open: while it is (called every 10 s), no WhatsApp
  *  notice goes out for the item. */

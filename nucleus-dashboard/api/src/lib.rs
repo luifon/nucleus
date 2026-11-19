@@ -266,6 +266,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
             workspace_root: workspace_root.clone(),
             claude: settings.claude.clone(),
         }),
+        intake_interpreter: Arc::new(nucleus_core::intake::model::SessionInterpreter {
+            workspace_root: workspace_root.clone(),
+            claude: settings.claude.clone(),
+        }),
     });
     app = app.nest("/work/api", handlers::work::router(work_state));
 

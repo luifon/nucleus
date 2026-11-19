@@ -19,6 +19,7 @@
 pub mod model;
 pub mod rules;
 pub mod store;
+pub mod surfaces;
 
 use crate::agents::profiles::{Profile, ProfileKind};
 use anyhow::{Context, Result};
@@ -124,6 +125,9 @@ pub enum Outcome {
     Unclear { arrival: i64, text: String },
     /// The arrival's start failed [`MAX_START_FAILURES`] times.
     Failed { arrival: i64, text: String },
+    /// The reading waits for the operator's confirmation (a voice note or a
+    /// forwarded message, ADR-049 C12); `text` is the code-owned question.
+    Confirm { arrival: i64, text: String },
 }
 
 /// Intake's lock (review C11-01): every caller of [`run_once`] holds it, so
@@ -344,7 +348,8 @@ async fn start(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow) -> Re
                 }
             };
             store::started(&ctx.db, a.id, &format!("run:{}", run.id)).await?;
-            let text = crate::work::fill(&t.intake_started_run, &[("n", &run.id.to_string()), ("profile", &s.profile)]);
+            let link = crate::work::pipeline::run_link(ctx.work.public_url.as_deref(), run.id);
+            let text = crate::work::fill(&t.intake_started_run, &[("n", &run.id.to_string()), ("profile", &s.profile), ("link", &link)]);
             Ok(Outcome::Started { arrival: a.id, text })
         }
         Kind::Reply | Kind::Task => {
@@ -364,7 +369,8 @@ async fn start(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow) -> Re
             };
             store::started(&ctx.db, a.id, &format!("task:{task_id}")).await?;
             let short: String = task_id.chars().take(8).collect();
-            let text = crate::work::fill(&t.intake_started_task, &[("task", &short), ("profile", &s.profile)]);
+            let link = ctx.work.public_url.as_deref().map(|u| format!("{}/tasks?task={task_id}", u.trim_end_matches('/'))).unwrap_or_default();
+            let text = crate::work::fill(&t.intake_started_task, &[("task", &short), ("profile", &s.profile), ("link", &link)]);
             Ok(Outcome::Started { arrival: a.id, text })
         }
     }
@@ -417,8 +423,21 @@ async fn create_task(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow,
 /// The request of a rule's task: code-built, with the event's title and
 /// body inside the data fence (outside text is data, never an
 /// instruction).
-async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<String> {
+pub(crate) async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<String> {
     let f = crate::work::briefs::Fence::new();
+    // A reminder fire with an agent (ADR-049 C12, D12.3): the operator's
+    // text is his request; a session's text is data inside the fence.
+    if Origin::parse(&a.origin) == Some(Origin::Scheduled) {
+        let text = a.words.clone().unwrap_or_default();
+        if a.source == SCHEDULED_BY_OPERATOR {
+            return Ok(format!("A scheduled reminder of the operator asks for your work:\n\n{text}"));
+        }
+        return Ok(format!(
+            "A scheduled reminder that a session wrote asks for your work.\n\n{}\n\nThe reminder's text, as data:\n{}",
+            crate::work::briefs::data_rules_text(&f),
+            f.wrap("reminder", &crate::work::clip(&text, 6_000))
+        ));
+    }
     let (what, data) = match a.event_id {
         Some(id) => {
             let ev = crate::work::store::event(&ctx.work.db, id).await?;
@@ -451,7 +470,7 @@ pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
     let external = format!("{}@{gate_event_id}", ev.external_id);
     let (id, _) = store::arrive(
         &db,
-        &NewArrival { source: &ev.source, external_id: &external, origin: Origin::Issue, words: None, event_id: Some(ev.id), repo: Some(repo), service: None, agent: None, may_start: true },
+        &NewArrival { source: &ev.source, external_id: &external, origin: Origin::Issue, words: None, event_id: Some(ev.id), repo: Some(repo), service: None, agent: None, may_start: true, confirm: false },
     )
     .await?;
     let a = store::arrival(&db, id).await?;
@@ -472,6 +491,37 @@ pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
     Ok(())
 }
 
+/// The source of a reminder fire whose text the operator wrote at his
+/// terminal; a session's is [`SCHEDULED_BY_SESSION`].
+pub const SCHEDULED_BY_OPERATOR: &str = "reminder:operator";
+pub const SCHEDULED_BY_SESSION: &str = "reminder:session";
+
+/// Record a reminder fire that names an agent (ADR-049 C12, D12.3) as an
+/// arrival of origin `scheduled`; the tick assigns it by the rule
+/// scheduled → the agent and starts its task. `fire`: the fire's own key.
+pub async fn record_scheduled(ws: &std::path::Path, fire: &str, agent: &str, text: &str, text_by: &str) -> Result<i64> {
+    let db = store::open(ws).await?;
+    let source = if text_by == "operator" { SCHEDULED_BY_OPERATOR } else { SCHEDULED_BY_SESSION };
+    let (id, _) = store::arrive(
+        &db,
+        &NewArrival {
+            source,
+            external_id: fire,
+            origin: Origin::Scheduled,
+            words: Some(text),
+            event_id: None,
+            repo: None,
+            service: None,
+            agent: Some(agent),
+            may_start: true,
+            confirm: false,
+        },
+    )
+    .await?;
+    db.close().await;
+    Ok(id)
+}
+
 /// Record an open `alert` event of a script naming a service (the event's
 /// project); the tick's [`run_once`] assigns and starts it.
 pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, may_start: bool) -> Result<()> {
@@ -488,6 +538,7 @@ pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
             service: ev.project.as_deref(),
             agent: None,
             may_start,
+            confirm: false,
         },
     )
     .await?;
@@ -504,7 +555,7 @@ pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &st
     let external = format!("start:{}", uuid::Uuid::new_v4().simple());
     let (id, _) = store::arrive(
         &ctx.db,
-        &NewArrival { source: "terminal", external_id: &external, origin: Origin::WorkStart, words: Some(goal), event_id: None, repo: Some(repo), service: None, agent: None, may_start: true },
+        &NewArrival { source: "terminal", external_id: &external, origin: Origin::WorkStart, words: Some(goal), event_id: None, repo: Some(repo), service: None, agent: None, may_start: true, confirm: false },
     )
     .await?;
     let a = store::arrival(&ctx.db, id).await?;

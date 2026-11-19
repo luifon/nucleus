@@ -241,6 +241,11 @@ export function summaryPrompt(actions: string | null | undefined): string {
  *  `pipeline::WORK_HANDLED` in core/src/work/pipeline.rs. */
 export const WORK_HANDLED = "[handled by the issue pipeline]";
 
+/** The handled line of `nucleus intake latest` (ADR-049 C12; core
+ *  `[work.texts] intake_handled`): intake answered the operator itself, so
+ *  a turn whose final text is exactly this line sends no reply. */
+export const INTAKE_HANDLED = "[handled by intake]";
+
 export interface InboundMessage {
   chatId: string;
   pool: string;
@@ -1156,7 +1161,7 @@ class ChatActor {
     }
 
     // ADR-036: the issue pipeline answered this message itself.
-    if (open.kind === "operator" && finalText.trim() === WORK_HANDLED) {
+    if (open.kind === "operator" && (finalText.trim() === WORK_HANDLED || finalText.trim() === INTAKE_HANDLED)) {
       noDigest("the turn answered a pipeline decision");
       this.e.turns.endTurn(open.id, { status: "silent", replyChars: 0 });
       this.answered(open.refs);
