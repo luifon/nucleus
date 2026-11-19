@@ -8,7 +8,7 @@
 //! [`dashboard_answer`].
 //!
 //! Concurrency: a tick takes an advisory lock per part (`poll`,
-//! `inbound`) and per run (`run-<n>`), under `memory/work-locks/`, and
+//! `inbound`) and per run (`item-<n>`, [`run_lock_name`]), under `memory/work-locks/`, and
 //! skips what another tick holds. So a long step of one run (a test run)
 //! never delays the others, and one run is never advanced by two
 //! processes. Every stage change is also guarded in the database
@@ -245,7 +245,7 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        let Some(_l) = try_lock(&ctx.ws, &format!("run-{id}"))? else {
+        let Some(_l) = try_lock(&ctx.ws, &run_lock_name(id))? else {
             r.skipped_locked += 1;
             continue;
         };
@@ -3621,6 +3621,14 @@ async fn flush_whatsapp(ctx: &Ctx, run: &Run) -> Result<()> {
         store::update(&ctx.db, run.id, run.stage(), vec![("surface", "dm".into())]).await?;
     }
     Ok(())
+}
+
+/// The advisory lock of run `id` under `memory/work-locks/`. The file keeps
+/// the name `item-<n>` it had before runs were named runs (ADR-049 P1): a
+/// process of an older build takes the same file, so the two never step
+/// the same run at once.
+pub(crate) fn run_lock_name(id: i64) -> String {
+    format!("item-{id}")
 }
 
 /// A finished run, or one in review: remove its clone.

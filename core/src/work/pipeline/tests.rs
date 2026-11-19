@@ -776,8 +776,11 @@ async fn polling_records_events_through_the_adapter_and_respects_the_interval() 
 async fn run_locks_keep_two_ticks_apart() {
     let f = fixture().await;
     accept(&f, 1).await;
-    let held = try_lock(&f.ctx.ws, "run-1").unwrap().unwrap();
-    assert!(try_lock(&f.ctx.ws, "run-1").unwrap().is_none());
+    // The file name an older build takes (`item-<n>`): a new tick skips
+    // the run while that process holds it (review P1-01).
+    let held = try_lock(&f.ctx.ws, "item-1").unwrap().unwrap();
+    assert_eq!(run_lock_name(1), "item-1");
+    assert!(try_lock(&f.ctx.ws, &run_lock_name(1)).unwrap().is_none());
     let r = tick(&f).await;
     assert_eq!(r.skipped_locked, 1);
     assert_eq!(run1(&f).await.stage(), RunState::Queued);

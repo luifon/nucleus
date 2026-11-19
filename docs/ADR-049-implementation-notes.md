@@ -842,10 +842,12 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
   `chores/generations/src/reconcile.rs`: its work-notice rule names
   `run_messages`, and a new `former` field lets a rule name a table's
   earlier names. Each side of a restore (the restored and the saved
-  database) uses the name it has, so a restore across version 16 still
-  carries the notices queued after the snapshot (test
-  `a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename`,
-  both directions).
+  database) uses the name it has, so this code carries the notices queued
+  after the snapshot from a saved `run_messages` into a restored
+  `item_messages` (test
+  `a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename`).
+  An automatic rollback does not run this code, see "Where behaviour can
+  differ".
 - CLAUDE.md Rule 14 gets one line that says what is a run in the code and
   what still says item. ADR-036: the table and column names in its text
   (`runs`, `run_*`, `runs.<column>`, `plan_versions (run_id, …)`); the
@@ -857,6 +859,7 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
 |---|---|---|
 | Branch `nucleus/item-<n>` (`stage::branch_name`, `git::check_push_target`) | exists on GitHub | P10 publishes new runs on `nucleus/run-<r>`; migrated runs keep their branch |
 | PR body marker `<!-- nucleus-work:item-<n> -->`, comment marker `nucleus-work:item-<n>:comment:<op>`, commit trailer `Nucleus-Item: <n>`, commit subject `Implement Nucleus item <n>` | exist on GitHub; the markers find earlier posts | P10 |
+| The tick's lock file `memory/work-locks/item-<n>` (`pipeline::run_lock_name`) | a name on disk that a process of an older build takes too (review P1-01) | not assigned by the plan; it can change only when no older process can run |
 | Mirror ref `refs/nucleus/item-<n>`, clone folder `<clones_dir>/<owner>__<name>/item-<n>` (`git.rs`) | the P2 migration reads this ref name; they become the names of one item's ref and clone | P2, P5, P7 |
 | Wire types `WorkItem`, `WorkItemTask`, `WorkListItem`, … , their JSON fields (`item`, `item_id`), their doc comments (copied into the generated TypeScript), the routes `/work/api/*`, the dashboard web code, the link `/work?item=<n>` | the plan's P1: no wire change; `RunMessage`, `RunTransition`, `RunTask` serialize `run_id` as `item_id` (`#[serde(rename)]`) | P12 |
 | `[work.texts]` keys (`item_cancelled`, `options_item`, `which_item`, …) and every text ("Item #n …") | the plan's P1: no text change | P13 for the notices; the other texts are not assigned by the plan |
@@ -868,11 +871,22 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
 
 ### Where behaviour can differ
 
-- **Lock name.** The per-run tick lock under `memory/work-locks/` is
-  `run-<n>` (was `item-<n>`). During an upgrade a tick of the old binary
-  and one of the new binary would not exclude each other; the old binary
-  cannot read a migrated database (no `items` table), so it fails its step
-  instead of acting.
+- **Older processes during the upgrade.** The per-run lock file keeps the
+  name `item-<n>`, so a tick of an older build and a tick of this build
+  never step the same run at once (test `run_locks_keep_two_ticks_apart`
+  holds the old name and shows that a new tick skips the run). The
+  migration itself does not take that lock, and an older process can still
+  act after it: a step that already made its last live read can push, open
+  a pull request or post a comment, and an older tick that starts after the
+  migration still writes `events` and `meta` and processes engineer output
+  before it fails on the missing `items` table. **Older processes must be
+  stopped before a build with this migration starts.** No mechanism does
+  that at an install: `generations install` takes the snapshots, replaces
+  the installed binary and then restarts the resident jobs
+  (`Services::restart`, `launchctl kickstart -k` on macOS); it does not
+  stop the jobs that run at intervals, such as `work-tick`, and does not
+  wait for a running one. `Services::stop_writers` exists and is used only
+  by a rollback.
 - **Read-only readers before the first writer.** The dashboard's work
   pages, the needs-you work source (`schema_ready` requires version 16),
   the checked-output action list and check (`runs` missing: not checkable)
@@ -882,7 +896,16 @@ they first undo version 16 with the test helper `store::tests::undo_v16`.
   dashboard action).
 - **A rollback to a build before version 16** needs the database snapshot
   of that build (ADR-043 restores it); the old code cannot read a version-16
-  database.
+  database. An automatic rollback runs in the rollback target's executable
+  (install copies it to the supervisor location). For a target before this
+  migration, that executable's restore rule knows only `item_messages` and
+  finds no such table in the saved database, so it does not carry the
+  receipt fields of work notices (`wa_state`, `wa_outbound`, `wa_hold`)
+  across this migration. A notice queued after the snapshot is then
+  unsent again in the restored database; when the older pipeline visits it,
+  the outbound queue's dedup key (`work:<n>:m<message id>`,
+  `whatsapp_queue::enqueue_text_once`) refuses a second row, so it is not
+  transmitted twice.
 - **Wire and stored data.** `npm run check:api` regenerates the types with
   no diff. JSON field names of the API, the CLI's `--json` output, the
   interpreter's answer format, routes and stored texts are unchanged.

@@ -407,10 +407,13 @@ mod tests {
     #[test]
     fn a_work_notice_queued_after_the_snapshot_is_carried_across_the_table_rename() {
         // work.db version 16 renamed item_messages to run_messages (ADR-049
-        // P1). Both directions of a restore across that version: the notice
-        // the saved copy queued must not be queued again.
+        // P1). A snapshot from before that version restored while the saved
+        // copy has the new name: the notice the saved copy queued must not
+        // be queued again. (The saved copy is always the newer one, so the
+        // other order does not occur.)
         let cols = "(id INTEGER PRIMARY KEY, body TEXT, wa_state TEXT, wa_outbound INTEGER, wa_hold TEXT)";
-        for (restored, saved_name) in [("item_messages", "run_messages"), ("run_messages", "item_messages")] {
+        let (restored, saved_name) = ("item_messages", "run_messages");
+        {
             let t = tempfile::tempdir().unwrap();
             let live = t.path().join("work.db");
             let saved = t.path().join("saved.db");
