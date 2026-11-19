@@ -310,6 +310,30 @@ pub fn open_root(wt: &Path) -> Result<OwnedFd> {
         .map_err(|_| anyhow::Error::new(ImportRefused(format!("the item's clone {} is not a directory (a symlink or a file)", wt.display()))))
 }
 
+/// Create the new file `name` (one path part) directly in the folder `dir`
+/// and write `data` (review P9-02): the folder is opened without following
+/// a link, and the file is created relative to that descriptor with
+/// create-exclusive and no-follow, so an existing entry of any kind (a file,
+/// a link, a folder) refuses the write and nothing outside `dir` is touched.
+pub fn write_new_file_in(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        anyhow::bail!("{name:?} is not one path part");
+    }
+    let root = rustix::fs::openat(rustix::fs::CWD, dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| anyhow::anyhow!("opening {} without following links: {e}", dir.display()))?;
+    let fd = rustix::fs::openat(
+        &root,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| anyhow::anyhow!("creating {name} in {}: {e}", dir.display()))?;
+    let mut f = std::fs::File::from(fd);
+    f.write_all(data)?;
+    Ok(())
+}
+
 /// A snapshot path for `rel`.
 pub fn dest_of(root: &Path, rel: &[u8]) -> PathBuf {
     root.join(OsStr::from_bytes(rel))

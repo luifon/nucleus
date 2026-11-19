@@ -1620,6 +1620,12 @@ pub struct WorkRepo {
     /// are always such folders.
     #[serde(default)]
     pub live_paths: Vec<String>,
+    /// Whether a run may publish binary files (review P9-08). Default false:
+    /// the secrets gate refuses a binary file a run adds or changes, because
+    /// a credential inside compressed or UTF-16 content is not found by a
+    /// text scan. When true, UTF-16 content is decoded and scanned too.
+    #[serde(default)]
+    pub allow_binary_files: bool,
 }
 
 /// Why `name` may not be listed in `[[work.repos]] env_pass`; `None` when
@@ -3884,6 +3890,7 @@ mod work_run_settings_tests {
             pr_issue_keyword: "Closes".into(),
             env_pass: vec!["CARGO_HOME".into()],
             live_paths: vec![],
+            allow_binary_files: false,
         });
         w.validate().unwrap();
         w.repos[0].env_pass.push("NPM_TOKEN".into());
@@ -3905,6 +3912,7 @@ mod work_run_settings_tests {
             pr_issue_keyword: "Closes".into(),
             env_pass: vec![],
             live_paths: vec![],
+            allow_binary_files: false,
         };
         for b in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(repo(b, Some(" make test ")).build_check_command(), Some("make test"), "{b:?}");

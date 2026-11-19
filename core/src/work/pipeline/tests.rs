@@ -151,6 +151,7 @@ async fn fixture() -> Fixture {
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
         live_paths: vec![],
+        allow_binary_files: false,
     });
     let gh = Arc::new(FakeGh::default());
     let interp = Arc::new(FakeInterpreter::default());
@@ -180,6 +181,7 @@ async fn fixture() -> Fixture {
         public_url: None,
         approvals: crate::config::ApprovalsConfig::default(),
         agents: crate::config::AgentsConfig::default(),
+        merge_reviewer: None,
         test_instance: false,
     };
     // A stand-in for tools/check-secrets.sh with the same interface: exit 2

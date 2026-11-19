@@ -84,6 +84,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
         live_paths: vec![],
+        allow_binary_files: false,
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -102,6 +103,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
         public_url: None,
         approvals: Default::default(),
         agents: Default::default(),
+        merge_reviewer: None,
         test_instance: true,
     };
     // The live folders, as the production context registers them (P10).
@@ -182,7 +184,7 @@ async fn a_test_instance_dispatches_the_items_of_an_approved_plan_with_no_gh() {
     // commit and nothing else changes at the remote.
     assert_eq!(r.stage, "finished", "tests, review and secrets passed; published as branch: {:?}", r.error);
     let facts = store::gate_facts(&ctx.db, run.id).await.unwrap();
-    assert!(nucleus_core::work::gates::evaluate(&facts).all_passed(), "{facts:?}");
+    assert!(nucleus_core::work::gates::evaluate(&facts).publishable(false), "{facts:?}");
     let refs_after = remote_refs(std::path::Path::new(&remote));
     let mut expected = refs_before.clone();
     expected.push((format!("refs/heads/nucleus/run-{}", run.id), facts.integration_sha.clone().unwrap()));

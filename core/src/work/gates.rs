@@ -3,8 +3,9 @@
 //! session text, no file and no database: the run driver passes the values
 //! stored in `runs` and `run_reviews` ([`crate::work::store::GateFacts`]).
 //!
-//! - Tests: passed on exactly the integration commit (`not_run`, a
-//!   repository with no test command, passes; P10 refuses merge for it).
+//! - Tests: passed on exactly the integration commit; `not run` (a
+//!   repository with no test command) is its own value, publishable only in
+//!   a mode that does not merge.
 //! - Review: the latest review is of exactly the integration commit and has
 //!   no high finding.
 //! - Secrets: the secret guard passed over the added lines of
@@ -22,6 +23,10 @@ pub enum Gate {
     Passed,
     /// Failed on the integration commit.
     Failed,
+    /// Tests only: no test command ran on the integration commit (the
+    /// repository has none; review P9-05). A run may then be published as
+    /// `branch` or `draft_pr`, never merged.
+    NotRun,
     /// No result for the integration commit (none, or one about another
     /// commit).
     Pending,
@@ -33,21 +38,34 @@ pub struct Gates {
     pub tests: Gate,
     pub review: Gate,
     pub secrets: Gate,
+    /// Merge only: the latest review of the integration commit by a runner
+    /// of another vendor than every builder (review P9-04).
+    pub independent: Gate,
+    /// Merge only: every build check and the test run were recorded as
+    /// having run sandboxed (review P9-01).
+    pub sandboxed: bool,
 }
 
 impl Gates {
-    /// Every gate passed: the run may be published (P10).
-    pub fn all_passed(&self) -> bool {
-        self.tests == Gate::Passed && self.review == Gate::Passed && self.secrets == Gate::Passed
+    /// The run may be published in a mode that merges (`merge`) or in one
+    /// that does not (`branch`, `draft_pr`): the review and the secrets
+    /// passed on the integration commit, and the tests passed — or, for a
+    /// mode that does not merge, no test command ran (review P9-05).
+    pub fn publishable(&self, merge: bool) -> bool {
+        let tests = match self.tests {
+            Gate::Passed => true,
+            Gate::NotRun => !merge,
+            _ => false,
+        };
+        let merge_extra = !merge || (self.independent == Gate::Passed && self.sandboxed);
+        tests && self.review == Gate::Passed && self.secrets == Gate::Passed && merge_extra
     }
 }
 
 /// The value `tests_status` has when the tests passed.
 pub const TESTS_PASSED: &str = "passed";
 /// The value `tests_status` has when the repository has no test command
-/// (`run_command` ran nothing). It passes the tests gate: there is nothing to
-/// run. P10 must refuse result mode merge for such a run (plan §3.5: a merge
-/// needs passing tests on the exact commit).
+/// (`run_command` ran nothing): [`Gate::NotRun`].
 pub const TESTS_NOT_RUN: &str = "not_run";
 /// The value `secrets_status` has when the guard found nothing.
 pub const SECRETS_CLEAN: &str = "clean";
@@ -55,11 +73,12 @@ pub const SECRETS_CLEAN: &str = "clean";
 /// The gates of a run from its stored facts.
 pub fn evaluate(f: &GateFacts) -> Gates {
     let Some(integ) = f.integration_sha.as_deref().filter(|s| !s.is_empty()) else {
-        return Gates { tests: Gate::Pending, review: Gate::Pending, secrets: Gate::Pending };
+        return Gates { tests: Gate::Pending, review: Gate::Pending, secrets: Gate::Pending, independent: Gate::Pending, sandboxed: false };
     };
     let on = |sha: &Option<String>| sha.as_deref() == Some(integ);
     let tests = match (on(&f.tested_sha), f.tests_status.as_deref()) {
-        (true, Some(TESTS_PASSED | TESTS_NOT_RUN)) => Gate::Passed,
+        (true, Some(TESTS_PASSED)) => Gate::Passed,
+        (true, Some(TESTS_NOT_RUN)) => Gate::NotRun,
         (true, Some(_)) => Gate::Failed,
         _ => Gate::Pending,
     };
@@ -73,7 +92,12 @@ pub fn evaluate(f: &GateFacts) -> Gates {
         (true, Some(_)) => Gate::Failed,
         _ => Gate::Pending,
     };
-    Gates { tests, review, secrets }
+    let independent = match f.independent_high {
+        Some(0) => Gate::Passed,
+        Some(_) => Gate::Failed,
+        None => Gate::Pending,
+    };
+    Gates { tests, review, secrets, independent, sandboxed: f.tests_sandboxed && f.builds_sandboxed }
 }
 
 #[cfg(test)]
@@ -95,7 +119,7 @@ mod tests {
             (Some(I), Some("passed"), Gate::Passed),
             (Some(I), Some("failed"), Gate::Failed),
             (Some(I), Some("timeout"), Gate::Failed),
-            (Some(I), Some("not_run"), Gate::Passed), // no test command configured
+            (Some(I), Some("not_run"), Gate::NotRun), // no test command configured
             (Some(O), Some("not_run"), Gate::Pending),
         ];
         let reviews: [(Option<&str>, Option<i64>, Gate); 5] = [
@@ -116,6 +140,8 @@ mod tests {
         for t in &tests {
             for r in &reviews {
                 for s in &secrets {
+                  for ind in [None, Some(0), Some(1)] {
+                    for (ts, bs) in [(false, false), (true, false), (false, true), (true, true)] {
                     let f = GateFacts {
                         integration_sha: Some(I.into()),
                         tested_sha: t.0.map(str::to_string),
@@ -124,18 +150,26 @@ mod tests {
                         review_high: r.1,
                         secrets_sha: s.0.map(str::to_string),
                         secrets_status: s.1.map(str::to_string),
+                        independent_high: ind,
+                        tests_sandboxed: ts,
+                        builds_sandboxed: bs,
                         ..Default::default()
                     };
                     let g = evaluate(&f);
-                    assert_eq!(g, Gates { tests: t.2.clone(), review: r.2.clone(), secrets: s.2.clone() }, "{f:?}");
-                    assert_eq!(g.all_passed(), t.2 == Gate::Passed && r.2 == Gate::Passed && s.2 == Gate::Passed);
+                    let ig = match ind { Some(0) => Gate::Passed, Some(_) => Gate::Failed, None => Gate::Pending };
+                    assert_eq!(g, Gates { tests: t.2.clone(), review: r.2.clone(), secrets: s.2.clone(), independent: ig.clone(), sandboxed: ts && bs }, "{f:?}");
+                    let others = r.2 == Gate::Passed && s.2 == Gate::Passed;
+                    assert_eq!(g.publishable(true), t.2 == Gate::Passed && others && ig == Gate::Passed && ts && bs, "merge: {f:?}");
+                    assert_eq!(g.publishable(false), matches!(t.2, Gate::Passed | Gate::NotRun) && others, "branch: {f:?}");
                     n += 1;
+                    }
+                  }
                 }
             }
         }
-        assert_eq!(n, 200);
+        assert_eq!(n, 2400);
         // No integration commit: nothing passes.
         let g = evaluate(&GateFacts { tested_sha: Some(I.into()), tests_status: Some("passed".into()), ..Default::default() });
-        assert_eq!(g, Gates { tests: Gate::Pending, review: Gate::Pending, secrets: Gate::Pending });
+        assert_eq!(g, Gates { tests: Gate::Pending, review: Gate::Pending, secrets: Gate::Pending, independent: Gate::Pending, sandboxed: false });
     }
 }

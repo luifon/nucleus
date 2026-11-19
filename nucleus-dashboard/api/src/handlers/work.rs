@@ -340,6 +340,7 @@ async fn ctx(s: &WorkState) -> Result<Ctx, WorkError> {
         // The dashboard decides items; the engineers' repository output
         // runs in `nucleus work tick`.
         agents: Default::default(),
+        merge_reviewer: None,
         test_instance: s.test_instance,
     })
 }
@@ -936,6 +937,7 @@ mod tests {
             pr_issue_keyword: "Closes".into(),
             env_pass: vec![],
             live_paths: vec![],
+            allow_binary_files: false,
         });
         let st = Arc::new(st);
         let app = router(st.clone());

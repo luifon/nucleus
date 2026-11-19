@@ -94,6 +94,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
         live_paths: vec![],
+        allow_binary_files: false,
     });
 
     // A repository whose remote is not a scratch repository: refused before
@@ -122,6 +123,7 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         public_url: None,
         approvals: Default::default(),
         agents: Default::default(),
+        merge_reviewer: None,
         test_instance: true,
     };
     let before = tools::spawn_log().len();

@@ -344,6 +344,12 @@ pub async fn check_no_markers(mirror: &Path, integration: &str, commit: &str, fi
     Ok(())
 }
 
+/// The paths of `commit` that the tree `merged` does not have.
+pub async fn added_paths(mirror: &Path, merged: &str, commit: &str) -> Result<Vec<Vec<u8>>> {
+    let before = ls_tree(mirror, merged).await?;
+    Ok(ls_tree(mirror, commit).await?.into_iter().filter(|e| !before.iter().any(|b| b.path == e.path)).map(|e| e.path).collect())
+}
+
 /// Every entry of the recorded merged tree that was not in conflict is
 /// present and unchanged (mode and object) in the resolution (review
 /// P7-01): a lead resolves the conflicted paths and edits no other file.

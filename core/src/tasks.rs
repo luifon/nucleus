@@ -578,6 +578,11 @@ ALTER TABLE tasks ADD COLUMN host TEXT;
 ALTER TABLE tasks ADD COLUMN host_pin TEXT;
 ALTER TABLE tasks ADD COLUMN requirements TEXT";
 
+/// v10: the runner a task's session actually started with (review P9-06),
+/// written by the worker when the session starts. NULL: not recorded (a
+/// task on a node, or before v10).
+const SCHEMA_V10: &str = "ALTER TABLE tasks ADD COLUMN runner TEXT";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
@@ -632,6 +637,11 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
         version: 9,
         name: "task host, pin and requirements (nodes)",
         step: crate::migrate::Step::Sql(SCHEMA_V9),
+    },
+    crate::migrate::Migration {
+        version: 10,
+        name: "the runner a task's session started with",
+        step: crate::migrate::Step::Sql(SCHEMA_V10),
     },
 ];
 
@@ -1638,6 +1648,9 @@ async fn drive_session(
     profile = with_task_level(pool, &task.id, profile).await?;
     let brief = worker_message(task);
 
+    // The runner this session starts with, recorded with the session
+    // (review P9-06).
+    let runner = profile.spawn_options().runner.as_str();
     // Spawn and type the brief under supervision: a cancel, the runtime
     // limit or a lost row stops the setup too, and the heartbeat continues.
     let setup = async {
@@ -1651,12 +1664,13 @@ async fn drive_session(
             }
         };
         let recorded = sqlx::query(
-            "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4 WHERE id = ?1",
+            "UPDATE tasks SET session_id = ?2, tmux_window = ?3, transcript_path = ?4, runner = ?5 WHERE id = ?1",
         )
         .bind(&task.id)
         .bind(session.session_id())
         .bind(tmux_target)
         .bind(transcript_path)
+        .bind(runner)
         .execute(pool)
         .await;
         if let Err(e) = recorded {

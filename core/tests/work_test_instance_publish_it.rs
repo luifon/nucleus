@@ -38,6 +38,20 @@ fn sh(dir: &Path, script: &str) {
     assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// The reviewer of another vendor (review P9-04), answering with an empty
+/// review.
+struct FakeMergeReviewer;
+
+#[async_trait::async_trait]
+impl nucleus_core::skill_learner::auto_edit::Reviewer for FakeMergeReviewer {
+    fn name(&self) -> &'static str {
+        "codex"
+    }
+    async fn review(&self, _system: &str, _prompt: &str) -> nucleus_core::skill_learner::auto_edit::ReviewerResult {
+        nucleus_core::skill_learner::auto_edit::ReviewerResult::Reply("Fine.\n===REVIEW===\n{\"findings\":[]}\n===END REVIEW===".into())
+    }
+}
+
 fn git_out(dir: &Path, args: &[&str]) -> String {
     let o = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
     String::from_utf8_lossy(&o.stdout).trim().to_string()
@@ -79,6 +93,7 @@ async fn result_modes_on_a_test_instance() {
         pr_issue_keyword: "Closes".into(),
         env_pass: vec![],
         live_paths: vec![],
+        allow_binary_files: false,
     });
     let (pins, gh_client) = pipeline::work_tools(&ws, &cfg, true).unwrap();
     let ctx = Ctx {
@@ -97,6 +112,7 @@ async fn result_modes_on_a_test_instance() {
         public_url: None,
         approvals: Default::default(),
         agents: Default::default(),
+        merge_reviewer: Some(Arc::new(FakeMergeReviewer)),
         test_instance: true,
     };
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);
@@ -104,7 +120,8 @@ async fn result_modes_on_a_test_instance() {
     let finish = |id: String, result: String| {
         let pool = ctx.tasks_db.clone();
         async move {
-            sqlx::query("UPDATE tasks SET status = 'done', result = ?2, finished_at = ?3 WHERE id = ?1")
+            // As the worker does: the session's runner is recorded (P9-06).
+            sqlx::query("UPDATE tasks SET status = 'done', result = ?2, finished_at = ?3, runner = COALESCE(runner, 'claude_code') WHERE id = ?1")
                 .bind(id)
                 .bind(result)
                 .bind(nucleus_core::timestamp::now())
@@ -153,13 +170,24 @@ async fn result_modes_on_a_test_instance() {
     finish(store::run(&ctx.db, n).await.unwrap().current_task_id.unwrap(), review.into()).await;
     tick().await;
     let r = store::run(&ctx.db, n).await.unwrap();
-    assert_eq!(r.stage, "merged", "{:?}", r.error);
     let facts = store::gate_facts(&ctx.db, n).await.unwrap();
-    assert_eq!(Some(main_of()), facts.tested_sha, "main is exactly the tested commit");
-    assert_eq!(store::integration(&ctx.db, n).await.unwrap().merged_sha, facts.tested_sha);
+    // A merge by code needs every command recorded as sandboxed (review
+    // P9-01): where the sandbox did not apply, the run is a branch.
+    let sandboxed = facts.tests_sandboxed && facts.builds_sandboxed;
+    if !sandboxed {
+        assert_eq!(r.stage, "finished", "{:?}", r.error);
+        let integ = store::integration(&ctx.db, n).await.unwrap();
+        assert!(integ.forced_reason.as_deref().unwrap().contains("did not run sandboxed"), "{:?}", integ.forced_reason);
+        assert_ne!(Some(main_of()), facts.tested_sha, "nothing was merged");
+    } else {
+        assert_eq!(r.stage, "merged", "{:?}", r.error);
+        assert_eq!(Some(main_of()), facts.tested_sha, "main is exactly the tested commit");
+        assert_eq!(store::integration(&ctx.db, n).await.unwrap().merged_sha, facts.tested_sha);
+    }
 
     // 2. The default moved by hand between the gates and the push: nothing
     // is pushed; the run rejoins onto the new tip and tests again.
+    if sandboxed {
     let n = to_review("Add b.txt", vec![("b.txt", "b\n")]).await;
     sh(&ws.join("seed"), "git pull -q origin main && echo hand > hand.txt && git add . && git commit -qm hand && git push -q origin HEAD:main");
     let hand = main_of();
@@ -183,6 +211,7 @@ async fn result_modes_on_a_test_instance() {
     assert_eq!(r.stage, "merged", "{:?}", r.error);
     assert_eq!(main_of(), new_integ);
     assert_eq!(git_out(&remote, &["--git-dir=.", "rev-parse", "refs/heads/main^"]), hand, "a fast-forward of the hand commit");
+    }
 
     // 3. A change to tools/jobs.toml in a merge-mode run ends as branch,
     // with the reason shown.

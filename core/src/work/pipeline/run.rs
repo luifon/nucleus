@@ -276,6 +276,7 @@ async fn check_item(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> {
     let mut set = vec![
         ("build_status", Val::from(res.status.to_string())),
         ("build_output", Val::from(output)),
+        ("build_sandboxed", Val::from(res.sandboxed as i64)),
         ("current_task_id", Val::Text(None)),
     ];
     let (ev, reason) = match res.status {
@@ -326,7 +327,7 @@ async fn build_check(ctx: &Ctx, run: &Run, item: &store::Item, timeout: Duration
     }
     let repo = repo_cfg(ctx, run)?;
     let Some(command) = repo.build_check_command() else {
-        return Ok(git::CommandRun { status: "not_run", output: String::new() });
+        return Ok(git::CommandRun { status: "not_run", output: String::new(), sandboxed: false });
     };
     // The check runs on exactly the imported commit, in a checkout Nucleus
     // makes from the mirror and removes afterwards (P9): what the command
@@ -438,6 +439,7 @@ async fn collect(ctx: &Ctx, run: &Run, item: &store::Item, id: &str) -> Result<b
                     ("commit_ref", target.into()),
                     ("current_task_id", Val::Text(None)),
                     ("last_task_id", id.clone().into()),
+                    ("builder_runner", Val::Text(task_runner(ctx, &id).await?)),
                 ],
             )
             .await?
@@ -604,7 +606,12 @@ async fn join_one(ctx: &Ctx, run: &Run, mirror: &Path, it: &store::Item, integ: 
             // and no conflict marker is left (reviews P7-01, P7-06).
             let paths = rec.paths();
             join::check_unconflicted_kept(mirror, &rec.tree, head, &paths).await?;
-            join::check_no_markers(mirror, integ, head, &paths).await?;
+            // The conflicted paths and every path the resolution added: an
+            // unresolved block moved into a new file is found (review
+            // P9-10).
+            let mut scan = paths.clone();
+            scan.extend(join::added_paths(mirror, &rec.tree, head).await?);
+            join::check_no_markers(mirror, integ, head, &scan).await?;
             Some(conflicted.id)
         }
         _ => None,
@@ -756,6 +763,17 @@ pub(super) async fn reconcile_finished(ctx: &Ctx, run: &Run) -> Result<()> {
             }
         }
     }
+    // Leftover processes of the run's repository commands (review P9-03).
+    if let Ok(wd) = clones_dir(ctx) {
+        let base = git::repo_dir(&wd, &run.repo);
+        let prefixes: Vec<PathBuf> = std::fs::read_dir(&base)
+            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("run-{}-", run.id)))).collect())
+            .unwrap_or_default();
+        let killed = git::kill_marked(&prefixes);
+        if killed > 0 {
+            found.push(format!("{killed} leftover command process(es)"));
+        }
+    }
     // Clones and checkouts.
     if let Ok(wd) = clones_dir(ctx) {
         let mut dirs = vec![tests_dir(&wd, run), review_dir(&wd, run)];
@@ -891,7 +909,7 @@ pub(super) async fn step_testing(ctx: &Ctx, run: &Run) -> Result<()> {
     let facts = store::gate_facts(&ctx.db, run.id).await?;
     let integ = facts.integration_sha.clone().unwrap_or_default();
     match gates_of(&facts).tests {
-        gates::Gate::Passed => {
+        gates::Gate::Passed | gates::Gate::NotRun => {
             let why = format!("tests {} on {}", facts.tests_status.as_deref().unwrap_or("?"), short(&integ));
             store::advance_run(&ctx.db, run.id, RS::Testing, RE::TestsPassed, Who::Code, &why, vec![], None).await?;
             Ok(())
@@ -944,7 +962,7 @@ async fn run_tests(ctx: &Ctx, run: &Run, facts: &store::GateFacts) -> Result<boo
     let output = crate::secret_filter::CredentialRules::from_workspace(&ctx.ws).redact(&res.output).text;
     // A crash before this write leaves the claim: the tests run again
     // after it is released.
-    store::record_tests(&ctx.db, run.id, &claim, &integ, res.status, &output).await
+    store::record_tests(&ctx.db, run.id, &claim, &integ, res.status, &output, res.sandboxed).await
 }
 
 /// The tests of commit `integ` in a checkout Nucleus makes from the mirror
@@ -1016,7 +1034,7 @@ pub(super) async fn step_reviewing(ctx: &Ctx, run: &Run) -> Result<()> {
             Ok(())
         }
         gates::Gate::Failed => {
-            let json: String = sqlx::query_scalar("SELECT findings_json FROM run_reviews WHERE run_id = ?1 ORDER BY id DESC LIMIT 1")
+            let json: String = sqlx::query_scalar("SELECT findings_json FROM run_reviews WHERE run_id = ?1 AND task_id != 'one-shot' ORDER BY id DESC LIMIT 1")
                 .bind(run.id)
                 .fetch_one(&ctx.db)
                 .await?;
@@ -1028,7 +1046,7 @@ pub(super) async fn step_reviewing(ctx: &Ctx, run: &Run) -> Result<()> {
             };
             fix_round(ctx, run, &facts, RS::Reviewing, fix).await
         }
-        gates::Gate::Pending => Ok(()),
+        gates::Gate::Pending | gates::Gate::NotRun => Ok(()),
     }
 }
 
@@ -1054,14 +1072,21 @@ async fn finish_review(ctx: &Ctx, run: &Run, facts: &store::GateFacts, task: &st
         .map(|f| review::Finding { file: rules.redact(&f.file).text, summary: rules.redact(&f.summary).text, ..f })
         .collect();
     let high = review::high_count(&findings);
-    let runner = crate::work::levels::session_for_level("hard").0.as_str();
-    if store::record_review(&ctx.db, run.id, task, &integ, runner, &serde_json::to_string(&findings)?, high).await? {
+    // The runner the reviewer's session actually started with (review
+    // P9-06); `unknown` when the worker did not record one.
+    let runner = task_runner(ctx, task).await?.unwrap_or_else(|| "unknown".into());
+    if store::record_review(&ctx.db, run.id, task, &integ, &runner, &serde_json::to_string(&findings)?, high).await? {
         if let Ok(wd) = clones_dir(ctx) {
             drop(git::RemoveOnDrop(review_dir(&wd, run)));
         }
         tracing::info!(run = run.id, high, findings = findings.len(), "work: review recorded");
     }
     Ok(Ok(()))
+}
+
+/// The runner a task's session started with, as the worker recorded it.
+async fn task_runner(ctx: &Ctx, task: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT runner FROM tasks WHERE id = ?1").bind(task).fetch_optional(&ctx.tasks_db).await?.flatten())
 }
 
 /// A reviewer output that is no review: counted; the next reviewer starts
@@ -1092,9 +1117,16 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
         let Some(diff) = git::diff_text(&mirror, &base, &integ, ctx.cfg.scan_max_bytes).await? else {
             return Ok(Some(format!("the run's diff is larger than [work] scan_max_bytes ({} bytes); it cannot be reviewed", ctx.cfg.scan_max_bytes)));
         };
+        // The joined work must not have an entry at the diff file's name, in
+        // any letter case (review P9-02): Nucleus never writes into a tree an
+        // agent's commit shaped through a name that commit chose.
+        let root_names = join::ls_tree(&mirror, &integ).await?;
+        if root_names.iter().any(|e| join::show_path(&e.path).split('/').next().is_some_and(|n| n.eq_ignore_ascii_case(briefs::REVIEW_DIFF_FILE))) {
+            return Ok(Some(format!("review-file-in-tree: the joined work has an entry named {} (any letter case); the review diff is not written", briefs::REVIEW_DIFF_FILE)));
+        }
         let dir = review_dir(&wd, run);
         git::prepare_clone_at(&mirror, &dir, &integ, &review_pin_ref(run)).await?;
-        std::fs::write(dir.join(briefs::REVIEW_DIFF_FILE), diff)?;
+        crate::work::snapshot::write_new_file_in(&dir, briefs::REVIEW_DIFF_FILE, diff.as_bytes())?;
         let ev = store::event(&ctx.db, run.event_id).await?;
         let all = store::items(&ctx.db, run.id).await?;
         let items: Vec<&store::Item> = all.iter().collect();
@@ -1157,9 +1189,11 @@ async fn start_reviewer(ctx: &Ctx, run: &Run, facts: &store::GateFacts, refused:
 pub(super) async fn step_publishing(ctx: &Ctx, run: &Run) -> Result<()> {
     let facts = store::gate_facts(&ctx.db, run.id).await?;
     let g = gates_of(&facts);
-    if g.tests != gates::Gate::Passed || g.review != gates::Gate::Passed {
+    if !matches!(g.tests, gates::Gate::Passed | gates::Gate::NotRun) || g.review != gates::Gate::Passed {
+        // Reachable through an operator retry into publishing (review P9-09:
+        // its own event, not `secrets_found`).
         let why = "the tests or the review did not pass on the integration commit".to_string();
-        return run_states::block(ctx, run, RS::Publishing, RE::SecretsFound, &why).await;
+        return run_states::block(ctx, run, RS::Publishing, RE::PublishRefused, &why).await;
     }
     if g.secrets == gates::Gate::Pending {
         let integ = facts.integration_sha.clone().context("no integration commit")?;
@@ -1171,7 +1205,7 @@ pub(super) async fn step_publishing(ctx: &Ctx, run: &Run) -> Result<()> {
         let why = format!("the secrets check of the joined work found: {}", facts.secrets_status.as_deref().unwrap_or("?").trim_start_matches("hit: "));
         return run_states::block(ctx, run, RS::Publishing, RE::SecretsFound, &why).await;
     }
-    if !gates_of(&facts).all_passed() {
+    if !gates_of(&facts).publishable(false) {
         return Ok(());
     }
     publish(ctx, run, &facts).await
@@ -1237,18 +1271,68 @@ async fn decide_mode(ctx: &Ctx, run: &Run, mirror: &Path, facts: &store::GateFac
     if let Some(why) = merge::forced_branch(mirror, &base, integ, &repo.install_paths, ctx.cfg.scan_max_bytes).await? {
         return Ok(("branch".into(), Some(why)));
     }
-    if facts.tests_status.as_deref() != Some(gates::TESTS_PASSED) {
+    let g = gates_of(facts);
+    if g.tests != gates::Gate::Passed {
         return Ok(("branch".into(), Some("no test command ran on the joined work; a merge needs passing tests".into())));
     }
-    Ok(("merge".into(), None))
+    if !g.sandboxed {
+        return Ok(("branch".into(), Some("the build checks or the test run did not run sandboxed; a merge needs sandboxed commands".into())));
+    }
+    // The independent review (review P9-04): when none of the exact
+    // integration commit exists, it runs now; when it cannot be completed,
+    // for any reason, the run is published as branch, never blocked.
+    if g.independent == gates::Gate::Pending {
+        if let Some(why) = independent_review(ctx, run, mirror, integ).await? {
+            return Ok(("branch".into(), Some(format!("the independent review could not be completed: {why}"))));
+        }
+    }
+    let facts = store::gate_facts(&ctx.db, run.id).await?;
+    match gates_of(&facts).independent {
+        gates::Gate::Passed => Ok(("merge".into(), None)),
+        gates::Gate::Failed => Ok(("branch".into(), Some(format!("the independent review found {} high finding(s)", facts.independent_high.unwrap_or(0))))),
+        _ => Ok(("branch".into(), Some("no independent review of the joined work exists".into()))),
+    }
+}
+
+/// One review by the reviewer of another vendor (review P9-04), with the
+/// diff inside the data fence of its prompt; stored with that reviewer's
+/// runner when its output passes validation. `Some(reason)` when it could
+/// not be completed.
+async fn independent_review(ctx: &Ctx, run: &Run, mirror: &Path, integ: &str) -> Result<Option<String>> {
+    let Some(reviewer) = ctx.merge_reviewer.clone() else {
+        return Ok(Some("no reviewer of another vendor is recorded (nucleus agents trust reviewer)".into()));
+    };
+    let base = run.base_sha.clone().context("the run has no base commit")?;
+    let Some(diff) = git::diff_text(mirror, &base, integ, ctx.cfg.scan_max_bytes).await? else {
+        return Ok(Some(format!("the diff is larger than [work] scan_max_bytes ({} bytes)", ctx.cfg.scan_max_bytes)));
+    };
+    let ev = store::event(&ctx.db, run.event_id).await?;
+    let all = store::items(&ctx.db, run.id).await?;
+    let items: Vec<&store::Item> = all.iter().collect();
+    let (system, prompt) = briefs::merge_review_text(run, &ev.body, &items, &diff, integ);
+    use crate::skill_learner::auto_edit::ReviewerResult;
+    let reply = match reviewer.review(&system, &prompt).await {
+        ReviewerResult::Reply(t) => t,
+        ReviewerResult::Unreachable(w) | ReviewerResult::Failed(w) => return Ok(Some(clip(&w, 300))),
+    };
+    let findings = match review::parse_review(&reply) {
+        Ok(f) => f,
+        Err(r) => return Ok(Some(r.rule)),
+    };
+    let rules = crate::secret_filter::CredentialRules::from_workspace(&ctx.ws);
+    let findings: Vec<review::Finding> =
+        findings.into_iter().map(|f| review::Finding { file: rules.redact(&f.file).text, summary: rules.redact(&f.summary).text, ..f }).collect();
+    let high = review::high_count(&findings);
+    store::add_independent_review(&ctx.db, run.id, integ, reviewer.name(), &serde_json::to_string(&findings)?, high).await?;
+    Ok(None)
 }
 
 /// The gate again, immediately before a push, on the commit about to be
 /// pushed: every gate passed on `integ`, `integ` is still the run's
 /// integration commit, and the integration ref points to it.
-async fn gate_holds(ctx: &Ctx, run: &Run, mirror: &Path, integ: &str) -> Result<Option<String>> {
+async fn gate_holds(ctx: &Ctx, run: &Run, mirror: &Path, integ: &str, merge: bool) -> Result<Option<String>> {
     let facts = store::gate_facts(&ctx.db, run.id).await?;
-    if !gates_of(&facts).all_passed() || facts.integration_sha.as_deref() != Some(integ) {
+    if !gates_of(&facts).publishable(merge) || facts.integration_sha.as_deref() != Some(integ) {
         return Ok(Some("the gates do not hold for the commit about to be pushed; nothing was pushed".into()));
     }
     if join::read_ref(mirror, &join::integration_ref(run.id)).await?.as_deref() != Some(integ) {
@@ -1317,7 +1401,7 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
         (None, _, _) => Some(String::new()),
     };
     if let Some(lease) = push_from {
-        if let Some(why) = gate_holds(ctx, run, mirror, integ).await? {
+        if let Some(why) = gate_holds(ctx, run, mirror, integ, false).await? {
             return refuse_publish(ctx, run, &why).await;
         }
         store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", integ.to_string().into()), ("branch", branch.clone().into())]).await?;
@@ -1378,7 +1462,7 @@ async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote
     if at.as_deref() != Some(base.as_str()) {
         return rejoin_or_block(ctx, run, mirror, remote, integ, &base, at).await;
     }
-    if let Some(why) = gate_holds(ctx, run, mirror, integ).await? {
+    if let Some(why) = gate_holds(ctx, run, mirror, integ, true).await? {
         return refuse_publish(ctx, run, &why).await;
     }
     store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", integ.to_string().into())]).await?;
@@ -1489,9 +1573,24 @@ async fn secrets_scan(ctx: &Ctx, run: &Run, integ: &str) -> Result<String> {
     let Some(added) = git::added_text(&mirror, &base, integ, ctx.cfg.scan_max_bytes).await? else {
         return Ok(format!("hit: the diff is larger than [work] scan_max_bytes ({} bytes)", ctx.cfg.scan_max_bytes));
     };
+    // Binary files (review P9-08): refused unless the repository allows
+    // them; allowed UTF-16 content is decoded and scanned.
+    let binaries = git::binary_changes(&mirror, &base, integ).await?;
+    let repo = repo_cfg(ctx, run)?;
+    if !repo.allow_binary_files {
+        if let Some((p, _)) = binaries.iter().find(|(_, b)| b.is_some()) {
+            return Ok(format!("hit: the change adds or changes the binary file {p} (allow_binary_files = false)"));
+        }
+    }
     let commits = git::rev_list(&mirror, &base, integ).await?;
     let email = configured_author_email(ctx);
     let mut text = added;
+    for (_, b) in &binaries {
+        if let Some(t) = b.as_deref().and_then(git::decode_utf16) {
+            text.push('\n');
+            text.push_str(&t);
+        }
+    }
     for c in &commits {
         text.push('\n');
         text.push_str(&header_for_guard(&git::commit_header(&mirror, c).await?, &email));

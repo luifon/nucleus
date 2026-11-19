@@ -253,6 +253,7 @@ pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
         public_url: None,
         approvals: Default::default(),
         agents: Default::default(),
+        merge_reviewer: None,
         test_instance: false,
     }
 }

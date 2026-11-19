@@ -928,7 +928,7 @@ async fn the_run_gets_the_command_environment_rule() {
     assert!(!r.output.contains("CARGO_MANIFEST_DIR"), "a variable of the daemon reached the command: {}", r.output);
     for line in r.output.lines() {
         let key = line.split('=').next().unwrap_or("");
-        assert!(git::COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&key), "{line}");
+        assert!(git::COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD", git::COMMAND_MARKER].contains(&key), "{line}");
     }
     delete_clone(&n.client, &c).await.unwrap();
 }

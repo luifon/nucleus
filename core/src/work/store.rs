@@ -17,7 +17,7 @@ mod items;
 mod runs;
 pub use runs::*;
 pub use items::{
-    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, put_rejoin_intent, rejoin_intent, record_rejoin, RejoinIntent, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
+    add_review, advance_item, check_plan, claim_item_check, claim_item_collect, record_conflict, record_join, set_integration, gate_facts, add_independent_review, record_review, record_secrets, record_tests, review_refused, start_fix_round, GateFacts, put_rejoin_intent, rejoin_intent, record_rejoin, RejoinIntent, put_join_intent, join_intent, abandon_join_intent, JoinIntent, cleanup_progress, cleanup_state, terminal_since, claim_item_slot, return_collect_claim, cleanup_candidates, release_item_claim, start_item, insert_plan_items, integration, item, item_deps,
     item_state_for_old_stage, item_transitions, items, reviews, Item, ItemTransition, NewItem, OldProgress, RunIntegration,
     RunReview,
 };
@@ -446,6 +446,7 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
     crate::migrate::Migration { version: 20, name: "gates", step: crate::migrate::Step::Sql(SCHEMA_V20) },
     crate::migrate::Migration { version: 21, name: "join intents and run clean-up", step: crate::migrate::Step::Sql(SCHEMA_V21) },
     crate::migrate::Migration { version: 22, name: "result modes", step: crate::migrate::Step::Sql(SCHEMA_V22) },
+    crate::migrate::Migration { version: 23, name: "sandboxed commands and builder runners", step: crate::migrate::Step::Sql(SCHEMA_V23) },
 ];
 
 /// This database and its migrations (ADR-043).
@@ -654,7 +655,16 @@ CREATE TABLE rejoin_intents (
     created_at      TEXT NOT NULL
 );";
 
-pub const SCHEMA_VERSION: i64 = 22;
+/// Review P9 fixes: whether each build check and the run's test run were
+/// recorded as having run sandboxed (set only by the code path that started
+/// the sandbox and saw it apply; a merge by code requires them), and the
+/// runner each builder's session started with (copied from tasks.db when
+/// the item is collected; an independent review must come from another).
+const SCHEMA_V23: &str = "ALTER TABLE items ADD COLUMN build_sandboxed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN builder_runner TEXT;
+ALTER TABLE runs ADD COLUMN tests_sandboxed INTEGER NOT NULL DEFAULT 0;";
+
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// True when `pool` (a read-only work.db) has the full schema: the
 /// migration ledger records [`SCHEMA_VERSION`] and the run tables exist.

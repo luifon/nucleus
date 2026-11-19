@@ -1031,7 +1031,7 @@ async fn a_high_finding_blocks_publishing_until_a_review_of_the_new_commit_repor
     tick(&f).await;
     let r = run1(&f).await;
     let g = crate::work::gates::evaluate(&facts(&f).await);
-    assert!(g.all_passed(), "{g:?}");
+    assert!(g.publishable(false), "{g:?}");
     // The gates passed: the run is published (P10; this plan asks for mode
     // branch).
     assert_eq!(r.run_state(), Some(RS::Finished));
@@ -1541,4 +1541,155 @@ async fn draft_pr_pushes_the_run_branch_and_opens_a_draft_pull_request() {
     assert_eq!(remote_ref(&f, "refs/heads/nucleus/run-1"), facts(&f).await.integration_sha);
     let calls = f.gh.calls.lock().unwrap().clone();
     assert!(calls.iter().any(|c| c.contains("pr create") && c.contains("nucleus/run-1")), "{calls:?}");
+}
+
+// ── P9 fix round ───────────────────────────────────────────────────────
+
+/// A reviewer of another vendor that answers with `reply` and keeps the
+/// prompts it got.
+struct FakeReviewer {
+    reply: String,
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl crate::skill_learner::auto_edit::Reviewer for FakeReviewer {
+    fn name(&self) -> &'static str {
+        "codex"
+    }
+    async fn review(&self, _system: &str, prompt: &str) -> crate::skill_learner::auto_edit::ReviewerResult {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        crate::skill_learner::auto_edit::ReviewerResult::Reply(self.reply.clone())
+    }
+}
+
+/// A merge-mode run up to its clean task review, with the builder's runner
+/// recorded as claude_code; `sandboxed` sets the stored sandbox facts.
+async fn merge_ready(f: &Fixture, sandboxed: bool) {
+    reviewed(f, "merge", &[("a.txt", Some(b"MERGE-DIFF-MARK\n"))]).await;
+    sqlx::query("UPDATE items SET builder_runner = 'claude_code', build_sandboxed = ?1 WHERE run_id = 1").bind(sandboxed as i64).execute(&f.ctx.db).await.unwrap();
+    sqlx::query("UPDATE runs SET tests_sandboxed = ?1 WHERE id = 1").bind(sandboxed as i64).execute(&f.ctx.db).await.unwrap();
+}
+
+/// Review P9-01 precondition: a merge by code needs every build check and
+/// the test run recorded as sandboxed; without it the run is a branch.
+#[tokio::test]
+async fn a_merge_needs_commands_recorded_as_sandboxed() {
+    let mut f = fixture().await;
+    f.ctx.cfg.repos[0].allow_merge = true;
+    f.ctx.merge_reviewer = Some(Arc::new(FakeReviewer { reply: review_block(r#"{"findings":[]}"#), prompts: Default::default() }));
+    let main = remote_ref(&f, "refs/heads/main");
+    // The tests record what run_command reported: not sandboxed.
+    reviewed(&f, "merge", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+    assert_eq!((run1(&f).await.run_state(), integ.result_applied.as_deref()), (Some(RS::Finished), Some("branch")));
+    assert!(integ.forced_reason.as_deref().unwrap().contains("did not run sandboxed"), "{:?}", integ.forced_reason);
+    assert_eq!(remote_ref(&f, "refs/heads/main"), main);
+}
+
+/// Review P9-04: a merge needs an independent review (another vendor than
+/// every builder) with no high finding, whose prompt carries the diff
+/// inside the data fence; a high finding or no reviewer gives branch.
+#[tokio::test]
+async fn a_merge_needs_an_independent_review_with_the_diff_fenced() {
+    for (reviewer, expect) in [(Some(r#"{"findings":[]}"#), "merge"), (Some(r#"{"findings":[{"severity":"high","file":"a.txt","summary":"bad"}]}"#), "branch"), (None, "branch")] {
+        let mut f = fixture().await;
+        f.ctx.cfg.repos[0].allow_merge = true;
+        let fake = reviewer.map(|r| Arc::new(FakeReviewer { reply: review_block(r), prompts: Default::default() }));
+        f.ctx.merge_reviewer = fake.clone().map(|r| r as Arc<dyn crate::skill_learner::auto_edit::Reviewer>);
+        merge_ready(&f, true).await;
+        tick(&f).await;
+        let integ = store::integration(&f.ctx.db, 1).await.unwrap();
+        assert_eq!(integ.result_applied.as_deref(), Some(expect), "{:?}", integ.forced_reason);
+        if expect == "merge" {
+            assert_eq!(run1(&f).await.run_state(), Some(RS::Merged));
+            assert_eq!(remote_ref(&f, "refs/heads/main"), facts(&f).await.integration_sha);
+            let runner: String = sqlx::query_scalar("SELECT runner FROM run_reviews WHERE task_id = 'one-shot'").fetch_one(&f.ctx.db).await.unwrap();
+            assert_eq!(runner, "codex");
+        } else {
+            assert_eq!(run1(&f).await.run_state(), Some(RS::Finished), "never blocked");
+            assert!(integ.forced_reason.as_deref().unwrap().contains("independent review"), "{:?}", integ.forced_reason);
+        }
+        if let Some(fake) = fake {
+            let p = fake.prompts.lock().unwrap()[0].clone();
+            assert!(super::only_inside_fences(&p, "MERGE-DIFF-MARK"), "{p}");
+        }
+    }
+}
+
+/// Review P9-02: an item that commits the review's diff file name as a
+/// link to a file outside the checkout: the diff is not written and the run
+/// is blocked with a named reason; the outside file is unchanged.
+#[tokio::test]
+async fn the_review_diff_is_never_written_through_a_committed_name() {
+    let f = fixture().await;
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), "OPERATOR-FILE").unwrap();
+    approved(&f, &plan(&[("a", "hard", &[])])).await;
+    tick(&f).await;
+    let it = items(&f).await.remove(0);
+    std::os::unix::fs::symlink(outside.path(), Path::new(it.clone_path.as_deref().unwrap()).join("NUCLEUS-REVIEW.diff")).unwrap();
+    build_files(&f, "a", &[("a.txt", Some(b"a\n"))]).await;
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Blocked));
+    assert!(r.error.as_deref().unwrap().contains("review-file-in-tree"), "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(outside.path()).unwrap(), "OPERATOR-FILE");
+    // The helper itself never follows a link.
+    let d = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.path().join("x")).unwrap();
+    assert!(crate::work::snapshot::write_new_file_in(d.path(), "x", b"y").is_err());
+    assert_eq!(std::fs::read_to_string(outside.path()).unwrap(), "OPERATOR-FILE");
+}
+
+/// Review P9-10: an unresolved block moved into a file the resolution adds
+/// is found.
+#[tokio::test]
+async fn markers_moved_into_an_added_file_are_refused() {
+    let f = fixture().await;
+    approved(&f, &plan(&[("a", "hard", &[]), ("b", "simple", &[])])).await;
+    tick(&f).await;
+    build_files(&f, "a", &[("shared.txt", Some(b"alpha\n"))]).await;
+    build_files(&f, "b", &[("shared.txt", Some(b"beta\n"))]).await;
+    tick(&f).await;
+    build_files(&f, "resolve_2", &[("shared.txt", Some(b"alpha\n")), ("moved.txt", Some(b"<<<<<<< ours\nalpha\n=======\nbeta\n>>>>>>> theirs\n"))]).await;
+    tick(&f).await;
+    assert!(run1(&f).await.error.as_deref().unwrap().contains("conflict markers in moved.txt"));
+}
+
+/// Review P9-08: a binary file is refused by the secrets gate unless the
+/// repository allows binary files; then UTF-16 content is scanned.
+#[tokio::test]
+async fn binary_files_are_refused_or_scanned_as_utf16() {
+    let token = format!("gh{}_{}", "p", "Zq8".repeat(12));
+    let utf16: Vec<u8> = format!("token = {token}\n").encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    for allow in [false, true] {
+        let mut f = fixture().await;
+        f.ctx.cfg.repos[0].allow_binary_files = allow;
+        reviewed(&f, "branch", &[("data.bin", Some(&utf16))]).await;
+        tick(&f).await;
+        let r = run1(&f).await;
+        assert_eq!(r.run_state(), Some(RS::Blocked), "allow={allow}");
+        let why = r.error.unwrap();
+        if allow {
+            assert!(why.contains("credential-github"), "{why}");
+        } else {
+            assert!(why.contains("binary file data.bin"), "{why}");
+        }
+    }
+}
+
+/// Review P9-06: the review row records the runner the reviewer's session
+/// started with, as the worker wrote it.
+#[tokio::test]
+async fn the_review_records_the_runner_that_ran() {
+    let f = fixture().await;
+    in_review(&f).await;
+    let t = run1(&f).await.current_task_id.unwrap();
+    sqlx::query("UPDATE tasks SET runner = 'codex' WHERE id = ?1").bind(&t).execute(&f.ctx.tasks_db).await.unwrap();
+    review_reply(&f, TaskStatus::Done, &review_block(r#"{"findings":[]}"#)).await;
+    tick(&f).await;
+    let runner: String = sqlx::query_scalar("SELECT runner FROM run_reviews WHERE task_id = ?1").bind(&t).fetch_one(&f.ctx.db).await.unwrap();
+    assert_eq!(runner, "codex");
 }

@@ -1581,6 +1581,67 @@ pub(super) async fn run_capped(cwd: &Path, pre: &[String], args: &[&str], env: &
 
 /// The author line and message of `sha` (what the push would publish
 /// besides the diff).
+/// The paths `git diff --numstat` reports as binary between `base` and
+/// `sha` (review P9-08), and their blob at `sha` (`None` when deleted).
+pub async fn binary_changes(mirror: &Path, base: &str, sha: &str) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+    let out = mirror_ok(mirror, &["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, sha]).await?;
+    let mut v = Vec::new();
+    for rec in out.split('\0').filter(|r| !r.is_empty()) {
+        let mut f = rec.splitn(3, '\t');
+        let (Some(a), Some(b), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
+        if a == "-" && b == "-" {
+            let (code, blob, _) = mirror_git_raw(mirror, &[], &["cat-file", "blob", &format!("{sha}:{path}")], None).await?;
+            v.push((path.to_string(), (code == Some(0)).then_some(blob)));
+        }
+    }
+    Ok(v)
+}
+
+/// UTF-16 text (a byte-order mark, or NUL bytes in most odd or even
+/// positions) decoded; `None` for other content.
+pub fn decode_utf16(b: &[u8]) -> Option<String> {
+    if b.len() < 4 {
+        return None;
+    }
+    let (le, start) = match (b[0], b[1]) {
+        (0xFF, 0xFE) => (true, 2),
+        (0xFE, 0xFF) => (false, 2),
+        _ => {
+            let odd = b.iter().skip(1).step_by(2).filter(|x| **x == 0).count();
+            let even = b.iter().step_by(2).filter(|x| **x == 0).count();
+            let half = b.len() / 2;
+            if odd * 10 >= half * 8 {
+                (true, 0)
+            } else if even * 10 >= half * 8 {
+                (false, 0)
+            } else {
+                return None;
+            }
+        }
+    };
+    let units: Vec<u16> = b[start..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// A mirror's maintenance (review P9-07): automatic maintenance is off for
+/// every work git command, so Nucleus runs `git gc --quiet
+/// --prune=2.weeks.ago` itself, at most once a day per mirror, when no run
+/// of its repository is active. The time is kept in the mirror's
+/// `nucleus-maintenance` file.
+pub async fn maintain_mirror(mirror: &Path) -> Result<bool> {
+    let stamp = mirror.join("nucleus-maintenance");
+    let due = std::fs::metadata(&stamp).and_then(|m| m.modified()).map(|t| t.elapsed().map(|e| e.as_secs() > 86_400).unwrap_or(true)).unwrap_or(true);
+    if !due || !mirror.join("objects").is_dir() {
+        return Ok(false);
+    }
+    let out = mirror_git(mirror, &[], &["gc", "--quiet", "--prune=2.weeks.ago"], &[]).await?;
+    if !out.ok {
+        bail!("git gc on the mirror failed: {}", out.stderr);
+    }
+    std::fs::write(&stamp, crate::timestamp::now())?;
+    Ok(true)
+}
+
 /// The commits of `base..sha`, oldest first.
 pub async fn rev_list(mirror: &Path, base: &str, sha: &str) -> Result<Vec<String>> {
     let out = mirror_ok(mirror, &["rev-list", "--reverse", &format!("{base}..{sha}")]).await?;
@@ -2038,6 +2099,10 @@ pub struct CommandRun {
     pub status: &'static str,
     /// The end of the combined output.
     pub output: String,
+    /// The command ran inside the operating-system sandbox, set only by the
+    /// code path that started the sandbox and saw it apply (review P9-01;
+    /// the package "sandboxed commands"). False until then.
+    pub sandboxed: bool,
 }
 
 /// Most bytes of test output kept in memory: the tail (stdout and stderr
@@ -2067,6 +2132,68 @@ pub const COMMAND_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "
 
 /// Most characters of a command's output kept in its result (the end).
 pub const COMMAND_OUTPUT_CHARS: usize = 4_000;
+
+/// The variable every process of a repository command carries: the folder
+/// the command ran in (review P9-03).
+pub const COMMAND_MARKER: &str = "NUCLEUS_WORK_COMMAND";
+
+/// Kill every process of this user that belongs to one of the run's
+/// folders (`prefixes`: its checkouts and clones), including one that left
+/// its process group: a process whose working folder is under a prefix
+/// (`lsof -a -d cwd -u <uid> -Fpn` on macOS, `/proc/<pid>/cwd` on Linux),
+/// or, on Linux, whose environment carries [`COMMAND_MARKER`] with such a
+/// folder. A process that changed its working folder elsewhere and, on
+/// macOS, any process outside the prefixes is not found (the sandbox of the
+/// package "sandboxed commands" closes that). Returns the number killed.
+pub fn kill_marked(prefixes: &[PathBuf]) -> usize {
+    let me = std::process::id();
+    let prefixes: Vec<PathBuf> = prefixes.iter().map(|p| canonical_lenient(p)).collect();
+    let under = |p: &Path| {
+        let c = canonical_lenient(p);
+        prefixes.iter().any(|x| c.starts_with(x))
+    };
+    let mut pids: Vec<u32> = Vec::new();
+    if cfg!(target_os = "linux") {
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+                let by_cwd = std::fs::read_link(e.path().join("cwd")).is_ok_and(|c| under(&c));
+                let by_env = std::fs::read(e.path().join("environ")).is_ok_and(|env| {
+                    String::from_utf8_lossy(&env).split('\0').filter_map(|kv| kv.strip_prefix(&format!("{COMMAND_MARKER}="))).any(|v| under(Path::new(v)))
+                });
+                if by_cwd || by_env {
+                    pids.push(pid);
+                }
+            }
+        }
+    } else {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        if let Ok(out) = std::process::Command::new("/usr/sbin/lsof").args(["-a", "-d", "cwd", "-u", &uid.to_string(), "-Fpn"]).output() {
+            let mut pid: Option<u32> = None;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(p) = line.strip_prefix('p') {
+                    pid = p.parse().ok();
+                } else if let (Some(n), Some(p)) = (line.strip_prefix('n'), pid) {
+                    if under(Path::new(n)) {
+                        pids.push(p);
+                    }
+                }
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    let mut n = 0;
+    for pid in pids.into_iter().filter(|p| *p != me) {
+        // SAFETY: kill sends a signal to a process of this user whose working
+        // folder is a folder of the run.
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } == 0 {
+            n += 1;
+        }
+    }
+    n
+}
 
 /// A variable listed in `env_pass` holds a credential (review P7-07): the
 /// command was not started. Names the variable, never its value.
@@ -2112,7 +2239,7 @@ pub fn credential_value(v: &str) -> bool {
 pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, env_pass: &[String]) -> Result<CommandRun> {
     use tokio::io::AsyncReadExt;
     let Some(command) = command.filter(|c| !c.trim().is_empty()) else {
-        return Ok(CommandRun { status: "not_run", output: String::new() });
+        return Ok(CommandRun { status: "not_run", output: String::new(), sandboxed: false });
     };
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
@@ -2142,6 +2269,9 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, en
             cmd.env(k, v);
         }
     }
+    // A marker every process the command starts inherits: the run-level
+    // clean-up finds leftovers by it (review P9-03).
+    cmd.env(COMMAND_MARKER, wt.as_os_str());
     let mut child = cmd.spawn().context("running the command")?;
     let pgid = child.id().map(|p| p as i32);
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Tail { buf: Default::default(), cap: TEST_OUTPUT_TAIL_BYTES }));
@@ -2163,18 +2293,23 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, en
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(s) => Some(s.context("waiting for the command")?),
         Err(_) => {
-            if let Some(g) = pgid {
-                // SAFETY: killpg only sends a signal to the group this
-                // function created.
-                unsafe {
-                    libc::killpg(g, libc::SIGKILL);
-                }
-            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             None
         }
     };
+    // The whole process group ends when the command returns, in every case
+    // (review P9-03): a background process of the command does not outlive
+    // it. A process that left the group (`setsid`) is found by the marker
+    // at the run's clean-up ([`kill_marked`]).
+    if let Some(g) = pgid {
+        // SAFETY: killpg only sends a signal to the group this function
+        // created with `process_group(0)`; the leader is reaped above, the
+        // group id stays reserved while any member lives.
+        unsafe {
+            libc::killpg(g, libc::SIGKILL);
+        }
+    }
     // Readers end when every writer in the group is gone; a stray process
     // that keeps a pipe open cannot hold the tick for long.
     for r in readers {
@@ -2185,8 +2320,8 @@ pub async fn run_command(wt: &Path, command: Option<&str>, timeout: Duration, en
     let chars: Vec<char> = text.chars().collect();
     let kept: String = chars[chars.len().saturating_sub(COMMAND_OUTPUT_CHARS)..].iter().collect();
     Ok(match status {
-        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()) },
-        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept },
+        None => CommandRun { status: "timeout", output: format!("stopped after {} s\n{kept}", timeout.as_secs()), sandboxed: false },
+        Some(s) => CommandRun { status: if s.success() { "passed" } else { "failed" }, output: kept, sandboxed: false },
     })
 }
 
@@ -2230,6 +2365,44 @@ mod tests {
 
     fn remote_branches(root: &Path) -> String {
         out(&root.join("remote.git"), &["branch", "--list"])
+    }
+
+    /// Review P9-03: a background process of the command ends when the
+    /// command returns; a process that left the group is killed by its
+    /// marker.
+    #[tokio::test]
+    async fn no_process_of_a_command_outlives_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mark = d.path().join("mark");
+        let r = run_command(d.path(), Some(&format!("(sleep 2; touch '{}') &", mark.display())), Duration::from_secs(10), &[]).await.unwrap();
+        assert_eq!(r.status, "passed");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!mark.exists(), "the background process was ended with the command");
+        // A process outside the group, carrying the marker of a run folder.
+        let run_dir = d.path().join("run-7-tests");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let mut child = std::process::Command::new("sleep");
+        {
+            use std::os::unix::process::CommandExt;
+            child.process_group(0);
+        }
+        let mut child = child.arg("30").env(COMMAND_MARKER, &run_dir).current_dir(&run_dir).spawn().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(kill_marked(std::slice::from_ref(&run_dir)) >= 1);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "killed");
+    }
+
+    /// Review P9-07: a mirror is maintained once a day.
+    #[tokio::test]
+    async fn a_mirror_is_maintained_once_a_day() {
+        let d = tempfile::tempdir().unwrap();
+        let m = d.path().join("m.git");
+        std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&m).status().unwrap();
+        assert!(maintain_mirror(&m).await.unwrap());
+        assert!(!maintain_mirror(&m).await.unwrap(), "not again within a day");
+        assert!(decode_utf16(&"ab".encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>()).is_some());
+        assert!(decode_utf16(b"plain ascii text").is_none());
     }
 
     /// Review P7-04: the partial/shallow decision comes from git's answers.
@@ -2845,7 +3018,7 @@ mod tests {
         let r = run_command(d.path(), Some("env"), Duration::from_secs(10), &[]).await.unwrap();
         for line in r.output.lines().filter(|l| l.contains('=')) {
             let key = line.split('=').next().unwrap();
-            assert!(COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&key), "{key} reached the command");
+            assert!(COMMAND_ENV.contains(&key) || ["PWD", "SHLVL", "_", "OLDPWD", COMMAND_MARKER].contains(&key), "{key} reached the command");
             assert!(key != "P6_KEPT_SENTINEL", "an unlisted name reached the command");
         }
     }

@@ -81,6 +81,11 @@ pub struct Ctx {
     pub approvals: crate::config::ApprovalsConfig,
     /// `[agents]` (ADR-042): the limits of the engineers' repository output.
     pub agents: crate::config::AgentsConfig,
+    /// The reviewer of another vendor (review P9-04): the Codex runner with
+    /// the binary the operator recorded (`nucleus agents trust reviewer`).
+    /// A merge by code needs its review of the exact integration commit;
+    /// `None` (not recorded or changed): no run is merged.
+    pub merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>>,
     /// `[instance] test`: this process entered the test-instance spawn guard
     /// ([`super::tools::TestInstanceGuard`]); the tick reads no GitHub source
     /// and only runs `nucleus work start` created are stepped.
@@ -135,7 +140,19 @@ impl Ctx {
         let (tools, gh) = work_tools(ws, &settings.work, settings.instance.test)?;
         // The folders git never runs in (ADR-049 P10).
         register_live_folders(ws, &settings.generations.dir_path(ws), &settings.work);
+        let merge_reviewer: Option<Arc<dyn crate::skill_learner::auto_edit::Reviewer>> = match crate::skill_learner::open(ws).await {
+            Ok(pool) => crate::skill_learner::auto_edit::CodexReviewer::trusted(
+                &pool,
+                &settings.agents.codex_bin,
+                Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
+            )
+            .await
+            .ok()
+            .map(|r| Arc::new(r) as Arc<dyn crate::skill_learner::auto_edit::Reviewer>),
+            Err(_) => None,
+        };
         Ok(Ctx {
+            merge_reviewer,
             ws: ws.to_path_buf(),
             cfg: settings.work.clone(),
             tasks_cfg: settings.tasks.clone(),
@@ -154,6 +171,25 @@ impl Ctx {
             test_instance: settings.instance.test,
         })
     }
+}
+
+/// [`git::maintain_mirror`] for every configured repository with no active
+/// run.
+async fn maintain_mirrors(ctx: &Ctx) -> Result<()> {
+    let Ok(wd) = clones_dir(ctx) else { return Ok(()) };
+    let active: Vec<String> = sqlx::query_scalar(&format!("SELECT DISTINCT repo FROM runs WHERE stage NOT IN {}", stage::RunState::terminal_sql()))
+        .fetch_all(&ctx.db)
+        .await?;
+    for repo in &ctx.cfg.repos {
+        if active.iter().any(|a| a.eq_ignore_ascii_case(&repo.repo)) {
+            continue;
+        }
+        let mirror = git::mirror_path(&wd, &repo.repo);
+        if mirror.is_dir() {
+            git::maintain_mirror(&mirror).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Register the folders a live system runs from (the workspace root, the
@@ -285,6 +321,11 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = report_interrupted(ctx).await {
             r.errors.push(format!("reporting interrupted DM messages: {e:#}"));
         }
+    }
+    // Mirror maintenance (review P9-07): once a day per mirror, when no run
+    // of its repository is active.
+    if let Err(e) = maintain_mirrors(ctx).await {
+        r.errors.push(format!("mirror maintenance: {e:#}"));
     }
     let mut ids: Vec<i64> = store::active_run_ids(&ctx.db).await?;
     ids.extend(store::cleanup_candidates(&ctx.db).await?);

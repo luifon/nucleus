@@ -469,6 +469,8 @@ const ITEM_SETTABLE: &[&str] = &[
     "last_task_id",
     "attempts",
     "error",
+    "build_sandboxed",
+    "builder_runner",
 ];
 
 async fn log_item(tx: &mut Tx<'_>, id: i64, from: Option<ItemState>, to: ItemState, who: Who, reason: &str, now: &str) -> Result<()> {
@@ -591,27 +593,56 @@ pub struct GateFacts {
     /// The latest review: the commit it reviewed and its high findings.
     pub review_sha: Option<String>,
     pub review_high: Option<i64>,
+    /// The test run on `tested_sha` ran sandboxed.
+    pub tests_sandboxed: bool,
+    /// Every build check that ran a command ran sandboxed.
+    pub builds_sandboxed: bool,
+    /// The high findings of the latest review of the integration commit by
+    /// a runner of another vendor than every builder of the run (review
+    /// P9-04); `None` when there is none (or a builder's runner is unknown).
+    #[sqlx(skip)]
+    pub independent_high: Option<i64>,
 }
 
 pub async fn gate_facts(pool: &SqlitePool, run_id: i64) -> Result<GateFacts> {
-    sqlx::query_as(
+    let mut f: GateFacts = sqlx::query_as(
         "SELECT integration_sha, tested_sha, tests_status, secrets_sha, secrets_status, fix_rounds, review_refusals,
-                (SELECT sha FROM run_reviews WHERE run_id = runs.id ORDER BY id DESC LIMIT 1) AS review_sha,
-                (SELECT high FROM run_reviews WHERE run_id = runs.id ORDER BY id DESC LIMIT 1) AS review_high
+                (SELECT sha FROM run_reviews WHERE run_id = runs.id AND task_id != 'one-shot' ORDER BY id DESC LIMIT 1) AS review_sha,
+                (SELECT high FROM run_reviews WHERE run_id = runs.id AND task_id != 'one-shot' ORDER BY id DESC LIMIT 1) AS review_high,
+                tests_sandboxed != 0 AS tests_sandboxed,
+                NOT EXISTS (SELECT 1 FROM items i WHERE i.run_id = runs.id AND i.build_status IN ('passed', 'failed', 'timeout')
+                            AND i.build_sandboxed = 0) AS builds_sandboxed
            FROM runs WHERE id = ?1",
     )
     .bind(run_id)
     .fetch_optional(pool)
     .await?
-    .with_context(|| format!("no run #{run_id}"))
+    .with_context(|| format!("no run #{run_id}"))?;
+    // The builders' runners: every item that was built has one recorded.
+    let builders: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT builder_runner FROM items WHERE run_id = ?1 AND head_sha IS NOT NULL").bind(run_id).fetch_all(pool).await?;
+    if let (Some(integ), false) = (f.integration_sha.clone(), builders.iter().any(Option::is_none)) {
+        let builders: Vec<String> = builders.into_iter().flatten().collect();
+        let reviews: Vec<(Option<String>, i64)> = sqlx::query_as("SELECT runner, high FROM run_reviews WHERE run_id = ?1 AND sha = ?2 ORDER BY id DESC")
+            .bind(run_id)
+            .bind(&integ)
+            .fetch_all(pool)
+            .await?;
+        f.independent_high = reviews
+            .into_iter()
+            .find(|(r, _)| r.as_deref().is_some_and(|r| r != "unknown" && !builders.iter().any(|b| b == r)))
+            .map(|(_, h)| h);
+    }
+    Ok(f)
 }
 
 /// Record the run's test result for commit `sha`, only while the run is in
 /// testing, `sha` is still its integration commit and `claim` still holds
 /// its slot; the slot is released. False when any of them changed.
-pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str, status: &str, output: &str) -> Result<bool> {
+#[allow(clippy::too_many_arguments)]
+pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str, status: &str, output: &str, sandboxed: bool) -> Result<bool> {
     Ok(sqlx::query(
-        "UPDATE runs SET tested_sha = ?3, tests_status = ?4, tests_output = ?5, current_task_id = NULL, updated_at = ?6
+        "UPDATE runs SET tested_sha = ?3, tests_status = ?4, tests_output = ?5, current_task_id = NULL, updated_at = ?6, tests_sandboxed = ?7
           WHERE id = ?1 AND stage = 'testing' AND current_task_id = ?2 AND integration_sha = ?3",
     )
     .bind(run_id)
@@ -620,6 +651,7 @@ pub async fn record_tests(pool: &SqlitePool, run_id: i64, claim: &str, sha: &str
     .bind(status)
     .bind(output)
     .bind(crate::timestamp::now())
+    .bind(sandboxed as i64)
     .execute(pool)
     .await?
     .rows_affected()
@@ -662,6 +694,26 @@ pub async fn record_review(pool: &SqlitePool, run_id: i64, task_id: &str, sha: &
         .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Store the independent review of commit `sha` (review P9-04; a one-shot
+/// run, no task), only while `sha` is the run's integration commit.
+pub async fn add_independent_review(pool: &SqlitePool, run_id: i64, sha: &str, runner: &str, findings_json: &str, high: i64) -> Result<bool> {
+    let now = crate::timestamp::now();
+    Ok(sqlx::query(
+        "INSERT INTO run_reviews (run_id, sha, task_id, runner, findings_json, high, created_at)
+         SELECT ?1, ?2, 'one-shot', ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM runs WHERE id = ?1 AND integration_sha = ?2)",
+    )
+    .bind(run_id)
+    .bind(sha)
+    .bind(runner)
+    .bind(findings_json)
+    .bind(high)
+    .bind(&now)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// A reviewer task's output was refused (or the task did not end

@@ -2855,3 +2855,80 @@ at most `publishing`; they now publish on their next tick.
 - The run events `publish_refused` (publishing → blocked) was added.
 - The secret check's read-only git commands are allowed in the workspace
   root under the live-folder rule.
+
+## Package P9, fix round
+
+Review of d99ed479..844d5865: 2 high, 3 medium, 5 low. Each finding was
+confirmed against the code; each high and medium finding has a test that
+failed on the unfixed code. P9-01 (commands run outside a sandbox) is the
+package "sandboxed commands"; this round adds its precondition.
+
+- **P9-01 precondition.** Each build check and the run's test run store
+  whether the command ran sandboxed (`items.build_sandboxed`,
+  `runs.tests_sandboxed`, migration 23), from `CommandRun.sandboxed`, which
+  only the code that started the sandbox and saw it apply sets. A merge by
+  code needs every build check that ran a command and the test run
+  recorded as sandboxed; otherwise the run is published as `branch` with the
+  reason "the build checks or the test run did not run sandboxed". Test:
+  `a_merge_needs_commands_recorded_as_sandboxed`.
+- **P9-02 (the review diff through a committed link).** The diff file is
+  created with `snapshot::write_new_file_in`: the checkout's folder is opened
+  without following a link and the file is created relative to that
+  descriptor with create-exclusive and no-follow (`O_CREAT|O_EXCL|
+  O_NOFOLLOW`), so an existing entry of any kind refuses the write. When
+  the joined work has an entry at the name `NUCLEUS-REVIEW.diff` in any
+  letter case, the run is blocked (`review-file-in-tree`). Every file Nucleus
+  writes into a clone or a checkout: this diff file is the only one. The
+  conflicted tree of a resolve clone is written by `git read-tree -u` from a
+  tree Nucleus computed (git refuses to write beyond a symbolic link); the
+  mirror's `config` (a Nucleus folder, replaced when it is a link);
+  briefs and task results never go into a clone; the import writes only
+  into its private snapshot under the mirror's scratch folder; P4's bundle
+  files go into Nucleus's own staging folders (`create_new`, `O_NOFOLLOW`).
+  Test: `the_review_diff_is_never_written_through_a_committed_name`.
+- **P9-05 (`not_run` passed).** The tests gate has a third value,
+  `Gate::NotRun`. `Gates::publishable(merge)` takes the mode: `NotRun` is
+  publishable as `branch` or `draft_pr`, never as a merge. Test: the gate
+  table, now 2 400 combinations of every input.
+- **P9-04 (one model review before a merge).** A model's review is not a
+  boundary: a diff can contain text that makes a reviewer report nothing.
+  For a merge only: (a) the review that counts comes from a runner of another
+  vendor than every builder of the run (`run_reviews.runner` against
+  `items.builder_runner`, both the runner the session started with); it is
+  the Codex runner as a one-shot run (`Ctx.merge_reviewer`, the binary the
+  operator recorded with `nucleus agents trust reviewer`), stored with
+  `task_id = 'one-shot'`. When it cannot be completed for any reason (no
+  recorded reviewer, unreachable, invalid output, a diff over
+  `scan_max_bytes`) or reports a high finding, the run is published as
+  `branch` with the reason, never blocked and never merged. (b) Its prompt
+  carries the diff and the items inside the data fence. The task reviewer's
+  gate reads only task reviews. Test:
+  `a_merge_needs_an_independent_review_with_the_diff_fenced`.
+- **P9-03 (processes outliving a command).** `run_command` kills the
+  command's whole process group after every return, not only on a timeout.
+  The run's clean-up kills this user's processes whose working folder is one
+  of the run's folders (`lsof -a -d cwd` on macOS, `/proc/<pid>/cwd` on
+  Linux), and on Linux also those whose environment carries
+  `NUCLEUS_WORK_COMMAND`. A process that left the group and changed its
+  working folder elsewhere still runs and can do anything the operator's
+  user can; the package "sandboxed commands" closes that. Test:
+  `no_process_of_a_command_outlives_it`.
+- **P9-06 (low).** The worker records the runner a task's session started
+  with (`tasks.runner`, tasks.db v10); the review row copies it, and the
+  builder's is copied to `items.builder_runner` at collection.
+- **P9-07 (low).** `git gc --quiet --prune=2.weeks.ago` on a mirror at most
+  once a day when no run of its repository is active.
+- **P9-08 (low).** The secrets gate refuses a binary file a run adds or
+  changes unless `[[work.repos]] allow_binary_files = true`; then UTF-16
+  content is decoded and scanned.
+- **P9-09 (low).** A run whose tests or review did not pass on the
+  integration commit in publishing is blocked with `publish_refused`.
+- **P9-10 (low).** The marker check also reads every file the resolution
+  added.
+
+### Behaviour changes for a live instance
+
+- No run is merged by code until commands run sandboxed and a reviewer of
+  another vendor is recorded.
+- A run that adds or changes a binary file is blocked at the secrets gate
+  unless the repository allows binary files.
