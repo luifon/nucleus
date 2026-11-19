@@ -263,6 +263,10 @@ pub struct UsageLimits {
     pub timezone: String,
     pub events: Vec<UsageLimitEvent>,
     pub codex_daily: Vec<UsageRatePoint>,
+    /// The newest reading of the Claude subscription's weekly limit from
+    /// the status line of the sessions Nucleus starts (ADR-049 C4); not
+    /// limited to the range; null when none was stored.
+    pub claude_weekly: Option<super::limits::LimitReading>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -890,7 +894,8 @@ pub async fn limits(pool: &SqlitePool, days: u32, v: VendorFilter) -> Result<Usa
         .into_iter()
         .map(|((day, slot), max_used_percent)| UsageRatePoint { day, slot, max_used_percent })
         .collect();
-    Ok(UsageLimits { from, to, timezone: tz.name().to_string(), events, codex_daily })
+    let claude_weekly = super::limits::latest(pool, super::limits::PROVIDER_CLAUDE).await?;
+    Ok(UsageLimits { from, to, timezone: tz.name().to_string(), events, codex_daily, claude_weekly })
 }
 
 pub async fn sessions(pool: &SqlitePool, days: u32, limit: u32, v: VendorFilter) -> Result<Vec<UsageSessionRow>> {

@@ -113,6 +113,17 @@ async fn main() -> Result<()> {
             std::process::exit(nucleus_core::skill_learner::uses::EXIT_DEADLINE);
         });
     }
+    // `usage limit-reading` is the status line command of every session
+    // Nucleus starts (ADR-049 C4): the same, with its own deadline. Its
+    // stdout is the status line, so it prints its fixed text when ended.
+    let status_line = name == "usage" && argv.get(1).is_some_and(|a| a == "limit-reading");
+    if status_line {
+        std::thread::spawn(|| {
+            std::thread::sleep(nucleus_core::usage::limits::DEADLINE);
+            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
+            std::process::exit(0);
+        });
+    }
 
     // ADR-043 §4: while a rollback restores database snapshots, no command
     // that can write to them runs (the rollback and the checks still do).
@@ -131,13 +142,25 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        // ADR-049 C4: a refused status line command still prints a status
+        // line.
+        if status_line {
+            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
+            std::process::exit(0);
+        }
         return Err(e);
     }
     // ADR-049 §6 step 2: every command but a few read-only ones resolves its
     // workspace root here; a mix of a test and a live root is refused, and in
     // a test instance the command runs only when `nucleus instance check`
     // passes (core/src/instance.rs start_gate).
-    nucleus_core::instance::start_gate(&name, &argv[1..])?;
+    if let Err(e) = nucleus_core::instance::start_gate(&name, &argv[1..]) {
+        if status_line {
+            print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
+            std::process::exit(0);
+        }
+        return Err(e);
+    }
 
     // Rebuild argv for the subcommand as `nucleus <cmd>` + the rest, so clap's
     // usage line reads the way the operator typed it.
@@ -152,7 +175,7 @@ async fn main() -> Result<()> {
     }
 
     // Operator tools print their result on stdout; their logs go to stderr.
-    if matches!(
+    if status_line || matches!(
         name.as_str(),
         "tasks"
             | "session-send"

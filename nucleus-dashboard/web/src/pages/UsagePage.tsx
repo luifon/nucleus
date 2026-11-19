@@ -59,6 +59,7 @@ import {
   weekStart,
   type Metric,
   type VendorChoice,
+  weeklyLimitLines,
 } from "@/lib/usage";
 
 // ADR-034 — usage accounting. Every Claude Code and Codex session on the
@@ -782,6 +783,19 @@ function Limits({ view }: { view: View }) {
                   ),
                 }))}
               />
+            </Panel>
+            <Panel label="Claude weekly limit, latest reading" hint="from the status line of the sessions Nucleus starts">
+              {vendor === "codex" ? (
+                <NotApplicable>Not applicable to the Codex filter.</NotApplicable>
+              ) : d.claude_weekly ? (
+                <div className="space-y-0.5 text-xs">
+                  {weeklyLimitLines(d.claude_weekly, d.timezone, new Date()).map((line) => (
+                    <div key={line}>{line}</div>
+                  ))}
+                </div>
+              ) : (
+                <NotApplicable>No reading stored yet: readings come from Nucleus sessions after their first reply and are stored by a refresh.</NotApplicable>
+              )}
             </Panel>
             <Panel label="Codex weekly limit, daily maximum" hint="as recorded in the Codex logs">
               {vendor === "claude" ? (

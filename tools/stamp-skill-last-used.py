@@ -14,7 +14,17 @@ stdin, from the workspace. The binary decides everything else: whether the
 name is a skill of the committed or the private tree, which profile, task and
 session used it (from the process tree), and the one row it writes.
 
-The workspace: `$CLAUDE_PROJECT_DIR` (else the payload's `cwd`). In a linked
+Two entries run it (ADR-049 C4):
+- `--workspace <root>`: the entry in the `--settings` value of every session
+  Nucleus starts (`core/src/session_settings.rs`); the workspace is the one
+  named, whatever the session's folder (a pipeline clone, another
+  repository).
+- no argument: the project entry of this repository's `.claude/settings.json`.
+  In a session Nucleus started (`NUCLEUS_SESSION` set) it does nothing,
+  because the `--settings` entry of the same session records the use; it
+  records the operator's own sessions.
+
+Without `--workspace` the workspace is `$CLAUDE_PROJECT_DIR` (else the payload's `cwd`). In a linked
 worktree of a live checkout it is the main checkout, resolved through git's
 common dir, because the worktree has no `.nucleus/` and no `memory/` of its
 own; in a test instance (`nucleus.toml` `[instance] test`, ADR-049
@@ -82,12 +92,20 @@ def main() -> int:
         return 0
     if not isinstance(data, dict) or data.get("tool_name") != "Skill":
         return 0
-    repo = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or ""
-    if not isinstance(repo, str) or not repo:
+    named = workspace_argument(sys.argv[1:])
+    if named is not None:
+        workspace = named
+    else:
+        if os.environ.get("NUCLEUS_SESSION"):
+            return 0  # the session's --settings entry records this use
+        repo = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or ""
+        if not isinstance(repo, str) or not repo:
+            return 0
+        workspace = main_checkout(repo)
+        if workspace != repo and (marked_test(repo) or marked_test(workspace)):
+            workspace = repo
+    if not os.path.isabs(workspace):
         return 0
-    workspace = main_checkout(repo)
-    if workspace != repo and (marked_test(repo) or marked_test(workspace)):
-        workspace = repo
     binary = os.path.join(workspace, "target", "release", "nucleus")
     if not os.access(binary, os.X_OK):
         log_failure(workspace, "missing-binary")
@@ -111,6 +129,16 @@ def main() -> int:
     if done.returncode != 0:
         log_failure(workspace, EXIT_KINDS.get(done.returncode, "failed"))
     return 0
+
+
+def workspace_argument(argv):
+    """The value of `--workspace <root>` or `--workspace=<root>`, else None."""
+    for i, a in enumerate(argv):
+        if a == "--workspace" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--workspace="):
+            return a.split("=", 1)[1]
+    return None
 
 
 def marked_test(root: str) -> bool:

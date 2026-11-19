@@ -19,6 +19,8 @@ import {
   scopeLabel,
   unpricedNote,
   weekStart,
+  readingAge,
+  weeklyLimitLines,
 } from "./usage";
 
 describe("tool filter and unpriced display", () => {
@@ -174,5 +176,22 @@ describe("partial refresh", () => {
     expect(partialRefreshNote({ files_failed: 2, malformed_lines: 1, oversized_lines: 0 })).toBe(
       "2 files not read, 1 malformed usage line",
     );
+  });
+});
+
+describe("weeklyLimitLines", () => {
+  const now = new Date("2026-11-19T19:10:00Z");
+  const r = { provider: "claude", read_at: "2026-11-19T19:05:40.000Z", used_percent: 62, resets_at: 1795302000, five_hour_percent: null, five_hour_resets_at: null };
+  it("shows the share, the reset in the zone and the reading's age", () => {
+    expect(weeklyLimitLines(r, "UTC", now)).toEqual(["weekly: 62% used · resets 2026-11-21, 23:00", "read 4 min ago"]);
+  });
+  it("adds the 5-hour window when present", () => {
+    expect(weeklyLimitLines({ ...r, five_hour_percent: 12.4, five_hour_resets_at: 1795118400 }, "UTC", now)[1]).toBe(
+      "5-hour window: 12% used · resets 2026-11-19, 20:00",
+    );
+  });
+  it("words the age", () => {
+    expect(readingAge("2026-11-19T16:00:00Z", now)).toBe("3h 10min");
+    expect(readingAge("2026-11-16T19:10:00Z", now)).toBe("3 days");
   });
 });

@@ -10,8 +10,11 @@
 //! written (ruling D8.1).
 //!
 //! Writer: `nucleus skills record-use`, run by the `Skill` hook
-//! (`tools/stamp-skill-last-used.py`) in every Claude session whose project
-//! settings wire it. Every value the recorder stores comes from a session,
+//! (`tools/stamp-skill-last-used.py`): in every session Nucleus starts
+//! through the `--settings` value (`crate::session_settings`, ADR-049 C4,
+//! with this workspace named, whatever the session's folder), and in the
+//! operator's own sessions of this repository through its project
+//! settings. Every value the recorder stores comes from a session,
 //! not from code, so:
 //!
 //! - the skill name is stored only when a skill of that directory name exists

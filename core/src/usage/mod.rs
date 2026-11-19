@@ -21,6 +21,7 @@ pub mod attribution;
 pub mod claude;
 pub mod codex;
 pub mod ingest;
+pub mod limits;
 pub mod pricing;
 pub mod project;
 pub mod query;
@@ -271,6 +272,17 @@ async fn refresh_inner(
         }
     }
     store::derive_rows(pool).await?;
+
+    // ADR-049 C4: the status line's limit readings (files written by
+    // `usage limit-reading` in every session Nucleus starts).
+    match limits::ingest(pool, workspace_root, chrono::Utc::now()).await {
+        Ok(l) => {
+            if l.invalid > 0 {
+                stats.warn(format!("{} limit reading file(s) were not valid and were removed", l.invalid));
+            }
+        }
+        Err(e) => stats.warn(format!("limit readings not stored: {e:#}")),
+    }
 
     resolve_projects(pool, workspace_root, cfg).await?;
     let labels = attribution::collect(workspace_root).await;

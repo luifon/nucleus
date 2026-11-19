@@ -1777,10 +1777,15 @@ pub(crate) fn build_claude_args(
         args.push(prompt.clone());
     }
     // ADR-041 layer 2: the profile's write sandbox. It only narrows (or
-    // keeps the sandbox off), so the no-tools session gets it too.
-    if let Some(spec) = &opts.sandbox {
+    // keeps the sandbox off), so the no-tools session gets it too. ADR-049
+    // C4: the same value carries Nucleus's status line and the skill-use
+    // hook (`session_settings`), for every session with an absolute
+    // workspace, sandboxed or not.
+    let workspace = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
+    let sandbox = opts.sandbox.as_ref().map(|spec| spec.sandbox.settings_value(spec.profile));
+    if let Some(settings) = crate::session_settings::settings_value(sandbox, workspace) {
         args.push("--settings".into());
-        args.push(spec.settings_arg());
+        args.push(settings);
     }
     if opts.no_tools {
         // Nothing that grants a tool, a directory or a skill: the denylist
@@ -3849,7 +3854,7 @@ mod tests {
         for (i, c) in cases.iter().enumerate() {
             for resuming in [false, true] {
                 for model in [None, Some("claude-x")] {
-                    assert_eq!(build_claude_args("sid", resuming, c, model), previous_live_args("sid", resuming, c, model), "case {i}");
+                    assert_eq!(build_claude_args("sid", resuming, c, model), with_c4_settings(previous_live_args("sid", resuming, c, model), c), "case {i}");
                 }
             }
             // A process that has USER and LOGNAME (launchd and systemd jobs)
@@ -3867,10 +3872,38 @@ mod tests {
         assert!(session_env(&cases[1]).unwrap().contains(&("CLAUDE_CONFIG_DIR".into(), "/home/u/.claude-work".into())));
     }
 
+    /// ADR-049 C4, changed on purpose: the only difference from the earlier
+    /// arguments is the `--settings` value, which gains `statusLine` and
+    /// `hooks` (`session_settings`), and a session without a sandbox now
+    /// gets `--settings` too, after `--append-system-prompt` (where the
+    /// sandbox's value was).
+    fn with_c4_settings(mut args: Vec<String>, opts: &SpawnOptions) -> Vec<String> {
+        let workspace = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
+        match args.iter().position(|a| a == "--settings") {
+            Some(i) => {
+                let sandbox: serde_json::Value = serde_json::from_str(&args[i + 1]).unwrap();
+                args[i + 1] = crate::session_settings::settings_value(Some(sandbox), workspace).unwrap();
+            }
+            None => {
+                if let Some(v) = crate::session_settings::settings_value(None, workspace) {
+                    let at = args
+                        .iter()
+                        .position(|a| a == "--append-system-prompt")
+                        .map(|i| i + 2)
+                        .or_else(|| args.iter().position(|a| a == "--permission-mode").map(|i| i + 2))
+                        .or_else(|| args.iter().position(|a| a == "--model").map(|i| i + 2))
+                        .unwrap_or(2);
+                    args.splice(at..at, ["--settings".to_string(), v]);
+                }
+            }
+        }
+        args
+    }
+
     /// The `tmux new-window` arguments as launch_window built them before
     /// package "runner" (copied from bb0b84fd).
     fn previous_new_window_args(opts: &SpawnOptions, session_id: &str, resuming: bool, window_name: &str, model_override: Option<&str>) -> Vec<String> {
-        let claude_args = previous_live_args(session_id, resuming, opts, model_override);
+        let claude_args = with_c4_settings(previous_live_args(session_id, resuming, opts, model_override), opts);
         let env = previous_live_env(opts);
         let inner = format!(
             "cd {} && {}{} {}",

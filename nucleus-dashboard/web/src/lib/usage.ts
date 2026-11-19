@@ -1,6 +1,7 @@
 // Pure helpers for the usage surface (ADR-034): number formatting, period
 // deltas, gap-filled series, heatmap grid. No React here, so vitest covers it.
 
+import type { LimitReading } from "@/lib/api/generated/LimitReading";
 import type { UsageHeatCell, UsagePrice, UsageRefreshRun, UsageSeriesPoint, UsageTotals } from "@/lib/api/usage";
 
 export type Metric = "cost" | "tokens";
@@ -198,4 +199,26 @@ export function partialRefreshNote(run: Pick<UsageRefreshRun, "files_failed" | "
   if (run.malformed_lines > 0) parts.push(`${run.malformed_lines} malformed usage line${run.malformed_lines > 1 ? "s" : ""}`);
   if (run.oversized_lines > 0) parts.push(`${run.oversized_lines} oversized line${run.oversized_lines > 1 ? "s" : ""}`);
   return parts.length ? parts.join(", ") : null;
+}
+
+/** Age of a reading in words: "12 min", "3h 5min", "2 days". */
+export function readingAge(readAt: string, now: Date): string {
+  const m = Math.max(0, Math.floor((now.getTime() - new Date(readAt).getTime()) / 60000));
+  if (m < 60) return `${m} min`;
+  if (m < 48 * 60) return `${Math.floor(m / 60)}h ${m % 60}min`;
+  return `${Math.floor(m / (24 * 60))} days`;
+}
+
+/** The lines of the Claude weekly-limit panel (ADR-049 C4): the share used,
+ *  the reset time in `timeZone`, the optional 5-hour window, and the
+ *  reading's own age, which decides whether it is current. */
+export function weeklyLimitLines(r: LimitReading, timeZone: string, now: Date): string[] {
+  const at = (s: number) =>
+    new Date(s * 1000).toLocaleString("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const lines = [`weekly: ${Math.round(r.used_percent)}% used · resets ${at(r.resets_at)}`];
+  if (r.five_hour_percent !== null && r.five_hour_resets_at !== null) {
+    lines.push(`5-hour window: ${Math.round(r.five_hour_percent)}% used · resets ${at(r.five_hour_resets_at)}`);
+  }
+  lines.push(`read ${readingAge(r.read_at, now)} ago`);
+  return lines;
 }

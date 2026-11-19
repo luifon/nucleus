@@ -283,6 +283,39 @@ mod tests {
         assert_eq!(app.clone().oneshot(post()).await.unwrap().status(), StatusCode::CONFLICT);
     }
 
+    /// ADR-049 C4: `/limits` carries the newest stored weekly reading, with
+    /// numbers as numbers and no session id.
+    #[tokio::test]
+    async fn limits_show_the_newest_weekly_reading() {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("memory")).unwrap();
+            let pool = usage::open(dir.path()).await.unwrap();
+            let input = include_str!("../../../../core/testdata/status_line_input.json");
+            let now = chrono::DateTime::parse_from_rfc3339("2026-11-19T19:05:40Z").unwrap().with_timezone(&chrono::Utc);
+            let r = usage::limits::parse_status_input(input, now).unwrap();
+            usage::limits::write_reading(dir.path(), &r, now).unwrap();
+            usage::limits::ingest(&pool, dir.path(), now).await.unwrap();
+            pool.close().await;
+            let state = Arc::new(UsageState::new(dir.path().to_path_buf(), vec![]));
+            let res = router(state)
+                .oneshot(Request::builder().uri("/limits?days=7").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let w = &v["claude_weekly"];
+            assert_eq!(w["used_percent"], 62.0);
+            assert_eq!(w["resets_at"], 1795302000);
+            assert_eq!(w["read_at"], "2026-11-19T19:05:40.000Z");
+            assert!(w.get("session_id").is_none());
+            assert!(!String::from_utf8_lossy(&body).contains("0b9c1d2e"));
+        })
+        .await
+        .expect("test timed out");
+    }
+
     #[tokio::test]
     async fn refresh_is_refused_while_another_process_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();

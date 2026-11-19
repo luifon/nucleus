@@ -7064,3 +7064,168 @@ changed code. `npm run check:api` clean.
   and prunes rows older than 400 days.
 - The dashboard's API and web bundle are deployed together
   (`SkillUser.uses` became `sessions` and `days`; `SkillLibrary.record`).
+
+## Package C4: reading the weekly limit
+
+ADR-049 §4.3 (the measurement), ruling D4.1 as changed by the coordinator,
+open fact O1 (`/tmp` report of 2026-11-19: `rate_limits.seven_day` with
+`used_percentage` 0–100 and `resets_at` in Unix seconds; `five_hour`
+optional; absent before the first reply; the command runs at start, during
+a reply and at its end, not while idle).
+
+### What was built
+
+- **The settings every session gets** (`core/src/session_settings.rs`,
+  `messaging/whatsapp/src/session_settings.ts`, one shared fixture
+  `core/testdata/session_settings.json`). The `--settings` value is the
+  sandbox object as before plus, for workspace `W` (the session's
+  `state_root`, else its `workspace_root`; only when `W` is absolute):
+
+  ```json
+  "statusLine": {"type": "command",
+    "command": "cd 'W' && 'W/target/release/nucleus' usage limit-reading --workspace 'W'"},
+  "hooks": {"PostToolUse": [{"matcher": "Skill", "hooks": [{"type": "command",
+    "command": "python3 'W/tools/stamp-skill-last-used.py' --workspace 'W'"}]}]}
+  ```
+
+  A Rust session without a sandbox (the learner's Claude reviewer, literal
+  options in tests) now gets `--settings` with these two keys only.
+- **`nucleus usage limit-reading --workspace W`** (hidden;
+  `usage::limits::status_line`). It reads stdin (at most 1 MiB) and
+  parses only `rate_limits.seven_day`, the optional `rate_limits.five_hour`
+  and `session_id`. Each value is checked: a share from 0 to 100, a reset
+  time from now (60 s slack) to 8 days ahead, a session id of at most 64
+  characters of `A-Z a-z 0-9 - _`. When `rate_limits` or `seven_day` is
+  missing, or any value that is present fails its check, nothing is
+  written. Otherwise one file `memory/usage-limits/<ms>-<pid>-<random>.json`
+  is written under a `.tmp-` name and then renamed. It holds `v`,
+  `provider` (`claude`), `read_at` (the reading's own time), `seven_day`,
+  `five_hour` and `session_id`, and no other field of the input. The
+  folder keeps at most 500 files (the oldest are removed); temporary files
+  older than a minute are removed.
+  The command then reads `statusLine` from `settings.json` in the session's
+  Claude folder (`CLAUDE_CONFIG_DIR` of the session, else the workspace's
+  `instance::claude_home`: a test instance's own folder or `~/.claude`),
+  read-only. When it is a command (and not Nucleus's own), it runs it with
+  `sh -c` in its own process group, with the same stdin, for at most 2 s.
+  It prints that command's output when the command exits 0 within the
+  limit; otherwise it prints `nucleus`. `main` ends the process after 4 s,
+  start gates included, printing `nucleus`. A refused start gate also
+  prints `nucleus`. No logging reaches stdout, and no settings or database
+  are opened.
+- **`usage.db` migration 2**: `limit_readings (id, provider, read_at,
+  used_percent, resets_at, five_hour_percent, five_hour_resets_at,
+  session_id)`, `CHECK` on the shares, unique index on (provider, read_at,
+  `COALESCE(session_id, '')`). `usage refresh` (still the one writer) calls
+  `limits::ingest`: files in transactions of 200, `INSERT OR IGNORE`, each
+  file removed after its transaction committed (a crash stores it again as
+  a no-op), invalid files removed and counted as a refresh warning; rows
+  older than 90 days removed. `limits::latest(pool, provider)`.
+- **`nucleus usage limits [--json]`**: the newest reading (share, reset in
+  `NUCLEUS_TZ`, the 5-hour window when present, the reading's age) and the
+  number of files waiting for a refresh.
+- **Dashboard**: `UsageLimits.claude_weekly: LimitReading | null` (numbers
+  typed `number`, no session id); the usage page's limits section has a
+  panel "Claude weekly limit, latest reading" in the existing panel style.
+
+### His own status line and double recording
+
+- `--settings` is the command-line level, above user and project files
+  (https://code.claude.com/docs/en/settings, "Settings precedence", read
+  2026-11-19): Nucleus's `statusLine` replaces his for these sessions, so
+  the command runs his own (D4.1 as ruled). His settings file is only
+  read.
+- Hook entries merge across levels (https://code.claude.com/docs/en/hooks:
+  "Hook entries merge across settings levels rather than replacing each
+  other"). A session whose project is this repository therefore also runs
+  the project's entry of the Skill hook. The script, called without
+  `--workspace`, exits when `NUCLEUS_SESSION` is set (every Nucleus session
+  has it), so that entry does nothing in Nucleus sessions and still
+  records the operator's own sessions. The unique index of C8-2 is the
+  second guard. The project entry in a linked worktree records into the
+  main checkout, as in C8.
+- Both commands run outside the session's sandbox
+  (https://code.claude.com/docs/en/sandboxing, "What runs outside the
+  sandbox"), so the sandbox write lists need no entry for
+  `memory/usage-limits/`.
+
+### Live check (scratch workspace, this worktree's trusted folder)
+
+A Claude 2.1.328 session started with the settings above for a scratch
+workspace `W`, with `NUCLEUS_SESSION=agent NUCLEUS_AGENT=live-check`. The
+screen showed his own status line, through Nucleus's command, including
+"wk 63%". One prompt that loaded a committed skill gave 4 reading files
+(`seven_day` 63%, `resets_at` 1795302000; none before the reply) and one
+`skill_uses` row (tree `repo`, label `live-check`, source `hook`). No row
+or failure-log line came from the project entry. `nucleus usage refresh`
+stored the files and removed them; `nucleus usage limits` printed "63%
+used, resets 2026-11-21 23:00 UTC, read 1 min ago". One run of
+`limit-reading` with the start fixture took 0.17 s, including his status
+line command.
+
+### The argument change (changed on purpose)
+
+Functions changed: Rust `claude_session::build_claude_args` (the
+`--settings` block only); TypeScript `buildClaudeArgs` (one line, plus one
+import). Neither file's fallback-model code (C2) was touched. The tests
+`live_session_arguments_and_environment_are_unchanged` (Rust) and
+`runner: a live session's arguments, environment and tmux new-window are
+byte-identical to before` (TypeScript) now compare with the earlier builder
+through `with_c4_settings` / `withC4Settings`. That helper states the only
+difference: the `--settings` value gains `statusLine` and `hooks`, and in
+Rust a session without a sandbox gets a `--settings` argument after
+`--append-system-prompt`. `sandbox::tests` compare the sandbox part of the
+value (`sandbox_part`).
+
+### Decisions beyond the plan and the rulings
+
+- The reading file and the table also hold the optional `five_hour`
+  window (the ruling names it; the plan's table did not).
+- The hook command names the workspace (`--workspace`), and the project
+  entry exits in Nucleus sessions (above).
+- `limit_readings` keeps 90 days.
+- Nodes: the commands use `W/target/release/nucleus`. A node whose
+  workspace has no built binary shows no status line and records nothing
+  (the same limit as the C8 hook).
+
+### Tests
+
+- `usage::limits::tests` (8): the measured input (fixtures
+  `core/testdata/status_line_input*.json`, every identifying value
+  invented) gives the weekly reading and no other field; no `rate_limits`,
+  no reading; every value validated; the file written whole and the folder
+  bounded; his status line read from his settings and run with the same
+  input, the fixed text on failure, his own file unchanged; the time limit
+  ends the command and a child left holding the output; the refresh stores
+  each file once, removes them, gives the newest and removes old rows; an
+  older store has no reading.
+- `session_settings::tests` (3) and `session_settings.test.ts` (2), both
+  against the shared fixture; the live-argument tests in both languages;
+  `sandbox::tests`.
+- Dashboard API `limits_show_the_newest_weekly_reading`; web
+  `weeklyLimitLines` and `readingAge`.
+- Hook script: the `--workspace` entry records from any folder, the
+  project entry does nothing in a Nucleus session, a relative workspace is
+  refused (9 cases with the real binary).
+- Runs: complete core library 1,512 passed, 1 failed, 17 ignored. The
+  failure, `the_auto_mode_notice_is_waited_out_without_a_key`, is the 2 s
+  timing test; it ran at load average 41 and passed alone three times.
+  Dashboard API 187; learner 38; `nucleus` binary 3; web 292 and the
+  build; bot 326 tests (all pass; one file first failed only because a
+  fixture folder was missing from the scratch copy). `npm run check:api`
+  clean.
+
+### Changes for a live instance
+
+- Every session Nucleus starts (bots, fires, tasks, pipeline sessions) runs
+  `nucleus usage limit-reading` as its status line and shows the
+  operator's own status line through it; the bots must be restarted to get
+  the new arguments, and `target/release/nucleus` must be this build
+  (with an older binary the sessions show an empty status line).
+- `memory/usage-limits/` appears with the first reply of such a session;
+  `nucleus usage refresh` empties it.
+- usage.db migration 2 runs on the next refresh.
+- Pipeline clone sessions, engineer sessions and area agents now record
+  skill use into the workspace's store.
+- The dashboard's API and web bundle are deployed together
+  (`UsageLimits.claude_weekly`).

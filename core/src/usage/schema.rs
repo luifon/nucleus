@@ -203,6 +203,26 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
             error            TEXT
         )",
     ),
+},
+// ADR-049 C4: the subscription's limit readings from the status line, one
+// row per reading file (`usage::limits`).
+Migration {
+    version: 2,
+    name: "adr049-limit-readings",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE IF NOT EXISTS limit_readings (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider            TEXT NOT NULL,
+            read_at             TEXT NOT NULL,
+            used_percent        REAL NOT NULL CHECK (used_percent >= 0 AND used_percent <= 100),
+            resets_at           INTEGER NOT NULL,
+            five_hour_percent   REAL CHECK (five_hour_percent IS NULL OR (five_hour_percent >= 0 AND five_hour_percent <= 100)),
+            five_hour_resets_at INTEGER,
+            session_id          TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS limit_readings_once ON limit_readings (provider, read_at, COALESCE(session_id, ''));
+        CREATE INDEX IF NOT EXISTS limit_readings_latest ON limit_readings (provider, read_at)",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

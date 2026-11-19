@@ -1,0 +1,57 @@
+{
+  "workspace": "/srv/acme/nucleus",
+  "cases": [
+    {
+      "sandbox": { "sandbox": { "enabled": false } },
+      "expected": {
+        "sandbox": { "enabled": false },
+        "statusLine": {
+          "type": "command",
+          "command": "cd '/srv/acme/nucleus' && '/srv/acme/nucleus/target/release/nucleus' usage limit-reading --workspace '/srv/acme/nucleus'"
+        },
+        "hooks": {
+          "PostToolUse": [
+            {
+              "matcher": "Skill",
+              "hooks": [
+                { "type": "command", "command": "python3 '/srv/acme/nucleus/tools/stamp-skill-last-used.py' --workspace '/srv/acme/nucleus'" }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "sandbox": {
+        "sandbox": {
+          "enabled": true,
+          "failIfUnavailable": true,
+          "allowUnsandboxedCommands": false,
+          "filesystem": { "allowWrite": ["/srv/acme/nucleus/work"], "denyWrite": ["/srv/acme/nucleus/.git"] }
+        }
+      },
+      "expected": {
+        "sandbox": {
+          "enabled": true,
+          "failIfUnavailable": true,
+          "allowUnsandboxedCommands": false,
+          "filesystem": { "allowWrite": ["/srv/acme/nucleus/work"], "denyWrite": ["/srv/acme/nucleus/.git"] }
+        },
+        "statusLine": {
+          "type": "command",
+          "command": "cd '/srv/acme/nucleus' && '/srv/acme/nucleus/target/release/nucleus' usage limit-reading --workspace '/srv/acme/nucleus'"
+        },
+        "hooks": {
+          "PostToolUse": [
+            {
+              "matcher": "Skill",
+              "hooks": [
+                { "type": "command", "command": "python3 '/srv/acme/nucleus/tools/stamp-skill-last-used.py' --workspace '/srv/acme/nucleus'" }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

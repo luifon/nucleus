@@ -231,6 +231,16 @@ fn settings_arg(args: &[String]) -> Option<serde_json::Value> {
     args.windows(2).find(|w| w[0] == "--settings").map(|w| serde_json::from_str(&w[1]).unwrap())
 }
 
+/// The `--settings` value without the keys ADR-049 C4 adds (`statusLine`,
+/// `hooks`, `session_settings`), which every session with an absolute
+/// workspace carries next to its sandbox.
+fn sandbox_part(mut v: serde_json::Value) -> serde_json::Value {
+    let o = v.as_object_mut().unwrap();
+    assert!(o.remove("statusLine").is_some(), "no statusLine in {o:?}");
+    assert!(o.remove("hooks").is_some(), "no hooks in {o:?}");
+    v
+}
+
 #[test]
 fn every_session_profile_passes_its_sandbox_settings() {
     use crate::session_profile::{ProfileContext, SessionProfile, interactive_pool};
@@ -240,7 +250,7 @@ fn every_session_profile_passes_its_sandbox_settings() {
     let expect = |profile: SessionProfile, want: WriteProfile| {
         let args = crate::claude_session::build_claude_args("sid", false, profile.spawn_options(), None);
         let v = settings_arg(&args).unwrap_or_else(|| panic!("no --settings in {args:?}"));
-        assert_eq!(v, claude.sandbox.settings_value(want), "{}", want.as_str());
+        assert_eq!(sandbox_part(v), claude.sandbox.settings_value(want), "{}", want.as_str());
     };
     expect(SessionProfile::one_shot_utility(&ctx), WriteProfile::Utility);
     expect(SessionProfile::one_shot_agentic(&ctx), WriteProfile::Agentic);
@@ -259,13 +269,13 @@ fn with_the_switch_off_sessions_are_started_with_the_sandbox_off() {
     let ctx = ProfileContext { workspace_root: &f.ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
     let p = SessionProfile::one_shot_agentic(&ctx);
     let args = crate::claude_session::build_claude_args("sid", false, p.spawn_options(), None);
-    let i = args.iter().position(|a| a == "--settings").unwrap();
-    assert_eq!(args[i + 1], OFF_SETTINGS);
-    // A literal SpawnOptions without a sandbox passes no --settings.
+    assert_eq!(sandbox_part(settings_arg(&args).unwrap()).to_string(), OFF_SETTINGS);
+    // A literal SpawnOptions without a sandbox passes only the C4 keys.
     let mut opts = p.spawn_options().clone();
     opts.sandbox = None;
     let args = crate::claude_session::build_claude_args("sid", false, &opts, None);
-    assert!(!args.iter().any(|a| a == "--settings"), "{args:?}");
+    let v = sandbox_part(settings_arg(&args).unwrap());
+    assert_eq!(v, serde_json::json!({}), "{args:?}");
 }
 
 #[test]

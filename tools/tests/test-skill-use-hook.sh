@@ -137,6 +137,19 @@ hook "$WT" "$PAYLOAD"
 [ -e "$WT/recorder.log" ] || fail "a test worktree did not use its own recorder"
 [ -e "$MAIN/recorder.log" ] && fail "a test worktree used the main checkout's recorder"
 
+case_ "the --settings entry (--workspace) records in the named workspace from any folder; the project entry does nothing in a Nucleus session (C4)"
+WS="$SCRATCH/ws-named"; make_ws "$WS" ok
+OTHER="$SCRATCH/clone"; mkdir -p "$OTHER"
+OUT="$(printf '%s' "$PAYLOAD" | env -i HOME="$H" PATH=/usr/bin:/bin:/opt/homebrew/bin CLAUDE_PROJECT_DIR="$OTHER" NUCLEUS_SESSION=worker python3 "$HOOK" --workspace "$WS" 2>&1)"; RC=$?
+[ "$RC" = 0 ] && [ -z "$OUT" ] || fail "exit $RC, output [$OUT]"
+grep -q "^cwd: $WS\$" "$WS/recorder.log" 2>/dev/null || fail "the named workspace's recorder did not run"
+WS="$SCRATCH/ws-project"; make_ws "$WS" ok
+OUT="$(printf '%s' "$PAYLOAD" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$WS" NUCLEUS_SESSION=chat python3 "$HOOK" 2>&1)"; RC=$?
+[ "$RC" = 0 ] && [ -z "$OUT" ] || fail "exit $RC, output [$OUT]"
+[ -e "$WS/recorder.log" ] && fail "the project entry recorded in a Nucleus session"
+OUT="$(printf '%s' "$PAYLOAD" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$WS" python3 "$HOOK" --workspace relative/path 2>&1)"; RC=$?
+[ "$RC" = 0 ] && [ ! -e "$WS/recorder.log" ] || fail "a relative workspace was used"
+
 if [ -x "${NUCLEUS_TEST_REAL_BIN:-}" ] && command -v sqlite3 >/dev/null; then
   case_ "the real recorder stores one row for a private skill and one count for an unknown name"
   WS="$SCRATCH/ws-real"

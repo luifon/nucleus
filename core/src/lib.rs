@@ -57,6 +57,7 @@ pub mod secret_filter;
 pub mod credential_scan;
 pub mod session_index;
 pub mod session_profile;
+pub mod session_settings;
 pub mod skill_learner;
 pub mod skills;
 pub mod swarm;

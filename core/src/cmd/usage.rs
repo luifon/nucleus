@@ -3,6 +3,11 @@
 //!   nucleus usage refresh           # ingest new transcript bytes (incremental)
 //!   nucleus usage refresh --full    # re-read every transcript from the start
 //!   nucleus usage report --days 30  # totals, top projects, models, agents
+//!   nucleus usage limits            # the newest weekly-limit reading and its age
+//!
+//! `usage limit-reading --workspace <root>` (hidden) is the status line
+//! command of every session Nucleus starts (ADR-049 C4, `usage::limits`):
+//! it writes a reading file and prints the operator's own status line.
 //!
 //! `refresh` is the only writer of `memory/usage.db`; the dashboard spawns
 //! it and the distiller runs it daily. A second concurrent refresh exits
@@ -11,6 +16,7 @@
 use crate::usage;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "usage", about = "Token and estimated-cost accounting for Claude Code and Codex sessions (ADR-034)")]
@@ -39,6 +45,21 @@ enum Cmd {
         #[arg(long, default_value = "all")]
         vendor: String,
     },
+    /// The newest reading of the Claude subscription's weekly limit (from
+    /// the status line of the sessions Nucleus starts), and its age.
+    Limits {
+        #[arg(long)]
+        json: bool,
+    },
+    /// The status line command of the sessions Nucleus starts: reads the
+    /// status line input on stdin, writes one reading file, prints the
+    /// operator's own status line (or a fixed text). Never fails.
+    #[command(hide = true)]
+    LimitReading {
+        /// The Nucleus workspace whose `memory/usage-limits/` gets the file.
+        #[arg(long)]
+        workspace: PathBuf,
+    },
 }
 
 fn tok(n: i64) -> String {
@@ -55,11 +76,20 @@ fn tok(n: i64) -> String {
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
-    crate::init_tracing();
     let cli = Cli::parse_from(args);
+    if let Cmd::LimitReading { workspace } = &cli.cmd {
+        // Runs inside every session, many times: no logging (its stdout is
+        // the status line), no settings, no database.
+        let input = usage::limits::read_input();
+        print!("{}", usage::limits::status_line(workspace, &input, chrono::Utc::now()));
+        return Ok(());
+    }
+    crate::init_tracing();
     let settings = crate::config::Settings::load().context("loading settings")?;
     let root = settings.workspace_root()?;
     match cli.cmd {
+        Cmd::LimitReading { .. } => {}
+        Cmd::Limits { json } => limits_cmd(&root, json).await?,
         Cmd::Refresh { full } => {
             let s = usage::refresh(&root, &settings.usage, usage::RefreshOptions { full }).await?;
             println!(
@@ -168,4 +198,56 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
+    use usage::limits;
+    let pending = limits::pending_files(root);
+    let latest = match usage::open_read_only(root).await? {
+        Some(pool) => {
+            let l = limits::latest(&pool, limits::PROVIDER_CLAUDE).await?;
+            pool.close().await;
+            l
+        }
+        None => None,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "latest": latest, "pending_files": pending }))?);
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    match latest {
+        None => println!("no stored reading of the Claude weekly limit"),
+        Some(r) => {
+            let tz = crate::claude_session::nucleus_tz();
+            let read = chrono::DateTime::parse_from_rfc3339(&r.read_at).map(|t| t.with_timezone(&chrono::Utc)).ok();
+            let age = read.map(|t| format_age(now - t)).unwrap_or_else(|| "unknown".into());
+            let reset = chrono::DateTime::<chrono::Utc>::from_timestamp(r.resets_at, 0)
+                .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string())
+                .unwrap_or_else(|| r.resets_at.to_string());
+            println!("Claude weekly limit: {:.0}% used, resets {reset}", r.used_percent);
+            if let (Some(p), Some(at)) = (r.five_hour_percent, r.five_hour_resets_at) {
+                let at = chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
+                    .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string())
+                    .unwrap_or_default();
+                println!("5-hour window: {p:.0}% used, resets {at}");
+            }
+            println!("read {age} ago ({})", r.read_at);
+        }
+    }
+    if pending > 0 {
+        println!("{pending} reading file(s) wait for `nucleus usage refresh`");
+    }
+    Ok(())
+}
+
+fn format_age(d: chrono::Duration) -> String {
+    let m = d.num_minutes().max(0);
+    if m < 60 {
+        format!("{m} min")
+    } else if m < 48 * 60 {
+        format!("{}h {}min", m / 60, m % 60)
+    } else {
+        format!("{} days", m / (24 * 60))
+    }
 }
