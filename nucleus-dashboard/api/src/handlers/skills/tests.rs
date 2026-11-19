@@ -612,6 +612,8 @@ mod suggestion_routes {
                 agent: None,
                 note: String::new(),
                 quotes: vec!["USER: build before you push".into()],
+                session_kind: nucleus_core::skill_learner::provenance::SourceKind::Operator,
+                agent_message: Some(false),
             }],
             retires: vec![],
         }

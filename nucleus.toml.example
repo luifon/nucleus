@@ -574,9 +574,9 @@ max_runtime_hours = 12
 # [agents]
 # knowledge_max_chars = 12000   # one knowledge file; a longer result is refused
 # size_review_percent = 80      # a file at this share of its limit gets a size review
-# auto_after_accepts = 5        # automatic mode is proposed after N accepts in a row without edits
-# auto_daily_limit = 3          # automatic edits per target per day
-# auto_max_diff_chars = 2000    # largest change an automatic edit may make
+# auto_apply_operator_session_knowledge = false  # knowledge learned from your own sessions applies without your accept (after the checks and the second review); off: it waits for you
+# auto_daily_limit = 3          # learned changes applied by themselves per target per day
+# auto_max_diff_chars = 2000    # largest change of an existing file a learned change may make by itself
 # claude_md_max_chars = 8000    # largest CLAUDE.md a draft-pr engineer may propose
 # codex_bin = "/opt/homebrew/bin/codex"   # the second review; launchd has no PATH (Rule 5)
 # reviewer_timeout_secs = 600

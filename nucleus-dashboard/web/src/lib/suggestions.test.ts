@@ -10,6 +10,8 @@ import {
   splitSuggestions,
   suggestionFromSearch,
   withSuggestion,
+  sourceKindLabel,
+  waitReasonText,
 } from "./suggestions";
 
 function summary(over: Partial<SuggestionSummary> = {}): SuggestionSummary {
@@ -113,4 +115,14 @@ test("a refusal's head line leaves out the problems listed below it", () => {
   expect(refusalHead(`the draft is not valid: ${issues.join("; ")}`, issues)).toBe("the draft is not valid");
   expect(refusalHead("suggestion #3 is rejected, not pending", [])).toBe("suggestion #3 is rejected, not pending");
   expect(refusalHead("other text", issues)).toBe("other text");
+});
+
+describe("learned-change labels (ADR-049 C10)", () => {
+  test("wait reasons and source kinds are code-owned words", () => {
+    expect(waitReasonText("source")).toBe("it comes from a pipeline or agent-message session");
+    expect(waitReasonText("reverted")).toBe("a change of the same target was reverted");
+    expect(sourceKindLabel("pipeline-builder", false)).toBe("pipeline builder");
+    expect(sourceKindLabel("operator", true)).toBe("operator, read an agent message");
+    expect(sourceKindLabel("chat", null)).toBe("chat, agent messages not checked");
+  });
 });

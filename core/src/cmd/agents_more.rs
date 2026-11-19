@@ -1,16 +1,16 @@
-//! `nucleus agents` subcommands of ADR-042 §6 (automatic mode) and §8
-//! (the track record).
+//! `nucleus agents` subcommands of ADR-042 §6 (learned changes, as changed
+//! by ADR-049 C10) and §8 (the track record).
 
 use super::agents::{Env, require_human, require_operator};
 use crate::caller;
 use crate::agents::{pipeline_repos, track_record};
-use crate::skill_learner::{self, auto::{self, TargetKind}, auto_edit};
+use crate::skill_learner::{self, auto_edit};
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 
 #[derive(Subcommand)]
 pub enum MoreCmd {
-    /// Automatic mode per skill or knowledge file (ADR-042 §6).
+    /// Learned changes applied without the operator (ADR-049 C10).
     Auto {
         #[command(subcommand)]
         cmd: AutoCmd,
@@ -75,39 +75,13 @@ pub enum DecisionArg {
 
 #[derive(Subcommand)]
 pub enum AutoCmd {
-    /// Targets with their streak, the proposal and the mode; the latest
-    /// automatic edits.
+    /// The latest learned changes, applied or reverted.
     List,
-    /// Turn automatic mode on (only once code proposed it).
-    On {
-        #[arg(value_enum)]
-        kind: KindArg,
-        name: String,
-    },
-    Off {
-        #[arg(value_enum)]
-        kind: KindArg,
-        name: String,
-    },
-    /// Try every pending suggestion of a target in automatic mode now.
+    /// Decide every undecided pending suggestion now (the nightly pass).
     Run,
-    /// Print the digest of automatic edits not reported yet (and mark them).
+    /// Print the digest of learned changes and reverts not reported yet
+    /// (and mark them).
     Digest,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum KindArg {
-    Skill,
-    Knowledge,
-}
-
-impl From<KindArg> for TargetKind {
-    fn from(k: KindArg) -> Self {
-        match k {
-            KindArg::Skill => TargetKind::Skill,
-            KindArg::Knowledge => TargetKind::Knowledge,
-        }
-    }
 }
 
 /// The production reviewers, chosen by code: Codex (the binary the
@@ -221,52 +195,35 @@ pub(super) async fn run(e: &Env, cmd: MoreCmd) -> Result<()> {
 
 async fn auto_cmd(e: &Env, cmd: AutoCmd) -> Result<()> {
     let pool = skill_learner::open(&e.ws).await?;
-    let n = e.settings.agents.auto_after_accepts;
     match cmd {
         AutoCmd::List => {
-            for t in auto::targets(&pool, n).await? {
-                println!(
-                    "{:<9} {:<28} {:<4} streak {:<3}{}",
-                    t.kind.as_str(),
-                    t.name,
-                    if t.on { "on" } else { "off" },
-                    t.streak,
-                    if t.proposed { "  proposed: nucleus agents auto on <kind> <name>" } else { "" }
-                );
-            }
             for ed in auto_edit::list_edits(&pool, 20).await? {
                 println!(
-                    "edit {:<4} {} {} `{}` (suggestion #{}, {}){}",
+                    "change {:<4} {} {} `{}` (suggestion #{}, {}){}",
                     ed.id,
                     ed.applied_at,
                     ed.kind.as_str(),
                     ed.name,
                     ed.suggestion_id,
                     ed.reviewer,
-                    ed.reverted_at.map(|r| format!(", reverted {r}")).unwrap_or_default()
+                    match (&ed.reverted_at, ed.revert_reason.as_deref()) {
+                        (Some(r), Some("failure")) => format!(", reverted {r} after a failed item"),
+                        (Some(r), _) => format!(", reverted {r}"),
+                        _ => String::new(),
+                    }
                 );
             }
             Ok(())
         }
-        AutoCmd::On { kind, name } => {
-            require_human(&caller::detect(&e.ws).await?, "turn automatic mode on")?;
-            auto::set_mode(&pool, &e.ws, kind.into(), &name, true, n).await?;
-            println!("automatic mode is on for {} `{name}`", TargetKind::from(kind).as_str());
-            Ok(())
-        }
-        AutoCmd::Off { kind, name } => {
-            // Turning it off only restricts: any operator caller may.
-            require_operator(&caller::detect(&e.ws).await?, "turn automatic mode off")?;
-            auto::set_mode(&pool, &e.ws, kind.into(), &name, false, n).await?;
-            println!("automatic mode is off for {} `{name}`", TargetKind::from(kind).as_str());
-            Ok(())
-        }
         AutoCmd::Run => {
-            require_operator(&caller::detect(&e.ws).await?, "run automatic edits")?;
-            let (codex, claude) = reviewers(e, &pool).await?;
+            require_operator(&caller::detect(&e.ws).await?, "run the learned changes")?;
             let roots = crate::skills::LibraryRoots::for_workspace(&e.ws);
-            let r = auto_edit::Reviewers::new(&codex, &claude);
-            for line in auto_edit::process_pending(&e.ws, &pool, &e.settings.agents, &e.registry.profiles, &roots, &r).await {
+            let found = reviewers(e, &pool).await;
+            let r = found.as_ref().ok().map(|(codex, claude)| auto_edit::Reviewers::new(codex, claude));
+            if let Err(err) = &found {
+                println!("no trusted second reviewer ({err:#}); skill changes are not decided");
+            }
+            for line in skill_learner::apply::run(&e.ws, &pool, &e.settings.agents, &e.registry.profiles, &roots, r.as_ref()).await {
                 println!("{line}");
             }
             Ok(())
@@ -274,7 +231,7 @@ async fn auto_cmd(e: &Env, cmd: AutoCmd) -> Result<()> {
         AutoCmd::Digest => {
             match auto_edit::digest(&pool, true).await? {
                 Some((text, _)) => println!("{text}"),
-                None => println!("no automatic edits since the last digest"),
+                None => println!("no learned changes since the last digest"),
             }
             Ok(())
         }

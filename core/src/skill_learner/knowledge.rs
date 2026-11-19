@@ -386,8 +386,8 @@ async fn insert_evidence(conn: &mut sqlx::SqliteConnection, id: i64, e: &NewKnow
     let quotes: Vec<String> =
         e.quotes.iter().map(|q| clip(q, MAX_QUOTE_CHARS)).filter(|q| !q.is_empty()).take(MAX_QUOTES).collect();
     sqlx::query(
-        "INSERT INTO knowledge_evidence (suggestion_id, source, ref, note, quotes, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO knowledge_evidence (suggestion_id, source, ref, note, quotes, created_at, session_kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )
     .bind(id)
     .bind(e.source.as_str())
@@ -395,9 +395,35 @@ async fn insert_evidence(conn: &mut sqlx::SqliteConnection, id: i64, e: &NewKnow
     .bind(clip(&e.note, MAX_TEXT_CHARS))
     .bind(serde_json::to_string(&quotes)?)
     .bind(crate::timestamp::now())
+    .bind(source_kind(e.source).as_str())
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The kind of a knowledge evidence source (ADR-049 C10, stored when it is
+/// filed): a work-log entry is a pipeline result written by code; a
+/// transcript is one of the operator's own sessions (ADR-042 §3.8); the
+/// operator's filing is his; a repository file or the size check has no
+/// session.
+pub fn source_kind(source: KnowledgeSource) -> super::provenance::SourceKind {
+    use super::provenance::SourceKind;
+    match source {
+        KnowledgeSource::Worklog => SourceKind::PipelineOther,
+        KnowledgeSource::Transcript | KnowledgeSource::Manual => SourceKind::Operator,
+        KnowledgeSource::Repository | KnowledgeSource::SizeCheck => SourceKind::Unknown,
+    }
+}
+
+/// The stored evidence sources of knowledge suggestion `id`, for the
+/// provenance of an applied change: `{source, ref, kind}` each.
+pub async fn evidence_sources(pool: &SqlitePool, id: i64) -> Result<Vec<serde_json::Value>> {
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT source, ref, session_kind FROM knowledge_evidence WHERE suggestion_id = ?1 ORDER BY id")
+            .bind(id)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|(s, r, k)| serde_json::json!({ "source": s, "ref": r, "kind": k })).collect())
 }
 
 /// File a new pending suggestion. Refused when one is pending for the same
@@ -445,11 +471,11 @@ pub async fn create(
 }
 
 pub async fn get(pool: &SqlitePool, id: i64) -> Result<Option<KnowledgeSuggestion>> {
-    let Some(r) = sqlx::query("SELECT * FROM knowledge_suggestions WHERE id = ?1").bind(id).fetch_optional(pool).await?
+    let Some(r) = sqlx::query("SELECT id, profile, kind, draft, rationale, base_hash, origin, status, reject_reason, superseded_by, edited, decided_by, created_at, updated_at, decided_at FROM knowledge_suggestions WHERE id = ?1").bind(id).fetch_optional(pool).await?
     else {
         return Ok(None);
     };
-    let ev = sqlx::query("SELECT * FROM knowledge_evidence WHERE suggestion_id = ?1 ORDER BY id").bind(id).fetch_all(pool).await?;
+    let ev = sqlx::query("SELECT id, source, ref, note, quotes, created_at FROM knowledge_evidence WHERE suggestion_id = ?1 ORDER BY id").bind(id).fetch_all(pool).await?;
     let mut evidence = Vec::new();
     for e in &ev {
         let source: String = e.get("source");
@@ -493,7 +519,7 @@ fn from_row(r: &sqlx::sqlite::SqliteRow, evidence: Vec<KnowledgeEvidence>) -> Re
 /// Suggestions with one of `statuses` (all when empty), newest first,
 /// without evidence.
 pub async fn list(pool: &SqlitePool, statuses: &[SuggestionStatus]) -> Result<Vec<KnowledgeSuggestion>> {
-    let rows = sqlx::query("SELECT * FROM knowledge_suggestions ORDER BY id DESC").fetch_all(pool).await?;
+    let rows = sqlx::query("SELECT id, profile, kind, draft, rationale, base_hash, origin, status, reject_reason, superseded_by, edited, decided_by, created_at, updated_at, decided_at FROM knowledge_suggestions ORDER BY id DESC").fetch_all(pool).await?;
     let mut out = Vec::new();
     for r in &rows {
         let s = from_row(r, vec![])?;
@@ -562,17 +588,9 @@ pub async fn reject(pool: &SqlitePool, id: i64, reason: Option<&str>) -> Result<
     if done.rows_affected() == 0 {
         bail!("knowledge suggestion #{id} is not pending");
     }
-    super::auto::record_decision(pool, super::auto::TargetKind::Knowledge, &profile_of(pool, id).await?, false, false).await?;
     Ok(())
 }
 
-async fn profile_of(pool: &SqlitePool, id: i64) -> Result<String> {
-    sqlx::query_scalar("SELECT profile FROM knowledge_suggestions WHERE id = ?1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| anyhow!("there is no knowledge suggestion #{id}"))
-}
 
 /// Replace the draft of a pending suggestion with the operator's text.
 pub async fn edit(pool: &SqlitePool, workspace_root: &Path, limit_chars: usize, profile: &Profile, id: i64, draft: &str) -> Result<()> {
@@ -716,9 +734,6 @@ pub async fn accept(
         },
     )
     .await?;
-    if by == DecidedBy::Operator {
-        super::auto::record_decision(pool, super::auto::TargetKind::Knowledge, &profile.name, true, s.edited).await?;
-    }
     Ok(KnowledgeAccepted { id, profile: profile.name.clone(), path: path.to_string_lossy().into_owned(), commit, previous })
 }
 
@@ -775,20 +790,11 @@ pub async fn sources(pool: &SqlitePool, profile: &str) -> Result<Vec<KnowledgeSo
 }
 
 /// What a retired profile leaves behind (ADR-042 §8, review M3): its
-/// automatic mode off with a new generation (an attempt in flight stops),
-/// and its pending knowledge suggestion rejected. Returns the rejected
-/// suggestion ids.
+/// pending knowledge suggestion rejected (so no learned change of it
+/// applies later). Returns the rejected suggestion ids.
 pub async fn retire_profile_state(pool: &SqlitePool, profile: &str) -> Result<Vec<i64>> {
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query(
-        "INSERT INTO auto_targets (target_kind, name, mode, streak, updated_at, generation) VALUES ('knowledge', ?1, 'off', 0, ?2, 1)
-         ON CONFLICT(target_kind, name) DO UPDATE SET mode = 'off', streak = 0, generation = generation + 1, updated_at = excluded.updated_at",
-    )
-    .bind(profile)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await?;
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM knowledge_suggestions WHERE profile = ?1 AND status = 'pending'")
         .bind(profile)
         .fetch_all(&mut *tx)
@@ -957,24 +963,14 @@ mod tests {
         assert!(!no_added_text(live, live).is_empty(), "no change is not a size review");
     }
 
-    /// Review M3: a retirement turns automatic mode off with a new
-    /// generation and closes the pending suggestion.
+    /// Review M3: a retirement closes the pending suggestion.
     #[tokio::test]
-    async fn a_retired_profile_keeps_no_automation_state() {
+    async fn a_retired_profile_keeps_no_pending_suggestion() {
         let (d, pool) = ws().await;
         let p = engineer("widget");
-        for _ in 0..5 {
-            super::super::auto::record_decision(&pool, super::super::auto::TargetKind::Knowledge, "widget", true, false).await.unwrap();
-        }
-        super::super::auto::set_mode(&pool, d.path(), super::super::auto::TargetKind::Knowledge, "widget", true, 5).await.unwrap();
-        let (_, before) = super::super::auto::mode_and_generation(&pool, super::super::auto::TargetKind::Knowledge, "widget").await.unwrap();
         let id = create(&pool, d.path(), 12_000, &p, &new(KnowledgeKind::First, "Use `make check`.")).await.unwrap();
         assert_eq!(retire_profile_state(&pool, "widget").await.unwrap(), vec![id]);
-        let (on, after) = super::super::auto::mode_and_generation(&pool, super::super::auto::TargetKind::Knowledge, "widget").await.unwrap();
-        assert!(!on && after > before);
         assert_eq!(get(&pool, id).await.unwrap().unwrap().status, SuggestionStatus::Rejected);
-        let t = super::super::auto::target(&pool, super::super::auto::TargetKind::Knowledge, "widget", 5).await.unwrap();
-        assert_eq!(t.streak, 0);
     }
 
     /// Review M1: content a Markdown reader does not see is refused at

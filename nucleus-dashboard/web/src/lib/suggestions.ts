@@ -17,6 +17,8 @@ import type {
   SuggestionSummary,
 } from "@/lib/api/skills";
 import { gitSummary, type ResultSummary } from "@/lib/skills";
+import type { SourceKind } from "@/lib/api/generated/SourceKind";
+import type { WaitReason } from "@/lib/api/generated/WaitReason";
 
 /** The query parameter of the deep link `/skills?suggestion=<id>`. */
 export const SUGGESTION_PARAM = "suggestion";
@@ -83,6 +85,38 @@ export function statusKind(status: SuggestionStatus): StatusKind {
     case "superseded":
       return "idle";
   }
+}
+
+/** Why a learned change waits for the operator (ADR-049 C10); the same
+ *  words as `WaitReason::text` in core. */
+export function waitReasonText(w: WaitReason): string {
+  switch (w) {
+    case "check":
+      return "a check failed";
+    case "review":
+      return "the second review did not accept it";
+    case "source":
+      return "it comes from a pipeline or agent-message session";
+    case "caller":
+      return "a pipeline or agent-message session filed it";
+    case "reverted":
+      return "a change of the same target was reverted";
+    case "operator-sessions":
+      return "it was learned from your own sessions";
+    case "always":
+      return "this kind of change always waits";
+    case "earlier":
+      return "filed before automatic application";
+  }
+}
+
+/** The stored kind of an evidence session, with whether it read an agent
+ *  message (null: not checked). */
+export function sourceKindLabel(kind: SourceKind, agentMessage: boolean | null): string {
+  const k = kind.replace(/-/g, " ");
+  if (agentMessage === true) return `${k}, read an agent message`;
+  if (agentMessage === null) return `${k}, agent messages not checked`;
+  return k;
 }
 
 export function evidenceSourceLabel(source: EvidenceSource): string {

@@ -22,6 +22,8 @@ import {
   acceptConfirmText,
   describeAccept,
   evidenceSourceLabel,
+  sourceKindLabel,
+  waitReasonText,
   kindLabel,
   liveSkillNote,
   oneLine,
@@ -388,6 +390,7 @@ function Facts({ s, onOpen }: { s: Suggestion; onOpen: (id: number) => void }) {
         </span>
         <span>writes {skillFilePath(s.name)}</span>
         {s.edited && <span>draft edited by you</span>}
+        {s.status === "pending" && s.wait_reason && <span>waits for you: {waitReasonText(s.wait_reason)}</span>}
         {s.decided_at && (
           <span>
             {s.status} {shortDate(s.decided_at)}
@@ -438,6 +441,7 @@ function Evidence({ s }: { s: Suggestion }) {
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[var(--color-nucleus-faint)]">
                 <code className="text-[var(--color-nucleus-text)]">{e.session_id ?? "(no session)"}</code>
                 <span>{evidenceSourceLabel(e.source)}</span>
+                <span>{sourceKindLabel(e.session_kind, e.agent_message)}</span>
                 {e.agent && <span>{e.agent}</span>}
                 <span>{shortDate(e.created_at)}</span>
               </div>

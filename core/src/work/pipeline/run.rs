@@ -56,6 +56,13 @@ pub(super) async fn step_building(ctx: &Ctx, run: &Run) -> Result<()> {
     }
     let items = store::items(&ctx.db, run.id).await?;
     if let Some(f) = items.iter().find(|i| i.state == ItemState::Failed.as_str()) {
+        // ADR-049 C10 (rule D10.3): revert the learned changes this failure
+        // is linked to, before the run stops. A failure here never stops
+        // the block.
+        let failed = crate::skill_learner::apply::FailedItem { repo: &run.repo, run_id: run.id, item_seq: f.seq };
+        if let Err(e) = crate::skill_learner::apply::revert_on_failure(&ctx.ws, &ctx.tasks_db, failed).await {
+            tracing::warn!("work: reverting learned changes after run {} item {} failed: {e:#}", run.id, f.seq);
+        }
         let why = format!("item {} failed: {}", f.seq, f.error.as_deref().unwrap_or("no reason recorded"));
         return run_states::block(ctx, run, RS::Building, RE::ItemFailed, &why).await;
     }

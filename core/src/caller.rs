@@ -271,8 +271,22 @@ pub fn current_turn_hop_of(transcript: &str) -> u8 {
         .rposition(|v| v["type"] == "system" && v["subtype"] == "turn_duration")
         .map(|i| i + 1)
         .unwrap_or(0);
+    hop_of_records(&records[start..])
+}
+
+/// The highest `hop:` of an agent message in any turn of a transcript
+/// (ADR-049 C10: the provenance of a learned change).
+pub fn any_turn_hop_of(transcript: &str) -> u8 {
+    let records: Vec<serde_json::Value> = transcript
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    hop_of_records(&records)
+}
+
+fn hop_of_records(records: &[serde_json::Value]) -> u8 {
     let mut hop = 0u8;
-    for v in &records[start..] {
+    for v in records {
         let text: Option<String> = match v["type"].as_str() {
             Some("user") if v["isMeta"] != true => match &v["message"]["content"] {
                 serde_json::Value::String(s) => Some(s.clone()),

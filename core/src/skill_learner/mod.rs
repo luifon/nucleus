@@ -33,11 +33,13 @@
 //! Losing this file loses the pending suggestions and makes the next sweep
 //! review every session again. It is not rebuilt from anything.
 
+pub mod apply;
 pub mod auto;
 pub mod auto_edit;
 pub mod candidates;
 pub mod knowledge;
 pub mod ledger;
+pub mod provenance;
 pub mod skill_text;
 pub mod suggestions;
 pub mod uses;
@@ -420,6 +422,37 @@ crate::migrate::Migration {
     version: 13,
     name: "adr049-skill-uses-once",
     step: crate::migrate::Step::Rust(uses::migrate_v13),
+},
+// ADR-049 C10: learned changes apply without the operator's accept by the
+// rules in `apply`. The provenance of each piece of evidence (the source
+// session's kind, whether it read an agent message); why a suggestion
+// waits; the provenance, repository and revert reason of each applied
+// change; the reviewed text of each second review. Suggestions pending at
+// this migration wait as before (`earlier`). The per-target automatic mode
+// of ADR-042 §6.5 is removed with its table.
+crate::migrate::Migration {
+    version: 14,
+    name: "adr049-learned-changes",
+    step: crate::migrate::Step::Sql(
+        "ALTER TABLE suggestion_evidence ADD COLUMN session_kind TEXT;
+        ALTER TABLE suggestion_evidence ADD COLUMN agent_message INTEGER;
+        ALTER TABLE knowledge_evidence ADD COLUMN session_kind TEXT;
+        ALTER TABLE knowledge_evidence ADD COLUMN agent_message INTEGER;
+        ALTER TABLE suggestions ADD COLUMN wait_reason TEXT;
+        ALTER TABLE suggestions ADD COLUMN wait_detail TEXT;
+        ALTER TABLE knowledge_suggestions ADD COLUMN wait_reason TEXT;
+        ALTER TABLE knowledge_suggestions ADD COLUMN wait_detail TEXT;
+        ALTER TABLE auto_edits ADD COLUMN provenance TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE auto_edits ADD COLUMN repository TEXT;
+        ALTER TABLE auto_edits ADD COLUMN revert_reason TEXT;
+        ALTER TABLE auto_edits ADD COLUMN revert_ref TEXT;
+        ALTER TABLE auto_edits ADD COLUMN revert_error TEXT;
+        ALTER TABLE auto_reviews ADD COLUMN draft_hash TEXT;
+        UPDATE auto_edits SET revert_reason = 'operator' WHERE reverted_at IS NOT NULL;
+        UPDATE suggestions SET wait_reason = 'earlier' WHERE status = 'pending';
+        UPDATE knowledge_suggestions SET wait_reason = 'earlier' WHERE status = 'pending';
+        DROP TABLE IF EXISTS auto_targets",
+    ),
 }];
 
 /// This database and its migrations (ADR-043).

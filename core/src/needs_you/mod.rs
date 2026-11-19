@@ -15,8 +15,8 @@
 //! Sources read the work items (ADR-036), the skill suggestions (ADR-038),
 //! the lead questions of work runs in planning, the approval requests
 //! (ADR-040, ADR-041 delete escalations included), the knowledge
-//! suggestions, monthly agent reviews and automatic edits of the last 24
-//! hours (ADR-042); the reminders crate adds the failed reminder fires
+//! suggestions that wait, monthly agent reviews and learned changes reverted
+//! after a failed item (ADR-042, ADR-049 C10); the reminders crate adds the failed reminder fires
 //! (ADR-006), and the ADR-045 login items come from the locked-broker store
 //! (`broker::alert`) and the login client's record
 //! ([`sources::BrokerLogins`]). Job applications
@@ -54,8 +54,8 @@ pub enum Kind {
     KnowledgeSuggestion,
     /// ADR-042 monthly agent track-record reviews.
     AgentReview,
-    /// ADR-042 §6 automatic edits of a skill or of an agent's knowledge, in
-    /// the last 24 hours: kept unless the operator reverts one.
+    /// ADR-049 C10: learned changes reverted after a failed item (or that
+    /// could not be reverted), for a few days.
     AutoEdit,
     /// ADR-047 §5 vault sync conflicts the resolver could not merge.
     VaultConflict,
@@ -82,7 +82,7 @@ impl Kind {
             Kind::SkillSuggestion => "skill suggestion",
             Kind::KnowledgeSuggestion => "knowledge suggestion",
             Kind::AgentReview => "agent review",
-            Kind::AutoEdit => "automatic edit",
+            Kind::AutoEdit => "learned change",
             Kind::VaultConflict => "vault conflict",
             Kind::Backup => "backup",
             Kind::FailedFire => "reminder",
@@ -162,16 +162,18 @@ pub enum Pending {
     /// The lead of a work run asked and waits for the
     /// operator's reply (ADR-036): a session's open question.
     WorkQuestion { item: i64 },
-    /// ADR-038: a pending skill suggestion (`patch` for a patch of an
-    /// existing skill).
-    SkillSuggestion { id: i64, patch: bool },
-    /// ADR-042: a pending knowledge suggestion.
-    KnowledgeSuggestion { id: i64 },
+    /// ADR-038, ADR-049 C10: a learned skill change that waits for the
+    /// operator (`patch` for a patch of an existing skill), and why.
+    SkillSuggestion { id: i64, patch: bool, why: crate::skill_learner::apply::WaitReason },
+    /// ADR-042, ADR-049 C10: a learned knowledge change that waits, and why.
+    KnowledgeSuggestion { id: i64, why: crate::skill_learner::apply::WaitReason },
     /// ADR-042: a monthly review recommendation waiting for a decision.
     AgentReview { id: i64, verdict: ReviewVerdict },
-    /// ADR-042 §6: automatic edit `id`, applied in the last 24 hours and not
-    /// reverted (the daily digest of automatic edits).
-    AutoEdit { id: i64, target: AutoEditTarget },
+    /// ADR-049 C10 (rule D10.3): learned change `id` was reverted after a
+    /// failed item (`reverted`), or a failure is linked to it and the
+    /// revert could not be done (`!reverted`). Shown for a few days, once
+    /// per change.
+    AutoEdit { id: i64, target: AutoEditTarget, reverted: bool },
     /// ADR-047 §5: open row `id` of `vault_sync.db` `conflicts`. The note's
     /// path never reaches the line.
     VaultConflict { id: i64 },
@@ -314,15 +316,15 @@ impl Pending {
                 format!("answer on work item #{item}"),
                 format!("/work?item={item}"),
             ),
-            Pending::SkillSuggestion { id, patch } => w(
+            Pending::SkillSuggestion { id, patch, why } => w(
                 id,
-                if patch { "skill patch pending".into() } else { "new skill pending".into() },
+                format!("{} waits: {}", if patch { "skill patch" } else { "new skill" }, why.text()),
                 format!("accept or reject suggestion #{id}"),
                 format!("/skills?suggestion={id}"),
             ),
-            Pending::KnowledgeSuggestion { id } => w(
+            Pending::KnowledgeSuggestion { id, why } => w(
                 id,
-                "knowledge change pending".into(),
+                format!("knowledge change waits: {}", why.text()),
                 format!("accept or reject knowledge suggestion #{id}"),
                 format!("/agents?knowledge={id}"),
             ),
@@ -332,13 +334,15 @@ impl Pending {
                 format!("decide on review #{id}"),
                 format!("/agents?review={id}"),
             ),
-            Pending::AutoEdit { id, target } => w(
+            Pending::AutoEdit { id, target, reverted } => w(
                 id,
-                match target {
-                    AutoEditTarget::Skill => "a skill was changed automatically".into(),
-                    AutoEditTarget::Knowledge => "an agent's knowledge was changed automatically".into(),
+                match (target, reverted) {
+                    (AutoEditTarget::Skill, true) => "a learned skill change was reverted after a failed item".into(),
+                    (AutoEditTarget::Knowledge, true) => "a learned knowledge change was reverted after a failed item".into(),
+                    (AutoEditTarget::Skill, false) => "a learned skill change linked to a failed item could not be reverted".into(),
+                    (AutoEditTarget::Knowledge, false) => "a learned knowledge change linked to a failed item could not be reverted".into(),
                 },
-                format!("keep it, or undo it with `nucleus skills revert {id}`"),
+                if reverted { "nothing to do; a new change of it will wait for you".to_string() } else { format!("check the file, then undo it with `nucleus skills revert {id}`") },
                 format!("/agents?auto_edit={id}"),
             ),
             Pending::VaultConflict { id } => w(
@@ -631,7 +635,7 @@ mod tests {
                 "skill suggestions",
                 "knowledge suggestions",
                 "agent reviews",
-                "automatic edits",
+                "learned changes",
                 "vault conflicts",
                 "off-site backup",
                 "job applications"
@@ -687,24 +691,24 @@ mod tests {
                 "question #16 · the lead waits for your reply → answer on work item #16",
             ),
             (
-                Pending::SkillSuggestion { id: 7, patch: false },
-                "skill suggestion #7 · new skill pending → accept or reject suggestion #7",
+                Pending::SkillSuggestion { id: 7, patch: false, why: crate::skill_learner::apply::WaitReason::Source },
+                "skill suggestion #7 · new skill waits: it comes from a pipeline or agent-message session → accept or reject suggestion #7",
             ),
             (
-                Pending::KnowledgeSuggestion { id: 8 },
-                "knowledge suggestion #8 · knowledge change pending → accept or reject knowledge suggestion #8",
+                Pending::KnowledgeSuggestion { id: 8, why: crate::skill_learner::apply::WaitReason::Check },
+                "knowledge suggestion #8 · knowledge change waits: a check failed → accept or reject knowledge suggestion #8",
             ),
             (
                 Pending::AgentReview { id: 9, verdict: ReviewVerdict::Merge },
                 "agent review #9 · monthly review recommends merge → decide on review #9",
             ),
             (
-                Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill },
-                "automatic edit #11 · a skill was changed automatically → keep it, or undo it with `nucleus skills revert 11`",
+                Pending::AutoEdit { id: 11, target: AutoEditTarget::Skill, reverted: true },
+                "learned change #11 · a learned skill change was reverted after a failed item → nothing to do; a new change of it will wait for you",
             ),
             (
-                Pending::AutoEdit { id: 12, target: AutoEditTarget::Knowledge },
-                "automatic edit #12 · an agent's knowledge was changed automatically → keep it, or undo it with `nucleus skills revert 12`",
+                Pending::AutoEdit { id: 12, target: AutoEditTarget::Knowledge, reverted: false },
+                "learned change #12 · a learned knowledge change linked to a failed item could not be reverted → check the file, then undo it with `nucleus skills revert 12`",
             ),
             (
                 Pending::VaultConflict { id: 6 },
@@ -791,7 +795,7 @@ mod tests {
         let sources: Vec<Box<dyn Source>> = vec![Box::new(Fixed(
             "s",
             vec![
-                Entry::new(Pending::SkillSuggestion { id: 3, patch: true }).with_source_text(long),
+                Entry::new(Pending::SkillSuggestion { id: 3, patch: true, why: crate::skill_learner::apply::WaitReason::Review }).with_source_text(long),
                 // A kind without a source label never shows source text.
                 Entry::new(Pending::WorkStopped { item: 2, stop: WorkStop::Failed }).with_source_text("MODEL TEXT"),
             ],

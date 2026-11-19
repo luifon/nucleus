@@ -44,8 +44,11 @@ function review(over: Partial<SuggestionReview["suggestion"]> = {}, rest: Partia
           note: "",
           quotes: ["USER: build before you push"],
           created_at: "2026-11-03T15:00:00.000Z",
+          session_kind: "operator",
+          agent_message: false,
         },
       ],
+      wait_reason: "earlier",
       ...over,
     },
     draft_hash: "ab".repeat(32),
@@ -83,6 +86,20 @@ describe("a pending suggestion", () => {
     const b = buttons(html);
     expect(b).toEqual(expect.arrayContaining(["accept", "reject", "edit draft", "rendered", "raw"]));
     expect(b).not.toContain("changes from the live skill");
+  });
+
+  test("a waiting change shows why it waits and each source's stored kind (ADR-049 C10)", () => {
+    const html = screen(review({ wait_reason: "source" }));
+    expect(html).toContain("waits for you: it comes from a pipeline or agent-message session");
+    expect(html).toContain(">operator<");
+    const builder = screen(
+      review({
+        evidence: [
+          { id: 1, session_id: "sess-0002", source: "transcript", agent: "engineer-acme", note: "", quotes: [], created_at: "2026-11-03T15:00:00.000Z", session_kind: "pipeline-builder", agent_message: null },
+        ],
+      }),
+    );
+    expect(builder).toContain("pipeline builder, agent messages not checked");
   });
 
   test("the raw view shows the SKILL.md text as stored", () => {

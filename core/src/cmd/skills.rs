@@ -309,6 +309,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 _ => bail!("give either --file or --edits"),
             };
             let pool = skill_learner::open(&ws).await?;
+            // ADR-049 C10 rule 4: whether this suggestion may apply by
+            // itself is decided by the caller's kind from the process tree,
+            // never by an argument or this command's environment.
+            let tasks = skill_learner::provenance::tasks_store(&ws).await;
+            let from = skill_learner::provenance::caller_kind(&caller, tasks.as_ref(), &ws).await;
             let s = NewSuggestion {
                 kind: match kind {
                     KindArg::Create => SuggestionKind::Create,
@@ -327,11 +332,18 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     agent: caller.agent.clone(),
                     note: String::new(),
                     quotes,
+                    session_kind: from.kind,
+                    agent_message: from.agent_message,
                 }],
                 retires: vec![],
             };
             let id = suggestions::create(&pool, &ws, &roots, &s).await?;
-            println!("filed suggestion #{id} ({} {}). The operator decides it: nucleus skills suggestions show {id}", s.kind.as_str(), s.name);
+            let next = if skill_learner::provenance::allows_auto(std::slice::from_ref(&from)) {
+                "The learner's next run applies it when its checks and the second review pass; otherwise it waits for the operator"
+            } else {
+                "It waits for the operator (a pipeline or agent-message caller)"
+            };
+            println!("filed suggestion #{id} ({} {}). {next}: nucleus skills suggestions show {id}", s.kind.as_str(), s.name);
             Ok(())
         }
     }

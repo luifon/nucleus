@@ -155,6 +155,9 @@ pub struct Evidence {
     /// Short excerpts of the session's turns.
     pub quotes: Vec<String>,
     pub created_at: String,
+    /// The source session's kind, stored when it was filed (ADR-049 C10).
+    pub session_kind: super::provenance::SourceKind,
+    pub agent_message: Option<bool>,
 }
 
 /// A suggestion with its full draft and evidence.
@@ -191,6 +194,9 @@ pub struct Suggestion {
     pub updated_at: String,
     pub decided_at: Option<String>,
     pub evidence: Vec<Evidence>,
+    /// Why it waits for the operator (ADR-049 C10); null while the learner
+    /// has not decided it yet, and for decided suggestions.
+    pub wait_reason: Option<super::apply::WaitReason>,
 }
 
 /// A suggestion without its draft, for lists.
@@ -222,6 +228,12 @@ pub struct NewEvidence {
     pub agent: Option<String>,
     pub note: String,
     pub quotes: Vec<String>,
+    /// The source session's kind, decided by code when the learner or the
+    /// command files it (`super::provenance`); `Unknown` without a session.
+    pub session_kind: super::provenance::SourceKind,
+    /// The source session holds a turn that read an agent message; `None`:
+    /// not known.
+    pub agent_message: Option<bool>,
 }
 
 /// A suggestion to file.
@@ -649,8 +661,8 @@ fn evidence_quotes(quotes: &[String]) -> String {
 
 async fn insert_evidence(conn: &mut sqlx::SqliteConnection, suggestion_id: i64, e: &NewEvidence) -> Result<()> {
     sqlx::query(
-        "INSERT INTO suggestion_evidence (suggestion_id, session_id, source, agent, note, quotes, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO suggestion_evidence (suggestion_id, session_id, source, agent, note, quotes, created_at, session_kind, agent_message)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )
     .bind(suggestion_id)
     .bind(e.session_id.as_deref())
@@ -659,6 +671,8 @@ async fn insert_evidence(conn: &mut sqlx::SqliteConnection, suggestion_id: i64, 
     .bind(clip(&e.note, MAX_TEXT_CHARS))
     .bind(evidence_quotes(&e.quotes))
     .bind(crate::timestamp::now())
+    .bind(e.session_kind.as_str())
+    .bind(e.agent_message.map(i64::from))
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -700,6 +714,18 @@ async fn check_rejected(conn: &mut sqlx::SqliteConnection, s: &NewSuggestion) ->
             reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()
         ),
     }
+}
+
+/// Whether `table` has `column` (a store read before a migration).
+pub(crate) async fn has_column(pool: &SqlitePool, table: &str, column: &str) -> bool {
+    // The table's stored definition (ALTER TABLE ADD COLUMN extends it).
+    let sql: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .bind(table)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    sql.is_some_and(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == column))
 }
 
 /// File a new pending suggestion. Refused when another suggestion for the
@@ -819,8 +845,8 @@ pub async fn revise(
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO suggestion_evidence (suggestion_id, session_id, source, agent, note, quotes, created_at)
-         SELECT ?2, session_id, source, agent, note, quotes, created_at
+        "INSERT INTO suggestion_evidence (suggestion_id, session_id, source, agent, note, quotes, created_at, session_kind, agent_message)
+         SELECT ?2, session_id, source, agent, note, quotes, created_at, session_kind, agent_message
            FROM suggestion_evidence WHERE suggestion_id = ?1 ORDER BY id",
     )
     .bind(old_id)
@@ -885,17 +911,42 @@ pub async fn list(pool: &SqlitePool, statuses: &[SuggestionStatus]) -> Result<Ve
 
 /// One suggestion with its draft and evidence.
 pub async fn get(pool: &SqlitePool, id: i64) -> Result<Option<Suggestion>> {
-    let Some(r) = sqlx::query("SELECT * FROM suggestions WHERE id = ?1").bind(id).fetch_optional(pool).await?
+    // Named columns, never `SELECT *`: a cached statement whose table gained
+    // columns since (a migration on another connection) would decode the
+    // row with the old column list. `retires` exists from migration 4 (a
+    // store read-only before it has none).
+    let retires_col = if has_column(pool, "suggestions", "retires").await { "retires" } else { "'[]' AS retires" };
+    let Some(r) = sqlx::query(&format!(
+        "SELECT id, kind, name, draft, rationale, base_hash, origin, status, reject_reason, superseded_by,
+                overrides_rejected, why_new, edited, created_at, updated_at, decided_at, {retires_col}
+           FROM suggestions WHERE id = ?1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
     else {
         return Ok(None);
     };
-    let ev = sqlx::query(
-        "SELECT id, session_id, source, agent, note, quotes, created_at
-           FROM suggestion_evidence WHERE suggestion_id = ?1 ORDER BY id",
-    )
+    // The provenance columns exist from migration 14; a store read-only
+    // before it (the dashboard, `show`) is read without them. Checked with
+    // the table's own column list: a statement that fails to prepare on a
+    // missing column must not be tried on the connection.
+    let migrated = has_column(pool, "suggestions", "wait_reason").await;
+    let ev = sqlx::query(if migrated {
+        "SELECT id, session_id, source, agent, note, quotes, created_at, session_kind, agent_message
+           FROM suggestion_evidence WHERE suggestion_id = ?1 ORDER BY id"
+    } else {
+        "SELECT id, session_id, source, agent, note, quotes, created_at, NULL AS session_kind, NULL AS agent_message
+           FROM suggestion_evidence WHERE suggestion_id = ?1 ORDER BY id"
+    })
     .bind(id)
     .fetch_all(pool)
     .await?;
+    let wait_reason: Option<String> = if migrated {
+        sqlx::query_scalar("SELECT wait_reason FROM suggestions WHERE id = ?1").bind(id).fetch_one(pool).await?
+    } else {
+        None
+    };
     let mut evidence = Vec::new();
     for e in &ev {
         let source: String = e.get("source");
@@ -908,6 +959,12 @@ pub async fn get(pool: &SqlitePool, id: i64) -> Result<Option<Suggestion>> {
             note: e.get("note"),
             quotes: serde_json::from_str(&quotes).unwrap_or_default(),
             created_at: e.get("created_at"),
+            // A store read before migration 14 has neither column.
+            session_kind: e
+                .get::<Option<String>, _>("session_kind")
+                .map(|k| super::provenance::SourceKind::parse(&k))
+                .unwrap_or(super::provenance::SourceKind::Unknown),
+            agent_message: e.get::<Option<i64>, _>("agent_message").map(|v| v != 0),
         });
     }
     let kind: String = r.get("kind");
@@ -938,6 +995,7 @@ pub async fn get(pool: &SqlitePool, id: i64) -> Result<Option<Suggestion>> {
         updated_at: r.get("updated_at"),
         decided_at: r.get("decided_at"),
         evidence,
+        wait_reason: wait_reason.and_then(|w| super::apply::WaitReason::parse(&w)),
     }))
 }
 
@@ -1063,8 +1121,6 @@ pub async fn reject(pool: &SqlitePool, id: i64, reason: Option<&str>) -> Result<
         bail!("suggestion #{id} is not pending");
     }
     tx.commit().await?;
-    let name: String = sqlx::query_scalar("SELECT name FROM suggestions WHERE id = ?1").bind(id).fetch_one(pool).await?;
-    super::auto::record_decision(pool, super::auto::TargetKind::Skill, &name, false, false).await?;
     Ok(())
 }
 
@@ -1201,11 +1257,7 @@ pub async fn accept(
 }
 
 /// [`accept`] by a Claude session the operator started (ADR-038 lets it
-/// accept): the same checks and write, but it does not count toward the
-/// streak that proposes automatic mode (ADR-042 §6.5). Only the operator's
-/// own decisions at a terminal or on the dashboard count; a session that
-/// read outside text must not build the proposal by accepting its own
-/// suggestions.
+/// accept): the same checks and write.
 pub async fn accept_by_session(
     pool: &SqlitePool,
     workspace_root: &Path,
@@ -1228,15 +1280,11 @@ pub async fn accept_locked(
     draft_hash: &str,
     library: &super::LibraryLock,
 ) -> Result<AcceptOutcome> {
-    let edited = get(pool, id).await?.map(|s| s.edited).unwrap_or(false);
-    let out = accept_inner(pool, workspace_root, roots, id, draft_hash, library).await?;
-    // The operator's decision counts toward automatic mode (ADR-042 §6.5).
-    super::auto::record_decision(pool, super::auto::TargetKind::Skill, &out.name, true, edited).await?;
-    Ok(out)
+    accept_inner(pool, workspace_root, roots, id, draft_hash, library).await
 }
 
-/// [`accept_locked`] for an automatic edit (ADR-042 §6): the same checks
-/// and write, without counting as an operator decision.
+/// [`accept_locked`] for a learned change applied by itself
+/// (`super::apply`): the same checks and write.
 pub async fn accept_locked_auto(
     pool: &SqlitePool,
     workspace_root: &Path,
@@ -1387,6 +1435,8 @@ mod tests {
             agent: None,
             note: "the operator corrected the deploy order".into(),
             quotes: vec!["USER: build before you push".into()],
+            session_kind: crate::skill_learner::provenance::SourceKind::Operator,
+            agent_message: Some(false),
         }
     }
 

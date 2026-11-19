@@ -760,12 +760,14 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         Err(e) => run.fail(format!("the monthly agent review failed: {e:#}")),
     }
 
-    // ADR-042 §6: pending suggestions of targets in automatic mode, after
-    // the second review and the code checks; then the digest of the edits.
-    // The reviewer is chosen by code: the Codex binary the operator
-    // recorded (`nucleus agents trust reviewer`). An unrecorded or changed
-    // binary stops the automatic edits for this run; suggestions wait.
-    use nucleus_core::skill_learner::auto_edit;
+    // ADR-049 C10: every undecided pending suggestion is applied when its
+    // rule allows it and its checks pass, or marked to wait for the
+    // operator (`skill_learner::apply`). The second reviewer is chosen by
+    // code: the Codex binary the operator recorded (`nucleus agents trust
+    // reviewer`), Claude as its fallback. Without a recorded reviewer, skill
+    // changes are not decided this run (knowledge from pipeline results
+    // needs no review).
+    use nucleus_core::skill_learner::{apply, auto_edit};
     let codex = auto_edit::CodexReviewer::trusted(
         &pool,
         &workspace_root,
@@ -773,30 +775,19 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
         Duration::from_secs(settings.agents.reviewer_timeout_secs.max(30)),
     )
     .await;
-    match codex {
-        Ok(codex) => {
-            let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
-            let roots = skills::LibraryRoots::for_workspace(workspace_root);
-            let reviewers = auto_edit::Reviewers::new(&codex, &claude);
-            for line in auto_edit::process_pending(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, &reviewers).await {
-                tracing::info!("learn: {line}");
-                run.lines.push(line);
-            }
-        }
-        Err(e) => {
-            // Only worth a line when some target is in automatic mode.
-            let any_on = nucleus_core::skill_learner::auto::targets(&pool, settings.agents.auto_after_accepts)
-                .await
-                .map(|t| t.iter().any(|t| t.on))
-                .unwrap_or(false);
-            if any_on {
-                run.lines.push(format!("automatic edits did not run: {e:#}"));
-            }
-        }
+    let claude = auto_edit::ClaudeReviewer { workspace_root: workspace_root.to_path_buf(), claude: settings.claude.clone() };
+    let reviewers = codex.as_ref().ok().map(|c| auto_edit::Reviewers::new(c, &claude));
+    if let Err(e) = &codex {
+        run.lines.push(format!("learned skill changes were not decided: no trusted second reviewer ({e:#})"));
     }
-    // The operator sees each automatic edit for a day in the "what needs
-    // you" list and its daily message (ADR-046, `needs_you::sources::AutoEdits`);
-    // `nucleus agents auto digest` prints the terminal digest.
+    let roots = skills::LibraryRoots::for_workspace(workspace_root);
+    for line in apply::run(workspace_root, &pool, &settings.agents, &registry.profiles, &roots, reviewers.as_ref()).await {
+        tracing::info!("learn: {line}");
+        run.lines.push(line);
+    }
+    // The operator sees each change that waits, and each revert after a
+    // failed item, in the "what needs you" list and its daily message
+    // (ADR-046); `nucleus agents auto digest` prints the terminal digest.
 }
 
 /// The archive step: nothing while the record of skill use looks broken

@@ -148,8 +148,11 @@ async fn behind_is_empty<T>(
     Ok(Vec::new())
 }
 
-/// ADR-038 pending skill suggestions, with their rationale as source text
-/// (dashboard only).
+/// ADR-038 skill suggestions that wait for the operator (ADR-049 C10: a
+/// failed check, a refused review, a pipeline or agent-message source or
+/// caller, a reverted target, a kind that always waits, or filed before),
+/// with their rationale as source text (dashboard only). A suggestion the
+/// learner has not decided yet is not listed: it may apply by itself.
 pub struct SkillSuggestions {
     pub workspace_root: PathBuf,
 }
@@ -166,15 +169,22 @@ impl Source for SkillSuggestions {
             return Ok(Vec::new());
         };
         let list = suggestions::list(&pool, &[SuggestionStatus::Pending]).await;
+        let waits = wait_reasons(&pool, "suggestions").await;
         pool.close().await;
-        Ok(behind_is_empty(&self.workspace_root, behind, list).await?
-            .into_iter()
-            .map(|s| {
-                Entry::new(Pending::SkillSuggestion { id: s.id, patch: s.kind == SuggestionKind::Patch })
-                    .with_source_text(s.rationale)
-                    .since(s.created_at)
-            })
-            .collect())
+        let read = list.and_then(|l| {
+            let waits = waits?;
+            Ok(l.into_iter()
+                .filter_map(|s| {
+                    let why = *waits.get(&s.id)?;
+                    Some(
+                        Entry::new(Pending::SkillSuggestion { id: s.id, patch: s.kind == SuggestionKind::Patch, why })
+                            .with_source_text(s.rationale)
+                            .since(s.created_at),
+                    )
+                })
+                .collect())
+        });
+        behind_is_empty(&self.workspace_root, behind, read).await
     }
 }
 
@@ -325,11 +335,18 @@ impl Source for KnowledgeSuggestions {
             return Ok(Vec::new());
         };
         let list = knowledge::list(&pool, &[SuggestionStatus::Pending]).await;
+        let waits = wait_reasons(&pool, "knowledge_suggestions").await;
         pool.close().await;
-        Ok(behind_is_empty(&self.workspace_root, behind, list.map_err(Into::into)).await?
-            .into_iter()
-            .map(|k| Entry::new(Pending::KnowledgeSuggestion { id: k.id }).with_source_text(k.rationale).since(k.created_at))
-            .collect())
+        let read = list.map_err(anyhow::Error::from).and_then(|l| {
+            let waits = waits?;
+            Ok(l.into_iter()
+                .filter_map(|k| {
+                    let why = *waits.get(&k.id)?;
+                    Some(Entry::new(Pending::KnowledgeSuggestion { id: k.id, why }).with_source_text(k.rationale).since(k.created_at))
+                })
+                .collect())
+        });
+        behind_is_empty(&self.workspace_root, behind, read).await
     }
 }
 
@@ -367,13 +384,28 @@ impl Source for AgentReviews {
     }
 }
 
-/// How long an automatic edit stays on the list (the daily digest of
-/// ADR-042 §6): it reports each edit in the daily message once.
-pub const AUTO_EDIT_HOURS: i64 = 24;
+/// How long a learned change reverted after a failed item stays on the
+/// list (it is reported once, as one line on these days).
+pub const AUTO_EDIT_HOURS: i64 = 72;
 
-/// ADR-042 §6 automatic edits applied in the last [`AUTO_EDIT_HOURS`] hours
-/// and not reverted. Only the edit id and what kind of target it changed
-/// reach the line; the target's name and the edit's text do not.
+/// The wait reason of every pending suggestion that waits, by id
+/// (ADR-049 C10). A store without the column (before migration 14) has
+/// none: its suggestions all wait, as `earlier`.
+async fn wait_reasons(pool: &sqlx::SqlitePool, table: &str) -> Result<std::collections::HashMap<i64, crate::skill_learner::apply::WaitReason>> {
+    use crate::skill_learner::apply::WaitReason;
+    if crate::skill_learner::suggestions::has_column(pool, table, "wait_reason").await {
+        let rows: Vec<(i64, Option<String>)> =
+            sqlx::query_as(&format!("SELECT id, wait_reason FROM {table} WHERE status = 'pending' AND wait_reason IS NOT NULL")).fetch_all(pool).await?;
+        Ok(rows.into_iter().filter_map(|(id, w)| Some((id, WaitReason::parse(w.as_deref()?)?))).collect())
+    } else {
+        let ids: Vec<i64> = sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE status = 'pending'")).fetch_all(pool).await?;
+        Ok(ids.into_iter().map(|id| (id, WaitReason::Earlier)).collect())
+    }
+}
+
+/// ADR-049 C10 (rule D10.3): learned changes reverted after a failed item
+/// in the last [`AUTO_EDIT_HOURS`] hours, and changes a failure is linked
+/// to that could not be reverted. One line per change.
 pub struct AutoEdits {
     pub workspace_root: PathBuf,
 }
@@ -381,7 +413,7 @@ pub struct AutoEdits {
 #[async_trait::async_trait]
 impl Source for AutoEdits {
     fn name(&self) -> &'static str {
-        "automatic edits"
+        "learned changes"
     }
 
     async fn pending(&self) -> Result<Vec<Entry>> {
@@ -390,9 +422,10 @@ impl Source for AutoEdits {
         };
         let since = (chrono::Utc::now() - chrono::Duration::hours(AUTO_EDIT_HOURS))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let rows: std::result::Result<Vec<(i64, String, String)>, _> = sqlx::query_as(
-            "SELECT id, target_kind, applied_at FROM auto_edits
-              WHERE reverted_at IS NULL AND applied_at >= ?1 ORDER BY id",
+        let rows: std::result::Result<Vec<(i64, String, Option<String>, bool)>, _> = sqlx::query_as(
+            "SELECT id, target_kind, COALESCE(reverted_at, applied_at), reverted_at IS NOT NULL FROM auto_edits
+              WHERE (revert_reason = 'failure' AND reverted_at >= ?1) OR (reverted_at IS NULL AND revert_error IS NOT NULL)
+              ORDER BY id",
         )
         .bind(since)
         .fetch_all(&pool)
@@ -400,13 +433,17 @@ impl Source for AutoEdits {
         pool.close().await;
         Ok(behind_is_empty(&self.workspace_root, behind, rows.map_err(Into::into)).await?
             .into_iter()
-            .filter_map(|(id, kind, at)| {
+            .filter_map(|(id, kind, at, reverted)| {
                 let target = match kind.as_str() {
                     "skill" => AutoEditTarget::Skill,
                     "knowledge" => AutoEditTarget::Knowledge,
                     _ => return None,
                 };
-                Some(Entry::new(Pending::AutoEdit { id, target }).since(at))
+                let e = Entry::new(Pending::AutoEdit { id, target, reverted });
+                Some(match at {
+                    Some(at) => e.since(at),
+                    None => e,
+                })
             })
             .collect())
     }
@@ -443,6 +480,8 @@ mod tests {
                 agent: None,
                 note: "MODEL-NOTE".into(),
                 quotes: vec!["USER: QUOTED".into()],
+                session_kind: crate::skill_learner::provenance::SourceKind::Operator,
+                agent_message: Some(false),
             }],
             retires: vec![],
         }
@@ -570,13 +609,20 @@ mod tests {
         let a = suggestions::create(&pool, &ws, &roots, &suggestion("model-named-skill", SuggestionKind::Create)).await.unwrap();
         let b = suggestions::create(&pool, &ws, &roots, &suggestion("rejected-skill", SuggestionKind::Create)).await.unwrap();
         suggestions::reject(&pool, b, None).await.unwrap();
+        // ADR-049 C10: only a change that waits is listed; one the learner
+        // has not decided yet may apply by itself.
+        let c = suggestions::create(&pool, &ws, &roots, &suggestion("undecided-skill", SuggestionKind::Create)).await.unwrap();
+        sqlx::query("UPDATE suggestions SET wait_reason = 'source' WHERE id = ?1").bind(a).execute(&pool).await.unwrap();
         pool.close().await;
 
         let sources: Vec<Box<dyn Source>> = vec![Box::new(SkillSuggestions { workspace_root: ws })];
         let list = collect(&sources, &CredentialRules::default()).await;
-        assert_eq!(list.lines.len(), 1);
+        assert_eq!(list.lines.len(), 1, "not #{c}");
         let l = &list.lines[0];
-        assert_eq!(l.text, format!("skill suggestion #{a} · new skill pending → accept or reject suggestion #{a}"));
+        assert_eq!(
+            l.text,
+            format!("skill suggestion #{a} · new skill waits: it comes from a pipeline or agent-message session → accept or reject suggestion #{a}")
+        );
         assert_eq!(l.route, format!("/skills?suggestion={a}"));
         assert_eq!(l.source_text.as_deref(), Some("MODEL-RATIONALE-TEXT"));
         assert!(l.source_label.is_some());
@@ -808,7 +854,7 @@ mod connected_tests {
     }
 
     #[tokio::test]
-    async fn knowledge_suggestions_reviews_and_recent_automatic_edits_are_listed() {
+    async fn waiting_knowledge_reviews_and_reverted_learned_changes_are_listed() {
         use crate::skill_learner::knowledge::{self, KnowledgeKind, KnowledgeOrigin, NewKnowledgeSuggestion};
         let d = ws();
         let sources = crate::needs_you::core_sources(d.path());
@@ -833,21 +879,32 @@ mod connected_tests {
         )
         .await
         .unwrap();
+        sqlx::query("UPDATE knowledge_suggestions SET wait_reason = 'always' WHERE id = ?1").bind(k).execute(&pool).await.unwrap();
         let reviews =
             crate::agents::track_record::monthly_review(d.path(), &pool, &cfg, std::slice::from_ref(&p), "2026-11").await.unwrap();
         assert_eq!(reviews.len(), 1);
-        // Two automatic edits: one of today, one older than a day; a third
-        // of today that was reverted.
+        // ADR-049 C10: a change applied today (not listed), one reverted by
+        // the operator (not listed), one reverted after a failed item
+        // (listed), one a failure could not revert (listed), and one
+        // reverted after a failure four days ago (no longer listed).
         let now = crate::timestamp::now();
-        let old = (chrono::Utc::now() - chrono::Duration::hours(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        for (kind, at, reverted) in [("knowledge", now.as_str(), None), ("skill", old.as_str(), None), ("skill", now.as_str(), Some(now.as_str()))] {
+        let old = (chrono::Utc::now() - chrono::Duration::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        for (kind, reverted, reason, error) in [
+            ("knowledge", None, None, None),
+            ("skill", Some(now.as_str()), Some("operator"), None),
+            ("knowledge", Some(now.as_str()), Some("failure"), None),
+            ("skill", None, None, Some("changed by hand")),
+            ("skill", Some(old.as_str()), Some("failure"), None),
+        ] {
             sqlx::query(
-                "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, new_text, reviewer, review_json, local_day, applied_at, reverted_at)
-                 VALUES (?1, 'TARGET-NAME', 1, 'p', 'NEW-TEXT', 'codex', '{}', '2026-11-11', ?2, ?3)",
+                "INSERT INTO auto_edits (target_kind, name, suggestion_id, path, new_text, reviewer, review_json, local_day, applied_at, reverted_at, revert_reason, revert_error)
+                 VALUES (?1, 'TARGET-NAME', 1, 'p', 'NEW-TEXT', 'codex', '{}', '2026-11-11', ?2, ?3, ?4, ?5)",
             )
             .bind(kind)
-            .bind(at)
+            .bind(&now)
             .bind(reverted)
+            .bind(reason)
+            .bind(error)
             .execute(&pool)
             .await
             .unwrap();
@@ -866,10 +923,14 @@ mod connected_tests {
         assert_eq!(rs[0].number, reviews[0]);
         assert!(rs[0].text.starts_with(&format!("agent review #{} · monthly review recommends ", reviews[0])), "{}", rs[0].text);
         let ae = by(Kind::AutoEdit);
-        assert_eq!(ae.len(), 1, "only the unreverted edit of the last day");
+        assert_eq!(ae.len(), 2, "{ae:?}");
         assert_eq!(
             ae[0].text,
-            "automatic edit #1 · an agent's knowledge was changed automatically → keep it, or undo it with `nucleus skills revert 1`"
+            "learned change #3 · a learned knowledge change was reverted after a failed item → nothing to do; a new change of it will wait for you"
+        );
+        assert_eq!(
+            ae[1].text,
+            "learned change #4 · a learned skill change linked to a failed item could not be reverted → check the file, then undo it with `nucleus skills revert 4`"
         );
         assert!(ae[0].source_text.is_none());
         let all = serde_json::to_string(&list).unwrap();

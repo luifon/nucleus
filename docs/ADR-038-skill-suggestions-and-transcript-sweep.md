@@ -48,6 +48,21 @@ The first version of the sweep (2026-11-03) left three more gaps, found on
 
 ### Suggestions
 
+**Amended by ADR-049 C10 (2026-11-19).** A suggestion no longer always
+waits. The learner's last pass decides each new suggestion once
+(`skill_learner::apply`): a skill create or patch whose source sessions are
+all outside the pipeline, of known kind and read no agent message is
+applied (one commit in `.nucleus/`) when the code checks pass and the
+second review (ADR-042 §6, its answer validated as data) accepts; every
+other suggestion waits for the operator with a code-owned reason (a failed
+check, the review, a pipeline or agent-message source, `nucleus skills
+suggest` from such a caller, a reverted target, a consolidation, filed
+before C10). Each piece of evidence stores its source session's kind and
+whether it read an agent message when it is filed. A change that applied
+is reverted after a failed pipeline item whose builder used it (14 days).
+The text below describes the suggestions as before; "waits for the
+operator" holds for the suggestions the rule above does not apply.
+
 A suggestion is a proposed change to the skill library that waits for the
 operator. It is the only way a model pass changes the library: the
 sweep, the backfill, candidate promotion, the diary gap pass and the

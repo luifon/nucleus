@@ -7229,3 +7229,194 @@ value (`sandbox_part`).
   skill use into the workspace's store.
 - The dashboard's API and web bundle are deployed together
   (`UsageLimits.claude_weekly`).
+
+## Package C10: learned changes
+
+ADR-049 §4.4 "Learning", built with the coordinator's rulings of
+2026-11-19 ("C10 rulings changed"), which change the plan: the second review
+stays for skill changes, and what applies by itself depends on the change's
+source.
+
+### Applies or waits (as built, `core/src/skill_learner/apply.rs`)
+
+| change | source kind | result |
+|---|---|---|
+| knowledge of a profile | its work log (pipeline results) | applies when the code checks pass; no review |
+| knowledge of a profile | the operator's own sessions (`learner`) | waits (`operator-sessions`); with `[agents] auto_apply_operator_session_knowledge = true`: code checks + second review |
+| knowledge of a profile | first file, size review, `agents knowledge suggest` (session), the operator's filing | waits (`always`) |
+| private skill create or patch | every source `operator`, `chat`, `reminder`, `task` or `agent`, none read an agent message | applies when the code checks pass and the second review accepts |
+| private skill create or patch | any source `pipeline-lead/-builder/-reviewer/-other` or `unknown`, an agent message read, not checked, or no source | waits (`source`) |
+| `nucleus skills suggest` (origin manual) | caller a pipeline worker, unknown, or a turn/session that read an agent message | waits (`caller`) |
+| private skill consolidation (retires skills) | any | waits (`always`) |
+| any | the target had a change reverted (same text, or within 30 days) | waits (`reverted`) |
+| any | a check failed / the review refused, failed, timed out (15 min) | waits (`check` / `review`) |
+
+The code checks: the stores' accept checks (SKILL.md contract with
+`# Failure modes`, the knowledge size limit), the evidence resolved by code
+(`agents::evidence`), `tools/check-secrets.sh`, the diff-size limit for a
+change of an existing file (not for a new skill: it is whole new text), no
+heading removed. Over `[agents] auto_daily_limit` a day per target, or
+without a trusted reviewer, a suggestion is not decided and is tried again
+on the next run. Each suggestion is decided once (`wait_reason` set, or
+applied); a revision is a new suggestion.
+
+Writes: only the private tree (`.nucleus/.claude/skills/`, the profiles'
+knowledge files), one commit in `.nucleus/` per change; a failed commit
+restores the file (a new skill's folder is removed) and the suggestion
+waits (`check`). The private repository's git is now the process's pinned
+git (`work::tools::git_pin`, hash checked before each start), with no
+global or system configuration and no hooks (`agents/private_git.rs`).
+
+### Provenance
+
+Stored when the suggestion is filed (skill_learner.db migration 14):
+`suggestion_evidence.session_kind` and `.agent_message` (NULL: not known),
+`knowledge_evidence.session_kind`, and on each applied change
+`auto_edits.provenance` (JSON of the sources) and `.repository` (knowledge:
+the profile's repository). Where the kind comes from:
+
+- the learner's transcript sessions (`provenance::classify_session`): a
+  session in `tasks.db` is `pipeline-<role>` (origin `pipeline`; role from
+  the task kind) or `task`; otherwise the agent label the learner already
+  had (`source::labels`: usage.db, venue stores, run logs, reminder fires)
+  decides: none → `operator`, a venue chat → `chat`, a reminder →
+  `reminder`, other → `agent`. Before this package the learner had only
+  that label and stored it in `suggestion_evidence.agent`; the kind field
+  was missing and is added. The agent-message flag reads the session's
+  transcript (any turn with an `[agent-msg …]` header,
+  `caller::any_turn_hop_of`); an unreadable or index-only transcript is
+  "not known".
+- `nucleus skills suggest` (`provenance::caller_kind`): the caller's role
+  from the process tree (`caller::detect`), a worker's task origin from
+  `tasks.db`, the agent-message flag from the current turn's hop and the
+  session's transcript.
+- evidence without a session (diary gap pass, curator): `unknown`.
+- knowledge evidence: by source (work log → `pipeline-other`, transcript and
+  the operator's filing → `operator`, repository file and size check →
+  `unknown`); the knowledge decision is made by origin.
+
+### The second review
+
+Request built by code (`auto_edit::review_prompt`): target, the proposer's
+rationale, the current file, the proposed file and the evidence code
+resolved, each inside a `briefs::Fence` data fence. Answer validated as
+data (`auto_edit::parse_answer`): exactly one JSON object
+`{"verdict": "accept"|"refuse", "checks": {four booleans}, "reason": null |
+"contradicts_existing" | "no_evidence" | "one_example" |
+"outside_instructions" | "unclear"}`; accept only with every check true and
+no reason; refuse only with a reason from the list; anything else (text
+around it, unknown fields, the old `reject`/`ask_operator`) is no answer.
+No answer, a failure or the 15-minute limit: the change waits (`review`).
+Codex first, Claude when Codex cannot be reached (unchanged).
+
+### The revert (rule D10.3)
+
+`apply::revert_on_failure`, called once in `core/src/work/pipeline/run.rs`,
+function `step_building`, inside the block `if let Some(f) = items… Failed`
+right before `run_states::block(…, RE::ItemFailed, …)`. For the failed item
+it reads the builder tasks (`tasks`: kind `work-build`, origin `pipeline`,
+`origin_ref = work:<run>`, link `item = <seq>`) and reverts, through
+`auto_edit::revert_as` (restore, one commit, `revert_reason = failure`,
+`revert_ref = run N item M`):
+
+- each skill change applied in the 14 days before whose skill has a
+  `skill_uses` row (tree `personal`, source `hook`, after the change) of at
+  least one distinct builder task or session of the item;
+- each knowledge change applied in the 14 days before whose profile's
+  repository is the run's repository.
+
+A change is reverted once, so a later failure reports nothing more. It is
+reported in the needs-you list (one line, 72 hours) and in the digest
+(`nucleus agents auto digest`: a revert clears the change's digest mark).
+A revert that cannot be done (the file changed by hand) is recorded
+(`revert_error`) and listed once. "The same change" later: a target with a
+reverted change waits for the operator when the new text equals a reverted
+text (the stored text, compared whole) or when the last revert is less than
+30 days old (`apply::held_by_revert`).
+
+Until package C9 builders in clones do not load private skills, so the
+skill half of the rule has nothing to match yet; the knowledge half works
+now.
+
+### Removed (one mechanism)
+
+The per-target automatic mode of ADR-042 §6.5: `auto_targets` (dropped by
+migration 14), the decision streak (`record_decision`), the proposal,
+`target`/`targets`/`set_mode`/`turn_off_after_revert`, `nucleus agents auto
+on|off`, `[agents] auto_after_accepts`, the generated `AutoTarget` type.
+`nucleus agents auto list|run|digest` stay. Test
+`the_per_target_automatic_mode_is_gone_from_the_code`.
+
+### Needs-you
+
+Shown: a suggestion that waits (any `wait_reason`, with its code-owned
+words: a failed check, the review, a pipeline or agent-message source or
+caller, a reverted target, operator-session knowledge, a kind that always
+waits, filed before C10) and a change reverted after a failed item (or not
+revertable). Not shown: a suggestion the learner has not decided yet (it
+may apply that night) and changes that applied. The ruling's list names a
+failed check, rules 3 and 4, and a revert; the other wait reasons are
+listed too, because a waiting suggestion the list does not show would be
+seen only on the dashboard. The dashboard's suggestion page shows the wait
+reason and each evidence session's stored kind as text.
+
+### Places where the plan or a ruling could not be followed as written
+
+- The plan removes the second review from the learned path; the ruling
+  keeps it for skills and operator-session knowledge (done).
+- The ruling's needs-you list: see above.
+- The skill half of the revert rule depends on C9 (builders do not load
+  private skills before it).
+
+### Decisions beyond the plan and the rulings
+
+- A size review, a first knowledge file, a session's or the operator's
+  knowledge filing, and a skill consolidation always wait.
+- The diff-size limit applies to changes of existing files only.
+- A reverted target holds automatic changes for 30 days.
+- The review is limited to 15 minutes.
+- `get` of skill and knowledge suggestions reads named columns, never
+  `SELECT *`: with the columns migration 14 adds, a cached `SELECT *` of a
+  long-running reader (the dashboard) would decode rows with the old column
+  list (sqlx panicked in tests).
+
+### Tests
+
+`skill_learner::apply::tests` (15): rule 2 applies without a review; a
+failed check waits with its reason; rule 5 off, on with a refusing and an
+accepting review; first file, size review, session and operator filings
+wait; rule 3 applies after the review, as a commit, provenance stored, the
+committed tree untouched; rule 3 waits for each pipeline role, unknown,
+agent message, not checked, mixed sources and no source, and applies for
+each allowed kind; rule 4 waits for a pipeline worker and an
+agent-message turn, the operator's terminal filing applies; a refusing,
+invalid, failed review waits, no reviewer leaves it undecided; the contract
+check runs first, a consolidation waits; a failed commit restores the file;
+the daily limit leaves it undecided; a failed item reverts a used skill
+once and the same change then waits; knowledge reverts for its repository
+within 14 days, reported once in the digest; the nightly pass decides each
+suggestion once; the per-target mode is gone. `provenance::tests` (3),
+`auto_edit::tests` (answer schema, diff, reordering), needs-you source
+tests, web `waitReasonText`/`sourceKindLabel`, the suggestion page and the
+reverted-change label. Runs: touched filters 233 passed; complete core
+library 1,520 passed, 1 failed, 17 ignored (the 2 s timing test, passing
+alone three times); learner 38; dashboard API 187; web 295 and the build;
+`npm run check:api` clean.
+
+### Changes for a live instance
+
+- skill_learner.db migration 14: suggestions and knowledge suggestions
+  pending at the migration get `wait_reason = earlier` and wait for the
+  operator as before (listed in needs-you); `auto_targets` is dropped, so a
+  target that was in automatic mode loses that mode: its new suggestions
+  follow the rules above; reverted automatic edits get `revert_reason =
+  operator`.
+- From the next nightly run, new suggestions that qualify apply by
+  themselves (commits in `.nucleus/`); the needs-you list shows only the
+  ones that wait and the reverts.
+- `[agents] auto_after_accepts` is no longer read; `[agents]
+  auto_apply_operator_session_knowledge` (default false) is new.
+- `nucleus agents auto on|off` are gone.
+- The private repository's commits use the pinned git.
+- The dashboard's API and web bundle are deployed together
+  (`Suggestion.wait_reason`, `Evidence.session_kind`, `AutoEdit.revert_reason`).

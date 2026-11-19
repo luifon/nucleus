@@ -1417,10 +1417,12 @@ pub struct AgentsConfig {
     /// A knowledge file at or above this share of its limit (percent) gets
     /// a size review before the monthly one.
     pub size_review_percent: u32,
-    /// Automatic mode is proposed for a target after this many suggestions
-    /// in a row were accepted without an edit.
-    pub auto_after_accepts: u32,
-    /// Most automatic edits per target per local day.
+    /// ADR-049 C10 rule 5: knowledge changes learned from the operator's
+    /// own sessions (ADR-042 §3.8, "support not checked") apply without his
+    /// accept, after the code checks and the second review. Off: they wait
+    /// for him.
+    pub auto_apply_operator_session_knowledge: bool,
+    /// Most learned changes applied by themselves per target per local day.
     pub auto_daily_limit: u32,
     /// Largest change an automatic edit may make: the characters removed
     /// plus the characters added, counted per changed line.
@@ -1470,7 +1472,7 @@ impl Default for AgentsConfig {
         Self {
             knowledge_max_chars: 12_000,
             size_review_percent: 80,
-            auto_after_accepts: 5,
+            auto_apply_operator_session_knowledge: false,
             auto_daily_limit: 3,
             auto_max_diff_chars: 2_000,
             claude_md_max_chars: 8_000,

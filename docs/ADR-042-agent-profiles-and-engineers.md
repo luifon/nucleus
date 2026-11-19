@@ -259,8 +259,9 @@ An engineer learns from two sources:
    quote it rests on is found in his typed turns and the change repeats
    the quoted sentence's words, negations and order. Code cannot check
    that the operator meant the change, so these suggestions are marked
-   "support not checked", show each claim next to its quotes, and always
-   wait for the operator (never automatic mode, §6). The same review records
+   "support not checked", show each claim next to its quotes, and wait for
+   the operator unless `[agents] auto_apply_operator_session_knowledge` is
+   on (ADR-049 C10, default off). The same review records
    the operator's corrections of the agent (§8). Area agents learn the same
    way from the operator's sessions in the area's folder.
 
@@ -296,6 +297,26 @@ label and accepted knowledge; from the WhatsApp DM the result goes back to
 the DM.
 
 ### 6. Automatic edits (skills and agent knowledge)
+
+**Amended by ADR-049 C10 (2026-11-19).** The per-target automatic mode
+(points 3 and 5 below: the proposal after 5 accepts, `on`/`off`, the
+generation) is removed. Each learned change is decided once by its kind and
+its source (`core/src/skill_learner/apply.rs`, CLAUDE.md Rule 11): knowledge
+learned from the profile's own pipeline results (the work log) applies when
+the code checks pass, with no second review; knowledge learned from the
+operator's own sessions (§3.8) applies only with `[agents]
+auto_apply_operator_session_knowledge` on, after the code checks and the
+second review; a private skill create or patch applies when none of its
+source sessions is a pipeline session, of unknown kind, or read an agent
+message, the code checks pass and the second review accepts. The second
+review's answer is `accept` (every check true) or `refuse` with a reason
+from a closed list. A first knowledge file, a size review, a filing by a
+session or the operator, and a consolidation always wait. Within 14 days a
+failed pipeline item whose builder used the skill, or for knowledge any
+failed item of the profile's repository, reverts the change and reports it
+once; a later change of a reverted target waits. Points 1, 2, 4 and 6 stand
+as amended; the text below is the record of the first design.
+
 
 1. **Default.** Every change to a skill or a knowledge file is a
    suggestion.

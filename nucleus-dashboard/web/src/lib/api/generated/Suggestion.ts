@@ -3,6 +3,7 @@ import type { Evidence } from "./Evidence";
 import type { SuggestionKind } from "./SuggestionKind";
 import type { SuggestionOrigin } from "./SuggestionOrigin";
 import type { SuggestionStatus } from "./SuggestionStatus";
+import type { WaitReason } from "./WaitReason";
 
 /**
  * A suggestion with its full draft and evidence.
@@ -37,4 +38,9 @@ edited: boolean,
  * `.archive/` after it writes the draft: the skills a curator
  * consolidation merged into this one. Empty for most suggestions.
  */
-retires: Array<string>, created_at: string, updated_at: string, decided_at: string | null, evidence: Array<Evidence>, };
+retires: Array<string>, created_at: string, updated_at: string, decided_at: string | null, evidence: Array<Evidence>,
+/**
+ * Why it waits for the operator (ADR-049 C10); null while the learner
+ * has not decided it yet, and for decided suggestions.
+ */
+wait_reason: WaitReason | null, };

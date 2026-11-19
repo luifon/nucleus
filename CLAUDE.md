@@ -493,18 +493,48 @@ of a personal one (written as edits, stored as the full result). Work it
 sees repeated on two or more days becomes a suggestion through a
 candidate workflow. The diary gap pass and the curator file suggestions
 too; a curator consolidation names the agent-created skills it retires.
-No pass writes a skill. The operator decides them with
-`nucleus skills suggestions list|show|accept|reject|edit` or on the
-dashboard; accept writes into `.nucleus/.claude/skills/` with
-`flavor: learned` + `created_by: agent`, after the SKILL.md contract check
-(the `# Failure modes` requirement below is enforced mechanically), and
-moves retired skills to `.archive/` (never deletes). The same nightly run
-reviews the operator's own sessions in repositories that have an engineer
-and in area agents' folders and files **knowledge suggestions** for that
-profile (ADR-042), decided with `nucleus agents knowledge …`. The only change the
-learner makes without the operator is the archive of agent-created,
-unpinned skills idle past `archive_after_days`. `nucleus skill-gap-learner
-backlog` lists sessions whose completed turns wait too long for review.
+The same nightly run reviews the operator's own sessions in repositories
+that have an engineer and in area agents' folders and files **knowledge
+suggestions** for that profile (ADR-042), and the work log of each
+profile files knowledge suggestions from its pipeline results.
+
+**Learned changes that apply by themselves (ADR-049 C10).** The learner's
+last pass decides each new suggestion once (`skill_learner::apply`): it is
+applied (one commit in `.nucleus/`, never the committed `.claude/skills/`;
+no commit, no change) or it waits for the operator with a code-owned
+reason. It applies by itself only when:
+
+- **knowledge of a profile learned from its own pipeline results** (the
+  work log): the code checks pass (size limit, `tools/check-secrets.sh`,
+  diff size, no heading removed, at most `[agents] auto_daily_limit` a day);
+- **knowledge learned from the operator's own sessions**: only with
+  `[agents] auto_apply_operator_session_knowledge = true` (default off),
+  after the code checks and the second review;
+- **a private skill create or patch**: every source session of it is
+  outside the pipeline (not a lead, builder or reviewer task, not of
+  unknown kind) and none read an agent message, the code checks pass
+  (SKILL.md contract with `# Failure modes`), and the second review
+  (Codex, Claude as fallback; its answer validated as data) accepts.
+
+Everything else waits, with one needs-you line: a first knowledge file, a
+size review, a filing by a session or the operator, a consolidation, a
+change from a pipeline or agent-message source, `nucleus skills suggest`
+from a pipeline worker or a turn that read an agent message (decided by the
+caller's kind from the process tree), a failed check, a review that did not
+accept. The source sessions' kinds are stored with each suggestion when it
+is filed. **Revert:** within 14 days after a change applied, a failed
+pipeline item whose builder session used that skill (the record of skill
+use), or for knowledge a failed item of that profile's repository, reverts
+it (restore, one commit) and reports it once; a reverted target's later
+change waits for the operator. The operator decides waiting changes with
+`nucleus skills suggestions list|show|accept|reject|edit`, `nucleus agents
+knowledge …` or on the dashboard, and undoes an applied one with `nucleus
+skills revert <id>`. Accept writes into `.nucleus/.claude/skills/` with
+`flavor: learned` + `created_by: agent` after the contract check and moves
+retired skills to `.archive/` (never deletes). The learner also archives
+agent-created, unpinned skills idle past `archive_after_days`. `nucleus
+skill-gap-learner backlog` lists sessions whose completed turns wait too
+long for review.
 `/skill-creator` remains the operator's *manual* path. The authoring
 discipline below governs all of them.
 
@@ -515,8 +545,9 @@ before you write the draft, then `nucleus skills suggest --kind patch
 <<'EOF'` followed by the complete corrected SKILL.md, or `--edits -` followed
 by a JSON array of edits (`{"old": …, "new": …}` or
 `{"append_to_section": "<heading line>", "new": …}`; use this for a large
-skill). `--kind create` without `--base` for a missing skill. The operator
-accepts or rejects it.
+skill). `--kind create` without `--base` for a missing skill. It follows the
+rule above: from a pipeline worker or a turn that read an agent message it
+waits for the operator.
 
 When invoking `/skill-creator create`, **name the destination path in
 the prompt** rather than letting the model infer it. Example:

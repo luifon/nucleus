@@ -16,6 +16,7 @@ const edit = (id: number): AutoEdit => ({
   applied_at: "2026-11-11T09:00:00.000Z",
   reverted_at: null,
   commit_sha: null,
+  revert_reason: null,
 });
 
 describe("automatic edits on the agents page", () => {
@@ -26,6 +27,13 @@ describe("automatic edits on the agents page", () => {
     expect(marked).toHaveLength(1);
     expect(marked[0]).toContain(focusId("auto-edit", 1));
     expect(html).not.toContain("is not among");
+  });
+
+  test("a revert after a failed item is named as such (ADR-049 C10)", () => {
+    const html = renderToStaticMarkup(
+      <AutoEditsView list={[{ ...edit(3), reverted_at: "2026-11-12T09:00:00.000Z", revert_reason: "failure" }]} focus={null} />,
+    );
+    expect(html).toContain(" after a failed item");
   });
 
   test("a link to an edit that is not listed says so; no link and no edits renders nothing", () => {

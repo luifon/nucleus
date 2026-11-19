@@ -48,7 +48,12 @@ function AutoEditRow({ edit, focused }: { edit: AutoEdit; focused: boolean }) {
         <span className={FAINT}>suggestion #{edit.suggestion_id}</span>
         <span className={FAINT}>reviewed by {edit.reviewer}</span>
         <span className={FAINT}>applied {edit.applied_at}</span>
-        {edit.reverted_at && <span className="text-[var(--color-status-warn)]">reverted {edit.reverted_at}</span>}
+        {edit.reverted_at && (
+          <span className="text-[var(--color-status-warn)]">
+            reverted {edit.reverted_at}
+            {edit.revert_reason === "failure" ? " after a failed item" : ""}
+          </span>
+        )}
       </div>
     </div>
   );

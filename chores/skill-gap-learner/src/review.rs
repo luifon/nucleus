@@ -910,6 +910,8 @@ impl Checker<'_> {
                 agent: s.agent.map(String::from),
                 note: note.to_string(),
                 quotes: verified_quotes(quotes, &s.part.text),
+                // Classified by code before filing (`provenance::classify_evidence`).
+                session_kind: nucleus_core::skill_learner::provenance::SourceKind::Unknown, agent_message: None,
             }],
             Task::Promote { candidate, excerpts } => {
                 let mut sessions: Vec<&str> = Vec::new();
@@ -934,6 +936,7 @@ impl Checker<'_> {
                             agent: mine[0].evidence.agent.clone(),
                             note: n,
                             quotes: verified_quotes(quotes, &text),
+                            session_kind: nucleus_core::skill_learner::provenance::SourceKind::Unknown, agent_message: None,
                         }
                     })
                     .collect()
@@ -944,6 +947,7 @@ impl Checker<'_> {
                 agent: None,
                 note: if note.trim().is_empty() { format!("agent diaries, {window}") } else { format!("agent diaries, {window}: {}", note.trim()) },
                 quotes: verified_quotes(quotes, diaries),
+                session_kind: nucleus_core::skill_learner::provenance::SourceKind::Unknown, agent_message: None,
             }],
             Task::Curate { .. } => vec![NewEvidence {
                 session_id: None,
@@ -951,6 +955,7 @@ impl Checker<'_> {
                 agent: None,
                 note: note.to_string(),
                 quotes: Vec::new(),
+                session_kind: nucleus_core::skill_learner::provenance::SourceKind::Unknown, agent_message: None,
             }],
         }
     }
@@ -1412,7 +1417,16 @@ async fn converse(
     }
 
     let mut outcome = ReviewOutcome { dropped, ..ReviewOutcome::default() };
-    for p in checked.planned {
+    // ADR-049 C10: every piece of evidence records its source session's
+    // kind and whether it read an agent message, decided here by code.
+    let tasks = nucleus_core::skill_learner::provenance::tasks_store(ws).await;
+    for mut p in checked.planned {
+        match &mut p {
+            Planned::New(s) | Planned::Revise { s, .. } => {
+                nucleus_core::skill_learner::provenance::classify_evidence(ws, tasks.as_ref(), &mut s.evidence).await
+            }
+            Planned::Evidence { ev, .. } => nucleus_core::skill_learner::provenance::classify_evidence(ws, tasks.as_ref(), ev).await,
+        }
         match p {
             Planned::New(s) => match suggestions::create(pool, ws, roots, &s).await {
                 Ok(id) => outcome.created.push((id, s.kind, s.name.clone())),

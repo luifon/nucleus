@@ -4,4 +4,8 @@ import type { TargetKind } from "./TargetKind";
 /**
  * One automatic edit.
  */
-export type AutoEdit = { id: number, kind: TargetKind, name: string, suggestion_id: number, reviewer: string, applied_at: string, reverted_at: string | null, commit_sha: string | null, };
+export type AutoEdit = { id: number, kind: TargetKind, name: string, suggestion_id: number, reviewer: string, applied_at: string, reverted_at: string | null, commit_sha: string | null,
+/**
+ * `operator` or `failure` (rule D10.3), when reverted.
+ */
+revert_reason: string | null, };

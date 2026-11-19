@@ -1,10 +1,12 @@
 //! Commits in the operator's private repository `.nucleus/` (ADR-032).
 //!
 //! Every profile change of ADR-042 is a commit there: an accepted knowledge
-//! suggestion, an automatic edit, a work-log entry, a registry change. Git
-//! runs without the system or global configuration, without hooks and with
-//! an explicit identity, so a commit works on a machine with no git
-//! configuration and runs no code from a configuration file.
+//! suggestion, a learned change applied by itself (ADR-049 C10), a revert,
+//! a work-log entry, a registry change. Git is the process's pinned git
+//! (`crate::work::tools::git_pin`, its SHA-256 checked right before each
+//! start) and runs without the system or global configuration, without
+//! hooks and with an explicit identity, so a commit works on a machine with
+//! no git configuration and runs no code from a configuration file.
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -21,8 +23,10 @@ pub enum Committed {
     NotARepo,
 }
 
-fn git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
+fn git(repo: &Path) -> Result<Command> {
+    let pin = crate::work::tools::git_pin()?;
+    pin.verify().map_err(|why| anyhow::anyhow!("git: {why}"))?;
+    let mut cmd = Command::new(&pin.path);
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
         if k.starts_with("GIT_") {
@@ -46,11 +50,11 @@ fn git(repo: &Path) -> Command {
             "-c",
             "user.email=nucleus@example.invalid",
         ]);
-    cmd
+    Ok(cmd)
 }
 
 fn run(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
-    git(repo).args(args).output().with_context(|| format!("running git {}", args.join(" ")))
+    git(repo)?.args(args).output().with_context(|| format!("running git {}", args.join(" ")))
 }
 
 /// True when `repo` is the top of a git repository.
