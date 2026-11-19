@@ -4220,6 +4220,7 @@ async fn a_revert_of_a_merged_pull_request_is_recorded_for_the_track_record() {
     assert!(store::meta(&f.ctx.db, "revertpoll:1").await.unwrap().is_none());
 }
 
+mod run;
 mod run_states;
 
 /// Review P2-01 (b): with `[work] enabled = false` no gh client exists,

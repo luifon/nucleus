@@ -433,6 +433,40 @@ pub async fn remote_branch(mirror: &Path, remote: &Remote, branch: &str) -> Resu
 /// Returns the base commit the clone starts from (the commit Nucleus's one
 /// commit for the item will have as its parent), and whether collected
 /// work was restored (then the item keeps the base that work was built on).
+/// A clone of the mirror for one item of a run (ADR-049 P5), checked out
+/// detached at `base_sha`. The commit is pinned in the mirror under
+/// `base_ref` (a `refs/nucleus/` ref, which the fetch's prune never
+/// removes) and fetched into the clone from the mirror by its path, so the
+/// clone has it even when no branch contains it any more. Git runs in the
+/// clone only here, before an agent works in it.
+pub async fn prepare_clone_at(mirror: &Path, wt: &Path, base_sha: &str, base_ref: &str) -> Result<()> {
+    if !base_sha.chars().all(|c| c.is_ascii_hexdigit()) || base_sha.len() < 40 {
+        bail!("{base_sha:?} is not a commit id");
+    }
+    if !base_ref.starts_with("refs/nucleus/") || base_ref.contains("..") {
+        bail!("{base_ref:?} is not a Nucleus ref");
+    }
+    mirror_ok(mirror, &["update-ref", base_ref, base_sha]).await?;
+    if std::fs::symlink_metadata(wt).is_ok() {
+        remove_clone(wt)?;
+    }
+    let parent = wt.parent().context("the clone path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let out = run(
+        parent,
+        &[],
+        &["clone", "--quiet", "--no-hardlinks", "--template=", "--no-checkout", &mirror.to_string_lossy(), &wt.to_string_lossy()],
+        &[],
+    )
+    .await?;
+    if !out.ok {
+        bail!("cloning the mirror into {} failed: {}", wt.display(), out.stderr);
+    }
+    git_ok(wt, &["fetch", "--quiet", "--no-tags", &mirror.to_string_lossy(), &format!("+{base_ref}:refs/nucleus/base")]).await?;
+    git_ok(wt, &["checkout", "--quiet", "--detach", base_sha]).await?;
+    Ok(())
+}
+
 pub async fn prepare_clone(mirror: &Path, wt: &Path, base_ref: &str, item: i64, branch: Option<&str>) -> Result<(String, bool)> {
     if let Some(b) = branch {
         check_branch_name(b)?;
@@ -551,16 +585,36 @@ pub async fn import(
     spec: &CommitSpec,
     limits: &ImportLimits,
 ) -> Result<Option<String>> {
+    import_to(mirror, remote, wt, base_sha, &item_ref(item), &item.to_string(), spec, limits).await
+}
+
+/// [`import`] into the mirror ref `target_ref` (one item of a run, ADR-049
+/// P5); `tag` names the scratch folder. The same walk, limits, single
+/// commit with one parent and code-owned identity.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_to(
+    mirror: &Path,
+    remote: &Remote,
+    wt: &Path,
+    base_sha: &str,
+    target_ref: &str,
+    tag: &str,
+    spec: &CommitSpec,
+    limits: &ImportLimits,
+) -> Result<Option<String>> {
+    if !target_ref.starts_with("refs/nucleus/") || target_ref.contains("..") || target_ref.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("{target_ref:?} is not a Nucleus ref");
+    }
     reset_mirror(mirror, remote).await?;
     let root = super::snapshot::open_root(wt)?;
     let drivers = mirror_git(mirror, &[], &["config", "--get-regexp", r"^(filter|diff|merge)\.[^.]+\."], &[]).await?;
     if !drivers.stdout.trim().is_empty() {
         bail!("the mirror's configuration defines a filter, diff or merge driver");
     }
-    let scratch = mirror.join(format!("{SCRATCH_PREFIX}{item}-{}", uuid::Uuid::new_v4().simple()));
+    let scratch = mirror.join(format!("{SCRATCH_PREFIX}{tag}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(scratch.join("objects"))?;
     std::fs::create_dir_all(scratch.join("tree"))?;
-    let result = import_in(mirror, &root, base_sha, item, spec, limits, &scratch).await;
+    let result = import_in(mirror, &root, base_sha, target_ref, spec, limits, &scratch).await;
     let _ = std::fs::remove_dir_all(&scratch);
     result
 }
@@ -570,7 +624,7 @@ async fn import_in(
     mirror: &Path,
     root: &std::os::fd::OwnedFd,
     base_sha: &str,
-    item: i64,
+    target_ref: &str,
     spec: &CommitSpec,
     limits: &ImportLimits,
     scratch: &Path,
@@ -673,7 +727,7 @@ async fn import_in(
     }
     let sha = commit.stdout.trim().to_string();
     install_pack(mirror, &scratch.join("objects")).await?;
-    mirror_ok(mirror, &["update-ref", &item_ref(item), &sha]).await?;
+    mirror_ok(mirror, &["update-ref", target_ref, &sha]).await?;
     Ok(Some(sha))
 }
 

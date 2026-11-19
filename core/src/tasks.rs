@@ -1607,7 +1607,18 @@ async fn drive_session(
     let agent_context: Option<String> =
         sqlx::query_scalar("SELECT agent_context FROM tasks WHERE id = ?1").bind(&task.id).fetch_one(pool).await?;
     let agent = task.agent_label.as_deref().map(|label| WorkerAgent { label, context: agent_context.as_deref() });
-    let profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
+    let mut profile = worker_profile_as(settings, workspace_root, &workdir, &task.id, posture, None, agent);
+    // A builder task of a run carries its item's level (ADR-049 P5): the
+    // session starts in the runner and model the level maps to.
+    let level: Option<String> = sqlx::query_scalar("SELECT target FROM task_links WHERE task_id = ?1 AND rel = ?2")
+        .bind(&task.id)
+        .bind(crate::work::levels::LEVEL_LINK)
+        .fetch_optional(pool)
+        .await?;
+    if let Some(level) = level {
+        let (runner, model) = crate::work::levels::session_for_level(&level);
+        profile = profile.runner_and_model(runner, model);
+    }
     let brief = worker_message(task);
 
     // Spawn and type the brief under supervision: a cancel, the runtime

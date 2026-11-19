@@ -42,7 +42,8 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
                 }
                 Ok(())
             }
-            // P5 dispatches the items of a building run; P3 starts nothing.
+            // The run driver dispatches the items of a building run (P5).
+            RS::Building => super::run::step_building(ctx, run).await,
             _ => Ok(()),
         }
     }
@@ -181,7 +182,7 @@ async fn step_planning(ctx: &Ctx, run: &Run) -> Result<()> {
 
 /// Block a run in `from` by `ev` (a code event that leads to blocked) and
 /// tell the operator through the existing blocked notice.
-async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> Result<()> {
+pub(super) async fn block(ctx: &Ctx, run: &Run, from: RS, ev: RE, why: &str) -> Result<()> {
     if store::advance_run(&ctx.db, run.id, from, ev, Who::Code, why, vec![("error", why.into())], None).await? {
         let it = store::run(&ctx.db, run.id).await?;
         let notice = notice(ctx, &ctx.cfg.texts.notice_blocked, &it, &[("reason", &notice_reason(ctx, why).await)]).await;
@@ -438,6 +439,8 @@ pub(super) async fn cancel(ctx: &Ctx, run: &Run, via: &str, cause: Option<&str>)
         return refuse(format!("#{n} changed while cancelling; look at it again."));
     }
     let it = store::run(&ctx.db, n).await?;
+    // Its running builders stop and their clones go.
+    super::run::stop_items(ctx, &it).await?;
     note(ctx, n, &fill_vars(&ctx.cfg.texts.item_cancelled, &run_vars(ctx, &it)), None).await?;
     if let Err(e) = cleanup(ctx, &it).await {
         tracing::warn!(run = n, "work: removing the lead's clone failed: {e:#}");
@@ -467,6 +470,9 @@ pub(super) async fn retry(ctx: &Ctx, run: &Run, via: &str) -> Result<Run> {
         None,
     )
     .await?;
+    if stopped_in == RS::Building {
+        super::run::retry_failed_items(ctx, run).await?;
+    }
     if stopped_in == RS::Planning {
         store::add_message(
             &ctx.db,

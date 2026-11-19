@@ -239,6 +239,15 @@ impl SessionProfile {
 
     /// Read-only view of the resolved spawn options (posture comparisons,
     /// ADR-047 review L5). Spawning still goes through [`Self::spawn`].
+    /// The runner and model the session starts with (ADR-049 §4.2). The
+    /// issue pipeline's builder tasks set them from their item's level
+    /// (`work::levels::session_for_level`).
+    pub fn runner_and_model(mut self, runner: crate::runner::RunnerId, model: Option<String>) -> Self {
+        self.spawn.runner = runner;
+        self.spawn.model = model;
+        self
+    }
+
     pub fn spawn_options(&self) -> &SpawnOptions {
         &self.spawn
     }

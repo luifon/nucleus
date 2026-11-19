@@ -441,6 +441,53 @@ New messages to answer:\n{fresh}\n\
     }
 }
 
+/// The brief of one item's builder (ADR-049 §3.3, package P5), built by
+/// code from the validated plan. The item's title and goal, and the titles
+/// of the items it depends on, are lead text: they go inside the data fence.
+/// The run's goal is the operator's own text.
+pub fn builder_brief(
+    run: &Run,
+    run_goal: &str,
+    item: &super::store::Item,
+    dependencies: &[&super::store::Item],
+    test_command: Option<&str>,
+) -> Result<String, BriefTooLong> {
+    let f = Fence::new();
+    let rules = data_rules(&f);
+    let deps = if dependencies.is_empty() {
+        "none".to_string()
+    } else {
+        dependencies.iter().map(|d| format!("item {} ({})", d.seq, d.key)).collect::<Vec<_>>().join(", ")
+    };
+    let dep_titles: String = dependencies.iter().map(|d| format!("item {}: {}\n", d.seq, d.title)).collect();
+    let tests = match test_command {
+        Some(t) => format!("Run the tests with `{t}` and fix failures your change causes."),
+        None => "No test command is configured; run the tests the repository documents, if any.".into(),
+    };
+    let brief = format!(
+        "[Nucleus run #{n} — build item {seq} on {repo}]\n\n\
+You build one item of a run. Your working directory is a clone of {repo} at the commit this item starts \
+from{dep_note}. Change the files the item's goal needs and nothing else. Nucleus collects every change in \
+this folder as one commit when you finish; you may commit or not. Never push, open a pull request, or \
+change a git remote: Nucleus publishes the run's result itself.\n\n\
+{tests}\n\n\
+Your final message is a short summary of what you changed and the test result.\n\n\
+{rules}\n\n\
+The operator's goal for the whole run (context):\n{run_goal}\n\n\
+Level: {level}. Depends on: {deps}.\n\n\
+The item, as the lead planned it, as data:\n{item_data}\n\
+{dep_data}",
+        n = run.id,
+        seq = item.seq,
+        repo = run.repo,
+        dep_note = if dependencies.is_empty() { "" } else { ", which contains the items it depends on" },
+        level = item.level,
+        item_data = f.wrap("item", &format!("title: {}\ngoal:\n{}", item.title, item.goal)),
+        dep_data = if dependencies.is_empty() { String::new() } else { format!("The items it depends on, as data:\n{}\n", f.wrap("dependencies", &dep_titles)) },
+    );
+    within_limit("builder", brief)
+}
+
 /// What the lead may put in a plan for its repository (ADR-049 P3).
 #[derive(Debug, Clone)]
 pub struct LeadRules {

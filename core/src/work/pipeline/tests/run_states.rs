@@ -95,11 +95,8 @@ async fn work_start_plans_with_a_read_only_lead_and_the_terminal_approves_the_la
     assert_eq!(store::item_deps(&f.ctx.db, 1).await.unwrap(), [(items[1].id, items[0].id)]);
     assert!(approve_plan(&f.ctx, 1, Some(1), "cli").await.is_err(), "approved once");
 
-    // P3 dispatches nothing: the run waits in building, no task starts.
-    let before = task_count(&f).await;
-    tick(&f).await;
-    tick(&f).await;
-    assert_eq!(task_count(&f).await, before);
+    // The approval itself starts nothing; the run driver dispatches at the
+    // next tick (P5, tests in tests/run.rs).
     assert_eq!(run1(&f).await.run_state(), Some(RS::Building));
     assert!(store::items(&f.ctx.db, 1).await.unwrap().iter().all(|i| i.state == "waiting" && i.current_task_id.is_none()));
 }
@@ -239,7 +236,7 @@ impl Launcher for CountingLaunch {
 
 /// A second context on the fixture's workspace (another process), with its
 /// own launcher.
-fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
+pub(super) fn other_ctx(f: &Fixture, launcher: Arc<dyn Launcher>) -> Ctx {
     Ctx {
         ws: f.ctx.ws.clone(),
         cfg: f.ctx.cfg.clone(),

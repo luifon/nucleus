@@ -1499,3 +1499,147 @@ duplicate key, level lead, self dependency, unknown dependency, cycle)
 through `insert_plan_items` inside a transaction and checks the refusal and
 unchanged item, dependency and transition counts. With the call to
 `check_plan` removed from the writer, the test fails.
+
+## Package P5: dispatch of items
+
+### Merged tree (runner fix round 78638aee on top of P3)
+
+Before P5 the merged tree was built and tested as it was: `cargo check
+--workspace --tests` clean; `nucleus-core` lib filtered to the runner and
+the work filters (`claude_session`, `runner`, `skill_learner::auto_edit`,
+`session_profile`, `tasks::`, `node::`, `work::`, `needs_you::`,
+`checked_output::`, `agents::track_record`, `cmd::work`, `instance::`,
+`work_run_settings`): 551 passed; `work_test_instance_it` and
+`work_git_pin` passed; `reminders` lib 67 passed; TypeScript `runner` 13,
+`claude_session` 27, `instance` 14, `chat_engine` 67, `jobs` 8,
+`model_fallback` 5, `braindump` 5, `work` 18. No merge fix was needed.
+
+### The run driver
+
+`core/src/work/pipeline/run.rs` (a child of `pipeline`, because it uses the
+pipeline's task and notice helpers; the plan named `core/src/work/run.rs`).
+`run_states::step_run` calls `run::step_building` for a run in building,
+under the run's lock. Each tick:
+
+1. Follow every building item's task. Done: the existing import
+   (`git::import_to`, the same walk, limits, one commit with one parent and
+   the configured identity) collects the clone with parent = the item's base
+   into `refs/nucleus/run-<r>-items/<key>`; message `Run <r> item <seq>` with
+   `Nucleus-Run:` and `Nucleus-Item:` trailers; the item goes to
+   `collected` (`task_done`). A builder that changed nothing, or an import
+   refused (limits, submodule), fails the item (`gave_up`). An ended or
+   failed task returns the item to `ready` while attempts are left
+   (`task_ended_attempts_left`, at most `MAX_ITEM_ATTEMPTS` = 2 tasks per
+   item), else fails it (`gave_up`).
+2. A failed item blocks the run (`item_failed`), with the existing blocked
+   notice. The operator's retry returns the run to building and the failed
+   items to `ready` with their attempts reset (`run_retried`).
+3. A waiting item whose dependencies are all `joined` becomes ready
+   (`dependencies_joined`).
+4. Ready items start in plan order while fewer than `[work]
+   max_parallel_items` (default 3, ruling Q14) of the run's items are
+   building or claimed, and while the control plane's active tasks
+   (`queued` or `running`) are fewer than `[tasks] max_concurrent` (the
+   node's session limit on the control plane).
+
+P5 stops at `collected`: no build check (P6), no join (P7), nothing
+published. Every item change goes through `store::start_item` or
+`store::advance_item` (the P2 item table), every run change through
+`store::advance_run`.
+
+### The base of an item's clone
+
+As plan §3.2 says: an item with no dependency starts at `runs.base_sha`
+(the default branch tip the lead's clone was made at); a dependent item
+starts at the run's `integration_sha`, which contains its joined
+dependencies, and becomes ready only when every dependency is `joined`. No
+merge is built in P5. Before P7 a dependent item therefore stays `waiting`
+while the items it depends on reach `collected`. **P7 picks this up:** its
+acceptance includes the dependent item reaching `collected` from the
+integration commit.
+
+The clone is `git::prepare_clone_at` (new, next to `prepare_clone`): the
+base commit is pinned in the mirror under `refs/nucleus/run-<r>-bases/<key>`,
+the mirror is cloned, the pinned ref fetched from the mirror by its path,
+and the clone checked out detached at the base. Folder:
+`<clones_dir>/<owner>__<name>/run-<r>-item-<seq>`. The item refs are
+`refs/nucleus/run-<r>-items/<key>` and `…-bases/<key>`, not the plan's
+`refs/nucleus/run-<r>/item-<k>`: git cannot keep both a ref
+`refs/nucleus/run-<r>` (the integration ref of plan §3.2) and refs below it.
+
+### The builder task
+
+Engineer profile (ADR-042), worker profile `code`, the item's clone as its
+working folder, kind `work-build`, code-owned title `Run #<r> item <seq> —
+build` (the plan position, not the lead's key), links `work`, `event`,
+`item:<seq>`, `level:<level>` and `claim:<claim>`. The brief
+(`briefs::builder_brief`) carries the item's title and goal and the titles
+of its dependencies inside the data fence (lead text), the operator's goal,
+the level, the test command, and the rule that Nucleus collects the folder
+and publishes nothing from it. Runs that `work start` creates have no
+issue, so the live issue read before a builder start (Rule 14) has nothing
+to read; it returns with issue-driven runs in P11.
+
+### The level and the session start
+
+`core/src/work/levels.rs` `session_for_level(level) -> (RunnerId, Option<model>)`
+is the one function that maps a level to a runner and model. The task
+worker (`tasks::run_session`) reads the task's `level` link and passes the
+result to the session start through `SessionProfile::runner_and_model`.
+Today the function returns Claude Code and no model for every level; the
+model-table package replaces its body. No configuration key was added.
+
+### Two ticks at once, and a crash
+
+An item's builder is started claim-first, as the P2 fix does for a run's
+task: `store::claim_item_slot` writes a claim into `items.current_task_id`
+only while the item is `ready` with no task; the clone and the task are
+made after it; `store::start_item` replaces the claim with the task id in
+the same statement as `ready → building`. The process that loses the claim
+starts nothing. A claim left by a crash between the task's creation and its
+recording is cleared after `CLAIM_STALE_SECS`; the task created under it
+(found by its `claim` link) is cancelled before it ever ran, and the item
+starts again.
+
+### Cancel
+
+Cancelling the run cancels every running builder task, removes every item
+clone, and moves every item that is not cancelled to `cancelled`
+(`run_cancelled`, operator).
+
+### Decided beyond the plan and the rulings
+
+- The run driver lives in `pipeline/run.rs`; the plan's refs are renamed as
+  above.
+- `MAX_ITEM_ATTEMPTS` = 2 (the plan names attempts and gives no number).
+- The task title uses the plan position, not the key (lead text never goes
+  into a task title).
+- The node limit on the control plane is `[tasks] max_concurrent` counted
+  over queued and running tasks.
+- `tasks.rs` and `session_profile.rs` changed by a few lines (the level
+  reaches the session start), although the plan listed `tasks.rs` as not
+  to change; the brief requires the level at the session start.
+- The dashboard has no run page with items yet (P12); `work show` already
+  prints every field P5 writes (state, clone's node, commit, attempts,
+  task, error). Nothing changed there; no wire type changed.
+
+### Tests
+
+- `pipeline/tests/run.rs` (5): dispatch in plan order within the parallel
+  limit, each builder's title, profile, level link, fenced goal, clone at the
+  base, the collected commit with one parent under its ref, the dependent
+  item still waiting; two ticks at once start each item once; a failed
+  item (one retry, then failed, the run blocked, the operator's retry, a
+  builder that changed nothing); cancel stops the builders and removes the
+  clones; a crash between creating a builder and recording it.
+- `levels::tests` (1).
+- `core/tests/work_test_instance_dispatch_it.rs` (separate process): a test
+  instance with a scratch repository: `work start`, a lead plan with three
+  items (two independent, one on both), the terminal approval, the two
+  independent builders at the same time and collected under their refs, the
+  third waiting, no gh start, git only against the scratch remote and the
+  clones folder.
+- `nucleus-core` lib filtered to the work, tasks and session-profile
+  filters: 413 passed; `work_test_instance_it`, `work_git_pin` pass;
+  `nucleus-dashboard` lib 178 passed; `npm run check:api` no diff.
+- Not done: P5's acceptance on the test instance.

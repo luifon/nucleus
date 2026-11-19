@@ -484,6 +484,60 @@ async fn log_item(tx: &mut Tx<'_>, id: i64, from: Option<ItemState>, to: ItemSta
     Ok(())
 }
 
+/// Claim item `id`'s task slot before its builder task is created (ADR-049
+/// P5): a compare-and-set that succeeds only while the item is `ready` with
+/// no current task, so two ticks never both start a builder for one item.
+/// Returns the claim (the same form as the run's,
+/// [`super::CLAIM_PREFIX`]).
+pub async fn claim_item_slot(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
+    let claim = format!("{}{}:{}", super::CLAIM_PREFIX, chrono::Utc::now().timestamp(), uuid::Uuid::new_v4().simple());
+    let won = sqlx::query("UPDATE items SET current_task_id = ?2 WHERE id = ?1 AND state = 'ready' AND current_task_id IS NULL")
+        .bind(id)
+        .bind(&claim)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1;
+    Ok(won.then_some(claim))
+}
+
+/// Give back an item's claim (its builder could not be started).
+pub async fn release_item_claim(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
+    sqlx::query("UPDATE items SET current_task_id = NULL WHERE id = ?1 AND current_task_id = ?2").bind(id).bind(claim).execute(pool).await?;
+    Ok(())
+}
+
+/// The builder task of item `id` started: `ready → building` (the item
+/// table's `builder_started`, code), only while the item still holds
+/// `claim`; the task id replaces the claim, and the clone and its base are
+/// recorded, in one transaction with the logged transition. False when the
+/// claim is gone.
+pub async fn start_item(pool: &SqlitePool, id: i64, claim: &str, task_id: &str, clone_path: &str, base_sha: &str) -> Result<bool> {
+    let to = item_transition(ItemState::Ready, ItemEvent::BuilderStarted, Who::Code)?;
+    let now = crate::timestamp::now();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let moved = sqlx::query(
+        "UPDATE items SET state = ?2, current_task_id = ?3, clone_path = ?4, base_sha = ?5, updated_at = ?6
+          WHERE id = ?1 AND state = 'ready' AND current_task_id = ?7",
+    )
+    .bind(id)
+    .bind(to.as_str())
+    .bind(task_id)
+    .bind(clone_path)
+    .bind(base_sha)
+    .bind(&now)
+    .bind(claim)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if moved {
+        log_item(&mut tx, id, Some(ItemState::Ready), to, Who::Code, &format!("builder task {task_id} started"), &now).await?;
+    }
+    tx.commit().await?;
+    Ok(moved)
+}
+
 /// Runs in a terminal stage whose clone is to be removed or whose notices
 /// are still to be settled (the cleanup pass of the tick).
 pub async fn cleanup_candidates(pool: &SqlitePool) -> Result<Vec<i64>> {
