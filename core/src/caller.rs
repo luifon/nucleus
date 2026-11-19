@@ -125,9 +125,9 @@ impl Caller {
 }
 
 /// Hex SHA-256 of a scope token (what whatsapp.db stores).
-/// Nucleus's own jobs whose alerts may start work (review C11-02). Empty
-/// until the service watch (a later package) adds its job's name.
-pub const ALERT_JOBS: &[&str] = &[];
+/// Nucleus's own jobs whose alerts may start work (review C11-02): the
+/// service watch (ADR-049 C13).
+pub const ALERT_JOBS: &[&str] = &[crate::services::JOB];
 
 /// The variable a Nucleus job's unit sets to the job's name.
 pub const ENV_JOB: &str = "NUCLEUS_JOB";

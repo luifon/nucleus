@@ -232,6 +232,15 @@ pub async fn arrive(pool: &SqlitePool, a: &NewArrival<'_>) -> Result<(i64, bool)
     Ok((id, inserted))
 }
 
+/// The arrival `(source, external_id)`, if it exists.
+pub async fn arrival_by_ref(pool: &SqlitePool, source: &str, external_id: &str) -> Result<Option<Arrival>> {
+    Ok(sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE source = ?1 AND external_id = ?2"))
+        .bind(source)
+        .bind(external_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
 pub async fn arrival(pool: &SqlitePool, id: i64) -> Result<Arrival> {
     sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE id = ?1"))
         .bind(id)

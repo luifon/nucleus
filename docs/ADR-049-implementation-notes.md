@@ -6005,3 +6005,108 @@ the stored row only, one run, one code-owned outbound line with the link),
 - The dashboard API and web are deployed together (new route and field).
 - `intake_started_run` and `intake_started_task` gained `{link}`; an
   operator override without it keeps working, without the link.
+
+## Package C13: the service watch
+
+Rulings D13.1 (the list in the private registry), D13.2 (the diagnosing
+task on the node that hosts the service), D13.3 (3 failed checks 60 s
+apart).
+
+### The list
+
+`[[service]]` entries in `.nucleus/agents/registry.toml`, read through the
+registry's recorded hash like the profiles (`services::list`); the format
+is in the module comment of `core/src/agents/profiles.rs` with invented
+names and localhost. Per service: `name` (kebab-case, listed under exactly
+one profile's `services`: its owner), `check` (`http` with `url` and
+`expect_status`, default 200; or `tcp` with `host` and `port`),
+`interval_secs` (default 60), `failures` (default 3), `recover` (default 3),
+`node` (D13.2). Only http and https URLs; a URL with user information is
+refused at load. No host, address or service name is in a committed file.
+
+### The check (`core/src/services/check.rs`)
+
+Nucleus code with a fixed behaviour, run by the `services-check` job as the
+job's user, in no session:
+
+- `http`: one GET of the listed URL with a 10 s limit; no redirect is
+  followed (the status is the answer, so no other host is reached); no
+  credentials (no cookies, no authorization header, no user information);
+  no body; no proxy; at most 2 048 bytes of the response read. Passes when
+  the status is the expected one.
+- `tcp`: one connection to the listed host and port, closed at once; passes
+  when it is accepted within 10 s.
+
+A check can reach anything the machine can reach: the list is written by
+the operator, and that is the control. A test instance checks only targets
+on localhost (`localhost` or a loopback address), refused by code before
+any connection (`services::check_allowed`). The result (a body, an error)
+is outside text: at most 1 000 characters, control characters removed.
+
+### Outages and the notice
+
+`memory/services.db` (`services::store`, one writer; registered in
+`nucleus/src/schemas.rs`): per service its failures and passes in a row and
+its open outage. An outage opens at `failures` failed checks in a row and
+ends at `recover` passed checks in a row, so a service that goes up and
+down inside an outage stays one outage: one alert and at most one message
+per problem (the operator's rule). When an outage opens, the job emits one
+event (`source = watch`, `kind = alert`, project = the service, a
+code-owned title, the check's result as the body) into intake. The job is
+in `caller::ALERT_JOBS` (`services-check`): it is identified from the
+process tree as a detached process whose start environment holds
+`NUCLEUS_JOB = services-check` (set by its unit, the generator's new
+`job_env` key), so its alerts may start work; the rule gives the owner one
+task (its profile's permission; a task never runs as root). The task's
+brief is code-built from the list entry (operator-written) with the check's
+result as data inside the fence. On the node that hosts the service when
+the entry names one (D13.2: `host_pin`); otherwise on the control plane.
+
+When that task ends (or when the arrival starts no task), the job checks the
+service again: still down, one code-owned notice through the outbound queue
+(`services_still_down`: the listed name and the task's dashboard link),
+claimed once per outage by the unique index on `notices.outage_id`; back,
+no message, history only. Nothing from the check's response or the task's
+answer is in the notice.
+
+### The job
+
+`services-check` in `tools/jobs.toml`: `roles = ["control"]`, the marking
+every control job has (no separate primary marking exists yet; the takeover
+half gates control jobs by role), every 60 s, `job_env = true`; the launchd
+and systemd templates are generated.
+
+### Instance check
+
+Row "Service watch": off without services; on a test instance "scratch"
+when every target is on localhost, otherwise ON (a test instance does not
+start with an ON row).
+
+### Tests
+
+`services::tests::the_list_is_checked_against_the_profiles_and_the_rules`,
+`a_test_instance_checks_only_localhost`,
+`the_http_check_sends_one_plain_get_follows_no_redirect_and_reads_a_bounded_body`,
+`an_outage_opens_after_failures_ends_after_passes_and_has_one_notice`,
+`the_watch_job_may_start_work_and_others_may_not`,
+`the_instance_row_allows_only_localhost_in_a_test_instance`;
+`work::pipeline::tests::intake::a_service_that_stops_answering_gives_one_task_and_at_most_one_notice_per_outage`
+(the acceptance with a local HTTP server).
+
+### Where the plan was wrong or silent
+
+- The plan's list fields include an owner profile; C11 already records
+  ownership as a profile's `services`, so the entry has no `owner` key and
+  load requires exactly one profile to list the name.
+- The plan has no rule for a service that goes up and down; `recover`
+  passes in a row end an outage.
+- When the alert starts no task (no owner, a kind not allowed), the job
+  treats the diagnosis as ended and the notice follows the same rule.
+
+### Changes for a live instance
+
+- Install the new job (`services-check`) with the install script; it does
+  nothing without `[[service]]` entries.
+- `[[service]]` entries go into the private registry; record the registry
+  again (`nucleus agents trust …`, as after any hand edit).
+- services.db is created at the first pass.

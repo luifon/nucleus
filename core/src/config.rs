@@ -1919,6 +1919,10 @@ pub struct WorkTexts {
     pub intake_confirm: String,
     /// The operator declined such a reading, or did not answer in time.
     pub intake_declined: String,
+    /// The service watch's one notice per outage (ADR-049 C13): the service
+    /// is still down after its diagnosing task ended. `{service}`: the
+    /// listed name; `{link}`: the task's or the dashboard's page.
+    pub services_still_down: String,
     /// The line `intake latest` ends the chat session's turn with when it
     /// took a message and answered the operator itself (the session sends
     /// nothing more). Mirrors the issue pipeline's handled line.
@@ -2071,6 +2075,7 @@ impl Default for WorkTexts {
             intake_confirm: "Your voice note or forwarded message reads as a {kind} for {profile}. Start it? Answer yes or no within 15 minutes.".into(),
             intake_declined: "Nothing was started.".into(),
             intake_handled: "[handled by intake]".into(),
+            services_still_down: "⚠️ Service {service} is still down after its agent looked at it. {link}".into(),
             run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
             wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
             wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),
