@@ -147,59 +147,74 @@ fn parse_file(text: &str) -> Option<(Reading, DateTime<Utc>)> {
     ok.then_some((r, at))
 }
 
-/// Write one reading file atomically and keep the folder bounded.
-pub fn write_reading(workspace_root: &Path, r: &Reading, now: DateTime<Utc>) -> std::io::Result<PathBuf> {
-    let dir = workspace_root.join(READINGS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    let name = format!("{:013}-{}-{}.json", now.timestamp_millis(), std::process::id(), &unique[..8]);
-    let tmp = dir.join(format!(".tmp-{name}"));
-    let body = serde_json::to_vec(r).map_err(std::io::Error::other)?;
-    {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(&body)?;
-    }
-    let path = dir.join(&name);
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    prune_folder(&dir, MAX_FILES);
-    Ok(path)
+/// The readings folder's name below `memory/`.
+pub const READINGS_SUBDIR: &str = "usage-limits";
+
+/// True for a reading file's name as [`write_reading`] makes it:
+/// `<13 digits>-<pid>-<8 hex>.json`.
+pub fn is_reading_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else { return false };
+    let parts: Vec<&str> = stem.split('-').collect();
+    parts.len() == 3
+        && parts[0].len() == 13
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && parts[2].len() == 8
+        && parts[2].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// The reading files of a folder, oldest first (names start with the time).
-fn reading_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+/// Write one reading file (C4 fix round: through the folder's descriptor,
+/// no link followed, `crate::memdir`) and keep the folder bounded. Returns
+/// the file's name.
+pub fn write_reading(workspace_root: &Path, r: &Reading, now: DateTime<Utc>) -> std::io::Result<String> {
+    let dir = crate::memdir::open_subdir(workspace_root, READINGS_SUBDIR, true)?;
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("{:013}-{}-{}.json", now.timestamp_millis(), std::process::id(), &unique[..8]);
+    let body = serde_json::to_vec(r).map_err(std::io::Error::other)?;
+    crate::memdir::write_new(&dir, &format!(".tmp-{name}"), &name, &body)?;
+    prune_dir(&dir, MAX_FILES);
+    Ok(name)
+}
+
+/// The reading files of the folder (regular files with a reading's name),
+/// oldest first.
+fn reading_files(dir: impl std::os::fd::AsFd) -> Vec<String> {
+    let mut names: Vec<String> = crate::vault::fsx::list(dir)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            !n.starts_with('.') && n.ends_with(".json")
-        })
-        .map(|e| e.path())
+        .filter(|(_, id)| id.kind == crate::vault::fsx::Kind::File)
+        .filter_map(|(n, _)| n.to_str().map(str::to_string))
+        .filter(|n| is_reading_name(n))
         .collect();
-    files.sort();
-    files
+    names.sort();
+    names
 }
 
 /// Remove the oldest reading files beyond `max`, and temporary files older
-/// than a minute (left by a process that was ended between write and
-/// rename).
-pub fn prune_folder(dir: &Path, max: usize) {
+/// than a minute (left by a process ended between write and rename); only
+/// regular files, only through the folder's descriptor.
+fn prune_dir(dir: impl std::os::fd::AsFd, max: usize) {
+    let dir = dir.as_fd();
     let files = reading_files(dir);
     if files.len() > max {
         for f in &files[..files.len() - max] {
-            let _ = std::fs::remove_file(f);
+            let _ = crate::memdir::remove(dir, std::ffi::OsStr::new(f));
         }
     }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > Duration::from_secs(60)));
-        if e.file_name().to_string_lossy().starts_with(".tmp-") && old {
-            let _ = std::fs::remove_file(e.path());
+    let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0);
+    for (n, id) in crate::vault::fsx::list(dir).unwrap_or_default() {
+        let old = now_ns - id.mtime_ns > 60_000_000_000;
+        if id.kind == crate::vault::fsx::Kind::File && n.to_string_lossy().starts_with(".tmp-") && old {
+            let _ = crate::memdir::remove(dir, &n);
         }
+    }
+}
+
+/// [`prune_dir`] on a workspace's readings folder (tests and tools).
+pub fn prune_folder(workspace_root: &Path, max: usize) {
+    if let Ok(dir) = crate::memdir::open_subdir(workspace_root, READINGS_SUBDIR, false) {
+        prune_dir(&dir, max);
     }
 }
 
@@ -231,9 +246,58 @@ pub fn operator_command(claude_dir: &Path) -> Option<String> {
 /// Run `command` with `sh -c`, `input` on stdin, for at most `limit`; its
 /// standard output when it exits 0 within the limit, else `None`. The
 /// command runs in its own process group, which is ended at the limit.
+/// The process group of the operator's running command, for
+/// [`end_operator_group`] (0: none).
+static OPERATOR_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// End the operator's command's process group, if one runs (the status
+/// line process's deadline in `main`, and its SIGTERM handler).
+pub fn end_operator_group() {
+    let g = OPERATOR_GROUP.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if g > 0 {
+        // SAFETY: kill(2) on the group this process started.
+        unsafe {
+            libc::kill(-g, libc::SIGKILL);
+        }
+    }
+}
+
+extern "C" fn on_term(_: libc::c_int) {
+    // Only async-signal-safe calls: an atomic load, kill(2), _exit(2).
+    let g = OPERATOR_GROUP.load(std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        if g > 0 {
+            libc::kill(-g, libc::SIGKILL);
+        }
+        libc::_exit(0);
+    }
+}
+
+/// When Claude Code ends the status line process (a new update cancels the
+/// running one), the operator's command's group ends with it (C4-7).
+pub fn end_group_on_term() {
+    // SAFETY: installs a handler that calls only async-signal-safe functions.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+    }
+}
+
+/// Run `command` with `sh -c` in `cwd` (the session's folder from the
+/// input, C4-10; this process's folder when `None`), `input` on stdin, for
+/// at most `limit`; its standard output when it exits 0 within the limit,
+/// else `None`. The command runs in its own process group, which is ended
+/// at the limit or when this process is ended.
 pub fn run_operator_command(command: &str, input: &[u8], limit: Duration) -> Option<String> {
+    run_operator_command_in(command, input, limit, None)
+}
+
+pub fn run_operator_command_in(command: &str, input: &[u8], limit: Duration, cwd: Option<&Path>) -> Option<String> {
     use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new("/bin/sh")
+    let mut cmd = std::process::Command::new("/bin/sh");
+    if let Some(d) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(d);
+    }
+    let mut child = cmd
         .arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::piped())
@@ -243,6 +307,7 @@ pub fn run_operator_command(command: &str, input: &[u8], limit: Duration) -> Opt
         .spawn()
         .ok()?;
     let pid = child.id() as i32;
+    OPERATOR_GROUP.store(pid, std::sync::atomic::Ordering::SeqCst);
     let mut stdin = child.stdin.take()?;
     let input = input.to_vec();
     std::thread::spawn(move || {
@@ -263,10 +328,7 @@ pub fn run_operator_command(command: &str, input: &[u8], limit: Duration) -> Opt
         }
     };
     let Some(status) = status else {
-        // SAFETY: kill(2) on the child's own process group.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+        end_operator_group();
         let _ = child.wait();
         return None;
     };
@@ -277,11 +339,10 @@ pub fn run_operator_command(command: &str, input: &[u8], limit: Duration) -> Opt
         std::thread::sleep(Duration::from_millis(5));
     }
     if !reader.is_finished() {
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+        end_operator_group();
         return None;
     }
+    OPERATOR_GROUP.store(0, std::sync::atomic::Ordering::SeqCst);
     let out = reader.join().ok()?;
     status.success().then(|| String::from_utf8_lossy(&out).into_owned())
 }
@@ -299,8 +360,13 @@ pub fn status_line_in(workspace_root: &Path, claude_dir: &Path, input: &[u8], no
             let _ = write_reading(workspace_root, &r, now);
         }
     }
+    let cwd = std::str::from_utf8(input)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+        .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from))
+        .filter(|p| p.is_absolute());
     operator_command(claude_dir)
-        .and_then(|c| run_operator_command(&c, input, OPERATOR_LIMIT))
+        .and_then(|c| run_operator_command_in(&c, input, OPERATOR_LIMIT, cwd.as_deref()))
         .filter(|o| !o.trim().is_empty())
         .unwrap_or_else(|| FIXED_TEXT.to_string())
 }
@@ -326,25 +392,57 @@ pub struct IngestStats {
     pub expired: u64,
 }
 
-/// Store the reading files in `limit_readings` and remove them, in
-/// transactions of [`BATCH`] files: a file is removed only after the
-/// transaction that holds its row committed, so a crash stores it again
-/// (the unique index makes that a no-op). Invalid files are removed.
+/// A reading whose own time is this far after the refresh's time is
+/// refused (C4-6).
+pub const FUTURE_SLACK: chrono::Duration = chrono::Duration::minutes(2);
+/// The most reading files one refresh reads.
+const MAX_READ: usize = 2000;
+
+/// Store the reading files in `limit_readings` (C4 fix round):
+///
+/// 1. the folder is opened without following a link and must be a real
+///    directory of this user (`crate::memdir`); otherwise nothing is read or
+///    removed and the refresh reports it;
+/// 2. every file is read first, outside any transaction: only regular files
+///    with a reading's name, opened relative to the folder's descriptor,
+///    non-blocking, at most 4 KiB;
+/// 3. readings that pass the checks are stored in transactions of
+///    [`BATCH`]: the windows checked against the reading's own time, a time
+///    more than [`FUTURE_SLACK`] after `now` refused, the stored time never
+///    later than `now`;
+/// 4. only the files this run read and stored (or found already stored) are
+///    removed, through the folder's descriptor. A file that is not a valid
+///    reading stays and is counted (the status line's cap removes the
+///    oldest).
 pub async fn ingest(pool: &SqlitePool, workspace_root: &Path, now: DateTime<Utc>) -> Result<IngestStats> {
-    let dir = workspace_root.join(READINGS_DIR);
     let mut stats = IngestStats::default();
-    for chunk in reading_files(&dir).chunks(BATCH) {
-        let mut tx = pool.begin().await?;
-        let mut done = Vec::new();
-        for path in chunk {
-            let mut text = String::new();
-            let read = std::fs::File::open(path).and_then(|f| f.take(MAX_FILE).read_to_string(&mut text));
-            let Ok(_) = read else { continue };
-            let Some((r, _)) = parse_file(&text) else {
+    let dir = match crate::memdir::open_subdir(workspace_root, READINGS_SUBDIR, false) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
+        Err(e) => anyhow::bail!("the readings folder memory/{READINGS_SUBDIR} was not read: {e}"),
+    };
+    let mut read: Vec<(String, Reading)> = Vec::new();
+    for name in reading_files(&dir).into_iter().take(MAX_READ) {
+        let bytes = match crate::memdir::read_regular(&dir, std::ffi::OsStr::new(&name), MAX_FILE) {
+            Ok(Some(b)) => b,
+            _ => {
                 stats.invalid += 1;
-                done.push(path.clone());
                 continue;
-            };
+            }
+        };
+        match std::str::from_utf8(&bytes).ok().and_then(parse_file) {
+            Some((mut r, at)) if at <= now + FUTURE_SLACK => {
+                if at > now {
+                    r.read_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                }
+                read.push((name, r));
+            }
+            _ => stats.invalid += 1,
+        }
+    }
+    for chunk in read.chunks(BATCH) {
+        let mut tx = pool.begin().await?;
+        for (_, r) in chunk {
             let res = sqlx::query(
                 "INSERT OR IGNORE INTO limit_readings
                    (provider, read_at, used_percent, resets_at, five_hour_percent, five_hour_resets_at, session_id)
@@ -364,11 +462,10 @@ pub async fn ingest(pool: &SqlitePool, workspace_root: &Path, now: DateTime<Utc>
             } else {
                 stats.repeated += 1;
             }
-            done.push(path.clone());
         }
         tx.commit().await?;
-        for p in done {
-            let _ = std::fs::remove_file(p);
+        for (name, _) in chunk {
+            let _ = crate::memdir::remove(&dir, std::ffi::OsStr::new(name));
         }
     }
     let cutoff = (now - chrono::Duration::days(KEEP_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -394,26 +491,62 @@ pub struct LimitReading {
     pub five_hour_resets_at: Option<i64>,
 }
 
-/// The newest reading of `provider`; `None` when there is none or the store
-/// predates the table (a dashboard reading an older store).
-pub async fn latest(pool: &SqlitePool, provider: &str) -> Result<Option<LimitReading>> {
+/// The value later packages use (C4-6): a reading file can be written by
+/// any session that can write `memory/`, so a single reading proves
+/// nothing. Within one reset period the used share never decreases, so the
+/// value is the **highest** share among the stored readings whose reset is
+/// still ahead (every period not yet over: a false reading can name only a
+/// future reset), with that reading's reset time; `read_at` is the newest
+/// of those readings, for the age. A false reading can therefore raise the
+/// value until its reset passes (a later package's guard makes work wait),
+/// never lower it. `None` when there is none or the store predates the
+/// table. The session id is not part of it.
+pub async fn current(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> Result<Option<LimitReading>> {
     let exists: Option<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'limit_readings'").fetch_optional(pool).await?;
     if exists.is_none() {
         return Ok(None);
     }
-    Ok(sqlx::query_as(
+    let top: Option<LimitReading> = sqlx::query_as(
         "SELECT provider, read_at, used_percent, resets_at, five_hour_percent, five_hour_resets_at
-         FROM limit_readings WHERE provider = ?1 ORDER BY read_at DESC, id DESC LIMIT 1",
+         FROM limit_readings WHERE provider = ?1 AND resets_at > ?2 ORDER BY used_percent DESC, read_at DESC, id DESC LIMIT 1",
     )
     .bind(provider)
+    .bind(now.timestamp())
     .fetch_optional(pool)
-    .await?)
+    .await?;
+    let Some(mut top) = top else { return Ok(None) };
+    let newest: Option<(String, Option<f64>, Option<i64>)> = sqlx::query_as(
+        "SELECT read_at, five_hour_percent, five_hour_resets_at FROM limit_readings
+          WHERE provider = ?1 AND resets_at > ?2 ORDER BY read_at DESC, id DESC LIMIT 1",
+    )
+    .bind(provider)
+    .bind(now.timestamp())
+    .fetch_optional(pool)
+    .await?;
+    if let Some((read_at, fh, fh_at)) = newest {
+        top.read_at = read_at;
+        top.five_hour_percent = fh;
+        top.five_hour_resets_at = fh_at;
+    }
+    Ok(Some(top))
+}
+
+/// `nucleus usage limits --forget-period`: remove the stored readings whose
+/// reset is still ahead (the operator clears a false high value). The
+/// caller holds the refresh lock and is the operator's terminal.
+pub async fn forget_period(pool: &SqlitePool, provider: &str, now: DateTime<Utc>) -> Result<u64> {
+    Ok(sqlx::query("DELETE FROM limit_readings WHERE provider = ?1 AND resets_at > ?2")
+        .bind(provider)
+        .bind(now.timestamp())
+        .execute(pool)
+        .await?
+        .rows_affected())
 }
 
 /// Reading files waiting for a refresh.
 pub fn pending_files(workspace_root: &Path) -> usize {
-    reading_files(&workspace_root.join(READINGS_DIR)).len()
+    crate::memdir::open_subdir(workspace_root, READINGS_SUBDIR, false).map(|d| reading_files(&d).len()).unwrap_or(0)
 }
 
 #[cfg(test)]

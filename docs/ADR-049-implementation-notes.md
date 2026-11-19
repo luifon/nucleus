@@ -7420,3 +7420,167 @@ alone three times); learner 38; dashboard API 187; web 295 and the build;
 - The private repository's commits use the pinned git.
 - The dashboard's API and web bundle are deployed together
   (`Suggestion.wait_reason`, `Evidence.session_kind`, `AutoEdit.revert_reason`).
+
+## Package C4, fix round
+
+The review of d2dfbd42 and ed98cc0c (4 high, 2 medium, 7 low on C4, 2 low
+on C8) was confirmed against the code; every finding holds and is fixed
+here, with the coordinator's rulings.
+
+### C4-3 and C4-4 (high): the program and the root of the session commands
+
+- (a) The program is the canonical path of the running executable
+  (`session_settings::program`): on the control machine the installed
+  binary `<root>/target/release/nucleus` (ADR-043 renames each generation's
+  copy there), on a node the node's root-owned binary. Never a path built
+  from a session folder, a clone, a profile checkout or the registry. The
+  TypeScript bot asks the binary it starts (`findNucleusBin`:
+  `target/release/nucleus`, else `target/debug/nucleus` of its workspace)
+  with `nucleus sandbox settings --session --profile <p> --workspace <root>`;
+  the answer is the whole `--settings` value built by the same Rust function,
+  so the program is that binary. Without a binary the bot passes the off
+  sandbox settings and no other key (it never builds a path).
+  `session_settings.ts` and the shared fixture are removed (one builder).
+- (b) No script: the hook is `cd '<root>' && '<program>' skills record-use
+  --workspace '<root>'` (the payload on stdin). `tools/stamp-skill-last-used.py`
+  stays only the project entry of `.claude/settings.json` (unchanged) for the
+  operator's own sessions; it does nothing when `NUCLEUS_SESSION` is set.
+  `record-use --workspace` writes its own failure lines (`uses::log_failure`,
+  the same closed kinds; the 3 s deadline thread in `main` logs `deadline`).
+- (c) `<root>` is the instance root (`instance::current().root`, set by the
+  start gate) for every session kind, else the session's state root. The
+  knowledge reviews, which had no state root, now get the workspace root
+  (`SessionModel.workspace_root`, as the task worker sets it).
+- (d) The keys (`statusLine`, `hooks`, and `permissions.deny` with
+  `Edit/Write/MultiEdit/NotebookEdit(//<program folder>/**)` and the same
+  for `<root>/generations/**`) are added only when the session cannot write
+  the program with a shell command (`session_settings::protected`): it has no
+  tools, or its sandbox is on and the program is in its `denyWrite` list or
+  outside both its `allowWrite` list and its working folder. The deny rules
+  bind the file tools, which the sandbox does not cover.
+
+| session kind (profile) | program | writable by the session | status line and hook |
+|---|---|---|---|
+| WhatsApp, Discord, dashboard chat (`agentic`) | `<root>/target/release/nucleus` | switch on: no (`target/`, `generations/` are root entries in `denyWrite`); switch off: yes | on: added; off: not added |
+| reminder fires, workspace tasks (`agentic`, `mcp`) | same | same | same |
+| one-shot utility sessions (`utility`: scoring, distiller) | same | on: no (whole workspace denied); off: yes | on: added; off: not added |
+| code tasks, pipeline builders in clones (`code`) | same (control) / node binary (node) | on: no; off: yes | on: added; off: not added |
+| leads and reviewers (`no-bash`, read-only tools) | same | on: no; off: Bash is denied but the profile's sandbox is off | on: added; off: not added |
+| interpreters, the learner's Claude reviewer (no tools) | same | no tool at all | added |
+| knowledge reviews (`agentic` with read-only tools, or no tools) | same | as their profile | as their profile |
+| the operator's own terminal and Orca sessions (`interactive`) | not started by Nucleus | — | not added (project entry records them) |
+
+  `[sandbox] enabled = false` is the template's value and the live
+  instance's today: every session with tools then gets **no reading and no
+  skill record** (only no-tools sessions record). That is the stated fact,
+  not a defect to work around. Test
+  `sandbox::tests::the_program_path_is_not_writable_by_any_session_kind_that_gets_it`
+  (each profile, switch on and off, the program at `target/release` and in
+  `generations/`, in the workspace and in a clone), plus
+  `session_settings::tests::the_program_must_be_out_of_the_sessions_reach`;
+  both fail with `protected` returning true.
+- (e) Residual: on an instance that runs its binary from the workspace's
+  `target/` folder, the operator's own terminal session in automatic mode
+  (`interactive` profile, which may write the workspace) can still replace
+  that binary, as before this package.
+
+### C4-1 (high): a link in place of the readings folder
+
+`crate::memdir` (new): `memory/` and `memory/usage-limits` are opened with
+`O_NOFOLLOW | O_DIRECTORY` relative to their parent's descriptor; the folder
+must be a real directory owned by this user. Files are listed, opened
+(non-blocking, `fstat`: regular, at most 4 KiB), written (exclusive temporary
+name, `renameat`) and removed (`unlinkat`) only through the folder's
+descriptor, only names of the reading pattern `<13 digits>-<pid>-<8 hex>.json`.
+`ingest` removes only the files it read and stored (or found stored); an
+invalid file stays and is counted. A link, a file of another type or
+owner refuses with a named error and nothing is deleted. Test
+`a_link_in_place_of_the_readings_folder_removes_nothing` (a link to a scratch
+folder with `settings.json` and a reading-named file: the refresh reports
+"was not read", the status line writes nothing there, the prune removes
+nothing); fails with `O_NOFOLLOW` removed.
+
+### C4-2 (high): the failure log follows a link
+
+Rust (`uses::log_failure`, `read_failures`) and the hook script open
+`memory/logs` and the log without following a link, relative to the
+folder's descriptor; a link or another type at the log or its `.1` copy
+writes nothing; the rotation uses `renameat` in the same folder. An
+unreadable log counts as a rotation (the archive holds every skill). Tests:
+`memdir::tests::a_link_or_a_fifo_is_refused_and_nothing_outside_changes`
+(fails with `O_NOFOLLOW` removed), `uses::tests::the_failure_log_never_follows_a_link`,
+and the hook script's case "C4-2" (a link at the file and at the folder: the
+target is unchanged).
+
+### C4-5 (medium): a FIFO blocks the refresh
+
+Files are opened non-blocking and checked to be regular before any read; all
+reading happens before the transaction opens. Test
+`a_fifo_in_the_readings_folder_does_not_block_the_refresh` (5 s limit; the
+reading is stored, the FIFO stays).
+
+### C4-6 (medium): a future reading, and a false reading
+
+A reading whose own time is more than 2 minutes after the refresh's time is
+refused (it stays and is counted); one within the slack is stored at the
+refresh's time, so no stored time is later than the refresh. `limits::latest`
+is replaced by `limits::current`: the highest share among the stored
+readings whose reset is still ahead, with that reading's reset, and the
+newest reading's time for the age. A false reading can only name a future
+reset, so it can raise the value until that reset passes (which a later
+package's guard turns into waiting work), never lower it. `nucleus usage
+limits --forget-period` (the operator's terminal only, `caller::detect`, under
+the refresh lock, so `usage refresh`'s lock still serializes every write)
+removes the readings of the periods not yet over. Test
+`a_false_reading_cannot_lower_the_value_and_a_future_one_is_refused`; fails
+with the future check removed or the value taken from the newest reading.
+
+### Low findings
+
+- C4-7: the operator command's process group is recorded and ended by the
+  4 s deadline thread and by a SIGTERM handler of the status line process
+  (`end_operator_group`, `end_group_on_term`). Test
+  `the_operators_group_ends_with_the_process`.
+- C4-8: `nucleus_own_command_is_not_run_as_the_operators` (a real script in a
+  folder named `usage limit-reading`) and
+  `a_well_formed_file_with_a_bad_value_is_not_stored` (150 %, a reset 30 days
+  after its time, a bad session id).
+- C4-9: Nucleus sessions record only through their `--settings` hook; a
+  session without it (an older bot build during a move, a session kind that
+  could write the program) records nothing and logs nothing. Restart the bots
+  in the same step as the install.
+- C4-10: `padding` and `refreshInterval` of the operator's `statusLine` are
+  copied into the value; his command runs in the session's folder (the
+  input's `cwd`). Tests `his_padding_and_refresh_interval_are_copied`,
+  `the_operators_command_runs_in_the_sessions_folder`.
+- C4-11: no script runs in Nucleus sessions; the program is the running
+  binary, so it exists. A node's sessions record into the node's own
+  `memory/` (readings and skill uses), which the control plane does not read;
+  stated here.
+- C8-9: the learner adds one nightly line "N skill(s) kept from the archive:
+  recorder failures in their idle period, or a rotated failure log that does
+  not cover it" (`held_by_failures`); test extended.
+- C8-10: a summary row's session id is the marker `summary`, so the summary
+  of an old row without session or task is never dropped. Test
+  `retention_keeps_a_summary_of_an_old_imported_row`.
+
+### Tests
+
+Touched filters 284 passed; complete core library 1,528 passed, 5 failed,
+17 ignored at load average 67 (four tmux start-screen timing tests and
+`work::bundle::tests::two_test_nodes_…`); run again alone at load 17, four
+passed and `the_auto_mode_notice_is_waited_out_without_a_key` failed twice
+with the others, then passed three times alone. Learner 38; dashboard API
+187; `nucleus` 3; web 295 and the build; bot 338 (0 failures); hook script
+10 cases with the real binary (4 failed once at load 67 on the 3 s
+deadline, then 10/10). `npm run check:api` clean.
+
+### Changes for a live instance
+
+- With `[sandbox] enabled = false` (today) no session with tools gets the
+  status line or the skill hook: no readings and no skill records from them
+  until the sandbox is turned on.
+- The bot must run a build of this commit (`nucleus sandbox settings
+  --session`); restart the bots after the install.
+- `nucleus usage limits` shows the period's highest share; `--forget-period`
+  is new.

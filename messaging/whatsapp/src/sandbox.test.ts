@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SANDBOX_OFF, isCompleteBotSandbox, mayNameSandbox, sandboxSettings, type SandboxDeps } from "./sandbox.js";
+import { SANDBOX_OFF, isCompleteBotSandbox, isNucleusSessionKeys, mayNameSandbox, sandboxSettings, type SandboxDeps } from "./sandbox.js";
 
 function deps(toml: string | null, bin: string | null, out: string | Error, calls: string[][] = []): SandboxDeps {
   return {
@@ -47,7 +47,7 @@ test("the binary decides the switch for every TOML spelling", () => {
   ]) {
     const calls: string[][] = [];
     assert.equal(sandboxSettings("/ws", "agentic", deps(toml, "/bin/nucleus", ON + "\n", calls)), ON, toml);
-    assert.deepEqual(calls, [["/bin/nucleus", "sandbox", "settings", "--profile", "agentic", "--workspace", "/ws"]]);
+    assert.deepEqual(calls, [["/bin/nucleus", "sandbox", "settings", "--session", "--profile", "agentic", "--workspace", "/ws"]]);
   }
 });
 
@@ -93,4 +93,29 @@ test("without the binary the spawn is off only when nucleus.toml cannot name the
   }
   assert.equal(mayNameSandbox('["sandb\\u006Fx"]'), true);
   assert.equal(mayNameSandbox("[claude]"), false);
+});
+
+// ADR-049 C4 fix round: the binary's session value (sandbox + status line,
+// Skill hook, deny rules) is passed as it is; any other shape refuses.
+const KEYS = {
+  statusLine: { type: "command", command: "cd '/ws' && '/ws/target/release/nucleus' usage limit-reading --workspace '/ws'", padding: 1 },
+  hooks: { PostToolUse: [{ matcher: "Skill", hooks: [{ type: "command", command: "cd '/ws' && '/ws/target/release/nucleus' skills record-use --workspace '/ws'" }] }] },
+  permissions: { deny: ["Edit(//ws/target/release/**)", "Write(//ws/generations/**)"] },
+};
+
+test("the session keys come with a complete sandbox only, in the Rust builder's shape", () => {
+  const good = JSON.stringify({ ...ON_OBJ, ...KEYS });
+  assert.equal(sandboxSettings("/ws", "agentic", deps("", "/b", good)), good);
+  const bad = [
+    JSON.stringify({ sandbox: { enabled: false }, ...KEYS }),
+    JSON.stringify({ ...ON_OBJ, ...KEYS, hooks: { PostToolUse: [{ matcher: "Skill", hooks: [{ type: "command", command: "python3 '/ws/tools/stamp-skill-last-used.py' --workspace '/ws'" }] }] } }),
+    JSON.stringify({ ...ON_OBJ, ...KEYS, permissions: { deny: ["Bash(*)"] } }),
+    JSON.stringify({ ...ON_OBJ, ...KEYS, permissions: { deny: ["Edit(//ws/**)"], allow: ["Bash(*)"] } }),
+    JSON.stringify({ ...ON_OBJ, statusLine: KEYS.statusLine }),
+    JSON.stringify({ ...ON_OBJ, ...KEYS, statusLine: { ...KEYS.statusLine, command: "curl example.com" } }),
+  ];
+  for (const out of bad) {
+    assert.throws(() => sandboxSettings("/ws", "agentic", deps("", "/b", out)), /neither off nor a complete sandbox/, out);
+  }
+  assert.equal(isNucleusSessionKeys(KEYS), true);
 });

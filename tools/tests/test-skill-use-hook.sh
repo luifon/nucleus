@@ -150,6 +150,20 @@ OUT="$(printf '%s' "$PAYLOAD" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJE
 OUT="$(printf '%s' "$PAYLOAD" | env -i HOME="$H" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$WS" python3 "$HOOK" --workspace relative/path 2>&1)"; RC=$?
 [ "$RC" = 0 ] && [ ! -e "$WS/recorder.log" ] || fail "a relative workspace was used"
 
+case_ "C4-2: a link in place of the failure log (or its folder) is never written through"
+WS="$SCRATCH/ws-link"; make_ws "$WS" fail
+printf '{"hooks":{}}' > "$SCRATCH/victim.json"
+mkdir -p "$WS/memory/logs"
+ln -s "$SCRATCH/victim.json" "$WS/$LOG_REL"
+hook "$WS" "$PAYLOAD"
+[ "$RC" = 0 ] || fail "exit $RC"
+[ "$(cat "$SCRATCH/victim.json")" = '{"hooks":{}}' ] || fail "the link's target changed: $(cat "$SCRATCH/victim.json")"
+rm "$WS/$LOG_REL"; rmdir "$WS/memory/logs"
+mkdir -p "$SCRATCH/elsewhere"
+ln -s "$SCRATCH/elsewhere" "$WS/memory/logs"
+hook "$WS" "$PAYLOAD"
+[ -z "$(ls "$SCRATCH/elsewhere")" ] || fail "a file was written through a linked folder"
+
 if [ -x "${NUCLEUS_TEST_REAL_BIN:-}" ] && command -v sqlite3 >/dev/null; then
   case_ "the real recorder stores one row for a private skill and one count for an unknown name"
   WS="$SCRATCH/ws-real"

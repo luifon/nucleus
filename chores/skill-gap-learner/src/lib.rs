@@ -718,7 +718,7 @@ async fn knowledge_reviews(workspace_root: &Path, settings: &Settings, run: &mut
             return;
         }
     };
-    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone() };
+    let model = nucleus_core::agents::knowledge_review::SessionModel { claude: settings.claude.clone(), workspace_root: workspace_root.to_path_buf() };
     let lines =
         nucleus_core::agents::knowledge_review::run_due(workspace_root, &pool, &settings.agents, &registry.profiles, &model).await;
     for line in lines {
@@ -803,10 +803,41 @@ fn archive_step(
     match activity.archive_blocked(now) {
         Some(reason) => (0, Vec::new(), Some(format!("stale-skill archive did not run: {reason}"))),
         None => {
+            let held = held_by_failures(root, activity, archive_days, now);
             let (stale, archived) = apply_auto_transitions(root, activity, stale_days, archive_days);
-            (stale, archived, None)
+            let line = (held > 0).then(|| {
+                format!("{held} skill(s) kept from the archive: recorder failures in their idle period, or a rotated failure log that does not cover it")
+            });
+            (stale, archived, line)
         }
     }
+}
+
+/// Agent-created, unpinned skills that are idle past `archive_days` by the
+/// record but kept because the failure log does not let the record be
+/// trusted for their idle period (C8 review C8-9: the reason is shown).
+fn held_by_failures(root: &Path, activity: &skill_learner::uses::Activity, archive_days: u32, now: chrono::DateTime<chrono::Utc>) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
+    let mut n = 0;
+    for dirent in entries.flatten() {
+        let dir = dirent.path();
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        if !dir.is_dir() || name.starts_with('.') {
+            continue;
+        }
+        let skill_md = dir.join(skills::SKILL_FILE);
+        let Ok(content) = std::fs::read_to_string(&skill_md) else { continue };
+        let fm = skills::parse_frontmatter(&content, &skill_md).unwrap_or_default();
+        if fm.created_by.as_deref() != Some("agent") || fm.pinned {
+            continue;
+        }
+        if let (Some(evidence), None) = (activity.evidence(&name), activity.archivable_since(&name)) {
+            if skill_age_days(evidence, &skill_md, now) >= archive_days as i64 {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// Archive agent-created, unpinned skills whose last activity is older than
@@ -1028,7 +1059,9 @@ mod tests {
         let mut activity = old_record();
         write_skill(&root, "idle-agent", "created_by: agent", true);
         activity.failures.times = vec![now - chrono::Duration::days(20); 4];
-        assert!(archive_step(&root, &activity, 30, 90, now).1.is_empty(), "4 failures in the idle period");
+        let (_, archived, line) = archive_step(&root, &activity, 30, 90, now);
+        assert!(archived.is_empty(), "4 failures in the idle period");
+        assert!(line.unwrap().starts_with("1 skill(s) kept from the archive"), "the hold is shown with its reason");
         activity.failures.times.truncate(3);
         activity.failures.complete_since = Some(now - chrono::Duration::days(50));
         assert!(archive_step(&root, &activity, 30, 90, now).1.is_empty(), "the log does not cover the idle period");

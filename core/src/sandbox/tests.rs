@@ -232,13 +232,64 @@ fn settings_arg(args: &[String]) -> Option<serde_json::Value> {
 }
 
 /// The `--settings` value without the keys ADR-049 C4 adds (`statusLine`,
-/// `hooks`, `session_settings`), which every session with an absolute
-/// workspace carries next to its sandbox.
+/// `hooks`, `permissions`, `session_settings`) to a session that cannot
+/// write the program.
 fn sandbox_part(mut v: serde_json::Value) -> serde_json::Value {
     let o = v.as_object_mut().unwrap();
-    assert!(o.remove("statusLine").is_some(), "no statusLine in {o:?}");
-    assert!(o.remove("hooks").is_some(), "no hooks in {o:?}");
+    for k in ["statusLine", "hooks", "permissions"] {
+        o.remove(k);
+    }
     v
+}
+
+/// C4 fix round (C4-3, C4-4): per session kind, the program a session's
+/// status line and hook run is outside every folder that kind can write
+/// with a shell command, when the program is the workspace's installed
+/// binary (`<ws>/target/release/nucleus`) or a generation's copy; with the
+/// sandbox switch off, the bot kinds are not protected, so they get no
+/// status line and no hook.
+#[test]
+fn the_program_path_is_not_writable_by_any_session_kind_that_gets_it() {
+    use crate::session_profile::{ProfileContext, SessionProfile, interactive_pool};
+    use crate::session_settings::protected;
+    let f = fixture();
+    for d in ["target/release", "generations/gen-000001", "memory", "tools"] {
+        std::fs::create_dir_all(f.ws.join(d)).unwrap();
+    }
+    let programs = [f.ws.join("target/release/nucleus"), f.ws.join("generations/gen-000001/nucleus")];
+    let clone = f.home.join("clones/acme__widget/run-1-item-1");
+    std::fs::create_dir_all(&clone).unwrap();
+    for enabled in [true, false] {
+        let claude = ctx_claude(sandbox(&f, SandboxConfig { enabled, ..Default::default() }));
+        let ctx = ProfileContext { workspace_root: &f.ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
+        let kinds: Vec<(&str, SessionProfile, WriteProfile, bool)> = vec![
+            ("utility (scoring, distiller)", SessionProfile::one_shot_utility(&ctx), WriteProfile::Utility, false),
+            ("agentic (fires, chat, workers)", SessionProfile::one_shot_agentic(&ctx), WriteProfile::Agentic, false),
+            ("mcp", SessionProfile::one_shot_mcp(&ctx, vec!["mcp__x__y".into()]), WriteProfile::Agentic, false),
+            ("no tools (interpreters)", SessionProfile::one_shot_no_tools(&ctx), WriteProfile::NoBash, true),
+            ("code task in the workspace", SessionProfile::one_shot_agentic(&ctx).sandbox_profile(WriteProfile::Code), WriteProfile::Code, false),
+        ];
+        for (name, profile, want, no_tools) in kinds {
+            let v = claude.sandbox.settings_value(want);
+            for program in &programs {
+                let ok = protected(Some(&v), program, &f.ws, no_tools);
+                let on = v.pointer("/sandbox/enabled").and_then(|e| e.as_bool()) == Some(true);
+                if on || no_tools {
+                    assert!(ok, "{name}, switch {enabled}: {} writable", program.display());
+                } else {
+                    assert!(!ok, "{name}, switch {enabled}: unsandboxed but called protected");
+                }
+                // A pipeline session in a clone: the same profiles.
+                if on {
+                    assert!(protected(Some(&v), program, &clone, no_tools), "{name} in a clone");
+                }
+            }
+            let _ = profile;
+        }
+        let (pool, _) = interactive_pool(&ctx, "persona".into(), std::time::Duration::from_secs(60));
+        let v = claude.sandbox.settings_value(pool.sandbox.as_ref().unwrap().profile);
+        assert_eq!(protected(Some(&v), &programs[0], &f.ws, false), enabled, "the chat pool");
+    }
 }
 
 #[test]
@@ -269,13 +320,16 @@ fn with_the_switch_off_sessions_are_started_with_the_sandbox_off() {
     let ctx = ProfileContext { workspace_root: &f.ws, claude: &claude, tmux_session: "nucleus-test", agent_label: "test" };
     let p = SessionProfile::one_shot_agentic(&ctx);
     let args = crate::claude_session::build_claude_args("sid", false, p.spawn_options(), None);
-    assert_eq!(sandbox_part(settings_arg(&args).unwrap()).to_string(), OFF_SETTINGS);
-    // A literal SpawnOptions without a sandbox passes only the C4 keys.
+    // Switch off: the sandbox settings alone (the session could write the
+    // program, so no status line and no hook, C4 fix round).
+    let i = args.iter().position(|a| a == "--settings").unwrap();
+    assert_eq!(args[i + 1], OFF_SETTINGS);
+    // A literal SpawnOptions without a sandbox and with tools passes no
+    // --settings.
     let mut opts = p.spawn_options().clone();
     opts.sandbox = None;
     let args = crate::claude_session::build_claude_args("sid", false, &opts, None);
-    let v = sandbox_part(settings_arg(&args).unwrap());
-    assert_eq!(v, serde_json::json!({}), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--settings"), "{args:?}");
 }
 
 #[test]

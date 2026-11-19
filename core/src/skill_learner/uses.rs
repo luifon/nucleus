@@ -77,6 +77,10 @@ pub const MAX_ID: usize = 64;
 /// The hook script's failure log, relative to the workspace root (the same
 /// literal is in `tools/stamp-skill-last-used.py`; a test compares them).
 pub const FAILURE_LOG: &str = "memory/logs/skill-use-failures.log";
+/// The log's folder below `memory/`, its file and its rotated copy.
+pub const FAILURE_DIR: &str = "logs";
+pub const FAILURE_FILE: &str = "skill-use-failures.log";
+pub const FAILURE_ROTATED: &str = "skill-use-failures.log.1";
 /// The size at which the script moves the log to `<log>.1` (one copy kept).
 pub const FAILURE_LOG_MAX: u64 = 64 * 1024;
 /// The failure kinds the script writes (closed list).
@@ -457,13 +461,11 @@ impl FailureLog {
 /// never dropped. An unreadable rotated copy counts as a rotation at an
 /// unknown time (now), so the archive holds every skill.
 pub fn read_failures(workspace_root: &Path) -> FailureLog {
-    let path = workspace_root.join(FAILURE_LOG);
-    let rotated = PathBuf::from(format!("{}.1", path.display()));
-    let read = |p: &Path| -> Option<Vec<DateTime<Utc>>> {
-        use std::io::Read;
-        let f = std::fs::File::open(p).ok()?;
-        let mut text = String::new();
-        f.take(FAILURE_LOG_MAX * 2).read_to_string(&mut text).ok()?;
+    // C4-2: the log folder and files are opened without following a link
+    // (`crate::memdir`); a log that cannot be read that way counts as a
+    // rotation at an unknown time, so the archive holds every skill.
+    let parse = |bytes: Vec<u8>| -> Vec<DateTime<Utc>> {
+        let text = String::from_utf8_lossy(&bytes);
         let mut out = Vec::new();
         let mut prev = DateTime::<Utc>::MIN_UTC;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -471,22 +473,46 @@ pub fn read_failures(workspace_root: &Path) -> FailureLog {
             prev = t;
             out.push(t);
         }
-        Some(out)
+        out
     };
     let mut log = FailureLog::default();
-    if rotated.exists() {
-        match read(&rotated) {
-            Some(old) => {
-                log.complete_since = Some(old.iter().min().copied().unwrap_or_else(Utc::now));
-                log.times.extend(old);
-            }
-            None => log.complete_since = Some(Utc::now()),
+    let dir = match crate::memdir::open_subdir(workspace_root, FAILURE_DIR, false) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return log,
+        Err(_) => {
+            log.complete_since = Some(Utc::now());
+            return log;
         }
+    };
+    let name = |n: &str| std::ffi::OsString::from(n);
+    match crate::memdir::read_regular(&dir, &name(FAILURE_ROTATED), FAILURE_LOG_MAX * 2) {
+        Ok(Some(b)) => {
+            let old = parse(b);
+            log.complete_since = Some(old.iter().min().copied().unwrap_or_else(Utc::now));
+            log.times.extend(old);
+        }
+        Ok(None) => {}
+        Err(_) => log.complete_since = Some(Utc::now()),
     }
-    if let Some(cur) = read(&path) {
-        log.times.extend(cur);
+    match crate::memdir::read_regular(&dir, &name(FAILURE_FILE), FAILURE_LOG_MAX * 2) {
+        Ok(Some(b)) => log.times.extend(parse(b)),
+        Ok(None) => {}
+        Err(_) => log.complete_since = Some(Utc::now()),
     }
     log
+}
+
+/// Append one failure line (`<UTC time>\t<kind>`) for the recorder
+/// itself, with the same rules as the hook script: the folder and the file
+/// are opened without following a link, a file of another type refuses the
+/// write, the file moves to its `.1` copy at [`FAILURE_LOG_MAX`] bytes.
+/// Never fails the caller.
+pub fn log_failure(workspace_root: &Path, kind: &str) {
+    let kind = if FAILURE_KINDS.contains(&kind) { kind } else { "failed" };
+    if let Ok(dir) = crate::memdir::open_subdir(workspace_root, FAILURE_DIR, true) {
+        let line = format!("{}\t{kind}\n", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
+        let _ = crate::memdir::append_line(&dir, FAILURE_FILE, FAILURE_ROTATED, &line, FAILURE_LOG_MAX);
+    }
 }
 
 /// What `nucleus skills uses` and the dashboard show about the recorder.
@@ -516,7 +542,10 @@ pub async fn health(pool: Option<&SqlitePool>, workspace_root: &Path, now: DateT
 /// Retention, run by the learner's nightly pass: rows older than
 /// [`RETENTION_DAYS`] are removed, after the latest of them for each tree,
 /// skill and label is kept as one `summary` row when that key has no newer
-/// row. One transaction. Returns the number of rows removed.
+/// row. One transaction. Returns the number of rows removed. The summary
+/// row's session id is the marker `summary` (C8-10): an old row without
+/// session or task (every imported stamp) has a different unique key, so
+/// its summary is never dropped by the unique index.
 pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64> {
     let cutoff = (now - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut conn = pool.acquire().await?;
@@ -524,7 +553,7 @@ pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>) -> Result<u64> {
     let result = async {
         sqlx::query(
             "INSERT OR IGNORE INTO skill_uses (skill, tree, agent_label, task_id, session_id, source, used_at)
-             SELECT skill, tree, agent_label, NULL, NULL, 'summary', MAX(used_at) FROM skill_uses o
+             SELECT skill, tree, agent_label, NULL, 'summary', 'summary', MAX(used_at) FROM skill_uses o
              WHERE used_at < ?1 AND source != 'summary'
                AND NOT EXISTS (SELECT 1 FROM skill_uses n WHERE n.tree = o.tree AND n.skill = o.skill
                                AND n.agent_label = o.agent_label AND n.used_at >= ?1)

@@ -108,8 +108,19 @@ async fn main() -> Result<()> {
     // `skills record-use` runs inside a session's tool call (the `Skill`
     // hook): its whole run, start gates included, ends after the deadline.
     if name == "skills" && argv.get(1).is_some_and(|a| a == "record-use") {
-        std::thread::spawn(|| {
+        // The `--settings` hook names the instance root: the deadline's
+        // failure line goes there (a real, absolute folder with `memory/`).
+        let ws = argv
+            .iter()
+            .position(|a| a == "--workspace")
+            .and_then(|i| argv.get(i + 1))
+            .map(std::path::PathBuf::from)
+            .filter(|w| w.is_absolute() && w.join("memory").is_dir());
+        std::thread::spawn(move || {
             std::thread::sleep(nucleus_core::cmd::skills::RECORD_DEADLINE);
+            if let Some(w) = &ws {
+                nucleus_core::skill_learner::uses::log_failure(w, "deadline");
+            }
             std::process::exit(nucleus_core::skill_learner::uses::EXIT_DEADLINE);
         });
     }
@@ -118,8 +129,10 @@ async fn main() -> Result<()> {
     // stdout is the status line, so it prints its fixed text when ended.
     let status_line = name == "usage" && argv.get(1).is_some_and(|a| a == "limit-reading");
     if status_line {
+        nucleus_core::usage::limits::end_group_on_term();
         std::thread::spawn(|| {
             std::thread::sleep(nucleus_core::usage::limits::DEADLINE);
+            nucleus_core::usage::limits::end_operator_group();
             print!("{}", nucleus_core::usage::limits::FIXED_TEXT);
             std::process::exit(0);
         });

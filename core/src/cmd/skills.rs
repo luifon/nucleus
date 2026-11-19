@@ -128,7 +128,13 @@ enum Cmd {
     /// codes, which the script writes to the failure log by kind. `main`
     /// ends the process after `RECORD_DEADLINE`, start gates included.
     #[command(hide = true)]
-    RecordUse,
+    RecordUse {
+        /// The instance root (the `--settings` hook of a Nucleus session,
+        /// ADR-049 C4): the record goes there and its failures are logged
+        /// there. Without it the workspace comes from the settings.
+        #[arg(long)]
+        workspace: Option<std::path::PathBuf>,
+    },
 }
 
 /// The recorder's process ends after this long (exit
@@ -214,14 +220,26 @@ fn require_operator(caller: &Caller, what: &str) -> Result<()> {
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
-    if matches!(cli.cmd, Cmd::RecordUse) {
+    if let Cmd::RecordUse { workspace } = &cli.cmd {
         // Called inside every session's tool call: bounded and silent; the
-        // exit code names the failure for the hook script's log.
-        match tokio::time::timeout(RECORD_DEADLINE, record_use()).await {
+        // exit code names the failure for the hook script's log, and with
+        // `--workspace` the binary writes the failure line itself (no
+        // script runs in a Nucleus session's hook).
+        let ws = workspace.clone().filter(|w| w.is_absolute() && w.join("memory").is_dir());
+        let failed = |code: i32, kind: &str| -> ! {
+            if let Some(w) = &ws {
+                skill_learner::uses::log_failure(w, kind);
+            }
+            std::process::exit(code)
+        };
+        if workspace.is_some() && ws.is_none() {
+            std::process::exit(skill_learner::uses::EXIT_SETTINGS);
+        }
+        match tokio::time::timeout(RECORD_DEADLINE, record_use(ws.clone())).await {
             Ok(Ok(_)) => return Ok(()),
-            Ok(Err(f)) => std::process::exit(f.code()),
+            Ok(Err(f)) => failed(f.code(), f.kind()),
             // A blocking read may still run; do not wait for it.
-            Err(_) => std::process::exit(skill_learner::uses::EXIT_DEADLINE),
+            Err(_) => failed(skill_learner::uses::EXIT_DEADLINE, "deadline"),
         }
     }
     let ws = crate::config::Settings::load().context("loading settings")?.workspace_root()?;
@@ -237,7 +255,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             println!("{}", skill_learner::auto_edit::revert(&ws, &pool, id).await?);
             Ok(())
         }
-        Cmd::RecordUse => Ok(()),
+        Cmd::RecordUse { .. } => Ok(()),
         Cmd::Uses { profile, days, json } => {
             let Some(pool) = skill_learner::open_read_only(&ws).await? else {
                 println!("no record of skill use yet ({} does not exist)", skill_learner::DB_PATH);
@@ -352,7 +370,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 /// One hook call: read the payload, identify the session from the process
 /// tree, and store one row (or one unknown-skill count) through the store's
 /// owner.
-async fn record_use() -> std::result::Result<skill_learner::uses::Recorded, RecordFailure> {
+async fn record_use(workspace: Option<std::path::PathBuf>) -> std::result::Result<skill_learner::uses::Recorded, RecordFailure> {
     use skill_learner::uses;
     let payload = tokio::task::spawn_blocking(|| {
         let mut payload = String::new();
@@ -365,9 +383,10 @@ async fn record_use() -> std::result::Result<skill_learner::uses::Recorded, Reco
     if !fields.is_skill {
         return Ok(uses::Recorded::NotASkillCall);
     }
-    let ws = crate::config::Settings::load()
-        .and_then(|s| s.workspace_root())
-        .map_err(|_| RecordFailure::Settings)?;
+    let ws = match workspace {
+        Some(w) => w,
+        None => crate::config::Settings::load().and_then(|s| s.workspace_root()).map_err(|_| RecordFailure::Settings)?,
+    };
     let origin = tokio::task::spawn_blocking(crate::proc_tree::origin).await.map_err(|_| RecordFailure::Write)?;
     let who = uses::who(&origin, fields.session_id.as_deref());
     let roots = LibraryRoots::for_workspace(&ws);
@@ -386,6 +405,14 @@ enum RecordFailure {
 }
 
 impl RecordFailure {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Payload => "payload",
+            Self::Settings => "settings",
+            Self::Store => "store",
+            Self::Write => "write",
+        }
+    }
     fn code(self) -> i32 {
         use skill_learner::uses::{EXIT_PAYLOAD, EXIT_SETTINGS, EXIT_STORE, EXIT_WRITE};
         match self {

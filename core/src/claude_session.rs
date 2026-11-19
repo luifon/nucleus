@@ -1778,12 +1778,10 @@ pub(crate) fn build_claude_args(
     }
     // ADR-041 layer 2: the profile's write sandbox. It only narrows (or
     // keeps the sandbox off), so the no-tools session gets it too. ADR-049
-    // C4: the same value carries Nucleus's status line and the skill-use
-    // hook (`session_settings`), for every session with an absolute
-    // workspace, sandboxed or not.
-    let workspace = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
-    let sandbox = opts.sandbox.as_ref().map(|spec| spec.sandbox.settings_value(spec.profile));
-    if let Some(settings) = crate::session_settings::settings_value(sandbox, workspace) {
+    // C4: the same value carries Nucleus's status line, the skill-use hook
+    // and the file-tool deny rules of the program's folder, only for a
+    // session that cannot write the program (`session_settings`).
+    if let Some(settings) = c4_settings(opts) {
         args.push("--settings".into());
         args.push(settings);
     }
@@ -1829,6 +1827,29 @@ pub(crate) fn build_claude_args(
 /// `<workspace>/.nucleus` when it exists and `opts.add_dirs` does not already
 /// name it (compared after canonicalization, so `./.nucleus` and an absolute
 /// path to the same directory count as one).
+/// ADR-049 C4: the session's `--settings` value (see `session_settings`):
+/// the program is this process's binary, the root the instance root.
+pub(crate) fn c4_settings(opts: &SpawnOptions) -> Option<String> {
+    let fallback = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
+    let root = crate::session_settings::instance_root(fallback);
+    let program = crate::session_settings::program();
+    let claude_dir = opts
+        .env
+        .iter()
+        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        .map(|(_, v)| PathBuf::from(v))
+        .unwrap_or_else(|| crate::instance::claude_home(&root));
+    crate::session_settings::build(crate::session_settings::Session {
+        sandbox: opts.sandbox.as_ref().map(|spec| spec.sandbox.settings_value(spec.profile)),
+        program: program.as_deref(),
+        root: &root,
+        cwd: &opts.workspace_root,
+        no_tools: opts.no_tools,
+        claude_dir: Some(&claude_dir),
+    })
+    .settings
+}
+
 fn private_add_dir(opts: &SpawnOptions) -> Option<PathBuf> {
     let private = crate::skills::private_dir(&opts.workspace_root);
     if !private.is_dir() {
@@ -3872,20 +3893,22 @@ mod tests {
         assert!(session_env(&cases[1]).unwrap().contains(&("CLAUDE_CONFIG_DIR".into(), "/home/u/.claude-work".into())));
     }
 
-    /// ADR-049 C4, changed on purpose: the only difference from the earlier
-    /// arguments is the `--settings` value, which gains `statusLine` and
-    /// `hooks` (`session_settings`), and a session without a sandbox now
-    /// gets `--settings` too, after `--append-system-prompt` (where the
-    /// sandbox's value was).
+    /// ADR-049 C4 and its fix round, changed on purpose: the only
+    /// difference from the earlier arguments is the `--settings` value,
+    /// which gains `statusLine`, `hooks` and `permissions.deny` for a
+    /// session that cannot write the program (`session_settings::build`),
+    /// and a session without a sandbox but without tools (no-tools) now
+    /// gets `--settings` with those keys, after `--append-system-prompt`.
     fn with_c4_settings(mut args: Vec<String>, opts: &SpawnOptions) -> Vec<String> {
-        let workspace = opts.state_root.as_deref().unwrap_or(&opts.workspace_root);
         match args.iter().position(|a| a == "--settings") {
-            Some(i) => {
-                let sandbox: serde_json::Value = serde_json::from_str(&args[i + 1]).unwrap();
-                args[i + 1] = crate::session_settings::settings_value(Some(sandbox), workspace).unwrap();
-            }
+            Some(i) => match c4_settings(opts) {
+                Some(v) => args[i + 1] = v,
+                None => {
+                    args.drain(i..i + 2);
+                }
+            },
             None => {
-                if let Some(v) = crate::session_settings::settings_value(None, workspace) {
+                if let Some(v) = c4_settings(opts) {
                     let at = args
                         .iter()
                         .position(|a| a == "--append-system-prompt")

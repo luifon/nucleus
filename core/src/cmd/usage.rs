@@ -45,11 +45,16 @@ enum Cmd {
         #[arg(long, default_value = "all")]
         vendor: String,
     },
-    /// The newest reading of the Claude subscription's weekly limit (from
-    /// the status line of the sessions Nucleus starts), and its age.
+    /// The Claude subscription's weekly limit (from the status line of the
+    /// sessions Nucleus starts): the highest share of the current period,
+    /// its reset, and the newest reading's age.
     Limits {
         #[arg(long)]
         json: bool,
+        /// Remove the stored readings of the period not yet over (a false
+        /// high value). The operator's terminal only.
+        #[arg(long)]
+        forget_period: bool,
     },
     /// The status line command of the sessions Nucleus starts: reads the
     /// status line input on stdin, writes one reading file, prints the
@@ -89,7 +94,17 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let root = settings.workspace_root()?;
     match cli.cmd {
         Cmd::LimitReading { .. } => {}
-        Cmd::Limits { json } => limits_cmd(&root, json).await?,
+        Cmd::Limits { json, forget_period: true } => {
+            let caller = crate::caller::detect(&root).await?;
+            if !caller.is_human_terminal() {
+                anyhow::bail!("only the operator at a terminal may forget the readings (caller: {:?})", caller.role);
+            }
+            let _lock = usage::RefreshLock::acquire(&root).await?;
+            let pool = usage::open(&root).await?;
+            let n = usage::limits::forget_period(&pool, usage::limits::PROVIDER_CLAUDE, chrono::Utc::now()).await?;
+            println!("removed {n} reading(s) of the current period{}", if json { "" } else { "" });
+        }
+        Cmd::Limits { json, .. } => limits_cmd(&root, json).await?,
         Cmd::Refresh { full } => {
             let s = usage::refresh(&root, &settings.usage, usage::RefreshOptions { full }).await?;
             println!(
@@ -205,7 +220,7 @@ async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
     let pending = limits::pending_files(root);
     let latest = match usage::open_read_only(root).await? {
         Some(pool) => {
-            let l = limits::latest(&pool, limits::PROVIDER_CLAUDE).await?;
+            let l = limits::current(&pool, limits::PROVIDER_CLAUDE, chrono::Utc::now()).await?;
             pool.close().await;
             l
         }
@@ -225,14 +240,14 @@ async fn limits_cmd(root: &std::path::Path, json: bool) -> Result<()> {
             let reset = chrono::DateTime::<chrono::Utc>::from_timestamp(r.resets_at, 0)
                 .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string())
                 .unwrap_or_else(|| r.resets_at.to_string());
-            println!("Claude weekly limit: {:.0}% used, resets {reset}", r.used_percent);
+            println!("Claude weekly limit: {:.0}% used (the highest reading of the period), resets {reset}", r.used_percent);
             if let (Some(p), Some(at)) = (r.five_hour_percent, r.five_hour_resets_at) {
                 let at = chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
                     .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string())
                     .unwrap_or_default();
                 println!("5-hour window: {p:.0}% used, resets {at}");
             }
-            println!("read {age} ago ({})", r.read_at);
+            println!("newest reading {age} ago ({})", r.read_at);
         }
     }
     if pending > 0 {

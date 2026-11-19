@@ -47,6 +47,13 @@ enum Cmd {
         /// Print the profile's full settings even while the switch is off.
         #[arg(long)]
         as_if_enabled: bool,
+        /// Print the whole `--settings` value of a session that runs in the
+        /// workspace with this profile (ADR-049 C4): the sandbox plus, when
+        /// the session cannot write this binary, the status line, the
+        /// skill-use hook and the file-tool deny rules. The WhatsApp bot
+        /// uses it, so the program is the binary it runs.
+        #[arg(long, conflicts_with_all = ["user_fallback", "as_if_enabled"])]
+        session: bool,
     },
     /// Print the write lists of every profile (or one), whatever the switch.
     Show {
@@ -134,7 +141,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 None => println!("{{}}"),
             }
         }
-        Cmd::Settings { profile: p, as_if_enabled, .. } => {
+        Cmd::Settings { profile: p, as_if_enabled, session, .. } => {
             let p = profile(p.as_deref().unwrap_or_default())?;
             // A bot profile follows the spawn rule (an invalid table with the
             // switch off gives the off settings, as in `Settings::load`); the
@@ -146,6 +153,20 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             };
             if as_if_enabled {
                 sb.config.enabled = true;
+            }
+            if session {
+                let root = crate::session_settings::instance_root(&ws);
+                let program = crate::session_settings::program();
+                let built = crate::session_settings::build(crate::session_settings::Session {
+                    sandbox: Some(sb.settings_value(p)),
+                    program: program.as_deref(),
+                    root: &root,
+                    cwd: &ws,
+                    no_tools: false,
+                    claude_dir: Some(&crate::instance::claude_home(&root)),
+                });
+                println!("{}", built.settings.unwrap_or_else(|| sb.settings_json(p)));
+                return Ok(());
             }
             println!("{}", sb.settings_json(p));
         }

@@ -10,6 +10,14 @@
 //   the off settings or a complete bot sandbox object (enabled,
 //   failIfUnavailable true, allowUnsandboxedCommands false, both lists);
 //   anything else, or a failure, refuses the spawn.
+// - ADR-049 C4 (fix round): the binary is asked with `--session`, so its
+//   answer is the whole `--settings` value: the sandbox plus, when the
+//   session cannot write that binary (sandbox on, the binary out of every
+//   writable folder), the status line and the skill-use hook that run that
+//   binary, and the file-tool deny rules of its folder. The program is the
+//   binary this file starts (the one `findNucleusBin` returns): the Rust
+//   side names itself, nothing here builds a path. Without a binary there
+//   are no such keys (no reading, no skill record from the bot's sessions).
 // - No binary: the off settings only when nucleus.toml cannot name the
 //   sandbox at all (no file, or no `sandbox` text and no `\u` escape that
 //   could spell it); otherwise the spawn is refused, because the switch
@@ -59,6 +67,27 @@ function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((e) => typeof e === "string");
 }
 
+const C4_KEYS = ["hooks", "permissions", "statusLine"];
+
+/** True when the ADR-049 C4 keys of a session value have the shape the
+ *  Rust builder gives (`session_settings::build`): one status line command
+ *  and one Skill hook command, both running a binary with `--workspace`,
+ *  and file-tool deny rules only. */
+export function isNucleusSessionKeys(v: any): boolean {
+  const cmd = (c: unknown, sub: string) =>
+    typeof c === "string" && c.startsWith("cd '") && c.includes(` ${sub} --workspace '`) && !c.includes("stamp-skill");
+  if (!v.statusLine || v.statusLine.type !== "command" || !cmd(v.statusLine.command, "usage limit-reading")) return false;
+  const extra = Object.keys(v.statusLine).filter((k) => !["type", "command", "padding", "refreshInterval"].includes(k));
+  if (extra.length) return false;
+  const post = v.hooks?.PostToolUse;
+  if (Object.keys(v.hooks ?? {}).join(",") !== "PostToolUse" || !Array.isArray(post) || post.length !== 1) return false;
+  if (post[0].matcher !== "Skill" || !Array.isArray(post[0].hooks) || post[0].hooks.length !== 1) return false;
+  if (post[0].hooks[0].type !== "command" || !cmd(post[0].hooks[0].command, "skills record-use")) return false;
+  const deny = v.permissions?.deny;
+  if (Object.keys(v.permissions ?? {}).join(",") !== "deny" || !isStringArray(deny) || deny.length === 0) return false;
+  return deny.every((r) => /^(Edit|Write|MultiEdit|NotebookEdit)\(\/\/.+\/\*\*\)$/.test(r));
+}
+
 /** True when `v` is exactly a bot profile's sandbox object as
  *  `nucleus_core::sandbox::Sandbox::settings_value` renders it with the
  *  switch on: nothing that disables or widens the sandbox. */
@@ -91,7 +120,7 @@ export function sandboxSettings(
   }
   let out: string;
   try {
-    out = deps.run(bin, ["sandbox", "settings", "--profile", profile, "--workspace", workspaceRoot], workspaceRoot).trim();
+    out = deps.run(bin, ["sandbox", "settings", "--session", "--profile", profile, "--workspace", workspaceRoot], workspaceRoot).trim();
   } catch (e) {
     throw new Error(`\`nucleus sandbox settings\` failed; the session is not started: ${(e as Error).message}`);
   }
@@ -102,6 +131,15 @@ export function sandboxSettings(
     throw new Error("`nucleus sandbox settings` printed no JSON; the session is not started");
   }
   if (JSON.stringify(parsed) === SANDBOX_OFF) return SANDBOX_OFF;
+  // ADR-049 C4: the keys come only with a complete sandbox, and only in the
+  // shape the Rust builder gives.
+  if (parsed && typeof parsed === "object" && C4_KEYS.some((k) => k in parsed)) {
+    const { statusLine, hooks, permissions, ...rest } = parsed;
+    if (!isNucleusSessionKeys({ statusLine, hooks, permissions }) || !isCompleteBotSandbox(rest)) {
+      throw new Error("`nucleus sandbox settings` printed settings that are neither off nor a complete sandbox with Nucleus's session keys; the session is not started");
+    }
+    return JSON.stringify(parsed);
+  }
   if (!isCompleteBotSandbox(parsed)) {
     throw new Error("`nucleus sandbox settings` printed settings that are neither off nor a complete sandbox; the session is not started");
   }

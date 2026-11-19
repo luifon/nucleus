@@ -10,8 +10,9 @@ export type UsageLimits = {
  */
 from: string, to: string, timezone: string, events: Array<UsageLimitEvent>, codex_daily: Array<UsageRatePoint>,
 /**
- * The newest reading of the Claude subscription's weekly limit from
- * the status line of the sessions Nucleus starts (ADR-049 C4); not
- * limited to the range; null when none was stored.
+ * The Claude subscription's weekly limit from the status line of the
+ * sessions Nucleus starts (ADR-049 C4, `limits::current`): the highest
+ * share of the periods not yet over, with the newest reading's time;
+ * not limited to the range; null when none was stored.
  */
 claude_weekly: LimitReading | null, };

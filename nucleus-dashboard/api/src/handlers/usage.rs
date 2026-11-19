@@ -291,9 +291,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("memory")).unwrap();
             let pool = usage::open(dir.path()).await.unwrap();
-            let input = include_str!("../../../../core/testdata/status_line_input.json");
-            let now = chrono::DateTime::parse_from_rfc3339("2026-11-19T19:05:40Z").unwrap().with_timezone(&chrono::Utc);
-            let r = usage::limits::parse_status_input(input, now).unwrap();
+            let mut input: serde_json::Value = serde_json::from_str(include_str!("../../../../core/testdata/status_line_input.json")).unwrap();
+            // The reset relative to the clock: `/limits` counts the periods
+            // not yet over at the time of the request.
+            let now = chrono::Utc::now();
+            let reset = now.timestamp() + 3 * 86400;
+            input["rate_limits"]["seven_day"]["resets_at"] = serde_json::json!(reset);
+            let r = usage::limits::parse_status_input(&input.to_string(), now).unwrap();
             usage::limits::write_reading(dir.path(), &r, now).unwrap();
             usage::limits::ingest(&pool, dir.path(), now).await.unwrap();
             pool.close().await;
@@ -307,8 +311,8 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let w = &v["claude_weekly"];
             assert_eq!(w["used_percent"], 62.0);
-            assert_eq!(w["resets_at"], 1795302000);
-            assert_eq!(w["read_at"], "2026-11-19T19:05:40.000Z");
+            assert_eq!(w["resets_at"], reset);
+            assert_eq!(w["read_at"], r.read_at.as_str());
             assert!(w.get("session_id").is_none());
             assert!(!String::from_utf8_lossy(&body).contains("0b9c1d2e"));
         })

@@ -14,15 +14,13 @@ stdin, from the workspace. The binary decides everything else: whether the
 name is a skill of the committed or the private tree, which profile, task and
 session used it (from the process tree), and the one row it writes.
 
-Two entries run it (ADR-049 C4):
-- `--workspace <root>`: the entry in the `--settings` value of every session
-  Nucleus starts (`core/src/session_settings.rs`); the workspace is the one
-  named, whatever the session's folder (a pipeline clone, another
-  repository).
-- no argument: the project entry of this repository's `.claude/settings.json`.
-  In a session Nucleus started (`NUCLEUS_SESSION` set) it does nothing,
-  because the `--settings` entry of the same session records the use; it
-  records the operator's own sessions.
+It is the project entry of this repository's `.claude/settings.json`: it
+records the operator's own sessions. A session Nucleus started
+(`NUCLEUS_SESSION` set) records through its own `--settings` hook, which
+runs the binary directly (`core/src/session_settings.rs`, ADR-049 C4 fix
+round); this script then does nothing. A Nucleus session that did not get
+that hook (its sandbox could write the binary) is not recorded.
+`--workspace <root>` names the workspace explicitly (tests).
 
 Without `--workspace` the workspace is `$CLAUDE_PROJECT_DIR` (else the payload's `cwd`). In a linked
 worktree of a live checkout it is the main checkout, resolved through git's
@@ -46,6 +44,7 @@ dashboard and the learner's archive read it.
 """
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -61,27 +60,54 @@ FAILURE_KINDS = ("missing-binary", "spawn", "timeout", "deadline", "settings", "
 
 
 def log_failure(workspace: str, kind: str) -> None:
-    """Append one bounded line; never raises."""
+    """Append one bounded line; never raises. The folders and the file are
+    opened relative to their parent's descriptor without following a link
+    (C4 review C4-2): a link, a FIFO or any other type writes nothing."""
     if kind not in FAILURE_KINDS:
         kind = "failed"
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    fds = []
     try:
-        path = os.path.join(workspace, FAILURE_LOG)
-        if not os.path.isdir(os.path.join(workspace, "memory")):
-            return  # not a workspace: write nothing
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        root = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+        fds.append(root)
+        memory = os.open("memory", dir_flags, dir_fd=root)
+        fds.append(memory)
         try:
-            if os.path.getsize(path) >= FAILURE_LOG_MAX:
-                os.replace(path, path + ".1")
-        except OSError:
+            os.mkdir("logs", 0o700, dir_fd=memory)
+        except FileExistsError:
             pass
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        logs = os.open("logs", dir_flags, dir_fd=memory)
+        fds.append(logs)
+        if os.fstat(logs).st_uid != os.geteuid():
+            return
+        name = os.path.basename(FAILURE_LOG)
+        for n in (name, name + ".1"):
+            try:
+                st = os.stat(n, dir_fd=logs, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                return
         try:
-            os.write(fd, f"{stamp}\t{kind}\n".encode())
-        finally:
-            os.close(fd)
+            if os.stat(name, dir_fd=logs, follow_symlinks=False).st_size >= FAILURE_LOG_MAX:
+                os.replace(name, name + ".1", src_dir_fd=logs, dst_dir_fd=logs)
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
+        fd = os.open(name, flags, 0o600, dir_fd=logs)
+        fds.append(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        os.write(fd, f"{stamp}\t{kind}\n".encode())
     except Exception:
         pass
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
 
 
 def main() -> int:

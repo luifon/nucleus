@@ -15,7 +15,6 @@ import { randomUUID } from "node:crypto";
 
 import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
-import { withNucleusSettings } from "./session_settings.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
 
@@ -745,9 +744,10 @@ export function buildClaudeArgs(
   if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
   // ADR-041 layer 2: off while `[sandbox] enabled` is false; throws (no
   // window is created) when it is on and the settings cannot be produced.
-  // ADR-049 C4: the same value carries Nucleus's status line and the
-  // skill-use hook (session_settings.ts).
-  args.push("--settings", withNucleusSettings(sandboxSettings(opts.workspaceRoot, opts.sandboxProfile ?? "agentic"), opts.workspaceRoot));
+  // ADR-049 C4: the binary's answer also carries Nucleus's status line, the
+  // skill-use hook and the file-tool deny rules when the session cannot
+  // write that binary (sandbox.ts; built by the Rust side).
+  args.push("--settings", sandboxSettings(opts.workspaceRoot, opts.sandboxProfile ?? "agentic"));
   for (const d of addDirsWithPrivateSkills(opts.workspaceRoot, opts.addDirs)) {
     args.push("--add-dir", d);
   }

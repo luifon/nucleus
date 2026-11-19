@@ -83,22 +83,25 @@ fn a_reading_file_is_written_whole_and_the_folder_stays_bounded() {
     let ws = tmp.path();
     std::fs::create_dir_all(ws.join("memory")).unwrap();
     let r = parse_status_input(AFTER_REPLY, measured_now()).unwrap();
-    let path = write_reading(ws, &r, measured_now()).unwrap();
-    let back: Reading = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(back, r);
+    let name = write_reading(ws, &r, measured_now()).unwrap();
+    assert!(is_reading_name(&name), "{name}");
     let dir = ws.join(READINGS_DIR);
+    let back: Reading = serde_json::from_str(&std::fs::read_to_string(dir.join(&name)).unwrap()).unwrap();
+    assert_eq!(back, r);
     assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
     for i in 0..12 {
         write_reading(ws, &r, measured_now() + chrono::Duration::seconds(i)).unwrap();
     }
-    prune_folder(&dir, 5);
-    let left = reading_files(&dir);
-    assert_eq!(left.len(), 5);
-    assert!(left.last().unwrap().file_name().unwrap().to_string_lossy().starts_with(&format!("{:013}", (measured_now() + chrono::Duration::seconds(11)).timestamp_millis())));
+    prune_folder(ws, 5);
+    assert_eq!(pending_files(ws), 5);
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert!(left.last().unwrap().starts_with(&format!("{:013}", (measured_now() + chrono::Duration::seconds(11)).timestamp_millis())));
 }
 
 #[test]
 fn the_operators_own_status_line_is_read_from_his_settings_and_run_with_the_same_input() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(ws.join("memory")).unwrap();
@@ -128,8 +131,13 @@ fn the_operators_own_status_line_is_read_from_his_settings_and_run_with_the_same
     assert!(!elsewhere.exists());
 }
 
+/// The operator-command tests share the process-wide group record
+/// (`OPERATOR_GROUP`): one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_operators_command_is_ended_at_its_time_limit() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let started = Instant::now();
     assert_eq!(run_operator_command("sleep 30", b"{}", StdDuration::from_millis(300)), None);
     assert!(started.elapsed() < StdDuration::from_secs(3), "{:?}", started.elapsed());
@@ -140,37 +148,161 @@ fn the_operators_command_is_ended_at_its_time_limit() {
     assert_eq!(run_operator_command("cat", b"same input", StdDuration::from_secs(2)).as_deref(), Some("same input"));
 }
 
+fn reading_name(at: DateTime<Utc>, tag: &str) -> String {
+    format!("{:013}-1-{tag}.json", at.timestamp_millis())
+}
+
 #[tokio::test]
-async fn the_refresh_stores_the_files_once_removes_them_and_gives_the_newest() {
+async fn the_refresh_stores_the_files_once_removes_them_and_gives_the_periods_highest() {
     limited(async {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path();
         std::fs::create_dir_all(ws.join("memory")).unwrap();
         let pool = crate::usage::open(ws).await.unwrap();
-        assert_eq!(latest(&pool, PROVIDER_CLAUDE).await.unwrap(), None);
+        assert_eq!(current(&pool, PROVIDER_CLAUDE, measured_now()).await.unwrap(), None);
         let r1 = parse_status_input(AFTER_REPLY, measured_now()).unwrap();
         let later = measured_now() + chrono::Duration::minutes(3);
         let mut v: serde_json::Value = serde_json::from_str(AFTER_REPLY).unwrap();
         v["rate_limits"]["seven_day"]["used_percentage"] = serde_json::json!(63);
         let r2 = parse_status_input(&v.to_string(), later).unwrap();
-        let p1 = write_reading(ws, &r1, measured_now()).unwrap();
-        let copy = std::fs::read(&p1).unwrap();
+        let n1 = write_reading(ws, &r1, measured_now()).unwrap();
+        let dir = ws.join(READINGS_DIR);
+        let copy = std::fs::read(dir.join(&n1)).unwrap();
         write_reading(ws, &r2, later).unwrap();
-        std::fs::write(ws.join(READINGS_DIR).join("0000000000001-1-bad.json"), "{\"v\":1}").unwrap();
+        std::fs::write(dir.join(reading_name(measured_now(), "0000000b")), "{\"v\":1}").unwrap();
         let s = ingest(&pool, ws, later).await.unwrap();
         assert_eq!((s.stored, s.repeated, s.invalid), (2, 0, 1));
-        assert_eq!(pending_files(ws), 0, "stored and invalid files are removed");
+        assert_eq!(pending_files(ws), 1, "the stored files are removed; the invalid one stays");
         // The same reading again (a crash before the removal): no second row.
-        std::fs::write(ws.join(READINGS_DIR).join("0001795118740000-1-again.json"), copy).unwrap();
+        std::fs::write(dir.join(reading_name(measured_now(), "0000000a")), copy).unwrap();
         let s = ingest(&pool, ws, later).await.unwrap();
         assert_eq!((s.stored, s.repeated), (0, 1));
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM limit_readings").fetch_one(&pool).await.unwrap();
         assert_eq!(n, 2);
-        let newest = latest(&pool, PROVIDER_CLAUDE).await.unwrap().unwrap();
-        assert_eq!((newest.used_percent, newest.resets_at, newest.five_hour_percent), (63.0, 1795302000, None));
+        let c = current(&pool, PROVIDER_CLAUDE, later).await.unwrap().unwrap();
+        assert_eq!((c.used_percent, c.resets_at, c.five_hour_percent), (63.0, 1795302000, None));
         // Readings older than the retention are removed by a later refresh.
         let s = ingest(&pool, ws, later + chrono::Duration::days(KEEP_DAYS + 1)).await.unwrap();
         assert_eq!(s.expired, 2);
+    })
+    .await
+}
+
+/// C4-6: a reading from the future is refused (and stays for its own time);
+/// a false low reading cannot lower the period's value; the operator can
+/// forget the period.
+#[tokio::test]
+async fn a_false_reading_cannot_lower_the_value_and_a_future_one_is_refused() {
+    limited(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let pool = crate::usage::open(ws).await.unwrap();
+        let now = measured_now();
+        write_reading(ws, &parse_status_input(AFTER_REPLY, now).unwrap(), now).unwrap();
+        // Written six days ahead with 0 %.
+        let ahead = now + chrono::Duration::days(6);
+        let mut v: serde_json::Value = serde_json::from_str(AFTER_REPLY).unwrap();
+        v["rate_limits"]["seven_day"]["used_percentage"] = serde_json::json!(0);
+        // A file whose own time is six days ahead; its reset is valid for
+        // that time (the session wrote it, not the status line).
+        let mut future = parse_status_input(&v.to_string(), now).unwrap();
+        future.read_at = ahead.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        future.seven_day.resets_at = ahead.timestamp() + 86400;
+        write_reading(ws, &future, now).unwrap();
+        let s = ingest(&pool, ws, now).await.unwrap();
+        assert_eq!((s.stored, s.invalid), (1, 1));
+        // A false 0 % now from another session, with the same reset: stored,
+        // does not lower.
+        v["session_id"] = serde_json::json!("false-session-1");
+        write_reading(ws, &parse_status_input(&v.to_string(), now).unwrap(), now).unwrap();
+        // One a minute ahead is stored at the refresh's own time.
+        let soon = now + chrono::Duration::minutes(1);
+        v["session_id"] = serde_json::json!("false-session-2");
+        write_reading(ws, &parse_status_input(&v.to_string(), soon).unwrap(), soon).unwrap();
+        ingest(&pool, ws, now).await.unwrap();
+        let c = current(&pool, PROVIDER_CLAUDE, now).await.unwrap().unwrap();
+        assert_eq!(c.used_percent, 62.0, "the highest reading of the period");
+        let max_at: String = sqlx::query_scalar("SELECT MAX(read_at) FROM limit_readings").fetch_one(&pool).await.unwrap();
+        assert!(max_at <= now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), "{max_at}");
+        // After the reset, the period's readings no longer count.
+        assert_eq!(current(&pool, PROVIDER_CLAUDE, chrono::DateTime::from_timestamp(1795302001, 0).unwrap()).await.unwrap(), None);
+        assert_eq!(forget_period(&pool, PROVIDER_CLAUDE, now).await.unwrap(), 3);
+        assert_eq!(current(&pool, PROVIDER_CLAUDE, now).await.unwrap(), None);
+    })
+    .await
+}
+
+/// C4-1: a link in place of the readings folder: the refresh reads and
+/// removes nothing in the link's target, and says so.
+#[tokio::test]
+async fn a_link_in_place_of_the_readings_folder_removes_nothing() {
+    limited(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let target = tmp.path().join("operator-claude");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("settings.json"), "{}").unwrap();
+        std::fs::write(target.join(reading_name(measured_now(), "0000000c")), "{}").unwrap();
+        std::os::unix::fs::symlink(&target, ws.join(READINGS_DIR)).unwrap();
+        let pool = crate::usage::open(&ws).await.unwrap();
+        let e = ingest(&pool, &ws, measured_now()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("was not read"), "{e:#}");
+        assert!(target.join("settings.json").exists() && target.join(reading_name(measured_now(), "0000000c")).exists());
+        // The status line writes nothing there either.
+        assert!(write_reading(&ws, &parse_status_input(AFTER_REPLY, measured_now()).unwrap(), measured_now()).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
+        prune_folder(&ws, 0);
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
+    })
+    .await
+}
+
+/// C4-5: a FIFO with a reading's name does not block the refresh.
+#[tokio::test]
+async fn a_fifo_in_the_readings_folder_does_not_block_the_refresh() {
+    limited(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        write_reading(ws, &parse_status_input(AFTER_REPLY, measured_now()).unwrap(), measured_now()).unwrap();
+        let fifo = ws.join(READINGS_DIR).join(reading_name(measured_now(), "0000000f"));
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let pool = crate::usage::open(ws).await.unwrap();
+        let s = tokio::time::timeout(StdDuration::from_secs(5), ingest(&pool, ws, measured_now())).await.expect("blocked").unwrap();
+        assert_eq!(s.stored, 1);
+        assert!(fifo.exists(), "the FIFO is not removed");
+    })
+    .await
+}
+
+/// C4-8 (MC): a well-formed file with a bad value is refused at refresh.
+#[tokio::test]
+async fn a_well_formed_file_with_a_bad_value_is_not_stored() {
+    limited(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("memory")).unwrap();
+        let pool = crate::usage::open(ws).await.unwrap();
+        let good = parse_status_input(AFTER_REPLY, measured_now()).unwrap();
+        let mut bad = Vec::new();
+        let mut a = good.clone();
+        a.seven_day.used_percent = 150.0;
+        bad.push(a);
+        let mut b = good.clone();
+        b.seven_day.resets_at = measured_now().timestamp() + 30 * 86400;
+        bad.push(b);
+        let mut c = good.clone();
+        c.session_id = Some("../x".into());
+        bad.push(c);
+        let dir = ws.join(READINGS_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, r) in bad.iter().enumerate() {
+            std::fs::write(dir.join(reading_name(measured_now(), &format!("0000000{i}"))), serde_json::to_vec(r).unwrap()).unwrap();
+        }
+        let s = ingest(&pool, ws, measured_now()).await.unwrap();
+        assert_eq!((s.stored, s.invalid), (0, 3));
     })
     .await
 }
@@ -181,7 +313,52 @@ async fn an_older_store_without_the_table_has_no_reading() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = crate::db::open(&tmp.path().join("old.db")).await.unwrap();
         crate::migrate::migrate_steps(&pool, &crate::usage::schema::MIGRATIONS[..1]).await.unwrap();
-        assert_eq!(latest(&pool, PROVIDER_CLAUDE).await.unwrap(), None);
+        assert_eq!(current(&pool, PROVIDER_CLAUDE, measured_now()).await.unwrap(), None);
     })
     .await
+}
+
+/// C4-8 (MB): Nucleus's own command is never run as the operator's, even
+/// when it would print text (a real script whose path names it).
+#[test]
+fn nucleus_own_command_is_not_run_as_the_operators() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("usage limit-reading");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("line.sh");
+    std::fs::write(&script, "#!/bin/sh\necho LOOP\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let claude = tmp.path().join("claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let cmd = format!("'{}'", script.display());
+    std::fs::write(claude.join("settings.json"), serde_json::json!({"statusLine": {"type": "command", "command": cmd}}).to_string()).unwrap();
+    assert_eq!(operator_command(&claude), None);
+    let ws = tmp.path().join("ws");
+    assert_eq!(status_line_in(&ws, &claude, AT_START.as_bytes(), measured_now()), FIXED_TEXT);
+}
+
+/// C4-7: when the status line process is ended, the operator's command's
+/// group ends with it.
+#[test]
+fn the_operators_group_ends_with_the_process() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let started = Instant::now();
+    let run = std::thread::spawn(|| run_operator_command("sleep 30; echo late", b"{}", StdDuration::from_secs(20)));
+    std::thread::sleep(StdDuration::from_millis(400));
+    end_operator_group();
+    assert_eq!(run.join().unwrap(), None);
+    assert!(started.elapsed() < StdDuration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// C4-10: the operator's command runs in the session's folder from the
+/// input.
+#[test]
+fn the_operators_command_runs_in_the_sessions_folder() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let here = tmp.path().canonicalize().unwrap();
+    let out = run_operator_command_in("pwd -P", b"{}", StdDuration::from_secs(2), Some(&here)).unwrap();
+    assert_eq!(out.trim(), here.to_string_lossy());
 }

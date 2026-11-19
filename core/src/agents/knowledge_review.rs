@@ -51,6 +51,10 @@ pub trait KnowledgeModel: Send + Sync {
 /// writes, no web, no subagents).
 pub struct SessionModel {
     pub claude: crate::config::ClaudeConfig,
+    /// The instance root: the sessions' state root (run logs, the status
+    /// line's and the skill hook's root, ADR-049 C4), whatever folder a
+    /// review runs in (a profile's checkout).
+    pub workspace_root: std::path::PathBuf,
 }
 
 /// tmux session of the knowledge reviews.
@@ -68,7 +72,7 @@ impl KnowledgeModel for SessionModel {
         } else {
             SessionProfile::one_shot_no_tools(&ctx).max_wait(std::time::Duration::from_secs(600))
         };
-        let out = profile.system_prompt(system).window_name("knowledge").run_one_shot(prompt).await?;
+        let out = profile.state_root(&self.workspace_root).system_prompt(system).window_name("knowledge").run_one_shot(prompt).await?;
         if !out.ended_clean {
             bail!("the review session did not end with a clean reply");
         }

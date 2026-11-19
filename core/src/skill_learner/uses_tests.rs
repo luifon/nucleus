@@ -480,3 +480,42 @@ async fn retention_folds_old_rows_into_one_summary_per_skill_and_label() {
     })
     .await
 }
+
+/// C8-10: an old row without session or task (an imported stamp) leaves
+/// its summary; before the fix the summary had the row's unique key and
+/// was dropped with it.
+#[tokio::test]
+async fn retention_keeps_a_summary_of_an_old_imported_row() {
+    limited(async {
+        let w = ws();
+        let pool = crate::skill_learner::open(&w.ws).await.unwrap();
+        sqlx::query(
+            "INSERT INTO skill_uses (skill, tree, agent_label, task_id, session_id, source, used_at)
+             VALUES ('p', 'personal', 'unknown', NULL, NULL, 'import', '2025-01-01T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        prune(&pool, parse_time("2026-11-19T12:00:00Z").unwrap()).await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT source, used_at FROM skill_uses").fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, vec![("summary".to_string(), "2025-01-01T00:00:00.000Z".to_string())]);
+    })
+    .await
+}
+
+/// C4-2: a link in place of the failure log's folder or file is refused;
+/// nothing is written through it.
+#[test]
+fn the_failure_log_never_follows_a_link() {
+    let w = ws();
+    let outside = w.ws.parent().unwrap().join("victim.json");
+    std::fs::write(&outside, "{\"hooks\":{}}").unwrap();
+    std::fs::create_dir_all(w.ws.join("memory/logs")).unwrap();
+    std::os::unix::fs::symlink(&outside, w.ws.join("memory").join(FAILURE_DIR).join(FAILURE_FILE)).unwrap();
+    log_failure(&w.ws, "store");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{\"hooks\":{}}");
+    assert!(read_failures(&w.ws).complete_since.is_some(), "an unreadable log holds the archive");
+    std::fs::remove_file(w.ws.join("memory/logs").join(FAILURE_FILE)).unwrap();
+    log_failure(&w.ws, "store");
+    assert_eq!(read_failures(&w.ws).times.len(), 1);
+}

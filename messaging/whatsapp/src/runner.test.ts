@@ -28,7 +28,6 @@ import {
   type StartOptions,
 } from "./claude_session.js";
 import { sandboxSettings } from "./sandbox.js";
-import { withNucleusSettings } from "./session_settings.js";
 import { sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import {
   StartError,
@@ -321,19 +320,9 @@ function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-/** ADR-049 C4, changed on purpose: the only difference from the earlier
- *  arguments is the `--settings` value, which gains `statusLine` and
- *  `hooks` (session_settings.ts). */
-function withC4Settings(args: string[], opts: SpawnOptions): string[] {
-  const i = args.indexOf("--settings");
-  const out = [...args];
-  out[i + 1] = withNucleusSettings(args[i + 1], opts.workspaceRoot);
-  return out;
-}
-
 /** The new-window arguments launchWindow built before package "runner". */
 function previousNewWindow(opts: SpawnOptions, sessionId: string, resuming: boolean, windowName: string, modelOverride: string | undefined): string[] {
-  const args = withC4Settings(previousArgs(opts, sessionId, resuming, modelOverride), opts);
+  const args = previousArgs(opts, sessionId, resuming, modelOverride);
   const inner = `cd ${shellQuote(opts.workspaceRoot)} && ${envPrefix(previousEnv(opts))}claude ${args.map(shellQuote).join(" ")}`;
   return ["new-window", "-t", opts.tmuxSession, "-n", windowName, "-P", "-F", "#{window_id}", inner];
 }
@@ -358,7 +347,7 @@ test("runner: a live session's arguments, environment and tmux new-window are by
   for (const [i, c] of cases.entries()) {
     for (const resuming of [false, true]) {
       for (const model of [undefined, "claude-x"]) {
-        assert.deepEqual(buildClaudeArgs(c, "sid", resuming, model), withC4Settings(previousArgs(c, "sid", resuming, model), c), `case ${i}`);
+        assert.deepEqual(buildClaudeArgs(c, "sid", resuming, model), previousArgs(c, "sid", resuming, model), `case ${i}`);
         // A process that has USER and LOGNAME adds nothing.
         const env = launchEnvWith(c, {});
         assert.deepEqual(env, previousEnv(c), `case ${i}`);
