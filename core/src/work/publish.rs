@@ -92,10 +92,12 @@ async fn run_script(ws: &Path, text: &str) -> Result<Vec<String>> {
     if !script.is_file() {
         anyhow::bail!("tools/check-secrets.sh is missing");
     }
-    // The script calls git: a private PATH entry makes that the pinned git
-    // (checked right before the script starts).
-    let git = super::tools::git_pin()?;
-    git.verify().map_err(|why| anyhow::Error::new(super::tools::ToolChanged(why)))?;
+    // The script starts no git (review P3-01): what it would read with git
+    // is read here through the pinned, guarded git (`git::git`, which goes
+    // through `tools::Pin::start` and its test-instance rule) and handed
+    // to it; its PATH starts with a git that refuses, so neither the script
+    // nor a program it runs (the commit-guard scanner) can start one.
+    let inputs = super::git::secret_guard_inputs(ws).await?;
     struct Dir(std::path::PathBuf);
     impl Drop for Dir {
         fn drop(&mut self) {
@@ -104,11 +106,20 @@ async fn run_script(ws: &Path, text: &str) -> Result<Vec<String>> {
     }
     let bin = Dir(std::env::temp_dir().join(format!("nucleus-guard-{}", uuid::Uuid::new_v4().simple())));
     std::fs::create_dir(&bin.0).context("creating a private bin directory")?;
-    std::os::unix::fs::symlink(&git.path, bin.0.join("git"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = bin.0.join("git");
+        std::fs::write(&stub, "#!/bin/sh\necho 'git is not started by the secret guard' >&2\nexit 1\n")?;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
+    }
     let path = format!("{}:{}", bin.0.display(), std::env::var("PATH").unwrap_or_default());
     let mut child = tokio::process::Command::new("bash")
         .arg(&script)
         .env("PATH", path)
+        .env("NUCLEUS_GUARD_NO_GIT", "1")
+        .env("NUCLEUS_GUARD_WORKSPACE_ROOT", &inputs.workspace_root)
+        .env("NUCLEUS_GUARD_MAIN_CHECKOUT", &inputs.main_checkout)
+        .env("NUCLEUS_GUARD_REPO_SKILLS", &inputs.repo_skills)
         .current_dir(ws)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -213,6 +224,104 @@ pub fn pr_body(f: &PrFacts<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(dir: &Path, script: &str) {
+        let out = std::process::Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A workspace with the real secret-check script, whose git repository
+    /// is a partial clone that misses its HEAD tree, with a promisor remote
+    /// whose upload-pack is a recorder (review P3-01's reproduction).
+    fn promisor_workspace(root: &Path) -> (PathBuf, PathBuf) {
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("tools/deploy")).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        std::fs::copy(repo.join("tools/check-secrets.sh"), ws.join("tools/check-secrets.sh")).unwrap();
+        std::fs::copy(repo.join("tools/deploy/instance-names.sh"), ws.join("tools/deploy/instance-names.sh")).unwrap();
+        let marker = root.join("upload-pack-ran");
+        std::fs::write(root.join("recorder"), format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display())).unwrap();
+        sh(root, "chmod +x recorder && git init -q --bare other.git");
+        sh(
+            &ws,
+            &format!(
+                "git init -q && mkdir -p .claude/skills/s && echo one > .claude/skills/s/SKILL.md && git add . && git -c user.email=t@example.invalid -c user.name=T commit -q -m init \
+                 && git config core.repositoryformatversion 1 && git config extensions.partialClone origin \
+                 && git config remote.origin.url '{other}' && git config remote.origin.promisor true \
+                 && git config remote.origin.uploadpack '{rec}' \
+                 && t=$(git rev-parse 'HEAD^{{tree}}') && rm -f .git/objects/$(echo $t | cut -c1-2)/$(echo $t | cut -c3-)",
+                other = root.join("other.git").display(),
+                rec = root.join("recorder").display()
+            ),
+        );
+        (ws, marker)
+    }
+
+    /// Review P3-01: the secret guard starts no git, so a repository whose
+    /// git reads would fetch from a promisor remote never contacts it.
+    #[tokio::test]
+    async fn the_secret_guard_starts_no_git_and_triggers_no_fetch() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (ws, marker) = promisor_workspace(&root);
+        let g = ScriptGuard { workspace_root: ws.clone() };
+        assert_eq!(g.scan("plain text with nothing to find").await, Verdict::Clean);
+        assert_eq!(g.scan("diff --git a/x b/x\n+++ b/x\n+hello\n").await, Verdict::Clean);
+        assert!(!marker.exists(), "no git started by the script reached the promisor remote");
+    }
+
+    /// Every work git runs with automatic network activity off: a local read
+    /// in a repository with a promisor remote and a missing object fails
+    /// instead of fetching (review P3-01).
+    #[tokio::test]
+    async fn a_local_git_read_never_becomes_a_fetch() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (ws, marker) = promisor_workspace(&root);
+        let out = crate::work::git::git(&ws, &["ls-tree", "-r", "HEAD"]).await.unwrap();
+        assert!(!out.ok, "the missing tree is not fetched");
+        assert!(!marker.exists(), "no transport was started");
+    }
+
+    /// The script run as the pipeline runs it (no-git mode) never starts the
+    /// git on its PATH, for each kind of input.
+    #[test]
+    fn the_script_in_no_git_mode_never_starts_git() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (ws, _) = promisor_workspace(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ran = root.join("git-ran");
+        std::fs::write(bin.join("git"), format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", ran.display())).unwrap();
+        sh(&bin, "chmod +x git");
+        for input in ["plain text", "diff --git a/x b/x\n+++ b/x\n+hello\n"] {
+            let mut child = std::process::Command::new("bash")
+                .arg(ws.join("tools/check-secrets.sh"))
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+                .env("NUCLEUS_GUARD_NO_GIT", "1")
+                .env("NUCLEUS_GUARD_WORKSPACE_ROOT", &ws)
+                .current_dir(&ws)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        // The script's own git reads never happen. The commit-guard scanner it
+        // runs asks for `git rev-parse --git-dir` and `git config`: those
+        // reach this refusing program (the pipeline puts the same in front of
+        // PATH), never a real git, and the scanner works without them.
+        let calls = std::fs::read_to_string(&ran).unwrap_or_default();
+        for own in ["show-toplevel", "git-common-dir", "ls-tree", "HEAD^{tree}", "diff --cached"] {
+            assert!(!calls.contains(own), "the script started git for {own}: {calls}");
+        }
+        assert!(calls.lines().all(|l| l.contains("rev-parse --git-dir") || l.contains(" config ")), "{calls}");
+    }
 
     #[test]
     fn guard_categories_drop_the_matched_text() {

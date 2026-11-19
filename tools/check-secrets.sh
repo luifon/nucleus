@@ -38,7 +38,19 @@
 
 set -euo pipefail
 
-WORKSPACE_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+# No-git mode (ADR-049 P3 review P3-01): the work pipeline runs this script
+# with NUCLEUS_GUARD_NO_GIT=1 and gives it the values it would read with git
+# (NUCLEUS_GUARD_WORKSPACE_ROOT, NUCLEUS_GUARD_MAIN_CHECKOUT,
+# NUCLEUS_GUARD_REPO_SKILLS, one name per line); the pipeline reads them
+# through its own pinned and guarded git. In this mode the script starts no
+# git: the function below refuses, and the caller's PATH has a refusing git.
+NO_GIT="${NUCLEUS_GUARD_NO_GIT:-}"
+if [ "$NO_GIT" = 1 ]; then
+  git() { echo "check-secrets: git is not started in no-git mode" >&2; return 1; }
+  WORKSPACE_ROOT="${NUCLEUS_GUARD_WORKSPACE_ROOT:-$(pwd)}"
+else
+  WORKSPACE_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+fi
 ENV_FILE="$WORKSPACE_ROOT/.env"
 GUARD_SCAN="$HOME/.config/commit-guard/scan"
 
@@ -83,7 +95,11 @@ fi
 # appear as constants in infra code, plus machine-wide skill names that are
 # ordinary words used throughout the codebase.
 SKILL_ALLOW="test-skill handoff orchestration synced computer-use"
-MAIN_CHECKOUT="$(git -C "$WORKSPACE_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [ "$NO_GIT" = 1 ]; then
+  MAIN_CHECKOUT="${NUCLEUS_GUARD_MAIN_CHECKOUT:-}"
+else
+  MAIN_CHECKOUT="$(git -C "$WORKSPACE_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+fi
 MAIN_CHECKOUT="${MAIN_CHECKOUT%/.git}"
 { [ -n "$MAIN_CHECKOUT" ] && [ -d "$MAIN_CHECKOUT" ]; } || MAIN_CHECKOUT="$WORKSPACE_ROOT"
 # Repo-wired names come from the COMMITTED tree (HEAD), not the index: reading
@@ -91,7 +107,9 @@ MAIN_CHECKOUT="${MAIN_CHECKOUT%/.git}"
 # that name "repo-wired" and pass in the same commit. An unborn HEAD (first
 # commit) yields an empty list, so every private name stays blocked.
 repo_skills=""
-if git -C "$WORKSPACE_ROOT" rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1; then
+if [ "$NO_GIT" = 1 ]; then
+  repo_skills="${NUCLEUS_GUARD_REPO_SKILLS:-}"
+elif git -C "$WORKSPACE_ROOT" rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1; then
   repo_skills="$(git -C "$WORKSPACE_ROOT" ls-tree -r --name-only HEAD -- .claude/skills 2>/dev/null | cut -d/ -f3 | sort -u || true)"
 fi
 PRIVATE_SKILLS=()
@@ -132,7 +150,11 @@ case "$HAY" in
     # content matches none of the literal layers.
     # `-z` output is never quoted, so non-ASCII names (which core.quotePath
     # would print as "\303\247...") still match the path patterns below.
-    staged_paths="$(git -C "$WORKSPACE_ROOT" diff --cached --name-only --no-renames -z 2>/dev/null | tr '\0' '\n' || true)"
+    # No index is involved in no-git mode (the pipeline scans a diff it built).
+    staged_paths=""
+    if [ "$NO_GIT" != 1 ]; then
+      staged_paths="$(git -C "$WORKSPACE_ROOT" diff --cached --name-only --no-renames -z 2>/dev/null | tr '\0' '\n' || true)"
+    fi
     staged_private="$(printf '%s\n' "$staged_paths" | grep -iE '^\.nucleus(/|$)' || true)"
     if [ -n "$staged_private" ]; then
       {

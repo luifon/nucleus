@@ -123,7 +123,7 @@ pub struct TestInstanceGuard {
 
 /// The git subcommands that talk to a remote and name it as their first
 /// argument that is not an option.
-const NAMED_REMOTE: &[&str] = &["fetch", "push", "ls-remote", "clone", "pull"];
+const NAMED_REMOTE: &[&str] = super::git::NETWORK_SUBCOMMANDS;
 /// Git subcommands that can reach a remote another way; refused in a test
 /// instance (work does not use them).
 const OTHER_NETWORK: &[&str] = &["remote", "submodule", "archive", "fetch-pack", "send-pack", "request-pull", "bundle"];
@@ -380,6 +380,13 @@ mod tests {
                 }
             }
         }
+        // The one script work runs (the secret guard) runs in no-git mode
+        // with a refusing git first on PATH (review P3-01); the publish
+        // tests run the real script that way.
+        let publish = std::fs::read_to_string(root.join("publish.rs")).unwrap();
+        assert!(publish.contains(".env(\"NUCLEUS_GUARD_NO_GIT\", \"1\")") && publish.contains("git is not started by the secret guard"));
+        let script = std::fs::read_to_string(root.join("../../../tools/check-secrets.sh")).unwrap();
+        assert!(script.contains("NUCLEUS_GUARD_NO_GIT") && script.contains("git is not started in no-git mode"));
         found.sort();
         let kinds: Vec<String> = found.iter().map(|f| {
             let mut parts = f.splitn(3, ':');

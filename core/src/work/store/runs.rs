@@ -299,7 +299,8 @@ pub async fn approve_run_plan(pool: &SqlitePool, id: i64, a: PlanApproval<'_>) -
     let moved = sqlx::query(
         "UPDATE runs SET stage = ?2, updated_at = ?3, approved_plan = ?4, approved_version = ?5, approved_at = ?3,
                          approved_via = ?6, result_mode = ?7, result_applied = ?8, current_task_id = NULL
-          WHERE id = ?1 AND stage = 'planning' AND machine = 'run_states' AND plan_version = ?5 AND current_task_id IS NULL",
+          WHERE id = ?1 AND stage = 'planning' AND machine = 'run_states' AND plan_version = ?5 AND current_task_id IS NULL
+            AND plan_draft IS NOT NULL",
     )
     .bind(id)
     .bind(to.as_str())
@@ -338,8 +339,9 @@ pub enum ChangeRefused {
 /// only while the run is building and every item is still `waiting`, the
 /// items of the approved plan are removed (with their dependencies and
 /// state logs; the approved version stays in `plan_versions`), the approval
-/// is cleared, the run returns to planning, and the operator's message goes
-/// to the thread for the lead's next turn.
+/// is cleared, the withdrawn version stops being approvable (`plan_draft`
+/// cleared, review P3-05), the run returns to planning, and the operator's
+/// message goes to the thread for the lead's next turn.
 pub async fn request_change(
     pool: &SqlitePool,
     id: i64,
@@ -378,7 +380,7 @@ pub async fn request_change(
     }
     sqlx::query(
         "UPDATE runs SET stage = ?2, updated_at = ?3, approved_plan = NULL, approved_version = NULL, approved_at = NULL,
-                         approved_via = NULL, result_mode = NULL, result_applied = NULL
+                         approved_via = NULL, result_mode = NULL, result_applied = NULL, plan_draft = NULL
           WHERE id = ?1 AND stage = 'building' AND machine = 'run_states'",
     )
     .bind(id)

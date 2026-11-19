@@ -1656,6 +1656,13 @@ async fn discussed(
         return Ok(Outcome::Unclear { answer: body });
     };
     let entry = pending.iter().find(|p| p.run == n);
+    // With the pipeline off no inbound discussion is stored or applied
+    // (review P3-06); approval answers do not come here.
+    if !ctx.cfg.enabled {
+        answer(ctx, origin, PIPELINE_OFF, msg_ref, true).await?;
+        store::inbound_finish(&ctx.db, msg_ref, "failed", Some(PIPELINE_OFF)).await?;
+        return Ok(Outcome::Refused { answer: PIPELINE_OFF.into() });
+    }
     let target_run = store::run(&ctx.db, n).await?;
     if target_run.on_run_states() {
         // In planning the lead reads it; in building it is a change request.
@@ -1939,6 +1946,15 @@ pub async fn approve_plan(ctx: &Ctx, n: i64, version: Option<u32>, via: &str) ->
 async fn approve_plan_caused(ctx: &Ctx, n: i64, version: Option<u32>, via: &str, cause: Option<&str>) -> Result<Run> {
     pipeline_on(ctx)?;
     let run = store::run(&ctx.db, n).await?;
+    // Every approval names the version the operator read; there is no
+    // default to the latest (review P3-02).
+    if version.is_none() {
+        return refuse(format!(
+            "Name the plan version you read: the latest plan of #{n} is v{v}. Read it with `nucleus work show {n}`, \
+             then approve with `nucleus work approve-plan {n} --version {v}`.",
+            v = run.plan_version
+        ));
+    }
     if run.on_run_states() {
         return run_states::approve(ctx, &run, version, via, cause).await;
     }

@@ -129,7 +129,17 @@ export default function PlanPanel({
         />
       )}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-5">
-        {view === "changes" && diff ? <DiffView ops={diff} /> : <Markdown source={shown.text} />}
+        {view === "changes" && diff ? (
+          <DiffView ops={diff} />
+        ) : item.machine === "run_states" ? (
+          // A run's plan: code-rendered from lead fields, shown literally,
+          // never as Markdown (ADR-049 P3 review P3-07).
+          <pre className="whitespace-pre-wrap break-words font-mono text-sm text-[var(--color-nucleus-text)]" data-literal-plan>
+            {shown.text}
+          </pre>
+        ) : (
+          <Markdown source={shown.text} />
+        )}
       </div>
     </div>
   );

@@ -431,3 +431,29 @@ describe("canvas questions in agent replies", () => {
     expect(html).not.toContain("&lt;canvas-response");
   });
 });
+
+describe("runs on the run states (ADR-049 P3 review)", () => {
+  const run = fixtureItem({ machine: "run_states", stage: "planning", plan_version: 1, plan_draft: "Result mode: branch" });
+  const noAct = async () => true;
+
+  test("P3-03: a lead's canvas block is shown as plain text, never as interactive options", () => {
+    const body =
+      'Choose.\n<canvas v="1" type="decision" id="q1" title="Next">{"options":[{"key":"a","label":"Approve my unvalidated plan"},{"key":"c","label":"Cancel the run"}]}</canvas>';
+    const msg = fixtureMessage(7, { author: "agent", via: "pipeline", body });
+    const html = render(<ItemThread item={run} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />);
+    expect(html).toContain("data-literal");
+    expect(html).not.toMatch(/<button[^>]*>[^<]*Approve my unvalidated plan/);
+    expect(html).not.toContain("data-canvas");
+    // The same message on an issue item keeps today's canvas rendering.
+    const issue = render(<ItemThread item={fixtureItem({ stage: "refinement" })} messages={[msg]} visible onSent={() => {}} onViewPlan={() => {}} onApprovePlan={() => {}} />);
+    expect(issue).not.toContain("data-literal");
+  });
+
+  test("P3-07: a run's plan text is shown literally, not as Markdown", () => {
+    const versions = [{ version: 1, text: "1. a [hard] T\n   [Small visible goal](https://example.invalid/hidden-goal-text)", at: "2026-11-18T10:00:00.000Z" }];
+    const html = render(<PlanPanel item={run} versions={versions} busy={false} act={noAct} />);
+    expect(html).toContain("data-literal-plan");
+    expect(html).toContain("[Small visible goal](https://example.invalid/hidden-goal-text)");
+    expect(html).not.toContain('href="https://example.invalid/hidden-goal-text"');
+  });
+});

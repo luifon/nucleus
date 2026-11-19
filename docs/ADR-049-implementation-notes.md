@@ -1643,3 +1643,75 @@ clone, and moves every item that is not cancelled to `cancelled`
   filters: 413 passed; `work_test_instance_it`, `work_git_pin` pass;
   `nucleus-dashboard` lib 178 passed; `npm run check:api` no diff.
 - Not done: P5's acceptance on the test instance.
+
+## Package P3, fix round
+
+Review of `ec7fc61a` and `6d2208fd`: all ten findings confirmed against the
+code and fixed. Each high and medium finding has a test that was run once
+with its fix reverted, where it failed.
+
+- **P3-01 (high), git started by the secret-check script.** The pipeline
+  runs `tools/check-secrets.sh` in no-git mode (`NUCLEUS_GUARD_NO_GIT=1`):
+  the values it would read with git (top folder, main checkout, committed
+  skill names) are read by `git::secret_guard_inputs` through the pinned,
+  guarded start function and handed to it, and its PATH starts with a git
+  that refuses, so neither the script nor the commit-guard scanner it runs
+  can start one (the scanner's two git reads reach the refusing program and
+  it works without them; it then reads no per-repository allow list). Every
+  git the work code starts now also runs with `GIT_NO_LAZY_FETCH=1`,
+  `fetch.recurseSubmodules=false`, `submodule.recurse=false`, and, for a
+  command that is not a network command, `protocol.allow=never`; the
+  credential helper stays reset except the documented gh helper. Tests:
+  `publish::tests::the_secret_guard_starts_no_git_and_triggers_no_fetch`
+  (the review's promisor reproduction with the real script; fails with the
+  old start), `a_local_git_read_never_becomes_a_fetch`,
+  `the_script_in_no_git_mode_never_starts_git`; the spawn-site test checks
+  the script's mode.
+- **P3-02 (high), approval without a version.** Every approval names the
+  version; `approve_plan` without one is refused with the latest version and
+  the commands to read and approve it (both machines). Test
+  `an_approval_names_its_version_and_a_newer_plan_is_never_approved_by_default`.
+- **P3-03 (high), lead canvas options.** A lead's reply is stored with its
+  option blocks removed and every other `<canvas` made inert
+  (`run_states::inert_lead_text`); the dashboard shows a run's lead text as
+  plain text, never as Markdown or canvas blocks. Tests
+  `lead_option_blocks_are_removed_and_canvas_responses_stay_discussion`
+  (also: a canvas response on a run's page is discussion and the interpreter
+  is not asked) and the web test "P3-03".
+- **P3-04 (medium), web production build.** `approve_merge` is in
+  `BoardOptionKey` and `nextStep` covers the run states; `npm run build`
+  passes and is now run for every package that touches web code. Test: web
+  "P3-04" (every run state has a next step).
+- **P3-05 (medium), withdrawn plan approvable.** A change request clears
+  `plan_draft` in its transaction; the approval statement requires a draft.
+  Test `a_withdrawn_plan_is_not_approvable_after_the_change_request`
+  (before any tick, and after a lead question).
+- **P3-06 (medium), inbound discussion with the pipeline off.** The
+  inbound discussion path and `run_states::message` refuse with
+  `PIPELINE_OFF`. Test `with_the_pipeline_off_no_inbound_route_changes_a_run`
+  (DM discussion and DM yes with a question open, interpret-latest, the
+  dashboard).
+- **P3-07 (medium), control sequences and Markdown.** Every plan text field
+  refuses control characters (a goal keeps newline and tab) and the
+  direction and hidden-text characters; the dashboard shows a run's plan as
+  literal text. Tests in `planning::tests::every_refusal_says_why` (ESC,
+  BEL, CR, U+202E, U+2066) and the web test "P3-07".
+- **P3-08 (medium), refusal text to the lead.** A refusal's code-owned
+  rule names the item by position and never quotes the lead
+  (`planning::PlanRefusal`); the parser's detail is the note's details, and
+  the lead brief puts every Nucleus note inside the data fence. Tests
+  `planning::tests::a_refusal_rule_never_quotes_the_lead` and
+  `a_refused_plans_detail_reaches_the_lead_only_inside_the_fence`.
+- **P3-09 (low), unknown criteria fields.** `PlanCriteria` refuses unknown
+  fields. Test: a nested case in `every_refusal_says_why`.
+- **P3-10 (low), tests that survive removal of a guard.** The test-instance
+  integration test now starts forbidden git commands (an HTTPS fetch, an
+  `ls-remote` to an unlisted path, `git remote add`) through the real path
+  and checks the refusal in the spawn log; the board's choices are a pure
+  function (`boardChoice`) and the web test checks that "approve (merge)"
+  asks once more and that its yes submits the version the board showed.
+
+Tests: `nucleus-core` lib filtered to the work, tasks and session-profile
+filters, 422 passed; `work_test_instance_it`, `work_test_instance_dispatch_it`
+and `work_git_pin` pass; `nucleus-dashboard` lib 178; web 276 and `npm run
+build`; bot `work` 18; `npm run check:api` no diff.

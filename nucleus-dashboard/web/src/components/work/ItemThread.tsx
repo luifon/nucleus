@@ -190,6 +190,7 @@ export default function ItemThread({
                   onApprovePlan={onApprovePlan}
                   canApprove={canApprove}
                   prUrl={item.pr_url}
+                  literalAgent={item.machine === "run_states"}
                 />
               </li>
             ))}
@@ -224,6 +225,7 @@ export function ThreadMessage({
   onApprovePlan,
   canApprove = () => false,
   prUrl = null,
+  literalAgent = false,
 }: {
   message: WorkMessage;
   /** Ids of the canvas blocks a later operator message answered. */
@@ -241,6 +243,10 @@ export function ThreadMessage({
   canApprove?: (version: number) => boolean;
   /** The item's PR URL, for a note that names the PR. */
   prUrl?: string | null;
+  /** A run on the run states (ADR-049): the lead's text is shown as plain
+   *  text, never as Markdown or interactive canvas blocks; the only options
+   *  are the code-built decision board. */
+  literalAgent?: boolean;
 }) {
   if (m.author === "operator") {
     const responses = m.body.includes("<canvas-response") ? parseResponses(m.body) : [];
@@ -282,7 +288,11 @@ export function ThreadMessage({
           <span>·</span>
           <span title={m.at}>{shortTime(m.at)}</span>
         </div>
-        {text.includes("<canvas") ? (
+        {literalAgent ? (
+          <div className="whitespace-pre-wrap break-words text-sm text-[var(--color-nucleus-text)]" data-literal>
+            {text}
+          </div>
+        ) : text.includes("<canvas") ? (
           // The agent's questions as canvas blocks (ADR-012). Its labels
           // are model text and render as plain text; a choice posts back
           // as a discussion reply, never as a decision.

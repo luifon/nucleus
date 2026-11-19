@@ -490,7 +490,7 @@ export function decisionDone(d: WorkDecision | null): string {
 // authority: every option calls an explicit route that refuses what the
 // item cannot take.
 
-export type BoardOptionKey = "approve" | "release" | "retry" | "discuss" | "cancel" | "write" | "yes" | "no" | "open_pr";
+export type BoardOptionKey = "approve" | "approve_merge" | "release" | "retry" | "discuss" | "cancel" | "write" | "yes" | "no" | "open_pr";
 
 export interface BoardOption {
   key: BoardOptionKey;
@@ -625,6 +625,55 @@ export function boardFor(
  *  board again (instead of the composer) when it does. */
 export function boardKey(item: Pick<WorkItem, "stage" | "plan_version" | "current_task_id" | "hold_hash">): string {
   return [item.stage, item.plan_version, item.current_task_id ?? "", item.hold_hash ?? ""].join("|");
+}
+
+/** The board's steps: the options, or the second step of cancel or of a
+ *  merge approval. */
+export type BoardStep = "options" | "cancel" | "merge";
+
+/** What choosing an option does, decided by code from the option key, the
+ *  step and the item (never from model text). The plan version an approval
+ *  submits is the one the board showed (`item.plan_version`). */
+export type BoardChoice =
+  | { do: "approve"; version: number }
+  | { do: "release"; hold: string }
+  | { do: "retry" }
+  | { do: "cancel" }
+  | { do: "answer"; yes: boolean }
+  | { do: "step"; step: BoardStep }
+  | { do: "write" }
+  | { do: "open"; href: string }
+  | { do: "none" };
+
+export function boardChoice(
+  o: Pick<BoardOption, "key" | "href">,
+  step: BoardStep,
+  hasQuestion: boolean,
+  item: Pick<WorkItem, "plan_version" | "hold_hash">,
+): BoardChoice {
+  switch (o.key) {
+    case "approve":
+      return { do: "approve", version: item.plan_version };
+    case "approve_merge":
+      return { do: "step", step: "merge" };
+    case "release":
+      return { do: "release", hold: item.hold_hash ?? "" };
+    case "retry":
+      return { do: "retry" };
+    case "cancel":
+      return { do: "step", step: "cancel" };
+    case "open_pr":
+      return o.href ? { do: "open", href: o.href } : { do: "none" };
+    case "discuss":
+    case "write":
+      return { do: "write" };
+    case "yes":
+    case "no":
+      if (hasQuestion) return { do: "answer", yes: o.key === "yes" };
+      if (o.key === "yes" && step === "merge") return { do: "approve", version: item.plan_version };
+      if (o.key === "yes" && step === "cancel") return { do: "cancel" };
+      return { do: "step", step: "options" };
+  }
 }
 
 /** The second step of "Approve plan vN (merge)": a fixed question, never
@@ -793,6 +842,23 @@ export function nextStep(
       return { text: "Cancelled", tone: "done" };
     case "closed":
       return { text: "Closed", tone: "done" };
+    // A run on the run states (ADR-049).
+    case "planning":
+      if (item.current_task_id) return { text: `Working: the lead is writing a plan${took}`, tone: "working" };
+      if (item.plan_version > 0 && item.plan_draft !== null) {
+        return { text: `Your turn: approve plan v${item.plan_version} or reply`, tone: "mine" };
+      }
+      return { text: "Your turn: answer the lead's question", tone: "mine" };
+    case "building":
+      return { text: `Working: building the items${took}`, tone: "working" };
+    case "testing":
+      return { text: `Working: tests${took}`, tone: "working" };
+    case "reviewing":
+      return { text: `Working: review${took}`, tone: "working" };
+    case "publishing":
+      return { text: `Working: publishing${took}`, tone: "working" };
+    case "finished":
+      return { text: "Finished", tone: "done" };
   }
 }
 

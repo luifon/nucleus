@@ -515,7 +515,10 @@ pub fn lead_brief(run: &Run, goal: &str, thread: &[RunMessage], new_up_to: i64, 
         let entry = match (m.author.as_str(), m.via.as_str()) {
             ("operator", via) => format!("[Operator (via {via}), {}]\n{body}\n\n", m.at),
             ("agent", _) => format!("{}\n\n", f.wrap(&format!("your earlier reply, {}", m.at), &body)),
-            _ => format!("[Nucleus, {}]\n{body}\n\n", m.at),
+            // A Nucleus note can quote what the lead wrote (a refused plan's
+            // parser detail): inside the fence, as the refinement brief does
+            // (review P3-08).
+            _ => format!("{}\n\n", f.wrap(&format!("Nucleus note, {}", m.at), &body)),
         };
         if is_fresh {
             fresh.push_str(&entry);
@@ -540,6 +543,7 @@ You are the lead of one run. Split the operator's goal into items that builders 
 clones, in an order with dependencies, and propose the result of the run. Your working directory is a \
 read-only checkout of {repo} at its default branch; read the code you need. You change no file.\n\n\
 The operator's goal:\n{goal}\n\n\
+{rules}\n\n\
 Your final message is shown to the operator. At most about 6 short lines of plain English, plus the plan \
 block. Ask a question instead of a plan when the goal is unclear. Never offer approving the plan or \
 cancelling the run as an option: those decisions come from Nucleus, not from you.\n\n\
@@ -562,6 +566,7 @@ Thread so far (oldest first):\n{history}\n\
 New messages to answer:\n{fresh}",
         n = run.id,
         repo = run.repo,
+        rules = data_rules(&f),
         modes = rules.modes.join(", "),
         title = super::planning::TITLE_MAX_CHARS,
         goal_max = super::planning::GOAL_MAX_CHARS,

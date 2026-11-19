@@ -189,6 +189,16 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
     assert_eq!(store::run(&ctx.db, n).await.unwrap().stage, "held", "not released");
     assert!(!ws.join("gh-ran").exists());
 
+    // Review P3-10: forbidden git starts through the real start path are
+    // refused and logged, and nothing ran.
+    for args in [vec!["fetch", "https://github.com/acme/widget.git"], vec!["ls-remote", "/tmp", "HEAD"], vec!["remote", "add", "x", "/tmp"]] {
+        let e = nucleus_core::work::git::git(&ws, &args).await.unwrap_err();
+        assert!(e.downcast_ref::<TestInstanceRefused>().is_some(), "{args:?}: {e:#}");
+        let last = tools::spawn_log().last().cloned().unwrap();
+        assert_eq!((last.tool, last.args[0].as_str()), (Tool::Git, args[0]));
+        assert!(last.refused.is_some());
+    }
+
     let log = tools::spawn_log();
     let log = &log[before..];
     assert!(log.iter().any(|s| s.tool == Tool::Gh && s.refused.is_some()), "the release tried gh and was refused: {log:?}");

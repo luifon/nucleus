@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Output of one git command.
+#[derive(Debug)]
 pub struct GitOut {
     pub ok: bool,
     pub stdout: String,
@@ -68,6 +69,39 @@ pub const HARDENING: &[&str] = &[
     "-c",
     "advice.detachedHead=false",
 ];
+
+/// The git subcommands that talk to a remote; every other command runs with
+/// every transport refused.
+pub const NETWORK_SUBCOMMANDS: &[&str] = &["fetch", "push", "ls-remote", "clone", "pull"];
+
+/// What the secret-check script would read with git, read here through the
+/// pinned and guarded git (review P3-01): the repository's top folder, its
+/// main checkout (the common git dir's parent), and the skill folder names
+/// in the committed `.claude/skills` (one per line).
+pub struct SecretGuardInputs {
+    pub workspace_root: String,
+    pub main_checkout: String,
+    pub repo_skills: String,
+}
+
+pub async fn secret_guard_inputs(ws: &Path) -> Result<SecretGuardInputs> {
+    let top = git(ws, &["rev-parse", "--show-toplevel"]).await?;
+    let workspace_root = if top.ok && !top.stdout.trim().is_empty() { top.stdout.trim().to_string() } else { ws.to_string_lossy().into_owned() };
+    let root = Path::new(&workspace_root);
+    let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
+    let main_checkout = if common.ok { common.stdout.trim().trim_end_matches("/.git").to_string() } else { String::new() };
+    let mut repo_skills = String::new();
+    if git(root, &["rev-parse", "-q", "--verify", "HEAD^{tree}"]).await?.ok {
+        let listed = git(root, &["ls-tree", "-r", "--name-only", "HEAD", "--", ".claude/skills"]).await?;
+        if listed.ok {
+            let mut names: Vec<&str> = listed.stdout.lines().filter_map(|l| l.split('/').nth(2)).collect();
+            names.sort_unstable();
+            names.dedup();
+            repo_skills = names.join("\n");
+        }
+    }
+    Ok(SecretGuardInputs { workspace_root, main_checkout, repo_skills })
+}
 
 /// The identity and message of the one commit Nucleus publishes for an
 /// item (from `nucleus.toml`, never from an agent or a git config).
@@ -154,6 +188,16 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// inherited `GIT_*` variable, then `env`.
 fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
     let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
+    // No automatic network activity (review P3-01): no lazy fetch of a
+    // promisor's missing objects, no submodule recursion, and every transport
+    // refused for a command that is not a network command, so a local read
+    // cannot become a fetch whatever the repository's own configuration says.
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    let network = args.iter().find(|a| !a.starts_with('-')).is_some_and(|s| NETWORK_SUBCOMMANDS.contains(s));
+    let mut extra: Vec<&str> = vec!["-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false", "-c", "fetch.writeCommitGraph=false"];
+    if !network {
+        extra.extend(["-c", "protocol.allow=never"]);
+    }
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().into_owned();
         if k.starts_with("GIT_") {
@@ -168,7 +212,7 @@ fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) 
     for (k, v) in env {
         cmd.env(k, v);
     }
-    cmd.current_dir(cwd).args(HARDENING).args(pre).args(args).kill_on_drop(true);
+    cmd.current_dir(cwd).args(HARDENING).args(&extra).args(pre).args(args).kill_on_drop(true);
     Ok(cmd)
 }
 

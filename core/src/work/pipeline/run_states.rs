@@ -255,7 +255,9 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
     let mut set = vec![("current_task_id", Val::Text(None)), ("last_task_id", task.to_string().into())];
     let rules = plan_rules(ctx, run)?;
     let parsed = block.as_deref().map(|b| planning::parse_plan(b, &rules));
-    let body = stage::replace_shown_plan(&shown, &label, "").trim().to_string();
+    // Lead text never becomes interactive (review P3-03): option blocks are
+    // removed and any other canvas markup made inert before storage.
+    let body = inert_lead_text(stage::replace_shown_plan(&shown, &label, "").trim());
     let mut accepted: Option<(Plan, String, String)> = None;
     let mut refusal = None;
     let (notice, note_text, retry) = match parsed {
@@ -275,13 +277,20 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
             accepted = Some((plan, text, json));
             (notice, None, false)
         }
-        Some(Err(why)) => {
+        Some(Err(refused)) => {
             let refusals = run.plan_refusals + 1;
             let retry = refusals <= MAX_PLAN_RETRIES;
             set.push(("plan_refusals", refusals.into()));
+            // The code-owned rule is the note's line; the parser's detail
+            // (which can quote the lead) is its details, which the lead's next
+            // brief shows inside the data fence with the whole note.
+            let why = refused.rule.clone();
             let vars = [("reason", why.clone()), ("count", refusals.to_string()), ("max", MAX_PLAN_RETRIES.to_string())];
             let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let text = fill(if retry { &t.run_plan_refused } else { &t.run_plan_refused_stopped }, &vars);
+            let mut text = one_line(&fill(if retry { &t.run_plan_refused } else { &t.run_plan_refused_stopped }, &vars));
+            if let Some(d) = &refused.detail {
+                text.push_str(&format!("\nParser detail: {}", one_line(d)));
+            }
             tracing::warn!(run = run.id, refusals, reason = %why, "work: the lead's plan was refused");
             refusal = Some(if retry { (RE::PlanRefused, why) } else { (RE::PlanRefusedNoRetryLeft, why) });
             (None, Some(text), retry)
@@ -330,6 +339,38 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
     Ok(())
 }
 
+/// `text` on one line (newlines and other control characters as spaces).
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A lead's reply as stored: complete canvas blocks replaced by a code-owned
+/// line, and every remaining `<canvas` (a block left open, a response tag)
+/// changed so that no renderer reads it as markup. The only options in a
+/// run are the code-built decision board.
+pub(super) fn inert_lead_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("<canvas") else { break };
+        let close = lower[start..].find("</canvas>");
+        out.push_str(&rest[..start]);
+        match close {
+            Some(len) if !lower[start..start + len].starts_with("<canvas-response") => {
+                out.push_str("[an option block was removed: decisions come from the decision board]");
+                rest = &rest[start + len + "</canvas>".len()..];
+            }
+            _ => {
+                out.push('\u{2039}');
+                rest = &rest[start + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The plan of version `version` of `run`, read back from its stored JSON
 /// and checked again against the repository's current rules.
 async fn stored_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<std::result::Result<(Plan, String), String>> {
@@ -337,7 +378,7 @@ async fn stored_plan(ctx: &Ctx, run: &Run, version: i64) -> Result<std::result::
         return Ok(Err(format!("plan v{version} of #{} has no stored plan data", run.id)));
     };
     let plan: Plan = serde_json::from_str(&json).context("a stored plan is not the plan format")?;
-    if let Err(why) = planning::check(&plan, &plan_rules(ctx, run)?) {
+    if let Err(why) = planning::check(&plan, &plan_rules(ctx, run)?).map_err(|r| r.rule) {
         return Ok(Err(format!("plan v{version} no longer fits this repository's settings: {why}")));
     }
     let text = planning::render(&plan);
@@ -389,7 +430,7 @@ pub(super) async fn approve(ctx: &Ctx, run: &Run, version: Option<u32>, via: &st
     if run.current_task_id.is_some() {
         return refuse(fill_vars(&ctx.cfg.texts.refinement_busy, &vars));
     }
-    if run.plan_version == 0 {
+    if run.plan_version == 0 || run.plan_draft.is_none() {
         return refuse(fill_vars(&ctx.cfg.texts.no_plan, &vars));
     }
     if let Some(v) = version {
@@ -489,6 +530,9 @@ pub(super) async fn retry(ctx: &Ctx, run: &Run, via: &str) -> Result<Run> {
 /// Q10): the approved plan is withdrawn and the run plans again; in any
 /// other state it is saved and no agent reads it.
 pub(super) async fn message(ctx: &Ctx, run: &Run, text: &str, via: &str, external_ref: Option<&str>, cause: Option<&str>) -> Result<ReplyOutcome> {
+    // Every route that writes to a run checks the switch, the inbound
+    // discussion path included (review P3-06).
+    pipeline_on(ctx)?;
     let n = run.id;
     match run.run_state() {
         Some(RS::Planning) => {

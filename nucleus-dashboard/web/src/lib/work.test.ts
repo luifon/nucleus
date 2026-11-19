@@ -4,6 +4,7 @@ import type { WorkItem } from "@/lib/api";
 import { parseResponses } from "@/lib/canvas";
 import { fixtureItem, fixtureMessage, fixtureReplyResult } from "./work.fixtures";
 import {
+  boardChoice,
   boardFor,
   boardKey,
   cancelStep,
@@ -567,5 +568,27 @@ describe("canvas questions in the thread", () => {
     const [r] = parseResponses(answer.body);
     expect(canvasAnswerText(r, blocks.get("fmt"))).toBe("Output format: YAML");
     expect(canvasAnswerText(r, undefined)).toBe("fmt: y");
+  });
+});
+
+describe("runs on the run states: next step and board choices (ADR-049 P3 review)", () => {
+  test("P3-04: every run state has a next step", () => {
+    const at = { now: Date.parse("2026-11-18T10:00:00Z"), since: null, question: null };
+    const base = item({ machine: "run_states" });
+    expect(nextStep({ ...base, stage: "planning", plan_version: 2, plan_draft: "x", current_task_id: null }, at).text).toBe("Your turn: approve plan v2 or reply");
+    expect(nextStep({ ...base, stage: "planning", plan_version: 0, plan_draft: null, current_task_id: null }, at).text).toBe("Your turn: answer the lead's question");
+    for (const stage of ["building", "testing", "reviewing", "publishing", "finished"] as const) {
+      expect(nextStep({ ...base, stage }, at)?.text, stage).toBeTruthy();
+    }
+  });
+
+  test("P3-10: approve (merge) asks once more and the yes submits the version the board showed", () => {
+    const it = { plan_version: 3, hold_hash: null };
+    expect(boardChoice({ key: "approve_merge" }, "options", false, it)).toEqual({ do: "step", step: "merge" });
+    expect(boardChoice({ key: "yes" }, "merge", false, it)).toEqual({ do: "approve", version: 3 });
+    expect(boardChoice({ key: "no" }, "merge", false, it)).toEqual({ do: "step", step: "options" });
+    expect(boardChoice({ key: "approve" }, "options", false, it)).toEqual({ do: "approve", version: 3 });
+    expect(boardChoice({ key: "yes" }, "cancel", false, it)).toEqual({ do: "cancel" });
+    expect(boardChoice({ key: "yes" }, "merge", true, it)).toEqual({ do: "answer", yes: true });
   });
 });

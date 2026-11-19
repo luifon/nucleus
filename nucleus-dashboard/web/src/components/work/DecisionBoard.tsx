@@ -12,7 +12,9 @@ import {
   type WorkReplyResult,
 } from "@/lib/api";
 import {
+  boardChoice,
   boardFor,
+  type BoardStep,
   cancelStep,
   mergeStep,
   findingKindLabel,
@@ -49,7 +51,7 @@ const API_ACTIONS: BoardActions = {
   answer: answerQuestion,
 };
 
-type Step = "options" | "cancel" | "merge";
+type Step = BoardStep;
 
 export default function DecisionBoard({
   item,
@@ -119,33 +121,30 @@ export default function DecisionBoard({
 
   const select = (o: BoardOption) => {
     if (busy) return;
-    switch (o.key) {
+    const c = boardChoice(o, step, question !== null, item);
+    switch (c.do) {
       case "approve":
-        return void run(() => actions.approve(item.id, item.plan_version));
-      case "approve_merge":
-        setError(null);
-        return setStep("merge");
+        return void run(() => actions.approve(item.id, c.version));
       case "release":
-        return void run(() => actions.release(item.id, item.hold_hash ?? ""));
+        return void run(() => actions.release(item.id, c.hold));
       case "retry":
         return void run(() => actions.retry(item.id));
       case "cancel":
-        setError(null);
-        return setStep("cancel");
-      case "open_pr":
-        // Enter on the link option (a click follows the link itself).
-        if (o.href) window.open(o.href, "_blank", "noopener,noreferrer");
+        return void run(() => actions.cancel(item.id));
+      case "answer":
+        if (question) return void run(async () => (await actions.answer(item.id, question.id, c.yes)).item);
         return;
-      case "discuss":
+      case "step":
+        setError(null);
+        return setStep(c.step);
+      case "open":
+        // Enter on the link option (a click follows the link itself).
+        window.open(c.href, "_blank", "noopener,noreferrer");
+        return;
       case "write":
         return onWrite();
-      case "yes":
-      case "no":
-        if (question) return void run(async () => (await actions.answer(item.id, question.id, o.key === "yes")).item);
-        if (o.key === "yes" && step === "merge") return void run(() => actions.approve(item.id, item.plan_version));
-        if (o.key === "yes") return void run(() => actions.cancel(item.id));
-        setError(null);
-        return setStep("options");
+      case "none":
+        return;
     }
   };
 
