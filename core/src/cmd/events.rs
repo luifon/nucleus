@@ -123,10 +123,16 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 raw,
                 accepted: false,
             };
-            let ev = pipeline::record_event(&ctx, &e).await?;
+            // Who may make an alert start work (review C11-02).
+            let may_start = caller.may_start_alert(std::env::var(caller::ENV_JOB).ok().as_deref());
+            let ev = pipeline::record_event_from(&ctx, &e, may_start).await?;
             println!("event {} recorded ({} {})", ev.id, ev.source, ev.external_id);
             if ev.kind == "alert" && ev.state == "open" {
-                println!("an arrival for intake: the next work tick gives it to the owner of {}", ev.project.as_deref().unwrap_or("?"));
+                if may_start {
+                    println!("an arrival for intake: the next work tick gives it to the owner of {}", ev.project.as_deref().unwrap_or("?"));
+                } else {
+                    println!("{}", ctx.cfg.texts.intake_alert_not_allowed);
+                }
             }
         }
         Cmd::List { limit, json } => {

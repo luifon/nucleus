@@ -57,6 +57,8 @@ fn pane_shows_model_error(pane: &str) -> bool {
     pane.contains("is currently unavailable")
         || pane.contains("issue with the selected model")
         || pane.contains("you may not have access to it")
+        || pane.contains("not available for your account")
+        || pane.contains("not allowed for this account")
 }
 
 /// Upper bound on a reply that `classify_infra_reply` will judge. The real
@@ -138,6 +140,14 @@ fn is_no_turn_phantom(reply: &str) -> bool {
 /// [`Session::ask`] (the ADR-033 task worker).
 pub fn infra_failure_description(reply: &str) -> Option<&'static str> {
     classify_infra_reply(reply).map(InfraError::describe)
+}
+
+/// Whether a turn's reply is the program's "model unavailable" or "model not
+/// allowed for this account" message (a closed list of Claude Code's own
+/// texts; review C2F-01). The task worker of a recorded choice ends the task
+/// with `task-model-unavailable` then.
+pub fn reply_is_model_unavailable(reply: &str) -> bool {
+    matches!(classify_infra_reply(reply), Some(InfraError::ModelUnavailable))
 }
 
 /// Classify an `ask` reply that is infrastructure failing rather than an
@@ -526,7 +536,7 @@ impl Session {
                     anyhow::bail!("ask: {} — no reply was produced", kind.describe());
                 };
                 if run.opts.recorded_choice {
-                    anyhow::bail!("{}", crate::models::unavailable_text(run.opts.model.as_deref()));
+                    return Err(anyhow::Error::new(crate::models::RecordedModelUnavailable::for_model(run.opts.model.as_deref())));
                 }
                 let Some(fb) = fallback_model(run.opts.state_root.as_deref().unwrap_or(&run.opts.workspace_root)) else {
                     anyhow::bail!(
@@ -789,7 +799,9 @@ impl ClaudeCodeRun {
 
         let target = match launch_window(opts, &session_id, resuming, &window_name, None).await? {
             Some(t) => t,
-            None if opts.recorded_choice => anyhow::bail!("{}", crate::models::unavailable_text(opts.model.as_deref())),
+            None if opts.recorded_choice => {
+                return Err(anyhow::Error::new(crate::models::RecordedModelUnavailable::for_model(opts.model.as_deref())))
+            }
             None => {
                 let Some(fb) = fallback_model(opts.state_root.as_deref().unwrap_or(&opts.workspace_root)) else {
                     anyhow::bail!(

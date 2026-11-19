@@ -564,13 +564,19 @@ export function fallbackModel(workspaceRoot: string, nucleusBin: string | null =
   }
   const key = `${workspaceRoot}\u0000${nucleusBin ?? ""}\u0000${stamp}`;
   const cached = fallbackCache.get(key);
-  if (cached !== undefined) return cached;
-  const value = readFallback(workspaceRoot, nucleusBin);
-  fallbackCache.set(key, value);
-  return value;
+  if (cached !== undefined && (cached.answered || Date.now() - cached.at < FALLBACK_RETRY_MS)) return cached.value;
+  const r = readFallback(workspaceRoot, nucleusBin);
+  // Only an answer of the command (a refusal included) is kept until
+  // nucleus.toml changes; a failed command is tried again after
+  // FALLBACK_RETRY_MS (review C2F-03).
+  fallbackCache.set(key, { value: r.value, answered: r.answered, at: Date.now() });
+  return r.value;
 }
 
-const fallbackCache = new Map<string, string | null>();
+/** How long a failed `nucleus models fallback` is not run again. */
+export const FALLBACK_RETRY_MS = 60_000;
+
+const fallbackCache = new Map<string, { value: string | null; answered: boolean; at: number }>();
 
 function findNucleusBinIn(workspaceRoot: string): string | null {
   for (const p of ["target/release/nucleus", "target/debug/nucleus"]) {
@@ -584,26 +590,26 @@ function findNucleusBinIn(workspaceRoot: string): string | null {
   return null;
 }
 
-function readFallback(workspaceRoot: string, nucleusBin: string | null): string | null {
+function readFallback(workspaceRoot: string, nucleusBin: string | null): { value: string | null; answered: boolean } {
   if (!nucleusBin) {
     console.error("whatsapp: no fallback model: the nucleus binary is not built (target/release/nucleus)");
-    return null;
+    return { value: null, answered: false };
   }
   const r = spawnSync(nucleusBin, ["models", "fallback"], { cwd: workspaceRoot, encoding: "utf8", timeout: 15_000 });
   if (r.error || r.status !== 0) {
     console.error(`whatsapp: no fallback model: nucleus models fallback failed (${r.error?.message ?? `exit ${r.status}`})`);
-    return null;
+    return { value: null, answered: false };
   }
   try {
     const v = JSON.parse(r.stdout.trim()) as { fallback?: unknown; refused?: unknown };
     if (typeof v.refused === "string") {
       console.error(`whatsapp: no fallback model: the table of models is refused: ${v.refused}`);
-      return null;
+      return { value: null, answered: true };
     }
-    return typeof v.fallback === "string" && v.fallback.trim() !== "" ? v.fallback : null;
+    return { value: typeof v.fallback === "string" && v.fallback.trim() !== "" ? v.fallback : null, answered: true };
   } catch {
     console.error("whatsapp: no fallback model: nucleus models fallback printed no JSON");
-    return null;
+    return { value: null, answered: false };
   }
 }
 

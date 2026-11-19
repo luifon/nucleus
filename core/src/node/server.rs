@@ -191,6 +191,8 @@ pub fn check_choice(req: &SpawnWorker, runners: &[String]) -> std::result::Resul
 /// whole process group.
 struct WindowlessSession {
     id: String,
+    /// The recorded model (for the named reason of a model that cannot serve).
+    model: Option<String>,
     session: Option<crate::claude_session::Session>,
     max_wait: Duration,
     workspace_root: PathBuf,
@@ -213,12 +215,13 @@ impl HostedSession for WindowlessSession {
     async fn submit(&mut self, text: &str) -> Result<u64> {
         let Some(mut session) = self.session.take() else { anyhow::bail!("the run already took its prompt") };
         let (slot, text, max_wait) = (self.slot.clone(), text.to_string(), self.max_wait);
+        let model = self.model.clone();
         *slot.lock().unwrap() = Some(super::RunResult { state: "running".into(), text: None });
         self.handle = Some(tokio::spawn(async move {
             let opts = crate::claude_session::AskOptions { max_wait, quiescent_window: Duration::from_secs(0), await_turn_complete: true };
             let r = session.ask(&text, opts).await;
             let _ = session.close().await;
-            let (state, text) = match crate::tasks::windowless_result(r) {
+            let (state, text) = match crate::tasks::windowless_result(r, model.as_deref()) {
                 Ok(t) => ("done", t),
                 Err(t) => ("failed", t),
             };
@@ -376,6 +379,7 @@ impl SessionHost for LiveHost {
         if !p.spawn_options().runner.supports(crate::runner::Operation::Window) {
             let runner = p.spawn_options().runner;
             let p = p.program(crate::tasks::windowless_program(&self.settings, &self.workspace_root, runner).await?);
+            let model = Some(p.spawn_options().model.clone().unwrap_or_else(|| crate::models::DEFAULT_MODEL.into()));
             let (session, _) = p.spawn().await?;
             if let Some(g) = session.run_group() {
                 let record = crate::tasks::run_group_record(&self.workspace_root, &req.task_id);
@@ -386,6 +390,7 @@ impl SessionHost for LiveHost {
             }
             let max_wait = Duration::from_secs(self.settings.tasks.max_runtime_hours.max(1) as u64 * 3600);
             return Ok(Box::new(WindowlessSession {
+                model,
                 id: session.session_id().to_string(),
                 session: Some(session),
                 max_wait,

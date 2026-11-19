@@ -46,8 +46,56 @@ CREATE TABLE assignments (
     started_at   TEXT
 );";
 
-pub const MIGRATIONS: &[crate::migrate::Migration] =
-    &[crate::migrate::Migration { version: 1, name: "arrivals and assignments", step: crate::migrate::Step::Sql(SCHEMA_V1) }];
+/// Migration 2 (ADR-049 C11 fix round): the final state `failed` with the
+/// failed starts counted (review C11-04); `may_start`, whether the emitter
+/// of an alert may make it start work (review C11-02); one start per
+/// arrival and one arrival per started task or run, by a unique index
+/// (review C11-01). The tables are rebuilt for the new state list; child
+/// first, so the foreign key holds throughout.
+const SCHEMA_V2: &str = "ALTER TABLE assignments RENAME TO assignments_v1;
+ALTER TABLE arrivals RENAME TO arrivals_v1;
+CREATE TABLE arrivals (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    source       TEXT NOT NULL,
+    external_id  TEXT NOT NULL,
+    origin       TEXT NOT NULL CHECK (origin IN ('issue', 'alert', 'scheduled', 'work_start', 'words')),
+    words        TEXT,
+    event_id     INTEGER,
+    repo         TEXT,
+    service      TEXT,
+    agent        TEXT,
+    received_at  TEXT NOT NULL,
+    state        TEXT NOT NULL CHECK (state IN ('new', 'assigned', 'started', 'unassigned', 'unclear', 'failed')),
+    note         TEXT,
+    may_start    INTEGER NOT NULL DEFAULT 0,
+    failures     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (source, external_id)
+);
+INSERT INTO arrivals (id, source, external_id, origin, words, event_id, repo, service, agent, received_at, state, note, may_start)
+  SELECT id, source, external_id, origin, words, event_id, repo, service, agent, received_at, state, note,
+         CASE WHEN origin = 'alert' THEN 0 ELSE 1 END FROM arrivals_v1;
+CREATE TABLE assignments (
+    arrival_id   INTEGER PRIMARY KEY REFERENCES arrivals(id),
+    kind         TEXT NOT NULL CHECK (kind IN ('reply', 'task', 'run')),
+    profile      TEXT NOT NULL,
+    level        TEXT NOT NULL CHECK (level IN ('lead', 'hard', 'simple')),
+    repo         TEXT,
+    decided_by   TEXT NOT NULL,
+    reading_json TEXT,
+    assigned_at  TEXT NOT NULL,
+    started_ref  TEXT,
+    started_at   TEXT
+);
+INSERT INTO assignments SELECT * FROM assignments_v1;
+DROP TABLE assignments_v1;
+DROP TABLE arrivals_v1;
+CREATE INDEX idx_arrivals_state ON arrivals(state, id);
+CREATE UNIQUE INDEX idx_assignments_started ON assignments(started_ref) WHERE started_ref IS NOT NULL;";
+
+pub const MIGRATIONS: &[crate::migrate::Migration] = &[
+    crate::migrate::Migration { version: 1, name: "arrivals and assignments", step: crate::migrate::Step::Sql(SCHEMA_V1) },
+    crate::migrate::Migration { version: 2, name: "failed arrivals, alert emitters, one start per arrival", step: crate::migrate::Step::Sql(SCHEMA_V2) },
+];
 
 /// This database and its migrations.
 pub const SCHEMA: crate::migrate::Schema = crate::migrate::Schema { db: INTAKE_DB_PATH, migrations: MIGRATIONS };
@@ -102,6 +150,8 @@ pub struct NewArrival<'a> {
     pub repo: Option<&'a str>,
     pub service: Option<&'a str>,
     pub agent: Option<&'a str>,
+    /// See [`Arrival::may_start`].
+    pub may_start: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -118,6 +168,11 @@ pub struct Arrival {
     pub received_at: String,
     pub state: String,
     pub note: Option<String>,
+    /// An alert's emitter may make it start work (review C11-02); true for
+    /// every other origin.
+    pub may_start: bool,
+    /// Failed starts so far (review C11-04).
+    pub failures: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -134,15 +189,15 @@ pub struct AssignmentRow {
     pub started_at: Option<String>,
 }
 
-const ARRIVAL_COLUMNS: &str = "id, source, external_id, origin, words, event_id, repo, service, agent, received_at, state, note";
+const ARRIVAL_COLUMNS: &str = "id, source, external_id, origin, words, event_id, repo, service, agent, received_at, state, note, may_start, failures";
 
 /// Record an arrival; `(id, true)` when it is new, `(id, false)` when the
 /// same `(source, external_id)` arrived before (nothing changes).
 pub async fn arrive(pool: &SqlitePool, a: &NewArrival<'_>) -> Result<(i64, bool)> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO arrivals (source, external_id, origin, words, event_id, repo, service, agent, received_at, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new')",
+        "INSERT OR IGNORE INTO arrivals (source, external_id, origin, words, event_id, repo, service, agent, received_at, state, may_start)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'new', ?10)",
     )
     .bind(a.source)
     .bind(a.external_id)
@@ -153,6 +208,7 @@ pub async fn arrive(pool: &SqlitePool, a: &NewArrival<'_>) -> Result<(i64, bool)
     .bind(a.service)
     .bind(a.agent)
     .bind(crate::timestamp::now())
+    .bind(a.may_start)
     .execute(&mut *tx)
     .await?;
     let inserted = res.rows_affected() == 1;
@@ -253,6 +309,40 @@ pub async fn settle(pool: &SqlitePool, id: i64, state: &str, note: &str) -> Resu
         == 1;
     tx.commit().await?;
     Ok(moved)
+}
+
+/// Count a failed start of arrival `id` (review C11-04); at `limit` failures
+/// it goes to the final state `failed` with `note`. Returns whether it
+/// failed for good.
+pub async fn start_failed(pool: &SqlitePool, id: i64, limit: i64, note: &str) -> Result<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("UPDATE arrivals SET failures = failures + 1 WHERE id = ?1 AND state = 'assigned'").bind(id).execute(&mut *tx).await?;
+    let gave_up = sqlx::query("UPDATE arrivals SET state = 'failed', note = ?2 WHERE id = ?1 AND state = 'assigned' AND failures >= ?3")
+        .bind(id)
+        .bind(note)
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 1;
+    tx.commit().await?;
+    Ok(gave_up)
+}
+
+/// Arrivals that failed for good, oldest first (the needs-you lines).
+pub async fn failed_arrivals(pool: &SqlitePool) -> Result<Vec<Arrival>> {
+    Ok(sqlx::query_as(&format!("SELECT {ARRIVAL_COLUMNS} FROM arrivals WHERE state = 'failed' ORDER BY id")).fetch_all(pool).await?)
+}
+
+/// Settle the operator's words left `new` before `before` (review C11-05):
+/// the call that brought them has ended; nothing interprets them later.
+pub async fn settle_stale_words(pool: &SqlitePool, before: &str, note: &str) -> Result<u64> {
+    Ok(sqlx::query("UPDATE arrivals SET state = 'unclear', note = ?2 WHERE origin = 'words' AND state = 'new' AND received_at < ?1")
+        .bind(before)
+        .bind(note)
+        .execute(pool)
+        .await?
+        .rows_affected())
 }
 
 /// Record the started work of arrival `id` (`assigned → started`): a run

@@ -67,20 +67,40 @@ pub enum ChoiceRefusal {
     OnNode,
 }
 
+/// A recorded model could not start or serve its first turn (review C2-01,
+/// C2F-01): the error a session or a worker raises, read by type, never by
+/// searching text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedModelUnavailable(pub String);
+
+impl std::fmt::Display for RecordedModelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RecordedModelUnavailable {}
+
+impl RecordedModelUnavailable {
+    pub fn for_model(model: Option<&str>) -> Self {
+        Self(unavailable_text(model))
+    }
+}
+
 impl ChoiceRefusal {
-    /// The refusal a task's error text names (a line that starts with one
-    /// of the code-owned prefixes).
+    /// The refusal a task's error names: only when the error starts with
+    /// one of the code-owned prefixes (review C2F-02: a session's own text
+    /// further in the error never counts). The worker writes these errors
+    /// with the prefix first.
     pub fn of(error: &str) -> Option<ChoiceRefusal> {
-        error.lines().find_map(|l| {
-            let l = l.trim_start();
-            if l.starts_with(MODEL_UNAVAILABLE) || l.starts_with(MODEL_DIFFERS) {
-                Some(ChoiceRefusal::Unavailable)
-            } else if l.starts_with(CHOICE_ON_NODE) {
-                Some(ChoiceRefusal::OnNode)
-            } else {
-                None
-            }
-        })
+        let e = error.trim_start();
+        if e.starts_with(MODEL_UNAVAILABLE) || e.starts_with(MODEL_DIFFERS) {
+            Some(ChoiceRefusal::Unavailable)
+        } else if e.starts_with(CHOICE_ON_NODE) {
+            Some(ChoiceRefusal::OnNode)
+        } else {
+            None
+        }
     }
 
     pub fn as_str(self) -> &'static str {

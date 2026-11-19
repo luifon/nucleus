@@ -347,7 +347,8 @@ pub async fn tick_inbound(ctx: &Ctx) -> Result<TickReport> {
 /// run, deliver thread messages, clean up closed runs.
 pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     let mut r = TickReport::default();
-    if !ctx.cfg.enabled {
+    // Only the primary runs the control jobs (ADR-049 §3.8, review C11-10).
+    if !ctx.cfg.enabled || !crate::intake::is_primary() {
         return Ok(r);
     }
     // A test instance has no GitHub source: its repositories are scratch
@@ -360,14 +361,15 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = admit_events(ctx, &mut r).await {
             r.errors.push(format!("admitting events: {e:#}"));
         }
-        // Intake (ADR-049 C11): the single entry point of its control job.
-        if let Err(e) = crate::intake::tick(ctx).await {
-            r.errors.push(format!("intake: {e:#}"));
-        }
         if let Err(e) = poll_reverts(ctx, &mut r).await {
             r.errors.push(format!("looking for reverted pull requests: {e:#}"));
         }
         engineer_outputs(ctx, force_poll, &mut r).await;
+    }
+    // Intake (ADR-049 C11): the single entry point of its control job,
+    // under its own lock, on a test instance too (review C11-07).
+    if let Err(e) = crate::intake::tick(ctx).await {
+        r.errors.push(format!("intake: {e:#}"));
     }
     if let Some(_l) = try_lock(&ctx.ws, "inbound")? {
         if let Err(e) = ingest_whatsapp(ctx).await {
@@ -536,12 +538,20 @@ async fn poll_one(ctx: &Ctx, a: &dyn SourceAdapter) -> Result<usize> {
 /// to an existing run's event (closed, label removed, text edited) are
 /// acted on by the run's own step.
 pub async fn record_event(ctx: &Ctx, e: &NewEvent) -> Result<Event> {
+    record_event_from(ctx, e, false).await
+}
+
+/// [`record_event`] for `nucleus events emit`: `may_start` is whether the
+/// caller may make an alert start work (the operator's terminal or a
+/// Nucleus job, review C11-02), decided by the command from the process
+/// tree.
+pub async fn record_event_from(ctx: &Ctx, e: &NewEvent, may_start: bool) -> Result<Event> {
     let (ev, _, _) = store::upsert_event(&ctx.db, e).await?;
     // An event of a script becomes work only through intake's rules
     // (ADR-049 C11, ruling D11.2): an open `alert` naming a service is an
     // arrival for the service's owner. `--accept` is gone.
     if ev.source != "github" && ev.kind == "alert" && ev.state == "open" {
-        crate::intake::record_alert(ctx, &ev).await?;
+        crate::intake::record_alert(ctx, &ev, may_start).await?;
     }
     Ok(ev)
 }
@@ -664,6 +674,11 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Run>> {
         .await;
     }
     if let Some(prior) = store::runs_for_event(&ctx.db, ev.id).await?.into_iter().find(|i| i.gate_event_id.as_deref() == Some(&g.event_id)) {
+        // A run made before its arrival was recorded (a crash): recorded now
+        // (review C11-08).
+        if let Some(repo) = ev.project.as_deref().and_then(|p| ctx.cfg.repo(p)) {
+            crate::intake::record_issue(ctx, ev, &g.event_id, &repo.repo, prior.id).await?;
+        }
         return refuse(format!("this label event already produced item #{}; add the label again for a new item", prior.id)).await;
     }
     if st.edited_after_gate {
@@ -672,9 +687,6 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Run>> {
     let Some(repo) = ev.project.as_deref().and_then(|p| ctx.cfg.repo(p)) else { return Ok(None) };
     store::set_event_content(&ctx.db, ev.id, &st.title, &st.body).await?;
     let ev = store::event(&ctx.db, ev.id).await?;
-    // Intake (ADR-049 C11): the issue is an arrival, assigned by the rule
-    // issue → the repository's engineer; one arrival per label event.
-    let arrival = crate::intake::record_issue(ctx, &ev, &g.event_id, &repo.repo).await?;
     let run = store::create_run(
         &ctx.db,
         &store::NewRun {
@@ -692,9 +704,10 @@ async fn admit_one(ctx: &Ctx, ev: &Event) -> Result<Option<Run>> {
     let Some(run) = run else {
         return refuse("the event already has an open item".into()).await;
     };
-    if let Some(id) = arrival {
-        crate::intake::record_started(&ctx.ws, id, run.id).await?;
-    }
+    // Intake (ADR-049 C11): the issue is an arrival, assigned by the rule
+    // issue → the repository's engineer and started as this run; one
+    // arrival per label event.
+    crate::intake::record_issue(ctx, &ev, &g.event_id, &repo.repo, run.id).await?;
     Ok(Some(run))
 }
 
@@ -2682,6 +2695,20 @@ pub(super) async fn choose_session(
             Ok(None)
         }
     }
+}
+
+/// Whether run `run` was started for an intake arrival the model read
+/// (review C11-06): its event is the operator event `intake:<arrival>` and
+/// the arrival's assignment was decided by the model.
+pub(super) async fn from_model_reading(ctx: &Ctx, run: &Run) -> Result<bool> {
+    let ev = store::event(&ctx.db, run.event_id).await?;
+    let Some(n) = ev.external_id.strip_prefix("intake:").and_then(|n| n.parse::<i64>().ok()).filter(|_| ev.source == TERMINAL_SOURCE) else {
+        return Ok(false);
+    };
+    let db = crate::intake::store::open(&ctx.ws).await?;
+    let a = crate::intake::store::assignment(&db, n).await;
+    db.close().await;
+    Ok(a?.is_some_and(|s| s.decided_by == "model"))
 }
 
 /// Another process claimed the run's task slot first: this step creates

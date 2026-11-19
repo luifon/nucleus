@@ -104,12 +104,34 @@ impl Caller {
     }
 
     /// A Nucleus session of any kind (chat, worker, other).
+    /// Whether this caller may make an alert it emits start work (ADR-049
+    /// C11 fix round, review C11-02): the operator at his own terminal (no
+    /// Claude session in the process tree, no agent message read), or one
+    /// of Nucleus's own jobs listed in [`ALERT_JOBS`] (a detached process
+    /// whose start environment names the job in `NUCLEUS_JOB`). Never a
+    /// chat session, a worker, another session or a turn that read an agent
+    /// message. As ADR-033 says of every caller check: this is not
+    /// isolation; a process of the same user can imitate a job.
+    pub fn may_start_alert(&self, job: Option<&str>) -> bool {
+        if self.inbound_hop > 0 {
+            return false;
+        }
+        self.is_human_terminal() || (matches!(self.role, Role::Detached) && job.is_some_and(|j| ALERT_JOBS.contains(&j)))
+    }
+
     pub fn is_nucleus_session(&self) -> bool {
         matches!(self.role, Role::Chat { .. } | Role::UnscopedChat | Role::Worker { .. } | Role::Session { .. })
     }
 }
 
 /// Hex SHA-256 of a scope token (what whatsapp.db stores).
+/// Nucleus's own jobs whose alerts may start work (review C11-02). Empty
+/// until the service watch (a later package) adds its job's name.
+pub const ALERT_JOBS: &[&str] = &[];
+
+/// The variable a Nucleus job's unit sets to the job's name.
+pub const ENV_JOB: &str = "NUCLEUS_JOB";
+
 pub fn scope_token_hash(token: &str) -> String {
     let d = Sha256::digest(token.as_bytes());
     d.iter().map(|b| format!("{b:02x}")).collect()

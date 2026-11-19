@@ -77,6 +77,15 @@ impl Source for WorkRuns {
             for m in store::unlisted_models(&pool).await? {
                 out.push(Entry::new(Pending::UnlistedModel { id: m.id }).since(m.seen_at));
             }
+            // ADR-049 C11 fix round: arrivals that failed for good.
+            if self.workspace_root.join(crate::intake::store::INTAKE_DB_PATH).exists() {
+                if let Ok(db) = crate::db::open_read_only(&self.workspace_root.join(crate::intake::store::INTAKE_DB_PATH)).await {
+                    for a in crate::intake::store::failed_arrivals(&db).await.unwrap_or_default() {
+                        out.push(Entry::new(Pending::IntakeFailed { id: a.id }).since(a.received_at));
+                    }
+                    db.close().await;
+                }
+            }
             anyhow::Ok(out)
         }
         .await;

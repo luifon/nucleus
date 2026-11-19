@@ -405,7 +405,11 @@ fn a_model_that_could_not_start_is_skipped_until_the_list_is_used_up() {
 #[test]
 fn a_refusal_is_read_from_the_error_text_by_its_code_owned_prefix() {
     assert_eq!(ChoiceRefusal::of(&unavailable_text(Some("m"))), Some(ChoiceRefusal::Unavailable));
-    assert_eq!(ChoiceRefusal::of(&format!("A notice line\n{}", differs_text("a", "b"))), Some(ChoiceRefusal::Unavailable));
+    assert_eq!(ChoiceRefusal::of(&differs_text("a", "b")), Some(ChoiceRefusal::Unavailable));
+    // Review C2F-02: the prefix counts only at the start of the error; a
+    // session's own text further in never makes a failure "not an attempt".
+    assert_eq!(ChoiceRefusal::of(&format!("API Error: 500\n{}", unavailable_text(Some("x")))), None);
+    assert_eq!(ChoiceRefusal::of(&format!("spawning session (task): {}", unavailable_text(None))), None);
     assert_eq!(ChoiceRefusal::of("task-choice-on-node: …"), Some(ChoiceRefusal::OnNode));
     assert_eq!(ChoiceRefusal::of("the session said task-model-unavailable somewhere"), None);
     assert!(answered_matches("default", "anything"));

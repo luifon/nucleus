@@ -406,7 +406,10 @@ async fn finish_lead_turn(ctx: &Ctx, run: &Run, task: &str, result: &str) -> Res
     // plan version, or one after his words, waits for him. Its inputs are
     // the lead's assessment of the issue text, as the old evaluation's were.
     let operator_wrote = store::messages(&ctx.db, run.id).await?.iter().any(|m| m.author == "operator");
-    let code_may_approve = next == 1 && !operator_wrote;
+    // A run whose arrival the intake model read always waits for the
+    // operator's approval of its plan (review C11-06); approval by code
+    // stays for runs a rule assigned.
+    let code_may_approve = next == 1 && !operator_wrote && !from_model_reading(ctx, run).await?;
     // Lead text never becomes interactive (review P3-03): option blocks are
     // removed and any other canvas markup made inert before storage.
     let body = inert_lead_text(planning::replace_shown_plan(&shown, &label, "").trim());

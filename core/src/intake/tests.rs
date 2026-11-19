@@ -35,12 +35,14 @@ fn arrival(origin: Origin, repo: Option<&str>, service: Option<&str>, agent: Opt
         received_at: "t".into(),
         state: "new".into(),
         note: None,
+        may_start: true,
+        failures: 0,
     }
 }
 
 #[test]
 fn every_rule_assigns_by_the_fields_it_names() {
-    let profiles = vec![engineer("widget", "acme/widget"), area("garden", &["disk-watch"], &["reply"])];
+    let profiles = vec![engineer("widget", "acme/widget"), area("garden", &["disk-watch"], &["reply", "task"]), area("quiet", &["log-watch"], &["reply"])];
     let assigned = |a: &Arrival| match rule_for(a, &profiles) {
         Ruled::Assign(s, rule) => (s.kind, s.profile, s.level, s.repo, rule),
         other => panic!("{other:?}"),
@@ -60,6 +62,12 @@ fn every_rule_assigns_by_the_fields_it_names() {
     assert_eq!(rule_for(&arrival(Origin::Issue, Some("acme/other"), None, None), &profiles), Ruled::Unassigned(Unassigned::NoEngineer));
     assert_eq!(rule_for(&arrival(Origin::Alert, None, Some("unknown"), None), &profiles), Ruled::Unassigned(Unassigned::NoOwner));
     assert_eq!(rule_for(&arrival(Origin::Scheduled, None, None, Some("nobody")), &profiles), Ruled::Unassigned(Unassigned::NoAgent));
+    // Review C11-02: an alert whose emitter may not start work, or whose
+    // owner does not take the rule's kind, starts nothing.
+    let mut detached = arrival(Origin::Alert, None, Some("disk-watch"), None);
+    detached.may_start = false;
+    assert_eq!(rule_for(&detached, &profiles), Ruled::Unassigned(Unassigned::EmitterNotAllowed));
+    assert_eq!(rule_for(&arrival(Origin::Alert, None, Some("log-watch"), None), &profiles), Ruled::Unassigned(Unassigned::KindNotAllowed));
     // The operator's words go to the model.
     assert_eq!(rule_for(&arrival(Origin::Words, None, None, None), &profiles), Ruled::Model);
 }
@@ -123,7 +131,7 @@ async fn arrivals_are_deduplicated_assigned_once_and_started_once() {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(d.path().join("memory")).unwrap();
     let db = store::open(d.path()).await.unwrap();
-    let new = NewArrival { source: "watcher", external_id: "e1", origin: Origin::Alert, words: None, event_id: None, repo: None, service: Some("disk-watch"), agent: None };
+    let new = NewArrival { source: "watcher", external_id: "e1", origin: Origin::Alert, words: None, event_id: None, repo: None, service: Some("disk-watch"), agent: None, may_start: true };
     let (id, first) = store::arrive(&db, &new).await.unwrap();
     let (again, second) = store::arrive(&db, &new).await.unwrap();
     assert_eq!((id, first, second), (again, true, false), "the same (source, id) is one arrival");
@@ -157,5 +165,49 @@ fn the_registry_fields_have_their_defaults_and_limits() {
         "[[area]]\nname = \"a\"\nservices = [\"s\"]\n[[area]]\nname = \"b\"\nservices = [\"s\"]\n",
     ] {
         assert!(load(bad).is_err(), "{bad}");
+    }
+}
+
+/// Review C11-03: no caller of `tasks::create` may write intake's link.
+#[tokio::test]
+async fn the_intake_link_is_reserved_for_intakes_start() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("memory")).unwrap();
+    let pool = crate::tasks::open(d.path()).await.unwrap();
+    let nt = crate::tasks::NewTask {
+        kind: "general".into(),
+        title: "t".into(),
+        brief: "b".into(),
+        origin: "whatsapp-dm".into(),
+        origin_ref: None,
+        parent_id: None,
+        requested_by: "model".into(),
+        links: vec![("intake".into(), "arrival-7".into())],
+        workdir: None,
+        profile: crate::tasks::WorkerProfile::ReadOnly,
+        agent: None,
+        host_pin: None,
+        requirements: Default::default(),
+    };
+    let e = crate::tasks::create(&pool, nt, &crate::tasks::Scope::Operator).await.unwrap_err();
+    assert!(e.to_string().starts_with("task-link-reserved:"), "{e}");
+}
+
+/// Review C11-11, C11-12: only the operator at his own terminal uses
+/// `nucleus intake`; alerts start work only from him or a listed job.
+#[test]
+fn intake_and_alerts_need_the_operators_terminal() {
+    use crate::caller::{Caller, Role};
+    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+    assert!(crate::cmd::intake::check_operator(&me).is_ok());
+    assert!(me.may_start_alert(None));
+    for c in [
+        Caller { in_session: true, ..me.clone() },
+        Caller { inbound_hop: 1, ..me.clone() },
+        Caller { role: Role::Worker { task_id: None }, ..me.clone() },
+        Caller { role: Role::Detached, ..me.clone() },
+    ] {
+        assert!(crate::cmd::intake::check_operator(&c).is_err(), "{:?}", c.role);
+        assert!(!c.may_start_alert(Some("anything")), "{:?}", c.role);
     }
 }

@@ -4726,8 +4726,8 @@ starts nothing twice: the next tick finds the run or the task and records
 it. An issue's run is still made by `admit_one` with all its gates;
 `admit_one` records the arrival (`<event>@<gate event>`, one per label
 event), assigns it by the rule and records the run; intake never starts an
-issue arrival itself. A run started from words begins in planning; the
-plan's approval stays the operator's (P3).
+issue arrival itself. A run started from words begins in planning; since
+the C11 fix round its plan always waits for the operator (C11-06).
 
 A rule's task brief is code-built: one head line and the event's title and
 body inside the data fence.
@@ -4748,8 +4748,9 @@ characters, and a service listed by two profiles.
 runs and returns only the event. An open event of kind `alert` with
 `--service <id>` (stored as the event's project) becomes an intake
 arrival. Callers and references changed: `core/src/cmd/events.rs` (the
-flag, its role check, its output; a detached process may now emit every
-event, since none starts work), `pipeline::record_event` and `poll_one`,
+flag, its role check, its output; a detached process may emit events, and
+an alert starts work only under the conditions of the C11 fix round
+below), `pipeline::record_event` and `poll_one`,
 the doc comments of `store::Run::gate_event_id` (and the generated
 `WorkRun.ts`, `WorkListRun.ts`), the dashboard test helper
 `hidden_item`, ADR-036 §1 and §2, README. The tests that build accepted
@@ -5734,3 +5735,147 @@ fix round's placement test).
   process.
 - Nodes must run this build to receive a non-default choice; an older node
   keeps getting only default choices.
+
+## Package C11, fix round
+
+The review of a94d5b1e, de70d99e and the join of C1 (1 high, 7 medium,
+7 low). Every finding was confirmed against the code; none was wrong. One
+mutation build reverted every high and medium fix at once: each test named
+below failed, and passes with the fix.
+
+### C11-01 (high): one start per arrival
+
+- Every caller of `intake::run_once` holds intake's lock
+  (`intake::lock`, the work lock file `intake`): the work tick (without
+  waiting), `nucleus intake --words` and `nucleus work start` (waiting up
+  to 120 s). `run_once` takes the lock as an argument, so a caller without
+  it does not compile.
+- The store refuses a second start: tasks.db migration 12 adds a unique
+  index on `task_links (target) WHERE rel = 'intake'`; intake's task is
+  created by `tasks::create_for_intake`, which writes the link in the task's
+  own transaction with a plain `INSERT` (no `OR IGNORE`), so a second task
+  for the same arrival fails in the store; the pass that loses finds the
+  winner's task and records it. intake.db migration 2 adds a unique index on
+  `assignments (started_ref)`; `started` stays one compare-and-set write. A
+  run cannot start twice (the event `(terminal, intake:<id>)` and
+  `idx_runs_open_event`).
+- Test: `two_concurrent_passes_start_one_task_per_arrival` (two passes at
+  once, then a direct second creation refused by the store).
+
+### C11-02 (medium): who may make an alert start work
+
+An open `alert` event becomes work only when all three hold; otherwise the
+arrival is stored `unassigned` with a named reason and nothing starts:
+
+1. its emitter may make it start work (`Caller::may_start_alert`, decided by
+   `core/src/caller.rs` from the process tree at `nucleus events emit`, as
+   for the tasks CLI): the operator at his own terminal (no Claude session
+   in the process tree, no agent message read), or one of Nucleus's own jobs
+   listed in `caller::ALERT_JOBS` (empty until the service watch adds its
+   job). Never a chat session, a worker, another Nucleus session or a turn
+   that read an agent message. The answer is stored on the arrival
+   (`may_start`);
+2. the service id is in the registry's `services` of a profile;
+3. that profile's `allowed` list contains the kind the rule starts (`task`
+   for an area, `reply` for an engineer).
+
+No other event of a script starts work. As ADR-033 says of every caller
+check, this is not isolation: a process of the operator's user can imitate
+his terminal or a job. Tests: `an_alert_starts_work_only_from_an_allowed_emitter_and_for_an_allowed_kind`,
+`every_rule_assigns_by_the_fields_it_names`,
+`intake_and_alerts_need_the_operators_terminal`.
+
+### C11-03 (medium): the intake link is reserved
+
+`tasks::create` refuses the link `intake` (`task-link-reserved:`) from every
+caller, as the choice links; only `tasks::create_for_intake` writes it.
+Nodes create no tasks. Test: `the_intake_link_is_reserved_for_intakes_start`.
+
+### C11-04 (medium): a failing arrival
+
+`run_once` handles each arrival's error on its own: a failed start is
+counted on the arrival (`failures`); after three it goes to the final state
+`failed` with `[work.texts] intake_failed`, and the needs-you line
+`work #<arrival> · intake could not start this work` lists it. The other
+arrivals of the pass go on. Test:
+`a_failing_arrival_does_not_block_the_others_and_fails_after_three_tries`.
+
+### C11-05 (medium): words belong to their call
+
+`nucleus intake --words` reads only the arrival it brought
+(`run_once(.., Some(id))`); the tick never interprets words. When the
+interpreter fails, that call settles the arrival `unclear` with
+`intake_retry` ("Please say it again"). Words a crashed call left `new` are
+settled `unclear` by the tick after 10 minutes and never read. Test:
+`words_belong_to_the_call_that_brought_them`.
+
+### C11-06 (medium): runs the model read wait for the operator
+
+`run_states` sets `code_may_approve` false for a run whose event is
+`(terminal, intake:<arrival>)` with an assignment decided by the model
+(`pipeline::from_model_reading`); approval by code stays for runs a rule
+assigned (`nucleus work start`, issues). Test:
+`a_run_from_a_model_reading_waits_for_the_operators_approval`.
+
+### C11-07 (medium): intake wherever the work tick runs
+
+`intake::tick` runs in the work tick outside the poll lock, under its own
+lock, on a test instance too (its issue source stays the fake one: no
+request to GitHub). With `[work] enabled = false` the tick does not run:
+arrivals are stored and wait, and `nucleus intake show` says so
+(`intake_pipeline_off`). Test: `the_work_tick_runs_intake_on_a_test_instance`.
+
+### C2F-01 (medium): a model that fails at its first turn
+
+The program's "model unavailable" and "model not allowed for this account"
+messages are recognised by code from closed lists: Claude Code's
+(`claude_session::reply_is_model_unavailable`, the start screen's list plus
+"not available for your account" and "not allowed for this account") and
+Codex's (`runner::codex::MODEL_TEXTS`). At the start and in the first turn's
+result of a recorded choice, locally and on a node, the task ends with
+`task-model-unavailable:`: not an attempt, and the next entry of the level's
+list is chosen and recorded. A start failure carries the typed error
+`models::RecordedModelUnavailable`, and the worker stores its text first.
+Found while confirming: before this, a start failure was stored as
+"spawning session (task): task-model-unavailable: …", which
+`ChoiceRefusal::of` did not read, and a node's `task-choice-on-node` refusal
+reached the control plane inside the client's error text; both are stored
+with the reason first now. Test:
+`a_first_turn_model_message_ends_a_recorded_choice_as_unavailable`.
+
+### Low findings
+
+- C11-08: `admit_one` records the issue arrival after the run is made
+  (assigned and started together); a run made before its arrival (a crash)
+  is recorded at the next admission; a run made without an engineer is
+  recorded `unassigned` with its run number.
+- C11-09: a task intake created but did not launch is launched by the next
+  pass while it is queued and unclaimed.
+- C11-10: `is_primary` is checked at `pipeline::tick`, `start_work` and
+  `record_issue` too.
+- C11-11: `nucleus intake show` needs the operator at his own terminal.
+- C11-12: tests for the read-only reply
+  (`a_reply_runs_read_only_whatever_the_areas_permission`) and the
+  terminal check (`intake_and_alerts_need_the_operators_terminal`).
+- C2F-02: `ChoiceRefusal::of` reads the prefix only at the start of the
+  error.
+- C2F-03: the bot keeps an answer of `nucleus models fallback` (a refusal
+  included) until `nucleus.toml` changes, and runs a failed command again
+  after 60 s (the bot's `a failed nucleus models fallback is run again after
+  a while; an answer is kept`).
+
+### Schema
+
+tasks.db migration 12 (the unique intake link; a duplicate a race left keeps
+its oldest row); intake.db migration 2 (the tables rebuilt for the state
+`failed`; `may_start`, `failures`; the unique `started_ref`).
+
+### Changes for a live instance
+
+- An alert emitted by a script or a session now starts nothing (only the
+  operator's terminal may, until the service watch's job is listed); its
+  owner's `allowed` must contain `task` (areas) or `reply` (engineers).
+- A run the model read from words always waits for plan approval.
+- `nucleus intake show` and `--words` refuse every caller but the
+  operator's own terminal.
+- `tasks start --link intake=…` is refused.

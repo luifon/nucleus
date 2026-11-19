@@ -590,6 +590,13 @@ const SCHEMA_V10: &str = "ALTER TABLE tasks ADD COLUMN runner TEXT";
 const SCHEMA_V11: &str = "ALTER TABLE tasks ADD COLUMN model TEXT;
 ALTER TABLE tasks ADD COLUMN answered_model TEXT;";
 
+/// Migration 12 (ADR-049 C11 fix round, review C11-01): one task per intake
+/// arrival, enforced by the store. A duplicate link a race could leave
+/// before this migration keeps only its oldest row.
+const SCHEMA_V12: &str = "DELETE FROM task_links WHERE rel = 'intake'
+   AND rowid NOT IN (SELECT MIN(rowid) FROM task_links WHERE rel = 'intake' GROUP BY target);
+CREATE UNIQUE INDEX idx_task_links_intake ON task_links(target) WHERE rel = 'intake';";
+
 /// The columns of [`Task`], in order. Reads name them instead of `SELECT *`:
 /// a connection that prepared a statement before a migration added a column
 /// would otherwise see a different column count than the row it steps.
@@ -654,6 +661,11 @@ pub const MIGRATIONS: &[crate::migrate::Migration] = &[
         version: 11,
         name: "the model a task's session started with and the one that answered",
         step: crate::migrate::Step::Sql(SCHEMA_V11),
+    },
+    crate::migrate::Migration {
+        version: 12,
+        name: "one task per intake arrival",
+        step: crate::migrate::Step::Sql(SCHEMA_V12),
     },
 ];
 
@@ -817,7 +829,29 @@ pub async fn create(pool: &SqlitePool, t: NewTask, scope: &Scope) -> Result<Task
     if let Some((rel, _)) = t.links.iter().find(|(r, _)| CHOICE_LINKS.contains(&r.as_str())) {
         bail!("task-link-reserved: the link {rel} records a run session's choice and is written only by the run dispatcher");
     }
+    if t.links.iter().any(|(r, _)| r == INTAKE_LINK) {
+        bail!("task-link-reserved: the link {INTAKE_LINK} records an intake arrival's task and is written only by intake's start");
+    }
     create_with(pool, t, scope, &[]).await
+}
+
+/// The task link intake's start writes (`intake = arrival-<id>`, ADR-049
+/// C11 fix round, review C11-03): reserved like the choice links.
+pub const INTAKE_LINK: &str = "intake";
+
+/// Intake's task for arrival `target` (`arrival-<id>`): the link is written
+/// in the task's own transaction, and the unique index of tasks.db
+/// migration 12 refuses a second task for the same arrival (review C11-01).
+pub(crate) async fn create_for_intake(pool: &SqlitePool, t: NewTask, target: &str) -> Result<Task> {
+    if t.links.iter().any(|(r, _)| r == INTAKE_LINK || CHOICE_LINKS.contains(&r.as_str())) {
+        bail!("task-link-reserved: intake's task carries only its own link");
+    }
+    create_with(pool, t, &Scope::Operator, &[(INTAKE_LINK.to_string(), target.to_string())]).await
+}
+
+/// Whether `e` is the store's refusal of a second task for one arrival.
+pub fn is_duplicate_intake(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.to_string().contains("UNIQUE constraint failed: task_links.target"))
 }
 
 /// The run dispatcher's task (ADR-049 C2): a pipeline task with the level
@@ -877,8 +911,10 @@ async fn create_with(pool: &SqlitePool, mut t: NewTask, scope: &Scope, choice: &
     .execute(&mut *tx)
     .await?;
     for (rel, target) in t.links.iter().chain(choice) {
+        // A plain INSERT: the unique index of an intake link must refuse,
+        // not ignore, a second task for the arrival (review C11-01).
         sqlx::query(
-            "INSERT OR IGNORE INTO task_links (task_id, rel, target, created_at)
+            "INSERT INTO task_links (task_id, rel, target, created_at)
              VALUES (?1, ?2, ?3, ?4)",
         )
         .bind(&id)
@@ -1531,9 +1567,14 @@ async fn run_worker_steps(
             (TaskStatus::Done, Some(text), None)
         }
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
-        // A failed session start reports its named reason in code-owned
-        // English first (ADR-049 package "runner"), then the error chain.
-        Err(e) => (TaskStatus::Failed, None, Some(failure_text(&e))),
+        // A recorded model that could not start: its named reason first
+        // (review C2F-02). A failed session start reports its named reason in
+        // code-owned English first (ADR-049 package "runner"), then the
+        // error chain.
+        Err(e) => match e.chain().find_map(|c| c.downcast_ref::<crate::models::RecordedModelUnavailable>()) {
+            Some(u) => (TaskStatus::Failed, None, Some(u.to_string())),
+            None => (TaskStatus::Failed, None, Some(failure_text(&e))),
+        },
     };
     if finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await? {
         let t = get(&pool, &task.id, &Scope::Operator).await?;
@@ -1916,19 +1957,22 @@ pub async fn windowless_program(settings: &Settings, workspace_root: &Path, runn
 /// (ADR-049 C3): a limit or login message of the program, from the closed
 /// lists of [`crate::runner::codex::ProgramStop`], is a named reason and
 /// never a result; a result is bounded and stored as text.
-pub(crate) fn windowless_result(answer: Result<String>) -> std::result::Result<String, String> {
-    match windowless_outcome(answer) {
+pub(crate) fn windowless_result(answer: Result<String>, model: Option<&str>) -> std::result::Result<String, String> {
+    match windowless_outcome(answer, model) {
         Outcome::Done { text, .. } => Ok(text),
         Outcome::Failed(why) => Err(why),
         Outcome::Superseded => Err("task-runner-failed: superseded".into()),
     }
 }
 
-fn windowless_outcome(answer: Result<String>) -> Outcome {
-    use crate::runner::codex::{CodexRunError, ProgramStop, PROGRAM_MESSAGE_MAX_CHARS};
+fn windowless_outcome(answer: Result<String>, model: Option<&str>) -> Outcome {
+    use crate::runner::codex::{says_model_unavailable, CodexRunError, ProgramStop, PROGRAM_MESSAGE_MAX_CHARS};
     match answer {
         Ok(text) => {
             if text.trim().chars().count() <= PROGRAM_MESSAGE_MAX_CHARS {
+                if says_model_unavailable(&text) {
+                    return Outcome::Failed(crate::models::unavailable_text(model));
+                }
                 if let Some(stop) = ProgramStop::of(&text) {
                     return Outcome::Failed(stop.reason().to_string());
                 }
@@ -1945,6 +1989,9 @@ fn windowless_outcome(answer: Result<String>) -> Outcome {
         Err(e) => {
             let program = e.chain().find_map(|c| c.downcast_ref::<CodexRunError>()).cloned();
             match program {
+                Some(CodexRunError::Exited { output, .. }) | Some(CodexRunError::NoAnswer { output }) if says_model_unavailable(&output) => {
+                    Outcome::Failed(crate::models::unavailable_text(model))
+                }
                 Some(CodexRunError::Exited { output, .. }) | Some(CodexRunError::NoAnswer { output }) if ProgramStop::of(&output).is_some() => {
                     Outcome::Failed(ProgramStop::of(&output).map(ProgramStop::reason).unwrap_or_default().to_string())
                 }
@@ -2003,7 +2050,7 @@ async fn drive_windowless(
         tokio::pin!(ask);
         loop {
             tokio::select! {
-                r = &mut ask => break windowless_outcome(r),
+                r = &mut ask => break windowless_outcome(r, Some(model.as_str())),
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
                     if let Some(o) = sup.check(pool).await? {
                         // Cancel or the runtime limit: the run stops below.
@@ -2369,7 +2416,19 @@ async fn drive_remote(
     tokio::pin!(setup);
     let (sid, offset) = loop {
         tokio::select! {
-            r = &mut setup => break r?,
+            r = &mut setup => match r {
+                Ok(v) => break v,
+                // The node refused the recorded choice (ADR-049 C3): its
+                // code-owned reason, from where it starts, so the pipeline
+                // reads it as not an attempt.
+                Err(e) => {
+                    let t = format!("{e:#}");
+                    if let Some(i) = t.find(crate::models::CHOICE_ON_NODE) {
+                        return Ok(Outcome::Failed(clip(&t[i..], 600)));
+                    }
+                    return Err(e);
+                }
+            },
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
                 // A session the node started before the setup was dropped
                 // is closed by the node once nobody reads it.
@@ -2466,6 +2525,11 @@ async fn follow_remote(
     }
     let mut tracker = TurnTracker::new();
     let mut turns = Turns::new(sid);
+    // A recorded model's first-turn "model unavailable" (review C2F-01).
+    turns.recorded = match crate::models::recorded(&choice_links(pool, &task.id).await?)? {
+        Some((_, m)) => Some(m.unwrap_or_else(|| crate::models::DEFAULT_MODEL.into())),
+        None => None,
+    };
     let mut failing_since: Option<Instant> = None;
     loop {
         match client.transcript(sid, offset).await {
@@ -2609,6 +2673,9 @@ async fn type_decisions(
 /// turns).
 struct Turns {
     session_id: String,
+    /// The recorded model of a run task's choice (review C2F-01): a "model
+    /// unavailable" reply then ends the task with `task-model-unavailable`.
+    recorded: Option<String>,
     /// The text of the turn that ended waiting for an approval, re-checked
     /// until the answer arrives or the request closes.
     waiting: Option<String>,
@@ -2621,7 +2688,7 @@ const WAIT_CHECK: Duration = Duration::from_secs(5);
 
 impl Turns {
     fn new(session_id: &str) -> Self {
-        Self { session_id: session_id.to_string(), waiting: None, last_wait_check: Instant::now(), failures: Vec::new() }
+        Self { session_id: session_id.to_string(), recorded: None, waiting: None, last_wait_check: Instant::now(), failures: Vec::new() }
     }
 
     /// One transcript event. `Some(outcome)` ends the task.
@@ -2652,7 +2719,7 @@ impl Turns {
         if let TrackEvent::TurnEnd { tool_failures, .. } = &ev {
             collect_failures(&mut self.failures, tool_failures.iter());
         }
-        Ok(on_event(pool, task, ev).await?.map(|o| match o {
+        Ok(on_event(pool, task, ev, self.recorded.as_deref()).await?.map(|o| match o {
             Outcome::Done { text, .. } => Outcome::Done { text, tool_failures: self.failures.clone() },
             o => o,
         }))
@@ -2689,6 +2756,7 @@ async fn follow(
     let mut tracker = TurnTracker::new();
     let mut last_alive_check = Instant::now();
     let mut turns = Turns::new(session.session_id());
+    turns.recorded = requested.map(str::to_string);
     let mut answered = false;
     loop {
         // Read what the session appended.
@@ -2735,7 +2803,8 @@ async fn follow(
     }
 }
 
-async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Option<Outcome>> {
+/// `recorded`: the recorded model of a run task's choice (review C2F-01).
+async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent, recorded: Option<&str>) -> Result<Option<Outcome>> {
     match ev {
         TrackEvent::Progress { text } => {
             add_event(pool, &task.id, "progress", &clip(&text, 2_000)).await?;
@@ -2760,6 +2829,9 @@ async fn on_event(pool: &SqlitePool, task: &Task, ev: TrackEvent) -> Result<Opti
                     "the session ended its turn without a final message".into(),
                 )));
             };
+            if let Some(model) = recorded.filter(|_| crate::claude_session::reply_is_model_unavailable(&text)) {
+                return Ok(Some(Outcome::Failed(crate::models::unavailable_text(Some(model)))));
+            }
             if let Some(what) = infra_failure_description(&text) {
                 return Ok(Some(Outcome::Failed(format!("{what}: {}", clip(&text, 300)))));
             }
@@ -3806,11 +3878,11 @@ mod tests {
                 }
             }
             let long = "x".repeat(WINDOWLESS_RESULT_MAX_CHARS + 10);
-            let Outcome::Done { text, .. } = windowless_outcome(Ok(long)) else { panic!() };
+            let Outcome::Done { text, .. } = windowless_outcome(Ok(long), None) else { panic!() };
             assert!(text.contains("the result was cut at") && text.chars().count() < WINDOWLESS_RESULT_MAX_CHARS + 200);
             // A report that mentions a limit is a result.
             let report = format!("Done. {} The API has a rate limit, handled with retries.", "Details. ".repeat(50));
-            assert!(matches!(windowless_outcome(Ok(report)), Outcome::Done { .. }));
+            assert!(matches!(windowless_outcome(Ok(report), None), Outcome::Done { .. }));
         })
         .await
         .unwrap();
@@ -3856,6 +3928,31 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Review C2F-01: a recorded model whose first turn's reply is the
+    /// program's "model unavailable" or "model not allowed for this
+    /// account" message ends the task with `task-model-unavailable`, which
+    /// the pipeline reads as not an attempt; without a recorded choice the
+    /// old infrastructure text stays.
+    #[tokio::test]
+    async fn a_first_turn_model_message_ends_a_recorded_choice_as_unavailable() {
+        let (_d, pool) = temp_pool().await;
+        let t = create(&pool, new_task("t"), &Scope::Operator).await.unwrap();
+        for reply in [
+            "There's an issue with the selected model (m-x). It may not exist or you may not have access to it.",
+            "The model m-x is not allowed for this account.",
+        ] {
+            let ev = || crate::turn_tracker::TrackEvent::TurnEnd { final_text: Some(reply.to_string()), pending_bg: 0, tool_failures: vec![] };
+            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), Some("m-x")).await.unwrap() else { panic!() };
+            assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::Unavailable), "{why}");
+            let Some(Outcome::Failed(why)) = on_event(&pool, &t, ev(), None).await.unwrap() else { panic!() };
+            assert_eq!(crate::models::ChoiceRefusal::of(&why), None, "{why}");
+        }
+        // A start failure of a recorded model is stored with its reason first.
+        let e = anyhow::Error::new(crate::models::RecordedModelUnavailable::for_model(Some("m-x"))).context("spawning session (task)");
+        let found = e.chain().find_map(|c| c.downcast_ref::<crate::models::RecordedModelUnavailable>()).unwrap().to_string();
+        assert_eq!(crate::models::ChoiceRefusal::of(&found), Some(crate::models::ChoiceRefusal::Unavailable));
     }
 
     /// Review C2-03: the choice links are the dispatcher's. `create` (the
@@ -4052,8 +4149,9 @@ mod tests {
         let t = create_dispatched(&pool, nt, &choice).await.unwrap();
         let mut sup = Supervisor::new(&cfg(), &t.id, 1);
         let posture = crate::node::server::tests::FAKE_POSTURE.to_string();
-        let e = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap_err();
-        assert!(format!("{e:#}").contains(crate::models::CHOICE_ON_NODE), "{e:#}");
+        let o = drive_remote(d.path(), &pool, &t, &mut sup, &c, posture, &RemoteApprovals::default()).await.unwrap();
+        let Outcome::Failed(why) = o else { panic!("{o:?}") };
+        assert_eq!(crate::models::ChoiceRefusal::of(&why), Some(crate::models::ChoiceRefusal::OnNode), "{why}");
         assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

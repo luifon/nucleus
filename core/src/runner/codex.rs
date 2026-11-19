@@ -65,6 +65,18 @@ pub const LIMIT_TEXTS: &[&str] = &["usage limit", "rate limit", "quota exceeded"
 /// The program's login texts (lower case).
 pub const LOGIN_TEXTS: &[&str] =
     &["not logged in", "please log in", "codex login", "unauthorized", "authentication required", "refresh token", "token has expired", "token expired"];
+/// The program's "model unavailable" and "model not allowed for this
+/// account" texts (lower case; review C2F-01): a recorded model that cannot
+/// serve ends the task with `task-model-unavailable`.
+pub const MODEL_TEXTS: &[&str] =
+    &["model is not available", "model_not_found", "does not exist or you do not have access", "unsupported model", "not available for your account", "not allowed for this account"];
+
+/// Whether a program text says the model cannot serve.
+pub fn says_model_unavailable(text: &str) -> bool {
+    let t = text.to_lowercase();
+    MODEL_TEXTS.iter().any(|k| t.contains(k))
+}
+
 /// A successful answer is read as a program message only when it is this
 /// short: a builder's report that mentions a limit stays a result.
 pub const PROGRAM_MESSAGE_MAX_CHARS: usize = 300;

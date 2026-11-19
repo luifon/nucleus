@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   fallbackModel,
+  FALLBACK_RETRY_MS,
   paneShowsModelError,
   classifyInfraReply,
   INFRA_ERROR_REPLY_MAX_LEN,
@@ -135,4 +136,23 @@ test("a table the Rust rules refuse gives the bot no fallback (review C2-02)", (
   writeFileSync(join(dir, "nucleus.toml"), "[other]\nx = 1\n");
   assert.equal(fallbackModel(dir, fakeNucleus(dir, '{"fallback":null,"refused":null}')), null);
   delete process.env.NUCLEUS_CLAUDE_FALLBACK_MODEL;
+});
+
+test("a failed nucleus models fallback is run again after a while; an answer is kept (review C2F-03)", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fallback-"));
+  writeFileSync(join(dir, "nucleus.toml"), "[models]\n");
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const failing = join(dir, "failing");
+  writeFileSync(failing, "#!/bin/sh\nexit 3\n");
+  chmodSync(failing, 0o755);
+  assert.equal(fallbackModel(dir, failing), null);
+  // The same binary path now answers; within the retry time the failure is kept.
+  writeFileSync(failing, '#!/bin/sh\necho \'{"fallback":"fb","refused":null}\'\n');
+  assert.equal(fallbackModel(dir, failing), null);
+  t.mock.timers.tick(FALLBACK_RETRY_MS + 1);
+  assert.equal(fallbackModel(dir, failing), "fb");
+  // An answer is kept until nucleus.toml changes.
+  writeFileSync(failing, "#!/bin/sh\nexit 3\n");
+  t.mock.timers.tick(FALLBACK_RETRY_MS + 1);
+  assert.equal(fallbackModel(dir, failing), "fb");
 });

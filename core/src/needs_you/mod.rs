@@ -192,6 +192,9 @@ pub enum Pending {
     /// ADR-049 C2 (review C2-05): unlisted model `id` (`unlisted_models`)
     /// answered for an entry without `model`.
     UnlistedModel { id: i64 },
+    /// ADR-049 C11 (review C11-04): intake arrival `id` whose start failed
+    /// three times.
+    IntakeFailed { id: i64 },
 }
 
 /// A line's code-written parts.
@@ -231,6 +234,7 @@ impl Pending {
             Pending::JobApplication { .. } => Kind::JobApplication,
             Pending::WorkModelWait { .. } => Kind::WorkItem,
             Pending::UnlistedModel { .. } => Kind::Model,
+            Pending::IntakeFailed { .. } => Kind::WorkItem,
         }
     }
 
@@ -389,6 +393,12 @@ impl Pending {
                 format!("no model of level {level} can start for it"),
                 format!("change the [models] entries of level {level}, or cancel #{item}"),
                 format!("/work?item={item}"),
+            ),
+            Pending::IntakeFailed { id } => w(
+                id,
+                "intake could not start this work".into(),
+                "check the profile and the repository, then give the work again (nucleus intake show)".into(),
+                "/needs-you".into(),
             ),
             Pending::UnlistedModel { id } => w(
                 id,

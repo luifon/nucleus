@@ -35,6 +35,10 @@ pub enum Unassigned {
     NoEngineer,
     NoOwner,
     NoAgent,
+    /// The alert's emitter may not make it start work (review C11-02).
+    EmitterNotAllowed,
+    /// The owner's allowed list lacks the kind the rule would start.
+    KindNotAllowed,
 }
 
 /// The rule for an arrival.
@@ -50,10 +54,24 @@ pub fn rule_for(a: &Arrival, profiles: &[Profile]) -> Ruled {
                 None => Ruled::Unassigned(Unassigned::NoEngineer),
             }
         }
+        // An alert starts work only when (review C11-02) its emitter may
+        // make it start work (`may_start`: the operator's terminal or a
+        // Nucleus job, decided at emit from the process tree), the service
+        // is in the registry's list, and the owner's allowed list contains
+        // the kind the rule starts.
         Some(Origin::Alert) => {
+            if !a.may_start {
+                return Ruled::Unassigned(Unassigned::EmitterNotAllowed);
+            }
             let owner = a.service.as_deref().and_then(|s| profiles.iter().find(|p| p.services.iter().any(|x| x == s)));
             match owner {
-                Some(p) => Ruled::Assign(work_for(p), "alert-owner"),
+                Some(p) => {
+                    let w = work_for(p);
+                    if !p.allowed.iter().any(|k| k == w.kind.as_str()) {
+                        return Ruled::Unassigned(Unassigned::KindNotAllowed);
+                    }
+                    Ruled::Assign(w, "alert-owner")
+                }
                 None => Ruled::Unassigned(Unassigned::NoOwner),
             }
         }

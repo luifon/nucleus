@@ -1901,6 +1901,17 @@ pub struct WorkTexts {
     pub intake_started_run: String,
     /// A task or a reply started (`{task}`, `{profile}`).
     pub intake_started_task: String,
+    /// The operator's words could not be read now (the interpreter failed);
+    /// he says them again (review C11-05).
+    pub intake_retry: String,
+    /// An alert whose emitter may not make it start work (review C11-02).
+    pub intake_alert_not_allowed: String,
+    /// The owner's allowed list lacks the kind the rule starts.
+    pub intake_kind_not_allowed: String,
+    /// An arrival whose start failed three times (review C11-04).
+    pub intake_failed: String,
+    /// `intake show` with `[work] enabled = false` (review C11-07).
+    pub intake_pipeline_off: String,
     /// Runs on the run states (ADR-049 P3). Thread note when `nucleus work
     /// start` created the run (`{n}`, `{repo}`).
     pub run_started: String,
@@ -2040,6 +2051,11 @@ impl Default for WorkTexts {
             intake_no_agent: "No agent has that name; nothing was started.".into(),
             intake_started_run: "Run #{n} started for {profile}. Its plan waits for your approval.".into(),
             intake_started_task: "Task {task} started for {profile}.".into(),
+            intake_retry: "I could not read that just now; nothing was started. Please say it again.".into(),
+            intake_alert_not_allowed: "This alert came from a caller that may not start work (only your terminal and Nucleus's own jobs may); it is recorded, nothing was started.".into(),
+            intake_kind_not_allowed: "The service's owner does not take this kind of work (allowed in the registry); nothing was started.".into(),
+            intake_failed: "Starting this work failed three times; it is given up. Check the profile and the repository, then give the work again.".into(),
+            intake_pipeline_off: "The pipeline is off ([work] enabled = false): arrivals are stored and wait.".into(),
             run_started: "🧭 #{n} started from the terminal on {repo}; the lead is preparing a plan.".into(),
             wait_run_plan: "plan v{version} is waiting for your approval ({count} item(s), result mode {mode})".into(),
             wait_run_building: "plan v{version} is approved; its items wait for the build step".into(),

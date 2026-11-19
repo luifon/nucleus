@@ -10,7 +10,8 @@
 //!   it only when the profile exists and the kind is in its allowed list
 //!   (`allowed` in the private registry; default: `reply` for areas,
 //!   `reply` and `run` for engineers, ruling D11.1). A run it starts begins
-//!   in planning: the plan's approval stays the operator's.
+//!   in planning, and its plan always waits for the operator's approval
+//!   (review C11-06; approval by code is only for runs a rule assigned).
 //! - [`run_once`] is the single entry point the work tick calls, behind
 //!   [`is_primary`] (ADR-049 §3.8: only the primary runs intake).
 //! - `memory/intake.db` ([`store`]) has one writer, this module (D11.3).
@@ -121,19 +122,65 @@ pub enum Outcome {
     Started { arrival: i64, text: String },
     Unassigned { arrival: i64, text: String },
     Unclear { arrival: i64, text: String },
+    /// The arrival's start failed [`MAX_START_FAILURES`] times.
+    Failed { arrival: i64, text: String },
 }
+
+/// Intake's lock (review C11-01): every caller of [`run_once`] holds it, so
+/// two passes never handle the same arrival at once. The store's unique
+/// indexes refuse a second start anyway.
+pub struct IntakeLock(#[allow(dead_code)] crate::work::pipeline::PartLock);
+
+/// Take intake's lock, waiting at most `wait`; `None` when another pass
+/// holds it that long.
+pub async fn lock(ws: &std::path::Path, wait: std::time::Duration) -> Result<Option<IntakeLock>> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(l) = crate::work::pipeline::try_lock(ws, "intake")? {
+            return Ok(Some(IntakeLock(l)));
+        }
+        if std::time::Instant::now() >= until {
+            return Ok(None);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Failed starts of one arrival before it fails for good (review C11-04).
+pub const MAX_START_FAILURES: i64 = 3;
+
+/// How long the operator's words may stay unread before the tick settles
+/// them (review C11-05: the call that brought them has ended).
+pub const WORDS_STALE_SECS: i64 = 600;
 
 /// The single entry point (ADR-049 §3.8): assign every new arrival and
 /// start every assigned one that has not started. Does nothing unless
-/// [`is_primary`].
-pub async fn run_once(ctx: &IntakeCtx<'_>) -> Result<Vec<Outcome>> {
+/// [`is_primary`]. The caller holds [`IntakeLock`]. `words`: the one
+/// arrival of the operator's words this call brought (`intake --words`);
+/// other words are never interpreted here. One arrival's failure never
+/// stops the others: it is counted on the arrival, and after
+/// [`MAX_START_FAILURES`] the arrival fails for good with a needs-you line.
+pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64>) -> Result<Vec<Outcome>> {
     if !is_primary() {
         return Ok(Vec::new());
     }
+    let t = texts(ctx);
     let mut out = Vec::new();
     for a in store::new_arrivals(&ctx.db).await? {
-        if let Some(o) = assign(ctx, &a).await? {
-            out.push(o);
+        if a.origin == Origin::Words.as_str() && Some(a.id) != words {
+            continue;
+        }
+        match assign(ctx, &a).await {
+            Ok(Some(o)) => out.push(o),
+            Ok(None) => {}
+            // The operator's words whose reading failed belong to this call:
+            // settled as unclear, never read later (review C11-05).
+            Err(e) if a.origin == Origin::Words.as_str() => {
+                tracing::warn!(arrival = a.id, err = %format!("{e:#}"), "intake: the interpreter failed");
+                store::settle(&ctx.db, a.id, "unclear", &t.intake_retry).await?;
+                out.push(Outcome::Unclear { arrival: a.id, text: t.intake_retry.clone() });
+            }
+            Err(e) => tracing::warn!(arrival = a.id, err = %format!("{e:#}"), "intake: assigning an arrival failed; the next pass tries again"),
         }
     }
     for (a, s) in store::assigned_unstarted(&ctx.db).await? {
@@ -142,19 +189,31 @@ pub async fn run_once(ctx: &IntakeCtx<'_>) -> Result<Vec<Outcome>> {
         if a.origin == Origin::Issue.as_str() {
             continue;
         }
-        out.push(start(ctx, &a, &s).await?);
+        match start(ctx, &a, &s).await {
+            Ok(o) => out.push(o),
+            Err(e) => {
+                tracing::warn!(arrival = a.id, err = %format!("{e:#}"), "intake: starting an arrival failed");
+                if store::start_failed(&ctx.db, a.id, MAX_START_FAILURES, &t.intake_failed).await? {
+                    out.push(Outcome::Failed { arrival: a.id, text: t.intake_failed.clone() });
+                }
+            }
+        }
     }
     Ok(out)
 }
 
-/// The work tick's call: [`run_once`] when an arrival waits (a new one, or
-/// an assigned one not started that is not an issue's), without an
-/// interpreter (the operator's words wait for a surface that has one).
+/// The work tick's call (ADR-049 C11, review C11-07): runs wherever the
+/// work tick runs (a test instance included), under intake's lock, outside
+/// the poll lock; no interpreter (the operator's words are read only by
+/// the call that brought them, and left ones are settled here).
 pub async fn tick(work: &crate::work::pipeline::Ctx) -> Result<Vec<Outcome>> {
     if !is_primary() || !work.ws.join(store::INTAKE_DB_PATH).exists() {
         return Ok(Vec::new());
     }
+    let Some(lock) = lock(&work.ws, std::time::Duration::from_secs(0)).await? else { return Ok(Vec::new()) };
     let db = store::open(&work.ws).await?;
+    let before = (chrono::Utc::now() - chrono::Duration::seconds(WORDS_STALE_SECS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    store::settle_stale_words(&db, &before, &work.cfg.texts.intake_retry).await?;
     let waiting = !store::new_arrivals(&db).await?.iter().all(|a| a.origin == Origin::Words.as_str())
         || store::assigned_unstarted(&db).await?.iter().any(|(a, _)| a.origin != Origin::Issue.as_str());
     db.close().await;
@@ -162,7 +221,7 @@ pub async fn tick(work: &crate::work::pipeline::Ctx) -> Result<Vec<Outcome>> {
         return Ok(Vec::new());
     }
     let ctx = IntakeCtx::open(work).await?;
-    run_once(&ctx).await
+    run_once(&ctx, &lock, None).await
 }
 
 fn texts<'c>(ctx: &'c IntakeCtx<'_>) -> &'c crate::config::WorkTexts {
@@ -183,6 +242,8 @@ async fn assign(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<Option<Outcome>> {
                 rules::Unassigned::NoEngineer => &t.intake_no_engineer,
                 rules::Unassigned::NoOwner => &t.intake_no_owner,
                 rules::Unassigned::NoAgent => &t.intake_no_agent,
+                rules::Unassigned::EmitterNotAllowed => &t.intake_alert_not_allowed,
+                rules::Unassigned::KindNotAllowed => &t.intake_kind_not_allowed,
             };
             store::settle(&ctx.db, a.id, "unassigned", text).await?;
             Ok(Some(Outcome::Unassigned { arrival: a.id, text: text.clone() }))
@@ -236,10 +297,30 @@ pub fn offers(profiles: &[Profile]) -> Vec<model::Offer> {
         .collect()
 }
 
-/// The link a task started for arrival `id` carries; a second start finds
-/// it and starts nothing.
-fn task_link(id: i64) -> (String, String) {
-    ("intake".to_string(), format!("arrival-{id}"))
+/// The link target of arrival `id`'s task (`intake = arrival-<id>`); only
+/// intake writes the link (`tasks::create_for_intake`, review C11-03).
+fn task_target(id: i64) -> String {
+    format!("arrival-{id}")
+}
+
+/// The task intake created for arrival `id`, if any.
+async fn linked_task(ctx: &IntakeCtx<'_>, id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT task_id FROM task_links WHERE rel = ?1 AND target = ?2")
+        .bind(crate::tasks::INTAKE_LINK)
+        .bind(task_target(id))
+        .fetch_optional(&ctx.work.tasks_db)
+        .await?)
+}
+
+/// Launch task `id` when it is still queued and no worker claimed it.
+async fn relaunch_if_unclaimed(ctx: &IntakeCtx<'_>, id: &str) -> Result<()> {
+    let row: Option<(String, Option<i64>)> = sqlx::query_as("SELECT status, runner_pid FROM tasks WHERE id = ?1").bind(id).fetch_optional(&ctx.work.tasks_db).await?;
+    if let Some((status, None)) = row {
+        if status == "queued" {
+            ctx.work.launcher.launch(&ctx.work.ws, &ctx.work.tasks_db, id).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Start the assigned work of `a` once. A run goes through
@@ -267,15 +348,19 @@ async fn start(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow) -> Re
             Ok(Outcome::Started { arrival: a.id, text })
         }
         Kind::Reply | Kind::Task => {
-            let (lr, lt) = task_link(a.id);
-            let existing: Option<String> = sqlx::query_scalar("SELECT task_id FROM task_links WHERE rel = ?1 AND target = ?2")
-                .bind(&lr)
-                .bind(&lt)
-                .fetch_optional(&ctx.work.tasks_db)
-                .await?;
-            let task_id = match existing {
-                Some(id) => id,
-                None => create_task(ctx, a, s, kind).await?,
+            let task_id = match linked_task(ctx, a.id).await? {
+                Some(id) => {
+                    // Created by an earlier pass that stopped before the
+                    // launch (review C11-09): launched now.
+                    relaunch_if_unclaimed(ctx, &id).await?;
+                    id
+                }
+                None => match create_task(ctx, a, s, kind).await {
+                    Ok(id) => id,
+                    // The store refused a second task for the arrival.
+                    Err(e) if crate::tasks::is_duplicate_intake(&e) => linked_task(ctx, a.id).await?.context("the arrival's task")?,
+                    Err(e) => return Err(e),
+                },
             };
             store::started(&ctx.db, a.id, &format!("task:{task_id}")).await?;
             let short: String = task_id.chars().take(8).collect();
@@ -305,7 +390,7 @@ async fn create_task(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow,
         Some(Origin::Words) => ("cli", "operator"),
         _ => ("cli", "pipeline"),
     };
-    let task = crate::tasks::create(
+    let task = crate::tasks::create_for_intake(
         &ctx.work.tasks_db,
         crate::tasks::NewTask {
             kind: pt.kind.into(),
@@ -315,14 +400,14 @@ async fn create_task(ctx: &IntakeCtx<'_>, a: &Arrival, s: &store::AssignmentRow,
             origin_ref: None,
             parent_id: None,
             requested_by: requested_by.into(),
-            links: vec![task_link(a.id)],
+            links: vec![],
             workdir: Some(pt.workdir),
             profile: pt.worker,
             agent: Some(pt.agent),
             host_pin: None,
             requirements: crate::node::placement::Requirements { control_plane: true, ..Default::default() },
         },
-        &crate::tasks::Scope::Operator,
+        &task_target(a.id),
     )
     .await?;
     ctx.work.launcher.launch(ws, &ctx.work.tasks_db, &task.id).await?;
@@ -352,26 +437,44 @@ async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<String> {
     Ok(format!("{head}\n\n{}\n\nThe report, as data:\n{}", crate::work::briefs::data_rules_text(&f), f.wrap("report", &crate::work::clip(&data, 6_000))))
 }
 
-/// Record a labelled issue's arrival (`admit_one`, rule issue → the
-/// repository's engineer), one per label event, assigned at once. `None`
-/// when it arrived before (the pipeline's own gates decide the run).
-pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, gate_event_id: &str, repo: &str) -> Result<Option<i64>> {
+/// Record a labelled issue's arrival after `admit_one` made its run (rule
+/// issue → the repository's engineer; review C11-08: the run first, so an
+/// arrival never waits for a run that was not made), one per label event,
+/// assigned and started in the same call. A run made without an engineer
+/// is recorded `unassigned` with its run in the note. Idempotent: a second
+/// call for the same label event changes nothing.
+pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, gate_event_id: &str, repo: &str, run: i64) -> Result<()> {
+    if !is_primary() {
+        return Ok(());
+    }
     let db = store::open(&work.ws).await?;
     let external = format!("{}@{gate_event_id}", ev.external_id);
-    let (id, new) = store::arrive(
+    let (id, _) = store::arrive(
         &db,
-        &NewArrival { source: &ev.source, external_id: &external, origin: Origin::Issue, words: None, event_id: Some(ev.id), repo: Some(repo), service: None, agent: None },
+        &NewArrival { source: &ev.source, external_id: &external, origin: Origin::Issue, words: None, event_id: Some(ev.id), repo: Some(repo), service: None, agent: None, may_start: true },
     )
     .await?;
-    if new {
-        assign_by_rule(work, &db, id).await?;
+    let a = store::arrival(&db, id).await?;
+    if a.state == "new" {
+        let learner = crate::skill_learner::open(&work.ws).await?;
+        let profiles = crate::work::pipeline::trusted_agent_profiles(work, &learner).await;
+        learner.close().await;
+        match rules::rule_for(&a, &profiles?) {
+            rules::Ruled::Assign(s, rule) => {
+                store::assign(&db, id, &s, &format!("rule:{rule}"), None).await?;
+            }
+            _ => {
+                store::settle(&db, id, "unassigned", &format!("{} (run #{run})", work.cfg.texts.intake_no_engineer)).await?;
+            }
+        }
     }
-    Ok(Some(id))
+    store::started(&db, id, &format!("run:{run}")).await?;
+    Ok(())
 }
 
 /// Record an open `alert` event of a script naming a service (the event's
 /// project); the tick's [`run_once`] assigns and starts it.
-pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event) -> Result<()> {
+pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, may_start: bool) -> Result<()> {
     let db = store::open(&work.ws).await?;
     store::arrive(
         &db,
@@ -384,33 +487,10 @@ pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
             repo: None,
             service: ev.project.as_deref(),
             agent: None,
+            may_start,
         },
     )
     .await?;
-    Ok(())
-}
-
-/// Assign arrival `id` by its rule now (profiles loaded once).
-async fn assign_by_rule(work: &crate::work::pipeline::Ctx, db: &SqlitePool, id: i64) -> Result<()> {
-    let learner = crate::skill_learner::open(&work.ws).await?;
-    let profiles = crate::work::pipeline::trusted_agent_profiles(work, &learner).await;
-    learner.close().await;
-    let a = store::arrival(db, id).await?;
-    match rules::rule_for(&a, &profiles?) {
-        rules::Ruled::Assign(s, rule) => {
-            store::assign(db, id, &s, &format!("rule:{rule}"), None).await?;
-        }
-        rules::Ruled::Unassigned(_) | rules::Ruled::Model => {
-            store::settle(db, id, "unassigned", &work.cfg.texts.intake_no_engineer).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Record that arrival `id` became run `run`.
-pub async fn record_started(ws: &std::path::Path, id: i64, run: i64) -> Result<()> {
-    let db = store::open(ws).await?;
-    store::started(&db, id, &format!("run:{run}")).await?;
     Ok(())
 }
 
@@ -418,11 +498,13 @@ pub async fn record_started(ws: &std::path::Path, id: i64, run: i64) -> Result<(
 /// the operator's own goal as words), the rule work start → the
 /// repository's engineer, and the run, started once.
 pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &str) -> Result<crate::work::Run> {
+    anyhow::ensure!(is_primary(), "this machine is not the primary; intake runs on the primary");
+    let _lock = lock(&work.ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;
     let ctx = IntakeCtx::open(work).await?;
     let external = format!("start:{}", uuid::Uuid::new_v4().simple());
     let (id, _) = store::arrive(
         &ctx.db,
-        &NewArrival { source: "terminal", external_id: &external, origin: Origin::WorkStart, words: Some(goal), event_id: None, repo: Some(repo), service: None, agent: None },
+        &NewArrival { source: "terminal", external_id: &external, origin: Origin::WorkStart, words: Some(goal), event_id: None, repo: Some(repo), service: None, agent: None, may_start: true },
     )
     .await?;
     let a = store::arrival(&ctx.db, id).await?;

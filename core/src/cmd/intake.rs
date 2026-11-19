@@ -38,12 +38,25 @@ enum Cmd {
     },
 }
 
+/// Only the operator at his own terminal gives work in words or reads the
+/// stored arrivals (they hold his words; review C11-11, C11-12).
+pub fn check_operator(c: &caller::Caller) -> Result<()> {
+    if !c.is_human_terminal() || c.inbound_hop > 0 {
+        bail!("only the operator at his own terminal may use nucleus intake (caller: {:?})", c.role);
+    }
+    Ok(())
+}
+
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
     let settings = crate::config::Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
+    check_operator(&caller::detect(&ws).await?)?;
     match (cli.cmd, cli.words) {
         (Some(Cmd::Show { limit, json }), _) => {
+            if !settings.work.enabled && !json {
+                println!("{}", settings.work.texts.intake_pipeline_off);
+            }
             let db = store::open(&ws).await?;
             let rows = store::recent(&db, limit).await?;
             if json {
@@ -70,11 +83,6 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             Ok(())
         }
         (None, Some(words)) => {
-            // Only the operator's own terminal gives work in words.
-            let c = caller::detect(&ws).await?;
-            if !c.is_human_terminal() {
-                bail!("only the operator at a terminal may give work in words here (caller: {:?})", c.role);
-            }
             let words = if words == "-" {
                 let mut s = String::new();
                 std::io::stdin().take(64 * 1024).read_to_string(&mut s)?;
@@ -87,6 +95,8 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 bail!("the words are empty");
             }
             let work = crate::work::pipeline::Ctx::open(&ws, &settings).await?;
+            // Every caller of run_once holds intake's lock (review C11-01).
+            let lock = intake::lock(&ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;
             let ictx = intake::IntakeCtx::open(&work).await?.with_session_interpreter(&settings);
             let external = format!("words:{}", uuid::Uuid::new_v4().simple());
             let (id, _) = store::arrive(
@@ -100,14 +110,17 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     repo: None,
                     service: None,
                     agent: None,
+                    may_start: true,
                 },
             )
             .await?;
-            for o in intake::run_once(&ictx).await? {
+            // Only this call's words are read (review C11-05).
+            for o in intake::run_once(&ictx, &lock, Some(id)).await? {
                 let (arrival, text) = match o {
-                    intake::Outcome::Started { arrival, text } | intake::Outcome::Unassigned { arrival, text } | intake::Outcome::Unclear { arrival, text } => {
-                        (arrival, text)
-                    }
+                    intake::Outcome::Started { arrival, text }
+                    | intake::Outcome::Unassigned { arrival, text }
+                    | intake::Outcome::Unclear { arrival, text }
+                    | intake::Outcome::Failed { arrival, text } => (arrival, text),
                 };
                 if arrival == id {
                     println!("{text}");
