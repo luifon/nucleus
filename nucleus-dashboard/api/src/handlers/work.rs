@@ -79,17 +79,18 @@ pub struct WorkState {
 }
 
 pub fn router(state: Arc<WorkState>) -> Router {
+    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
     Router::new()
         .route("/list", get(list))
         .route("/detail", get(detail))
-        .route("/reply", post(reply))
-        .route("/start", post(start))
-        .route("/answer", post(answer))
-        .route("/viewed", post(viewed))
-        .route("/approve-plan", post(approve_plan))
-        .route("/cancel", post(cancel))
-        .route("/retry", post(retry))
-        .route("/release", post(release))
+        .route("/reply", post(reply).route_layer(g()))
+        .route("/start", post(start).route_layer(g()))
+        .route("/answer", post(answer).route_layer(g()))
+        .route("/viewed", post(viewed).route_layer(g()))
+        .route("/approve-plan", post(approve_plan).route_layer(g()))
+        .route("/cancel", post(cancel).route_layer(g()))
+        .route("/retry", post(retry).route_layer(g()))
+        .route("/release", post(release).route_layer(g()))
         .with_state(state)
 }
 
@@ -907,6 +908,34 @@ mod tests {
             intake_interpreter: Arc::new(NoIntake),
             gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })
+    }
+
+    /// The ruling on the dashboard's routes (CLAUDE.md Rule 14: a chat
+    /// session never cancels, approves or releases): every state-changing
+    /// work route, called without this browser's unlock cookie (a local
+    /// process over loopback), is refused with 401 before its handler runs.
+    #[tokio::test]
+    async fn every_work_decision_without_the_unlock_is_refused() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = Arc::try_unwrap(state(dir.path())).ok().expect("one owner");
+        st.gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(dir.path()));
+        let st = Arc::new(st);
+        let app = router(st);
+        for (path, body) in [
+            ("/approve-plan", r#"{"id":1,"version":1}"#),
+            ("/release", r#"{"id":1,"hold":"x"}"#),
+            ("/cancel", r#"{"id":1}"#),
+            ("/retry", r#"{"id":1}"#),
+            ("/answer", r#"{"id":1,"confirmation":1,"yes":true}"#),
+            ("/reply", r#"{"id":1,"text":"approve it","kind":"text"}"#),
+            ("/start", r#"{"text":"start a task"}"#),
+            ("/viewed", r#"{"id":1}"#),
+        ] {
+            let req = axum::http::Request::post(path).header("content-type", "application/json").body(axum::body::Body::from(body)).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
     }
 
     /// Review C12-02: the "new work" route needs the operator gate's unlock:

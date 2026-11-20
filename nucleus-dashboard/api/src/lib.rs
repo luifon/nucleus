@@ -10,6 +10,7 @@
 //! ServeDir at the root.
 
 mod handlers;
+pub mod route_policy;
 
 /// chat.db and its migrations (ADR-043).
 pub use handlers::chat::SCHEMA as CHAT_SCHEMA;
@@ -91,12 +92,18 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
         }
     };
 
+    // ADR-040 §6: one operator gate for every route that changes state (the
+    // dashboard ruling on state-changing routes) or returns secret material.
+    let operator_gate = Arc::new(
+        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
+    );
+
     let infra_routes = Router::new().route("/health", get(health));
 
     let mut app = Router::new().nest("/api", infra_routes);
 
     if let Some(pool) = news_pool.clone() {
-        let news_state = Arc::new(handlers::news::NewsState { pool });
+        let news_state = Arc::new(handlers::news::NewsState { pool, gate: operator_gate.clone() });
         app = app.nest("/news/api", handlers::news::router(news_state));
     }
 
@@ -104,15 +111,10 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     // (The retired /cron surface's upcoming + fire-history views were folded
     // in here; its launchd list is superseded by /agents. ADR-016.)
     if let Some(pool) = reminders_pool.clone() {
-        let state = Arc::new(handlers::reminders::RemindersState { pool, workspace_root: workspace_root.clone() });
+        let state = Arc::new(handlers::reminders::RemindersState { pool, workspace_root: workspace_root.clone(), gate: operator_gate.clone() });
         app = app.nest("/reminders/api", handlers::reminders::router(state));
     }
 
-    // ADR-040 §6: one operator gate for every route that approves, accepts
-    // or unlocks.
-    let operator_gate = Arc::new(
-        handlers::operator_gate::OperatorGate::new(settings.approvals.dashboard.clone()).with_workspace(workspace_root.clone()),
-    );
 
     // Agents — the ADR-016 front door (supersedes the old /sessions tmux
     // inspector, which is deleted). Reads agents.toml and probes
@@ -147,7 +149,9 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let usage_state = Arc::new(handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents));
+    let mut usage_state = handlers::usage::UsageState::new(workspace_root.clone(), scheduled_agents);
+    usage_state.gate = operator_gate.clone();
+    let usage_state = Arc::new(usage_state);
     app = app.nest("/usage/api", handlers::usage::router(usage_state));
 
     // ADR-045 broker lock, unlock and live login view: served only on the
@@ -222,7 +226,8 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     app = app.nest("/api/dashboard", handlers::dashboard::router(dashboard_state));
 
     match init_chat(&workspace_root, &settings, &vault_root).await {
-        Ok(state) => {
+        Ok(mut state) => {
+            state.gate = operator_gate.clone();
             let state = Arc::new(state);
             spawn_daily_compaction(state.clone());
             app = app.nest("/chat/api", handlers::chat::router(state));
@@ -248,6 +253,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
     let tasks_state = Arc::new(handlers::tasks::TasksState {
         workspace_root: workspace_root.clone(),
         tasks: settings.tasks.clone(),
+        gate: operator_gate.clone(),
     });
     app = app.nest("/tasks/api", handlers::tasks::router(tasks_state));
 
@@ -572,6 +578,9 @@ async fn init_chat(
     let sessions = claude_session::SessionPool::new(pool_config);
 
     Ok(handlers::chat::ChatState {
+        // Replaced by the dashboard's shared gate before the routes mount;
+        // until then every state-changing route is refused.
+        gate: Arc::new(handlers::operator_gate::OperatorGate::new(Default::default())),
         pool,
         persona_display_name,
         vault_path: vault_path.to_path_buf(),

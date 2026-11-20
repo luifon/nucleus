@@ -22,17 +22,22 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct NewsState {
     pub pool: SqlitePool,
+    /// ADR-040 §6's operator gate: every state-changing route of this
+    /// router needs this browser's unlock (the dashboard ruling on
+    /// state-changing routes).
+    pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
 pub fn router(state: Arc<NewsState>) -> Router {
+    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
     Router::new()
         .route("/items", get(list_items))
         .route("/items/notable", get(list_notable))
         .route("/sources", get(list_sources))
         .route("/runs", get(list_runs))
         .route("/brief", get(day_brief))
-        .route("/vote", post(vote))
-        .route("/open", post(open))
+        .route("/vote", post(vote).route_layer(g()))
+        .route("/open", post(open).route_layer(g()))
         .with_state(state)
 }
 
@@ -447,7 +452,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let app = router(Arc::new(NewsState { pool: pool.clone() }));
+        let app = router(Arc::new(NewsState { pool: pool.clone(), gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()) }));
         Fixture { app, pool, _dir: dir }
     }
 

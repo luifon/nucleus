@@ -134,7 +134,8 @@ export const startWork = (text: string) => jsonPost<WorkStartResult, WorkStartRe
 
 /** The item page is open: while it is (called every 10 s), no WhatsApp
  *  notice goes out for the item. */
-export const markViewed = (id: number) => jsonPost<{ viewed: boolean }, WorkRunReq>("/work/api/viewed", { id });
+export const markViewed = (id: number) =>
+  jsonPost<{ viewed: boolean }, WorkRunReq>("/work/api/viewed", { id }, { quietWhenLocked: true });
 
 /** Yes or No to the page's open confirmation question (`question`: its
  *  id). 409 when the question is no longer open. */

@@ -106,7 +106,7 @@ async fn the_page_lists_profiles_with_their_track_record() {
 }
 
 #[tokio::test]
-async fn knowledge_accept_needs_the_adr_040_confirmation_and_reject_works() {
+async fn knowledge_accept_and_reject_need_the_adr_040_confirmation() {
     let (d, id) = fixture().await;
     let app = router(state(d.path(), false).await);
     let (code, review) = call(&app, "GET", &format!("/knowledge/detail?id={id}"), None).await;
@@ -120,7 +120,11 @@ async fn knowledge_accept_needs_the_adr_040_confirmation_and_reject_works() {
     let (code, out) = call(&confirmed, "POST", "/knowledge/accept", Some(serde_json::json!({"id": id, "draft_hash": hash}))).await;
     assert_eq!(code, StatusCode::OK, "{out}");
     assert_eq!(std::fs::read_to_string(d.path().join(".nucleus/agents/widget/knowledge.md")).unwrap(), "Run `make check`.\n");
+    // Reject needs the confirmation too (the ruling on the dashboard's
+    // state-changing routes); with it, a decided item is a conflict.
     let (code, _) = call(&app, "POST", "/knowledge/reject", Some(serde_json::json!({"id": id, "reason": "late"}))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "no confirmation method set up: refused");
+    let (code, _) = call(&confirmed, "POST", "/knowledge/reject", Some(serde_json::json!({"id": id, "reason": "late"}))).await;
     assert_eq!(code, StatusCode::CONFLICT, "already decided");
 }
 
@@ -181,4 +185,23 @@ async fn the_page_lists_the_newest_automatic_edits() {
     assert_eq!(rows.len(), 2);
     assert_eq!((rows[0]["id"].clone(), rows[0]["kind"].clone(), rows[0]["name"].clone()), (serde_json::json!(2), serde_json::json!("skill"), serde_json::json!("daily-digest")));
     assert!(rows[0].get("new_text").is_none(), "the edit's text is not listed");
+}
+
+
+/// The ruling on the dashboard's routes: the knowledge decisions without
+/// this browser's unlock cookie are refused with 401 before their handlers
+/// run.
+#[tokio::test]
+async fn the_knowledge_decisions_without_the_unlock_are_refused() {
+    use tower::ServiceExt;
+    let (d, _) = fixture().await;
+    let mut st = Arc::try_unwrap(state(d.path(), false).await).ok().expect("one owner");
+    st.gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(d.path()));
+    let st = Arc::new(st);
+    let app = crate::handlers::agents::router(st);
+    for path in ["/knowledge/accept", "/knowledge/reject", "/knowledge/accept-auto"] {
+        let req = axum::http::Request::post(path).header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED, "{path}");
+    }
 }

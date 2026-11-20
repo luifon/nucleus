@@ -1,135 +1,162 @@
-//! Review C12-02: every dashboard API route that changes state, with the
-//! check it has. The test reads the handler sources: each `post`, `put`,
-//! `delete` or `patch` route's handler must call the operator gate
-//! (`gate.check(`, ADR-040 §6: an unlock cookie issued after a TOTP or
-//! passkey confirmation, which a local process does not have), or be one of
-//! the gate's own routes, or be listed below as same-origin only (the open
-//! item in the implementation notes, "Packages C12 and C13, fix round": any
-//! local process can call those). A new route that is in no list fails.
+//! Every route of the dashboard API with the check it has (the ruling on
+//! the dashboard's routes, after review C12-02). The test reads the handler
+//! sources: for each `.route("<path>", <methods>)` it finds every method
+//! (`get`, `post`, `put`, `delete`, `patch`) and its handler. A method is
+//! gated when its handler calls the operator gate (`gate.check(`, or the
+//! broker's `allowed(&s`), or when the method router carries the gate layer
+//! (`route_layer(... operator_gate::require)`). Every route that is not
+//! gated must be in `route_policy::OPEN_ROUTES` with its group; a
+//! state-changing method that is not gated fails unless its route is one of
+//! the gate's own routes.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The gate's own routes: they create or end the unlock.
-const GATE_OWN: &[&str] = &[
-    "approvals:/unlock",
-    "approvals:/lock",
-    "approvals:/passkey/options",
-    "approvals:/passkey/unlock",
-    "approvals:/passkey/register/options",
-    "approvals:/passkey/register",
-];
+use nucleus_dashboard::route_policy::{Group, OPEN_ROUTES};
 
-/// Routes that check only the browser headers (`same_origin` /
-/// `cross_site_reason`, which a client that sends no such header passes):
-/// callable by any local process. The operator's open item.
-const SAME_ORIGIN_ONLY: &[&str] = &[
-    "tasks:/cancel",
-    "skills:/suggestions/reject",
-    "skills:/suggestions/edit",
-    "work:/reply",
-    "work:/answer",
-    "work:/viewed",
-    "work:/approve-plan",
-    "work:/cancel",
-    "work:/retry",
-    "work:/release",
-];
-
-/// Routes with no check at all: callable by any local process. The
-/// operator's open item.
-const NO_CHECK: &[&str] = &[
-    "reminders:/pause",
-    "reminders:/resume",
-    "reminders:/cancel",
-    "reminders:/set-title",
-    "skills:/move",
-    "skills:/archive",
-    "skills:/restore",
-    "skills:/delete",
-    "news:/vote",
-    "news:/open",
-    "usage:/refresh",
-    "chat:/chats",
-    "chat:/chats/{id}",
-    "chat:/chats/{id}/messages",
-];
-
-fn handlers_dir() -> std::path::PathBuf {
+fn handlers_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers")
 }
 
-/// The body of `fn <name>(` in `src` (to the next top-level `fn`).
+/// The text from `open` (an opening parenthesis) to its matching close.
+fn balanced(s: &str, open: usize) -> &str {
+    let mut depth = 0;
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &s[open..open + i + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    &s[open..]
+}
+
+/// The top-level calls of a method-router expression: `post(h).route_layer(x).get(g)`
+/// gives [("post","h"), ("route_layer","x"), ("get","g")].
+fn calls(expr: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let b = expr.as_bytes();
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b':') {
+            i += 1;
+        }
+        let name = expr[start..i].rsplit("::").next().unwrap_or("").to_string();
+        if i < b.len() && b[i] == b'(' {
+            let args = balanced(expr, i);
+            out.push((name, args[1..args.len() - 1].trim().to_string()));
+            i += args.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The body of `fn <name>(` in `src`, to the next item.
 fn body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
     let start = [format!("async fn {name}("), format!("fn {name}(")].iter().find_map(|p| src.find(p.as_str()))?;
     let rest = &src[start + 3..];
-    let end = ["\nasync fn ", "\npub async fn ", "\nfn ", "\npub fn ", "\n#[cfg(test)]"].iter().filter_map(|p| rest.find(p)).min().unwrap_or(rest.len());
+    let end = ["\nasync fn ", "\npub async fn ", "\npub(super) async fn ", "\npub(crate) async fn ", "\nfn ", "\npub fn ", "\n#[cfg(test)]", "\n/// "]
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+        .unwrap_or(rest.len());
     Some(&rest[..end])
 }
 
-fn read(module: &str, file_hint: &str) -> String {
-    let dir = handlers_dir();
-    let mut text = String::new();
-    for candidate in [dir.join(format!("{file_hint}.rs")), dir.join(module).join(format!("{file_hint}.rs"))] {
-        if let Ok(t) = std::fs::read_to_string(&candidate) {
-            text.push_str(&t);
-        }
-    }
-    text
-}
+const METHODS: &[&str] = &["get", "post", "put", "delete", "patch"];
 
 #[test]
-fn every_state_changing_route_has_the_gate_or_is_listed() {
-    let route = regex::Regex::new(r#"\.route\(\s*"([^"]+)",\s*([^)]*\)(?:\.[a-z]+\([^)]*\))*)\s*\)"#).unwrap();
-    let method = regex::Regex::new(r"(post|put|delete|patch)\(([A-Za-z_:]+)\)").unwrap();
+fn every_route_is_gated_or_listed_with_a_reason() {
     let mut seen = BTreeSet::new();
-    let mut missing = Vec::new();
-    for entry in std::fs::read_dir(handlers_dir()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
+    let mut problems = Vec::new();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(handlers_dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+    files.sort();
+    for path in files {
         let module = path.file_stem().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(&path).unwrap();
-        for cap in route.captures_iter(&src) {
-            let (p, methods) = (&cap[1], &cap[2]);
-            for m in method.captures_iter(methods) {
-                let handler = &m[2];
-                let key = format!("{module}:{p}");
-                seen.insert(key.clone());
-                let (file, name) = match handler.rsplit_once("::") {
-                    Some((f, n)) => (f.to_string(), n.to_string()),
-                    None => (module.clone(), handler.to_string()),
-                };
-                let text = if file == module { src.clone() } else { read(&module, &file) };
-                let b = body(&text, &name).unwrap_or_else(|| panic!("handler {handler} of {key} not found"));
-                // The broker's routes call the gate through `allowed`.
-                let gated = b.contains("gate.check(") || b.contains("allowed(&s");
-                let headers = b.contains("same_origin(") || b.contains("cross_site_reason(");
-                let same = SAME_ORIGIN_ONLY.contains(&key.as_str());
-                let none = NO_CHECK.contains(&key.as_str());
-                let own = GATE_OWN.contains(&key.as_str());
-                if gated && (same || none) {
-                    missing.push(format!("{key} has the gate: remove it from its list"));
+        // The module's sub-files (handlers/<module>/*.rs) hold some handlers.
+        let mut all = src.clone();
+        if let Ok(d) = std::fs::read_dir(handlers_dir().join(&module)) {
+            for e in d {
+                all.push_str(&std::fs::read_to_string(e.unwrap().path()).unwrap_or_default());
+            }
+        }
+        // A router's shorthand for the gate layer: `let g = || ...operator_gate::require);`.
+        let g_is_gate = src.lines().any(|l| l.trim_start().starts_with("let g = || axum::middleware::from_fn_with_state(") && l.contains("operator_gate::require"));
+        let mut at = 0;
+        while let Some(i) = src[at..].find(".route(") {
+            let open = at + i + ".route".len();
+            let call = balanced(&src, open);
+            at = open + call.len();
+            let inner = &call[1..call.len() - 1];
+            let Some(q1) = inner.find('"') else { continue };
+            let Some(q2) = inner[q1 + 1..].find('"') else { continue };
+            let route_path = &inner[q1 + 1..q1 + 1 + q2];
+            let expr = inner[q1 + 1 + q2 + 1..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+            let key = format!("{module}:{route_path}");
+            seen.insert(key.clone());
+            let listed = OPEN_ROUTES.iter().find(|o| o.route == key);
+            let mut pending: Vec<(String, String)> = Vec::new();
+            let mut gated_by_layer: Vec<String> = Vec::new();
+            for (name, args) in calls(expr) {
+                if METHODS.contains(&name.as_str()) {
+                    pending.push((name, args));
+                } else if name == "route_layer" && (args.contains("operator_gate::require") || (g_is_gate && args == "g()")) {
+                    gated_by_layer.extend(pending.drain(..).map(|(m, _)| m));
                 }
-                if same && !headers {
-                    missing.push(format!("{key} is listed as same-origin but has no header check"));
-                }
-                if none && headers {
-                    missing.push(format!("{key} is listed as unchecked but checks the headers"));
-                }
-                if !gated && !same && !none && !own {
-                    missing.push(format!("{key} ({handler}) changes state without the operator gate"));
+            }
+            let mut methods: Vec<(String, bool)> = gated_by_layer.into_iter().map(|m| (m, true)).collect();
+            for (m, handler) in pending {
+                let name = handler.rsplit("::").next().unwrap_or(&handler).to_string();
+                let b = body(&all, &name).unwrap_or_else(|| panic!("handler {handler} of {key} not found"));
+                methods.push((m, b.contains("gate.check(") || b.contains("allowed(&s")));
+            }
+            for (m, gated) in methods {
+                let writes = m != "get";
+                match (gated, listed) {
+                    (true, _) => {}
+                    (false, None) => problems.push(format!("{key} ({m}) is neither gated nor in route_policy::OPEN_ROUTES")),
+                    (false, Some(o)) if writes && o.group != Group::GateOwn => {
+                        problems.push(format!("{key} ({m}) changes state without the operator gate"))
+                    }
+                    (false, Some(_)) => {}
                 }
             }
         }
     }
-    assert!(missing.is_empty(), "{missing:#?}");
-    for k in SAME_ORIGIN_ONLY.iter().chain(NO_CHECK).chain(GATE_OWN) {
-        assert!(seen.contains(*k), "{k} is listed but no longer a route");
+    assert!(problems.is_empty(), "{problems:#?}");
+    for o in OPEN_ROUTES {
+        assert!(seen.contains(o.route), "{} is in OPEN_ROUTES but no longer a route", o.route);
+        assert!(!o.reason.trim().is_empty(), "{} has no reason", o.route);
     }
-    // The routes that start or approve work in the operator's name.
-    for k in ["work:/start", "skills:/suggestions/accept", "approvals:/decide", "agents:/knowledge/accept"] {
-        assert!(seen.contains(k) && !SAME_ORIGIN_ONLY.contains(&k), "{k}");
+}
+
+/// The routes CLAUDE.md Rule 14 names ("never cancels, approves or
+/// releases") and the other operator decisions are gated, not listed.
+#[test]
+fn the_decision_routes_are_not_open() {
+    for k in [
+        "work:/approve-plan",
+        "work:/release",
+        "work:/cancel",
+        "work:/answer",
+        "work:/reply",
+        "work:/start",
+        "work:/retry",
+        "work:/viewed",
+        "skills:/suggestions/accept",
+        "agents:/knowledge/accept",
+        "tasks:/cancel",
+        "reminders:/cancel",
+    ] {
+        assert!(OPEN_ROUTES.iter().all(|o| o.route != k), "{k} is open");
     }
 }

@@ -63,4 +63,4 @@ export const voteOnNews = (
 
 // Opens only mark an item as read (ADR-031); they never feed ranking.
 export const recordNewsOpen = (itemId: string, url: string) =>
-  jsonPost<{ ok: boolean; item_id: string }, OpenReq>("/news/api/open", { item_id: itemId, url });
+  jsonPost<{ ok: boolean; item_id: string }, OpenReq>("/news/api/open", { item_id: itemId, url }, { quietWhenLocked: true });

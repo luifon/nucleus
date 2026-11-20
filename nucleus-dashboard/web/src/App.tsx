@@ -40,6 +40,7 @@ import { usePolling } from "./lib/hooks";
 import { getNeedsYou } from "./lib/api";
 import { badgeText, waitingCount } from "./lib/needsYou";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import UnlockPanel from "./components/UnlockPanel";
 import { legacyRunSearch } from "@/lib/work";
 
 type RouteEntry = {
@@ -161,6 +162,7 @@ export default function App() {
           </ErrorBoundary>
         </div>
       </main>
+      <UnlockPanel />
     </div>
   );
 }

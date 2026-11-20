@@ -52,6 +52,7 @@ pub struct AgentsState {
 
 pub fn router(state: Arc<AgentsState>) -> Router {
     use axum::routing::post;
+    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
     Router::new()
         .route("/list", get(list_agents))
         .route("/runs", get(list_runs))
@@ -60,9 +61,9 @@ pub fn router(state: Arc<AgentsState>) -> Router {
         .route("/knowledge", get(profiles::list_knowledge))
         .route("/auto-edits", get(profiles::list_auto_edits))
         .route("/knowledge/detail", get(profiles::knowledge_detail))
-        .route("/knowledge/reject", post(profiles::knowledge_reject))
-        .route("/knowledge/accept", post(profiles::knowledge_accept))
-        .route("/knowledge/accept-auto", post(profiles::knowledge_accept_auto))
+        .route("/knowledge/reject", post(profiles::knowledge_reject).route_layer(g()))
+        .route("/knowledge/accept", post(profiles::knowledge_accept).route_layer(g()))
+        .route("/knowledge/accept-auto", post(profiles::knowledge_accept_auto).route_layer(g()))
         .with_state(state)
 }
 

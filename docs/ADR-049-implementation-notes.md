@@ -6748,7 +6748,7 @@ committed directly, then four passes: one event, one arrival, one task).
   `AGENTS.override.md` and `.codex/` of its checkout (macOS: a read deny
   after the allows; Linux: `/dev/null` bound over a file, a `tmpfs` over a
   folder). A builder keeps its repository's instructions. Test:
-  `the_runner_sandbox_reads_the_login_keeps_a_read_only_checkout_and_hides_instructions`
+  `the_runner_sandbox_reads_the_login_and_keeps_a_read_only_checkout`
   (real sandbox), `the_runner_sandbox_refuses_wide_program_folders_and_hides_instruction_files`.
 - C3F-05: while a run lives, its private folder
   (`memory/runner-private/<run>`, mode 0700) is readable by every other
@@ -6769,7 +6769,7 @@ committed directly, then four passes: one event, one arrival, one task).
 The Linux filter, with the tests of this round:
 
 ```text
-cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_task_runs_to_done_with_the_brief_on_standard_input tasks::tests::cancel_and_the_runtime_limit_end_the_whole_process_group tasks::tests::the_sweep_ends_the_group_of_a_run_whose_worker_died tasks::tests::the_runner_sandbox_refuses_wide_program_folders_and_hides_instruction_files tasks::tests::a_windowless_runner_on_macos_needs_the_setting
+cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_task_runs_to_done_with_the_brief_on_standard_input tasks::tests::cancel_and_the_runtime_limit_end_the_whole_process_group tasks::tests::the_sweep_ends_the_group_of_a_run_whose_worker_died tasks::tests::the_runner_sandbox_refuses_wide_program_folders_and_marks_the_project_untrusted tasks::tests::a_windowless_runner_on_macos_needs_the_setting
 ```
 
 ### Changes for a live instance
@@ -7974,3 +7974,87 @@ coordinator's rulings. Every finding was confirmed against the code.
   as short `usage-probe` windows in the `nucleus-work` tmux session. Commits
   in `.nucleus/` are refused while `.nucleus/.git` is not a plain folder or
   has `commondir` or `worktrees`.
+
+## Dashboard: the operator gate on every state-changing route
+
+Ruling (after review C12-02, revised 2026-11-20): every route of the
+dashboard API that changes state requires the operator gate; of the read
+routes, only those that return material a local process could not read from
+the workspace's files and that is secret in itself are gated; every other
+read route is listed with its group and reason. The gate (ADR-040 §6,
+`handlers/operator_gate.rs`): an unlock cookie of this browser that the
+dashboard issues after a one-time TOTP code or a passkey assertion; a local
+process or another device of the tailnet has no such cookie.
+
+What changed:
+
+- `operator_gate::require`, a route layer: a request without the unlock is
+  refused before the handler runs (401 when locked, 403 when no
+  confirmation method is set up or the request is cross-site). It is on
+  every state-changing route: work (reply, start, answer, viewed,
+  approve-plan, cancel, retry, release), tasks cancel, reminders (pause,
+  resume, cancel, set-title), skills (move, archive, restore, delete,
+  suggestions accept, reject, edit), agents (knowledge accept, reject,
+  accept-auto), news (vote, open), usage refresh, chat (create, delete, send
+  a message). The routes that already checked the gate in the handler
+  (approvals decide and revoke, the broker routes) keep it; the
+  body-checked ones also got the layer, so a malformed body is refused 401
+  before it is read.
+- The read routes already gated: the approvals' full request
+  (`approvals:/detail`, redacted without the unlock) and the login broker's
+  steps and frames. The broker's state route returns status values only.
+- `route_policy::OPEN_ROUTES` (`nucleus-dashboard/api/src/route_policy.rs`) is
+  the one table of routes without the gate, each with its group and reason:
+  the gate's own routes (unlock status and unlock, lock, the passkey
+  options, unlock and registration), health (`dashboard:/health`,
+  `broker:/state`, `usage:/status`, `chat:/info`), private content (vault,
+  diary, chat history, task turns, the documents list and audit: "read-only;
+  the same content is readable by any process of the workspace user from the
+  workspace files") and operational views (work, tasks, reminders, news,
+  usage, skills, needs-you, agents, approvals list and rules, vault checks,
+  the home page's tiles: "read-only view of Nucleus's own state; the same
+  rows are readable by any process of the workspace user from memory/").
+  No state-changing route is in the table except the gate's own.
+- `tests/route_checks.rs` reads every `.route(...)` of the handlers, its
+  methods and layers: a route that is neither gated nor in the table fails,
+  a state-changing method outside the gate's own routes that is not gated
+  fails, and a table entry that is no longer a route fails. A second test
+  keeps the decision routes out of the table. Behaviour tests: every work
+  decision route (approve-plan, release, cancel, retry, answer, reply,
+  start, viewed), every skills write (accept included) and the knowledge
+  accept, reject and accept-auto, each without the unlock cookie, are
+  refused with 401. CLAUDE.md Rule 14's "a chat session never cancels,
+  approves or releases" now also holds over loopback.
+- The page: a state-changing request that gets 401 opens the unlock step
+  (the existing `OperatorConfirm` confirmation, in `UnlockPanel` over the
+  page, the existing colours and borders, no browser dialog) and, after the
+  unlock, the request is sent once more; "cancel" gives the action its
+  error (`lib/gate.ts`, `lib/api/client.ts`). The "page viewed" stamp and
+  the news click record are sent without the step (refused quietly when
+  locked: the notice then goes to WhatsApp as if the page were closed). An
+  unlock lasts `[approvals.dashboard] unlock_minutes` (default 15),
+  unchanged.
+- The WhatsApp path for decisions is unchanged (it does not use these
+  routes).
+
+Open decision for the operator: today every read route, the private-content
+group included, can be read by every device of the tailnet and by every
+local process without the unlock. The alternative not built: put the unlock
+(default 15 minutes) in front of the private-content group.
+
+Also in this commit (the coordinator's ruling at the take-in of the join
+branch): a lead or reviewer on a windowless runner reads the whole clone,
+read-only. The earlier round made `AGENTS.md`, `AGENTS.override.md` and
+`.codex/` unreadable for those runs; that is removed (`RunnerSandbox` has no
+hidden list). The written Codex configuration still marks the working folder
+`trust_level = "untrusted"`, so the program skips the clone's project
+`.codex/` layers; an `AGENTS.md` in the clone is read again as instructions
+by a Codex lead or reviewer.
+
+### Changes for a live instance
+
+- Approving a plan, releasing a hold, answering, replying, starting work,
+  cancelling, retrying and every other change on the dashboard needs the
+  browser's unlock (a one-time code or a passkey; 15 minutes by default).
+- Fact for the operator: the live system's current build has these routes
+  open to every local process and every tailnet device until the move.

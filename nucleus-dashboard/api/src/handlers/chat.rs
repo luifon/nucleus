@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use chrono::Utc;
@@ -33,6 +33,10 @@ pub struct ChatState {
     /// ADR-044: the reply check's windows and note texts.
     pub checked_output: nucleus_core::config::CheckedOutputConfig,
     pub persona_display_name: String,
+    /// ADR-040 §6's operator gate: every state-changing route of this
+    /// router needs this browser's unlock (the dashboard ruling on
+    /// state-changing routes).
+    pub gate: Arc<super::operator_gate::OperatorGate>,
     /// Turns and titles running for a chat after their request returned.
     pub background: Background,
     /// Held for writing while a turn commits its messages and updates
@@ -166,11 +170,12 @@ impl Drop for TitlingGuard {
 }
 
 pub fn router(state: Arc<ChatState>) -> Router {
+    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
     Router::new()
         .route("/info", get(get_info))
-        .route("/chats", get(list_chats).post(create_chat))
-        .route("/chats/{id}", get(get_chat).delete(delete_chat))
-        .route("/chats/{id}/messages", post(send_message))
+        .route("/chats", post(create_chat).route_layer(g()).get(list_chats))
+        .route("/chats/{id}", delete(delete_chat).route_layer(g()).get(get_chat))
+        .route("/chats/{id}/messages", post(send_message).route_layer(g()))
         .with_state(state)
 }
 

@@ -835,3 +835,20 @@ mod suggestion_routes {
         assert!(review["live"]["text"].is_null());
     }
 }
+
+
+/// The ruling on the dashboard's routes: the skills writes without this
+/// browser's unlock cookie are refused with 401 before their handlers run.
+#[tokio::test]
+async fn every_skills_write_without_the_unlock_is_refused() {
+    use tower::ServiceExt;
+    let f = Fixture::new().await;
+    let mut st = SkillsState::with_roots(f.roots.clone(), private_dir(&f.ws), Some(f.pool.clone()));
+    st.gate = Arc::new(crate::handlers::operator_gate::locked_for_tests(&f.ws));
+    let app = super::router(Arc::new(st));
+    for path in ["/suggestions/accept", "/suggestions/reject", "/suggestions/edit", "/move", "/archive", "/restore", "/delete"] {
+        let req = axum::http::Request::post(path).header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED, "{path}");
+    }
+}

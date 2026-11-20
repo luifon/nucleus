@@ -376,14 +376,8 @@ pub struct RunnerSandbox {
     /// read-only bind of the file onto the path. Nothing is copied.
     pub ro_files: Vec<(PathBuf, PathBuf)>,
     /// Review C3F-02: the checkout is readable only (a read-only lead or
-    /// reviewer).
+    /// reviewer reads the whole clone and writes none of it).
     pub checkout_read_only: bool,
-    /// Review C3F-04: paths inside the checkout the run may not read (the
-    /// instruction files a builder could have written: `AGENTS.md`,
-    /// `AGENTS.override.md`, `.codex/`). macOS: a read deny after the
-    /// allows; Linux: `/dev/null` bound over a file, an empty `tmpfs` over a
-    /// folder.
-    pub hidden: Vec<PathBuf>,
 }
 
 /// The program and arguments that run `program args` (no shell) inside
@@ -413,15 +407,8 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
                 reads.push(rs.checkout.clone());
             }
             let writable_checkout = if rs.checkout_read_only { &rs.private } else { &rs.checkout };
-            let mut profile = seatbelt_profile(reads.len(), 0, metas.len(), true);
-            for i in 0..rs.hidden.len() {
-                profile.push_str(&format!("(deny file-read* file-write* (subpath (param \"HIDE{i}\")))\n"));
-            }
-            let mut a = vec!["-p".to_string(), profile];
+            let mut a = vec!["-p".to_string(), seatbelt_profile(reads.len(), 0, metas.len(), true)];
             a.extend(["-D".into(), format!("CHECKOUT={}", s(writable_checkout)), "-D".into(), format!("PRIVATE={}", s(&rs.private))]);
-            for (i, h) in rs.hidden.iter().enumerate() {
-                a.extend(["-D".into(), format!("HIDE{i}={}", s(h))]);
-            }
             for (i, m) in metas.iter().enumerate() {
                 a.extend(["-D".into(), format!("META{i}={}", s(m))]);
             }
@@ -452,14 +439,6 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
             // at its path inside it.
             for (src, dst) in &rs.ro_files {
                 a.extend(["--ro-bind".into(), s(src), s(dst)]);
-            }
-            // After the checkout's bind: the hidden instruction files.
-            for h in &rs.hidden {
-                if h.is_dir() {
-                    a.extend(["--tmpfs".into(), s(h)]);
-                } else {
-                    a.extend(["--ro-bind".into(), "/dev/null".into(), s(h)]);
-                }
             }
             a.extend(["--remount-ro".into(), "/".into()]);
             a.extend(["--chdir".into(), s(&rs.checkout), "--".into(), s(program)]);
@@ -1404,7 +1383,6 @@ mod tests {
             reads: vec![PathBuf::from("/opt/codex/bin")],
             ro_files: vec![(PathBuf::from("/h/.codex/auth.json"), PathBuf::from("/s/run/codex-home/auth.json"))],
             checkout_read_only: false,
-            hidden: vec![],
         };
         let (_, a) = wrapped_program(&fake_bwrap(), &rs, Path::new("/opt/codex/bin/codex"), &["exec".into(), "-".into()]);
         assert!(a[..4] == ["--unshare-all", "--unshare-user", "--disable-userns", "--share-net"], "{a:?}");
@@ -1421,13 +1399,13 @@ mod tests {
         assert!(m.iter().any(|x| x == "READ1=/h/.codex/auth.json") && m.ends_with(&["/opt/codex/bin/codex".to_string(), "exec".to_string()]));
     }
 
-    /// Reviews C3F-02, C3F-04 and mutation A12, with the real sandbox of
-    /// this machine: the login file is readable through its path in the
-    /// private folder and not writable; a read-only checkout is not
-    /// writable; a hidden instruction file and folder are not readable; a
-    /// writable checkout is.
+    /// Review C3F-02 and mutation A12, with the real sandbox of this
+    /// machine: the login file is readable through its path in the private
+    /// folder and not writable; a read-only checkout is readable whole (its
+    /// instruction files included) and not writable; a writable checkout is
+    /// writable.
     #[tokio::test]
-    async fn the_runner_sandbox_reads_the_login_keeps_a_read_only_checkout_and_hides_instructions() {
+    async fn the_runner_sandbox_reads_the_login_and_keeps_a_read_only_checkout() {
         let Some(l) = layout() else { return };
         let Some(m) = mechanism() else { return };
         let private = l.root.join("private");
@@ -1450,27 +1428,22 @@ mod tests {
             let dir = rs.checkout.clone();
             async move { tokio::process::Command::new(prog).args(args).current_dir(dir).output().await.unwrap() }
         };
-        let rs = |read_only: bool, hidden: Vec<PathBuf>| RunnerSandbox {
+        let rs = |read_only: bool| RunnerSandbox {
             checkout: checkout.clone(),
             private: private.clone(),
             reads: vec![],
             ro_files: vec![(login.clone(), dst.clone())],
             checkout_read_only: read_only,
-            hidden,
         };
         let d = dst.display();
-        let o = run(rs(false, vec![]), format!("cat '{d}' && echo w > written.txt && ! echo x >> '{d}' 2>/dev/null")).await;
+        let o = run(rs(false), format!("cat '{d}' && echo w > written.txt && ! echo x >> '{d}' 2>/dev/null")).await;
         assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("LOGIN"), "{}", String::from_utf8_lossy(&o.stderr));
         assert!(checkout.join("written.txt").exists(), "a writable checkout");
         assert_eq!(std::fs::read_to_string(&login).unwrap(), "LOGIN", "the login is not writable");
-        let hidden = vec![checkout.join("AGENTS.md"), checkout.join("sub/.codex")];
-        let o = run(
-            rs(true, hidden),
-            "cat README.md && ! cat AGENTS.md 2>/dev/null && ! cat sub/.codex/config.toml 2>/dev/null && ! echo w > ro.txt 2>/dev/null".into(),
-        )
-        .await;
+        let o = run(rs(true), "cat README.md AGENTS.md sub/.codex/config.toml && ! echo w > ro.txt 2>/dev/null".into()).await;
         assert!(o.status.success(), "{} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-        assert!(String::from_utf8_lossy(&o.stdout).contains("OPEN") && !String::from_utf8_lossy(&o.stdout).contains("BUILDER-WRITTEN"));
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains("OPEN") && out.contains("BUILDER-WRITTEN") && out.contains("HOOKS"), "the whole clone is readable: {out}");
         assert!(!checkout.join("ro.txt").exists(), "a read-only checkout");
     }
 
@@ -1484,7 +1457,7 @@ mod tests {
         let Some(m) = mechanism() else { return };
         let private = l.root.join("private");
         std::fs::create_dir_all(&private).unwrap();
-        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![], checkout_read_only: false, hidden: vec![] };
+        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![], checkout_read_only: false };
         let script = format!(
             "echo a > ok.txt && echo p > '{p}/p' && ! echo t > /tmp/runner-x 2>/dev/null && ! cat '{ws}/nucleus.toml' 2>/dev/null",
             p = private.display(),

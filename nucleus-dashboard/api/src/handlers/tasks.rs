@@ -35,13 +35,18 @@ use std::sync::Arc;
 pub struct TasksState {
     pub workspace_root: PathBuf,
     pub tasks: nucleus_core::config::TasksConfig,
+    /// ADR-040 §6's operator gate: every state-changing route of this
+    /// router needs this browser's unlock (the dashboard ruling on
+    /// state-changing routes).
+    pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
 pub fn router(state: Arc<TasksState>) -> Router {
+    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
     Router::new()
         .route("/list", get(list))
         .route("/detail", get(detail))
-        .route("/cancel", post(cancel))
+        .route("/cancel", post(cancel).route_layer(g()))
         .route("/turns", get(turns))
         .with_state(state)
 }
@@ -240,6 +245,7 @@ mod tests {
         let s = Arc::new(TasksState {
             workspace_root: dir.path().to_path_buf(),
             tasks: Default::default(),
+            gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         });
         let Json(l) = list(State(s.clone()), Query(ListQ { all: Some(true) })).await.unwrap();
         assert!(l.is_empty());
@@ -277,7 +283,7 @@ mod tests {
     async fn cancel_route_requires_a_json_body() {
         use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
-        let s = Arc::new(TasksState { workspace_root: dir.path().to_path_buf(), tasks: Default::default() });
+        let s = Arc::new(TasksState { workspace_root: dir.path().to_path_buf(), tasks: Default::default(), gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()) });
         let app = router(s);
         let req = axum::http::Request::post("/cancel")
             .header("content-type", "application/x-www-form-urlencoded")

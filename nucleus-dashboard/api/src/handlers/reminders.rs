@@ -35,16 +35,21 @@ pub struct RemindersState {
     /// The workspace root: cancelling removes the reminder's recorded
     /// commands from `memory/reminder-commands.db` (review round 3 F3).
     pub workspace_root: std::path::PathBuf,
+    /// ADR-040 §6's operator gate: every state-changing route of this
+    /// router needs this browser's unlock (the dashboard ruling on
+    /// state-changing routes).
+    pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
 pub fn router(state: Arc<RemindersState>) -> Router {
+    let g = || axum::middleware::from_fn_with_state(state.gate.clone(), super::operator_gate::require);
     Router::new()
         .route("/list", get(list))
         .route("/history", get(list_history))
-        .route("/pause", post(pause))
-        .route("/resume", post(resume))
-        .route("/cancel", post(cancel))
-        .route("/set-title", post(set_title))
+        .route("/pause", post(pause).route_layer(g()))
+        .route("/resume", post(resume).route_layer(g()))
+        .route("/cancel", post(cancel).route_layer(g()))
+        .route("/set-title", post(set_title).route_layer(g()))
         .with_state(state)
 }
 
@@ -293,7 +298,7 @@ mod tests {
         let cmds = reminders::commands::open(d.path()).await.unwrap();
         cmds.record(id, reminders::commands::Kind::Condition, "true").await.unwrap();
         cmds.record(id, reminders::commands::Kind::Fallback, "echo fallback").await.unwrap();
-        let state = Arc::new(RemindersState { pool: pool.clone(), workspace_root: d.path().to_path_buf() });
+        let state = Arc::new(RemindersState { pool: pool.clone(), workspace_root: d.path().to_path_buf(), gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()) });
         let view = cancel(State(state), Json(IdReq { id })).await.map_err(|e| format!("{e:?}")).unwrap();
         assert_eq!(view.0.inner.status, "cancelled");
         // A session sets the row back to active.

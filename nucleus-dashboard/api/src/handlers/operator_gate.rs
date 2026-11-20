@@ -440,3 +440,70 @@ impl OperatorGate {
         }
     }
 }
+
+impl axum::response::IntoResponse for GateError {
+    fn into_response(self) -> axum::response::Response {
+        let code = match self {
+            GateError::Locked(_) => axum::http::StatusCode::UNAUTHORIZED,
+            GateError::Unavailable(_) | GateError::CrossSite(_) => axum::http::StatusCode::FORBIDDEN,
+        };
+        (code, axum::Json(serde_json::json!({ "error": self.to_string() }))).into_response()
+    }
+}
+
+/// The operator gate as a route layer (review C12-02, the ruling on every
+/// state-changing route): `post(handler).route_layer(axum::middleware::from_fn_with_state(gate, require))`.
+/// A request without this browser's unlock is refused before the handler
+/// runs (401 when locked, 403 when no confirmation method is set up or the
+/// request is cross-site).
+pub async fn require(
+    axum::extract::State(gate): axum::extract::State<std::sync::Arc<OperatorGate>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match gate.check(req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// A gate with a confirmation method set up and no browser unlocked (tests
+/// of the refusal: a request without the unlock cookie gets 401).
+#[cfg(test)]
+pub fn locked_for_tests(dir: &std::path::Path) -> OperatorGate {
+    let secret = dir.join("secret/operator-totp");
+    if !secret.exists() {
+        nucleus_core::approvals::totp::write_new_secret(&secret, false).unwrap();
+    }
+    OperatorGate::new(ApprovalsDashboardConfig {
+        confirmation: "totp".into(),
+        totp_secret_file: secret.to_string_lossy().to_string(),
+        passkey_file: dir.join("secret/passkeys").to_string_lossy().to_string(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use axum::routing::post;
+    use tower::ServiceExt;
+
+    /// The gate layer covers the methods added before it on a path and not
+    /// a method added after it (the chat routes: a gated POST or DELETE and
+    /// an open GET on one path).
+    #[tokio::test]
+    async fn the_layer_gates_only_the_methods_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = std::sync::Arc::new(locked_for_tests(dir.path()));
+        let app: axum::Router = axum::Router::new().route(
+            "/x",
+            post(|| async { "posted" }).route_layer(axum::middleware::from_fn_with_state(gate, require)).get(|| async { "read" }),
+        );
+        let get = app.clone().oneshot(axum::http::Request::get("/x").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(get.status(), axum::http::StatusCode::OK);
+        let post = app.oneshot(axum::http::Request::post("/x").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(post.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+}

@@ -2053,11 +2053,10 @@ pub fn runner_sandbox(
         }
         ro_files.push((login, dst));
     }
-    // Review C3F-04: a read-only run (a lead or a reviewer) does not read
-    // instruction files in its working folder that a builder could have
-    // written.
-    let hidden = if checkout_read_only { instruction_files(&checkout)? } else { Vec::new() };
-    let rs = crate::sandbox::command::RunnerSandbox { checkout, private: private.0.clone(), reads: vec![program_dir], ro_files, checkout_read_only, hidden };
+    // A read-only run (a lead or a reviewer) reads the whole clone and writes
+    // none of it (C3F-02; the coordinator's ruling at the take-in of the
+    // join branch: its instruction files stay readable).
+    let rs = crate::sandbox::command::RunnerSandbox { checkout, private: private.0.clone(), reads: vec![program_dir], ro_files, checkout_read_only };
     Ok((rs, private))
 }
 
@@ -2087,42 +2086,6 @@ pub fn program_dir_refusal(workspace_root: &Path, dir: &Path) -> Option<String> 
     None
 }
 
-/// The instruction files in `checkout` a read-only run does not read
-/// (review C3F-04): every `AGENTS.md`, `AGENTS.override.md` and `.codex`
-/// folder, `.git` skipped. More than [`INSTRUCTION_SCAN_MAX`] entries
-/// refuses the run (the walk could not be finished).
-fn instruction_files(checkout: &Path) -> Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    let mut stack = vec![checkout.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let e = e?;
-            seen += 1;
-            if seen > INSTRUCTION_SCAN_MAX {
-                bail!("task-runner-instruction-scan: the working folder has more than {INSTRUCTION_SCAN_MAX} entries");
-            }
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let ty = e.file_type()?;
-            if name == ".git" && ty.is_dir() {
-                continue;
-            }
-            if name == ".codex" || name == "AGENTS.md" || name == "AGENTS.override.md" {
-                found.push(e.path());
-                continue;
-            }
-            if ty.is_dir() {
-                stack.push(e.path());
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-/// Most entries [`instruction_files`] reads.
-pub const INSTRUCTION_SCAN_MAX: usize = 200_000;
 
 /// How a windowless run's answer or error becomes the task's outcome
 /// (ADR-049 C3): a limit or login message of the program, from the closed
@@ -4205,7 +4168,7 @@ mod tests {
     /// marks the working folder untrusted; a read-only run hides the
     /// instruction files of its checkout.
     #[test]
-    fn the_runner_sandbox_refuses_wide_program_folders_and_hides_instruction_files() {
+    fn the_runner_sandbox_refuses_wide_program_folders_and_marks_the_project_untrusted() {
         let ws = tempfile::tempdir().unwrap();
         allow_macos_runners(ws.path());
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -4223,12 +4186,11 @@ mod tests {
         std::fs::write(&prog, "").unwrap();
         let (rs, private) = runner_sandbox(ws.path(), work.path(), &prog, Some("m-x"), true).unwrap();
         let c = work.path().canonicalize().unwrap();
-        assert_eq!(rs.hidden, vec![c.join("AGENTS.md"), c.join("a/.codex"), c.join("a/AGENTS.override.md")]);
         assert!(rs.checkout_read_only);
         let config = std::fs::read_to_string(private.0.join(crate::runner::codex::CODEX_HOME_DIR).join("config.toml")).unwrap();
         assert!(config.contains(&format!("[projects.\"{}\"]\ntrust_level = \"untrusted\"", c.display())), "{config}");
         let (rs, _p) = runner_sandbox(ws.path(), work.path(), &prog, None, false).unwrap();
-        assert!(rs.hidden.is_empty() && !rs.checkout_read_only, "a builder keeps its repository's instructions");
+        assert!(!rs.checkout_read_only, "a builder writes its clone");
         // A program in the home folder itself is refused.
         assert!(runner_sandbox(ws.path(), work.path(), &home.join("codex"), None, false).is_err());
     }
