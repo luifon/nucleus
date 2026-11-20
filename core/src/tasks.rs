@@ -2190,9 +2190,22 @@ async fn drive_windowless(
     let program = profile.spawn_options().program.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| PathBuf::from(crate::runner::codex::DEFAULT_BIN));
     let workdir = profile.spawn_options().workspace_root.clone();
     let read_only = !crate::runner::codex::writes_checkout(profile.spawn_options());
-    let (rs, private) = runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only)?;
+    // A runner this machine cannot start is refused with its code-owned
+    // prefix first (`models::RUNNER_REFUSALS`): the choice is skipped, the
+    // item counts no attempt.
+    let refused = |e: &anyhow::Error| {
+        let text = format!("{e:#}");
+        crate::models::RUNNER_REFUSALS.iter().find_map(|p| text.find(p).map(|i| text[i..].to_string()))
+    };
+    let (rs, private) = match runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only) {
+        Ok(x) => x,
+        Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
+    };
     let profile = profile.runner_sandbox(rs);
-    let (mut session, _) = profile.spawn().await?;
+    let (mut session, _) = match profile.spawn().await {
+        Ok(x) => x,
+        Err(e) => return refused(&e).map(Outcome::Failed).ok_or(e),
+    };
     let recorded = sqlx::query("UPDATE tasks SET session_id = ?2, runner = ?3, model = ?4, run_group = ?5 WHERE id = ?1")
         .bind(&task.id)
         .bind(session.session_id())

@@ -2473,6 +2473,8 @@ async fn revert_state(pool: &sqlx::SqlitePool) -> (Option<String>, Option<String
 /// is recorded as not done).
 #[tokio::test]
 async fn only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_model_refusal() {
+    // Also not a runner refusal (task-runner-sandbox, -platform,
+    // -program-folder) and not a usage-guard hold (the take-in of C10).
     tokio::time::timeout(std::time::Duration::from_secs(240), async {
         // An install stops the builder.
         let f = fixture().await;
@@ -2498,6 +2500,33 @@ async fn only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_mod
         tick(&f).await;
         assert_eq!(items(&f).await[0].attempts, 0);
         assert_eq!(revert_state(&learned).await, (None, None), "a model refusal reverts nothing");
+
+        // The runner cannot start on this machine (no command sandbox, macOS
+        // without the setting, a program folder refused): a refusal of the
+        // choice, no attempt, no revert.
+        for prefix in crate::models::RUNNER_REFUSALS {
+            let f = fixture().await;
+            write_fallback_table(&f);
+            let learned = learned_change(&f).await;
+            approved(&f, &plan(&[("a", "hard", &[])])).await;
+            tick(&f).await;
+            let id = items(&f).await[0].current_task_id.clone().expect("a builder");
+            tasks::finish_for_tests(&f.ctx.tasks_db, &id, TaskStatus::Failed, None, Some(&format!("{prefix} not on this machine"))).await.unwrap();
+            tick(&f).await;
+            tick(&f).await;
+            assert_eq!(items(&f).await[0].attempts, 0, "{prefix}");
+            assert_eq!(revert_state(&learned).await, (None, None), "{prefix} reverts nothing");
+        }
+
+        // Held by the usage guard: no builder starts, nothing is reverted.
+        let f = fixture().await;
+        let learned = learned_change(&f).await;
+        approved(&f, &plan(&[("a", "hard", &[])])).await;
+        super::usage_reading(&f.ctx.ws, 80.0, 96).await;
+        tick(&f).await;
+        tick(&f).await;
+        assert_eq!(items(&f).await[0].state, "ready");
+        assert_eq!(revert_state(&learned).await, (None, None), "a guard hold reverts nothing");
 
         // A failed item: the revert runs.
         let f = fixture().await;

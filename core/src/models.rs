@@ -41,6 +41,13 @@ pub const MODEL_UNAVAILABLE: &str = "task-model-unavailable";
 /// The model that answered is not the recorded one (review C2-01),
 /// detected at the start: handled as [`MODEL_UNAVAILABLE`].
 pub const MODEL_DIFFERS: &str = "task-model-differs";
+
+/// A windowless runner that this machine cannot start (ADR-049 C3 fix
+/// rounds): no command sandbox, macOS without the operator's setting, a
+/// program folder that may not be readable. Like a model that cannot start,
+/// the choice is skipped for the session slot's next dispatch; the item
+/// counts no attempt and no learned change is reverted (the join of C10).
+pub const RUNNER_REFUSALS: &[&str] = &["task-runner-sandbox:", "task-runner-platform:", "task-runner-program-folder:"];
 /// A node cannot start the recorded choice (review C2-04): not an attempt.
 pub const CHOICE_ON_NODE: &str = "task-choice-on-node";
 
@@ -96,7 +103,7 @@ impl ChoiceRefusal {
     /// with the prefix first.
     pub fn of(error: &str) -> Option<ChoiceRefusal> {
         let e = error.trim_start();
-        if e.starts_with(MODEL_UNAVAILABLE) || e.starts_with(MODEL_DIFFERS) {
+        if e.starts_with(MODEL_UNAVAILABLE) || e.starts_with(MODEL_DIFFERS) || RUNNER_REFUSALS.iter().any(|p| e.starts_with(p)) {
             Some(ChoiceRefusal::Unavailable)
         } else if e.starts_with(CHOICE_ON_NODE) {
             Some(ChoiceRefusal::OnNode)
