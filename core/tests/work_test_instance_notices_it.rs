@@ -134,6 +134,16 @@ async fn two_notices_for_a_branch_run_and_three_when_blocked_once_merge_by_code_
         nodes: Default::default(),
         usage_probe: std::sync::Arc::new(nucleus_core::usage::guard::NoProbe),
     };
+    // ADR-049 C5: a reading of the weekly limit, so that the usage guard
+    // lets run tasks start (with none, every builder waits; the take-in of
+    // the join branch).
+    {
+        let pool = nucleus_core::usage::open(&ws).await.unwrap();
+        let mut c = pool.acquire().await.unwrap();
+        let now = chrono::Utc::now();
+        let r = nucleus_core::usage::limits::reading_of(0.0, now.timestamp() + 144 * 3600, now);
+        nucleus_core::usage::limits::record_reading(&mut c, &r, now).await.unwrap();
+    }
     pipeline::register_live_folders(&ws, &ws.join("generations"), &ctx.cfg);
     let before = tools::spawn_log().len();
     let finish = |id: String, result: String| {

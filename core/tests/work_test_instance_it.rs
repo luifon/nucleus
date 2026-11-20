@@ -133,6 +133,16 @@ async fn a_test_instance_plans_a_started_run_with_no_gh_and_git_only_on_the_scra
         nodes: Default::default(),
         usage_probe: std::sync::Arc::new(nucleus_core::usage::guard::NoProbe),
     };
+    // ADR-049 C5: a reading of the weekly limit, so that the usage guard
+    // lets run tasks start (with none, every builder waits; the take-in of
+    // the join branch).
+    {
+        let pool = nucleus_core::usage::open(&ws).await.unwrap();
+        let mut c = pool.acquire().await.unwrap();
+        let now = chrono::Utc::now();
+        let r = nucleus_core::usage::limits::reading_of(0.0, now.timestamp() + 144 * 3600, now);
+        nucleus_core::usage::limits::record_reading(&mut c, &r, now).await.unwrap();
+    }
     let before = tools::spawn_log().len();
     let run = pipeline::start_run(&ctx, "acme/widget", "Add a health endpoint").await.unwrap();
     let r = pipeline::tick(&ctx, true).await.unwrap();

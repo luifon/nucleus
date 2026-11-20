@@ -2518,11 +2518,12 @@ async fn only_a_failed_item_reverts_learned_changes_not_an_install_stop_or_a_mod
             assert_eq!(revert_state(&learned).await, (None, None), "{prefix} reverts nothing");
         }
 
-        // Held by the usage guard: no builder starts, nothing is reverted.
+        // Held by the usage guard: no builder starts, nothing is reverted (a
+        // reading of the fixture's period, 80% used).
         let f = fixture().await;
         let learned = learned_change(&f).await;
         approved(&f, &plan(&[("a", "hard", &[])])).await;
-        super::usage_reading(&f.ctx.ws, 80.0, 96).await;
+        super::usage_reading(&f.ctx.ws, 80.0, 144).await;
         tick(&f).await;
         tick(&f).await;
         assert_eq!(items(&f).await[0].state, "ready");
