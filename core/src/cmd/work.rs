@@ -463,8 +463,12 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 pipeline::tick_inbound(&ctx).await?
             } else {
                 println!("work is disabled ([work] enabled = false)");
+                // ADR-049 S2: the job ran (the self-check's evidence).
+                crate::swarm::beat::record(&ctx.ws, crate::swarm::beat::Beat::WorkTick);
                 return Ok(());
             };
+            // ADR-049 S2: the self-check's evidence that the tick runs.
+            crate::swarm::beat::record(&ctx.ws, crate::swarm::beat::Beat::WorkTick);
             for p in &r.polled {
                 println!("polled {p}");
             }

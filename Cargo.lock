@@ -2021,6 +2021,7 @@ dependencies = [
  "hmac",
  "libc",
  "memchr",
+ "nucleus-decider",
  "pbkdf2",
  "proc-macro2",
  "quote",

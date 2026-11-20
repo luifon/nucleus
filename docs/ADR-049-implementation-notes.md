@@ -6415,3 +6415,163 @@ restart hold) each made 8 and 4 of these tests fail.
 ### Changes for a live instance
 
 None. Nothing is installed; no Nucleus job or command changes.
+
+## Package S2: the reporter and the permit
+
+Every node stores the decider's last answer and takes a permit from it
+before an outward action (§2.3). Until package S3 nothing calls the permit
+except tests and `nucleus swarm status`. With `[swarm] enabled = false` (the
+default) nothing of S1 and S2 runs or refuses anything: the permit is given
+without reading a file, `intake::is_primary` is true, the reporter job stays
+idle, no record file is written (tested with a stored answer naming another
+node and a damaged promise file present).
+
+### The permit
+
+`swarm::gate::permit(ws, &Action { kind, max }) -> Result<Permit, Refusal>`
+(`permit_with` takes the settings and a clock; tests use `FakeClock`).
+`Permit { kind, term, deadline }`: the action must end before `deadline` on
+the sleep-counting clock (None with `[swarm]` off). Given iff no stored
+promise runs, the stored answer's signature verifies with `[swarm]
+decider_key` under this instance kind (checked at every read, not only at
+receipt), it is for this node, names this node, was stored in this boot, its
+term is not below the highest term stored, the clock does not read less than
+at sending, and `now + max + send_margin < until`, where `until` is the
+clock's reading when the report was SENT plus the answer's validity. No wall
+clock takes part.
+
+Refusals (code-owned texts, `Refusal::text`): settings unreadable, no decider
+key, no answer, answer unreadable, bad signature (also an answer of the other
+instance kind), for another node, boot id unknown, rebooted, clock behind,
+lower term, names nobody (with the decider's note), names another node,
+expired, too short (remaining and needed), promise running, promise from
+another boot, promise unreadable.
+
+The promise (A7): `memory/swarm/promise.json` (`gate::PromiseRecord`:
+format, boot id, made at, length) is read first by every permit; a running
+promise of this boot, a promise of another boot, or an unreadable file
+refuses every permit, whatever the answer. Package S2b adds the writer and
+the "full length after a reboot" timing; S2 only reads.
+
+The clock (fact F3): `swarm_proto::clock::boot_now` reads
+`clock_gettime(CLOCK_MONOTONIC)` on macOS and `CLOCK_BOOTTIME` on Linux;
+`std::time::Instant` is not used for a permit. The boot identity (F15): Linux
+`/proc/sys/kernel/random/boot_id`, macOS the `kern.bootsessionuuid` sysctl
+(read on this Mac).
+
+### What survives a restart
+
+`memory/swarm/answer.json` holds the signed answer as received, the clock's
+reading and the boot id at sending, the wall times (display only) and the
+highest term stored; it is written whole (temporary file, flush, rename,
+folder flush, mode 0600). A process restart in the same boot keeps the
+remaining validity (the clock goes on). After a reboot the boot id differs and
+the stored answer gives no permit until a new answer arrives; the highest
+term survives, and the reporter refuses to store an answer with a lower term.
+`memory/swarm/reporter.json` keeps the last report number (each new number is
+above it and at least the wall clock in milliseconds, so it grows across a
+restart and a lost file) and the last attempt for the status. `memory/swarm`
+is in every session profile's `denyWrite` list and in the move's per-machine
+list (`LOCAL_DIRS`), which package S5's clone reuses.
+
+Residual: a process of the workspace user outside the sandbox can rewrite
+`answer.json` with another send time, or read the reporter key and sign
+reports; the answer's validity and primary are signed by the decider, the
+send time is not. This is ADR-033's statement about processes of the same
+user.
+
+### The reporter
+
+`nucleus swarm report`, the job `swarm-report` in `tools/jobs.toml`
+(resident, `roles = ["control", "node"]`, the same role marking as C13's
+job; generated launchd and systemd templates; `swarm` added to the node
+role's gate commands). Every `report_every` (5 s): the self-check, one signed
+report about this node only (its name from `[nodes] name`), the answer
+checked (signature with the decider's key, for this node and this report
+number, term not lower) and stored with the send time. A failed request keeps
+the stored answer, which expires by itself. With `[swarm]` off, invalid
+settings, or a test instance without `NUCLEUS_DECIDER_URL` in its own `.env`,
+it prints why once and stays idle (a resident job that exits would be
+restarted in a loop). The URL is `NUCLEUS_DECIDER_URL` (`.env`, Rule 1),
+`https://` (a test instance may use `http://` to a test decider). The
+instance check has a row "Decider": Off with the switch off; a test instance
+with the switch on is Scratch with a test decider in its `.env` and ON (which
+refuses the test instance) without.
+
+The self-check (D-S2.1), in `report::self_check` (pure, tested per item):
+
+- every node: internet (a TCP connection to `[swarm] internet_probe` within
+  `request_timeout`; reaching the decider is the other half), disk
+  (`disk_min_free_gb`, 5 GB), its own jobs (the generations supervisor ran
+  within `jobs_within`, 3 min);
+- a node whose stored answer names it, in addition: the control ticks (the
+  reminder tick and the work tick within `ticks_within`, 3 min) and WhatsApp
+  (connection up within `whatsapp_within`, 10 min). Each is judged only after
+  the node has been named for that long, so a newly named node is not judged
+  by jobs that did not run anywhere before.
+
+The evidence did not exist, so S2 adds it: each of those jobs records the
+wall time of its last successful run in `memory/swarm/beats/<job>` (the
+reminder tick in `reminders due`, the work tick in `nucleus work tick`, the
+generations supervisor, and the WhatsApp bot every minute while its
+connection is open or its test file transport runs,
+`messaging/whatsapp/src/swarm_beat.ts`). A record is written only when the
+folder exists, which the reporter creates when it runs; with `[swarm]` off
+nothing is written. These are wall-clock ages: they decide what a node
+reports, never a permit.
+
+### `nucleus swarm status`
+
+Code-owned lines: whether the swarm is off; the node and its instance kind;
+the role (primary, or not primary with the primary the answer names); the
+term; the remaining validity or why there is none; the highest term seen; the
+answer's age; the last report and its result; whether a permit would be given
+and, if not, the refusal's text. `nucleus swarm keygen` creates the reporter
+key (`[swarm] key_file`, default `~/.config/nucleus/swarm/report.key`, mode
+0600, refuses to replace one) and prints the public key for the decider's
+`[[node]]`; `nucleus swarm pubkey` prints it.
+
+### Settings
+
+`[swarm]` in `nucleus.toml.example`: `enabled` (false), `report_every`
+(5s), `send_margin` (5s), `request_timeout` (3s), `decider_key`, `key_file`,
+`internet_probe` (required when enabled; the example holds a documentation
+address), `ticks_within` (3m), `whatsapp_within` (10m), `jobs_within` (3m),
+`disk_min_free_gb` (5). Validated only when enabled. `.env.example`:
+`NUCLEUS_DECIDER_URL`.
+
+### Tests
+
+The permit at the edges (an action of 54 s at once, not 55; 5.001 s left
+gives a 0 s action, 5 s left does not); a stored answer forged in the file, one
+signed by another key, a live answer at a test node; wall-clock jumps forward
+and back; a sleep longer than the validity (the clock advanced); a reboot (new
+boot id) and an unreadable boot id; answers naming another node, nobody, for
+another node, with a lower term, unreadable, missing; a stored promise
+running, ended, of another boot, unreadable; `[swarm]` off; intake's
+`is_primary` with the switch on; each self-check item; the reporter with a
+fake decider (the send time, a decider slower than the validity, a bad
+signature, an answer for another report, a lower term, an unreachable decider
+that keeps the stored answer, the report number across a restart and a lost
+record, the report naming this node only); a test instance's URL rule; the
+status lines; the instance row; the example settings; two reporters and the
+real decider over TCP in-process (same term and primary, the worker refused
+with the primary's name, a live node refused by the test decider). The
+sleep-counting clock against `Instant` over 2 s on this machine (less than
+50 ms apart). Mutations (permit `<=` for `<`, no boot id check, no promise
+read, `is_primary` always true; no signature check) each failed tests.
+
+### Operator step: the real sleep test (fact F3)
+
+With a test instance primary on the Mac: note `nucleus swarm status`, close
+the lid for two minutes (longer than the validity), open it, and run `nucleus
+swarm status` at once: it must say "permit: no (the answer of term N is no
+longer valid)" until the next answer arrives. The plain clock comparison:
+compile and run the program in the facts file (`clocks.c`), sleep the Mac two
+minutes, run it again: `sleep_minus_instant` grows by about 120 s.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. The new job `swarm-report` is installed
+by the install scripts on every role and stays idle; the ticks write no
+record (the folder does not exist).

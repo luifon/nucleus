@@ -297,7 +297,7 @@ pub fn roots_of_this_process() -> Vec<PathBuf> {
     out
 }
 
-fn env_file_value(path: &Path, key: &str) -> Option<String> {
+pub(crate) fn env_file_value(path: &Path, key: &str) -> Option<String> {
     let iter = dotenvy::from_path_iter(path).ok()?;
     let mut out = None;
     for (k, v) in iter.flatten() {
@@ -545,6 +545,12 @@ pub struct Inputs {
     /// The service watch (ADR-049 C13): watched services and those whose
     /// target is not on localhost; `Err` when the registry cannot be read.
     pub watch: Result<(usize, usize), String>,
+    /// `[swarm] enabled` (ADR-049 S2).
+    pub swarm_enabled: bool,
+    /// The decider URL this instance's reporter would use, or why none
+    /// (`swarm::report::decider_url`: a test instance only from its own
+    /// `.env`).
+    pub decider_url: Result<String, String>,
 }
 
 impl Default for Inputs {
@@ -578,6 +584,8 @@ impl Default for Inputs {
             claude_config: None,
             signer_command: false,
             watch: Ok((0, 0)),
+            swarm_enabled: false,
+            decider_url: Err(String::new()),
         }
     }
 }
@@ -625,6 +633,7 @@ pub fn report(i: &Inputs) -> Report {
     });
     actions.push(work_action(i));
     actions.push(watch_action(i));
+    actions.push(decider_action(i));
     let (eng_state, eng_detail) = match &i.engineer_draft_prs {
         Ok(0) => (State::Off, "no engineer has output = \"draft-pr\"".to_string()),
         Ok(n) => (State::On, format!("{n} engineer(s) with output = \"draft-pr\"")),
@@ -791,6 +800,21 @@ fn watch_action(i: &Inputs) -> Action {
     Action { name: "Service watch", state, detail }
 }
 
+/// ADR-049 S2: the decider this instance reports to. A test instance
+/// reports only to the test decider its own `.env` names (its answers verify
+/// only under the test domain); without one the row is ON and the test
+/// instance refuses to start.
+fn decider_action(i: &Inputs) -> Action {
+    let (state, detail) = match (i.swarm_enabled, i.test, &i.decider_url) {
+        (false, _, _) => (State::Off, "[swarm] enabled = false: no reports, every permit given".to_string()),
+        (true, true, Ok(_)) => (State::Scratch, "a test decider at NUCLEUS_DECIDER_URL of this instance's .env".to_string()),
+        (true, true, Err(e)) => (State::On, format!("no test decider: {e}")),
+        (true, false, Ok(_)) => (State::On, "reports to the decider at NUCLEUS_DECIDER_URL".to_string()),
+        (true, false, Err(e)) => (State::On, format!("reports fail: {e}")),
+    };
+    Action { name: "Decider", state, detail }
+}
+
 fn work_action(i: &Inputs) -> Action {
     let configured = i.work_enabled || i.work_repos > 0;
     let scratch = i.test
@@ -917,6 +941,8 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         work_enabled: settings.work.enabled,
         work_repos: settings.work.repos.len(),
         watch: crate::services::count_targets(&root).map_err(|e| format!("{e:#}")),
+        swarm_enabled: settings.swarm.enabled,
+        decider_url: crate::swarm::report::decider_url(&root, settings.instance.test).map_err(|e| format!("{e:#}")),
         work_remotes: settings.work.repos.iter().map(|r| settings.work.github.remote_url.replace("{repo}", &r.repo)).collect(),
         engineer_draft_prs: engineer_draft_prs(&root, settings),
         nodes_enabled: settings.nodes.enabled,

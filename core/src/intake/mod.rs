@@ -74,10 +74,12 @@ pub fn possible(kind: ProfileKind) -> &'static [&'static str] {
 }
 
 /// Whether this process runs intake. ADR-049 §3.8: only the primary runs
-/// intake and dispatch; the takeover half puts the role check here. Today
-/// every instance is its own primary.
-pub fn is_primary() -> bool {
-    true
+/// intake and dispatch. With `[swarm] enabled = false` (the default) every
+/// instance is its own primary, as before; with it on, only while this
+/// node's stored decider answer names it and is valid
+/// (`swarm::role::is_primary`, package S2).
+pub fn is_primary(ws: &std::path::Path) -> bool {
+    crate::swarm::role::is_primary(ws)
 }
 
 /// What intake works with.
@@ -165,7 +167,7 @@ pub const WORDS_STALE_SECS: i64 = 600;
 /// stops the others: it is counted on the arrival, and after
 /// [`MAX_START_FAILURES`] the arrival fails for good with a needs-you line.
 pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64>) -> Result<Vec<Outcome>> {
-    if !is_primary() {
+    if !is_primary(&ctx.work.ws) {
         return Ok(Vec::new());
     }
     let t = texts(ctx);
@@ -211,7 +213,7 @@ pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64
 /// the poll lock; no interpreter (the operator's words are read only by
 /// the call that brought them, and left ones are settled here).
 pub async fn tick(work: &crate::work::pipeline::Ctx) -> Result<Vec<Outcome>> {
-    if !is_primary() || !work.ws.join(store::INTAKE_DB_PATH).exists() {
+    if !is_primary(&work.ws) || !work.ws.join(store::INTAKE_DB_PATH).exists() {
         return Ok(Vec::new());
     }
     let Some(lock) = lock(&work.ws, std::time::Duration::from_secs(0)).await? else { return Ok(Vec::new()) };
@@ -470,7 +472,7 @@ pub(crate) async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<
 /// is recorded `unassigned` with its run in the note. Idempotent: a second
 /// call for the same label event changes nothing.
 pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, gate_event_id: &str, repo: &str, run: i64) -> Result<()> {
-    if !is_primary() {
+    if !is_primary(&work.ws) {
         return Ok(());
     }
     let db = store::open(&work.ws).await?;
@@ -556,7 +558,7 @@ pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
 /// the operator's own goal as words), the rule work start → the
 /// repository's engineer, and the run, started once.
 pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &str) -> Result<crate::work::Run> {
-    anyhow::ensure!(is_primary(), "this machine is not the primary; intake runs on the primary");
+    anyhow::ensure!(is_primary(&work.ws), "this machine is not the primary; intake runs on the primary");
     let _lock = lock(&work.ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;
     let ctx = IntakeCtx::open(work).await?;
     let external = format!("start:{}", uuid::Uuid::new_v4().simple());

@@ -47,6 +47,9 @@ pub struct Settings {
     /// `[instance]`: whether this is a test instance (ADR-049 §6 step 2,
     /// `crate::instance`). Off by default.
     pub instance: crate::instance::InstanceConfig,
+    /// `[swarm]`: the takeover half's reporter and permit (ADR-049 S2). Off
+    /// by default.
+    pub swarm: SwarmConfig,
     /// `[models]`: the one table of models (ADR-049 §4.2, `crate::models`).
     pub models: crate::models::ModelsConfig,
 }
@@ -2976,6 +2979,143 @@ pub fn load_install(workspace_root: &Path) -> Result<InstallConfig> {
     Ok(partial.install)
 }
 
+/// `[swarm]` (ADR-049 package S2): the reporter and the permit of the
+/// takeover half. With `enabled = false` (the default) nothing of it runs or
+/// refuses anything, and every node acts as primary, as before.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// How often the reporter reports.
+    #[serde(default = "d_swarm_report_every")]
+    pub report_every: String,
+    /// Validity that must remain beyond an action's time limit for a permit.
+    #[serde(default = "d_swarm_send_margin")]
+    pub send_margin: String,
+    /// Time limit of one request to the decider, and of the internet probe.
+    #[serde(default = "d_swarm_request_timeout")]
+    pub request_timeout: String,
+    /// The decider's public key (base64 Ed25519; not an identifier).
+    #[serde(default)]
+    pub decider_key: String,
+    /// The reporter's key file (mode 0600, the workspace user's).
+    #[serde(default = "d_swarm_key_file")]
+    pub key_file: String,
+    /// One more public address (`host:port`) the self-check connects to, as
+    /// the internet half of "reaches the decider and one more public address"
+    /// (decision D-S2.1).
+    #[serde(default)]
+    pub internet_probe: String,
+    /// A primary's control ticks must have run within this.
+    #[serde(default = "d_swarm_ticks_within")]
+    pub ticks_within: String,
+    /// A primary's WhatsApp connection must have been up within this.
+    #[serde(default = "d_swarm_whatsapp_within")]
+    pub whatsapp_within: String,
+    /// Every node's own jobs (the generations supervisor) within this.
+    #[serde(default = "d_swarm_jobs_within")]
+    pub jobs_within: String,
+    /// Free space the workspace's disk must have.
+    #[serde(default = "d_swarm_disk_min_free_gb")]
+    pub disk_min_free_gb: u64,
+}
+
+fn d_swarm_report_every() -> String {
+    "5s".into()
+}
+fn d_swarm_send_margin() -> String {
+    "5s".into()
+}
+fn d_swarm_request_timeout() -> String {
+    "3s".into()
+}
+fn d_swarm_key_file() -> String {
+    "~/.config/nucleus/swarm/report.key".into()
+}
+fn d_swarm_ticks_within() -> String {
+    "3m".into()
+}
+fn d_swarm_whatsapp_within() -> String {
+    "10m".into()
+}
+fn d_swarm_jobs_within() -> String {
+    "3m".into()
+}
+fn d_swarm_disk_min_free_gb() -> u64 {
+    5
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("the [swarm] defaults")
+    }
+}
+
+/// `[swarm]`'s durations, parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmTiming {
+    pub report_every: std::time::Duration,
+    pub send_margin: std::time::Duration,
+    pub request_timeout: std::time::Duration,
+    pub ticks_within: std::time::Duration,
+    pub whatsapp_within: std::time::Duration,
+    pub jobs_within: std::time::Duration,
+}
+
+impl SwarmConfig {
+    pub fn timing(&self) -> Result<SwarmTiming> {
+        Ok(SwarmTiming {
+            report_every: parse_duration(&self.report_every).context("report_every")?,
+            send_margin: parse_duration(&self.send_margin).context("send_margin")?,
+            request_timeout: parse_duration(&self.request_timeout).context("request_timeout")?,
+            ticks_within: parse_duration(&self.ticks_within).context("ticks_within")?,
+            whatsapp_within: parse_duration(&self.whatsapp_within).context("whatsapp_within")?,
+            jobs_within: parse_duration(&self.jobs_within).context("jobs_within")?,
+        })
+    }
+
+    /// Checked when `enabled`: the durations, the decider's key, the probe.
+    pub fn validate(&self) -> Result<()> {
+        let t = self.timing()?;
+        if t.request_timeout >= t.report_every {
+            bail!("request_timeout must be shorter than report_every");
+        }
+        if !swarm_proto::keys::valid_public_key(&self.decider_key) {
+            bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");
+        }
+        let probe = self.internet_probe.trim();
+        let ok = probe.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0));
+        if !ok {
+            bail!("internet_probe must be <host>:<port> of one more public address");
+        }
+        Ok(())
+    }
+}
+
+/// `[swarm]`, `[nodes] name` and `[instance] test` as nucleus.toml states
+/// them now, read on their own (the gate and intake ask without loading
+/// every setting). A missing file means the defaults (off).
+pub fn load_swarm(workspace_root: &Path) -> Result<(SwarmConfig, String, bool)> {
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        swarm: SwarmConfig,
+        #[serde(default)]
+        nodes: NodesConfig,
+        #[serde(default)]
+        instance: crate::instance::InstanceConfig,
+    }
+    let path = workspace_root.join("nucleus.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((SwarmConfig::default(), default_node_name(), false)),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let p: Partial = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((p.swarm, p.nodes.name, p.instance.test))
+}
+
 /// `[nodes]` and `[vault_sync]` as `<workspace_root>/nucleus.toml` states
 /// them now, read on their own like [`load_vault_search`], so the dashboard
 /// sees a changed switch without a restart. A missing file means the
@@ -3050,6 +3190,8 @@ struct TomlConfig {
     instance: crate::instance::InstanceConfig,
     #[serde(default)]
     models: crate::models::ModelsConfig,
+    #[serde(default)]
+    swarm: SwarmConfig,
 }
 
 /// Refuse a `nucleus.toml` that still uses the names from before the issue
@@ -3170,6 +3312,9 @@ impl Settings {
         };
         let generations = toml.generations;
         generations.validate(&identity.workspace_root)?;
+        if toml.swarm.enabled {
+            toml.swarm.validate().context("[swarm]")?;
+        }
 
         // ADR-041 layer 2: the write lists of every session profile.
         let mut claude = toml.claude;
@@ -3212,6 +3357,7 @@ impl Settings {
             vault_sync: toml.vault_sync,
             instance: toml.instance,
             models: toml.models,
+            swarm: toml.swarm,
         })
     }
 

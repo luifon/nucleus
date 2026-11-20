@@ -15,6 +15,7 @@ pub mod events;
 pub mod instance;
 pub mod intake;
 pub mod services;
+pub mod swarm;
 pub mod models;
 pub mod node;
 pub mod work;

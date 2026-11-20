@@ -349,7 +349,7 @@ pub async fn tick_inbound(ctx: &Ctx) -> Result<TickReport> {
 pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     let mut r = TickReport::default();
     // Only the primary runs the control jobs (ADR-049 §3.8, review C11-10).
-    if !ctx.cfg.enabled || !crate::intake::is_primary() {
+    if !ctx.cfg.enabled || !crate::intake::is_primary(&ctx.ws) {
         return Ok(r);
     }
     // A test instance has no GitHub source: its repositories are scratch

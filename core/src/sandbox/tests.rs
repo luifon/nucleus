@@ -895,6 +895,8 @@ fn m4_names_tools_load_are_denied_whether_or_not_they_exist() {
         assert!(d.contains(&s(&f.ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-wal")))), "{p:?}");
         // Review C3-01, C3-03: runner processes' private folders.
         assert!(d.contains(&s(&f.ws.join(crate::sandbox::RUNNER_PRIVATE_DIR))), "{p:?}");
+        // ADR-049 S2: the takeover half's per-machine state.
+        assert!(d.contains(&s(&f.ws.join(crate::swarm::SWARM_DIR))), "{p:?}");
     }
     assert!(!w(f.ws.join(REMINDER_COMMANDS_DB_PATH)));
     assert!(w(f.ws.join("memory/reminders.db")));

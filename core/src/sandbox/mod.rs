@@ -698,6 +698,11 @@ impl Sandbox {
             ws.join(format!("{REMINDER_COMMANDS_DB_PATH}-journal")),
             // The runner processes' private folders (review C3-03).
             ws.join(RUNNER_PRIVATE_DIR),
+            // The takeover half's per-machine state (ADR-049 S2): the stored
+            // decider answer, the reporter's record, a promise, the job
+            // runs. A session that could write it could change a node's
+            // permit or self-check.
+            ws.join(crate::swarm::SWARM_DIR),
             // The workspace configuration (ADR-040 refuses writes to it until
             // the settings are sealed).
             ws.join("nucleus.toml"),

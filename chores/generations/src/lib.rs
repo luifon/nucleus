@@ -283,7 +283,13 @@ fn run_sync(cli: Cli) -> Result<()> {
             let cfg = txn::load(&l).ok().flatten().map(|t| t.settings).unwrap_or(cfg);
             let p = Production::new(&l, &cfg)?;
             let loader = || nucleus_core::config::load_generations(&root);
-            supervisor::supervise(&l, &loader, &p.deps())
+            let r = supervisor::supervise(&l, &loader, &p.deps());
+            // ADR-049 S2: the self-check's evidence that this machine's own
+            // jobs run.
+            if r.is_ok() {
+                nucleus_core::swarm::beat::record(&root, nucleus_core::swarm::beat::Beat::Generations);
+            }
+            r
         }
         Cmd::Status { root, dir, json } => {
             let root = resolve_root(root)?;

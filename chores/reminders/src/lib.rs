@@ -245,7 +245,14 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Cmd::History { days, channel, reminder } => {
             history(&workspace_root, days, channel.as_deref(), reminder).await
         }
-        Cmd::Due => due(&settings, &workspace_root).await,
+        Cmd::Due => {
+            let r = due(&settings, &workspace_root).await;
+            // ADR-049 S2: the self-check's evidence that the tick runs.
+            if r.is_ok() {
+                nucleus_core::swarm::beat::record(&workspace_root, nucleus_core::swarm::beat::Beat::RemindersTick);
+            }
+            r
+        }
     }
 }
 

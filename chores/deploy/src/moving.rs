@@ -162,7 +162,7 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// control plane: the writer registry, the node daemon's state, the vault
 /// sync gate's state, the session compaction locks, and the move's own
 /// records.
-pub const LOCAL_DIRS: &[&str] = &["writers.d", "node", "vault_sync", "compaction", "moved-out", "moved-in", "moved-aside"];
+pub const LOCAL_DIRS: &[&str] = &["writers.d", "node", "vault_sync", "compaction", "moved-out", "moved-in", "moved-aside", "swarm"];
 /// Files under `memory/` that belong to this machine. The authorization
 /// epoch is sealed with this machine's approvals key; the target starts its
 /// own epoch. Per-machine databases (review M6): the vault sync ledger

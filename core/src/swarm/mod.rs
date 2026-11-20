@@ -1,8 +1,34 @@
-//! The takeover half on a node (ADR-049 §2): the wire types shared with the
-//! decider ([`wire`], package S1).
+//! The takeover half on a node (ADR-049 §2).
 //!
-//! The decider itself is the `nucleus-decider` binary (`decider/`); the
-//! shared types live in the `swarm-proto` crate so that the decider carries
-//! nothing of nucleus-core.
+//! - [`wire`]: the report, the answer and their signed envelope, shared with
+//!   the decider (package S1; the `swarm-proto` crate).
+//! - [`report`]: the resident reporter and the self-check (package S2).
+//! - [`role`]: the stored answer, this node's role, `is_primary`.
+//! - [`gate`]: the permit every outward action takes (S2; called at every
+//!   outward call site from package S3 on).
+//! - [`beat`]: the job runs the self-check reads.
+//!
+//! The decider itself is the `nucleus-decider` binary (`decider/`). With
+//! `[swarm] enabled = false` (the default) none of this runs or refuses
+//! anything.
 
+pub mod beat;
+pub mod gate;
+pub mod report;
+pub mod role;
 pub mod wire;
+
+/// Per-machine state of the takeover half (never cloned; not writable by
+/// sessions' sandboxes).
+pub const SWARM_DIR: &str = "memory/swarm";
+/// The decider's last answer as stored ([`role::StoredAnswer`]).
+pub const ANSWER_FILE: &str = "memory/swarm/answer.json";
+/// A promise this node made (package S2b writes it; the gate reads it).
+pub const PROMISE_FILE: &str = "memory/swarm/promise.json";
+/// The reporter's last report number and attempt.
+pub const REPORTER_FILE: &str = "memory/swarm/reporter.json";
+/// The job runs ([`beat`]).
+pub const BEATS_DIR: &str = "memory/swarm/beats";
+
+#[cfg(test)]
+mod tests;

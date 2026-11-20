@@ -1,0 +1,342 @@
+//! The reporter (ADR-049 §2.2, §2.3): every `[swarm] report_every` the node
+//! checks itself, sends a signed report about itself to the decider, checks
+//! the answer and stores it. "Each node reports only about itself": the
+//! report names this node only, and nothing here reads another node's
+//! state. A failed request keeps the stored answer, which expires by itself.
+//!
+//! The self-check (decision D-S2.1, [`self_check`]):
+//! - every node: the internet (a TCP connection to `[swarm] internet_probe`
+//!   within the request timeout; reaching the decider is the other half and
+//!   is implicit), the disk (`disk_min_free_gb` free in the workspace), and
+//!   its own jobs (the generations supervisor ran within `jobs_within`);
+//! - a node whose stored answer names it, in addition: the control ticks
+//!   (the reminder tick and the work tick ran within `ticks_within`) and
+//!   WhatsApp (the bot's connection was up within `whatsapp_within`). Each of
+//!   these two is checked only once the node has been named for that long, so
+//!   a node just named is not judged by jobs that ran nowhere before.
+//!
+//! The decider's URL comes from `NUCLEUS_DECIDER_URL` (a public hostname of
+//! the operator's setup, Rule 1). A test instance takes it only from the
+//! workspace's own `.env` and reports only to a test decider (its answers
+//! verify only under the test domain).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use swarm_proto::clock::Clock;
+use swarm_proto::keys::SigningKey;
+use swarm_proto::wire::{self, Answer, Check, CloneInfo, NodeState, Reason, Report, SelfCheck, Signed};
+
+use super::beat::{self, Beat};
+use super::role::{self, Local, StoredAnswer};
+use crate::config::SwarmTiming;
+
+/// What the self-check found (the probes' results).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observed {
+    pub internet: bool,
+    pub disk_free_bytes: Option<u64>,
+    pub jobs_age: Option<Duration>,
+    pub reminders_age: Option<Duration>,
+    pub work_age: Option<Duration>,
+    pub whatsapp_age: Option<Duration>,
+    /// How long the stored answer has named this node (None: it does not).
+    pub named_for: Option<Duration>,
+}
+
+/// The self-check and the state (D-S2.1). Pure.
+pub fn self_check(o: &Observed, t: &SwarmTiming, disk_min_free_gb: u64) -> (SelfCheck, NodeState) {
+    let ok = |b: bool| if b { Check::Ok } else { Check::Failed };
+    let within = |age: Option<Duration>, limit: Duration| age.is_some_and(|a| a <= limit);
+    let internet = ok(o.internet);
+    let disk = ok(o.disk_free_bytes.is_some_and(|b| b >= disk_min_free_gb.saturating_mul(1 << 30)));
+    let jobs = ok(within(o.jobs_age, t.jobs_within));
+    let (ticks, whatsapp) = match o.named_for {
+        None => (Check::NotChecked, Check::NotChecked),
+        Some(named) => (
+            if named < t.ticks_within { Check::NotChecked } else { ok(within(o.reminders_age, t.ticks_within) && within(o.work_age, t.ticks_within)) },
+            if named < t.whatsapp_within { Check::NotChecked } else { ok(within(o.whatsapp_age, t.whatsapp_within)) },
+        ),
+    };
+    let check = SelfCheck { internet, disk, jobs, ticks, whatsapp };
+    let mut why = Vec::new();
+    for (c, r) in [
+        (internet, Reason::NoInternet),
+        (disk, Reason::DiskLow),
+        (jobs, Reason::JobsNotRunning),
+        (ticks, Reason::TicksNotRunning),
+        (whatsapp, Reason::WhatsAppDown),
+    ] {
+        if c == Check::Failed {
+            why.push(r);
+        }
+    }
+    // Package S10 sets may_be_primary to false while the node reconciles.
+    (check, NodeState { working: why.is_empty(), may_be_primary: true, why })
+}
+
+/// The reporter's own record (`memory/swarm/reporter.json`): the last
+/// report number and the last attempt, for `swarm status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReporterState {
+    pub last_seq: u64,
+    pub last_attempt_wall: Option<i64>,
+    pub last_ok_wall: Option<i64>,
+    /// Code-owned word of the last failure.
+    pub last_error: Option<String>,
+}
+
+pub fn load_state(ws: &Path) -> ReporterState {
+    std::fs::read_to_string(ws.join(super::REPORTER_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_state(ws: &Path, s: &ReporterState) -> Result<()> {
+    role::write_private(&ws.join(super::REPORTER_FILE), &serde_json::to_vec(s)?)
+}
+
+/// Where a report goes.
+#[async_trait::async_trait]
+pub trait Transport: Send + Sync {
+    async fn send(&self, report: &Signed) -> Result<Signed, String>;
+}
+
+/// HTTPS (or, on a test instance, plain HTTP to a private address) to
+/// `<url>/v1/report`.
+pub struct Http {
+    client: reqwest::Client,
+    url: String,
+}
+
+impl Http {
+    pub fn new(url: &str, timeout: Duration) -> Result<Http> {
+        let client = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).no_proxy().build()?;
+        Ok(Http { client, url: format!("{}/v1/report", url.trim_end_matches('/')) })
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for Http {
+    async fn send(&self, report: &Signed) -> Result<Signed, String> {
+        let res = self.client.post(&self.url).json(report).send().await.map_err(|_| "decider-unreachable".to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("decider-refused-{}", res.status().as_u16()));
+        }
+        // An answer is small; refuse a large body.
+        let bytes = res.bytes().await.map_err(|_| "decider-unreachable".to_string())?;
+        if bytes.len() > 64 * 1024 {
+            return Err("answer-too-large".into());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "answer-malformed".to_string())
+    }
+}
+
+/// The decider's URL for this instance, or why there is none.
+pub fn decider_url(ws: &Path, test: bool) -> Result<String> {
+    const KEY: &str = "NUCLEUS_DECIDER_URL";
+    let from_file = crate::instance::env_file_value(&ws.join(".env"), KEY);
+    let url = if test {
+        // A test instance reports only to the decider its own .env names.
+        let Some(u) = from_file else { bail!("{KEY} is not set in this test instance's .env") };
+        if std::env::var(KEY).ok().is_some_and(|e| e.trim() != u.trim()) {
+            bail!("{KEY} in the environment differs from this test instance's .env");
+        }
+        u
+    } else {
+        std::env::var(KEY).ok().filter(|v| !v.trim().is_empty()).or(from_file).with_context(|| format!("{KEY} is not set"))?
+    };
+    let u = url.trim().to_string();
+    if !(u.starts_with("https://") || (test && u.starts_with("http://"))) {
+        bail!("{KEY} must be an https:// URL (a test instance may use http:// to a test decider)");
+    }
+    Ok(u)
+}
+
+/// One reporter, with its clock and transport.
+pub struct Reporter<'a> {
+    pub ws: PathBuf,
+    pub local: Local,
+    pub key: SigningKey,
+    pub clock: &'a dyn Clock,
+    pub transport: &'a dyn Transport,
+    /// The sleep-counting clock when the stored answer first named this node
+    /// in this process.
+    pub named_since: Option<Duration>,
+}
+
+/// The result of one round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Round {
+    /// The answer was stored.
+    Stored { primary: Option<String>, term: u64 },
+    /// No answer was stored; the code-owned word says why.
+    Failed(String),
+}
+
+impl Reporter<'_> {
+    fn observe(&self) -> Observed {
+        let now_wall = self.clock.wall_ms();
+        Observed {
+            internet: false, // filled by the caller's probe
+            disk_free_bytes: free_bytes(&self.ws),
+            jobs_age: beat::age(&self.ws, Beat::Generations, now_wall),
+            reminders_age: beat::age(&self.ws, Beat::RemindersTick, now_wall),
+            work_age: beat::age(&self.ws, Beat::WorkTick, now_wall),
+            whatsapp_age: beat::age(&self.ws, Beat::WhatsApp, now_wall),
+            named_for: self.named_since.map(|s| self.clock.now().saturating_sub(s)),
+        }
+    }
+
+    /// One report and its answer. `internet`: the probe's result.
+    pub async fn round(&mut self, internet: bool) -> Result<Round> {
+        let t = self.local.cfg.timing()?;
+        let mut o = self.observe();
+        o.internet = internet;
+        let (self_check, state) = self_check(&o, &t, self.local.cfg.disk_min_free_gb);
+        let stored = role::load(&self.ws).ok().flatten();
+        let mut rs = load_state(&self.ws);
+        // The report number grows across restarts and a lost record.
+        let seq = (rs.last_seq + 1).max(self.clock.wall_ms().max(0) as u64);
+        rs.last_seq = seq;
+        rs.last_attempt_wall = Some(self.clock.wall_ms());
+        save_state(&self.ws, &rs)?;
+        let list_version = stored.as_ref().and_then(|s| wire::open::<Answer>(&self.local.cfg.decider_key, self.local.instance, &s.answer).ok()).map(|a| a.list_version);
+        let report = Report {
+            node: self.local.node.clone(),
+            instance_kind: self.local.instance,
+            seq,
+            sent_at_wall: self.clock.wall_ms(),
+            self_check,
+            state,
+            term_seen: stored.as_ref().map(|s| s.highest_term).unwrap_or(0),
+            list_version,
+            clone: CloneInfo::default(),
+        };
+        let boot_id = self.clock.boot_id();
+        // The send time: the permit is measured from here (§6).
+        let sent_at = self.clock.now();
+        let sent_at_wall = self.clock.wall_ms();
+        let result = self.transport.send(&wire::seal(&self.key, &report)).await;
+        let outcome = match result {
+            Err(word) => Round::Failed(word),
+            Ok(signed) => self.accept(signed, seq, sent_at, sent_at_wall, boot_id, stored.as_ref()),
+        };
+        match &outcome {
+            Round::Stored { primary, .. } => {
+                rs.last_ok_wall = Some(self.clock.wall_ms());
+                rs.last_error = None;
+                if primary.as_deref() == Some(self.local.node.as_str()) {
+                    self.named_since.get_or_insert(sent_at);
+                } else {
+                    self.named_since = None;
+                }
+            }
+            Round::Failed(w) => rs.last_error = Some(w.clone()),
+        }
+        save_state(&self.ws, &rs)?;
+        Ok(outcome)
+    }
+
+    fn accept(&self, signed: Signed, seq: u64, sent_at: Duration, sent_at_wall: i64, boot_id: Option<String>, prev: Option<&StoredAnswer>) -> Round {
+        let Ok(a) = wire::open::<Answer>(&self.local.cfg.decider_key, self.local.instance, &signed) else {
+            return Round::Failed("answer-bad-signature".into());
+        };
+        if a.to != self.local.node || a.seq != seq {
+            return Round::Failed("answer-not-for-this-report".into());
+        }
+        let highest = prev.map(|p| p.highest_term).unwrap_or(0);
+        if a.term < highest {
+            return Round::Failed("answer-lower-term".into());
+        }
+        let Some(boot_id) = boot_id else { return Round::Failed("boot-id-unknown".into()) };
+        let s = StoredAnswer {
+            format: role::ANSWER_FORMAT,
+            answer: signed,
+            sent_at_boot_ms: sent_at.as_millis() as u64,
+            boot_id,
+            sent_at_wall,
+            received_at_wall: self.clock.wall_ms(),
+            highest_term: highest.max(a.term),
+        };
+        match role::store(&self.ws, &s) {
+            Ok(()) => Round::Stored { primary: a.primary, term: a.term },
+            Err(_) => Round::Failed("answer-not-stored".into()),
+        }
+    }
+}
+
+/// Free bytes on the workspace's file system.
+pub fn free_bytes(ws: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(ws.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `s` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+}
+
+/// The internet probe: a TCP connection to `host:port` within `timeout`.
+pub async fn internet(probe: &str, timeout: Duration) -> bool {
+    if probe.trim().is_empty() {
+        return false;
+    }
+    matches!(tokio::time::timeout(timeout, tokio::net::TcpStream::connect(probe.trim())).await, Ok(Ok(_)))
+}
+
+/// What the resident job does with these settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Do nothing (the reason is printed once).
+    Idle(String),
+    Run { url: String },
+}
+
+/// Decide whether the reporter runs: only with `[swarm] enabled`, valid
+/// settings, and (a test instance) a test decider named in its own `.env`.
+pub fn plan(ws: &Path, local: &Local) -> Plan {
+    if !local.cfg.enabled {
+        return Plan::Idle("[swarm] enabled = false: the reporter does nothing".into());
+    }
+    if let Err(e) = local.cfg.validate() {
+        return Plan::Idle(format!("[swarm] settings: {e:#}"));
+    }
+    match decider_url(ws, local.instance == wire::InstanceKind::Test) {
+        Ok(url) => Plan::Run { url },
+        Err(e) => Plan::Idle(format!("{e:#}")),
+    }
+}
+
+/// The resident job (`nucleus swarm report`).
+pub async fn run(ws: &Path) -> Result<()> {
+    let local = Local::load(ws)?;
+    let url = match plan(ws, &local) {
+        Plan::Idle(why) => {
+            println!("swarm report: {why}");
+            // A resident job: stay without doing anything, so that the
+            // service manager does not restart it in a loop.
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        }
+        Plan::Run { url } => url,
+    };
+    let t = local.cfg.timing()?;
+    let key = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;
+    std::fs::create_dir_all(ws.join(super::BEATS_DIR))?;
+    let transport = Http::new(&url, t.request_timeout)?;
+    let clock = swarm_proto::clock::SystemClock;
+    let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport, named_since: None };
+    loop {
+        let started = std::time::Instant::now();
+        let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
+        match r.round(net).await {
+            Ok(Round::Stored { .. }) => {}
+            Ok(Round::Failed(w)) => eprintln!("swarm report: {w}"),
+            Err(e) => eprintln!("swarm report: {e:#}"),
+        }
+        tokio::time::sleep(t.report_every.saturating_sub(started.elapsed())).await;
+    }
+}

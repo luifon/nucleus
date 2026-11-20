@@ -38,6 +38,7 @@ Services (run by launchd):
   models show           the table of models per level and the latest choice per level (ADR-049)
   intake --words -      give work in your own words; intake show lists arrivals (ADR-049)
   services check        one pass of the service watch (the services-check job; ADR-049)
+  swarm status          this node's role, term and permit; swarm report is the swarm-report job (ADR-049)
 
 Operator tools:
   session-search        FTS5 search over session transcripts
@@ -166,6 +167,7 @@ async fn main() -> Result<()> {
             | "models"
             | "intake"
             | "services"
+            | "swarm"
     ) {
         nucleus_core::init_tracing_stderr();
     } else {
@@ -225,6 +227,7 @@ async fn main() -> Result<()> {
         "models" => nucleus_core::cmd::models::run(sub).await,
         "intake" => nucleus_core::cmd::intake::run(sub).await,
         "services" => nucleus_core::cmd::services::run(sub).await,
+        "swarm" => nucleus_core::cmd::swarm::run(sub).await,
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             Ok(())

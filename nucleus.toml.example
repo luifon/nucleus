@@ -718,6 +718,35 @@ max_runtime_hours = 12
 # [install]
 # wait_timeout = "5m"
 
+# ADR-049 takeover half, package S2: the reporter and the permit. Off by
+# default: no reports, every permit given, every node acts as primary (as
+# before). With it on, the swarm-report job reports this node ([nodes] name)
+# to the decider at NUCLEUS_DECIDER_URL (.env) every report_every, and only a
+# node whose stored answer names it, still valid, is primary.
+[swarm]
+enabled = false
+# Durations: <n>s, <n>m or <n>h.
+report_every = "5s"
+# Validity that must remain beyond an action's time limit for a permit.
+send_margin = "5s"
+# Time limit of a request to the decider and of the internet probe.
+request_timeout = "3s"
+# The decider's public key (`nucleus-decider pubkey` on the public machine).
+decider_key = ""
+# The reporter's key (`nucleus swarm keygen`; its public key goes in the
+# decider's [[node]] entry).
+key_file = "~/.config/nucleus/swarm/report.key"
+# One more public address (host:port) the self-check connects to (decision
+# D-S2.1). Required when enabled. Placeholder: a documentation address.
+internet_probe = "203.0.113.10:443"
+# A primary's control ticks (reminders, work) within; its WhatsApp connection
+# up within; every node's own jobs (the generations supervisor) within.
+ticks_within = "3m"
+whatsapp_within = "10m"
+jobs_within = "3m"
+# Free space the workspace's disk must have.
+disk_min_free_gb = 5
+
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout
 # (control plane on the homelab, the Mac as a node) sets this table and the

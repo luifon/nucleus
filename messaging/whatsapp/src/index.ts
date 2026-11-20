@@ -25,6 +25,10 @@ import { INTAKE_HANDLED, ChatEngine } from "./chat_engine.js";
 import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance, requireInstanceCheck } from "./instance.js";
 import { botTransport } from "./file_transport.js";
+import { WhatsAppBeat } from "./swarm_beat.js";
+
+// ADR-049 S2: the self-check's evidence that the connection is up.
+let whatsappBeat: WhatsAppBeat | null = null;
 import { exitCleanlyOnStop } from "./stop.js";
 import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
@@ -665,6 +669,7 @@ async function main() {
   // The outbound drain outlives connections: it keeps the in-flight state
   // of every send and uses the socket of the current connection.
   const secretRules = new SecretRuleSource(config.workspaceRoot);
+  whatsappBeat = new WhatsAppBeat(config.workspaceRoot);
   // ADR-049 §6 step 2: a test instance writes each message to a file and
   // never connects (file_transport.ts botTransport).
   const transport = botTransport(config, {
@@ -690,6 +695,8 @@ async function main() {
     },
     connect: () => connect({ config, store, engine, outbound, plansStore, docStore, jobStore, turnStore, inbound, drain, workStore, sent }),
   });
+  // A test instance's file transport counts as an up connection.
+  if (transport.mode === "file") whatsappBeat.up();
   const drain = new OutboundDrain({
     store: outbound,
     resolveTarget: (target, source, id) => resolveOutboundTarget(target, source, id, config, store, outbound),
@@ -870,6 +877,7 @@ async function connect(bot: Bot): Promise<void> {
     }
     if (connection === "open") {
       log.info({ user: sock.user?.id }, "whatsapp: connected");
+      whatsappBeat?.up();
       // ADR-027: closing an open circuit is worth a diary line; a long
       // outage additionally tells the operator it's over.
       const opened = supervisor.onOpen();
@@ -919,6 +927,7 @@ async function connect(bot: Bot): Promise<void> {
       );
       hasConnectedOnce = true;
     } else if (connection === "close") {
+      whatsappBeat?.down();
       // The link is down: no send starts until the next open (the drain
       // timer is restarted there), and sends that fail now do not count
       // against their rows or the connection-rot exit (outbound_drain.ts).

@@ -266,6 +266,24 @@ throttle = 30
 log = "vault-sync.log"
 
 [[job]]
+name = "swarm-report"
+description = "Nucleus swarm reporter (ADR-049 S2)"
+roles = ["control", "node"]
+notes = """
+ADR-049 package S2: `nucleus swarm report`, resident on every node of the
+swarm's ordered list. Every [swarm] report_every it checks this node (the
+internet probe, the disk, its own jobs; as primary also the control ticks and
+WhatsApp), sends a signed report about this node only to the decider at
+NUCLEUS_DECIDER_URL, and stores the signed answer in memory/swarm/answer.json.
+With [swarm] enabled = false it stays idle and does nothing; a test instance
+reports only to the test decider its own .env names."""
+command = ["{bin}", "swarm", "report"]
+keep_alive = true
+run_at_load = true
+throttle = 30
+log = "swarm-report.log"
+
+[[job]]
 name = "node"
 description = "Nucleus node daemon (ADR-047)"
 roles = ["node"]
