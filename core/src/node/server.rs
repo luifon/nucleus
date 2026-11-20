@@ -557,6 +557,8 @@ pub struct NodeState {
     /// Runs at once (`[nodes] max_sessions`), apart from the connection
     /// permits.
     pub(super) run_slots: Arc<tokio::sync::Semaphore>,
+    /// The data clone's receiving side (ADR-049 S5, `POST /v1/swarm/clone`).
+    clone_receiver: Arc<dyn crate::swarm::receive::CloneReceiver>,
 }
 
 /// One approval ask a hook waits on.
@@ -686,7 +688,15 @@ impl NodeState {
             repo_commands: Vec::new(),
             runs: std::sync::Mutex::new(HashMap::new()),
             run_slots: Arc::new(tokio::sync::Semaphore::new(max_runs)),
+            clone_receiver: Arc::new(crate::swarm::receive::ProcessReceiver),
         })
+    }
+
+    /// The clone route's receiver (tests: a fake).
+    pub fn with_clone_receiver(self: Arc<Self>, r: Arc<dyn crate::swarm::receive::CloneReceiver>) -> Arc<Self> {
+        let mut s = Arc::try_unwrap(self).ok().expect("with_clone_receiver before the state is shared");
+        s.clone_receiver = r;
+        Arc::new(s)
     }
 
     /// Resolve the workers' calls with the node's approval settings.
@@ -1164,6 +1174,64 @@ pub fn placement_route(path: &str) -> bool {
 }
 
 // ── handlers ────────────────────────────────────────────────────────────
+
+/// ADR-049 S5: the data clone's byte stream. The request (authenticated and
+/// signed like every route) names a shared database and the sender's term;
+/// the receiver's checks run before the connection is taken over; then the
+/// route answers 101 and carries the bytes between the connection and the
+/// receiver process (`nucleus swarm receive`) until both close or the
+/// receiver's time limit ends.
+async fn swarm_clone(State(state): State<Arc<NodeState>>, axum::Extension(CallerName(caller)): axum::Extension<CallerName>, mut req: Request) -> Response {
+    use crate::swarm::receive::{pump, CloneRequest, UPGRADE_PROTOCOL};
+    let wants_upgrade = req.headers().get(axum::http::header::UPGRADE).and_then(|v| v.to_str().ok()) == Some(UPGRADE_PROTOCOL);
+    if !wants_upgrade {
+        return err(StatusCode::BAD_REQUEST, format!("the clone route needs `Upgrade: {UPGRADE_PROTOCOL}`"));
+    }
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 4096).await else {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    };
+    let Ok(r) = serde_json::from_slice::<CloneRequest>(&bytes) else {
+        return err(StatusCode::BAD_REQUEST, "not a clone request");
+    };
+    let ws = state.workspace_root.clone();
+    let db = match state.clone_receiver.check(&ws, &r.db, &caller, r.term) {
+        Ok(db) => db,
+        Err(why) => {
+            tracing::warn!(caller = %caller, db = %r.db, why = %why, "node: clone refused");
+            return err(StatusCode::FORBIDDEN, why);
+        }
+    };
+    let mut child = match state.clone_receiver.start(&ws, db, &caller, r.term) {
+        Ok(c) => c,
+        Err(e) => return internal(e),
+    };
+    let limit = state.clone_receiver.limit(&ws);
+    tokio::spawn(async move {
+        let up = match on_upgrade.await {
+            Ok(u) => u,
+            Err(_) => {
+                let _ = child.kill().await;
+                return;
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill().await;
+            return;
+        };
+        let io = hyper_util::rt::TokioIo::new(up);
+        let _ = tokio::time::timeout(limit, pump(io, stdout, stdin)).await;
+        if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+    });
+    axum::response::Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(axum::http::header::CONNECTION, "upgrade")
+        .header(axum::http::header::UPGRADE, UPGRADE_PROTOCOL)
+        .body(axum::body::Body::empty())
+        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response"))
+}
 
 pub(super) fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(ErrorBody { error: msg.into() })).into_response()
@@ -1765,6 +1833,7 @@ pub fn router(state: Arc<NodeState>) -> Router {
         .route("/v1/clones/{id}/collect", post(super::clones::collect))
         .route("/v1/clones/{id}/run", post(super::clones::run).get(super::clones::run_status))
         .route("/v1/clones/{id}", axum::routing::delete(super::clones::delete))
+        .route("/v1/swarm/clone", post(swarm_clone))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_layer))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)

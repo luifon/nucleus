@@ -862,3 +862,60 @@ async fn s4_the_reporter_records_the_named_term() {
     assert_eq!(role::load(f.ws.path()).unwrap().unwrap().named_term, Some(3));
     assert!(role::shared_writes_with(f.ws.path(), &f.local).is_err());
 }
+
+// ── package S5: the receiver's refusals ─────────────────────────────────────
+
+/// Each refusal of the receiver: the swarm off, a database not in the list,
+/// a node that holds a permit, no answer, a sender that is not the primary
+/// this node knows, a lower term; and the one accepted case.
+#[test]
+fn s5_the_receiver_refuses_each_case() {
+    use super::receive::{check, Refusal as R};
+    let f = fx();
+    let ws = f.ws.path();
+    let c = |db: &str, sender: &str, term: u64| check(ws, &f.local, &f.clock, db, sender, term);
+    assert_eq!(c("tasks.db", "node-b", 4), Err(R::NoAnswer));
+    // This node is the primary (holds a permit): never overwritten.
+    store_named(ws, &f.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &f.clock, 3, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 4), Err(R::HoldsPermit { term: 3 }));
+    // A worker of node-b in term 4.
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 2, InstanceKind::Test), &f.clock, 4, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 4), Ok("tasks.db"));
+    assert_eq!(c("tasks.db", "node-b", 9), Ok("tasks.db"), "a higher term is not refused");
+    assert_eq!(c("approvals.db", "node-b", 4), Err(R::NotShared));
+    assert_eq!(c("../tasks.db", "node-b", 4), Err(R::NotShared));
+    assert_eq!(c("tasks.db", "node-c", 4), Err(R::NotThePrimary { sender: "node-c".into(), primary: Some("node-b".into()) }));
+    // A receiver that gets a lower term than the highest it has seen.
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 3, InstanceKind::Test), &f.clock, 6, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 5), Err(R::LowerTerm { term: 5, highest: 6 }));
+    // The old primary of a lower term, after the takeover.
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 7, 4, InstanceKind::Test), &f.clock, 7, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 6), Err(R::LowerTerm { term: 6, highest: 7 }));
+    // The answer names nobody.
+    store_named(ws, &f.k, &answer("node-a", None, 8, 5, InstanceKind::Test), &f.clock, 8, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 8), Err(R::NotThePrimary { sender: "node-b".into(), primary: None }));
+    // A forged answer.
+    let (other, _) = key();
+    store_named(ws, &other, &answer("node-a", Some("node-b"), 9, 6, InstanceKind::Test), &f.clock, 9, Some(3));
+    assert_eq!(c("tasks.db", "node-b", 9), Err(R::NoAnswer));
+    // The swarm off.
+    let off = Local { cfg: crate::config::SwarmConfig::default(), ..f.local.clone() };
+    assert_eq!(check(ws, &off, &f.clock, "tasks.db", "node-b", 9), Err(R::SwarmOff));
+}
+
+/// The clone a worker accepts is refused once it became the primary: a
+/// promotion between two transfers of the same sender.
+#[test]
+fn s5_a_worker_that_becomes_primary_refuses_the_old_primary() {
+    use super::receive::{check, Refusal as R};
+    let f = fx();
+    let ws = f.ws.path();
+    store_named(ws, &f.k, &answer("node-a", Some("node-b"), 4, 1, InstanceKind::Test), &f.clock, 4, None);
+    assert!(check(ws, &f.local, &f.clock, "work.db", "node-b", 4).is_ok());
+    store_named(ws, &f.k, &answer("node-a", Some("node-a"), 5, 2, InstanceKind::Test), &f.clock, 5, Some(5));
+    assert_eq!(check(ws, &f.local, &f.clock, "work.db", "node-b", 4), Err(R::HoldsPermit { term: 5 }));
+    // Its validity ended without a newer answer: still not overwritten by
+    // the lower term.
+    f.clock.advance(120 * S);
+    assert_eq!(check(ws, &f.local, &f.clock, "work.db", "node-b", 4), Err(R::NotThePrimary { sender: "node-b".into(), primary: Some("node-a".into()) }));
+}

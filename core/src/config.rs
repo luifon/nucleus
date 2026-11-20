@@ -3062,6 +3062,24 @@ pub struct SwarmConfig {
     /// Free space the workspace's disk must have.
     #[serde(default = "d_swarm_disk_min_free_gb")]
     pub disk_min_free_gb: u64,
+    /// `sqlite3_rsync` (package S5): its canonical path and SHA-256, checked
+    /// immediately before every start, on both sides of a clone.
+    #[serde(default)]
+    pub rsync_bin: String,
+    #[serde(default)]
+    pub rsync_sha256: String,
+    /// The clone sender's cycle.
+    #[serde(default = "d_swarm_clone_every")]
+    pub clone_every: String,
+    /// The time limit of one database's transfer to one peer; the permit
+    /// must cover it (a transfer that would outlast the permit is not
+    /// started).
+    #[serde(default = "d_swarm_clone_timeout")]
+    pub clone_timeout: String,
+    /// The receiver's time limit for one database (the sender's limit plus
+    /// the time to check and rename).
+    #[serde(default = "d_swarm_receive_timeout")]
+    pub receive_timeout: String,
     /// Package S2b: during a decider outage the primary continues while
     /// every other node of the list promises to take no permit. False: the
     /// strict case only.
@@ -3152,6 +3170,15 @@ fn d_swarm_jobs_within() -> String {
 fn d_swarm_disk_min_free_gb() -> u64 {
     5
 }
+fn d_swarm_clone_every() -> String {
+    "10s".into()
+}
+fn d_swarm_clone_timeout() -> String {
+    "30s".into()
+}
+fn d_swarm_receive_timeout() -> String {
+    "60s".into()
+}
 
 impl Default for SwarmConfig {
     fn default() -> Self {
@@ -3176,6 +3203,9 @@ pub struct SwarmTiming {
     pub control_tick_max: std::time::Duration,
     pub validity: std::time::Duration,
     pub act_max: std::time::Duration,
+    pub clone_every: std::time::Duration,
+    pub clone_timeout: std::time::Duration,
+    pub receive_timeout: std::time::Duration,
 }
 
 impl SwarmTiming {
@@ -3213,6 +3243,9 @@ impl SwarmConfig {
             control_tick_max: parse_duration(&self.control_tick_max).context("control_tick_max")?,
             validity: parse_duration(&self.validity).context("validity")?,
             act_max: parse_duration(&self.act_max).context("act_max")?,
+            clone_every: parse_duration(&self.clone_every).context("clone_every")?,
+            clone_timeout: parse_duration(&self.clone_timeout).context("clone_timeout")?,
+            receive_timeout: parse_duration(&self.receive_timeout).context("receive_timeout")?,
         })
     }
 
@@ -3261,6 +3294,9 @@ impl SwarmConfig {
         }
         if t.validity > std::time::Duration::from_millis(swarm_proto::wire::MAX_VALIDITY_MS) {
             bail!("validity must be at most {} s", swarm_proto::wire::MAX_VALIDITY_MS / 1000);
+        }
+        if t.clone_timeout.is_zero() || t.clone_every.is_zero() || t.receive_timeout <= t.clone_timeout {
+            bail!("clone_every and clone_timeout must be more than 0, and receive_timeout longer than clone_timeout");
         }
         if !swarm_proto::keys::valid_public_key(&self.decider_key) {
             bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");

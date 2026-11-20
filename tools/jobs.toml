@@ -283,6 +283,23 @@ throttle = 30
 log = "swarm-report.log"
 
 [[job]]
+name = "swarm-clone"
+description = "Nucleus data clone sender (ADR-049 S5)"
+roles = ["control", "node"]
+notes = """
+ADR-049 package S5: `nucleus swarm clone run`, resident on every node of the
+swarm's ordered list. While this node holds a permit (it is the primary) it
+clones every changed shared database to every worker every [swarm]
+clone_every with the pinned sqlite3_rsync, carried over the node daemon's
+clone route. With [swarm] enabled = false, or without a permit, it stays idle
+and sends nothing."""
+command = ["{bin}", "swarm", "clone", "run"]
+keep_alive = true
+run_at_load = true
+throttle = 30
+log = "swarm-clone.log"
+
+[[job]]
 name = "node"
 description = "Nucleus node daemon (ADR-047)"
 roles = ["node"]

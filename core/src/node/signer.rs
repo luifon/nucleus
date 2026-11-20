@@ -187,6 +187,8 @@ pub enum Route {
     CloneDelete(String),
     /// A promise request to another node of the swarm (ADR-049 S2b).
     SwarmPromise,
+    /// ADR-049 S5: the data clone's stream to a worker.
+    SwarmClone,
 }
 
 impl Route {
@@ -253,6 +255,7 @@ pub fn route(method: &str, path: &str) -> Option<Route> {
         ("GET", "/v1/health") => return Some(Route::Health),
         ("POST", "/v1/sessions") => return Some(Route::Spawn),
         ("POST", "/v1/swarm/promise") => return Some(Route::SwarmPromise),
+        ("POST", "/v1/swarm/clone") => return Some(Route::SwarmClone),
         _ => {}
     }
     let rest = path.strip_prefix("/v1/sessions/")?;
@@ -351,6 +354,17 @@ pub fn decide(route: &Route, req: &SignRequest, peer_pid: i32, facts: Option<&Ta
         }
         if req.task_id.is_some() {
             bail!("a promise request names no task");
+        }
+        return Ok(());
+    }
+    // ADR-049 S5: a clone request names a shared database and no task. The
+    // receiver's checks are the safety half (it refuses a sender that is not
+    // the primary it knows, a lower term, and while it holds a permit);
+    // package S7 adds the broker's own refusal while this node is not primary.
+    if matches!(route, Route::SwarmClone) {
+        let r: crate::swarm::receive::CloneRequest = serde_json::from_str(&req.body).context("the clone request is not one")?;
+        if crate::swarm::shared::shared_name(&r.db).is_none() {
+            bail!("{} is not a shared database", r.db);
         }
         return Ok(());
     }

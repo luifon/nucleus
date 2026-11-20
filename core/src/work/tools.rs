@@ -42,6 +42,26 @@ impl Pin {
         Ok(Pin { path, sha256 })
     }
 
+    /// A pin from settings (ADR-049 S5): `path` must be the absolute,
+    /// canonical path of a regular file whose SHA-256 is `sha256` now; the
+    /// hash is checked again before every start ([`Pin::command`]).
+    pub fn pinned(path: &Path, sha256: &str) -> Result<Pin> {
+        let want = sha256.trim().to_ascii_lowercase();
+        if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("the pinned SHA-256 of {} is not 64 hex characters", path.display());
+        }
+        if !path.is_absolute() {
+            anyhow::bail!("the pinned path {} is not absolute", path.display());
+        }
+        let canonical = path.canonicalize().with_context(|| format!("resolving {}", path.display()))?;
+        if canonical != path {
+            anyhow::bail!("the pinned path {} is not canonical (it resolves to {})", path.display(), canonical.display());
+        }
+        let p = Pin { path: canonical, sha256: want };
+        p.verify().map_err(|why| anyhow::anyhow!("{why} (the pinned SHA-256 does not match)"))?;
+        Ok(p)
+    }
+
     /// `Err(reason)` when the file changed or cannot be read.
     pub fn verify(&self) -> std::result::Result<(), String> {
         match file_sha256(&self.path) {

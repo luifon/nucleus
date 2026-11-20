@@ -9164,3 +9164,170 @@ writer.
 
 With `[swarm] enabled = false`: none. Every open reads the swarm settings
 once per process and workspace; with the swarm off the stored answer is never read.
+
+## Package S5: the data clone
+
+§2.4 "Normal time" and §2.5 "Each node keeps the file of its last completed
+clone": the primary clones each shared database (package S4's list) to every
+worker with `sqlite3_rsync`. Ruling D-S5.1 with fact F1: the byte stream
+goes over a route of the node daemon, not SSH.
+
+### The transport as built
+
+- **The sender** (`nucleus swarm clone run`, job `swarm-clone`, resident,
+  `roles = ["control", "node"]` as the reporter; generated templates). Every
+  `[swarm] clone_every` (10 s), only while this node holds a permit: for each
+  shared database whose file or log changed (size and modification time of
+  both) and each worker (the nodes of the stored answer's list other than
+  this one that `[nodes] peers` can reach), (1) a local copy with the tool
+  into `memory/swarm/sent/<peer>/<db>` (the kept file), (2) a permit for the
+  transfer's whole limit `[swarm] clone_timeout` (30 s), taken immediately
+  before the transfer (a refused permit ends the cycle; a transfer that
+  would outlast the permit is not started: the permit needs `limit +
+  send_margin` of validity), (3) the push, killed at its limit, (4) the
+  record in the per-machine `memory/swarm.db` (`clones`: peer, database,
+  sent/received, time, term).
+- **The tool's command line**: run in the kept file's folder as
+  `sqlite3_rsync <db> peer:<db> --ssh nucleus-swarm-transport --exe
+  sqlite3_rsync`, with `PATH=<ws>/memory/swarm/bin:/usr/bin:/bin`. The tool
+  builds its remote command through `/bin/sh`; every word on it is from a
+  closed set: the program name (found through `PATH`), the host word
+  `peer`, the remote program word `sqlite3_rsync`, the database's name from
+  the shared list (as origin and replica), the tool's own `-e none`,
+  `--replica`, `2>/dev/null` and its retry's `PATH=` word. The peer's name
+  and the term travel in the environment (`NUCLEUS_CLONE_PEER`,
+  `NUCLEUS_CLONE_TERM`), never on that line. A test runs the real tool
+  through this exact call with a stand-in transport and checks the words and
+  that neither the peer's name nor a path is among them.
+- **The transport program**: `memory/swarm/bin/nucleus-swarm-transport`, a
+  two-line script the sender writes at start that runs this binary's
+  `nucleus swarm transport "$@"`. It accepts only the push form `[-p N] -e
+  none peer [PATH=…] sqlite3_rsync --replica <db> <db> [2>/dev/null]` with a
+  shared database's name (`receive::transport_db`), finds the peer in
+  `[nodes] peers`, opens `POST /v1/swarm/clone` with the signed node
+  protocol (the peer's tailnet identity checked first, the instance kind in
+  the signature and checked by the node), and carries its standard input
+  and output over the connection until both close.
+- **The route** (`node::server` `swarm_clone`): authenticated and signed as
+  every route (the signer broker signs it for a shared database and no
+  task: route `SwarmClone`; package S7 adds its refusal while this node is
+  not primary). The body is `{db, term}`. The receiver's checks run before
+  the connection is taken over; a refusal answers 403 with its text. Then
+  the route answers `101 Switching Protocols` (`Upgrade:
+  nucleus-swarm-clone`), starts `nucleus swarm receive <db> --sender
+  <authenticated caller> --term <t>` with an argument list (no shell; the
+  name from this node's own list; no path from the sender) and carries the
+  bytes between the connection and its standard input and output, at most
+  `[swarm] receive_timeout` (60 s). No SSH, no forced command, no new
+  listener, no new tailnet rule: the daemon's own address and identity
+  checks.
+- **The receiver** (`nucleus swarm receive`): the checks again, then the
+  pinned tool's replica side (`sqlite3_rsync --replica <db> <staging>`,
+  argument list, its standard input and output the stream) into
+  `memory/.swarm-staging-<db>` (the replica's own folder, so the rename is
+  atomic), started from a copy of the current replica so only changed pages
+  travel (a replica with log content is not copied: the clone sends it
+  whole). After a completed sync: `wal_checkpoint(TRUNCATE)`, `journal_mode
+  = DELETE` (one file to rename), `quick_check`, flush, rename over the
+  replica, flush the folder, and the record in `memory/swarm.db`. Any
+  failure (refused, interrupted, killed, the stream cut, a full disk, a file
+  that fails the check) removes the staging file and leaves the replica byte
+  for byte. The replica is a worker's kept file ("last completed clone …
+  received"). Readers of the replica keep their open file across a rename.
+
+### The pin
+
+`[swarm] rsync_bin` (the canonical absolute path) and `rsync_sha256`,
+checked when the sender or receiver starts and immediately before every
+start of the tool (`work::tools::Pin::pinned`, `Pin::command`), on both
+sides. Both sides need 3.50.0 or later: `sqlite3_rsync --version` prints the
+check-in's date, which must be on or after 3.50.0's release date
+(2025-05-29); an older tool or one without a date is refused
+(`rsync-too-old`, `rsync-version-unknown`). Without a pin no clone is sent or
+received (`rsync-not-pinned`).
+
+### The receiver's refusals (the safety half)
+
+`receive::check`, on the route and again in the receiver: the swarm off; a
+database not in this node's shared list; this node holds a permit (a
+primary's copy is never overwritten); no usable stored answer (missing,
+unreadable, another signature, for another node); the sender is not the
+primary the stored answer names (whatever its validity); the sender's term
+is lower than the highest term this node has seen; a return check runs
+(`receive::return_check_running`, package S10's hook, false until then).
+Approvals key and the stores it protects stay per machine (ruling D-S5.3:
+per machine in S4's list, never cloned).
+
+### At promotion (for package S7)
+
+`clone::copy_base` copies every replica to `memory/swarm/base/<db>` (the
+file this node took over with); S7 stops the receiver and calls it.
+
+### The state under `memory/` that is not a database (ruling D-S5.2)
+
+As the plan recommends; S5 builds none of it (the operator configures the
+file-sync tool):
+
+| Item | What happens |
+|---|---|
+| `memory/outbound-staging/` (media of queued messages) | synced by the file-sync tool; a queued media message can fail if the file arrives after its row |
+| `memory/documents/` (files `documents.db` names) | synced by the file-sync tool |
+| `memory/diaries/` | accepted as lost at a takeover (also in transcripts) |
+| `memory/logs/tasks/` | accepted as lost at a takeover (the task rows keep the outcome) |
+| `memory/vault_history.git` | stays with the vault-sync resolver's node (ruling D-S7.2) |
+| `memory/agent-workdirs/`, `memory/work-locks/`, `memory/tasks-stopped-by-install/` | per machine; recreated or transient |
+| `memory/tier2` (when `NUCLEUS_TIER2_DIR` points there) | the file-sync tool, as the Claude memory folder today |
+| `memory/swarm/` (answer, promise, beats, sent, base, bin) and the move's `LOCAL_FILES`/`LOCAL_DIRS` | per machine, never cloned |
+
+### Operator step: install and pin the tool (each machine)
+
+From the official source archive (or the official tools archive for the
+platform), version 3.50.0 or later. The one used for the tests: download
+`https://sqlite.org/2026/sqlite-src-3540100.zip`, check its SHA3-256
+(`openssl dgst -sha3-256`) against the download page
+(`877c6f4996ce7adb368686bce21638de9e3d91534832ad3d9d119037d1bc22ad`;
+SHA-256 `387e7f6cad4797b17848c07d453dc6606917bb356a6cfe5a3abafd38c240c71b`),
+unpack, `<src>/configure` in an empty folder, `make sqlite3_rsync`; install
+the binary root-owned where the workspace user cannot write it (for example
+`/usr/local/lib/nucleus-tools/sqlite3_rsync`); `shasum -a 256` it; set
+`[swarm] rsync_bin` and `rsync_sha256` in `nucleus.toml` (a binary built by
+another compiler has another hash: pin the hash of the file installed on
+that machine). `nucleus swarm clone status` shows the pin.
+
+### Tests, and what is left for the test swarm
+
+On this machine: the transport's closed word form (every refused form); the
+receiver's refusals (each case, a promotion between two transfers, a lower
+term after a takeover); the route through the signed client with a test
+daemon (a refused request starts nothing and returns the reason; an
+accepted one takes over the connection and carries 200 KB both ways; the
+sender seen is the authenticated caller); the staging (20 cuts at
+pseudo-random points, a full disk, a truncated file reported as complete:
+the replica is unchanged byte for byte; a completed clone is one file in
+rollback-journal mode); the sender (changed databases sent with the permit's
+term and the kept file equal to what was sent; unchanged ones skipped; a
+database that appears later; a per-machine database never sent; the permit
+covers the whole limit; a sender that loses its permit mid-cycle sends
+nothing more); the pin (not pinned, wrong hash, not canonical, changed after
+pinning) and the version (too old). With the real tool pinned for the tests
+(`NUCLEUS_TEST_SQLITE3_RSYNC`, built as above in a scratch folder): the
+replica side killed at ten points leaves the replica byte for byte and a
+full run gives the origin's rows; the sender's real call through a stand-in
+transport passes only the closed words and completes. Without the tool both
+are skipped with a message.
+
+Left for the test swarm (two machines): the whole chain over the real daemon
+on two tailnet addresses (the tool, the transport program, the route, the
+receiver process); the acceptance items (1) a reminder added on the Linux
+primary appears on the Mac within two clone intervals, (2) `kill -9` of the
+sender at random points ten times, (3) a Mac promoted while the Linux node
+keeps its private network: no clone changes a Mac database afterwards, (4)
+the cycle time on a copy of the live databases. Steps: install and pin the
+tool on both test instances; set `[nodes] peers`/`callers` both ways and
+`[swarm]` on both; start `swarm-report`, `swarm-clone` and `node` on both;
+then run (1)–(4) and record the times here.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false`: none. The new job `swarm-clone` is installed
+on every role and stays idle; `memory/swarm.db` is created only by a clone.

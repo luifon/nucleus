@@ -826,6 +826,17 @@ outage_notice_after = "30m"
 # waits up to that validity.
 validity = "60s"
 act_max = "40s"
+# The data clone (package S5): sqlite3_rsync, 3.50.0 or later, pinned by its
+# canonical path and SHA-256 on each machine (`shasum -a 256 <path>`); both
+# empty: no clone is sent or received. The sender clones each changed shared
+# database to every worker every clone_every; one transfer may take at most
+# clone_timeout (the permit must cover it); the receiver ends a transfer
+# after receive_timeout.
+rsync_bin = ""
+rsync_sha256 = ""
+clone_every = "10s"
+clone_timeout = "30s"
+receive_timeout = "60s"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

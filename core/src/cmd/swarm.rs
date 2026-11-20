@@ -40,6 +40,39 @@ pub enum Cmd {
     /// name not in the list. The WhatsApp package asks this before it opens
     /// a database while the swarm folder exists.
     Writes { db: String },
+    /// The transport program `sqlite3_rsync` starts as its remote shell
+    /// (package S5; through `memory/swarm/bin/nucleus-swarm-transport`):
+    /// it carries the stream over the node daemon's clone route to the peer
+    /// named in its environment.
+    #[command(hide = true)]
+    Transport {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
+    /// The receiving side of one clone, started by the node daemon's clone
+    /// route with the authenticated sender and its term (package S5).
+    #[command(hide = true)]
+    Receive {
+        db: String,
+        #[arg(long)]
+        sender: String,
+        #[arg(long)]
+        term: u64,
+    },
+    /// The data clone (package S5).
+    Clone {
+        #[command(subcommand)]
+        cmd: CloneCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CloneCmd {
+    /// The resident sender (the `swarm-clone` job). Idle while `[swarm]` is
+    /// off or this node holds no permit.
+    Run,
+    /// The clones this node sent and received, and the pinned tool.
+    Status,
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
@@ -52,7 +85,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let settings = crate::config::Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
-    run_cmd(&ws, cli.cmd).await
+    match cli.cmd {
+        Cmd::Transport { words } => transport(&settings, &words).await,
+        Cmd::Clone { cmd: CloneCmd::Run } => clone_run(&settings, &ws).await,
+        cmd => run_cmd(&ws, cmd).await,
+    }
 }
 
 pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
@@ -63,6 +100,21 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
         }
         Cmd::Report => report::run(ws).await,
         Cmd::Clock => unreachable!("handled before the settings load"),
+        Cmd::Transport { .. } | Cmd::Clone { cmd: CloneCmd::Run } => anyhow::bail!("needs the settings (run through `nucleus swarm`)"),
+        Cmd::Receive { db, sender, term } => {
+            use crate::swarm::receive;
+            let local = Local::load(ws)?;
+            let name = receive::check(ws, &local, &swarm_proto::clock::SystemClock, &db, &sender, term).map_err(|r| anyhow::anyhow!(r.text()))?;
+            let pin = crate::swarm::clone::tool(&local.cfg)?;
+            crate::swarm::clone::check_version(&pin).await?;
+            let limit = local.cfg.timing()?.receive_timeout;
+            receive::receive(ws, name, &receive::ToolReplica { pin }, limit).await?;
+            crate::swarm::store::record(ws, &sender, name, "received", term, None).await
+        }
+        Cmd::Clone { cmd: CloneCmd::Status } => {
+            print!("{}", clone_status(ws).await);
+            Ok(())
+        }
         Cmd::Writes { db } => {
             let Some(store) = crate::swarm::shared::store(&format!("memory/{db}")) else {
                 eprintln!("{db} is not a database of the shared list (core/src/swarm/shared.rs)");
@@ -159,4 +211,94 @@ pub fn status_text(ws: &Path, clock: &dyn swarm_proto::clock::Clock) -> String {
         Err(r) => out.push_str(&format!("permit: no ({})\n", r.text())),
     }
     out
+}
+
+/// `nucleus swarm transport WORDS…`: the database from the tool's words
+/// (a closed form, `receive::transport_db`), the peer and term from the
+/// environment the sender set, the stream over the peer's clone route.
+async fn transport(settings: &crate::config::Settings, words: &[String]) -> Result<()> {
+    use crate::swarm::clone::{ENV_PEER, ENV_TERM};
+    let db = crate::swarm::receive::transport_db(words)?;
+    let peer = std::env::var(ENV_PEER).context("the transport program needs its peer")?;
+    let term: u64 = std::env::var(ENV_TERM).context("the transport program needs its term")?.parse().context("the term is a number")?;
+    let client = crate::node::client::clients(settings)?
+        .into_iter()
+        .find(|c| c.node() == peer)
+        .with_context(|| format!("{peer} is not a peer in [nodes] peers"))?;
+    let up = client.clone_stream(db, term).await?;
+    crate::swarm::receive::pump(up, tokio::io::stdin(), tokio::io::stdout()).await.context("carrying the clone")
+}
+
+/// The resident sender: one cycle every `clone_every` while this node may
+/// clone (a permit); idle otherwise.
+async fn clone_run(settings: &crate::config::Settings, ws: &Path) -> Result<()> {
+    use crate::swarm::clone::{self, LivePermit, PermitSource, Sender, ToolTransfer};
+    let mut said_idle = false;
+    let mut tool: Option<crate::work::tools::Pin> = None;
+    let mut last = std::collections::HashMap::new();
+    let configured: Vec<String> = settings.nodes.peers.iter().map(|p| p.name.clone()).collect();
+    loop {
+        let local = Local::load(ws)?;
+        let every = local.cfg.timing().map(|t| t.clone_every).unwrap_or(Duration::from_secs(10));
+        if !local.cfg.enabled {
+            if !said_idle {
+                eprintln!("swarm clone: [swarm] enabled = false; idle");
+                said_idle = true;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            continue;
+        }
+        let limit = local.cfg.timing()?.clone_timeout;
+        if tool.is_none() {
+            match clone::tool(&local.cfg) {
+                Ok(p) => match clone::check_version(&p).await {
+                    Ok(_) => {
+                        clone::write_transport_script(ws, &std::env::current_exe()?)?;
+                        tool = Some(p);
+                    }
+                    Err(e) => tracing::warn!(err = %format!("{e:#}"), "swarm clone: the tool cannot be used"),
+                },
+                Err(e) => tracing::warn!(err = %format!("{e:#}"), "swarm clone: the tool is not pinned"),
+            }
+        }
+        let permit = LivePermit(ws.to_path_buf());
+        if let (Some(pin), Ok(_)) = (tool.clone(), permit.permit(limit)) {
+            let transfer = ToolTransfer { pin, ws: ws.to_path_buf() };
+            let mut sender = Sender { ws: ws.to_path_buf(), transfer: &transfer, permit: &permit, limit, last: std::mem::take(&mut last) };
+            let peers = clone::workers(ws, &local, &configured);
+            for o in sender.cycle(&peers).await {
+                match o {
+                    clone::Outcome::Failed { peer, db, why } => tracing::warn!(peer, db, why, "swarm clone: failed"),
+                    clone::Outcome::NoPermit { why } => tracing::info!(why, "swarm clone: the permit ended; the cycle stops"),
+                    _ => {}
+                }
+            }
+            last = sender.last;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// `nucleus swarm clone status`: the tool and every recorded clone.
+pub async fn clone_status(ws: &Path) -> String {
+    let mut s = String::new();
+    match Local::load(ws) {
+        Ok(l) if !l.cfg.enabled => s.push_str("swarm: off (no clone is sent or received)\n"),
+        Ok(l) => match crate::swarm::clone::tool(&l.cfg) {
+            Ok(p) => s.push_str(&format!("tool: {} (pinned)\n", p.path.display())),
+            Err(e) => s.push_str(&format!("tool: {e:#}\n")),
+        },
+        Err(e) => s.push_str(&format!("swarm settings: {e:#}\n")),
+    }
+    match crate::swarm::store::list(ws).await {
+        Ok(rows) if rows.is_empty() => s.push_str("no clone recorded\n"),
+        Ok(rows) => {
+            for r in rows {
+                let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(r.at_wall).map(|t| t.to_rfc3339()).unwrap_or_default();
+                s.push_str(&format!("{} {} {} term {} at {at}\n", r.direction, r.db, r.peer, r.term));
+            }
+        }
+        Err(e) => s.push_str(&format!("the clone record cannot be read: {e:#}\n")),
+    }
+    s
 }

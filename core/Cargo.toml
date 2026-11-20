@@ -27,6 +27,9 @@ regex = { workspace = true }
 memchr = "2"
 libc = "0.2"
 reqwest = { workspace = true }
+# ADR-049 S5: the clone route takes over its connection (HTTP upgrade).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # The takeover half's wire types, signatures and clock (ADR-049 S1, S2).
 swarm-proto = { path = "../swarm/proto" }
 ts-rs = { workspace = true }

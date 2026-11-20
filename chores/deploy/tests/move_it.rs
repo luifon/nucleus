@@ -1467,6 +1467,7 @@ fn r3_a_retired_node_refuses_every_moved_database() {
         ("chores/generations/src/snapshot.rs", "restore"),
         ("chores/generations/src/reconcile.rs", "restore"),
         ("chores/deploy/src/moving.rs", "open_ro"),         // the move itself
+        ("core/src/swarm/receive.rs", "admit_db"),          // ADR-049 S5: the clone receiver opens only its staging file, after the restore gate admitted the replica
     ];
     let pat = ["SqliteConnectOptions", "Connection::open", "SqliteConnection::connect", "SqlitePool::connect"];
     for f in rust_sources(&repo) {

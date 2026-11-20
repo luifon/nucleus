@@ -257,6 +257,57 @@ impl NodeClient {
         Ok(Some(serde_json::from_str(&text).with_context(|| format!("node {}: unexpected answer", self.peer.name))?))
     }
 
+    /// ADR-049 S5: open the node's clone route for `db` in `term` and take
+    /// over the connection: the bytes the tool's replica side exchanges.
+    /// The request is signed like every call; the node answers 101 or a
+    /// refusal with its reason.
+    pub async fn clone_stream(&self, db: &str, term: u64) -> Result<reqwest::Upgraded> {
+        use crate::swarm::receive::{CloneRequest, UPGRADE_PROTOCOL};
+        let path = "/v1/swarm/clone";
+        let addr = self.addr()?;
+        self.verify_peer(addr).await?;
+        self.require_same_instance().await?;
+        let bytes = serde_json::to_vec(&CloneRequest { db: db.to_string(), term })?;
+        let signed = self
+            .signer
+            .sign(&SignRequest {
+                target: self.peer.name.clone(),
+                caller: self.caller.clone(),
+                method: "POST".into(),
+                path: path.into(),
+                body: String::from_utf8(bytes.clone()).context("a node request body is JSON")?,
+                task_id: None,
+                test_instance: self.test_instance,
+            })
+            .await
+            .with_context(|| format!("signing a clone request to node {}", self.peer.name))?;
+        let mut req = self
+            .http
+            .post(format!("http://{addr}{path}"))
+            .header(sign::HEADER_CALLER, &self.caller)
+            .header(sign::HEADER_TIMESTAMP, signed.ts.to_string())
+            .header(sign::HEADER_NONCE, &signed.nonce)
+            .header(sign::HEADER_SIGNATURE, &signed.signature)
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, UPGRADE_PROTOCOL)
+            .header("content-type", "application/json")
+            .body(bytes);
+        if self.test_instance {
+            req = req.header(sign::HEADER_INSTANCE, sign::INSTANCE_TEST);
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(15), req.send())
+            .await
+            .with_context(|| format!("node {} did not answer the clone request", self.peer.name))?
+            .with_context(|| format!("calling node {}", self.peer.name))?;
+        if resp.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            let status = resp.status().as_u16();
+            let text: String = resp.text().await.unwrap_or_default().chars().take(MAX_RESPONSE_BYTES.min(4096)).collect();
+            let msg = serde_json::from_str::<ErrorBody>(&text).map(|e| e.error).unwrap_or(text);
+            return Err(anyhow::Error::new(NodeAnswered { node: self.peer.name.clone(), status, message: msg }));
+        }
+        resp.upgrade().await.with_context(|| format!("taking over the connection to node {}", self.peer.name))
+    }
+
     async fn call_some<T: DeserializeOwned>(
         &self,
         method: reqwest::Method,
@@ -648,6 +699,63 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// ADR-049 S5: the clone route through the signed client. A refused
+    /// request gets the receiver's reason and starts nothing; an accepted
+    /// one takes over the connection and carries the bytes both ways (a
+    /// receiver that echoes them back here).
+    #[tokio::test]
+    async fn the_clone_route_takes_over_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Echo {
+            started: std::sync::Mutex<Vec<(String, String, u64)>>,
+        }
+        impl crate::swarm::receive::CloneReceiver for Echo {
+            fn check(&self, _ws: &std::path::Path, db: &str, sender: &str, term: u64) -> std::result::Result<&'static str, String> {
+                if term < 4 {
+                    return Err(format!("clone-refused: term {term} from {sender} is lower than 4"));
+                }
+                crate::swarm::shared::shared_name(db).ok_or_else(|| "clone-refused: not shared".to_string())
+            }
+            fn start(&self, _ws: &std::path::Path, db: &'static str, sender: &str, term: u64) -> Result<tokio::process::Child> {
+                self.started.lock().unwrap().push((db.into(), sender.into(), term));
+                Ok(tokio::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn()?)
+            }
+            fn limit(&self, _ws: &std::path::Path) -> Duration {
+                Duration::from_secs(10)
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let dir = tempfile::tempdir().unwrap();
+            let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+            let (state, _host) = test_node(dir.path(), &signer, 2);
+            let echo = Arc::new(Echo { started: std::sync::Mutex::new(vec![]) });
+            let addr = start(state.with_clone_receiver(echo.clone())).await;
+            let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+            // Refused: the reason, and nothing started.
+            let e = c.clone_stream("tasks.db", 3).await.unwrap_err();
+            let answered = e.downcast_ref::<NodeAnswered>().unwrap();
+            assert_eq!(answered.status, 403);
+            assert!(answered.message.contains("lower than 4"), "{}", answered.message);
+            assert!(c.clone_stream("approvals.db", 9).await.is_err());
+            assert!(echo.started.lock().unwrap().is_empty());
+            // Accepted: the bytes go there and back.
+            let mut up = c.clone_stream("tasks.db", 5).await.unwrap();
+            let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            let (mut r, mut w) = tokio::io::split(&mut up);
+            let send = async {
+                w.write_all(&payload).await.unwrap();
+                w.shutdown().await.unwrap();
+            };
+            let mut back = Vec::new();
+            let recv = async { r.read_to_end(&mut back).await.unwrap() };
+            tokio::join!(send, recv);
+            assert_eq!(back, payload);
+            assert_eq!(echo.started.lock().unwrap().as_slice(), &[("tasks.db".to_string(), "mac".to_string(), 5)], "the sender is the authenticated caller");
+        })
+        .await
+        .expect("time limit");
     }
 
     /// ADR-049 C3: the recorded choice reaches the node; a runner the node

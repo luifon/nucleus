@@ -22,6 +22,9 @@ pub mod promise;
 pub mod report;
 pub mod role;
 pub mod shared;
+pub mod store;
+pub mod clone;
+pub mod receive;
 pub mod wire;
 
 /// Per-machine state of the takeover half (never cloned; not writable by

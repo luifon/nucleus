@@ -65,6 +65,7 @@ pub const STORES: &[Store] = &[
     machine("memory/broker_waits.db", "the login broker runs on each machine (ADR-045)"),
     machine("memory/machine_state.db", "this machine's job watermarks (backup, vault sync)"),
     machine("memory/session_index.db", "the index of this machine's own session transcripts"),
+    machine("memory/swarm.db", "this node's own record of the clones it sent and received (package S5)"),
     machine("memory/usage.db", "built from this machine's own session transcripts and logs (ADR-034)"),
     machine("memory/vault_index.db", "built from this machine's copy of the vault"),
     machine("memory/vault_sync.db", "this machine's vault sync ledger and conflicts"),
