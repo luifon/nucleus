@@ -78,7 +78,7 @@ pub fn possible(kind: ProfileKind) -> &'static [&'static str] {
 /// with `[swarm]` off always given, as before; with it on, only while this
 /// node's stored decider answer names it with enough validity left for
 /// `[swarm] control_tick_max` and no promise runs. `Err` says why.
-pub fn control_permit(ws: &std::path::Path) -> std::result::Result<crate::swarm::gate::Permit, crate::swarm::gate::Refusal> {
+pub fn control_permit(ws: &std::path::Path) -> std::result::Result<crate::swarm::gate::TickPermit, crate::swarm::gate::Refusal> {
     crate::swarm::gate::control_permit(ws)
 }
 
@@ -167,15 +167,23 @@ pub const WORDS_STALE_SECS: i64 = 600;
 /// stops the others: it is counted on the arrival, and after
 /// [`MAX_START_FAILURES`] the arrival fails for good with a needs-you line.
 pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64>) -> Result<Vec<Outcome>> {
-    if let Err(why) = control_permit(&ctx.work.ws) {
-        tracing::info!("intake: no control permit: {}", why.text());
-        return Ok(Vec::new());
-    }
+    let tick = match control_permit(&ctx.work.ws) {
+        Ok(p) => p,
+        Err(why) => {
+            tracing::info!("intake: no control permit: {}", why.text());
+            return Ok(Vec::new());
+        }
+    };
     let t = texts(ctx);
     let mut out = Vec::new();
     for a in store::new_arrivals(&ctx.db).await? {
         if a.origin == Origin::Words.as_str() && Some(a.id) != words {
             continue;
+        }
+        // Review S2-01r: each arrival only while the tick's permit covers it.
+        if let Err(why) = tick.covers_unit() {
+            tracing::info!("intake: the control permit ends ({}); the pass stops", why.text());
+            return Ok(out);
         }
         match assign(ctx, &a).await {
             Ok(Some(o)) => out.push(o),
@@ -200,6 +208,10 @@ pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64
         if a.origin == Origin::Issue.as_str() {
             continue;
         }
+        if let Err(why) = tick.covers_unit() {
+            tracing::info!("intake: the control permit ends ({}); the pass stops", why.text());
+            return Ok(out);
+        }
         match start(ctx, &a, &s).await {
             Ok(o) => out.push(o),
             // Package S3: a wait is not a start failure (none counted).
@@ -220,9 +232,12 @@ pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64
 /// the poll lock; no interpreter (the operator's words are read only by
 /// the call that brought them, and left ones are settled here).
 pub async fn tick(work: &crate::work::pipeline::Ctx) -> Result<Vec<Outcome>> {
-    if let Err(why) = control_permit(&work.ws) {
-        tracing::info!("intake tick: no control permit: {}", why.text());
-        return Ok(Vec::new());
+    match control_permit(&work.ws).and_then(|tick| tick.covers_unit()) {
+        Ok(()) => {}
+        Err(why) => {
+            tracing::info!("intake tick: no control permit: {}", why.text());
+            return Ok(Vec::new());
+        }
     }
     if !work.ws.join(store::INTAKE_DB_PATH).exists() {
         return Ok(Vec::new());
@@ -487,7 +502,7 @@ pub(crate) async fn outside_request(ctx: &IntakeCtx<'_>, a: &Arrival) -> Result<
 /// is recorded `unassigned` with its run in the note. Idempotent: a second
 /// call for the same label event changes nothing.
 pub async fn record_issue(work: &crate::work::pipeline::Ctx, ev: &crate::work::Event, gate_event_id: &str, repo: &str, run: i64) -> Result<()> {
-    if let Err(why) = control_permit(&work.ws) {
+    if let Err(why) = control_permit(&work.ws).and_then(|tick| tick.covers_unit()) {
         tracing::info!("intake: the issue is not recorded, no control permit: {}", why.text());
         return Ok(());
     }
@@ -574,7 +589,7 @@ pub async fn record_alert(work: &crate::work::pipeline::Ctx, ev: &crate::work::E
 /// the operator's own goal as words), the rule work start → the
 /// repository's engineer, and the run, started once.
 pub async fn start_work(work: &crate::work::pipeline::Ctx, repo: &str, goal: &str) -> Result<crate::work::Run> {
-    if let Err(why) = control_permit(&work.ws) {
+    if let Err(why) = control_permit(&work.ws).and_then(|tick| tick.covers_unit()) {
         anyhow::bail!("intake runs on the primary; this node has no control permit: {}", why.text());
     }
     let _lock = lock(&work.ws, std::time::Duration::from_secs(120)).await?.context("intake is busy; try again")?;

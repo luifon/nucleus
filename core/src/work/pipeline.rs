@@ -358,14 +358,24 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
     }
     // Review S2-01: a permit for the tick's maximum duration, which reads
     // the answer's remaining validity and the promise.
-    if let Err(why) = crate::intake::control_permit(&ctx.ws) {
-        tracing::info!("work tick: no control permit: {}", why.text());
-        return Ok(r);
-    }
+    let tick = match crate::intake::control_permit(&ctx.ws) {
+        Ok(p) => p,
+        Err(why) => {
+            tracing::info!("work tick: no control permit: {}", why.text());
+            return Ok(r);
+        }
+    };
+    // Review S2-01r: each unit of the tick starts only while the permit
+    // covers it; the tick ends when it does not.
+    let ends = |why: crate::swarm::gate::Refusal| tracing::info!("work tick: the control permit ends ({}); the tick stops", why.text());
     // A test instance has no GitHub source: its repositories are scratch
     // repositories, and only runs `nucleus work start` created exist there.
     // The spawn guard refuses every gh start anyway; this skips the steps
     // that would try one.
+    if let Err(why) = tick.covers_unit() {
+        ends(why);
+        return Ok(r);
+    }
     let poll_lock = if ctx.test_instance { None } else { try_lock(&ctx.ws, "poll")? };
     if let Some(_l) = poll_lock {
         poll_sources(ctx, force_poll, &mut r).await;
@@ -376,6 +386,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             r.errors.push(format!("looking for reverted pull requests: {e:#}"));
         }
         engineer_outputs(ctx, force_poll, &mut r).await;
+    }
+    if let Err(why) = tick.covers_unit() {
+        ends(why);
+        return Ok(r);
     }
     // Intake (ADR-049 C11): the single entry point of its control job,
     // under its own lock, on a test instance too (review C11-07).
@@ -389,6 +403,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
         if let Err(e) = report_interrupted(ctx).await {
             r.errors.push(format!("reporting interrupted DM messages: {e:#}"));
         }
+    }
+    if let Err(why) = tick.covers_unit() {
+        ends(why);
+        return Ok(r);
     }
     // Mirror maintenance (review P9-07): once a day per mirror, when no run
     // of its repository is active.
@@ -429,6 +447,10 @@ pub async fn tick(ctx: &Ctx, force_poll: bool) -> Result<TickReport> {
             }
         }
         for _ in 0..4 {
+            if let Err(why) = tick.covers_unit() {
+                ends(why);
+                return Ok(r);
+            }
             let run = store::run(&ctx.db, id).await?;
             run_states::step_run(ctx, &run, &mut r).await;
             let after = store::run(&ctx.db, id).await?;

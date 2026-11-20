@@ -8644,3 +8644,148 @@ With `[swarm]` on: every site above waits on a node without a permit;
 `[swarm] validity` and `act_max` must be set consistently with the decider;
 the diagnostic WhatsApp scripts need the bot stopped; a long act asks for a
 long answer first (a delay of one report interval).
+
+## Package S2b, fix round
+
+The review of 7ccb0998 (S2b) and f786735d (the S1/S2 fix round): 4 high,
+1 medium, 7 low, four surviving mutations; and the property test's reach.
+Each high and medium finding has a test that fails without its fix, on
+fake clocks.
+
+### The findings
+
+- **S2b-01 (high), a node outside the primary's list.** Node side: a
+  promise request carries the primary's term and its answer's list version
+  (`PromiseRequest.list_version`); a peer refuses when its own stored answer
+  has another list version (`OtherList`) or when it has stored an answer of a
+  higher term, whoever that answer names (`HigherTerm`); the primary asks
+  every node of its answer's list and continues only on promises of all of
+  them. Decider side: a node new in a list version is named only after the
+  last-named primary reported the new version in a report the decider
+  answered (A9, as before), and only after the hold of the last answer given
+  under the previous list; until that primary reported the new version, no
+  node outside the previous list is named at all. The decider already met
+  the second and third conditions: the list applies only on that report, and
+  every switch to another node waits for the hold of the last answer to the
+  primary, which since package S3 reaches at least as far as every earlier
+  answer's hold (and `takeover_after >= validity + grace`). The consequence:
+  a list change while the primary is cut off from the decider waits; the
+  operator sees it in the decider's history and on the dashboard. Tests:
+  `a_promise_is_refused_for_another_list_a_higher_term_and_an_equal_term_naming_it`,
+  `a_node_that_knows_a_newer_list_stops_the_path_at_until` (the reviewer's
+  timeline: W knows the newer list, P's path ends at its answer's `until`),
+  `a_node_new_in_the_list_waits_for_the_previous_lists_hold` (decider; it
+  documents the rule, since no separate code path implements it).
+- **S2b-02 (high), the round rule.** The path continues only when a
+  complete set of promises of a round arrived before the current deadline
+  (the stored answer's `until` for the first round, the committed `E`
+  after it), on P's own clock; a promise that arrives at or after the
+  deadline ends the path, a refusal ends the renewals (the path runs to the
+  committed `E` and lapses), and a lapsed path is not entered again until a
+  new answer names P. Checked when each promise arrives and again when a
+  permit is computed (`permit_end` leaves the path once `n >= E`). Outage
+  state format 2 (`until_boot_ms`, `end_ms`, `round`, `renewals_ended`, a
+  round per peer). Test:
+  `the_path_continues_only_on_a_complete_set_that_arrived_before_the_deadline`.
+- **S2b-03 (high), the stored length.** A promise record of this boot binds
+  for its own stored length; one of another boot, unreadable or of an
+  unknown format binds for `MAX_PROMISE` (300 s) from the moment it is found
+  on the new clock; `promise_for` is refused above it. Test:
+  `a_stored_promise_refuses_every_permit` (a 300 s record of another boot
+  with `promise_for = 60s` refuses for 300 s; a 200 s record of this boot for
+  200 s).
+- **S2-01r (high), the control tick's permit.** `gate::control_permit`
+  returns a `TickPermit` that the tick keeps; before each unit of work (each
+  arrival of intake, each step of each run and each phase of the work tick,
+  each reminder of the reminders tick, which is now a control tick too) the
+  tick asks `covers_unit()` (the permit still covers `TICK_UNIT_MAX`, 5 s)
+  and ends when it does not. `control_tick_max` must be at most `act_max`,
+  which must fit in a normal answer with the margins. The permit has no
+  accessor that answers yes or no. Test:
+  `every_control_tick_checks_its_permit_before_each_unit` (every function
+  that takes a control permit checks it; the check refuses on a fake clock
+  once less than one unit is left).
+- **S2b-04 (medium), the grace and the length.** The loader refuses
+  `promise_grace < 2ρ·promise_for` and `promise_for > MAX_PROMISE`; the
+  primary counts a peer's promise as lasting at most its own `promise_for`
+  (the smaller of the stated and the configured length) and treats a stated
+  length below what an act needs (`act_max + send_margin + promise_every +
+  promise_grace`) as a refusal. Tests:
+  `a_peers_promise_counts_for_at_most_the_own_length_and_a_short_one_is_refused`,
+  `the_loader_bounds_the_promise_its_grace_and_the_probe` (with
+  `MAX_PROMISE` = 300 s and ρ = 0.1 %, 2ρL is at most 0.6 s, below the
+  smallest grace the duration grammar allows, so the drift check cannot
+  refuse a setting today; it refuses if the bound is raised above 500 s).
+
+Lows: S2b-05 (`role::with_lock`, an `flock` around the load, compare and
+store of the promise and of the stored answer, the term compared with the
+answer stored at that moment; a temporary file name per writer; test
+`two_writers_never_share_a_temporary_file`), S2b-06 (`gate::evaluate` and
+`outage::permit_end` are `pub(super)`; the A7 test checks it), S2b-07 (the
+decider probe's internet check and report within one
+`promise_probe_timeout`, below `promise_every` at load; the peers asked at
+the same time, each `s_i` read before its own send; test
+`the_peers_are_asked_at_the_same_time`), S2b-08 (`PromiseUnreadable`),
+S2b-09 (the property test, below), S2b-10 (the mutations: M3
+`e_counts_from_the_send_not_the_reply`, M5 `a_replayed_reply_is_not_counted`,
+M7 in the refusals test, M9 `the_path_is_entered_only_while_the_answer_is_valid`),
+S1-02r (after a start whose stored T is not of this machine's boot, nobody,
+the stored primary included, is named before the start hold; a T of this
+boot counts as this process's own; test
+`a_restored_state_names_nobody_before_the_start_hold`).
+
+### The conditions, as they are now
+
+A node Q makes a promise to P (it answers "promised") when, in order:
+`[swarm]` is on; the request verifies with P's key from Q's own
+decider-verified answer, in Q's instance kind, is addressed to Q and is within
+60 s of Q's wall clock; Q's boot identity is readable. Q then stores the
+promise first (A8: its length is Q's `promise_for`; a running promise of this
+boot that ends later is kept; under the promise file's lock) and only then
+checks: its probe of the decider fails (within `promise_probe_timeout`); its
+stored answer does not name Q at a term equal to or higher than P's; it has
+not stored an answer of a higher term than P's; its stored answer has the
+same list version as P's request; it is not on its own path. Any failed
+check is a refusal; the stored promise binds Q in every case until its end.
+
+P holds an outage permit for an act of duration `d` at time `n` iff: no
+promise of its own runs (A7); its normal role is not primary; `outage_path`
+is on; `outage.json` is active, of format 2 and of this boot; its stored
+answer verifies, names P, has the term and report number the path was
+entered on, and the path was entered before that answer's `until`; a
+committed `E` exists (the latest round whose complete set of promises of
+every other node of P's list arrived before the deadline), `E = min(s_i +
+min(L_i, promise_for) - promise_grace)`; `n < E`; and `d + send_margin < E -
+n`. A promise that arrives at or after the deadline, `n >= E`, or a refusal
+followed by `E` passing ends the path until a new answer names P.
+
+### Constants
+
+- The maximum validity: `MAX_VALIDITY_MS` = 300 000 (300 s), as before.
+- The maximum promise length: `MAX_PROMISE_MS` = 300 000 (300 s).
+- ρ = 0.1 % (`swarm_proto::wire::RHO`), shared by the decider's and the
+  nodes' load checks.
+
+### The property test's reach (S2b-09)
+
+The random generator's model now has: long delays (a promise request
+delivered to its peer up to 120 s later, with its reply lost; a report whose
+reply is lost after the decider processed it); replays (a peer's earlier
+reply and the decider's earlier answer sent back); drift at its maximum in
+both directions at once (half of the schedules: one clock at 1 + ρ, another
+at 1 − ρ); a partition between two awake nodes that keep their other links;
+a process restart that loses memory while the files remain (a new reporter
+and outage round per step; decider restarts); a fourth node added to the
+decider's list at a random time while answers are lost. A second, directed
+generator builds schedules around the end of a permit, the decider's hold and
+the end of a promise, with offsets of −5, −2, −1, 0, 1, 2 and 5 ms, for two
+and three nodes, at both drift extremes (84 schedules). Counts: see the
+final report.
+
+### Changes for a live instance
+
+With `[swarm]` off: none (the reminders tick's control permit is always
+given). With `[swarm]` on: the outage state of the earlier build reads as no
+path (format 2); `promise_for` above 300 s and `promise_probe_timeout` not
+below `promise_every` are refused at load; a promise record from before an
+update of this build is read as before (format 1, its stored length).

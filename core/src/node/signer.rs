@@ -655,6 +655,7 @@ pub(crate) mod tests {
             to: "node-b".into(),
             instance_kind: crate::swarm::wire::InstanceKind::Test,
             term: 3,
+            list_version: "v".into(),
             sent_at_wall: 0,
             nonce: "n".into(),
         };

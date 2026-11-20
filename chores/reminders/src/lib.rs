@@ -850,6 +850,16 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         return Ok(());
     }
     tracing::info!(count = work.len(), "delivering due reminders");
+    // Review S2-01r: the reminders tick is a control tick: its permit is
+    // checked before each reminder, and the tick ends when it does not
+    // cover one more (the reminders stay due).
+    let tick = match nucleus_core::swarm::gate::control_permit(workspace_root) {
+        Ok(p) => p,
+        Err(why) => {
+            tracing::info!("reminders tick: no control permit: {}", why.text());
+            return Ok(());
+        }
+    };
 
     let mention = settings
         .discord
@@ -859,6 +869,10 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
         .unwrap_or_default();
 
     for (reminder, channels) in work {
+        if let Err(why) = tick.covers_unit() {
+            tracing::info!("reminders tick: the control permit ends ({}); the rest wait for the next tick", why.text());
+            break;
+        }
         let fired_at = Utc::now();
 
         // ADR-024 condition gate: a watcher command decides whether this

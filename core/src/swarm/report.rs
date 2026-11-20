@@ -262,8 +262,22 @@ impl Reporter<'_> {
             highest_term: highest.max(a.term),
             named_since_boot_ms,
         };
-        match role::store(&self.ws, &s) {
-            Ok(()) => Round::Stored { primary: a.primary, term: a.term },
+        // Review S2b-05: the term is compared again with the answer stored
+        // NOW, under the answer file's lock, and the store happens under the
+        // same lock: the node daemon's probe and the resident reporter never
+        // replace a newer answer with an older one.
+        let file = self.ws.join(super::ANSWER_FILE);
+        let stored = role::with_lock(&file, || {
+            let now_highest = role::load(&self.ws).ok().flatten().map(|p| p.highest_term).unwrap_or(0);
+            if a.term < now_highest {
+                return Ok(false);
+            }
+            let s = StoredAnswer { highest_term: s.highest_term.max(now_highest), ..s.clone() };
+            role::store(&self.ws, &s).map(|()| true)
+        });
+        match stored {
+            Ok(true) => Round::Stored { primary: a.primary, term: a.term },
+            Ok(false) => Round::Failed("answer-lower-term".into()),
             Err(_) => Round::Failed("answer-not-stored".into()),
         }
     }
@@ -320,14 +334,23 @@ pub async fn probe(ws: &Path, local: &Local) -> bool {
     let Ok(t) = local.cfg.timing() else { return true };
     let Ok(url) = decider_url(ws, local.instance == wire::InstanceKind::Test) else { return false };
     let Ok(key) = SigningKey::load(&crate::config::expand_home(&local.cfg.key_file)) else { return true };
-    let Ok(transport) = Http::new(&url, t.promise_probe_timeout) else { return false };
+    let Ok(transport) = Http::new(&url, t.promise_probe_timeout / 2) else { return false };
     let clock = swarm_proto::clock::SystemClock;
     let mut r = Reporter { ws: ws.to_path_buf(), local: local.clone(), key, clock: &clock, transport: &transport };
-    let net = internet(&local.cfg.internet_probe, t.promise_probe_timeout).await;
-    match r.round(net).await {
-        Ok(Round::Failed(w)) => w != "decider-unreachable",
-        Ok(Round::Stored { .. }) => true,
-        Err(_) => true,
+    // Review S2b-07: the internet probe and the report together within one
+    // promise_probe_timeout (each gets half), so the asking node's request
+    // (promise_every) does not time out first; a probe that does not finish
+    // counts as "not reached".
+    let half = t.promise_probe_timeout / 2;
+    let probe = async {
+        let net = internet(&local.cfg.internet_probe, half).await;
+        r.round(net).await
+    };
+    match tokio::time::timeout(t.promise_probe_timeout, probe).await {
+        Ok(Ok(Round::Failed(w))) => w != "decider-unreachable",
+        Ok(Ok(Round::Stored { .. })) => true,
+        Ok(Err(_)) => true,
+        Err(_) => false,
     }
 }
 

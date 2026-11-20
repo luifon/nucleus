@@ -484,3 +484,66 @@ fn the_hold_after_a_long_answer_is_the_long_one_also_across_a_restart() {
         assert!(at >= t + 200 * S + 2 * S, "restart {restart}: B named {:?} after the long answer", at - t);
     }
 }
+
+/// Review S1-02r: after a start whose stored T is of another boot (a
+/// restored or older state file), the stored primary is not named before
+/// the start hold either.
+#[test]
+fn a_restored_state_names_nobody_before_the_start_hold() {
+    let mut f = fixture();
+    let d = f.start();
+    f.run(&d, 10, Some(true), Some(true));
+    drop(d);
+    let Load::Ok(mut s) = state::load(&f.cfg.state_file) else { panic!() };
+    s.last_answer_to_primary.as_mut().unwrap().boot_id = Some("boot-0".into());
+    state::store(&f.cfg.state_file, &s).unwrap();
+    let start = f.clock.now();
+    let d = f.restart();
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((a.primary, a.note), (None, Some(Note::RestartWaiting)), "the stored primary waits too");
+    f.clock.advance(62 * S);
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!(a.primary.as_deref(), Some("node-a"), "named after the start hold ({:?})", f.clock.now() - start);
+}
+
+/// Review S2b-01, the decider side: a node new in a list version is named
+/// only after the hold of the last answer given under the previous list
+/// (its validity plus grace) has passed, and only after the primary
+/// reported the new version.
+#[test]
+fn a_node_new_in_the_list_waits_for_the_previous_lists_hold() {
+    let mut f = fixture();
+    let d = f.start();
+    f.run(&d, 10, Some(true), Some(true));
+    drop(d);
+    let c = Node::new("node-c");
+    let mut cfg = f.cfg.clone();
+    cfg.list = vec![NodeKey { name: "node-c".into(), public_key: c.key.public_key_b64() }, f.cfg.list[0].clone(), f.cfg.list[1].clone()];
+    let v = wire::list_version(&cfg.list);
+    let d = Decider::new(cfg.clone(), SigningKey::from_pkcs8(&f.decider_key_der).unwrap(), Arc::new(f.clock.clone()));
+    // node-c ranks first in the new list and works; A has not reported the
+    // new version: node-c is not named.
+    for _ in 0..30 {
+        let ans = f.answer(&d.report(&c.report(&f.clock, true)).unwrap());
+        assert_ne!(ans.primary.as_deref(), Some("node-c"), "the list is not applied while A has not reported it");
+        f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+        f.clock.advance(5 * S);
+    }
+    // A reports the new version: the list applies; its last answer under
+    // the old list was just now, so node-c waits for that answer's hold.
+    let n = f.a.seq.get() + 1;
+    f.a.seq.set(n);
+    let applied_at = f.clock.now();
+    f.answer(&d.report(&f.a.report_with(&f.clock, true, n, Some(v.clone()))).unwrap());
+    let mut first_c = None;
+    for _ in 0..400 {
+        f.clock.advance(5 * S);
+        let ans = f.answer(&d.report(&c.report(&f.clock, true)).unwrap());
+        if ans.primary.as_deref() == Some("node-c") {
+            first_c = Some(f.clock.now());
+            break;
+        }
+    }
+    let at = first_c.expect("node-c is named in the end (it returns first in rank)");
+    assert!(at >= applied_at + 62 * S, "node-c named {:?} after the list applied", at - applied_at);
+}

@@ -5,15 +5,25 @@
 //! entered the path while that answer was still valid (it enters as soon as
 //! one report fails), and (c) it has not lapsed out of the path since that
 //! answer. On the path, every `[swarm] promise_every` P sends a signed
-//! request to every other node of the list in its last answer, recording its
-//! sleep-counting clock at each send (`s_i`). The outage permit ends at
-//! `E = min over peers of (s_i + L_i - promise_grace)` over each peer's
-//! latest promise; P holds an outage permit for an action of duration `d`
-//! at time `n` iff every peer has promised and `n + d + send_margin < E`.
-//! A peer that refuses or does not answer gives no new promise, so the
-//! permit runs out at `E`; once `E` has passed the path lapses and P is in
-//! the strict case until the decider answers again. A report that reaches
-//! the decider ends the path (the normal permit applies).
+//! request (its term and its answer's list version) to every other node of
+//! the list in its last answer, all at the same time, recording its
+//! sleep-counting clock immediately before each send (`s_i`).
+//!
+//! Review S2b-02: the path continues only when a complete set of promises of
+//! a round has ARRIVED before the current deadline, on P's own clock: the
+//! stored answer's `until` for the first round, the committed end `E` after
+//! it. Then `E = min over the round's promises of (s_i + L_i - promise_grace)`
+//! is committed, where `L_i` is the smaller of the peer's stated length and
+//! P's own `promise_for` (review S2b-04); a stated length below what an act
+//! needs (`act_max + send_margin + promise_every + promise_grace`) counts as a
+//! refusal. A promise that arrives at or after the deadline ends the path at
+//! once, and a refusal ends the renewals: the path runs to the committed `E`
+//! and then lapses. Once lapsed, the path is not entered again until a new
+//! answer from the decider names P. P holds an outage permit for an action
+//! of duration `d` at time `n` iff a committed `E` exists and `n + d +
+//! send_margin < E`; `n >= E` ends the path (checked when each promise
+//! arrives and again when a permit is computed). A report that reaches the
+//! decider ends the path (the normal permit applies).
 //!
 //! This is a lease renewed by every other node of the list, used only
 //! during a decider outage (ADR-049 §2.2, §2.3, §2.7 as amended): unanimity,
@@ -36,8 +46,9 @@ use swarm_proto::wire::{self, Answer, PromiseRefusal, PromiseReply, Signed};
 use super::gate::Refusal;
 use super::role::{self, Local};
 
-/// The format this build writes.
-pub const OUTAGE_FORMAT: u32 = 1;
+/// The format this build writes (2: the round rule of review S2b-02; a
+/// state of format 1 reads as no path).
+pub const OUTAGE_FORMAT: u32 = 2;
 
 /// D-S2b.1's message, filled with the primary's name (code-owned).
 pub const OUTAGE_NOTICE: &str = "The decider cannot be reached from any node; Nucleus continues on {primary}.";
@@ -53,6 +64,9 @@ pub struct PeerPromise {
     /// The latest refusal, or "no answer" (`None` with `answered = false`).
     pub last_refusal: Option<PromiseRefusal>,
     pub answered: bool,
+    /// The round of the latest promise (review S2b-02).
+    #[serde(default)]
+    pub round: u64,
 }
 
 impl PeerPromise {
@@ -60,6 +74,12 @@ impl PeerPromise {
     fn end(&self, grace: Duration) -> Option<Duration> {
         self.sent_at_boot_ms.map(|s| (Duration::from_millis(s) + Duration::from_millis(self.length_ms)).saturating_sub(grace))
     }
+}
+
+/// The deadline the next complete set of promises must arrive before: the
+/// committed `E`, or the answer's `until` before the first set.
+fn deadline(s: &OutageState) -> Duration {
+    Duration::from_millis(s.end_ms.unwrap_or(s.until_boot_ms))
 }
 
 /// The one message of an outage (D-S2b.1).
@@ -81,6 +101,18 @@ pub struct OutageState {
     pub answer_seq: u64,
     pub boot_id: String,
     pub entered_at_boot_ms: u64,
+    /// The stored answer's `until` at the entry: the first round's deadline.
+    #[serde(default)]
+    pub until_boot_ms: u64,
+    /// The committed end `E` of the outage permit (review S2b-02).
+    #[serde(default)]
+    pub end_ms: Option<u64>,
+    /// The round number.
+    #[serde(default)]
+    pub round: u64,
+    /// A peer refused: no later promise of this path is counted.
+    #[serde(default)]
+    pub renewals_ended: bool,
     /// The report number of an answer whose path lapsed: no re-entry on it.
     pub lapsed_seq: Option<u64>,
     pub started_wall: i64,
@@ -90,7 +122,11 @@ pub struct OutageState {
 }
 
 pub fn load(ws: &Path) -> OutageState {
-    std::fs::read_to_string(ws.join(super::OUTAGE_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    std::fs::read_to_string(ws.join(super::OUTAGE_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<OutageState>(&t).ok())
+        .filter(|s| s.format == OUTAGE_FORMAT)
+        .unwrap_or_default()
 }
 
 pub fn save(ws: &Path, s: &OutageState) -> Result<()> {
@@ -157,6 +193,10 @@ pub fn on_report_failed(ws: &Path, local: &Local, clock: &dyn Clock) -> bool {
         answer_seq: a.seq,
         boot_id: boot,
         entered_at_boot_ms: now.as_millis() as u64,
+        until_boot_ms: until.as_millis() as u64,
+        end_ms: None,
+        round: 0,
+        renewals_ended: false,
         lapsed_seq: None,
         started_wall: clock.wall_ms(),
         peers,
@@ -165,15 +205,15 @@ pub fn on_report_failed(ws: &Path, local: &Local, clock: &dyn Clock) -> bool {
     save(ws, &state).is_ok()
 }
 
-/// `E` of state `s`: the earliest end of the peers' latest promises, minus
-/// the grace; None while a peer has none.
-pub fn end(s: &OutageState, grace: Duration) -> Option<Duration> {
-    s.peers.iter().map(|p| p.end(grace)).collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().min())
+/// The committed `E` of state `s` (review S2b-02); None before the first
+/// complete set of promises.
+pub fn end(s: &OutageState) -> Option<Duration> {
+    s.end_ms.map(Duration::from_millis)
 }
 
 /// The outage permit's end for this node now, or why it holds none. Read by
 /// the gate after the promise check (A7).
-pub fn permit_end(ws: &Path, local: &Local, clock: &dyn Clock) -> std::result::Result<Duration, Refusal> {
+pub(super) fn permit_end(ws: &Path, local: &Local, clock: &dyn Clock) -> std::result::Result<Duration, Refusal> {
     if !local.cfg.outage_path {
         return Err(Refusal::OutageOff);
     }
@@ -190,9 +230,10 @@ pub fn permit_end(ws: &Path, local: &Local, clock: &dyn Clock) -> std::result::R
     if a.primary.as_deref() != Some(local.node.as_str()) || a.term != s.term || a.seq != s.answer_seq || Duration::from_millis(s.entered_at_boot_ms) >= until {
         return Err(Refusal::NotOnOutagePath);
     }
-    let grace = local.cfg.timing().map_err(|_| Refusal::Settings)?.promise_grace;
-    let e = end(&s, grace).ok_or(Refusal::PeersHaveNotPromised)?;
+    let e = end(&s).ok_or(Refusal::PeersHaveNotPromised)?;
     if clock.now() >= e {
+        // The committed end passed: the path lapses (S2b-02).
+        leave(ws);
         return Err(Refusal::OutageEnded);
     }
     Ok(e)
@@ -205,55 +246,88 @@ pub trait PeerTransport: Send + Sync {
     async fn ask(&self, peer: &str, request: &Signed) -> std::result::Result<Signed, String>;
 }
 
-/// One round on the path: lapse when `E` has passed, otherwise ask every
-/// peer again and record the promises; the notice becomes due after
-/// `outage_notice_after`. Does nothing when this node is not on the path.
+/// One round on the path: lapse when the deadline has passed or the
+/// renewals ended; otherwise ask every peer at once, each `s_i` read
+/// immediately before its own send, and commit a new `E` only when the
+/// round's complete set of promises arrived before the deadline (S2b-02);
+/// a promise that arrives at or after the deadline ends the path. The
+/// notice becomes due after `outage_notice_after`. Does nothing when this
+/// node is not on the path.
 pub async fn round(ws: &Path, local: &Local, clock: &dyn Clock, key: &SigningKey, transport: &dyn PeerTransport) -> Result<()> {
     let mut s = load(ws);
     if !s.active {
         return Ok(());
     }
     let t = local.cfg.timing()?;
-    // (c) the lapse: the permit ran out (or never existed and the answer
-    // expired); the strict case until the decider answers again.
     let now = clock.now();
-    let lapsed = match end(&s, t.promise_grace) {
-        Some(e) => now >= e,
-        None => answer(ws, local, clock).is_none_or(|(_, until)| now >= until),
-    };
-    if lapsed {
-        leave(ws);
+    if now >= deadline(&s) || s.renewals_ended {
+        // (c) the lapse: the deadline passed, or a peer refused and the
+        // committed end is all there is; the strict case until the decider
+        // answers again (a still-running E is kept by the gate until then
+        // only if renewals ended before it: leave at E).
+        if now >= deadline(&s) {
+            leave(ws);
+            return Ok(());
+        }
         return Ok(());
     }
     let Some((a, _)) = answer(ws, local, clock) else {
         leave(ws);
         return Ok(());
     };
-    for i in 0..s.peers.len() {
-        let peer = s.peers[i].node.clone();
-        let Some(peer_key) = a.nodes.iter().find(|n| n.name == peer).map(|n| n.public_key.clone()) else { continue };
-        let req = super::promise::request(local, key, &peer, s.term, clock);
-        let nonce = wire::claimed_node(&req).map(|_| serde_json::from_str::<serde_json::Value>(&req.body).ok()).flatten().and_then(|v| v["nonce"].as_str().map(String::from)).unwrap_or_default();
-        // s_i: the send time on this node's clock (§6).
-        let sent = clock.now();
-        let reply = transport.ask(&peer, &req).await;
-        let p = &mut s.peers[i];
+    let due = deadline(&s);
+    s.round += 1;
+    let r = s.round;
+    // What an ordinary act needs of a promise (review S2b-04).
+    let needed = t.act_max + t.send_margin + t.promise_every + t.promise_grace;
+    let asks = s.peers.iter().map(|p| p.node.clone()).collect::<Vec<_>>().into_iter().map(|peer| {
+        let peer_key = a.nodes.iter().find(|n| n.name == peer).map(|n| n.public_key.clone());
+        let req = super::promise::request(local, key, &peer, s.term, &a.list_version, clock);
+        let nonce = serde_json::from_str::<serde_json::Value>(&req.body).ok().and_then(|v| v["nonce"].as_str().map(String::from)).unwrap_or_default();
+        async move {
+            // s_i: this peer's send time on this node's clock (§6), read
+            // immediately before its own send.
+            let sent = clock.now();
+            let reply = transport.ask(&peer, &req).await;
+            let arrived = clock.now();
+            (peer, peer_key, nonce, sent, arrived, reply)
+        }
+    });
+    let results = futures::future::join_all(asks).await;
+    for (peer, peer_key, nonce, sent, arrived, reply) in results {
+        let Some(p) = s.peers.iter_mut().find(|p| p.node == peer) else { continue };
         p.answered = false;
-        let Ok(signed) = reply else { continue };
-        let Ok(r) = wire::open::<PromiseReply>(&peer_key, local.instance, &signed) else { continue };
-        if r.node != peer || r.to != local.node || r.term != s.term || r.nonce != nonce {
+        let (Some(peer_key), Ok(signed)) = (peer_key, reply) else { continue };
+        let Ok(rep) = wire::open::<PromiseReply>(&peer_key, local.instance, &signed) else { continue };
+        if rep.node != peer || rep.to != local.node || rep.term != s.term || rep.nonce != nonce {
             continue;
         }
         p.answered = true;
-        p.last_refusal = r.refused;
-        if let (None, Some(ms)) = (r.refused, r.promised_ms) {
-            p.sent_at_boot_ms = Some(sent.as_millis() as u64);
-            p.length_ms = ms;
+        p.last_refusal = rep.refused;
+        match (rep.refused, rep.promised_ms) {
+            (None, Some(ms)) if Duration::from_millis(ms) >= needed => {
+                // A promise that arrived at or after the deadline: the round
+                // cannot complete in time; the path ends (S2b-02).
+                if arrived >= due {
+                    leave(ws);
+                    return Ok(());
+                }
+                p.round = r;
+                p.sent_at_boot_ms = Some(sent.as_millis() as u64);
+                p.length_ms = ms.min(t.promise_for.as_millis() as u64);
+            }
+            // A refusal, or a promise too short to cover an act: no later
+            // promise of this path counts.
+            _ => s.renewals_ended = true,
         }
     }
     // A message stopped by a promise this node made meanwhile.
     if !load(ws).active {
         return Ok(());
+    }
+    if !s.renewals_ended && !s.peers.is_empty() && s.peers.iter().all(|p| p.round == r) {
+        let e = s.peers.iter().filter_map(|p| p.end(t.promise_grace)).min();
+        s.end_ms = e.map(|e| e.as_millis() as u64);
     }
     if s.notice.is_none() && now.saturating_sub(Duration::from_millis(s.entered_at_boot_ms)) >= t.outage_notice_after {
         s.notice = Some(OutageNotice {

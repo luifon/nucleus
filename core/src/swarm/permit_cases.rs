@@ -191,16 +191,24 @@ fn case(name: &str, s: &Settings, answer: Option<String>, promise: Option<String
 
 fn outage_state(peers_promised: bool, entered_ago_ms: u64) -> String {
     let peer = if peers_promised {
-        json!({ "node": "node-b", "sent_at_boot_ms": NOW - 1_000, "length_ms": 60_000, "last_refusal": null, "answered": true })
+        json!({ "node": "node-b", "sent_at_boot_ms": NOW - 1_000, "length_ms": 60_000, "last_refusal": null, "answered": true, "round": 1 })
     } else {
-        json!({ "node": "node-b", "sent_at_boot_ms": null, "length_ms": 0, "last_refusal": null, "answered": false })
+        json!({ "node": "node-b", "sent_at_boot_ms": null, "length_ms": 0, "last_refusal": null, "answered": false, "round": 0 })
     };
+    let end = peers_promised.then_some(NOW - 1_000 + 60_000 - 2_000);
     json!({
-        "format": 1, "active": true, "term": 3, "answer_seq": 7, "boot_id": BOOT,
-        "entered_at_boot_ms": NOW - entered_ago_ms, "lapsed_seq": null, "started_wall": 0,
+        "format": super::outage::OUTAGE_FORMAT, "active": true, "term": 3, "answer_seq": 7, "boot_id": BOOT,
+        "entered_at_boot_ms": NOW - entered_ago_ms, "until_boot_ms": NOW - 1_000, "end_ms": end, "round": 1,
+        "renewals_ended": false, "lapsed_seq": null, "started_wall": 0,
         "peers": [peer], "notice": null
     })
     .to_string()
+}
+
+fn outage_state_ended() -> String {
+    let mut v: Value = serde_json::from_str(&outage_state(true, 30_000)).unwrap();
+    v["end_ms"] = json!(NOW - 1);
+    v.to_string()
 }
 
 /// Every case, with its expected result as the Rust gate decides it.
@@ -288,6 +296,24 @@ pub fn build() -> (String, Vec<Case>) {
         case("an ended promise refuses nothing", &on, Some(g.primary(1_000, 60_000)), Some(promise(BOOT, 70_000, 60_000)), None, 20_000, None),
         case("a promise of an earlier boot", &on, Some(g.primary(1_000, 60_000)), Some(promise("boot-0", 1_000, 60_000)), None, 20_000, None),
         case("an unreadable promise", &on, Some(g.primary(1_000, 60_000)), Some("[]".into()), None, 20_000, None),
+        case(
+            "a promise of this boot binds for its stored length",
+            &on,
+            Some(g.primary(1_000, 60_000)),
+            Some(promise(BOOT, 100_000, 200_000)),
+            None,
+            20_000,
+            None,
+        ),
+        case(
+            "the outage path past its committed end",
+            &on,
+            Some(g.primary(61_000, 60_000)),
+            None,
+            Some(outage_state_ended()),
+            20_000,
+            None,
+        ),
         case("an ordinary permit above act_max", &on, Some(g.primary(1_000, 60_000)), None, None, 41_000, None),
         case("a long act on a normal answer asks for a long one", &on, Some(g.primary(1_000, 60_000)), None, None, 90_000, Some("wa-media-1")),
         case("a long act on a long answer: granted", &on, Some(g.primary(1_000, 103_000)), None, None, 90_000, Some("wa-media-1")),
@@ -381,6 +407,7 @@ mod tests {
             "expired",
             "promise-running",
             "promise-other-boot",
+            "promise-unreadable",
             "act-too-long",
             "long-answer-pending",
             "long-act-waits-for-decider",

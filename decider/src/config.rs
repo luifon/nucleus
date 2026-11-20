@@ -84,7 +84,7 @@ fn d_body() -> usize {
 
 /// The largest clock-rate difference the timing check allows for
 /// (assumption A1).
-pub const RHO: f64 = 0.001;
+pub const RHO: f64 = swarm_proto::wire::RHO;
 
 /// Assumption A1 for these values: `v(1 + rho) < (v + g)(1 - rho)`.
 pub fn drift_covered(validity: Duration, grace: Duration) -> bool {

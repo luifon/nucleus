@@ -14,10 +14,16 @@
 //! store is impossible.
 //!
 //! Every permit reads the promise first ([`check`], assumption A7). A
-//! promise stored in another boot, or a file that cannot be read, counts as
-//! running for a full L from the moment it is read: the boot clock started
-//! again, so the elapsed time is unknown (the record is rewritten with this
-//! boot and now).
+//! promise of this boot binds for its own stored length. A promise stored in
+//! another boot, or a file that cannot be read or is of an unknown format,
+//! counts as running for `MAX_PROMISE` from the moment it is read (review
+//! S2b-03): the boot clock started again and a setting may have changed, so
+//! the elapsed time and the length are unknown (the record is rewritten with
+//! this boot and now).
+//!
+//! Review S2b-01: Q also refuses when it has stored an answer of a higher
+//! term than P's (whoever it names) and when its stored answer's list
+//! version differs from the one P's request carries.
 
 use std::path::Path;
 use std::time::Duration;
@@ -69,40 +75,46 @@ pub fn store(ws: &Path, p: &PromiseRecord) -> Result<()> {
 }
 
 /// The stored promise's effect now (assumption A7): Err when it forbids
-/// every permit. `length` is L, for a promise of another boot or an
-/// unreadable record, which then runs a full L from now (the record is
-/// rewritten; when it cannot be, the permit is refused all the same).
-pub fn check(ws: &Path, clock: &dyn Clock, length: Duration) -> std::result::Result<(), Refusal> {
+/// every permit. A record of this boot binds until its own end (its stored
+/// length, review S2b-03). A record of another boot, or one that cannot be
+/// read or is of an unknown format, binds for [`MAX_PROMISE`] from now (the
+/// longest promise any setting allows: its length on the old clock cannot be
+/// trusted); the record is rewritten with this boot and now, and when it
+/// cannot be, the permit is refused all the same.
+pub fn check(ws: &Path, clock: &dyn Clock) -> std::result::Result<(), Refusal> {
     let now = clock.now();
     let boot = clock.boot_id();
-    let usable = match load(ws) {
-        Ok(None) => return Ok(()),
-        Ok(Some(p)) if boot.as_deref() == Some(p.boot_id.as_str()) => Some(p),
-        _ => None,
-    };
-    let p = match usable {
-        Some(p) => p,
-        None => {
-            // Another boot, an unreadable record, or no boot id: a full L
-            // from now.
-            let Some(boot) = boot else { return Err(Refusal::PromiseOtherBoot) };
-            let p = PromiseRecord {
-                format: PROMISE_FORMAT,
-                boot_id: boot,
-                made_at_boot_ms: now.as_millis() as u64,
-                length_ms: length.as_millis() as u64,
-                to: String::new(),
-                to_term: 0,
-            };
-            let _ = store(ws, &p);
-            return Err(Refusal::PromiseOtherBoot);
-        }
-    };
-    if now < p.end() {
-        return Err(Refusal::PromiseRunning { remaining: p.end() - now });
-    }
-    Ok(())
+    let file = ws.join(super::PROMISE_FILE);
+    let decided = role::with_lock(&file, || {
+        let (usable, unreadable) = match load(ws) {
+            Ok(None) => return Ok(Ok(())),
+            Ok(Some(p)) if boot.as_deref() == Some(p.boot_id.as_str()) => (Some(p), false),
+            Ok(Some(_)) => (None, false),
+            Err(()) => (None, true),
+        };
+        let p = match usable {
+            Some(p) => p,
+            None => {
+                let Some(boot) = boot.clone() else { return Ok(Err(Refusal::PromiseOtherBoot)) };
+                let p = PromiseRecord {
+                    format: PROMISE_FORMAT,
+                    boot_id: boot,
+                    made_at_boot_ms: now.as_millis() as u64,
+                    length_ms: MAX_PROMISE.as_millis() as u64,
+                    to: String::new(),
+                    to_term: 0,
+                };
+                let _ = store(ws, &p);
+                return Ok(Err(if unreadable { Refusal::PromiseUnreadable } else { Refusal::PromiseOtherBoot }));
+            }
+        };
+        Ok(if now < p.end() { Err(Refusal::PromiseRunning { remaining: p.end() - now }) } else { Ok(()) })
+    });
+    decided.unwrap_or(Err(Refusal::PromiseUnreadable))
 }
+
+/// The longest promise (`swarm_proto::wire::MAX_PROMISE_MS`).
+pub const MAX_PROMISE: Duration = Duration::from_millis(swarm_proto::wire::MAX_PROMISE_MS);
 
 /// The decider-signed answer this node holds and the public key it lists
 /// for `node` (the one source of the peers' keys).
@@ -138,27 +150,38 @@ where
         bail!("the promise request is outside the time window");
     }
     let boot = clock.boot_id().context("this machine's boot identity cannot be read")?;
-    // A8: store first; a running promise that ends later is kept.
-    let now = clock.now();
-    let mut p = PromiseRecord {
-        format: PROMISE_FORMAT,
-        boot_id: boot.clone(),
-        made_at_boot_ms: now.as_millis() as u64,
-        length_ms: t.promise_for.as_millis() as u64,
-        to: req.node.clone(),
-        to_term: req.term,
-    };
-    if let Ok(Some(old)) = load(ws) {
-        if old.boot_id == boot && old.end() > p.end() {
-            p = old;
+    // A8: store first; a running promise that ends later is kept. Under the
+    // promise file's lock (review S2b-05): two requests never interleave
+    // their load, compare and store.
+    role::with_lock(&ws.join(super::PROMISE_FILE), || {
+        let now = clock.now();
+        let mut p = PromiseRecord {
+            format: PROMISE_FORMAT,
+            boot_id: boot.clone(),
+            made_at_boot_ms: now.as_millis() as u64,
+            length_ms: t.promise_for.as_millis() as u64,
+            to: req.node.clone(),
+            to_term: req.term,
+        };
+        if let Ok(Some(old)) = load(ws) {
+            if old.boot_id == boot && old.end() > p.end() {
+                p = old;
+            }
         }
-    }
-    store(ws, &p)?;
+        store(ws, &p)
+    })?;
     // Then the checks.
+    let mine = stored_answer(ws, local);
     let refused = if probe().await {
         Some(PromiseRefusal::ReachesDecider)
     } else if names_me_at_or_above(ws, local, clock, req.term) {
         Some(PromiseRefusal::NamesMe)
+    } else if mine.as_ref().is_some_and(|(_, highest)| *highest > req.term) {
+        // Review S2b-01: an answer of a higher term, whoever it names.
+        Some(PromiseRefusal::HigherTerm)
+    } else if mine.as_ref().is_none_or(|(a, _)| a.list_version != req.list_version) {
+        // Review S2b-01: the requester's list is not this node's.
+        Some(PromiseRefusal::OtherList)
     } else if super::outage::on_path(ws) {
         Some(PromiseRefusal::OnPath)
     } else {
@@ -190,14 +213,31 @@ fn names_me_at_or_above(ws: &Path, local: &Local, clock: &dyn Clock, term: u64) 
     }
 }
 
-/// A promise request from `local` to `peer` under term `term`.
-pub fn request(local: &Local, key: &SigningKey, peer: &str, term: u64, clock: &dyn Clock) -> Signed {
+/// This node's stored, verified answer and the highest term it has stored.
+fn stored_answer(ws: &Path, local: &Local) -> Option<(Answer, u64)> {
+    let stored = role::load(ws).ok().flatten()?;
+    let a: Answer = wire::open(&local.cfg.decider_key, local.instance, &stored.answer).ok()?;
+    let highest = stored.highest_term.max(a.term);
+    Some((a, highest))
+}
+
+/// A promise request from `local` to `peer` under term `term` and list
+/// version `list_version` (of the answer the request serves under).
+pub fn request(local: &Local, key: &SigningKey, peer: &str, term: u64, list_version: &str, clock: &dyn Clock) -> Signed {
     let nonce = {
         use ring::rand::SecureRandom;
         let mut b = [0u8; 16];
         ring::rand::SystemRandom::new().fill(&mut b).expect("system random");
         b.iter().map(|x| format!("{x:02x}")).collect::<String>()
     };
-    let r = PromiseRequest { node: local.node.clone(), to: peer.into(), instance_kind: local.instance, term, sent_at_wall: clock.wall_ms(), nonce };
+    let r = PromiseRequest {
+        node: local.node.clone(),
+        to: peer.into(),
+        instance_kind: local.instance,
+        term,
+        list_version: list_version.to_string(),
+        sent_at_wall: clock.wall_ms(),
+        nonce,
+    };
     wire::seal(key, &r)
 }

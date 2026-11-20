@@ -125,7 +125,15 @@ impl Decider {
                 Err(note)
             }
         };
-        let live = Live { started_at: clock.now(), last_answer_to_primary: None };
+        // Review S1-02r: a stored T of this machine's boot is on this clock:
+        // the hold after this start can count from it, and the stored
+        // primary may be named again at once; any other T is unknown here.
+        let t = state.as_ref().ok().and_then(|s| s.last_answer_to_primary.clone()).filter(|t| t.boot_id.is_some() && t.boot_id == clock.boot_id());
+        let live = Live {
+            started_at: clock.now(),
+            last_answer_to_primary: t.as_ref().map(|t| Duration::from_millis(t.boot_ms)),
+            t_this_boot: t.is_some(),
+        };
         Decider { cfg, key, clock, inner: Mutex::new(Inner { state, live, seen: BTreeMap::new(), buckets: HashMap::new() }) }
     }
 

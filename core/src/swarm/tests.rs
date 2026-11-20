@@ -221,15 +221,27 @@ fn a_stored_promise_refuses_every_permit() {
     assert_eq!(f.permit(0), Err(Refusal::PromiseRunning { remaining: 20 * S }));
     f.clock.advance(20 * S);
     assert!(f.permit(0).is_ok(), "an ended promise of this boot does not refuse");
-    // S2b (A8): a promise of another boot, or an unreadable record, runs a
-    // full L (60 s) from the moment it is read.
-    promise("boot-0", Duration::ZERO, 20);
+    // S2b (A8) and review S2b-03: a promise of another boot, or an
+    // unreadable record, binds for MAX_PROMISE (300 s) from the moment it is
+    // read, whatever promise_for says now (a lowered setting and a reboot
+    // must not shorten it).
+    promise("boot-0", Duration::ZERO, 300);
     assert_eq!(f.permit(0), Err(Refusal::PromiseOtherBoot));
-    assert_eq!(f.permit(0), Err(Refusal::PromiseRunning { remaining: 60 * S }), "rewritten for this boot");
-    f.clock.advance(60 * S);
+    assert_eq!(f.permit(0), Err(Refusal::PromiseRunning { remaining: 300 * S }), "rewritten for this boot with the longest length");
+    f.clock.advance(300 * S);
+    f.primary();
+    assert!(f.permit(0).is_ok());
+    // A record of this boot binds for its own stored length, not the
+    // current setting (60 s): 200 s here.
+    promise("boot-1", f.clock.now(), 200);
+    f.clock.advance(100 * S);
+    f.primary();
+    assert_eq!(f.permit(0), Err(Refusal::PromiseRunning { remaining: 100 * S }));
+    f.clock.advance(100 * S);
+    // Review S2b-08: an unreadable record has its own refusal.
     std::fs::write(f.ws.path().join(super::PROMISE_FILE), "garbage").unwrap();
-    assert_eq!(f.permit(0), Err(Refusal::PromiseOtherBoot));
-    f.clock.advance(59 * S);
+    assert_eq!(f.permit(0), Err(Refusal::PromiseUnreadable));
+    f.clock.advance(299 * S);
     assert!(matches!(f.permit(0), Err(Refusal::PromiseRunning { .. })));
 }
 
@@ -655,4 +667,28 @@ fn a_placement_is_accepted_only_from_the_named_primary() {
     let (other, _) = key();
     store(f.ws.path(), &other, &answer("node-a", Some("node-b"), 5, 3, InstanceKind::Test), &f.clock, 5);
     assert_eq!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-b"), Err(Refusal::BadSignature));
+}
+
+
+/// Reviews S2b-03, S2b-04, S2b-07: the settings loader's bounds.
+#[test]
+fn the_loader_bounds_the_promise_its_grace_and_the_probe() {
+    let ok = |extra: &str| {
+        let (k, _) = key();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("nucleus.toml"),
+            format!("[swarm]\nenabled = true\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n{extra}", k.public_key_b64()),
+        )
+        .unwrap();
+        Local::load(d.path()).unwrap().cfg.validate().map_err(|e| e.to_string())
+    };
+    assert!(ok("").is_ok(), "{:?}", ok(""));
+    assert!(ok("promise_for = \"301s\"\npromise_grace = \"2s\"\n").unwrap_err().contains("at most 300 s"));
+    // 2 × 0.001 × 300 s = 0.6 s: with promise_for at its bound, the
+    // smallest grace the duration grammar allows (1 s) passes the drift
+    // check; the check refuses only if MAX_PROMISE is raised above 500 s.
+    assert!(ok("promise_for = \"300s\"\npromise_grace = \"1s\"\n").is_ok());
+    assert!(ok("promise_for = \"300s\"\npromise_grace = \"2s\"\n").is_ok());
+    assert!(ok("promise_probe_timeout = \"5s\"\n").unwrap_err().contains("promise_probe_timeout must be shorter than promise_every"));
 }

@@ -40,6 +40,11 @@ const PROMISE_FORMAT = 1;
 const LONG_FORMAT = 1;
 /** swarm_proto::wire::MAX_VALIDITY_MS */
 export const MAX_VALIDITY_MS = 300_000;
+/** swarm_proto::wire::MAX_PROMISE_MS: an unusable promise record binds
+ *  for this long (review S2b-03). */
+export const MAX_PROMISE_MS = 300_000;
+/** outage::OUTAGE_FORMAT */
+const OUTAGE_FORMAT = 2;
 /** swarm::long_act::REQUEST_LIFE */
 const LONG_REQUEST_LIFE_MS = 120_000;
 
@@ -299,26 +304,27 @@ function writePrivate(file: string, text: string): void {
   fs.renameSync(tmp, file);
 }
 
-/** promise::check: a running promise refuses; one of another boot or an
- *  unreadable one is replaced by a full promise from now and refuses. */
-function checkPromise(ws: string, s: SwarmSettings, clock: ClockReading): Refusal | null {
+/** promise::check: a record of this boot binds until its own end (its
+ *  stored length); one of another boot, unreadable or of an unknown format
+ *  is replaced by a promise of MAX_PROMISE_MS from now and refuses
+ *  (review S2b-03, S2b-08). */
+function checkPromise(ws: string, _s: SwarmSettings, clock: ClockReading): Refusal | null {
   const r = readJson(path.join(ws, PROMISE_FILE));
   if (r !== null && r.missing) return null;
   const v = r?.missing === false ? (r.value as Record<string, unknown>) : null;
-  const usable =
-    v && v.format === PROMISE_FORMAT && isStr(v.boot_id) && isNum(v.made_at_boot_ms) && isNum(v.length_ms) &&
-    clock.bootId !== null && v.boot_id === clock.bootId;
+  const readable = !!v && v.format === PROMISE_FORMAT && isStr(v.boot_id) && isNum(v.made_at_boot_ms) && isNum(v.length_ms);
+  const usable = readable && clock.bootId !== null && v!.boot_id === clock.bootId;
   if (!usable) {
     if (clock.bootId === null) return "promise-other-boot";
     try {
       writePrivate(
         path.join(ws, PROMISE_FILE),
-        JSON.stringify({ format: PROMISE_FORMAT, boot_id: clock.bootId, made_at_boot_ms: clock.nowMs, length_ms: s.promiseForMs, to: "", to_term: 0 }),
+        JSON.stringify({ format: PROMISE_FORMAT, boot_id: clock.bootId, made_at_boot_ms: clock.nowMs, length_ms: MAX_PROMISE_MS, to: "", to_term: 0 }),
       );
     } catch {
       // The refusal stands either way.
     }
-    return "promise-other-boot";
+    return readable ? "promise-other-boot" : "promise-unreadable";
   }
   const end = (v.made_at_boot_ms as number) + (v.length_ms as number);
   return clock.nowMs < end ? "promise-running" : null;
@@ -329,7 +335,7 @@ function outageEnd(ws: string, s: SwarmSettings, clock: ClockReading): number | 
   if (!s.outagePath) return "outage-off";
   const r = readJson(path.join(ws, OUTAGE_FILE));
   const o = r?.missing === false ? (r.value as Record<string, unknown>) : null;
-  if (!o || o.active !== true) return "not-on-outage-path";
+  if (!o || o.format !== OUTAGE_FORMAT || o.active !== true) return "not-on-outage-path";
   if (clock.bootId !== o.boot_id) return "rebooted";
   const stored = loadAnswer(ws);
   if (stored === "none" || stored === "bad") return "not-on-outage-path";
@@ -338,14 +344,10 @@ function outageEnd(ws: string, s: SwarmSettings, clock: ClockReading): number | 
   if (e.answer.primary !== s.node || e.answer.term !== o.term || e.answer.seq !== o.answer_seq || !isNum(o.entered_at_boot_ms) || o.entered_at_boot_ms >= e.untilMs) {
     return "not-on-outage-path";
   }
-  const peers = Array.isArray(o.peers) ? (o.peers as Record<string, unknown>[]) : [];
-  let end = Infinity;
-  for (const p of peers) {
-    if (!isNum(p.sent_at_boot_ms) || !isNum(p.length_ms)) return "peers-have-not-promised";
-    end = Math.min(end, Math.max(0, p.sent_at_boot_ms + p.length_ms - s.promiseGraceMs));
-  }
-  if (!Number.isFinite(end)) return "peers-have-not-promised";
-  return clock.nowMs >= end ? "outage-ended" : end;
+  // The committed end E (review S2b-02): set only when a complete set of
+  // promises of a round arrived before the deadline.
+  if (!isNum(o.end_ms)) return "peers-have-not-promised";
+  return clock.nowMs >= o.end_ms ? "outage-ended" : o.end_ms;
 }
 
 /** long_act::path */

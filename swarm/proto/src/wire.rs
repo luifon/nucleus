@@ -223,6 +223,16 @@ pub struct Report {
 /// S1-01; package S3's long answers are bounded by it too).
 pub const MAX_VALIDITY_MS: u64 = 300_000;
 
+/// The longest promise a node makes (review S2b-03): `[swarm] promise_for`
+/// is refused above it, and a promise record of another boot, unreadable or
+/// of an unknown format binds its node for this long from the moment it is
+/// found.
+pub const MAX_PROMISE_MS: u64 = 300_000;
+
+/// The largest clock-rate difference from real time the design assumes
+/// (A1), for the decider's and the nodes' load checks.
+pub const RHO: f64 = 0.001;
+
 impl Message for Report {
     const KIND: Kind = Kind::Report;
     fn instance_kind(&self) -> InstanceKind {
@@ -393,6 +403,10 @@ pub struct PromiseRequest {
     pub instance_kind: InstanceKind,
     /// The term of the asking node's last answer, which names it.
     pub term: u64,
+    /// The list version of that answer (review S2b-01): a node whose own
+    /// stored answer has another version refuses.
+    #[serde(default)]
+    pub list_version: String,
     /// The asking node's wall clock (the replay window only).
     pub sent_at_wall: i64,
     /// Random, so that two requests are never the same message.
@@ -417,6 +431,12 @@ pub enum PromiseRefusal {
     NamesMe,
     /// This node is itself continuing on promises.
     OnPath,
+    /// This node has stored an answer of a higher term than the requester's
+    /// (whoever it names; review S2b-01).
+    HigherTerm,
+    /// This node's stored answer has another list version than the
+    /// requester's (review S2b-01).
+    OtherList,
 }
 
 impl PromiseRefusal {
@@ -425,6 +445,8 @@ impl PromiseRefusal {
             Self::ReachesDecider => "refused: I can reach the decider",
             Self::NamesMe => "refused: my last answer names me with an equal or higher term",
             Self::OnPath => "refused: I am continuing on promises myself",
+            Self::HigherTerm => "refused: I have seen an answer of a higher term",
+            Self::OtherList => "refused: my answer has another node list",
         }
     }
 }

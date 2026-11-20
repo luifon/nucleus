@@ -3222,6 +3222,19 @@ impl SwarmConfig {
         if t.promise_grace + t.promise_every >= t.promise_for {
             bail!("promise_for must be longer than promise_every + promise_grace");
         }
+        // Review S2b-03/S2b-04: the longest promise, and the grace that
+        // covers two clocks drifting apart over a whole promise.
+        if t.promise_for > std::time::Duration::from_millis(swarm_proto::wire::MAX_PROMISE_MS) {
+            bail!("promise_for must be at most {} s", swarm_proto::wire::MAX_PROMISE_MS / 1000);
+        }
+        if t.promise_grace.as_secs_f64() < 2.0 * swarm_proto::wire::RHO * t.promise_for.as_secs_f64() {
+            bail!("promise_grace must be at least 2 × {} × promise_for (two clocks drifting apart over a promise)", swarm_proto::wire::RHO);
+        }
+        // Review S2b-07: the decider probe before a promise ends before the
+        // asking node's request times out (it waits promise_every).
+        if t.promise_probe_timeout >= t.promise_every {
+            bail!("promise_probe_timeout must be shorter than promise_every");
+        }
         // Package S3: an ordinary act must fit in a normal answer, and on the
         // outage path in a promise; the long acts must fit in MAX_VALIDITY.
         if t.act_max + t.long_overhead() >= t.validity {

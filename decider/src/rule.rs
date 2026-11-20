@@ -80,8 +80,12 @@ pub const MAX_VALIDITY: Duration = Duration::from_millis(swarm_proto::wire::MAX_
 pub struct Live {
     /// This process's start.
     pub started_at: Duration,
-    /// The last answer this process sent to the primary naming it (T).
+    /// The last answer this process sent to the primary naming it (T), or
+    /// the stored T when it is of this machine's boot.
     pub last_answer_to_primary: Option<Duration>,
+    /// The stored T is of this machine's boot (review S1-02r): only then is
+    /// the stored primary named again before the start hold.
+    pub t_this_boot: bool,
 }
 
 /// What this process has seen of one node's reports.
@@ -154,7 +158,9 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
     let answer_hold = live.last_answer_to_primary.map(|at| at + s.held.map_or(t.validity, |h| h.validity) + s.held.map_or(t.grace, |h| h.grace));
     let hold_until = answer_hold.map_or(restart_hold, |a| a.max(restart_hold));
     let may_switch = now >= hold_until;
-    let waiting_note = if live.last_answer_to_primary.is_none() { Note::RestartWaiting } else { Note::HandoverWaiting };
+    // The start hold is "restart waiting"; a wait for the last answer's hold
+    // after it is "handover waiting".
+    let waiting_note = if live.last_answer_to_primary.is_none() || now < restart_hold { Note::RestartWaiting } else { Note::HandoverWaiting };
 
     let Some(p) = s.primary.clone() else {
         // Before the first term: also after a start hold (review S1-02: a
@@ -191,7 +197,12 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
         }
     };
 
+    // Review S1-02r: after a start whose stored T is not of this machine's
+    // boot (a restored or older state file), nobody, the stored primary
+    // included, is named until the start hold has passed.
+    let restored = live.last_answer_to_primary.is_none() && !live.t_this_boot && now < restart_hold;
     match switch {
+        None if p_working && restored => Decision { stored: s, names: None, note: Some(Note::RestartWaiting), changes, hold_until },
         None if p_working => {
             if s.withdrawn {
                 s.withdrawn = false;
@@ -270,7 +281,7 @@ mod tests {
             let l = list(names);
             Sim {
                 stored: Stored { term: 0, primary: None, withdrawn: false, list: l.clone(), held: Some(Held { validity: 60 * S, grace: 2 * S }) },
-                live: Live { started_at: Duration::ZERO, last_answer_to_primary: None },
+                live: Live { started_at: Duration::ZERO, last_answer_to_primary: None, t_this_boot: true },
                 seen: BTreeMap::new(),
                 configured: l,
                 answers: vec![],
@@ -299,7 +310,7 @@ mod tests {
         /// A restart of the decider process at `at` seconds: the stored
         /// state stays, the seen reports and T are gone.
         fn restart(&mut self, at: u64) {
-            self.live = Live { started_at: Duration::from_secs(at) + OFFSET, last_answer_to_primary: None };
+            self.live = Live { started_at: Duration::from_secs(at) + OFFSET, last_answer_to_primary: None, t_this_boot: true };
             self.seen.clear();
         }
         /// Both report every 5 s from `from` to `to` (exclusive).

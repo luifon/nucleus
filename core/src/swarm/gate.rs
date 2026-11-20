@@ -22,10 +22,61 @@ use swarm_proto::wire::{self, Answer, Note};
 use super::role::{self, Local, Role, StoredAnswer};
 
 /// The permit of a control tick (review S2-01): `[swarm] control_tick_max`
-/// through [`permit`].
-pub fn control_permit(ws: &Path) -> Result<Permit, Refusal> {
+/// through [`permit`]. Review S2-01r: the tick keeps it and checks before
+/// each unit of work that it still covers the unit ([`TickPermit::covers_unit`]);
+/// it ends when it does not.
+pub fn control_permit(ws: &Path) -> Result<TickPermit, Refusal> {
     let max = Local::load(ws).ok().and_then(|l| l.cfg.timing().ok()).map(|t| t.control_tick_max).unwrap_or(Duration::from_secs(40));
-    permit(ws, &Action { kind: ActionKind::ControlTick, max })
+    permit(ws, &Action { kind: ActionKind::ControlTick, max }).map(|permit| TickPermit { permit })
+}
+
+/// [`control_permit`] with given settings and clock (tests).
+#[cfg(test)]
+pub fn control_permit_with_for_tests(ws: &Path, local: &Local, clock: &dyn Clock) -> TickPermit {
+    let max = local.cfg.timing().unwrap().control_tick_max;
+    TickPermit { permit: permit_with(ws, local, clock, &Action { kind: ActionKind::ControlTick, max }).unwrap() }
+}
+
+/// The longest one unit of a control tick (an arrival, a run's step, a
+/// reminder) runs on the tick's permit before the next check; its outward
+/// acts take their own permits (package S3).
+pub const TICK_UNIT_MAX: Duration = Duration::from_secs(5);
+
+/// A control tick's permit (review S2-01r): it cannot be turned into a bare
+/// yes; the tick asks before each unit whether it still covers one.
+#[must_use]
+#[derive(Debug)]
+pub struct TickPermit {
+    permit: Permit,
+}
+
+impl TickPermit {
+    /// Ok while the permit covers one more unit ([`TICK_UNIT_MAX`]) on this
+    /// machine's clock; with `[swarm]` off always.
+    pub fn covers_unit(&self) -> Result<(), Refusal> {
+        self.covers_unit_at(&swarm_proto::clock::SystemClock)
+    }
+
+    /// The permit's deadline (tests read it).
+    #[cfg(test)]
+    pub fn deadline(&self) -> Option<Duration> {
+        self.permit.deadline
+    }
+
+    /// [`Self::covers_unit`] with a given clock.
+    pub fn covers_unit_at(&self, clock: &dyn Clock) -> Result<(), Refusal> {
+        match self.permit.deadline {
+            None => Ok(()),
+            Some(d) => {
+                let now = clock.now();
+                if now + TICK_UNIT_MAX <= d {
+                    Ok(())
+                } else {
+                    Err(Refusal::TooShort { term: self.permit.term, remaining: d.saturating_sub(now), needed: TICK_UNIT_MAX })
+                }
+            }
+        }
+    }
 }
 
 /// What kind of outward action asks (code-owned; package S3's call sites,
@@ -282,7 +333,7 @@ impl Refusal {
 
 /// The stored answer checked against this node and the clock: the answer
 /// and its `until`, or why it cannot be used.
-pub fn evaluate(stored: &StoredAnswer, local: &Local, clock: &dyn Clock) -> Result<(Answer, Duration), Refusal> {
+pub(super) fn evaluate(stored: &StoredAnswer, local: &Local, clock: &dyn Clock) -> Result<(Answer, Duration), Refusal> {
     if !swarm_proto::keys::valid_public_key(&local.cfg.decider_key) {
         return Err(Refusal::NoDeciderKey);
     }
@@ -401,7 +452,7 @@ fn decide(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, long_key
         return Err(Refusal::ActTooLong { max: action.max, limit });
     }
     // A7: the promise first; it forbids every permit whatever the answer.
-    super::promise::check(ws, clock, t.promise_for)?;
+    super::promise::check(ws, clock)?;
     let margin = t.send_margin;
     let needed = action.max + margin;
     let grant = |term| Permit {
