@@ -474,6 +474,7 @@ fn the_reviewer_is_not_the_vendor_that_built_when_the_table_allows_it() {
         allow_default: false,
         max_sessions: 1,
         usage_guard: None,
+        model_list: None,
     });
     t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
     assert_eq!(t.validate(), Ok(()));
@@ -521,6 +522,7 @@ fn the_usage_guard_skips_guarded_providers_and_names_the_wait() {
         allow_default: false,
         max_sessions: 0,
         usage_guard: None,
+        model_list: None,
     });
     t.levels[1].entries.push(Use { provider: "other".into(), model: Some("m-codex".into()), reason: Some("r".into()), review_on: Some("2027-01-01".into()) });
     assert_eq!(t.validate(), Ok(()));

@@ -311,3 +311,15 @@ run_at_load = true
 throttle = 10
 systemd_service = ["KillMode=process", "TimeoutStopSec=30", "NoNewPrivileges=yes", "PrivateTmp=no"]
 log = "node.log"
+
+[[job]]
+name = "models-check"
+description = "Nucleus daily read of the providers' model lists (ADR-049 C6)"
+roles = ["control"]
+notes = """
+ADR-049 §4.2: each provider's model list is read once a day from the source
+its [models] entry names (model_list); a provider without one is recorded as
+"not available". Stores model ids only, in memory/models.db."""
+command = ["{bin}", "models", "check"]
+calendar = [{ hour = 6, minute = 20 }]
+log = "models-check.log"

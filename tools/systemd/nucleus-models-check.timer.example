@@ -1,0 +1,20 @@
+# GENERATED from tools/jobs.toml by `nucleus deploy units write`; do not edit.
+# nucleus-roles: control
+# Nucleus daily read of the providers' model lists (ADR-049 C6)
+#
+# ADR-049 §4.2: each provider's model list is read once a day from the source
+# its [models] entry names (model_list); a provider without one is recorded as
+# "not available". Stores model ids only, in memory/models.db.
+#
+# Starts nucleus-models-check.service; enable the timer, not the service.
+
+[Unit]
+Description=Start: Nucleus daily read of the providers' model lists (ADR-049 C6)
+
+[Timer]
+OnCalendar=*-*-* 06:20:00 __TZ__
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

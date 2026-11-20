@@ -7791,3 +7791,102 @@ outside the operator. So the design now decides by who loads the text.
   it is removed. A profile's automatic knowledge appears only after the
   next automatic change; nothing moves at the upgrade. The dashboard web
   build must be deployed for the "not verified" labels.
+
+## Package C6: upkeep of the model table
+
+ADR-049 §4.2, rulings D6.1 and D6.2. Code: `core/src/models/check.rs` (the
+one owner of `memory/models.db`), `core/src/cmd/models.rs`
+(`check`, `record`, `due`, `recommendation show|dismiss`),
+`needs_you::sources::ModelTable`, the reminders channel
+`model-recommendation`, the job `models-check`.
+
+- **Open fact O7, settled 2026-11-19** (one request each, client name
+  `model-list-reader/1`, no key, no cookie, no account or project value;
+  redirects not followed):
+  - Claude subscription (runner `claude-code`): no list without a key from
+    the program (`claude --help` has no models command; the API's
+    `https://api.anthropic.com/v1/models` answers 401 without a key, and no
+    key exists or is created). The public page
+    `https://platform.claude.com/docs/en/models/overview.md` (reached from
+    `docs.claude.com/en/docs/about-claude/models/overview.md` by two
+    redirects) answers 200 `text/markdown` and lists the model ids as code
+    spans (`claude-...`). Source: that URL, `format = "markdown-code"`,
+    `prefix = "claude-"`.
+  - Codex (runner `codex`): `https://api.openai.com/v1/models` answers 401
+    without a key. The public page `https://learn.chatgpt.com/docs/models.md`
+    (from `developers.openai.com/codex/models.md`) answers 200
+    `text/markdown` with the Codex model ids as code spans (`gpt-...`);
+    `https://developers.openai.com/api/docs/models.md` lists API models as
+    link text, not code spans. Source: the first, `format = "markdown-code"`,
+    `prefix = "gpt-"`. `codex debug models --bundled` prints the catalog
+    shipped with the installed binary as JSON without a session or a network
+    request (without `--bundled` it refreshes from the account, which is an
+    authenticated request: not used); it is not a source, because the
+    setting is a URL and the catalog changes only with the binary.
+  - A provider whose entry names no source has the read "not available",
+    stored in `provider_reads` and printed by `nucleus models check`; the rest
+    of the package works without it.
+- **The reader.** Only the entry's `model_list.url`; https on a live
+  instance, a localhost host on a test instance (the instance check has a
+  "Model list reader" row); a 20 s limit (10 s to connect); at most 2 MiB;
+  redirects only to the same host and scheme, at most 3; no proxy, no
+  credential, no cookie. Formats `json`, `lines`, `markdown-code` (code-span
+  text that starts with `prefix`). Kept: ids that pass the node's model-id
+  rule (≤ 100 characters of `A-Z a-z 0-9 . _ - [ ]`, first a letter or digit)
+  and the prefix, without repeats, at most 500. Nothing else of a page is
+  stored or shown. A model first seen after the provider's first successful
+  read is marked new.
+- **`nucleus models record`** opens work.db with the read-only open. Per
+  (provider, model; the answered model when recorded): `items_built` (items
+  with a builder choice of it that started), `items_joined_clean` (items
+  whose last builder it was that are joined and never were in conflict),
+  `runs_reviewed` and `runs_review_clean` (runs it built in whose latest
+  review of the integration commit exists, and has `high = 0`).
+- **The comparison (D6.1).** A reminder skill-fire with the skill in the
+  private tree. `nucleus models due` exits 0 when no comparison started this
+  month or a provider added a model since the last one; it is the
+  reminder's condition. `nucleus models record --for-comparison` prints the
+  input (the ids per provider inside a data fence, then the record as JSON)
+  and records that a comparison started (clears the new marks). The reply
+  goes to the channel `model-recommendation`: `HEARTBEAT_OK` files nothing
+  (the reminders crate delivers nothing for it); any other reply is filed as
+  the one open recommendation (≤ 2000 characters; an earlier open one is
+  closed as replaced); a fire's failure alert is not filed. The needs-you
+  line is code-owned; the text is source text, shown on the dashboard only
+  (secret filter, 280 characters, plain text), never in the WhatsApp
+  message, never applied. `nucleus models recommendation dismiss` (the
+  operator's terminal) closes it. C6 never edits `nucleus.toml`.
+- **Operator step** (the skill is private; none is committed). Create
+  `.nucleus/.claude/skills/<name>/SKILL.md` whose procedure: run
+  `nucleus models record --for-comparison`; read the public benchmark pages
+  it names; compare with the table (`nucleus models show`); reply exactly
+  `HEARTBEAT_OK` when no change of the table is worth making, else one
+  recommendation in plain text (which entry of which level to change and
+  why, under 2000 characters); never edit `nucleus.toml`. Then, from the
+  terminal:
+  `./target/release/nucleus reminders add --cron "30 9 * * *" --title "model comparison" --condition "$NUCLEUS_WORKSPACE_ROOT/target/release/nucleus models due" --system-prompt "Run /<name>." --channels model-recommendation`
+  (daily check; it fires once a month and after a new model).
+- **Needs-you.** `Kind::ModelPin`: one line per pin (an entry with
+  `model`) whose `review_on` is today or earlier, naming the default
+  period of 90 days (D6.2); gone when `review_on` moves or the pin goes.
+  `Kind::ModelFallback`: one line per level whose choices since its last
+  first-entry choice are all fallback entries, the oldest more than 7 days
+  ago; gone at the next first-entry choice. `Kind::Model` carries the open
+  recommendation. D6.2 has no other effect in code: C2's validation already
+  requires `review_on` on every pin.
+- **Database lists.** `memory/models.db` is registered in
+  `nucleus/src/schemas.rs` (and its production-open test). The other lists
+  need no entry: backup finds databases by their SQLite header
+  (`chores/backup/src/plan.rs` `find_databases`), the credential scan and
+  redaction read every `memory/*.db` as `StoreKind::Database`, and the
+  deploy move lists only machine-local files (`LOCAL_FILES`), so models.db
+  moves with the control plane as usage.db does.
+- **The job.** `models-check` in `tools/jobs.toml`, daily 06:20, `roles =
+  ["control"]` (the key C13's job uses on the main branch; this branch has
+  the `roles` key already), templates generated by `nucleus deploy units
+  write`.
+- **Changes for a live instance.** A new database `memory/models.db`
+  (created at the first `models check`). Install the new templates
+  (`models-check`). Add `model_list` to each `[[models.provider]]` (the
+  example names the two pages). Create the private skill and the reminder
+  above. The dashboard needs the web build for the two new kind labels.

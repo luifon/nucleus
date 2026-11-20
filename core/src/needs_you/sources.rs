@@ -942,3 +942,49 @@ mod connected_tests {
         assert!(!msg.contains("KNOWLEDGE-RATIONALE"));
     }
 }
+
+/// ADR-049 C6: the table's upkeep. One line per pin whose review date has
+/// come (from the workspace's `[models]`), one per level on its fallback
+/// for more than 7 days (work.db `level_choices`, read only), and the
+/// monthly comparison's open recommendation with its text as source text
+/// (models.db, read only). Each line goes when its condition ends.
+pub struct ModelTable {
+    pub workspace_root: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl Source for ModelTable {
+    fn name(&self) -> &'static str {
+        "model table"
+    }
+
+    async fn pending(&self) -> Result<Vec<Entry>> {
+        use crate::models::check;
+        let mut out = Vec::new();
+        let now = chrono::Utc::now();
+        let today = now.with_timezone(&crate::claude_session::nucleus_tz()).date_naive();
+        let table = crate::models::table_at(&self.workspace_root)?;
+        for p in check::pins_due(&table, today) {
+            out.push(Entry::new(Pending::ModelPin { level: p.level, position: p.position, days_over: p.days_over }));
+        }
+        if let Some(pool) = store::open_existing_read_only(&self.workspace_root).await? {
+            if store::schema_ready(&pool).await {
+                let r = check::levels_on_fallback(&pool, now).await;
+                pool.close().await;
+                for (level, days) in r? {
+                    out.push(Entry::new(Pending::ModelFallback { level, days }));
+                }
+            } else {
+                pool.close().await;
+            }
+        }
+        if let Some(pool) = check::open_read_only(&self.workspace_root).await? {
+            let r = check::open_recommendation(&pool).await;
+            pool.close().await;
+            if let Some((id, text, filed_at)) = r? {
+                out.push(Entry::new(Pending::ModelRecommendation { id }).with_source_text(text).since(filed_at));
+            }
+        }
+        Ok(out)
+    }
+}

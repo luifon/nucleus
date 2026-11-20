@@ -16,6 +16,8 @@
 //! [`PROVIDER_LINK`] and the level); the task worker starts exactly the
 //! recorded runner and model ([`recorded`]) and refuses one it cannot run.
 
+pub mod check;
+
 use crate::runner::RunnerId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -173,6 +175,11 @@ pub struct Provider {
     /// reading of its limit exists.
     #[serde(default)]
     pub usage_guard: Option<bool>,
+    /// Where the daily check reads this provider's model list (ADR-049
+    /// §4.2, C6): `"none"` or absent (the read is "not available"), or a
+    /// source `{ url, format, prefix }` (`check::ListSource`).
+    #[serde(default)]
+    pub model_list: Option<check::ModelList>,
 }
 
 impl Provider {
@@ -236,6 +243,7 @@ pub enum TableError {
     FallbackNotAllowed(String),
     DefaultNotAllowed { level: String, provider: String },
     GuardWithoutReading(String),
+    ModelListBad { provider: String, why: String },
 }
 
 impl std::fmt::Display for TableError {
@@ -259,6 +267,7 @@ impl std::fmt::Display for TableError {
             FallbackNotAllowed(m) => write!(f, "models-fallback-not-allowed: claude_code_fallback is {m}, which is not an allowed model of a claude-code provider"),
             DefaultNotAllowed { level, provider } => write!(f, "models-default-not-allowed: level {level} has an entry of provider {provider} without `model` (the account's default model), and the provider does not state allow_default = true"),
             GuardWithoutReading(p) => write!(f, "models-guard-without-reading: provider {p} states usage_guard = true, but only a claude-code provider has a reading of its weekly limit"),
+            ModelListBad { provider, why } => write!(f, "models-list-bad: provider {provider}'s model_list {why}"),
         }
     }
 }
@@ -295,6 +304,9 @@ impl ModelsConfig {
             task_runner(p)?;
             if p.usage_guard == Some(true) && RunnerId::parse(&p.runner) != Some(RunnerId::ClaudeCode) {
                 return Err(TableError::GuardWithoutReading(p.name.clone()));
+            }
+            if let Some(l) = &p.model_list {
+                l.validate().map_err(|why| TableError::ModelListBad { provider: p.name.clone(), why })?;
             }
             match &p.no_training {
                 None => return Err(TableError::NoTraining(p.name.clone())),

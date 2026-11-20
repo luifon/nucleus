@@ -551,6 +551,8 @@ pub struct Inputs {
     /// (`swarm::report::decider_url`: a test instance only from its own
     /// `.env`).
     pub decider_url: Result<String, String>,
+    /// The model list URL of each provider that names one (ADR-049 C6).
+    pub model_list_urls: Vec<String>,
 }
 
 impl Default for Inputs {
@@ -586,6 +588,7 @@ impl Default for Inputs {
             watch: Ok((0, 0)),
             swarm_enabled: false,
             decider_url: Err(String::new()),
+            model_list_urls: Vec::new(),
         }
     }
 }
@@ -685,6 +688,7 @@ pub fn report(i: &Inputs) -> Report {
             if i.offsite_config_present { "exists on this machine (it belongs to the machine's timer, not to this instance)" } else { "does not exist" }
         ),
     });
+    actions.push(model_list_action(i));
     actions.push(Action {
         name: "DNS update script",
         state: on_off(i.dns_token),
@@ -813,6 +817,33 @@ fn decider_action(i: &Inputs) -> Action {
         (true, false, Err(e)) => (State::On, format!("reports fail: {e}")),
     };
     Action { name: "Decider", state, detail }
+}
+
+/// ADR-049 C6: the daily read of the providers' model lists. A test
+/// instance reads only localhost URLs (`models::check::fetch` refuses the
+/// others); a live one only https.
+fn model_list_action(i: &Inputs) -> Action {
+    let n = i.model_list_urls.len();
+    if n == 0 {
+        return Action { name: "Model list reader", state: State::Off, detail: "no [models] provider names a model_list source".into() };
+    }
+    let local = |u: &str| {
+        reqwest::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+    };
+    if i.test {
+        let outside = i.model_list_urls.iter().filter(|u| !local(u)).count();
+        Action {
+            name: "Model list reader",
+            state: if outside == 0 { State::Scratch } else { State::Off },
+            detail: if outside == 0 {
+                format!("{n} source(s), every one a localhost URL")
+            } else {
+                format!("{outside} of {n} source(s) are not localhost URLs; a test instance reads only localhost lists, so those reads fail")
+            },
+        }
+    } else {
+        Action { name: "Model list reader", state: State::On, detail: format!("{n} source(s), read once a day over https") }
+    }
 }
 
 fn work_action(i: &Inputs) -> Action {
@@ -963,6 +994,12 @@ pub fn inputs_from(settings: &crate::config::Settings) -> Inputs {
         },
         kind_conflict: None,
         claude_config: settings.instance.test.then(|| root.join(CLAUDE_CONFIG_DIR_NAME)),
+        model_list_urls: settings
+            .models
+            .providers
+            .iter()
+            .filter_map(|p| p.model_list.as_ref().and_then(crate::models::check::ModelList::source).map(|s| s.url.clone()))
+            .collect(),
         signer_command: false,
         workspace_root: root,
     }

@@ -1673,7 +1673,62 @@ async fn deliver(
             }
             Ok(format!("ntfy#{}", ids.join(",")))
         }
+        store::CHANNEL_MODEL_RECOMMENDATION => deliver_model_recommendation(workspace_root, &r.body).await,
         other => bail!("unknown channel {:?}", other),
+    }
+}
+
+/// ADR-049 C6: the model comparison's reply becomes the one open
+/// recommendation in memory/models.db. A fire's failure alert is not a
+/// recommendation: the failed fire has its own needs-you line.
+async fn deliver_model_recommendation(workspace_root: &Path, body: &str) -> Result<String> {
+    if body.trim_start().starts_with("⚠️ Reminder #") {
+        return Ok("model-recommendation#not-filed-failure-alert".into());
+    }
+    let id = nucleus_core::models::check::file_recommendation(workspace_root, body).await?;
+    Ok(format!("model-recommendation#{id}"))
+}
+
+#[cfg(test)]
+mod model_recommendation_tests {
+    /// ADR-049 C6: a skill-fire reminder (an invented skill name) with the
+    /// `model-recommendation` channel is accepted, and its reply is filed as
+    /// the open recommendation; a failure alert is not.
+    #[tokio::test]
+    async fn the_comparison_reply_is_filed_as_the_open_recommendation() {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("memory")).unwrap();
+            let pool = crate::store::open(&d.path().join("memory/reminders.db")).await.unwrap();
+            let id = crate::store::insert_with_channels(
+                &pool,
+                Some("model comparison"),
+                "",
+                "30 9 * * *",
+                false,
+                chrono::Utc::now(),
+                &[crate::store::CHANNEL_MODEL_RECOMMENDATION.to_string()],
+                "operator",
+                Some("Run /probe-model-compare and reply as it says."),
+                Some(("nucleus models due", "while-true")),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(crate::store::get(&pool, id).await.unwrap().is_some());
+            let out = super::deliver_model_recommendation(d.path(), "Move level hard to probe-b: it joined 9 of 10 items.").await.unwrap();
+            assert!(out.starts_with("model-recommendation#"), "{out}");
+            let m = nucleus_core::models::check::open_read_only(d.path()).await.unwrap().unwrap();
+            let (_, text, _) = nucleus_core::models::check::open_recommendation(&m).await.unwrap().unwrap();
+            assert!(text.starts_with("Move level hard to probe-b"));
+            let skipped = super::deliver_model_recommendation(d.path(), "⚠️ Reminder #3 fire failed: no session").await.unwrap();
+            assert!(skipped.contains("not-filed"));
+            let (_, text, _) = nucleus_core::models::check::open_recommendation(&m).await.unwrap().unwrap();
+            assert!(text.starts_with("Move level hard"), "the alert replaced nothing");
+        })
+        .await
+        .expect("time limit");
     }
 }
 
