@@ -515,6 +515,23 @@ pub async fn latest_chat_message(pool: &SqlitePool, chat: Option<&str>) -> Resul
 /// the `chat_inbound` rows it marked with that turn, joined to the stored
 /// rows by WhatsApp message id. Empty when the bot tables are missing or no
 /// turn runs.
+/// One stored operator DM row by its id (review C12-04: a row intake
+/// claimed whose arrival was not stored).
+pub async fn chat_message_by_id(pool: &SqlitePool, id: i64) -> Result<Option<WorkInbound>> {
+    if !table_exists(pool, "work_inbound").await? {
+        return Ok(None);
+    }
+    let wa_ts = wa_ts_column(pool, "").await?;
+    Ok(sqlx::query_as(&format!(
+        "SELECT id, item_key, chat_id, wa_msg_id, text, received_at, input_kind, sender, {wa_ts} FROM work_inbound
+          WHERE id = ?1 AND item_key = ?2 AND sender = 'operator'"
+    ))
+    .bind(id)
+    .bind(WORK_CHAT_KEY)
+    .fetch_optional(pool)
+    .await?)
+}
+
 pub async fn current_turn_messages(pool: &SqlitePool, chat: &str) -> Result<Vec<WorkInbound>> {
     for t in ["work_inbound", "chat_turns", "chat_inbound"] {
         if !table_exists(pool, t).await? {

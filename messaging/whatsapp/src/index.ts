@@ -117,6 +117,7 @@ import {
   type Arrival,
   type InputKind,
   type OperatorIds,
+  storedInputKind,
 } from "./work.js";
 import { planCapture, applyPlan, interpretResponse, BRAINDUMP_TMUX_SESSION } from "./braindump.js";
 
@@ -1408,7 +1409,7 @@ async function dispatchInbound(
       quotedItem: quoted ? bot.workStore.itemForSentMessage(quoted) : null,
       hasDmThread: (n) => bot.workStore.hasDmThread(n),
       expectingAnswer: bot.workStore.expectsDmAnswer(),
-      inputKind: inputKind === "voice" ? "voice" : typedKind(msg),
+      inputKind: storedInputKind(inputKind === "voice", typedKind(msg) === "forwarded"),
     });
     if (routed) {
       routeToItem(bot, routed.item, chatId, msg, routed.text, routed.inputKind);
@@ -1432,7 +1433,7 @@ async function dispatchInbound(
         chatId,
         waMsgId: msg.key.id ?? `${Date.now()}`,
         text,
-        inputKind: inputKind === "voice" ? "voice" : typedKind(msg),
+        inputKind: storedInputKind(inputKind === "voice", typedKind(msg) === "forwarded"),
         sender: "operator",
         arrival: arrivals.get(msg),
       });

@@ -20,6 +20,7 @@ import {
   STATUS_FILTERS,
   type ListFilter,
   type StatusFilter,
+  startErrorText,
 } from "@/lib/work";
 
 // Work items (ADR-036). `/work` is the list with stage, repo and what
@@ -146,7 +147,7 @@ export function NewWork({ onStarted }: { onStarted: () => void }) {
       setText("");
       onStarted();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(startErrorText(e));
     } finally {
       setBusy(false);
     }

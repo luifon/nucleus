@@ -270,6 +270,7 @@ pub async fn run(_args: Vec<std::ffi::OsString>) -> Result<()> {
             workspace_root: workspace_root.clone(),
             claude: settings.claude.clone(),
         }),
+        gate: operator_gate.clone(),
     });
     app = app.nest("/work/api", handlers::work::router(work_state));
 

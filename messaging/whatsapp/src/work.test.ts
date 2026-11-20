@@ -597,3 +597,11 @@ test("the operator's DM block carries the code-owned intake line; another sender
   const other = await dmChatWork({ chatId: `${STRANGER}@${WA}`, operator: ops(), pnForLid: noMap, chatBlock: () => "WORK", intakeLine });
   assert.deepEqual(other, { record: false, block: "" });
 });
+
+test("a forwarded voice note is stored as forwarded, not as the operator's voice (review C12-01)", async () => {
+  const { storedInputKind } = await import("./work.js");
+  assert.equal(storedInputKind(true, true), "forwarded");
+  assert.equal(storedInputKind(false, true), "forwarded");
+  assert.equal(storedInputKind(true, false), "voice");
+  assert.equal(storedInputKind(false, false), "text");
+});

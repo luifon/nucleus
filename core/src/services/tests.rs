@@ -119,7 +119,7 @@ async fn an_outage_opens_after_failures_ends_after_passes_and_has_one_notice() {
     assert_eq!(rec(false).await.unwrap(), store::Change::None);
     assert_eq!(rec(false).await.unwrap(), store::Change::None);
     let store::Change::Opened { outage, event_ref } = rec(false).await.unwrap() else { panic!() };
-    assert_eq!(event_ref, "watch:web-a:1");
+    assert!(event_ref.starts_with("watch:web-a:1:") && event_ref.len() > "watch:web-a:1:".len() + 16, "{event_ref}");
     // Up and down again inside the outage: no new outage.
     for _ in 0..3 {
         assert_eq!(rec(true).await.unwrap(), store::Change::None);
@@ -134,17 +134,29 @@ async fn an_outage_opens_after_failures_ends_after_passes_and_has_one_notice() {
     rec(false).await.unwrap();
     rec(false).await.unwrap();
     let store::Change::Opened { outage: second, event_ref } = rec(false).await.unwrap() else { panic!() };
-    assert_eq!(event_ref, "watch:web-a:2");
+    assert!(event_ref.starts_with("watch:web-a:2:"), "{event_ref}");
     assert!(store::claim_notice(&db, second).await.unwrap());
     assert!(sqlx::query("INSERT INTO notices (outage_id, queued_at) VALUES (?1, 't')").bind(second).execute(&db).await.is_err());
 }
 
+/// Review C13-01: no environment variable makes a detached process the
+/// watch: a detached process, a session and a worker may not start work
+/// with an emitted alert, whatever NUCLEUS_JOB says.
 #[test]
-fn the_watch_job_may_start_work_and_others_may_not() {
+fn no_caller_may_start_work_with_an_alert_but_the_operators_terminal() {
     use crate::caller::{Caller, Role};
-    let job = Caller { role: Role::Detached, agent: None, session_id: None, inbound_hop: 0, in_session: false };
-    assert!(job.may_start_alert(Some(JOB)));
-    assert!(!job.may_start_alert(Some("another-job")) && !job.may_start_alert(None));
+    let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+    std::env::set_var("NUCLEUS_JOB", JOB);
+    for c in [Caller { role: Role::Detached, ..me.clone() }, Caller { in_session: true, ..me.clone() }, Caller { role: Role::Worker { task_id: None }, ..me.clone() }] {
+        assert!(!c.may_start_alert(), "{:?}", c.role);
+    }
+    std::env::remove_var("NUCLEUS_JOB");
+    assert!(me.may_start_alert());
+    // The source code reads no job variable anywhere.
+    for f in ["src/caller.rs", "src/cmd/events.rs", "src/cmd/services.rs", "src/services/mod.rs"] {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();
+        assert!(!text.contains("NUCLEUS_JOB") && !text.contains("ENV_JOB"), "{f}");
+    }
 }
 
 #[test]

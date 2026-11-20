@@ -161,6 +161,13 @@ pub fn passed_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)>
 /// `workspace-write`; every other profile, and a session with no tools, is
 /// `read-only`. Profiles that write outside the working folder (agentic:
 /// the vault, `memory/`) have no Codex equivalent and run read-only.
+/// Whether a run writes its working folder: the code profile with tools
+/// (review C3F-02: every other run gets a read-only checkout in the runner
+/// sandbox).
+pub fn writes_checkout(opts: &SpawnOptions) -> bool {
+    matches!((&opts.sandbox, opts.no_tools), (Some(spec), false) if spec.profile == WriteProfile::Code)
+}
+
 pub fn sandbox_mode(opts: &SpawnOptions) -> &'static str {
     // Inside Nucleus's own command sandbox (review C3-03, ruling D3.1
     // changed) the program's own sandbox is off on both platforms: on macOS

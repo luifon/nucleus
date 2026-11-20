@@ -1433,12 +1433,13 @@ pub async fn intake_reply(ctx: &Ctx, text: &str, msg_ref: &str) -> Result<()> {
     answer(ctx, &Origin::Dm { run: None }, text, msg_ref, false).await
 }
 
-/// Ask the operator to confirm intake arrival `arrival` (his voice note or a
-/// forwarded message, ADR-049 C12) with the work interpreter's confirmation
-/// rule: one `confirmations` row in the DM scope for 15 minutes; his answer
-/// reaches the work interpreter (an answer within the window), which calls
+/// Ask the operator to confirm intake arrival `arrival` (his voice note,
+/// ADR-049 C12) with the work interpreter's confirmation rule: one
+/// `confirmations` row in the DM scope for 15 minutes, bound to the stored
+/// transcript's hash `words_hash` (review C12-01); his answer reaches the
+/// work interpreter (an answer within the window), which calls
 /// [`crate::intake::surfaces::confirmed`].
-pub async fn ask_intake_confirmation(ctx: &Ctx, arrival: i64, question: &str, msg_ref: &str) -> Result<()> {
+pub async fn ask_intake_confirmation(ctx: &Ctx, arrival: i64, question: &str, msg_ref: &str, words_hash: &str) -> Result<()> {
     answer(ctx, &Origin::Dm { run: None }, question, msg_ref, true).await?;
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(CONFIRMATION_MINUTES)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     store::ask_confirmation(
@@ -1447,7 +1448,7 @@ pub async fn ask_intake_confirmation(ctx: &Ctx, arrival: i64, question: &str, ms
             scope: &Origin::Dm { run: None }.scope(),
             run_id: None,
             approval_id: None,
-            action_hash: None,
+            action_hash: Some(words_hash),
             decision: "intake",
             plan_version: None,
             hold_hash: None,
@@ -1495,7 +1496,7 @@ async fn settle(
         } else if !store::claim_confirmation(&ctx.db, c.id, msg_ref, epoch(ctx)?).await? {
             return unclear(ctx, origin, pending, approvals, None, late, text, msg_ref).await;
         }
-        let body = crate::intake::surfaces::confirmed(ctx, arrival, yes).await?;
+        let body = crate::intake::surfaces::confirmed(ctx, arrival, yes, c.action_hash.as_deref()).await?;
         answer(ctx, origin, &body, msg_ref, false).await?;
         return Ok(Outcome::Declined { answer: body });
     }

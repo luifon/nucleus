@@ -594,3 +594,13 @@ describe("runs on the run states: next step and board choices (ADR-049 P3 review
     expect(boardChoice({ key: "yes" }, "merge", true, it)).toEqual({ do: "answer", yes: true });
   });
 });
+
+describe("the new-work field's errors (review C12-02)", () => {
+  test("a locked operator gate asks for the unlock; other errors show their message", async () => {
+    const { ApiError } = await import("./api/client");
+    const { startErrorText, START_NEEDS_UNLOCK } = await import("./work");
+    expect(startErrorText(new ApiError("/work/api/start", 401, "locked"))).toBe(START_NEEDS_UNLOCK);
+    expect(startErrorText(new ApiError("/work/api/start", 409, "intake is busy; try again"))).toBe("intake is busy; try again");
+    expect(startErrorText("x")).toBe("x");
+  });
+});

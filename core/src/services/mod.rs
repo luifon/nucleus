@@ -204,6 +204,8 @@ pub struct Report {
     pub opened: Vec<String>,
     pub ended: Vec<String>,
     pub notices: Vec<String>,
+    /// Outages whose lost event was recorded in this pass (review C13-02).
+    pub repaired: Vec<String>,
 }
 
 /// The node that hosts service `name` (ruling D13.2), when the list names
@@ -223,10 +225,14 @@ fn due(state: Option<&store::State>, interval_secs: u64) -> bool {
 
 /// One pass of the job: the due checks, an alert for each outage that
 /// opened, and for each outage whose diagnosing task ended a new check
-/// (still down: one notice). `may_start`: whether this caller may make its
-/// alerts start work (`Caller::may_start_alert`; the job is in
-/// `caller::ALERT_JOBS`).
-pub async fn run_once(work: &crate::work::pipeline::Ctx, may_start: bool) -> Result<Report> {
+/// (still down: one notice).
+///
+/// Review C13-01: an alert of source `watch` is created only here, from a
+/// check this process ran itself and that failed; no caller identity is
+/// read, and `nucleus events emit` refuses the source. A process that runs
+/// `nucleus services check` by hand causes only real checks of the listed
+/// services.
+pub async fn run_once(work: &crate::work::pipeline::Ctx) -> Result<Report> {
     let services = list(work).await?;
     let db = store::open(&work.ws).await?;
     let mut r = Report::default();
@@ -239,35 +245,26 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx, may_start: bool) -> Res
         r.checked.push(s.name.clone());
         match store::record(&db, &s.name, c.up, &c.detail, s.failures, s.recover).await? {
             store::Change::Opened { event_ref, .. } => {
-                let now = crate::timestamp::now();
-                let e = crate::work::NewEvent {
-                    source: SOURCE.into(),
-                    external_id: event_ref,
-                    project: Some(s.name.clone()),
-                    kind: "alert".into(),
-                    // Code-owned; the check's result is the body, which the
-                    // diagnosing task gets only inside the data fence.
-                    title: format!("Service {} stopped answering", s.name),
-                    body: c.detail.clone(),
-                    author: Some(JOB.into()),
-                    labels: vec![],
-                    url: None,
-                    state: "open".into(),
-                    created_at: Some(now.clone()),
-                    updated_at: Some(now),
-                    raw: serde_json::json!({ "emitted_by": JOB }),
-                    accepted: false,
-                };
-                crate::work::pipeline::record_event_from(work, &e, may_start).await?;
+                crate::work::pipeline::record_event_from(work, &outage_event(&s.name, &event_ref, &c.detail), true).await?;
                 r.opened.push(s.name.clone());
             }
             store::Change::Ended { .. } => r.ended.push(s.name.clone()),
             store::Change::None => {}
         }
     }
+    // Review C13-02: an outage committed without its event (an error or a
+    // crash between the two) gets it now. The event and the arrival are
+    // unique by (source, external id), so this records them exactly once.
+    let intake_db = crate::intake::store::open(&work.ws).await?;
+    for o in store::unchecked(&db).await? {
+        if crate::intake::store::arrival_by_ref(&intake_db, SOURCE, &o.event_ref).await?.is_none() {
+            let detail = o.detail.clone().unwrap_or_default();
+            crate::work::pipeline::record_event_from(work, &outage_event(&o.name, &o.event_ref, &detail), true).await?;
+            r.repaired.push(o.name.clone());
+        }
+    }
     // The diagnosing task's end: the service is checked again; still down
     // gives the outage's one notice.
-    let intake_db = crate::intake::store::open(&work.ws).await?;
     for o in store::unchecked(&db).await? {
         let Some(s) = services.iter().find(|s| s.name == o.name) else { continue };
         let Some(task) = diagnosis_ended(work, &intake_db, &o.event_ref).await? else { continue };
@@ -296,6 +293,28 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx, may_start: bool) -> Res
     }
     db.close().await;
     Ok(r)
+}
+
+/// The alert of an outage (code-owned title; the check's result is the
+/// body, which the diagnosing task gets only inside the data fence).
+fn outage_event(name: &str, event_ref: &str, detail: &str) -> crate::work::NewEvent {
+    let now = crate::timestamp::now();
+    crate::work::NewEvent {
+        source: SOURCE.into(),
+        external_id: event_ref.into(),
+        project: Some(name.into()),
+        kind: "alert".into(),
+        title: format!("Service {name} stopped answering"),
+        body: detail.into(),
+        author: Some(JOB.into()),
+        labels: vec![],
+        url: None,
+        state: "open".into(),
+        created_at: Some(now.clone()),
+        updated_at: Some(now),
+        raw: serde_json::json!({ "emitted_by": JOB }),
+        accepted: false,
+    }
 }
 
 /// Whether the diagnosing work of outage event `event_ref` has ended:

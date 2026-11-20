@@ -394,7 +394,8 @@ impl SessionHost for LiveHost {
             // Inside Nucleus's command sandbox (review C3-03), as on the
             // control plane.
             let program = p.spawn_options().program.as_ref().map(|x| x.path.clone()).unwrap_or_default();
-            let (rs, private) = crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref())?;
+            let read_only = !crate::runner::codex::writes_checkout(p.spawn_options());
+            let (rs, private) = crate::tasks::runner_sandbox(&self.workspace_root, workdir, &program, p.spawn_options().model.as_deref(), read_only)?;
             let p = p.runner_sandbox(rs);
             let (session, _) = p.spawn().await?;
             if let Some(g) = session.run_group() {
@@ -837,6 +838,11 @@ impl NodeState {
             v.sort_by(|a, b| a.session_id.cmp(&b.session_id));
             v
         };
+        // A workspace that no longer exists (a test's removed folder) is not
+        // created again by a late write.
+        if !self.state_dir.parent().and_then(Path::parent).is_some_and(Path::is_dir) {
+            return;
+        }
         if let Err(e) = write_private_json(&self.records_path(), &recs) {
             tracing::error!(err = %format!("{e:#}"), "node: writing the session records failed");
         }

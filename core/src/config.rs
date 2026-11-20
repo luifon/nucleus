@@ -1436,6 +1436,15 @@ pub struct AgentsConfig {
     /// proxy setup. Default none.
     #[serde(default)]
     pub codex_env: Vec<String>,
+    /// Review C3F-01: on macOS a windowless runner task (a Codex run) is
+    /// refused (`task-runner-platform`) unless this is true. Inside the
+    /// macOS command sandbox such a process can still reach the service
+    /// manager (launchd, through the bootstrap port; not tested by the
+    /// operator); its connections to local TCP services on the loopback
+    /// addresses are denied by the profile. The primary by design is the
+    /// Linux machine, where the sandbox was verified. Default false.
+    #[serde(default)]
+    pub windowless_runners_on_macos: bool,
     /// The second review is stopped after this many seconds.
     pub reviewer_timeout_secs: u64,
     /// Most sessions of the operator in other repositories (and area
@@ -1467,6 +1476,7 @@ impl Default for AgentsConfig {
             claude_md_max_chars: 8_000,
             codex_bin: "codex".into(),
             codex_env: Vec::new(),
+            windowless_runners_on_macos: false,
             reviewer_timeout_secs: 600,
             session_reviews_per_night: 10,
             session_review_idle_mins: 30,
@@ -1916,6 +1926,12 @@ pub struct WorkTexts {
     /// The question before the reading of a voice note or a forwarded
     /// message starts work (`{kind}`, `{profile}`; ADR-049 C12).
     pub intake_confirm: String,
+    /// Review C12-01: a forwarded message is another person's text; it is
+    /// not read as a request.
+    pub intake_forwarded: String,
+    /// Review C12-01: the transcript changed between the question and the
+    /// answer.
+    pub intake_changed: String,
     /// The operator declined such a reading, or did not answer in time.
     pub intake_declined: String,
     /// The service watch's one notice per outage (ADR-049 C13): the service
@@ -2071,7 +2087,9 @@ impl Default for WorkTexts {
             intake_failed: "Starting this work failed three times; it is given up. Check the profile and the repository, then give the work again.".into(),
             intake_pipeline_off: "The pipeline is off ([work] enabled = false): arrivals are stored and wait.".into(),
             intake_already: "This message was already taken; nothing new was started.".into(),
-            intake_confirm: "Your voice note or forwarded message reads as a {kind} for {profile}. Start it? Answer yes or no within 15 minutes.".into(),
+            intake_confirm: "Your voice note, as transcribed: \"{transcript}\". It reads as a {kind} for {profile}{repo}. Start it? Answer yes or no within 15 minutes.".into(),
+            intake_forwarded: "A forwarded message is another person's text, so it does not start work. Write what you want done in your own words.".into(),
+            intake_changed: "That voice note's stored text changed after the question; nothing was started. Send the request again.".into(),
             intake_declined: "Nothing was started.".into(),
             intake_handled: "[handled by intake]".into(),
             services_still_down: "⚠️ Service {service} is still down after its agent looked at it. {link}".into(),
@@ -3091,6 +3109,25 @@ impl SwarmConfig {
         }
         Ok(())
     }
+}
+
+/// `[agents] windowless_runners_on_macos` as nucleus.toml states it now
+/// (review C3F-01); a missing or unreadable file means false.
+pub fn windowless_runners_on_macos(workspace_root: &Path) -> bool {
+    #[derive(Deserialize, Default)]
+    struct Agents {
+        #[serde(default)]
+        windowless_runners_on_macos: bool,
+    }
+    #[derive(Deserialize)]
+    struct Partial {
+        #[serde(default)]
+        agents: Agents,
+    }
+    std::fs::read_to_string(workspace_root.join("nucleus.toml"))
+        .ok()
+        .and_then(|t| toml::from_str::<Partial>(&t).ok())
+        .is_some_and(|p| p.agents.windowless_runners_on_macos)
 }
 
 /// `[swarm]`, `[nodes] name` and `[instance] test` as nucleus.toml states

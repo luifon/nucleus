@@ -36,6 +36,8 @@ zeroize = "1"
 libc = "0.2"
 
 [dev-dependencies]
+# Review C12-02: the route-check test reads the handler sources.
+regex = { workspace = true }
 nucleus-core = { workspace = true, features = ["test-soft"] }
 tempfile = "3"
 base64 = "0.22"

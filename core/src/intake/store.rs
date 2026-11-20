@@ -339,6 +339,18 @@ pub async fn confirm_arrival(pool: &SqlitePool, id: i64) -> Result<bool> {
 
 /// The operator declined arrival `id`, or its question expired: nothing
 /// starts.
+/// Settle a new arrival without reading it (review C12-01: a forwarded
+/// message): `new → unassigned` with `note`.
+pub async fn settle_unread(pool: &SqlitePool, id: i64, note: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE arrivals SET state = 'unassigned', note = ?2 WHERE id = ?1 AND state = 'new'")
+        .bind(id)
+        .bind(note)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
 pub async fn decline_arrival(pool: &SqlitePool, id: i64, note: &str) -> Result<bool> {
     Ok(sqlx::query("UPDATE arrivals SET state = 'unassigned', note = ?2 WHERE id = ?1 AND state = 'assigned' AND confirm = 1")
         .bind(id)

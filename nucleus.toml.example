@@ -553,8 +553,10 @@ max_runtime_hours = 12
 # intake_started_task = "Task {task} started for {profile}. {link}"
 # The C11 fix round and C12: intake_retry, intake_alert_not_allowed,
 # intake_kind_not_allowed, intake_failed, intake_pipeline_off,
-# intake_already, intake_confirm ({kind}, {profile}: the question before a
-# voice note or forwarded message starts work), intake_declined, and
+# intake_already, intake_confirm ({transcript}, {kind}, {profile}, {repo}:
+# the question before a voice note starts work), intake_forwarded (the answer
+# to a forwarded message, which never starts work), intake_changed,
+# intake_declined, and
 # intake_handled (the line `nucleus intake latest` ends the DM session's turn
 # with; keep it equal to the bot's INTAKE_HANDLED).
 # services_still_down = "⚠️ Service {service} is still down after its agent looked at it. {link}"

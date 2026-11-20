@@ -996,3 +996,15 @@ export function gateLine(g: Pick<WorkGate, "name" | "state">): { label: string; 
 export function resolveItems(items: readonly WorkRunItem[]): WorkRunItem[] {
   return items.filter((i) => i.kind === "resolve");
 }
+
+
+/** The text the "new work" field shows for a failed start (review C12-02):
+ *  a locked operator gate (401) asks for this browser's unlock on the
+ *  approvals page; other errors show their message. */
+export const START_NEEDS_UNLOCK =
+  "Starting work needs this browser's unlock: confirm with a code or a passkey on the approvals page, then start again.";
+
+export function startErrorText(e: unknown): string {
+  if (typeof e === "object" && e !== null && (e as { status?: unknown }).status === 401) return START_NEEDS_UNLOCK;
+  return e instanceof Error ? e.message : String(e);
+}

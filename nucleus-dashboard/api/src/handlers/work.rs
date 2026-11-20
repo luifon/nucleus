@@ -72,6 +72,10 @@ pub struct WorkState {
     /// Intake's model for the "new work" field (ADR-049 C12;
     /// `intake::model::SessionInterpreter` in production).
     pub intake_interpreter: Arc<dyn nucleus_core::intake::model::Interpreter>,
+    /// ADR-040 §6's operator gate (the dashboard's one gate, shared with the
+    /// approvals, skills, broker and agents routes): the "new work" route
+    /// needs this browser's unlock (review C12-02).
+    pub gate: Arc<super::operator_gate::OperatorGate>,
 }
 
 pub fn router(state: Arc<WorkState>) -> Router {
@@ -692,7 +696,13 @@ async fn start(
     headers: HeaderMap,
     Json(req): Json<WorkStartReq>,
 ) -> Result<Json<WorkStartResult>, WorkError> {
-    same_origin(&headers)?;
+    // Review C12-02: the operator gate (an unlock cookie issued after a TOTP
+    // or passkey confirmation), not only the browser headers, which a local
+    // process that sends none passes.
+    s.gate.check(&headers).map_err(|e| match e {
+        super::operator_gate::GateError::Locked(m) => WorkError::Locked(m),
+        super::operator_gate::GateError::Unavailable(m) | super::operator_gate::GateError::CrossSite(m) => WorkError::Forbidden(m),
+    })?;
     let text = req.text.trim();
     if text.is_empty() || text.chars().count() > nucleus_core::intake::model::MAX_WORDS_CHARS {
         return Err(WorkError::Conflict("the text is empty or too long".into()));
@@ -790,6 +800,8 @@ async fn viewed(
 enum WorkError {
     NotFound(i64),
     Conflict(String),
+    /// The operator gate is locked: confirm on the approvals page.
+    Locked(String),
     Forbidden(String),
     Other(String),
 }
@@ -805,6 +817,7 @@ impl IntoResponse for WorkError {
         let (code, msg) = match self {
             Self::NotFound(id) => (StatusCode::NOT_FOUND, format!("item #{id} not found")),
             Self::Conflict(m) => (StatusCode::CONFLICT, m),
+            Self::Locked(m) => (StatusCode::UNAUTHORIZED, m),
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             Self::Other(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
@@ -880,7 +893,44 @@ mod tests {
             approvals: Default::default(),
             test_instance: false,
             intake_interpreter: Arc::new(NoIntake),
+            gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })
+    }
+
+    /// Review C12-02: the "new work" route needs the operator gate's unlock:
+    /// a local process that sends no browser headers and has no unlock
+    /// cookie is refused before anything is read.
+    #[tokio::test]
+    async fn the_new_work_route_needs_the_operator_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret/operator-totp");
+        let with_gate = |confirmation: &str| {
+            let cfg = nucleus_core::config::ApprovalsDashboardConfig {
+                confirmation: confirmation.into(),
+                totp_secret_file: secret.to_string_lossy().to_string(),
+                passkey_file: dir.path().join("secret/passkeys").to_string_lossy().to_string(),
+                ..Default::default()
+            };
+            let base = state(dir.path());
+            Arc::new(WorkState {
+                workspace_root: base.workspace_root.clone(),
+                work: base.work.clone(),
+                tasks: base.tasks.clone(),
+                public_url: None,
+                interpreter: Arc::new(Rules::default()),
+                approvals: Default::default(),
+                test_instance: false,
+                intake_interpreter: Arc::new(NoIntake),
+                gate: Arc::new(crate::handlers::operator_gate::OperatorGate::new(cfg)),
+            })
+        };
+        let post = |st: Arc<WorkState>| start(State(st), HeaderMap::new(), Json(WorkStartReq { text: "Task for an area: send the files".into() }));
+        // No confirmation method set up: refused (fails closed).
+        assert!(matches!(post(with_gate("totp")).await, Err(WorkError::Forbidden(_))));
+        // A TOTP secret exists: a request without the unlock cookie (a local
+        // process sends none) is refused.
+        nucleus_core::approvals::totp::write_new_secret(&secret, false).unwrap();
+        assert!(matches!(post(with_gate("totp")).await, Err(WorkError::Locked(_))));
     }
 
     /// ADR-049 C12: the "new work" field is an operator-mutation route: a
@@ -973,6 +1023,7 @@ mod tests {
             approvals: Default::default(),
             test_instance: false,
             intake_interpreter: Arc::new(NoIntake),
+            gate: Arc::new(crate::handlers::operator_gate::OperatorGate::open_for_tests()),
         })
     }
 

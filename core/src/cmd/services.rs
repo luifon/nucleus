@@ -3,10 +3,11 @@
 //!   nucleus services check     # one pass: the control job `services-check`
 //!   nucleus services show      # each service's state and the latest outages
 //!
-//! `check` runs as the job (a detached process whose start environment
-//! names the job in `NUCLEUS_JOB`, `caller::ALERT_JOBS`) or from the
-//! operator's own terminal; its alerts may start work for those two only.
-//! `show` is for the operator's terminal.
+//! `check` runs as the job (a detached process) or from the operator's own
+//! terminal. It runs the checks itself and records each outage's alert
+//! through the library (review C13-01): an alert of source `watch` exists
+//! only for a check this process ran and that failed. `show` is for the
+//! operator's terminal.
 
 use crate::caller::{self, Role};
 use crate::services::{self, store};
@@ -33,14 +34,13 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let settings = crate::config::Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     let c = caller::detect(&ws).await?;
-    let job = std::env::var(caller::ENV_JOB).ok();
     match cli.cmd {
         Cmd::Check => {
             if !c.is_human_terminal() && !matches!(c.role, Role::Detached) {
                 bail!("services check runs as the services-check job or from the operator's terminal (caller: {:?})", c.role);
             }
             let work = crate::work::pipeline::Ctx::open(&ws, &settings).await?;
-            let r = services::run_once(&work, c.may_start_alert(job.as_deref())).await?;
+            let r = services::run_once(&work).await?;
             tracing::info!(checked = r.checked.len(), opened = ?r.opened, ended = ?r.ended, notices = ?r.notices, "services: pass");
             Ok(())
         }

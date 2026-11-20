@@ -2002,8 +2002,27 @@ fn codex_login_file() -> Option<PathBuf> {
 /// login made readable, read-only, without a copy (macOS: a symbolic link
 /// to the file, which the profile lets the run read; Linux: a read-only
 /// bind of the file).
-pub fn runner_sandbox(workspace_root: &Path, workdir: &Path, program: &Path, model: Option<&str>) -> Result<(crate::sandbox::command::RunnerSandbox, RunnerPrivate)> {
+pub fn runner_sandbox(
+    workspace_root: &Path,
+    workdir: &Path,
+    program: &Path,
+    model: Option<&str>,
+    checkout_read_only: bool,
+) -> Result<(crate::sandbox::command::RunnerSandbox, RunnerPrivate)> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // Review C3F-01 (a): on macOS only with the operator's setting.
+    if cfg!(target_os = "macos") && !crate::config::windowless_runners_on_macos(workspace_root) {
+        bail!(
+            "task-runner-platform: a windowless runner on macOS can reach the service manager from inside the command sandbox; \
+             it runs only with [agents] windowless_runners_on_macos = true"
+        );
+    }
+    let program = program.canonicalize().unwrap_or_else(|_| program.to_path_buf());
+    // Review C3F-03: the readable program folder is the program's own
+    // canonical folder, refused when it is the home folder, an ancestor of
+    // the workspace, or contains a place no sandboxed process may read.
+    let program_dir = program.parent().map(Path::to_path_buf).context("the program has no folder")?;
+    program_dir_refusal(workspace_root, &program_dir).map_or(Ok(()), |why| Err(anyhow::anyhow!("task-runner-program-folder: {why}")))?;
     let base = workspace_root.join(crate::sandbox::RUNNER_PRIVATE_DIR);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base)?;
     let dir = base.join(uuid::Uuid::new_v4().simple().to_string());
@@ -2013,10 +2032,15 @@ pub fn runner_sandbox(workspace_root: &Path, workdir: &Path, program: &Path, mod
     for d in [private.0.join("tmp"), home.clone()] {
         std::fs::DirBuilder::new().mode(0o700).create(&d)?;
     }
+    let checkout = workdir.canonicalize()?;
     let mut config = String::from("# Written by Nucleus for one run (ADR-049 C3 fix round): no MCP servers, no hooks.\napproval_policy = \"never\"\n");
     if let Some(m) = model {
         config.push_str(&format!("model = {}\n", toml::Value::String(m.to_string())));
     }
+    // Review C3F-04: the working folder is an untrusted project, so the
+    // program skips its project `.codex/` layers (configuration, hooks,
+    // rules).
+    config.push_str(&format!("\n[projects.{}]\ntrust_level = \"untrusted\"\n", toml::Value::String(checkout.to_string_lossy().into_owned())));
     std::fs::write(home.join("config.toml"), config)?;
     std::fs::set_permissions(home.join("config.toml"), std::fs::Permissions::from_mode(0o600))?;
     let mut ro_files = Vec::new();
@@ -2029,15 +2053,76 @@ pub fn runner_sandbox(workspace_root: &Path, workdir: &Path, program: &Path, mod
         }
         ro_files.push((login, dst));
     }
-    let program = program.canonicalize().unwrap_or_else(|_| program.to_path_buf());
-    // Only the program's own folder (its canonical path's parent); the
-    // system paths of the command sandbox cover the Homebrew program
-    // folders. A program installed elsewhere that needs more is open fact
-    // O9's to settle on the test instance.
-    let reads: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
-    let rs = crate::sandbox::command::RunnerSandbox { checkout: workdir.canonicalize()?, private: private.0.clone(), reads, ro_files };
+    // Review C3F-04: a read-only run (a lead or a reviewer) does not read
+    // instruction files in its working folder that a builder could have
+    // written.
+    let hidden = if checkout_read_only { instruction_files(&checkout)? } else { Vec::new() };
+    let rs = crate::sandbox::command::RunnerSandbox { checkout, private: private.0.clone(), reads: vec![program_dir], ro_files, checkout_read_only, hidden };
     Ok((rs, private))
 }
+
+/// Why `dir` may not be a runner's readable program folder (review C3F-03).
+pub fn program_dir_refusal(workspace_root: &Path, dir: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (dir, ws, home_c) = (canon(dir), canon(workspace_root), canon(&home));
+    if dir == Path::new("/") {
+        return Some("the program is at the root folder".into());
+    }
+    if !home.as_os_str().is_empty() && dir == home_c {
+        return Some(format!("{} is the home folder", dir.display()));
+    }
+    if ws.starts_with(&dir) {
+        return Some(format!("{} contains the workspace", dir.display()));
+    }
+    let clones = PathBuf::new();
+    for f in crate::sandbox::command::forbidden_paths(&ws, &clones, &home_c) {
+        if f.as_os_str().is_empty() || f == home_c {
+            continue;
+        }
+        if canon(&f).starts_with(&dir) {
+            return Some(format!("{} contains {}", dir.display(), f.display()));
+        }
+    }
+    None
+}
+
+/// The instruction files in `checkout` a read-only run does not read
+/// (review C3F-04): every `AGENTS.md`, `AGENTS.override.md` and `.codex`
+/// folder, `.git` skipped. More than [`INSTRUCTION_SCAN_MAX`] entries
+/// refuses the run (the walk could not be finished).
+fn instruction_files(checkout: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut stack = vec![checkout.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            seen += 1;
+            if seen > INSTRUCTION_SCAN_MAX {
+                bail!("task-runner-instruction-scan: the working folder has more than {INSTRUCTION_SCAN_MAX} entries");
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let ty = e.file_type()?;
+            if name == ".git" && ty.is_dir() {
+                continue;
+            }
+            if name == ".codex" || name == "AGENTS.md" || name == "AGENTS.override.md" {
+                found.push(e.path());
+                continue;
+            }
+            if ty.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Most entries [`instruction_files`] reads.
+pub const INSTRUCTION_SCAN_MAX: usize = 200_000;
 
 /// How a windowless run's answer or error becomes the task's outcome
 /// (ADR-049 C3): a limit or login message of the program, from the closed
@@ -2104,7 +2189,8 @@ async fn drive_windowless(
     // Inside Nucleus's own command sandbox (review C3-03).
     let program = profile.spawn_options().program.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| PathBuf::from(crate::runner::codex::DEFAULT_BIN));
     let workdir = profile.spawn_options().workspace_root.clone();
-    let (rs, private) = runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref())?;
+    let read_only = !crate::runner::codex::writes_checkout(profile.spawn_options());
+    let (rs, private) = runner_sandbox(workspace_root, &workdir, &program, profile.spawn_options().model.as_deref(), read_only)?;
     let profile = profile.runner_sandbox(rs);
     let (mut session, _) = profile.spawn().await?;
     let recorded = sqlx::query("UPDATE tasks SET session_id = ?2, runner = ?3, model = ?4, run_group = ?5 WHERE id = ?1")
@@ -3893,6 +3979,12 @@ mod tests {
 
     /// A claimed code task of the dispatcher with a recorded Codex choice,
     /// and the profile its worker starts (the fake program pinned).
+    /// The operator's switch for windowless runners on macOS (review
+    /// C3F-01), in workspace `ws`.
+    fn allow_macos_runners(ws: &Path) {
+        std::fs::write(ws.join("nucleus.toml"), "[agents]\nwindowless_runners_on_macos = true\n").unwrap();
+    }
+
     async fn windowless_task(pool: &SqlitePool, dir: &Path, program: crate::runner::Program) -> (Task, SessionProfile) {
         let mut nt = new_task("build");
         nt.origin = "pipeline".into();
@@ -3941,6 +4033,7 @@ mod tests {
             std::env::set_var("NUCLEUS_C3_NOT_PASSED", "x");
             let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
             let brief = "Build item 1.\n<<<DATA-x>>> issue text $(touch pwned) <<<END-x>>>";
+            allow_macos_runners(d.path());
             let o = drive_windowless(d.path(), &pool, &t, &mut sup, p, brief).await.unwrap();
             let Outcome::Done { text, .. } = o else { panic!("{o:?}") };
             assert_eq!(text, "built it");
@@ -3983,6 +4076,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let (t, p) = windowless_task(&pool, dir.path(), fake_codex(dir.path(), answer, stderr, code, 0)).await;
                 let mut sup = Supervisor::new(&cfg(), &t.id, std::process::id());
+                allow_macos_runners(d.path());
                 match drive_windowless(d.path(), &pool, &t, &mut sup, p, "b").await.unwrap() {
                     Outcome::Failed(why) => assert!(why.starts_with(want), "{why}"),
                     o => panic!("{o:?}"),
@@ -4026,6 +4120,7 @@ mod tests {
                         sqlx::query("UPDATE tasks SET status = 'cancelled' WHERE id = ?1").bind(&id).execute(&pool2).await.unwrap();
                     }
                 });
+                allow_macos_runners(d.path());
                 let o = drive_windowless(d.path(), &pool, &t, &mut sup, p, "b").await.unwrap();
                 canceller.await.unwrap();
                 match (&o, cancel) {
@@ -4070,6 +4165,59 @@ mod tests {
         let e = anyhow::Error::new(crate::models::RecordedModelUnavailable::for_model(Some("m-x"))).context("spawning session (task)");
         let found = e.chain().find_map(|c| c.downcast_ref::<crate::models::RecordedModelUnavailable>()).unwrap().to_string();
         assert_eq!(crate::models::ChoiceRefusal::of(&found), Some(crate::models::ChoiceRefusal::Unavailable));
+    }
+
+    /// Review C3F-01 (a): on macOS a windowless runner is refused without the
+    /// operator's setting; with it the sandbox is built.
+    #[test]
+    fn a_windowless_runner_on_macos_needs_the_setting() {
+        let ws = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let prog_dir = tempfile::tempdir().unwrap();
+        let prog = prog_dir.path().join("codex");
+        std::fs::write(&prog, "").unwrap();
+        let r = runner_sandbox(ws.path(), work.path(), &prog, None, false);
+        if cfg!(target_os = "macos") {
+            let e = r.err().expect("refused on macOS");
+            assert!(format!("{e:#}").starts_with("task-runner-platform:"), "{e:#}");
+            allow_macos_runners(ws.path());
+        } else {
+            assert!(r.is_ok());
+        }
+        assert!(runner_sandbox(ws.path(), work.path(), &prog, None, false).is_ok());
+    }
+
+    /// Reviews C3F-03, C3F-04: the program folder is refused when it is the
+    /// home folder, contains the workspace or a forbidden place; the config
+    /// marks the working folder untrusted; a read-only run hides the
+    /// instruction files of its checkout.
+    #[test]
+    fn the_runner_sandbox_refuses_wide_program_folders_and_hides_instruction_files() {
+        let ws = tempfile::tempdir().unwrap();
+        allow_macos_runners(ws.path());
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(program_dir_refusal(ws.path(), &home).unwrap().contains("home folder"));
+        assert!(program_dir_refusal(ws.path(), ws.path().parent().unwrap()).unwrap().contains("contains the workspace"));
+        assert!(program_dir_refusal(ws.path(), Path::new("/")).is_some());
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(program_dir_refusal(ws.path(), other.path()), None);
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("AGENTS.md"), "x").unwrap();
+        std::fs::create_dir_all(work.path().join("a/.codex")).unwrap();
+        std::fs::write(work.path().join("a/AGENTS.override.md"), "x").unwrap();
+        std::fs::create_dir_all(work.path().join(".git/AGENTS.md")).unwrap();
+        let prog = other.path().join("codex");
+        std::fs::write(&prog, "").unwrap();
+        let (rs, private) = runner_sandbox(ws.path(), work.path(), &prog, Some("m-x"), true).unwrap();
+        let c = work.path().canonicalize().unwrap();
+        assert_eq!(rs.hidden, vec![c.join("AGENTS.md"), c.join("a/.codex"), c.join("a/AGENTS.override.md")]);
+        assert!(rs.checkout_read_only);
+        let config = std::fs::read_to_string(private.0.join(crate::runner::codex::CODEX_HOME_DIR).join("config.toml")).unwrap();
+        assert!(config.contains(&format!("[projects.\"{}\"]\ntrust_level = \"untrusted\"", c.display())), "{config}");
+        let (rs, _p) = runner_sandbox(ws.path(), work.path(), &prog, None, false).unwrap();
+        assert!(rs.hidden.is_empty() && !rs.checkout_read_only, "a builder keeps its repository's instructions");
+        // A program in the home folder itself is refused.
+        assert!(runner_sandbox(ws.path(), work.path(), &home.join("codex"), None, false).is_err());
     }
 
     /// Review C3-10 (mutation a): the sweep ends a windowless run's process

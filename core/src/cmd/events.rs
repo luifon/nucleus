@@ -95,6 +95,11 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let ctx = Ctx::open(&ws, &settings).await?;
     match cli.cmd {
         Cmd::Emit { source, external_id, title, body, project, service, kind, author, labels, url, state } => {
+            // Review C13-01, C13-03: the service watch's source is created
+            // only by `nucleus services check` from its own failed checks.
+            if source == crate::services::SOURCE {
+                bail!("the source {:?} is the service watch's own; events emit cannot use it", crate::services::SOURCE);
+            }
             if service.is_some() && kind != "alert" {
                 bail!("--service names the service of an alert: use --kind alert");
             }
@@ -124,7 +129,7 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 accepted: false,
             };
             // Who may make an alert start work (review C11-02).
-            let may_start = caller.may_start_alert(std::env::var(caller::ENV_JOB).ok().as_deref());
+            let may_start = caller.may_start_alert();
             let ev = pipeline::record_event_from(&ctx, &e, may_start).await?;
             println!("event {} recorded ({} {})", ev.id, ev.source, ev.external_id);
             if ev.kind == "alert" && ev.state == "open" {

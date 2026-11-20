@@ -28,8 +28,6 @@
         <string>__TZ__</string>
         <key>NUCLEUS_LOG</key>
         <string>info</string>
-        <key>NUCLEUS_JOB</key>
-        <string>services-check</string>
         <key>PATH</key>
         <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>

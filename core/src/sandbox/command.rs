@@ -271,7 +271,10 @@ pub fn seatbelt_profile(reads: usize, writes: usize, metas: usize, network: bool
     p.push_str(")\n");
     p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"))\n");
     if network {
-        p.push_str("(allow network*)\n(deny network-outbound (remote unix-socket))\n");
+        // Review C3F-01 (c): the internet, not the local services on the
+        // loopback addresses (the dashboard, the node daemon, any other
+        // listener of this machine).
+        p.push_str("(allow network*)\n(deny network-outbound (remote unix-socket))\n(deny network-outbound (remote ip \"localhost:*\"))\n");
     }
     p
 }
@@ -372,6 +375,15 @@ pub struct RunnerSandbox {
     /// symbolic link to the file and the file is a read rule; Linux: a
     /// read-only bind of the file onto the path. Nothing is copied.
     pub ro_files: Vec<(PathBuf, PathBuf)>,
+    /// Review C3F-02: the checkout is readable only (a read-only lead or
+    /// reviewer).
+    pub checkout_read_only: bool,
+    /// Review C3F-04: paths inside the checkout the run may not read (the
+    /// instruction files a builder could have written: `AGENTS.md`,
+    /// `AGENTS.override.md`, `.codex/`). macOS: a read deny after the
+    /// allows; Linux: `/dev/null` bound over a file, an empty `tmpfs` over a
+    /// folder.
+    pub hidden: Vec<PathBuf>,
 }
 
 /// The program and arguments that run `program args` (no shell) inside
@@ -395,8 +407,21 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
             let mut places: Vec<&Path> = vec![&rs.checkout, &rs.private];
             places.extend(reads.iter().map(PathBuf::as_path));
             let metas = ancestors(&places);
-            let mut a = vec!["-p".to_string(), seatbelt_profile(reads.len(), 0, metas.len(), true)];
-            a.extend(["-D".into(), format!("CHECKOUT={}", s(&rs.checkout)), "-D".into(), format!("PRIVATE={}", s(&rs.private))]);
+            // A read-only checkout is a read path; the profile's writable
+            // pair is then the private folder twice.
+            if rs.checkout_read_only {
+                reads.push(rs.checkout.clone());
+            }
+            let writable_checkout = if rs.checkout_read_only { &rs.private } else { &rs.checkout };
+            let mut profile = seatbelt_profile(reads.len(), 0, metas.len(), true);
+            for i in 0..rs.hidden.len() {
+                profile.push_str(&format!("(deny file-read* file-write* (subpath (param \"HIDE{i}\")))\n"));
+            }
+            let mut a = vec!["-p".to_string(), profile];
+            a.extend(["-D".into(), format!("CHECKOUT={}", s(writable_checkout)), "-D".into(), format!("PRIVATE={}", s(&rs.private))]);
+            for (i, h) in rs.hidden.iter().enumerate() {
+                a.extend(["-D".into(), format!("HIDE{i}={}", s(h))]);
+            }
             for (i, m) in metas.iter().enumerate() {
                 a.extend(["-D".into(), format!("META{i}={}", s(m))]);
             }
@@ -420,13 +445,21 @@ pub fn wrapped_program(m: &Mechanism, rs: &RunnerSandbox, program: &Path, args: 
                 a.extend(["--ro-bind".into(), s(r), s(r)]);
             }
             a.extend(["--proc".into(), "/proc".into(), "--dev".into(), "/dev".into()]);
-            for w in [&rs.checkout, &rs.private] {
-                a.extend(["--bind".into(), s(w), s(w)]);
-            }
+            let checkout_bind = if rs.checkout_read_only { "--ro-bind" } else { "--bind" };
+            a.extend([checkout_bind.into(), s(&rs.checkout), s(&rs.checkout)]);
+            a.extend(["--bind".into(), s(&rs.private), s(&rs.private)]);
             // After the private folder's bind: the login file, read-only,
             // at its path inside it.
             for (src, dst) in &rs.ro_files {
                 a.extend(["--ro-bind".into(), s(src), s(dst)]);
+            }
+            // After the checkout's bind: the hidden instruction files.
+            for h in &rs.hidden {
+                if h.is_dir() {
+                    a.extend(["--tmpfs".into(), s(h)]);
+                } else {
+                    a.extend(["--ro-bind".into(), "/dev/null".into(), s(h)]);
+                }
             }
             a.extend(["--remount-ro".into(), "/".into()]);
             a.extend(["--chdir".into(), s(&rs.checkout), "--".into(), s(program)]);
@@ -1201,6 +1234,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// A checkout one level inside temporary folder `d`, so the command
+    /// record beside it (`<checkout>.command`) is removed with `d`.
+    fn checkout_in(d: &tempfile::TempDir) -> PathBuf {
+        let c = d.path().join("checkout");
+        std::fs::create_dir_all(&c).unwrap();
+        c
+    }
     use crate::work::git::run_command;
     use std::time::Duration;
 
@@ -1308,25 +1349,37 @@ mod tests {
         assert!(!l.checkout.join("late.txt").exists(), "no process stayed behind");
     }
 
+    /// The network: refused by default; with the setting the internet is
+    /// allowed and, on macOS, local TCP services on the loopback addresses
+    /// stay refused (review C3F-01 c). On Linux the shared network namespace
+    /// reaches them (the recorded limit).
     #[tokio::test]
     async fn the_network_is_refused_by_default_and_allowed_by_the_setting() {
         let Some(l) = layout() else { return };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let listener6 = std::net::TcpListener::bind("[::1]:0").ok();
         let cmd = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
         assert_eq!(run(&l, &cmd, &CommandPolicy::default()).await.status, "failed");
         let open = CommandPolicy { network: true, ..Default::default() };
-        assert_eq!(run(&l, &cmd, &open).await.status, "passed");
+        let loopback = if cfg!(target_os = "macos") { "failed" } else { "passed" };
+        assert_eq!(run(&l, &cmd, &open).await.status, loopback, "IPv4 loopback with the network on");
+        if let Some(l6) = listener6 {
+            let p6 = l6.local_addr().unwrap().port();
+            assert_eq!(run(&l, &format!("/usr/bin/nc -z -w 2 ::1 {p6}"), &open).await.status, loopback, "IPv6 loopback");
+        }
+        let profile = seatbelt_profile(0, 0, 0, true);
+        assert!(profile.contains("(allow network*)") && profile.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
     }
 
     #[tokio::test]
     async fn without_a_sandbox_the_command_runs_only_when_allowed_and_is_not_sandboxed() {
         let d = tempfile::tempdir().unwrap();
         MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = Some(None));
-        let e = run_command(d.path(), Some("true"), Duration::from_secs(5), &[], &CommandPolicy::default()).await.unwrap_err();
+        let e = run_command(&checkout_in(&d), Some("true"), Duration::from_secs(5), &[], &CommandPolicy::default()).await.unwrap_err();
         assert!(e.downcast_ref::<SandboxRefused>().is_some(), "{e:#}");
         let allowed = CommandPolicy { allow_unsandboxed: true, ..Default::default() };
-        let r = run_command(d.path(), Some("true"), Duration::from_secs(5), &[], &allowed).await.unwrap();
+        let r = run_command(&checkout_in(&d), Some("true"), Duration::from_secs(5), &[], &allowed).await.unwrap();
         assert_eq!((r.status, r.sandboxed, r.inside_sandbox), ("passed", false, false));
         MECHANISM_OVERRIDE.with(|o| *o.borrow_mut() = None);
     }
@@ -1350,6 +1403,8 @@ mod tests {
             private: PathBuf::from("/s/run"),
             reads: vec![PathBuf::from("/opt/codex/bin")],
             ro_files: vec![(PathBuf::from("/h/.codex/auth.json"), PathBuf::from("/s/run/codex-home/auth.json"))],
+            checkout_read_only: false,
+            hidden: vec![],
         };
         let (_, a) = wrapped_program(&fake_bwrap(), &rs, Path::new("/opt/codex/bin/codex"), &["exec".into(), "-".into()]);
         assert!(a[..4] == ["--unshare-all", "--unshare-user", "--disable-userns", "--share-net"], "{a:?}");
@@ -1366,6 +1421,59 @@ mod tests {
         assert!(m.iter().any(|x| x == "READ1=/h/.codex/auth.json") && m.ends_with(&["/opt/codex/bin/codex".to_string(), "exec".to_string()]));
     }
 
+    /// Reviews C3F-02, C3F-04 and mutation A12, with the real sandbox of
+    /// this machine: the login file is readable through its path in the
+    /// private folder and not writable; a read-only checkout is not
+    /// writable; a hidden instruction file and folder are not readable; a
+    /// writable checkout is.
+    #[tokio::test]
+    async fn the_runner_sandbox_reads_the_login_keeps_a_read_only_checkout_and_hides_instructions() {
+        let Some(l) = layout() else { return };
+        let Some(m) = mechanism() else { return };
+        let private = l.root.join("private");
+        std::fs::create_dir_all(private.join("home")).unwrap();
+        let login = l.root.join("other/auth.json");
+        std::fs::write(&login, "LOGIN").unwrap();
+        let dst = private.join("home/auth.json");
+        if cfg!(target_os = "macos") {
+            std::os::unix::fs::symlink(&login, &dst).unwrap();
+        } else {
+            std::fs::write(&dst, b"").unwrap();
+        }
+        let checkout = l.root.join("checkout");
+        std::fs::write(checkout.join("AGENTS.md"), "BUILDER-WRITTEN").unwrap();
+        std::fs::create_dir_all(checkout.join("sub/.codex")).unwrap();
+        std::fs::write(checkout.join("sub/.codex/config.toml"), "HOOKS").unwrap();
+        std::fs::write(checkout.join("README.md"), "OPEN").unwrap();
+        let run = |rs: RunnerSandbox, script: String| {
+            let (prog, args) = wrapped_program(&m, &rs, Path::new("/bin/sh"), &["-c".into(), script]);
+            let dir = rs.checkout.clone();
+            async move { tokio::process::Command::new(prog).args(args).current_dir(dir).output().await.unwrap() }
+        };
+        let rs = |read_only: bool, hidden: Vec<PathBuf>| RunnerSandbox {
+            checkout: checkout.clone(),
+            private: private.clone(),
+            reads: vec![],
+            ro_files: vec![(login.clone(), dst.clone())],
+            checkout_read_only: read_only,
+            hidden,
+        };
+        let d = dst.display();
+        let o = run(rs(false, vec![]), format!("cat '{d}' && echo w > written.txt && ! echo x >> '{d}' 2>/dev/null")).await;
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("LOGIN"), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(checkout.join("written.txt").exists(), "a writable checkout");
+        assert_eq!(std::fs::read_to_string(&login).unwrap(), "LOGIN", "the login is not writable");
+        let hidden = vec![checkout.join("AGENTS.md"), checkout.join("sub/.codex")];
+        let o = run(
+            rs(true, hidden),
+            "cat README.md && ! cat AGENTS.md 2>/dev/null && ! cat sub/.codex/config.toml 2>/dev/null && ! echo w > ro.txt 2>/dev/null".into(),
+        )
+        .await;
+        assert!(o.status.success(), "{} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stdout).contains("OPEN") && !String::from_utf8_lossy(&o.stdout).contains("BUILDER-WRITTEN"));
+        assert!(!checkout.join("ro.txt").exists(), "a read-only checkout");
+    }
+
     /// Linux only, with the real bubblewrap (review C3-03 f): a runner
     /// process writes its checkout and private folder, not `/tmp`, and
     /// cannot read the workspace.
@@ -1376,7 +1484,7 @@ mod tests {
         let Some(m) = mechanism() else { return };
         let private = l.root.join("private");
         std::fs::create_dir_all(&private).unwrap();
-        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![] };
+        let rs = RunnerSandbox { checkout: l.root.join("checkout"), private: private.clone(), reads: vec![], ro_files: vec![], checkout_read_only: false, hidden: vec![] };
         let script = format!(
             "echo a > ok.txt && echo p > '{p}/p' && ! echo t > /tmp/runner-x 2>/dev/null && ! cat '{ws}/nucleus.toml' 2>/dev/null",
             p = private.display(),
@@ -1388,11 +1496,13 @@ mod tests {
         assert!(l.root.join("checkout/ok.txt").exists() && private.join("p").exists());
     }
 
+    /// A pinned "bubblewrap" for the argument tests, which never start it:
+    /// the pin keeps the path and hash; the file is removed at once (the
+    /// Linux run found the earlier `mem::forget` leaving files behind).
     fn fake_bwrap() -> Mechanism {
         let f = tempfile::NamedTempFile::new().unwrap();
         let pin = crate::work::tools::Pin::new(f.path()).unwrap();
-        // The pin keeps the path; the file goes when the test ends.
-        std::mem::forget(f);
+        drop(f);
         Mechanism::Bwrap(pin)
     }
 
@@ -1517,8 +1627,11 @@ mod tests {
         let res = run(&l, &connect_cmd(&sock), &open).await;
         EXTRA_WRITE.with(|e| e.borrow_mut().clear());
         assert!(!res.output.contains("CONNECTED") && !res.output.contains("NO-PYTHON"), "a unix socket outside: {}", res.output);
+        // A TCP connection to this machine: refused on macOS (review
+        // C3F-01 c), reachable on Linux (the shared network namespace).
         let res = run(&l, &format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"), &open).await;
-        assert_eq!(res.status, "passed", "an internet connection: {}", res.output);
+        let want = if cfg!(target_os = "macos") { "failed" } else { "passed" };
+        assert_eq!(res.status, want, "a loopback connection: {}", res.output);
     }
 
     /// Reviews S-01, S-05: what counts as sandboxed for a merge by code.

@@ -36,7 +36,7 @@
 #
 # Other keys: command (argv) or shell (a login-shell command line), workdir
 # (default {root}), claude (sets NUCLEUS_CLAUDE_BIN), workspace_env (sets
-# NUCLEUS_WORKSPACE_ROOT), job_env (sets NUCLEUS_JOB to the job's name), log (file under {root}/memory/), run_at_load,
+# NUCLEUS_WORKSPACE_ROOT), log (file under {root}/memory/), run_at_load,
 # throttle (seconds between restarts), launchd / systemd (false: no
 # template for that platform), systemd_service (extra [Service] lines),
 # persistent (systemd calendar timers: run a slot missed while the machine
@@ -125,7 +125,6 @@ the services listed in the private registry ([[service]]), emits one alert
 into intake per outage, and sends one notice when an outage outlives its
 diagnosing task. A control job: it runs where the control plane runs."""
 command = ["{bin}", "services", "check"]
-job_env = true
 interval = 60
 log = "services.log"
 

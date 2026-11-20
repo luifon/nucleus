@@ -263,6 +263,16 @@ async fn open_pool(workspace_root: &Path) -> Result<sqlx::SqlitePool> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Review C12-03: who may add an agent fire (`--agent`): the operator at his
+/// own terminal (no Claude session in the process tree, no agent message
+/// read).
+pub fn agent_fire_caller(c: &nucleus_core::caller::Caller) -> Result<()> {
+    if !c.is_human_terminal() {
+        bail!("--agent gives another agent a task with that agent's permissions; only the operator adds it from his own terminal (ask him)");
+    }
+    Ok(())
+}
+
 async fn add(
     settings: &Settings,
     workspace_root: &Path,
@@ -278,6 +288,13 @@ async fn add(
     fallback_cmd: Option<&str>,
     agent: Option<&str>,
 ) -> Result<()> {
+    // Review C12-03: an agent fire gives another agent a task with that
+    // agent's permissions, so only the operator at his own terminal adds
+    // one; a session that wants a scheduled agent task asks him. Checked
+    // before anything is written.
+    if agent.is_some() {
+        agent_fire_caller(&nucleus_core::caller::detect(workspace_root).await?)?;
+    }
     // ADR-041 M7: who sets a command decides whether it is recorded at once
     // (the operator's terminal) or waits for his approval.
     let setter = if condition.is_some() || fallback_cmd.is_some() {
@@ -374,15 +391,12 @@ async fn add(
         fallback_cmd,
     )
     .await?;
-    // ADR-049 C12 (D12.3): an agent fire. The existing rule for reminders
-    // lets every caller add a skill-fire reminder; an agent fire follows
-    // it, and records who wrote the text: the operator at his own terminal,
-    // or a session. A session's text reaches the agent only as data inside
-    // the fence; the operator's is his request.
+    // ADR-049 C12 (D12.3), C12 fix round (review C12-03): an agent fire,
+    // added only from the operator's terminal (checked above), so its text
+    // is his request. A process that writes reminders.db directly is
+    // outside what this check covers (ADR-033).
     if let Some(agent) = agent {
-        let caller = nucleus_core::caller::detect(workspace_root).await?;
-        let text_by = if caller.is_human_terminal() { "operator" } else { "session" };
-        store::set_agent(&pool, id, agent, text_by).await?;
+        store::set_agent(&pool, id, agent, "operator").await?;
     }
     // ADR-041 M7: record the commands (the operator's terminal) or file
     // their approval requests. A reminder whose commands could be neither
@@ -2172,7 +2186,30 @@ fn first_csv_entry(env_var: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod agent_fire_tests {
+    /// Review C12-03: only the operator at his own terminal adds an agent
+    /// fire; a chat session, a session he started, a worker, a detached
+    /// process and a turn that read an agent message are refused.
+    #[test]
+    fn only_the_operators_terminal_adds_an_agent_fire() {
+        use nucleus_core::caller::{Caller, Role};
+        let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
+        assert!(super::agent_fire_caller(&me).is_ok());
+        for c in [
+            Caller { in_session: true, ..me.clone() },
+            Caller { inbound_hop: 1, ..me.clone() },
+            Caller { role: Role::Worker { task_id: None }, ..me.clone() },
+            Caller { role: Role::Detached, ..me.clone() },
+            Caller { role: Role::UnscopedChat, ..me.clone() },
+        ] {
+            assert!(super::agent_fire_caller(&c).is_err(), "{:?}", c.role);
+        }
+    }
+}
+
+#[cfg(test)]
 mod split_message_tests {
+
     use super::{split_message, split_message_bytes};
 
     #[test]

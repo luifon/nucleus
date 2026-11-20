@@ -2191,6 +2191,16 @@ pub const TAKEN_BY_INTAKE: &str = "taken by intake";
 /// read and left to the session ([`FOR_THE_SESSION`]) is marked taken; any
 /// other state (handled as a decision or an answer, being handled, failed,
 /// or taken by intake before) refuses. False when refused.
+/// Rows intake claimed since `since` (`msg_ref`, the WhatsApp row id), for
+/// the tick's check of claims without an arrival (review C12-04).
+pub async fn intake_claims_since(pool: &SqlitePool, since: &str) -> Result<Vec<(String, i64)>> {
+    Ok(sqlx::query_as("SELECT msg_ref, wa_row_id FROM inbound_commands WHERE error = ?1 AND updated_at >= ?2 ORDER BY updated_at")
+        .bind(TAKEN_BY_INTAKE)
+        .bind(since)
+        .fetch_all(pool)
+        .await?)
+}
+
 pub async fn claim_for_intake(pool: &SqlitePool, msg_ref: &str, row_id: i64, item_key: &str) -> Result<bool> {
     let now = crate::timestamp::now();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;

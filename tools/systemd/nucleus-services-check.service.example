@@ -19,7 +19,6 @@ WorkingDirectory=__WORKSPACE_ROOT__
 ExecStart=__WORKSPACE_ROOT__/target/release/nucleus services check
 Environment=TZ=__TZ__
 Environment=NUCLEUS_LOG=info
-Environment=NUCLEUS_JOB=services-check
 Environment=PATH=__USER_HOME__/.local/bin:__USER_HOME__/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 StandardOutput=append:__WORKSPACE_ROOT__/memory/services.log
 StandardError=append:__WORKSPACE_ROOT__/memory/services.log

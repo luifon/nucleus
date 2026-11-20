@@ -124,7 +124,7 @@ impl Reviewer for CodexReviewer {
         };
         // Inside Nucleus's command sandbox (ADR-049 C3 fix round, review
         // C3-03): the empty folder and a private folder writable.
-        let (rs, _private) = match crate::tasks::runner_sandbox(&self.workspace_root, dir.path(), &self.path, None) {
+        let (rs, _private) = match crate::tasks::runner_sandbox(&self.workspace_root, dir.path(), &self.path, None, true) {
             Ok(x) => x,
             Err(e) => return ReviewerResult::Failed(format!("the runner sandbox: {e:#}")),
         };

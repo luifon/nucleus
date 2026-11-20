@@ -6575,3 +6575,210 @@ minutes, run it again: `sleep_minus_instant` grows by about 120 s.
 With `[swarm] enabled = false`: none. The new job `swarm-report` is installed
 by the install scripts on every role and stays idle; the ticks write no
 record (the folder does not exist).
+
+## Packages C12 and C13, fix round
+
+The review of 3678c1ec, ce10d5f7 and fa712c0e (4 high, 2 medium, 7 low;
+three surviving mutations). Every finding was confirmed against the code;
+none was wrong. Each high and medium finding has a test that fails without
+its fix (one mutation build).
+
+### C12-01 (high): forwarded messages and voice transcripts
+
+A forwarded message is another person's text: it never reaches intake's
+model and never becomes a request. Its arrival is recorded without the text
+(`words` empty) and settled `unassigned`; the operator gets
+`[work.texts] intake_forwarded` ("…does not start work. Write what you want
+done in your own words."). The forwarded text is not kept, so it cannot go
+into a later brief; he writes or quotes what he needs. The bot stores a
+forwarded voice note as `forwarded` (before: every audio message was
+`voice`; `storedInputKind` in `messaging/whatsapp/src/work.ts`).
+
+A voice note is his words through a transcription that can be wrong. The
+confirmation question (`intake_confirm`) shows the transcript as one plain
+line, credentials redacted with the `.env` values and the credential shapes
+(`secret_filter::CredentialRules`), cut at 300 characters with "… (+N more
+characters)", and the reading: kind, profile, repository. The confirmation
+row's bound hash (`confirmations.action_hash`) is the SHA-256 of the stored
+transcript; `intake::surfaces::confirmed` starts the reading only when the
+stored transcript still has that hash, and then it is treated as his typed
+words. Tests: `a_voice_note_is_confirmed_before_it_starts_work` (the question
+and the bound hash), `a_voice_confirmation_is_bound_to_the_transcript_shown`
+(a changed transcript and a missing hash start nothing),
+`a_forwarded_message_never_reaches_the_model`,
+`the_transcript_preview_is_guarded_and_bounded`, and the bot's
+`a forwarded voice note is stored as forwarded`.
+
+### C12-02 (high): the dashboard's mutation routes
+
+The strongest check of any dashboard route today is the ADR-040 §6 operator
+gate (`handlers/operator_gate.rs` `OperatorGate::check`): a refusal of
+cross-site browser requests, then an unlock cookie (`HttpOnly`,
+`SameSite=Strict`) that the dashboard issues after a fresh TOTP code or
+passkey assertion and keeps in memory for `unlock_minutes`; with no
+confirmation method set up every covered route is refused. A local process
+that is not the operator's unlocked browser has no such cookie, so the gate
+stops it. The routes that approve a plan, release a hold or answer a
+question (`/work/api/approve-plan`, `/release`, `/answer`) check only
+`same_origin` (`cross_site_reason`: both headers optional), which a client
+that sends no browser headers passes.
+
+`POST /work/api/start` now calls the operator gate (401 when locked; the
+page shows "Starting work needs this browser's unlock…", `startErrorText`
+in `web/src/lib/work.ts`). The route stayed. Test:
+`the_new_work_route_needs_the_operator_unlock`.
+
+`nucleus-dashboard/api/tests/route_checks.rs` reads every handler source
+and lists each `post`/`put`/`delete`/`patch` route: it fails when a route
+has neither the gate nor an entry in its list, and when a list entry no
+longer matches the route's check. Open item for the operator — routes any
+local process can call today:
+
+- browser headers only: `/agents/api/knowledge/reject`,
+  `/tasks/api/cancel`, `/skills/api/suggestions/reject`,
+  `/skills/api/suggestions/edit`, `/work/api/reply`, `/work/api/answer`,
+  `/work/api/viewed`, `/work/api/approve-plan`, `/work/api/cancel`,
+  `/work/api/retry`, `/work/api/release`;
+- no check: `/reminders/api/pause`, `/resume`, `/cancel`, `/set-title`,
+  `/skills/api/move`, `/archive`, `/restore`, `/delete`,
+  `/news/api/vote`, `/open`, `/usage/api/refresh`, `/chat/api/chats`
+  (create), `/chat/api/chats/{id}` (delete), `/chat/api/chats/{id}/messages`.
+
+### C13-01 (high): the watch's alerts
+
+No caller identity is used for the watch. `nucleus services check` runs the
+checks in its own process and records each outage and its event through
+`services::run_once` (no `may_start` parameter: an event of source `watch`
+is created only there, from a check it ran itself that failed).
+`caller::ALERT_JOBS` and `ENV_JOB` are removed and `NUCLEUS_JOB` is read
+nowhere; the units generator's `job_env` key and the job's `job_env = true`
+are removed and the templates regenerated. `nucleus events emit` refuses the
+source `watch` for every caller, and its alerts start work only from the
+operator's own terminal (`Caller::may_start_alert` = `is_human_terminal`). A
+process that runs `nucleus services check` by hand causes only real checks
+of the listed services. Test:
+`no_caller_may_start_work_with_an_alert_but_the_operators_terminal` (with
+`NUCLEUS_JOB=services-check` set) and `events_emit_refuses_the_watch_source`.
+
+### C3F-01 (high): the runner sandbox on macOS, loopback services
+
+(a) On macOS a windowless runner task (Codex) is refused with
+`task-runner-platform` unless `[agents] windowless_runners_on_macos = true`
+(`tasks::runner_sandbox`; the setting's comment says what such a process
+can reach: the service manager through the bootstrap port, not tested by
+the operator). The primary by design is the Linux machine, where the run
+verified the sandbox (61 of 61). Test:
+`a_windowless_runner_on_macos_needs_the_setting`.
+
+(b) Local TCP services. On Linux a runner process and every build or test
+command with the network on share the host's network namespace and can open
+TCP connections to every local service. On macOS the profile now denies
+them (c). The TCP listeners Nucleus itself starts, and what each requires
+of a caller:
+
+| Listener | Address | What a caller needs |
+| --- | --- | --- |
+| The dashboard API (`nucleus-dashboard`) | `127.0.0.1:[ports] nucleus_dashboard` | per route: the operator gate's unlock cookie, or only browser headers, or nothing (the lists above) |
+| The node daemon (`nucleus node serve`) | this machine's tailnet address only | every request signed by a key in `[[nodes.callers]]`, instance kind, a time window and a nonce; route rules |
+| The login broker's browser proxy | `127.0.0.1:<random>`, only while a login step runs | nothing per connection; it forwards only to the step's permitted HTTPS origins |
+| The test decider (package S1) | loopback or a private address, started by tests or by hand | signed reports of a listed node |
+
+The login broker's Chrome uses `--remote-debugging-pipe` (no port); the
+signer broker and the dashboard's broker endpoint are unix sockets.
+Syncthing's REST interface (loopback, API key) is started by the vault-sync
+setup, not by a Nucleus process.
+
+(c) The macOS profile with the network on denies outbound connections to
+the loopback addresses while allowing the internet: `(deny network-outbound
+(remote ip "localhost:*"))` after `(allow network*)`, for runner processes
+and for build and test commands with the network on. Tested with the real
+sandbox for IPv4 and IPv6 loopback
+(`the_network_is_refused_by_default_and_allowed_by_the_setting`,
+`with_the_network_on_no_unix_socket_outside_is_reachable`). Linux cannot
+deny it with a shared network namespace.
+
+The confinement table of the C3 fix round, corrected:
+
+| | Claude Code builder | Codex builder |
+| --- | --- | --- |
+| ADR-040 approval hook | runs | does not run |
+| ADR-041 delete guard | runs | does not run |
+| Worker tool denylist | applies | does not apply |
+| Reads | not limited by its sandbox; the hook refuses the protected files | default-deny: system paths, its program folder (refused when it is the home folder, contains the workspace or a forbidden place), the login file |
+| Writes | the clone, temp and tool folders; `denyWrite` | the clone (read-only for a lead or reviewer) and its private folder |
+| Network | Claude Code's sandbox rules | on; macOS: internet only, no loopback, no unix sockets; Linux: the host's network namespace, local TCP services reachable |
+| Service manager | — | macOS: reachable (launchd bootstrap port); refused unless the setting is on |
+| MCP servers, project `.codex/` | those Claude Code loads | none: `CODEX_HOME` written by Nucleus, the working folder `trust_level = "untrusted"` |
+
+### C12-03 (medium): scheduled agent tasks
+
+`reminders add --agent` is accepted only from the operator's own terminal
+(`reminders::agent_fire_caller`, checked before anything is written); a
+session that wants a scheduled agent task asks him. `text_by` is always
+`operator` for new rows. A process that writes `memory/reminders.db`
+directly is outside what these checks cover (ADR-033). Test:
+`only_the_operators_terminal_adds_an_agent_fire`.
+
+### C13-02 (medium): an outage without its event
+
+Each pass of `services check` records the event of every unchecked outage
+that has no arrival (an error or a crash between the outage's commit and
+its event); the event and the arrival are unique by `(source, external
+id)`, so this happens exactly once. Test:
+`an_outage_without_its_event_gets_it_at_the_next_pass_once` (the outage
+committed directly, then four passes: one event, one arrival, one task).
+
+### Low findings
+
+- C12-04: the intake tick looks at the rows `intake latest` claimed in the
+  last hour; a claim without its arrival gets one, unread (the tick has no
+  model), and the operator gets `intake_retry` once. Test:
+  `a_claimed_row_without_its_arrival_is_answered_by_the_next_tick`.
+- C13-03: the outage's event reference has a random part
+  (`watch:<name>:<n>:<uuid>`), and `events emit` refuses the source.
+- C3F-02: a lead or reviewer run (not the code profile with tools) gets a
+  read-only checkout: Linux `--ro-bind`, macOS a read rule only.
+- C3F-03: the readable program folder is refused when it is `/`, the home
+  folder, an ancestor of the workspace, or contains a forbidden place
+  (`task-runner-program-folder`).
+- C3F-04: the written Codex configuration marks the working folder
+  `trust_level = "untrusted"` (the vendor documentation: untrusted projects
+  skip project-scoped `.codex/` layers, including project-local config,
+  hooks and rules); a read-only run cannot read the `AGENTS.md`,
+  `AGENTS.override.md` and `.codex/` of its checkout (macOS: a read deny
+  after the allows; Linux: `/dev/null` bound over a file, a `tmpfs` over a
+  folder). A builder keeps its repository's instructions. Test:
+  `the_runner_sandbox_reads_the_login_keeps_a_read_only_checkout_and_hides_instructions`
+  (real sandbox), `the_runner_sandbox_refuses_wide_program_folders_and_hides_instruction_files`.
+- C3F-05: while a run lives, its private folder
+  (`memory/runner-private/<run>`, mode 0700) is readable by every other
+  process of the same user, including the Codex session log with the brief
+  and command output; it is removed at the run's end.
+- C3F-06, the surviving mutations: A7
+  `a_scheduled_fire_for_an_agent_without_the_kind_starts_nothing`; A10
+  `intake_latest_from_the_terminal_takes_only_a_recent_message`; A12 the
+  login file read through its path in the private folder (the real-sandbox
+  test above).
+- The Linux run's leftovers: `fake_bwrap` removes its file at once; the
+  tests that ran a command with the temporary folder itself as the checkout
+  use a checkout one level inside it (the record `<checkout>.command` is
+  removed with the folder); the node daemon does not write its session
+  records into a workspace that no longer exists. Counted before and after
+  the touched test groups on this Mac: no new entry in `$TMPDIR`.
+
+The Linux filter, with the tests of this round:
+
+```text
+cargo test -p nucleus-core --lib -- sandbox::command tasks::tests::a_windowless_task_runs_to_done_with_the_brief_on_standard_input tasks::tests::cancel_and_the_runtime_limit_end_the_whole_process_group tasks::tests::the_sweep_ends_the_group_of_a_run_whose_worker_died tasks::tests::the_runner_sandbox_refuses_wide_program_folders_and_hides_instruction_files tasks::tests::a_windowless_runner_on_macos_needs_the_setting
+```
+
+### Changes for a live instance
+
+- Codex task runs on macOS need `[agents] windowless_runners_on_macos =
+  true`.
+- With the network on, macOS build and test commands can no longer connect
+  to local TCP services.
+- `POST /work/api/start` needs the browser's operator unlock.
+- `reminders add --agent` only from the operator's terminal.
+- The `services-check` units no longer set `NUCLEUS_JOB` (regenerate and
+  reinstall the units).

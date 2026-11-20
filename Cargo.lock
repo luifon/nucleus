@@ -2069,6 +2069,7 @@ dependencies = [
  "libc",
  "news-fetcher",
  "nucleus-core",
+ "regex",
  "reminders",
  "reqwest",
  "serde",

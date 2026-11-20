@@ -33,6 +33,15 @@ import { DEFAULT_TEXTS, fill, type BotTexts } from "./texts.js";
  *  from anything but `text` before it runs. */
 export type InputKind = "text" | "voice" | "forwarded";
 
+/** The input kind stored for an operator message (review C12-01): a
+ *  forwarded message, also a forwarded voice note, is "forwarded" (another
+ *  person's words, which intake never reads); his own voice note is "voice";
+ *  anything else he typed is "text". */
+export function storedInputKind(spoken: boolean, forwarded: boolean): InputKind {
+  if (forwarded) return "forwarded";
+  return spoken ? "voice" : "text";
+}
+
 /** `item_key` of a DM message that names no item: the answer to a question
  *  the pipeline asked in the DM. Mirrors `WORK_DM_KEY` in
  *  core/src/whatsapp_queue.rs. */

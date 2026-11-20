@@ -62,11 +62,6 @@ pub struct Job {
     pub claude: bool,
     #[serde(default)]
     pub workspace_env: bool,
-    /// Sets `NUCLEUS_JOB` to the job's name (ADR-049 C13): the job's own
-    /// commands read it to know they run as that job
-    /// (`nucleus_core::caller::ALERT_JOBS`).
-    #[serde(default)]
-    pub job_env: bool,
     #[serde(default)]
     pub keep_alive: bool,
     #[serde(default)]
@@ -175,9 +170,6 @@ impl Job {
         }
         if self.workspace_env {
             env.push(("NUCLEUS_WORKSPACE_ROOT".into(), ROOT.into()));
-        }
-        if self.job_env {
-            env.push(("NUCLEUS_JOB".into(), self.name.clone()));
         }
         let path = match p {
             Platform::Launchd => MAC_PATH,

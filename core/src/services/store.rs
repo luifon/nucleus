@@ -88,7 +88,9 @@ pub async fn record(pool: &SqlitePool, name: &str, up: bool, detail: &str, failu
     let mut outage = open;
     if !up && open.is_none() && f >= i64::from(failures) {
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outages WHERE name = ?1").bind(name).fetch_one(&mut *tx).await?;
-        let event_ref = format!("watch:{name}:{}", n + 1);
+        // Review C13-03: a random part, so no other process can record
+        // the reference before the outage opens.
+        let event_ref = format!("watch:{name}:{}:{}", n + 1, uuid::Uuid::new_v4().simple());
         let id = sqlx::query("INSERT INTO outages (name, started_at, event_ref, detail) VALUES (?1, ?2, ?3, ?4)")
             .bind(name)
             .bind(&now)

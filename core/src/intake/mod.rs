@@ -222,11 +222,15 @@ pub async fn tick(work: &crate::work::pipeline::Ctx) -> Result<Vec<Outcome>> {
     store::settle_stale_words(&db, &before, &work.cfg.texts.intake_retry).await?;
     let waiting = !store::new_arrivals(&db).await?.iter().all(|a| a.origin == Origin::Words.as_str())
         || store::assigned_unstarted(&db).await?.iter().any(|(a, _)| a.origin != Origin::Issue.as_str());
+    let lost = surfaces::has_lost_claims(work, &db).await?;
     db.close().await;
-    if !waiting {
+    if !waiting && !lost {
         return Ok(Vec::new());
     }
     let ctx = IntakeCtx::open(work).await?;
+    if lost {
+        surfaces::take_lost_claims(&ctx, &lock).await?;
+    }
     run_once(&ctx, &lock, None).await
 }
 

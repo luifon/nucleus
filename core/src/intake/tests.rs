@@ -195,13 +195,14 @@ async fn the_intake_link_is_reserved_for_intakes_start() {
 }
 
 /// Review C11-11, C11-12: only the operator at his own terminal uses
-/// `nucleus intake`; alerts start work only from him or a listed job.
+/// `nucleus intake`; alerts emitted from the command line start work only
+/// from him (review C13-01: no job is recognized).
 #[test]
 fn intake_and_alerts_need_the_operators_terminal() {
     use crate::caller::{Caller, Role};
     let me = Caller { role: Role::Operator, agent: None, session_id: None, inbound_hop: 0, in_session: false };
     assert!(crate::cmd::intake::check_operator(&me).is_ok());
-    assert!(me.may_start_alert(None));
+    assert!(me.may_start_alert());
     for c in [
         Caller { in_session: true, ..me.clone() },
         Caller { inbound_hop: 1, ..me.clone() },
@@ -209,6 +210,6 @@ fn intake_and_alerts_need_the_operators_terminal() {
         Caller { role: Role::Detached, ..me.clone() },
     ] {
         assert!(crate::cmd::intake::check_operator(&c).is_err(), "{:?}", c.role);
-        assert!(!c.may_start_alert(Some("anything")), "{:?}", c.role);
+        assert!(!c.may_start_alert(), "{:?}", c.role);
     }
 }
