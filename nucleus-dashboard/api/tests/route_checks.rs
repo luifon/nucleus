@@ -81,9 +81,16 @@ fn every_route_is_gated_or_listed_with_a_reason() {
     files.sort();
     for path in files {
         let module = path.file_stem().unwrap().to_string_lossy().to_string();
-        let src = std::fs::read_to_string(&path).unwrap();
+        let full = std::fs::read_to_string(&path).unwrap();
+        // Routes of the module, not of its inline test modules
+        // (`#[cfg(test)]` followed by `mod <name> {`).
+        let inline_tests = regex::Regex::new(r"\n#\[cfg\(test\)\]\n(pub(\(crate\))? )?mod \w+ \{").unwrap();
+        let src = match inline_tests.find(&full) {
+            Some(m) => full[..m.start()].to_string(),
+            None => full.clone(),
+        };
         // The module's sub-files (handlers/<module>/*.rs) hold some handlers.
-        let mut all = src.clone();
+        let mut all = full.clone();
         if let Ok(d) = std::fs::read_dir(handlers_dir().join(&module)) {
             for e in d {
                 all.push_str(&std::fs::read_to_string(e.unwrap().path()).unwrap_or_default());
