@@ -77,6 +77,41 @@ crate::migrate::Migration {
         )",
     ),
 },
+// Package S10: the change records of a return, the base each database was
+// compared with, and the ids the primary gave rows it inserted anew
+// (D-S10.1).
+crate::migrate::Migration {
+    version: 5,
+    name: "adr049-s10-return",
+    step: crate::migrate::Step::Sql(
+        "CREATE TABLE change_records (
+            id           TEXT PRIMARY KEY,
+            db           TEXT NOT NULL,
+            tbl          TEXT NOT NULL,
+            op           TEXT NOT NULL,
+            record       TEXT NOT NULL,
+            rule         TEXT NOT NULL,
+            state        TEXT NOT NULL CHECK (state IN ('open', 'waiting', 'closed')),
+            reason       TEXT,
+            answer       TEXT,
+            attempted_at INTEGER,
+            at_wall      INTEGER NOT NULL
+        );
+        CREATE TABLE return_dbs (
+            db          TEXT PRIMARY KEY,
+            base        TEXT NOT NULL,
+            fingerprint TEXT NOT NULL
+        );
+        CREATE TABLE id_map (
+            db      TEXT NOT NULL,
+            tbl     TEXT NOT NULL,
+            old_id  TEXT NOT NULL,
+            new_id  TEXT NOT NULL,
+            at_wall INTEGER NOT NULL,
+            PRIMARY KEY (db, tbl, old_id)
+        )",
+    ),
+},
 ];
 
 /// Record the receiver's signed result for one transfer (the latest per

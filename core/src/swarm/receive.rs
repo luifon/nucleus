@@ -69,7 +69,10 @@ pub fn check(ws: &Path, local: &Local, clock: &dyn Clock, db: &str, sender: &str
     if let Ok(p) = gate::permit_with(ws, local, clock, &Action { kind: ActionKind::StatusProbe, max: Duration::ZERO }) {
         return Err(Refusal::HoldsPermit { term: p.term() });
     }
-    if !matches!(super::state::returning(ws), Ok(None)) {
+    // A returning node refuses every clone, except the primary's copy of a
+    // database with no certain base (package S10), which goes to
+    // `memory/swarm/compare/`, never over the file.
+    if !matches!(super::state::returning(ws), Ok(None)) && !super::changes::wants_copy(ws, name) {
         return Err(Refusal::Returning);
     }
     let stored = role::load(ws).ok().flatten().ok_or(Refusal::NoAnswer)?;
@@ -194,6 +197,10 @@ pub struct Incoming<'a> {
     pub term: u64,
     pub sha256: &'a str,
     pub limit: Duration,
+    /// Package S10: install as the primary's copy in
+    /// `memory/swarm/compare/` (a returning node's database with no certain
+    /// base), not over the replica.
+    pub into_compare: bool,
 }
 
 /// Receive one database. One receive per database at a time (a lock per
@@ -236,6 +243,7 @@ pub async fn receive(ws: &Path, local: &Local, clock: &dyn Clock, inc: &Incoming
             // sends it whole). A link in the replica's place is refused.
             let wal_empty = std::fs::metadata(format!("{}-wal", replica.display())).map(|m| m.len() == 0).unwrap_or(true);
             match rustix::fs::openat(&memory, db, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+                Ok(_) if inc.into_compare => {}
                 Ok(fd) => {
                     let mut src = std::fs::File::from(fd);
                     if !src.metadata()?.is_file() {
@@ -290,6 +298,12 @@ async fn install(
     check(ws, local, clock, inc.db, inc.sender, inc.term).map_err(|r| anyhow::anyhow!(r.text()))?;
     if clock.now().saturating_sub(started) > inc.limit {
         bail!("clone-refused: the receive outlived its time limit of {} s", inc.limit.as_secs());
+    }
+    if inc.into_compare {
+        let compare = secure_dir(ws, &["memory", "swarm", "compare"])?;
+        rustix::fs::renameat(staging_dir, name, &compare, inc.db).context("renaming the staging file into the compare folder")?;
+        rustix::fs::fsync(&compare).ok();
+        return Ok(());
     }
     // The old replica is in rollback-journal mode (fix round of S4b, F4:
     // a node that is not the writer converts its replicas once, when it
@@ -703,7 +717,7 @@ mod tests {
             role::store(self.ws(), &s).unwrap();
         }
         async fn receive_with(&self, side: &dyn ReplicaSide, sha: &str, stops: &dyn super::super::state::Stops) -> Result<()> {
-            let inc = Incoming { db: "tasks.db", sender: "node-p", term: 3, sha256: sha, limit: Duration::from_secs(20) };
+            let inc = Incoming { db: "tasks.db", sender: "node-p", term: 3, sha256: sha, limit: Duration::from_secs(20), into_compare: false };
             receive(self.ws(), &self.local, &self.clock, &inc, side, stops).await
         }
         async fn receive(&self, side: &dyn ReplicaSide, sha: &str) -> Result<()> {
@@ -988,7 +1002,7 @@ mod tests {
             w.answer(Some("node-p"), 5);
             // The limit passed on the sleep-counting clock.
             let late = At(Step::Checked, || w.clock.advance(Duration::from_secs(21)));
-            let inc = Incoming { db: "tasks.db", sender: "node-p", term: 5, sha256: &sha, limit: Duration::from_secs(20) };
+            let inc = Incoming { db: "tasks.db", sender: "node-p", term: 5, sha256: &sha, limit: Duration::from_secs(20), into_compare: false };
             let e = receive(w.ws(), &w.local, &w.clock, &inc, &side(), &late).await.unwrap_err();
             assert!(format!("{e:#}").contains("outlived its time limit"), "{e:#}");
             // The restore gate closes meanwhile (and at the start): the

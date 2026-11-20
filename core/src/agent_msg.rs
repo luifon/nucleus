@@ -704,3 +704,12 @@ tmux_session = "nucleus-whatsapp"
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// ADR-049 S10: apply a returning node's change record to the agent message
+/// log in one transaction (both nodes' messages are kept).
+pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    let pool = log_db(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|_| Ok(())).await;
+    pool.close().await;
+    r
+}

@@ -15,6 +15,8 @@ use anyhow::{Result, bail};
 use std::ffi::OsString;
 
 mod schemas;
+#[cfg(test)]
+mod s10_rules_tests;
 
 const USAGE: &str = "\
 nucleus — Nucleus services and operator tools
@@ -103,6 +105,10 @@ async fn run_main() -> Result<()> {
     // schema, so a database missing from the registry fails at its first
     // open instead of running without update snapshots.
     nucleus_core::migrate::install_registry(schemas::ALL);
+    // ADR-049 S10: the write functions of the stores owned outside core,
+    // for a returning node's change records (the node daemon applies them).
+    nucleus_core::swarm::changes::register(std::sync::Arc::new(reminders::store::ChangeApplier));
+    nucleus_core::swarm::changes::register(std::sync::Arc::new(news_fetcher::store::ChangeApplier));
     let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.len() < 2 {
         print!("{USAGE}");

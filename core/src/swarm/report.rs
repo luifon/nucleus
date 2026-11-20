@@ -192,7 +192,13 @@ impl Reporter<'_> {
         let t = self.local.cfg.timing()?;
         let mut o = self.observe();
         o.internet = internet;
-        let (self_check, state) = self_check(&o, &t, self.local.cfg.disk_min_free_gb);
+        let (self_check, mut state) = self_check(&o, &t, self.local.cfg.disk_min_free_gb);
+        // Package S10: "may not be primary: reconciling", with counts only.
+        let (may, reconciling) = super::changes::report_state(&self.ws).await;
+        if !may {
+            state.may_be_primary = false;
+            state.why.push(wire::Reason::Reconciling);
+        }
         let stored = role::load(&self.ws).ok().flatten();
         let mut rs = load_state(&self.ws);
         // The report number grows across restarts and a lost record.
@@ -212,6 +218,7 @@ impl Reporter<'_> {
             list_version,
             clone: CloneInfo::default(),
             want_validity_ms: super::long_act::wanted(&self.ws, self.clock),
+            reconciling,
         };
         let boot_id = self.clock.boot_id();
         // The send time: the permit is measured from here (§6).
@@ -358,6 +365,21 @@ impl super::outage::PeerTransport for NodePeers {
     }
 }
 
+/// One step of a return (package S10), after an answer: at most a few
+/// seconds of records, so the reporter's rounds go on.
+async fn return_step(ws: &Path, local: &Local, clients: &[crate::node::client::NodeClient]) {
+    if matches!(super::state::returning(ws), Ok(None)) {
+        return;
+    }
+    let sender = super::changes::NodeSender { clients };
+    let max = (local.cfg.reconcile_rate.max(1) as usize) * 2;
+    match super::changes::step(ws, local, &sender, max).await {
+        Ok(super::changes::Stepped::Ended) => eprintln!("swarm report: the return ended; the next clone is accepted"),
+        Ok(_) => {}
+        Err(e) => eprintln!("swarm report: the return step: {e:#}"),
+    }
+}
+
 /// The resident job (`nucleus swarm report`).
 pub async fn run(ws: &Path) -> Result<()> {
     let local = Local::load(ws)?;
@@ -390,7 +412,11 @@ pub async fn run(ws: &Path) -> Result<()> {
         let started = std::time::Instant::now();
         let net = internet(&local.cfg.internet_probe, t.request_timeout).await;
         match r.round(net).await {
-            Ok(Round::Stored { .. }) => super::outage::on_report_ok(ws),
+            Ok(Round::Stored { .. }) => {
+                super::outage::on_report_ok(ws);
+                // Package S10: the return check after every answer.
+                return_step(ws, &local, &peers.clients).await;
+            }
             Ok(Round::Failed(w)) => {
                 eprintln!("swarm report: {w}");
                 // S2b: enter the path at the first failed report, then ask

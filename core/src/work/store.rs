@@ -3454,3 +3454,38 @@ pub async fn has_lead_choice(pool: &SqlitePool, run_id: i64) -> Result<bool> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM level_choices WHERE run_id = ?1 AND role = 'lead'").bind(run_id).fetch_one(pool).await?;
     Ok(n > 0)
 }
+
+/// ADR-049 S10: apply a returning node's change record to work.db in one
+/// transaction: an event of the returning node is added unless the primary
+/// has one with the same source and id (the store's own deduplication).
+pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    if rec.table != "events" {
+        return Err(format!("work.db:{} takes no records", rec.table));
+    }
+    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let mut rec = rec.clone();
+    // The event's identity is its source and external id, not the row id.
+    if let Some(a) = &rec.after {
+        let mut k = serde_json::Map::new();
+        for c in ["source", "external_id"] {
+            if let Some(v) = a.get(c) {
+                k.insert(c.into(), v.clone());
+            }
+        }
+        if k.len() == 2 {
+            rec.key = k;
+            if let Some(a) = rec.after.as_mut() {
+                a.remove("id");
+            }
+        }
+    }
+    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &|row| {
+        if row.get("source").and_then(|v| v.as_str()).is_none_or(|s| s.is_empty()) {
+            return Err("an event names no source".into());
+        }
+        Ok(())
+    })
+    .await;
+    pool.close().await;
+    r
+}

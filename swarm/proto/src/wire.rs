@@ -55,6 +55,8 @@ pub enum Kind {
     PromiseReply,
     /// A clone receiver's result (package S5, fix round of S4b F2).
     CloneReceipt,
+    /// The primary's answer to a change record of a returning node (S10).
+    ChangeAnswer,
 }
 
 /// The signature domain of `kind` for `instance`.
@@ -75,6 +77,8 @@ pub fn domain(kind: Kind, instance: InstanceKind) -> &'static str {
         (Kind::PromiseReply, Test) => "nucleus-swarm-promise-reply-test-v1",
         (Kind::CloneReceipt, Live) => "nucleus-swarm-clone-receipt-v1",
         (Kind::CloneReceipt, Test) => "nucleus-swarm-clone-receipt-test-v1",
+        (Kind::ChangeAnswer, Live) => "nucleus-swarm-change-answer-v1",
+        (Kind::ChangeAnswer, Test) => "nucleus-swarm-change-answer-test-v1",
     }
 }
 
@@ -221,6 +225,21 @@ pub struct Report {
     /// for the normal validity (and in reports of older builds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub want_validity_ms: Option<u64>,
+    /// While the node reconciles after its return (package S10): counts
+    /// only, never a table name or a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciling: Option<ReconcileCounts>,
+}
+
+/// The counts of a return's change records (package S10).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileCounts {
+    /// Records to send to the primary.
+    pub open: u64,
+    /// Records waiting for package S11 (the agent) or the operator.
+    pub waiting: u64,
+    /// Records closed (applied, kept by a rule, or answered).
+    pub closed: u64,
 }
 
 /// The largest validity a decider gives or accepts in its settings (review
@@ -502,6 +521,34 @@ pub struct CloneReceipt {
     pub at_wall: i64,
 }
 
+/// The primary's answer to one change record (package S10), signed with
+/// its reporter key: the record is closed on the returning node only on
+/// this answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeAnswer {
+    /// The answering node (the primary).
+    pub node: String,
+    /// The returning node.
+    pub to: String,
+    pub instance_kind: InstanceKind,
+    pub record: String,
+    /// `applied`, `already` (applied before, or the primary has the row) or
+    /// `refused` (the owning module's validation; `reason`).
+    pub outcome: String,
+    pub reason: Option<String>,
+    /// D-S10.1: the row's old and new id when the primary used the id for
+    /// another row.
+    pub new_id: Option<(String, String)>,
+}
+
+impl Message for ChangeAnswer {
+    const KIND: Kind = Kind::ChangeAnswer;
+    fn instance_kind(&self) -> InstanceKind {
+        self.instance_kind
+    }
+}
+
 impl Message for CloneReceipt {
     const KIND: Kind = Kind::CloneReceipt;
     fn instance_kind(&self) -> InstanceKind {
@@ -530,6 +577,7 @@ mod tests {
             list_version: None,
             clone: CloneInfo::default(),
             want_validity_ms: None,
+            reconciling: None,
         }
     }
 

@@ -554,7 +554,7 @@ pub fn forwarded_id() -> Option<(String, String)> {
 /// On a writable connection of a forwarded command's process: create the
 /// request table and a temporary trigger per table and operation that
 /// records the id with the write.
-pub(crate) async fn record_writes(conn: &mut sqlx::SqliteConnection, id: &str, command: &str) -> sqlx::Result<()> {
+pub async fn record_writes(conn: &mut sqlx::SqliteConnection, id: &str, command: &str) -> sqlx::Result<()> {
     sqlx::query(&format!(
         "CREATE TABLE IF NOT EXISTS main.{REQUEST_TABLE} (id TEXT PRIMARY KEY, command TEXT NOT NULL, at_wall INTEGER NOT NULL, outcome TEXT)"
     ))
@@ -605,6 +605,27 @@ pub async fn recorded(ws: &Path, id: &str) -> Option<(String, Option<Outcome>)> 
         }
     }
     None
+}
+
+/// Package S10: apply a returning node's row of [`REQUEST_TABLE`] (rule
+/// "two rows with the same request id are one request: keep one").
+pub async fn apply_request_row(ws: &Path, rec: &super::changes::ChangeRecord, rule: super::rules::Rule) -> std::result::Result<super::changes::Applied, String> {
+    let path = ws.join("memory").join(&rec.db);
+    let pool = crate::db::open(&path).await.map_err(|e| format!("{e:#}"))?;
+    {
+        let mut c = pool.acquire().await.map_err(|e| format!("{e}"))?;
+        sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {REQUEST_TABLE} (id TEXT PRIMARY KEY, command TEXT NOT NULL, at_wall INTEGER NOT NULL, outcome TEXT)"))
+            .execute(&mut *c)
+            .await
+            .map_err(|e| format!("{e}"))?;
+    }
+    let r = super::changes::apply_with(&pool, rec, rule, &|row| match row.get("id").and_then(|v| v.as_str()) {
+        Some(id) if valid_id(id) => Ok(()),
+        _ => Err("a request row names no request id".into()),
+    })
+    .await;
+    pool.close().await;
+    r
 }
 
 /// Store the outcome on every row of request `id` (each shared database its

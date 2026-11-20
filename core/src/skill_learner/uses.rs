@@ -799,3 +799,18 @@ pub(crate) fn migrate_v13(pool: &SqlitePool) -> BoxFuture<'_, Result<()>> {
 #[cfg(test)]
 #[path = "uses_tests.rs"]
 mod tests;
+
+/// ADR-049 S10: apply a returning node's change record to the record of
+/// skill use in one transaction (uses on both nodes are kept).
+pub async fn apply_change(workspace_root: &std::path::Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    if rec.table != "skill_uses" {
+        return Err(format!("skill_learner.db:{} takes no records", rec.table));
+    }
+    let pool = super::open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|row| {
+        crate::swarm::changes::check_state(row, "tree", &["personal", "repo"])
+    })
+    .await;
+    pool.close().await;
+    r
+}

@@ -991,3 +991,37 @@ mod tests {
         assert!(c(&format!("{}@g.us", "120363000000000000")).is_err());
     }
 }
+
+/// ADR-049 S10: apply a returning node's change record to whatsapp.db in
+/// one transaction. `outbound_queue`: a sent row stays sent; a row of the
+/// returning node whose send is unknown (pending, or claimed with no
+/// server acknowledgement) is added as pending with its claim cleared, so
+/// the primary's drain sends it once more: ADR-049 §2.4 accepts "in rare
+/// cases a reminder fires twice or a message is answered twice". The seen
+/// and sent message ids and the verified operator mappings are the union.
+pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    let mut rec = rec.clone();
+    if rec.table == "outbound_queue" {
+        if let Some(after) = rec.after.as_mut() {
+            let sent = after.get("status").and_then(|v| v.as_str()) == Some("sent");
+            if !sent {
+                after.insert("status".into(), serde_json::Value::from("pending"));
+                after.insert("in_flight_at".into(), serde_json::Value::Null);
+            }
+        }
+    }
+    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let table = rec.table.clone();
+    let r = crate::swarm::changes::apply_with(&pool, &rec, rule, &move |row| {
+        if table == "outbound_queue" {
+            crate::swarm::changes::check_state(row, "status", &["pending", "sending", "failed", "sent"])?;
+            if row.get("target").and_then(|v| v.as_str()).is_none_or(|t| t.trim().is_empty()) {
+                return Err("an outbound row names no target".into());
+            }
+        }
+        Ok(())
+    })
+    .await;
+    pool.close().await;
+    r
+}

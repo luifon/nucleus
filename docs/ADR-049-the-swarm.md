@@ -157,7 +157,11 @@ Each node keeps the file of its last completed clone, sent or received.
 
 When a node returns after another node served as primary:
 
-1. It compares each of its databases with that kept file (SQLite's `sqldiff`).
+1. It compares each of its databases with that kept file, in Nucleus's own
+   code over the two files (package S10: SQLite's `sqldiff` compares two
+   files with no common base, needs a key option for tables without an
+   integer key and skips the full-text tables in its default build; it
+   stays a cross-check in tests).
 2. **No difference:** it clones from the current primary and reports that it
    may be primary again.
 3. **A difference:** those rows are changes the current primary never

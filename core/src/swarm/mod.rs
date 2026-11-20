@@ -22,6 +22,9 @@ pub mod promise;
 pub mod report;
 pub mod role;
 pub mod shared;
+pub mod rules;
+pub mod compare;
+pub mod changes;
 pub mod control_jobs;
 pub mod state;
 pub mod store;
@@ -54,3 +57,5 @@ mod tests;
 mod s2b_tests;
 #[cfg(test)]
 mod sim_tests;
+#[cfg(test)]
+mod s10_tests;

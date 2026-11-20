@@ -1767,3 +1767,208 @@ mod parse_at_tests {
         assert!(parse_at_with_now("tomorrow", fixed_now()).is_err());
     }
 }
+
+// ── ADR-049 S10: the return of a node ───────────────────────────────────────
+
+/// The write function of reminders.db for a returning node's change records
+/// (registered by the binary). `reminders`: a fired or cancelled reminder
+/// stays so, the latest fire time and the later next fire time win (so the
+/// primary does not fire again what the returning node fired), a reminder
+/// only the returning node created is added, with a new id when the primary
+/// used its id for another reminder (D-S10.1). `reminder_fires` (both kept)
+/// and `reminder_channels` (sent stays sent) through the generic apply.
+/// Applying a record changes rows only; the tick fires as always.
+pub struct ChangeApplier;
+
+const TERMINAL: &[&str] = &["fired", "cancelled"];
+const STATUSES: &[&str] = &["active", "paused", "fired", "cancelled"];
+
+#[async_trait::async_trait]
+impl nucleus_core::swarm::changes::Applier for ChangeApplier {
+    fn db(&self) -> &'static str {
+        "reminders.db"
+    }
+
+    async fn apply(
+        &self,
+        ws: &Path,
+        rec: &nucleus_core::swarm::changes::ChangeRecord,
+        rule: nucleus_core::swarm::rules::Rule,
+    ) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
+        let pool = open(&ws.join("memory/reminders.db")).await.map_err(|e| format!("{e:#}"))?;
+        let r = if rec.table == "reminders" {
+            apply_reminder(&pool, rec).await
+        } else {
+            nucleus_core::swarm::changes::apply_with(&pool, rec, rule, &|row| {
+                nucleus_core::swarm::changes::check_state(row, "status", &["pending", "failed", "sent"])
+            })
+            .await
+        };
+        pool.close().await;
+        r
+    }
+}
+
+async fn apply_reminder(pool: &SqlitePool, rec: &nucleus_core::swarm::changes::ChangeRecord) -> std::result::Result<nucleus_core::swarm::changes::Applied, String> {
+    use nucleus_core::swarm::changes::{insert_row, select_row, update_row, Applied};
+    use nucleus_core::swarm::compare::Op;
+    use serde_json::Value;
+    let err = |e: sqlx::Error| format!("{e}");
+    let Some(after) = rec.after.clone() else { return Ok(Applied::Already) };
+    if rec.op == Op::Delete {
+        return Ok(Applied::Already);
+    }
+    nucleus_core::swarm::changes::check_state(&after, "status", STATUSES)?;
+    if after.get("body").and_then(|v| v.as_str()).is_none() {
+        return Err("a reminder without a body".into());
+    }
+    let mut conn = pool.acquire().await.map_err(err)?;
+    nucleus_core::swarm::forward::record_writes(&mut conn, &rec.id, "swarm-change").await.map_err(err)?;
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('reminders')").fetch_all(&mut *conn).await.map_err(err)?;
+    let names: Vec<&str> = cols.iter().map(String::as_str).collect();
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(err)?;
+    let r: std::result::Result<Applied, String> = async {
+        let id = rec.key.get("id").cloned().unwrap_or(Value::Null);
+        let by = vec![("id".to_string(), id.clone())];
+        let existing = select_row(&mut conn, "reminders", &by).await.map_err(err)?;
+        let s = |m: &serde_json::Map<String, Value>, c: &str| m.get(c).and_then(|v| v.as_str()).map(String::from);
+        match existing {
+            None => {
+                insert_row(&mut conn, "reminders", &after, &names, None).await.map_err(err)?;
+                Ok(Applied::Applied)
+            }
+            // Another reminder under this id on the primary (D-S10.1).
+            Some(row) if s(&row, "created_at") != s(&after, "created_at") || s(&row, "body") != s(&after, "body") => {
+                let new = insert_row(&mut conn, "reminders", &after, &names, Some("id")).await.map_err(err)?;
+                let old = match &id {
+                    Value::String(x) => x.clone(),
+                    other => other.to_string(),
+                };
+                Ok(Applied::NewId { old, new: new.to_string() })
+            }
+            Some(row) => {
+                let mut merged = serde_json::Map::new();
+                let later = |a: Option<String>, b: Option<String>| match (a, b) {
+                    (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+                    (x, y) => x.or(y),
+                };
+                let fired_later = s(&after, "last_fired_at") > s(&row, "last_fired_at");
+                if fired_later {
+                    merged.insert("last_fired_at".into(), Value::from(s(&after, "last_fired_at")));
+                    if let Some(n) = later(s(&row, "next_fire_at"), s(&after, "next_fire_at")) {
+                        merged.insert("next_fire_at".into(), Value::from(n));
+                    }
+                }
+                let st = s(&after, "status").unwrap_or_default();
+                if TERMINAL.contains(&st.as_str()) && !TERMINAL.contains(&s(&row, "status").unwrap_or_default().as_str()) {
+                    merged.insert("status".into(), Value::from(st));
+                    for c in ["cancelled_on", "next_fire_at"] {
+                        if let Some(v) = after.get(c) {
+                            merged.insert(c.into(), v.clone());
+                        }
+                    }
+                }
+                if merged.is_empty() {
+                    return Ok(Applied::Already);
+                }
+                update_row(&mut conn, "reminders", &merged, &names, &by).await.map_err(err)?;
+                Ok(Applied::Applied)
+            }
+        }
+    }
+    .await;
+    match &r {
+        Ok(_) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await.map_err(err)?;
+        }
+        Err(_) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod s10_tests {
+    //! ADR-049 S10: a returning node's reminder records.
+    use super::*;
+    use nucleus_core::swarm::changes::{Applied, Applier, ChangeRecord};
+    use nucleus_core::swarm::compare::Op;
+    use serde_json::json;
+
+    fn rec(op: Op, id: i64, after: serde_json::Value) -> ChangeRecord {
+        ChangeRecord {
+            id: format!("{:032x}", id as u128 * 7919 + after.to_string().len() as u128),
+            db: "reminders.db".into(),
+            table: "reminders".into(),
+            op,
+            key: serde_json::from_value(json!({ "id": id })).unwrap(),
+            before: None,
+            after: Some(serde_json::from_value(after).unwrap()),
+        }
+    }
+
+    async fn ws_with(rows: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("memory")).unwrap();
+        let pool = open(&d.path().join("memory/reminders.db")).await.unwrap();
+        for r in rows {
+            sqlx::query(r).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        d
+    }
+
+    async fn one(d: &Path, q: &str) -> (String, Option<String>, Option<String>) {
+        let pool = open(&d.join("memory/reminders.db")).await.unwrap();
+        let r = sqlx::query_as(q).fetch_one(&pool).await.unwrap();
+        pool.close().await;
+        r
+    }
+
+    const RULE: nucleus_core::swarm::rules::Rule = nucleus_core::swarm::rules::Rule::LaterState(nucleus_core::swarm::rules::Order::Reminder);
+
+    /// A reminder that is still due on the primary and that the returning
+    /// node fired: the primary takes the later fire time and the later next
+    /// fire time, so its tick does not fire it again; nothing is fired by
+    /// the apply.
+    #[tokio::test]
+    async fn a_reminder_fired_on_the_returning_node_does_not_fire_again() {
+        let d = ws_with(&["INSERT INTO reminders (id, body, cron, status, next_fire_at, created_at) VALUES (5, 'b', '0 9 * * *', 'active', '2026-11-20T09:00:00-03:00', '2026-11-01T00:00:00Z')"]).await;
+        let after = json!({"id": 5, "body": "b", "cron": "0 9 * * *", "status": "active", "next_fire_at": "2026-11-21T09:00:00-03:00", "last_fired_at": "2026-11-20T09:00:10-03:00", "created_at": "2026-11-01T00:00:00Z"});
+        assert_eq!(ChangeApplier.apply(d.path(), &rec(Op::Update, 5, after.clone()), RULE).await, Ok(Applied::Applied));
+        let (status, next, last) = one(d.path(), "SELECT status, next_fire_at, last_fired_at FROM reminders WHERE id = 5").await;
+        assert_eq!((status.as_str(), next.as_deref(), last.as_deref()), ("active", Some("2026-11-21T09:00:00-03:00"), Some("2026-11-20T09:00:10-03:00")));
+        // The same record again: one effect.
+        assert_eq!(ChangeApplier.apply(d.path(), &rec(Op::Update, 5, after), RULE).await, Ok(Applied::Already));
+    }
+
+    /// A reminder the returning node cancelled is cancelled; one the primary
+    /// cancelled stays cancelled whatever the returning node has.
+    #[tokio::test]
+    async fn a_cancelled_reminder_stays_cancelled() {
+        let d = ws_with(&[
+            "INSERT INTO reminders (id, body, status, next_fire_at, created_at) VALUES (1, 'a', 'active', '2026-11-20T09:00:00Z', 'c1')",
+            "INSERT INTO reminders (id, body, status, created_at) VALUES (2, 'b', 'cancelled', 'c2')",
+        ])
+        .await;
+        ChangeApplier.apply(d.path(), &rec(Op::Update, 1, json!({"id": 1, "body": "a", "status": "cancelled", "created_at": "c1"})), RULE).await.unwrap();
+        ChangeApplier.apply(d.path(), &rec(Op::Update, 2, json!({"id": 2, "body": "b", "status": "active", "created_at": "c2"})), RULE).await.unwrap();
+        assert_eq!(one(d.path(), "SELECT status, NULL, NULL FROM reminders WHERE id = 1").await.0, "cancelled");
+        assert_eq!(one(d.path(), "SELECT status, NULL, NULL FROM reminders WHERE id = 2").await.0, "cancelled");
+    }
+
+    /// D-S10.1: a reminder created on the returning node under an id the
+    /// primary used for another reminder is added with a new id, and the
+    /// answer carries the mapping; a malformed status is refused.
+    #[tokio::test]
+    async fn a_colliding_reminder_gets_a_new_id() {
+        let d = ws_with(&["INSERT INTO reminders (id, body, status, created_at) VALUES (7, 'primary', 'active', 'p')"]).await;
+        let r = ChangeApplier.apply(d.path(), &rec(Op::Insert, 7, json!({"id": 7, "body": "returning", "status": "active", "created_at": "r"})), RULE).await;
+        assert_eq!(r, Ok(Applied::NewId { old: "7".into(), new: "8".into() }));
+        assert_eq!(one(d.path(), "SELECT body, NULL, NULL FROM reminders WHERE id = 8").await.0, "returning");
+        assert_eq!(one(d.path(), "SELECT body, NULL, NULL FROM reminders WHERE id = 7").await.0, "primary");
+        let bad = ChangeApplier.apply(d.path(), &rec(Op::Insert, 9, json!({"id": 9, "body": "x", "status": "weird", "created_at": "r"})), RULE).await;
+        assert!(bad.unwrap_err().contains("weird"));
+    }
+}

@@ -222,6 +222,17 @@ pub fn store_answer(ws: &Path, local: &Local, s: &StoredAnswer) -> Result<()> {
 
 pub fn store_answer_with(ws: &Path, local: &Local, s: &StoredAnswer, stop: &dyn Stops) -> Result<()> {
     let _lock = role_lock(ws)?;
+    // Package S10: at the promotion (an answer that names this node when the
+    // stored one did not), the copy of every replica this node starts from:
+    // the base of a later return (`swarm::changes::base_for`).
+    let names_me = |x: &StoredAnswer| role::verified(local, x).ok().and_then(|a| a.primary).as_deref() == Some(local.node.as_str());
+    // Not while returning: the base of that return stays as it was (a node
+    // named again keeps its records, `swarm::changes`).
+    if names_me(s) && !role::load(ws).ok().flatten().as_ref().is_some_and(names_me) && matches!(returning(ws), Ok(None)) {
+        if let Err(e) = super::clone::copy_base(ws) {
+            tracing::warn!(err = %format!("{e:#}"), "swarm: the promotion copy could not be made");
+        }
+    }
     if let Err(np) = role::writes_with_stored(local, s) {
         let w = wrote(ws)?;
         if !w.terms.is_empty() && returning(ws)?.is_none() {
@@ -297,6 +308,21 @@ pub fn leave_wal(ws: &Path) -> Vec<&'static str> {
         }
     }
     left
+}
+
+/// The end of a return (package S10), called by `swarm::changes` while it
+/// holds the role lock: the returning state and the write marks cleared
+/// (the receiver accepts clones again), the role file rewritten.
+pub fn end_return_locked(ws: &Path, local: &Local) -> Result<()> {
+    for f in [RETURNING_FILE, WROTE_FILE] {
+        match std::fs::remove_file(ws.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {f}")),
+        }
+    }
+    let stored = role::load(ws).ok().flatten();
+    write_writes(ws, local, stored.as_ref())
 }
 
 /// The status line of the returning state (`nucleus swarm status`).

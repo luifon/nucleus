@@ -365,7 +365,7 @@ async fn a_clone_transfer_cut_at_random_points() {
         let size = std::fs::metadata(&origin).unwrap().len();
         let before = std::fs::read(&replica).unwrap();
         let sha = nucleus_core::swarm::receive::content_sha256(&origin).unwrap();
-        let inc = nucleus_core::swarm::receive::Incoming { db: "tasks.db", sender: "node-p", term: 3, sha256: &sha, limit: Duration::from_secs(20) };
+        let inc = nucleus_core::swarm::receive::Incoming { db: "tasks.db", sender: "node-p", term: 3, sha256: &sha, limit: Duration::from_secs(20), into_compare: false };
         let none = nucleus_core::swarm::state::NoStop;
         // A fresh listener and proxy per attempt: nothing of a cut
         // attempt reaches the next.

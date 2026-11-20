@@ -845,6 +845,11 @@ receive_timeout = "25s"
 # beside its effect for forward_keep.
 act_max = "40s"
 forward_keep = "24h"
+# The return of a node (package S10): a returning node sends at most
+# reconcile_rate change records per second to the primary; the files it
+# moves aside at the end of its return are kept for keep_returned.
+reconcile_rate = 5
+keep_returned = "168h"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

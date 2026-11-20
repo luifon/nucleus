@@ -44,6 +44,7 @@ impl Node {
             list_version,
             clone: CloneInfo::default(),
             want_validity_ms: self.want.get(),
+            reconciling: None,
         };
         wire::seal(&self.key, &r)
     }

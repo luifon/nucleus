@@ -308,6 +308,17 @@ impl NodeClient {
         resp.upgrade().await.with_context(|| format!("taking over the connection to node {}", self.peer.name))
     }
 
+    /// ADR-049 S10: send one change record of our return to this node (the
+    /// primary); its signed answer.
+    pub async fn swarm_change(&self, rec: &crate::swarm::changes::ChangeRecord) -> Result<crate::swarm::wire::Signed> {
+        #[derive(serde::Deserialize)]
+        struct Back {
+            signed: crate::swarm::wire::Signed,
+        }
+        let back: Option<Back> = self.call(reqwest::Method::POST, crate::swarm::changes::ROUTE, Some(serde_json::to_value(rec)?), Duration::from_secs(30)).await?;
+        back.map(|b| b.signed).with_context(|| format!("node {} answered no change answer", self.peer.name))
+    }
+
     /// ADR-049 S5, fix round of S4b F2: this node's signed result for our
     /// transfer of `db` with `sha256` (None when it recorded none).
     pub async fn clone_receipt(&self, db: &str, sha256: &str) -> Result<Option<crate::swarm::wire::Signed>> {

@@ -80,6 +80,9 @@ test-soft = []
 [dev-dependencies]
 # ADR-049 S2: the reporter's tests run the real decider in-process.
 nucleus-decider = { path = "../decider" }
+# ADR-049 S10: the return scenario cuts a node off the decider (its library
+# uses only tokio and toml).
+swarm-fault-proxy = { path = "../tools/swarm-test/fault-proxy" }
 # ADR-049 C2 fix round (review C2-06): the model-id scan removes test
 # items by the parsed structure of each file.
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit-mut", "clone-impls"] }

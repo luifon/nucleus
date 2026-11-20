@@ -128,11 +128,17 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             let pin = crate::swarm::clone::tool(&local.cfg)?;
             crate::swarm::clone::check_version(&pin).await?;
             let limit = local.cfg.timing()?.receive_timeout;
-            let inc = receive::Incoming { db: name, sender: &sender, term, sha256: &sha256, limit };
+            let into_compare = crate::swarm::changes::wants_copy(ws, name);
+            let inc = receive::Incoming { db: name, sender: &sender, term, sha256: &sha256, limit, into_compare };
             let r = receive::receive(ws, &local, &clock, &inc, &receive::ToolReplica { pin }, &crate::swarm::state::NoStop).await;
             // Fix round of S4b, F2: the signed result the sender reads.
             receive::record_receipt(ws, &local, &sender, name, &sha256, term, r.as_ref().err().map(|e| format!("{e:#}"))).await?;
             r?;
+            if !into_compare {
+                // Package S10: a database moved aside at the end of a return
+                // has its clone.
+                crate::swarm::changes::clone_installed(ws, name);
+            }
             crate::swarm::store::record(ws, &sender, name, "received", term, Some(&sha256)).await
         }
         Cmd::Mark => match crate::swarm::state::admit_write(ws) {

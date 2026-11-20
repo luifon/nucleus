@@ -3091,6 +3091,14 @@ pub struct SwarmConfig {
     /// its outcome, beside the command's effect) is kept.
     #[serde(default = "d_swarm_forward_keep")]
     pub forward_keep: String,
+    /// Package S10: change records a returning node sends per second at
+    /// most (the primary serves during a reconciliation).
+    #[serde(default = "d_swarm_reconcile_rate")]
+    pub reconcile_rate: u32,
+    /// Package S10: how long the files moved aside at the end of a return
+    /// are kept (`memory/swarm/returned/`).
+    #[serde(default = "d_swarm_keep_returned")]
+    pub keep_returned: String,
     /// Package S2b: during a decider outage the primary continues while
     /// every other node of the list promises to take no permit. False: the
     /// strict case only.
@@ -3190,6 +3198,12 @@ fn d_swarm_clone_timeout() -> String {
 fn d_swarm_receive_timeout() -> String {
     "25s".into()
 }
+fn d_swarm_reconcile_rate() -> u32 {
+    5
+}
+fn d_swarm_keep_returned() -> String {
+    "168h".into()
+}
 fn d_swarm_act_max() -> String {
     "40s".into()
 }
@@ -3224,6 +3238,7 @@ pub struct SwarmTiming {
     pub clone_timeout: std::time::Duration,
     pub receive_timeout: std::time::Duration,
     pub act_max: std::time::Duration,
+    pub keep_returned: std::time::Duration,
     pub forward_keep: std::time::Duration,
 }
 
@@ -3266,6 +3281,7 @@ impl SwarmConfig {
             clone_timeout: parse_duration(&self.clone_timeout).context("clone_timeout")?,
             receive_timeout: parse_duration(&self.receive_timeout).context("receive_timeout")?,
             act_max: parse_duration(&self.act_max).context("act_max")?,
+            keep_returned: parse_duration(&self.keep_returned).context("keep_returned")?,
             forward_keep: parse_duration(&self.forward_keep).context("forward_keep")?,
         })
     }

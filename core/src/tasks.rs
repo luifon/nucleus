@@ -5739,3 +5739,26 @@ mod start_failure_text_tests {
         assert_eq!(super::failure_text(&anyhow::anyhow!("boom")), "boom");
     }
 }
+
+/// ADR-049 S10: apply a returning node's change record to tasks.db in one
+/// transaction (`swarm::changes::apply_with`): a finished task stays
+/// finished, a new task or event is added. Values are checked as any
+/// caller's: a status of the closed list, a task id of the task id form.
+pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let table = rec.table.clone();
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &move |row| {
+        if table == "tasks" {
+            crate::swarm::changes::check_state(row, "status", &["queued", "running", "done", "failed", "cancelled", "interrupted"])?;
+            if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+                if !crate::node::is_task_id(id) {
+                    return Err(format!("{id} is not a task id"));
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    pool.close().await;
+    r
+}

@@ -677,3 +677,12 @@ pub async fn levels_on_fallback(pool: &SqlitePool, now: DateTime<Utc>) -> Result
 #[cfg(test)]
 #[path = "check_tests.rs"]
 mod tests;
+
+/// ADR-049 S10: apply a returning node's change record to models.db in one
+/// transaction (comparisons of both nodes are kept).
+pub async fn apply_change(workspace_root: &Path, rec: &crate::swarm::changes::ChangeRecord, rule: crate::swarm::rules::Rule) -> std::result::Result<crate::swarm::changes::Applied, String> {
+    let pool = open(workspace_root).await.map_err(|e| format!("{e:#}"))?;
+    let r = crate::swarm::changes::apply_with(&pool, rec, rule, &|_| Ok(())).await;
+    pool.close().await;
+    r
+}

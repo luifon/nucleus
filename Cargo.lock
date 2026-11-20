@@ -1943,6 +1943,7 @@ name = "news-fetcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "feed-rs",
  "futures",
@@ -2045,6 +2046,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sqlx",
+ "swarm-fault-proxy",
  "swarm-proto",
  "syn 2.0.117",
  "tempfile",
