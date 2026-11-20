@@ -47,7 +47,7 @@ async fn primary() -> Primary {
          && git add -A && git commit -qm init && git push -q origin HEAD:main",
     );
     let remote_git = root.join("remote.git");
-    let remote = Remote { url: remote_git.to_string_lossy().into_owned(), gh: None };
+    let remote = Remote { url: remote_git.to_string_lossy().into_owned(), gh: None, gate_root: None };
     let mirror = git::sync_mirror(&root.join("primary"), REPO, &remote).await.unwrap();
     let base = sh(&root, "git --git-dir=remote.git rev-parse main");
     Primary { _d: d, root, remote_git, mirror, remote, base }

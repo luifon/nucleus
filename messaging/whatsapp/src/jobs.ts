@@ -28,6 +28,7 @@ import path from "node:path";
 import type { Config } from "./config.js";
 import { Session } from "./claude_session.js";
 import { addColumnsIfMissing } from "./db.js";
+import { SendGateWaits } from "./swarm_gate.js";
 
 export const JOBS_TMUX_SESSION = "nucleus-whatsapp-jobs";
 
@@ -167,6 +168,13 @@ export class JobStore {
       .run(new Date().toISOString(), resultSummary.slice(0, 4000), id);
   }
 
+  /** Package S3: the job's session waited at the send gate (not a failure). */
+  markWaits(id: string, reason: string): void {
+    this.db
+      .prepare(`UPDATE jobs SET status = 'waits', finished_at = ?, error = ? WHERE id = ?`)
+      .run(new Date().toISOString(), reason, id);
+  }
+
   markFailed(id: string, error: string): void {
     this.db
       .prepare(`UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?`)
@@ -273,7 +281,8 @@ export function startJob(o: StartJobOpts): { jobId: string; promise: Promise<Job
         await session.close().catch(() => {});
       }
     } catch (e) {
-      o.store.markFailed(jobId, (e as Error).message);
+      if (e instanceof SendGateWaits) o.store.markWaits(jobId, e.message);
+      else o.store.markFailed(jobId, (e as Error).message);
       throw e;
     }
   })();

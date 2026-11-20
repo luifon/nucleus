@@ -276,7 +276,7 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
     if let Err(why) = ctx.tools.verify() {
         return blocked(st, format!("git or gh changed since Nucleus started: {why}")).await;
     }
-    let remote = git::Remote::for_repo(&ctx.cfg.github.remote_url, &repo, ctx.tools.gh.as_ref())?;
+    let remote = git::Remote::for_repo(&ctx.cfg.github.remote_url, &repo, ctx.tools.gh.as_ref(), &ctx.ws)?;
     let clones = crate::config::expand_home(&ctx.cfg.clones_dir);
     git::check_clones_dir(&clones, &ctx.ws)?;
     let mirror = git::sync_mirror(&clones, &repo, &remote).await?;
@@ -431,6 +431,14 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
         recorded_by: trusted.recorded_by.as_deref(),
         sources: &sources,
     };
+    // Package S3: a push this node could not make now is not asked for
+    // (the operator's grant is used only by a push that can start).
+    if let Err(e) = git::push_permit(&remote, &branch) {
+        if let Some(w) = crate::swarm::gate::waits(&e) {
+            return Ok(Outcome::Waits(w.to_string()));
+        }
+        return Err(e);
+    }
     let granted = match ask(ctx, &publication.identity(&ctx.ws)).await? {
         crate::approvals::Outcome::Granted { request, .. } => request,
         crate::approvals::Outcome::Pending { request, .. } => {
@@ -450,6 +458,14 @@ pub async fn propose(ctx: &Ctx, pool: &SqlitePool, profile: &Profile, force: boo
     // The grant is used now. A push that fails says so (review L-c); the
     // next run asks for a new approval of the same change.
     if let Err(err) = git::push_engineer(&mirror, &remote, &sha, &profile.name, &base_ref, last.as_deref()).await {
+        // Package S3: the push waited (the permit lapsed after the check
+        // above); not a failure. The grant was used: the next run asks
+        // again, as after a failed push.
+        if let Some(w) = crate::swarm::gate::waits(&err) {
+            st.approval_request = None;
+            repo_output::set_state(pool, &st).await?;
+            return Ok(Outcome::Waits(w.to_string()));
+        }
         st.knowledge_hash = Some(hash);
         st.outcome = PUSH_FAILED.into();
         st.detail = Some(format!(
@@ -507,6 +523,7 @@ pub async fn run_all(ctx: &Ctx, pool: &SqlitePool, profiles: &[Profile], only: O
             }
             Ok(Outcome::Blocked(why)) => format!("{}: blocked ({why})", p.name),
             Ok(Outcome::AwaitingApproval(n)) => format!("{}: waiting for approval #{n} (the exact files and diff are in the request)", p.name),
+            Ok(Outcome::Waits(why)) => format!("{}: {why}", p.name),
             Err(err) => format!("{}: failed ({err:#})", p.name),
         });
     }

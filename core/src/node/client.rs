@@ -26,6 +26,7 @@ use super::signer::{RequestSigner, SignRequest};
 use super::{AskRequest, Asked, ErrorBody, SpawnWorker, Spawned, Submitted, TranscriptChunk, TypeText};
 use super::{BundleChunk, CloneCollect, CloneCollected, CloneCreate, CloneCreated, ClonePrepare, ClonePrepared, CloneRan, CloneRun, RunStatus};
 use crate::config::NodePeer;
+use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use std::net::SocketAddr;
@@ -59,7 +60,15 @@ pub struct NodeClient {
     /// Set once the node's report showed the same instance kind; shared by
     /// the clones of [`Self::for_task`].
     same_instance: Arc<tokio::sync::OnceCell<()>>,
+    /// Package S3: the workspace root whose send gate a placement or a read
+    /// of a session takes a permit from.
+    gate_root: PathBuf,
 }
+
+/// Package S3: the routes a call takes no permit for: the capability and
+/// health reads (reads of a tailnet peer for health, reason (d)) and the
+/// promise requests (the promise protocol's own messages, reason (a)).
+pub const UNGATED_ROUTES: &[&str] = &["/v1/capabilities", "/v1/health", "/v1/swarm/promise"];
 
 impl std::fmt::Debug for NodeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,6 +78,7 @@ impl std::fmt::Debug for NodeClient {
 
 impl NodeClient {
     pub fn new(
+        gate_root: PathBuf,
         peer: NodePeer,
         caller: String,
         signer: Arc<dyn RequestSigner>,
@@ -89,6 +99,7 @@ impl NodeClient {
             require_tailnet: true,
             test_instance: false,
             same_instance: Arc::new(tokio::sync::OnceCell::new()),
+            gate_root,
         })
     }
 
@@ -117,6 +128,12 @@ impl NodeClient {
         let mut c = self.clone();
         c.task = Some(task_id.to_string());
         c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_gate_root(mut self, ws: &std::path::Path) -> Self {
+        self.gate_root = ws.to_path_buf();
+        self
     }
 
     #[cfg(test)]
@@ -170,6 +187,18 @@ impl NodeClient {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<Option<T>> {
+        // Package S3: every call but the ungated routes takes a permit with
+        // maximum 0 (this node is primary now) immediately before it and
+        // keeps its own limit: the call places work on (or reads a session
+        // of) a node whose daemon accepts it only from the node its own
+        // stored answer names as primary; what the placed session does it
+        // does in its own process on that node (reason (b)).
+        let route = path.split('?').next().unwrap_or(path);
+        let _permit = if UNGATED_ROUTES.contains(&route) {
+            None
+        } else {
+            Some(crate::swarm::gate::act(&self.gate_root, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::NodeCall, max: Duration::ZERO })?)
+        };
         let addr = self.addr()?;
         self.verify_peer(addr).await?;
         if path != "/v1/capabilities" && path != "/v1/health" {
@@ -546,9 +575,10 @@ pub fn clients(settings: &crate::config::Settings) -> Result<Vec<NodeClient>> {
         require_other_uid: true,
     });
     let identity: Arc<dyn IdentityProvider> = Arc::from(super::identity::from_config(cfg)?);
+    let ws = settings.workspace_root()?;
     cfg.peers
         .iter()
-        .map(|p| NodeClient::new(p.clone(), cfg.name.clone(), signer.clone(), identity.clone()).map(|c| c.with_instance(cfg.test_instance)))
+        .map(|p| NodeClient::new(ws.clone(), p.clone(), cfg.name.clone(), signer.clone(), identity.clone()).map(|c| c.with_instance(cfg.test_instance)))
         .collect()
 }
 
@@ -592,7 +622,32 @@ pub(crate) mod tests {
                 tags: vec![],
             },
         );
-        NodeClient::new(test_peer(addr), caller.into(), Arc::new(LocalKey(signer)), Arc::new(ids)).unwrap().allow_any_address()
+        NodeClient::new(PathBuf::from("/nonexistent-ws"), test_peer(addr), caller.into(), Arc::new(LocalKey(signer)), Arc::new(ids)).unwrap().allow_any_address()
+    }
+
+    /// Package S3: a placement or a read of a session takes its permit
+    /// (maximum 0) before the request leaves; the capability, health and
+    /// promise routes take none (reasons (d) and (a)).
+    #[tokio::test]
+    async fn a_node_call_takes_its_permit_before_the_request_leaves() {
+        use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+            let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let w = ws(Gate::NotPrimary);
+            let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac").with_gate_root(w.path());
+            assert_eq!(waits_code(&c.close("s1").await.unwrap_err()), Some("names-other"), "a placement");
+            assert_eq!(waits_code(&c.transcript("s1", 0).await.unwrap_err()), Some("names-other"), "a read of a session");
+            assert_eq!(waits_code(&c.capabilities().await.unwrap_err()), None, "reason (d): not gated");
+            assert_eq!(waits_code(&c.health().await.unwrap_err()), None, "reason (d): not gated");
+            for g in [Gate::Off, PRIMARY] {
+                let w = ws(g);
+                let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac").with_gate_root(w.path());
+                assert_eq!(waits_code(&c.close("s1").await.unwrap_err()), None, "{g:?}: past the gate");
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// ADR-049 C3: the recorded choice reaches the node; a runner the node
@@ -630,6 +685,35 @@ pub(crate) mod tests {
         c.submit(&s.session_id, "the brief").await.unwrap();
         let r = c.run_result(&s.session_id).await.unwrap();
         assert_eq!((r.state.as_str(), r.text.as_deref()), ("done", Some("ran: the brief")));
+        c.close(&s.session_id).await.unwrap();
+    }
+
+    /// Package S3, reason (b): the daemon accepts a placement only from the
+    /// node its own stored answer names as primary; the capability read
+    /// stays open.
+    #[tokio::test]
+    async fn the_daemon_places_work_only_for_the_named_primary() {
+        use crate::swarm::test_support::{set_gate, Gate};
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
+        let (state, host) = test_node(dir.path(), &signer, 2);
+        set_gate(dir.path(), Gate::NotPrimary, "");
+        let addr = start(state).await;
+        let c = client(addr, signer.clone(), "homelab.example-tailnet.ts.net", "mac");
+        let req = SpawnWorker {
+            runner: Some("claude-code".into()),
+            model: Some("m-cc".into()),
+            task_id: "0123456789abcdef0123456789abcdef".into(),
+            profile: "code".into(),
+            workdir: None,
+            posture: FAKE_POSTURE.into(),
+        };
+        let e = c.spawn_worker(&req).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not the primary this node's answer names"), "{e:#}");
+        assert_eq!(host.spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(c.capabilities().await.is_ok(), "the capability read is not a placement");
+        set_gate(dir.path(), Gate::Names("mac"), "");
+        let s = c.spawn_worker(&req).await.unwrap();
         c.close(&s.session_id).await.unwrap();
     }
 
@@ -850,6 +934,7 @@ pub(crate) mod tests {
         let signer = Arc::new(Signer::from_pkcs8(&Signer::generate().unwrap()).unwrap());
         let mk = |url: &str| {
             NodeClient::new(
+                PathBuf::from("/nonexistent-ws"),
                 NodePeer {
                     name: "n".into(),
                     url: url.into(),
@@ -930,7 +1015,7 @@ pub(crate) mod tests {
                 tags: vec![],
             },
         );
-        let c = NodeClient::new(test_peer(addr), "mac".into(), Arc::new(LocalKey(signer)), Arc::new(ids))
+        let c = NodeClient::new(PathBuf::from("/nonexistent-ws"), test_peer(addr), "mac".into(), Arc::new(LocalKey(signer)), Arc::new(ids))
             .unwrap()
             .allow_any_address();
         let e = c.capabilities().await.unwrap_err();

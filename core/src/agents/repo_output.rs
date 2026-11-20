@@ -855,6 +855,9 @@ pub enum Outcome {
     /// `draft-pr`: the change waits for the operator's ADR-040 approval
     /// (the request number).
     AwaitingApproval(i64),
+    /// `draft-pr`: the push waits at the send gate (package S3; the
+    /// refusal's words). Not a failure: nothing was attempted.
+    Waits(String),
 }
 
 /// The stored state of one engineer's output.

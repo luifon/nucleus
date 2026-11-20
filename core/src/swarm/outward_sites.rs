@@ -1,0 +1,343 @@
+//! Package S3's invariant (assumption A5: every outward path takes the
+//! permit): every place in the Rust code that opens a network connection,
+//! starts a program, or posts through a client is listed here with its
+//! class, and the test fails for a site that is not listed (a new HTTP
+//! client, a new program start, a new post) until it is listed with its
+//! gate or its reason. The TypeScript half is
+//! `messaging/whatsapp/src/outward_sites.test.ts`.
+//!
+//! Scanned: the production code (test modules at the end of a file and
+//! `tests` files are not) of every crate. Forms: `reqwest::Client::new(`,
+//! `reqwest::Client::builder(`, `reqwest::get(`, `TcpStream::connect(`,
+//! `UdpSocket::bind(`, `UnixStream::connect(`, every `Command::new(…)` by its
+//! program, the Discord client's posts (`.send_message(`, `.say(`,
+//! `.create_response(`, `.create_followup(`, `set_global_commands(`,
+//! `broadcast_typing(`, `start_typing(`), the Discord gateway client
+//! (`Client::builder(&`), and tmux's `"new-window"` (a session's start).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Why a site is what it is (the texts are for the reader of the table).
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub enum Class {
+    /// Takes a permit immediately before the act: `gate` must appear in the
+    /// file, and `limit` (the act's time limit taken from the permit or the
+    /// constant it asked for) too.
+    Gated { gate: &'static str, limit: &'static str },
+    /// A read that sends no state: a permit with maximum 0 (`gate` in the
+    /// file); it keeps its own time limit.
+    Read { gate: &'static str, reads: &'static str },
+    /// Not gated, for a reason of the closed list: (a) the reporter's and
+    /// the promise protocol's own messages; (b) a session that Nucleus
+    /// starts on a worker for the primary; (c) per-machine actions ruled
+    /// not gated (backup, D-S3.2); (d) reads of local tailnet peers for
+    /// health.
+    Reason(&'static str),
+    /// Receiving (package S9's matter).
+    S9(&'static str),
+    /// Not an outward site: a program or connection that stays on this
+    /// machine (a listed exception with its reason, Q4 iii).
+    Local(&'static str),
+}
+
+pub struct Site {
+    pub file: &'static str,
+    pub key: &'static str,
+    pub count: usize,
+    pub class: Class,
+}
+
+const fn s(file: &'static str, key: &'static str, count: usize, class: Class) -> Site {
+    Site { file, key, count, class }
+}
+
+use Class::*;
+
+const TMUX: Class = Local("tmux: the terminal multiplexer on this machine (windows, keys, screens)");
+const PS: Class = Local("ps/lsof: reads this machine's process table");
+const LOCAL_GIT: Class = Local("git without a network subcommand on a local repository");
+const SERVICE_CTL: Class = Local("launchd/systemd control of this machine's own jobs");
+const OWN_BINARY: Class = Local("this Nucleus binary as a subprocess; its own outward acts are gated at their own sites");
+
+/// Every site, with its class. Keep the order of the scan (file, key).
+pub const SITES: &[Site] = &[
+    s("chores/backup/src/guard.rs", "Command::new(\"/bin/sh\")", 1, Reason("(c) the backup's guard on this machine (D-S3.2)")),
+    s("chores/backup/src/guard.rs", "Command::new(\"ssh\")", 1, Reason("(c) the backup reaches this machine's own repository (D-S3.2)")),
+    s("chores/backup/src/offsite.rs", "Command::new(\"ssh\")", 1, Reason("(c) the off-site copy of this machine's backup (D-S3.2)")),
+    s("chores/backup/src/offsite.rs", "Command::new(&self.cfg.restic_bin)", 1, Reason("(c) restic for the off-site copy (D-S3.2)")),
+    s("chores/backup/src/offsite/s3.rs", "reqwest::Client::builder(", 1, Reason("(c) the off-site copy's object store (D-S3.2)")),
+    s("chores/backup/src/restic.rs", "Command::new(&self.bin)", 1, Reason("(c) restic, this machine's backup (D-S3.2)")),
+    s("chores/deploy/src/holders.rs", "Command::new(\"/bin/sh\")", 1, Local("the install's check of which processes hold a file")),
+    s("chores/deploy/src/holders.rs", "Command::new(\"/usr/sbin/lsof\")", 1, PS),
+    s("chores/deploy/src/lib.rs", ".say(", 3, Local("the install's own terminal output (a function named say, not a client)")),
+    s("chores/deploy/src/services.rs", "Command::new(&c[0])", 1, Local("the install's configured service check of this machine")),
+    s("chores/deploy/src/services.rs", "Command::new(&self.launchctl)", 1, SERVICE_CTL),
+    s("chores/deploy/src/services.rs", "Command::new(&self.systemctl)", 1, SERVICE_CTL),
+    s("chores/distiller/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("chores/generations/src/deps.rs", "Command::new(\"ps\")", 1, PS),
+    s("chores/generations/src/deps.rs", "Command::new(&bin)", 1, OWN_BINARY),
+    s("chores/generations/src/deps.rs", "Command::new(bin)", 1, OWN_BINARY),
+    s("chores/generations/src/deps.rs", "Command::new(program)", 1, Local("the update window's configured checks of this machine's install")),
+    s("chores/generations/src/deps/macos.rs", "Command::new(\"codesign\")", 4, Local("code signing of this machine's binaries")),
+    s("chores/generations/src/deps/macos.rs", "Command::new(\"launchctl\")", 4, SERVICE_CTL),
+    s("chores/generations/src/deps/macos.rs", "Command::new(\"plutil\")", 1, Local("reads a property list on this machine")),
+    s("chores/generations/src/deps/systemd.rs", "Command::new(&self.systemctl)", 1, SERVICE_CTL),
+    s("chores/skill-gap-learner/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("core/src/agent_msg.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("core/src/agents/private_git.rs", "Command::new(&pin.path)", 3, LOCAL_GIT),
+    s("core/src/agents/repo_key.rs", "Command::new(&pin.path)", 1, LOCAL_GIT),
+    s("core/src/agents/trust.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
+    s("core/src/approvals/remote.rs", "UnixStream::connect(", 1, Local("the approvals socket on this machine")),
+    s("core/src/approvals/resolve.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
+    s("core/src/approvals/route.rs", "Command::new(\"tmux\")", 2, TMUX),
+    s("core/src/approvals/shell.rs", "\"new-window\"", 1, Local("a word in the shell parser's list, not a start")),
+    s("core/src/broker/chrome/cdp.rs", ".send_message(", 2, Local("the broker's DevTools pipe to its own browser process")),
+    s("core/src/broker/chrome/mod.rs", "Command::new(&self.executable)", 1, Local("the login broker's browser; every request to the broker is gated in the workspace-side client (Q4 i)")),
+    s("core/src/broker/chrome/proxy.rs", "TcpStream::connect(", 1, Local("the broker browser's egress proxy; requests to the broker are gated in the workspace-side client (Q4 i)")),
+    s("core/src/broker/client.rs", "UnixStream::connect(", 2, Local("the broker's socket on this machine; the login requests through it take their permit in cmd::broker::gated_request")),
+    s("core/src/broker/vaultwarden/mod.rs", "reqwest::Client::builder(", 1, Local("the broker's credential store: reached only through broker requests, gated in the workspace-side client (Q4 i), or the operator's unlock (D-S3.1)")),
+    s("core/src/claude_session.rs", "\"new-window\"", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "tokio::time::timeout(SESSION_START_MAX" }),
+    s("core/src/claude_session.rs", "Command::new(\"tmux\")", 29, TMUX),
+    s("core/src/claude_session.rs", "Command::new(claude_bin())", 1, Local("`claude --version`, which reaches nothing")),
+    s("core/src/credential_scan/redact.rs", "Command::new(\"lsof\")", 1, PS),
+    s("core/src/credential_scan/redact.rs", "Command::new(\"ps\")", 1, PS),
+    s("core/src/credential_scan/redact.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("core/src/credential_scan/scan.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
+    s("core/src/discord_sdk.rs", "reqwest::Client::new(", 1, Gated { gate: "ActionKind::DiscordSend", limit: ".timeout(permit.max())" }),
+    s("core/src/models/check.rs", "reqwest::Client::builder(", 1, Read { gate: "gate::act(ws, &crate::swarm::gate::Action::read())", reads: "a provider's public model list page (GET)" }),
+    s("core/src/node/capabilities.rs", "Command::new(\"vm_stat\")", 1, Local("reads this machine's memory statistics")),
+    s("core/src/node/client.rs", "reqwest::Client::builder(", 1, Gated { gate: "ActionKind::NodeCall, max: Duration::ZERO", limit: "UNGATED_ROUTES" }),
+    s("core/src/node/identity.rs", "Command::new(&self.bin)", 1, Reason("(d) `tailscale whois`: a read of the local tailnet")),
+    s("core/src/node/identity.rs", "UnixStream::connect(", 1, Reason("(d) the tailnet daemon's local socket: a read of the local tailnet")),
+    s("core/src/node/server.rs", "Command::new(\"tmux\")", 2, TMUX),
+    s("core/src/node/signer.rs", "UnixStream::connect(", 1, Local("the signer broker's socket on this machine")),
+    s("core/src/ntfy.rs", "reqwest::Client::new(", 1, Gated { gate: "ActionKind::NtfyPublish", limit: ".timeout(permit.max())" }),
+    s("core/src/runner/codex.rs", "Command::new(&program)", 1, Gated { gate: "session_permit(opts, crate::swarm::gate::ActionKind::SessionStart", limit: "SESSION_START_MAX" }),
+    s("core/src/sandbox/command.rs", "Command::new(&prog)", 1, Local("the command sandbox's probe with a fixed probe command")),
+    s("core/src/sandbox/doctor.rs", "Command::new(program)", 1, Local("the sandbox doctor's probes on this machine")),
+    s("core/src/services/check.rs", "TcpStream::connect(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a TCP connect to a watched service (no bytes sent); tailnet and loopback targets are reason (d)" }),
+    s("core/src/services/check.rs", "reqwest::Client::builder(", 1, Read { gate: "gate::permit(ws, &crate::swarm::gate::Action::read())", reads: "a GET of a watched service; tailnet and loopback targets are reason (d)" }),
+    s("core/src/skill_learner/auto_edit.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh on a text")),
+    s("core/src/swarm/report.rs", "TcpStream::connect(", 1, Reason("(a) the reporter's internet probe, part of its report")),
+    s("core/src/swarm/report.rs", "reqwest::Client::builder(", 1, Reason("(a) the reporter's request to the decider")),
+    s("core/src/tasks.rs", "Command::new(\"ps\")", 1, PS),
+    s("core/src/tasks.rs", "Command::new(\"tmux\")", 2, TMUX),
+    s("core/src/tasks.rs", "Command::new(exe)", 1, OWN_BINARY),
+    s("core/src/usage/limits.rs", "Command::new(\"/bin/sh\")", 1, Local("the operator's own status-line command (Q4 iii)")),
+    s("core/src/vault/sync/syncthing.rs", "reqwest::Client::builder(", 1, Local("the file-sync tool's API on localhost (Q4 iii)")),
+    s("core/src/work/git.rs", "Command::new(&program)", 1, Local("a repository's test command in the command sandbox; what it does inside the sandbox is the sandbox's matter")),
+    s("core/src/work/publish.rs", "Command::new(\"bash\")", 1, Local("tools/check-secrets.sh in no-git mode")),
+    s("core/src/work/tools.rs", "Command::new(&git.path)", 2, LOCAL_GIT),
+    s("core/src/work/tools.rs", "Command::new(&self.path)", 2, Local("Pin::command and Pin::start, the pinned git and gh: their network commands take the permit in work::git (git_command_net, mirror_git_remote) and work::github (GhCli::run), checked in GATED_CALLS")),
+    s("messaging/discord/src/lib.rs", ".create_followup(", 1, Gated { gate: "post(&self.workspace_root, cmd.create_followup(", limit: "tokio::time::timeout(permit.max(), f)" }),
+    s("messaging/discord/src/lib.rs", ".create_response(", 2, Gated { gate: "post(&self.workspace_root, cmd.create_response(", limit: "tokio::time::timeout(permit.max(), f)" }),
+    s("messaging/discord/src/lib.rs", ".say(", 1, Gated { gate: "post(&self.workspace_root, msg.channel_id.say(", limit: "tokio::time::timeout(permit.max(), f)" }),
+    s("messaging/discord/src/lib.rs", ".send_message(", 2, Gated { gate: "post(ws, channel.send_message(", limit: "tokio::time::timeout(permit.max(), f)" }),
+    s("messaging/discord/src/lib.rs", "Client::builder(&", 1, S9("the Discord gateway connection (receiving)")),
+    s("messaging/discord/src/lib.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("messaging/discord/src/lib.rs", "broadcast_typing(", 1, Gated { gate: "post(&self.workspace_root, job.channel_id.broadcast_typing(", limit: "tokio::time::timeout(permit.max(), f)" }),
+    s("messaging/discord/src/lib.rs", "reqwest::Client::builder(", 1, Local("the dashboard's API on 127.0.0.1")),
+    s("messaging/discord/src/lib.rs", "reqwest::Client::new(", 1, Local("the news fetcher's API on 127.0.0.1")),
+    s("messaging/discord/src/lib.rs", "set_global_commands(", 1, Gated { gate: "post(&self.workspace_root, Command::set_global_commands(", limit: "tokio::time::timeout(permit.max(), f)" }),
+    s("nucleus-dashboard/api/src/handlers/agents.rs", "Command::new(\"launchctl\")", 1, SERVICE_CTL),
+    s("nucleus-dashboard/api/src/handlers/agents.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("nucleus-dashboard/api/src/handlers/dashboard.rs", "Command::new(\"tmux\")", 1, TMUX),
+    s("nucleus-dashboard/api/src/handlers/dashboard.rs", "reqwest::Client::builder(", 1, Read { gate: "gate::act(&s.workspace_root, &nucleus_core::swarm::gate::Action::read())", reads: "a GET of the dashboard's own public health route" }),
+    s("nucleus-dashboard/api/src/handlers/skills.rs", "Command::new(\"git\")", 1, LOCAL_GIT),
+    s("nucleus-dashboard/api/src/handlers/usage.rs", "Command::new(program)", 1, OWN_BINARY),
+    s("nucleus-dashboard/api/src/handlers/vault.rs", "Command::new(&exe)", 1, OWN_BINARY),
+    s("nucleus-dashboard/api/src/handlers/work.rs", "Command::new(exe)", 1, OWN_BINARY),
+];
+
+/// Every gated site that is not found by a form (it is a call through a
+/// listed site's function), with the file and the text that must be there.
+pub const GATED_CALLS: &[(&str, &str)] = &[
+    // The git network commands go only through `mirror_git_remote` (the
+    // permit and its limit), and `git_command_net` refuses one without.
+    ("core/src/work/git.rs", "remote.net_permit(push_key)?"),
+    ("core/src/work/git.rs", "without a permit of the send gate"),
+    // gh: a read with maximum 0, a write as a long act with its limit.
+    ("core/src/work/github.rs", "act_long(&self.gate_root, &Action { kind: ActionKind::GitHubWrite, max: GH_WRITE_MAX }"),
+    ("core/src/work/github.rs", "tokio::time::timeout(limit, cmd.output())"),
+    // A prompt typed into a session (Claude Code and Codex).
+    ("core/src/claude_session.rs", "session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt, Duration::ZERO)"),
+    ("core/src/runner/codex.rs", "ActionKind::SessionPrompt, max: Duration::ZERO"),
+    // The login broker's requests.
+    ("core/src/cmd/broker.rs", "ActionKind::BrokerRequest, max }"),
+    // The daemon's placement routes accept only the named primary.
+    ("core/src/node/server.rs", "crate::swarm::gate::accepts_placement(&state.workspace_root, &caller)"),
+    // The approved reminder commands (a condition, a fallback) are reads.
+    ("chores/reminders/src/lib.rs", "nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?"),
+];
+
+/// Whole files that are test modules (declared `#[cfg(test)]` in their
+/// parent): not production code.
+const TEST_ONLY_FILES: &[&str] = &["core/src/swarm/outward_sites.rs", "core/src/swarm/test_support.rs", "core/src/swarm/permit_cases.rs"];
+
+const FORMS: &[&str] = &[
+    "reqwest::Client::new(",
+    "reqwest::Client::builder(",
+    "reqwest::get(",
+    "TcpStream::connect(",
+    "UdpSocket::bind(",
+    "UnixStream::connect(",
+    ".send_message(",
+    ".say(",
+    ".create_response(",
+    ".create_followup(",
+    "set_global_commands(",
+    "broadcast_typing(",
+    "start_typing(",
+    "Client::builder(&",
+    "\"new-window\"",
+];
+
+/// The production text of a Rust file: a test module at the end is cut.
+fn production(text: &str) -> &str {
+    let re = regex::Regex::new(r"\n#\[cfg\(test\)\]\n(pub(\(crate\))? )?mod \w+ \{").unwrap();
+    match re.find(text) {
+        Some(m) => &text[..m.start()],
+        None => text,
+    }
+}
+
+/// (file, key) → count over the production code under `root`.
+pub fn scan(root: &Path) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    for top in ["core/src", "chores", "messaging/discord/src", "messaging/gmail/src", "nucleus/src", "nucleus-dashboard/api/src", "decider/src", "swarm/proto/src"] {
+        let mut stack = vec![root.join(top)];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if name != "target" && name != "tests" && name != "node_modules" {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name.contains("tests") {
+                    continue;
+                }
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                if TEST_ONLY_FILES.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                for line in production(&text).lines() {
+                    let l = line.trim_start();
+                    if l.starts_with("//") {
+                        continue;
+                    }
+                    for f in FORMS {
+                        let n = l.matches(f).count();
+                        if n > 0 {
+                            *out.entry((rel.clone(), f.to_string())).or_default() += n;
+                        }
+                    }
+                    let mut rest = l;
+                    while let Some(i) = rest.find("Command::new(") {
+                        let before = &rest[..i];
+                        let after = &rest[i + "Command::new(".len()..];
+                        let mut depth = 1;
+                        let mut end = after.len();
+                        for (j, c) in after.char_indices() {
+                            match c {
+                                '(' => depth += 1,
+                                ')' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = j + 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !before.ends_with("Create") {
+                            *out.entry((rel.clone(), format!("Command::new({}", &after[..end]))).or_default() += 1;
+                        }
+                        rest = &after[end.min(after.len())..];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Assumption A5: no outward site outside the list; every listed site
+    /// exists with its count; every gated site has its gate and its limit
+    /// in its file, every read its gate.
+    #[test]
+    fn every_outward_site_is_listed_with_its_gate_or_its_reason() {
+        let root = repo_root();
+        let found = scan(&root);
+        let listed: BTreeMap<(String, String), usize> = SITES.iter().map(|s| ((s.file.to_string(), s.key.to_string()), s.count)).collect();
+        let unlisted: Vec<_> = found.iter().filter(|(k, _)| !listed.contains_key(*k)).collect();
+        assert!(unlisted.is_empty(), "outward sites not listed in swarm::outward_sites::SITES (list each with its gate or its reason): {unlisted:#?}");
+        let changed: Vec<_> = listed.iter().filter(|(k, n)| found.get(*k) != Some(n)).map(|(k, n)| (k, n, found.get(k))).collect();
+        assert!(changed.is_empty(), "listed sites whose count changed (listed, found): {changed:#?}");
+        for site in SITES {
+            let text = std::fs::read_to_string(root.join(site.file)).unwrap();
+            match site.class {
+                Class::Gated { gate, limit } => {
+                    assert!(text.contains(gate), "{}: {} takes no permit (expected {gate:?})", site.file, site.key);
+                    assert!(text.contains(limit), "{}: {} has no limit from its permit (expected {limit:?})", site.file, site.key);
+                }
+                Class::Read { gate, .. } => assert!(text.contains(gate), "{}: the read {} takes no permit", site.file, site.key),
+                Class::Reason(r) => assert!(r.starts_with("(a)") || r.starts_with("(b)") || r.starts_with("(c)") || r.starts_with("(d)"), "{r}"),
+                Class::S9(_) | Class::Local(_) => {}
+            }
+        }
+        for (file, text) in GATED_CALLS {
+            let t = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(t.contains(text), "{file}: {text:?}");
+        }
+    }
+
+    /// Reason (b) is set only by the node daemon, and a permit's deadline
+    /// cannot be dropped silently: `placed_by_primary()` is called only in
+    /// `node::server`, and no code sets the field to true by hand.
+    #[test]
+    fn only_the_node_daemon_starts_sessions_without_a_permit() {
+        let root = repo_root();
+        let found = scan(&root);
+        assert!(!found.is_empty());
+        let mut callers = Vec::new();
+        let mut stack = vec![root.join("core/src"), root.join("chores"), root.join("messaging"), root.join("nucleus-dashboard/api/src")];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if name != "target" && name != "node_modules" && name != "tests" {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name.contains("tests") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let prod = production(&text);
+                if prod.contains(".placed_by_primary()") || prod.contains("placed_by_primary: true") {
+                    callers.push(p.strip_prefix(&root).unwrap().to_string_lossy().to_string());
+                }
+            }
+        }
+        assert_eq!(callers, ["core/src/node/server.rs"]);
+    }
+}

@@ -26,6 +26,7 @@ import type { AppliedOp, CaptureOutcome, InterpretResult, PlanForReview, OpPatch
 import { formatRundown, planForReviewFromRow } from "./braindump.js";
 import { shortPlanId, type PendingPlanRow, type PendingPlansStore } from "./db.js";
 import { fill, type BotTexts } from "./texts.js";
+import { SendGateWaits } from "./swarm_gate.js";
 
 export interface BraindumpDeps {
   plansStore: PendingPlansStore;
@@ -158,6 +159,13 @@ async function handleNewCapture(
   try {
     plan = await d.planCapture(text, inputKind, chatId, r.msgId);
   } catch (e) {
+    // Package S3: the planning session waited at the send gate: no failure
+    // reply (nothing failed).
+    if (e instanceof SendGateWaits) {
+      d.log.info({ refusal: e.refusal }, "whatsapp: braindump planning waits at the send gate");
+      await d.presence(chatId, "paused");
+      return;
+    }
     const err = (e as Error).message;
     d.log.error({ err }, "whatsapp: braindump planning failed");
     r.say("plan-failed", fill(d.texts.planFailed, { error: err }));

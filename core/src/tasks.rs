@@ -1489,6 +1489,19 @@ pub fn ended_by_install(t: &Task) -> bool {
     t.status() == TaskStatus::Interrupted && t.error.as_deref() == Some(INTERRUPTED_BY_INSTALL)
 }
 
+/// The `error` of a task whose session start or prompt waited at the send
+/// gate (package S3): this node held no permit then. The work pipeline
+/// starts such a task's step again without counting an attempt or a
+/// refusal, as for an install; no result is delivered.
+pub const INTERRUPTED_BY_SEND_GATE: &str =
+    "the session did not start: this node held no permit of the send gate; the step starts again";
+
+/// The task ended without running because of an install or the send gate:
+/// its step starts again without counting (package S3).
+pub fn ended_to_restart(t: &Task) -> bool {
+    t.status() == TaskStatus::Interrupted && matches!(t.error.as_deref(), Some(INTERRUPTED_BY_INSTALL) | Some(INTERRUPTED_BY_SEND_GATE))
+}
+
 async fn run_worker_steps(
     settings: &Settings,
     workspace_root: &Path,
@@ -1578,6 +1591,10 @@ async fn run_worker_steps(
             (TaskStatus::Done, Some(text), None)
         }
         Ok(Outcome::Failed(e)) => (TaskStatus::Failed, None, Some(e)),
+        // Package S3: a session start, prompt or node call that waited at
+        // the send gate is not a failure: the task ends interrupted with a
+        // code-owned reason and its step starts again.
+        Err(e) if crate::swarm::gate::waits(&e).is_some() => (TaskStatus::Interrupted, None, Some(INTERRUPTED_BY_SEND_GATE.to_string())),
         // A recorded model that could not start: its named reason first
         // (review C2F-02). A failed session start reports its named reason in
         // code-owned English first (ADR-049 package "runner"), then the
@@ -1589,7 +1606,10 @@ async fn run_worker_steps(
     };
     if finish(&pool, &task.id, status, result.as_deref(), error.as_deref()).await? {
         let t = get(&pool, &task.id, &Scope::Operator).await?;
-        deliver(workspace_root, &pool, &settings.tasks, &t).await;
+        // A task that waited at the send gate delivers nothing (no alert).
+        if error.as_deref() != Some(INTERRUPTED_BY_SEND_GATE) {
+            deliver(workspace_root, &pool, &settings.tasks, &t).await;
+        }
     }
     Ok(())
 }
@@ -3240,6 +3260,12 @@ pub async fn deliver(workspace_root: &Path, pool: &SqlitePool, cfg: &TasksConfig
                 .await?;
                 add_event_on(&mut tx, &t.id, "digest_requested", note).await?;
             }
+            // Package S3: the delivery waited at the send gate: the claim is
+            // released, nothing counts as a failure, a later sweep delivers.
+            Err(e) if crate::swarm::gate::waits(e).is_some() => {
+                sqlx::query("UPDATE tasks SET delivery_claimed_at = NULL WHERE id = ?1").bind(&t.id).execute(&mut *tx).await?;
+                add_event_on(&mut tx, &t.id, "delivery_waits", &format!("{e:#}")).await?;
+            }
             Err(e) => {
                 tracing::warn!(task = t.short_id(), err = %format!("{e:#}"), "tasks: delivery failed");
                 sqlx::query("UPDATE tasks SET delivery_claimed_at = NULL WHERE id = ?1")
@@ -3556,8 +3582,9 @@ async fn note_given_up_deliveries(workspace_root: &Path, pool: &SqlitePool, cfg:
                         .ok()
                         .filter(|c| !c.trim().is_empty())
                         .context("DISCORD_HOME_CHANNEL_ID is not set")?;
+                    let ws = workspace_root.to_path_buf();
                     let res = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
-                        async move { crate::discord_sdk::send_message_once(&channel, &b, true, &nonce).await }
+                        async move { crate::discord_sdk::send_message_once(&ws, &channel, &b, true, &nonce).await }
                     })
                     .await;
                     match res {
@@ -3659,6 +3686,12 @@ where
             .await?;
             Ok(id)
         }
+        // Package S3: the send waited at the send gate and was not
+        // attempted: the attempt is not counted.
+        Err(e) if crate::swarm::gate::waits(&e).is_some() => {
+            sqlx::query("UPDATE task_outbox SET attempts = MAX(attempts - 1, 0) WHERE key = ?1").bind(key).execute(pool).await?;
+            Err(e)
+        }
         Err(e) if crate::discord_sdk::not_sent(&e) => {
             sqlx::query("UPDATE task_outbox SET last_error = ?2 WHERE key = ?1")
                 .bind(key)
@@ -3753,9 +3786,11 @@ async fn deliver_inner(
                 .context("DISCORD_HOME_CHANNEL_ID is not set")?;
             let rules = crate::secret_filter::CredentialRules::from_workspace(workspace_root);
             let body = discord_body(&outcome_message(t, &cfg.texts), &notes, |b| rules.redact(b).text);
+            let ws = workspace_root.to_path_buf();
             let id = outbox_send(pool, &format!("{key}:discord"), &t.id, "discord-home", &body, |b, nonce| {
                 let channel = channel.clone();
-                async move { crate::discord_sdk::send_message_once(&channel, &b, true, &nonce).await }
+                let ws = ws.clone();
+                async move { crate::discord_sdk::send_message_once(&ws, &channel, &b, true, &nonce).await }
             })
             .await?;
             Ok(Delivered::Sent(format!("discord message {id}")))

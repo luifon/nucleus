@@ -17,6 +17,7 @@ import * as runlog from "./runlog.js";
 import { sandboxSettings, type WriteProfile } from "./sandbox.js";
 import { claudeConfigDir, claudeHome, sessionAllowedTools, sessionDenyRules, sessionTestRoot } from "./instance.js";
 import { StartError, assess, autoModeNoticePossible, screenForLog, showsAutoModeNotice, startErrorOf } from "./start_screens.js";
+import { SESSION_START_MAX_MS, requirePermit } from "./swarm_gate.js";
 
 const execAsync = promisify(exec);
 
@@ -376,6 +377,9 @@ export class Session implements AgentRun {
     const settled = await waitForTranscriptQuiet(this.transcriptPath, ask.quiescentMs);
     if (settled !== null && settled > this.cursor) this.cursor = settled;
     const fromOffset = this.cursor;
+    // Package S3: a prompt takes a permit with maximum 0 (this node is
+    // primary now); a refusal throws SendGateWaits before anything is typed.
+    await requirePermit(this.spawnOpts?.workspaceRoot ?? this.workspaceRoot, 0);
     try {
       await submitInput(this.tmuxTarget, withDatePreamble(message), {
         transcriptPath: this.transcriptPath,
@@ -416,6 +420,8 @@ export class Session implements AgentRun {
    *  harness recorded the input (a pasted prompt is logged by submitInput;
    *  the caller records it). */
   async submit(payload: string, opts: { marker: string }): Promise<SubmitResult> {
+    // Package S3: the prompt's permit (maximum 0), as in askOnce.
+    await requirePermit(this.spawnOpts?.workspaceRoot ?? this.workspaceRoot, 0);
     try {
       return await submitInput(this.tmuxTarget, payload, {
         transcriptPath: this.transcriptPath,
@@ -855,10 +861,18 @@ async function launchWindow(
   modelOverride: string | undefined,
 ): Promise<string | null> {
   const env = launchEnv(opts);
+  // Package S3: the start is an outward act (the program then reaches its
+  // provider from its own process); the permit covers the window's
+  // creation, which gets SESSION_START_MAX_MS. A refusal throws
+  // SendGateWaits before any window exists.
+  const permit = await requirePermit(opts.workspaceRoot, SESSION_START_MAX_MS);
   // Target the window by its server-unique id (`@N`), never by
   // `session:name` — stale windows share chat-key names and tmux refuses
   // ambiguous matches (2026-06-11 DM outage). The name is cosmetic.
-  const { stdout: windowIdRaw } = await tmux(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env));
+  const { stdout: windowIdRaw } = await Promise.race([
+    tmux(newWindowArgs(opts, sessionId, resuming, windowName, modelOverride, env)),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("tmux new-window did not return within the session start's limit")), permit.maxMs).unref()),
+  ]);
   const target = windowIdRaw.trim();
   if (!/^@\d+$/.test(target)) {
     throw new Error(`tmux new-window returned unexpected window id: ${JSON.stringify(target)}`);

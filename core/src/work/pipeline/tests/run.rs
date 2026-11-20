@@ -1543,6 +1543,28 @@ async fn draft_pr_pushes_the_run_branch_and_opens_a_draft_pull_request() {
     assert!(calls.iter().any(|c| c.contains("pr create") && c.contains("nucleus/run-1")), "{calls:?}");
 }
 
+/// Package S3: the draft pull request waits at the send gate. Nothing is
+/// a failure: no step error, no refusal, the run stays in publishing with
+/// the wait stored for `work show`; the next tick with a permit opens it.
+#[tokio::test]
+async fn a_draft_pull_request_that_waits_at_the_send_gate_is_not_a_failure() {
+    let f = fixture().await;
+    reviewed(&f, "draft_pr", &[("a.txt", Some(b"a\n"))]).await;
+    f.gh.waits.lock().unwrap().push("pr create".into());
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::Publishing), "{:?}", r.error);
+    assert_eq!((r.step_errors, r.error.as_deref()), (0, None));
+    assert_eq!(r.pr_url, None);
+    let (text, _) = store::gate_wait(&f.ctx.db, 1).await.unwrap().expect("the wait is stored");
+    assert!(text.starts_with("waits (send gate): the decider names node-b"), "{text}");
+    f.gh.waits.lock().unwrap().clear();
+    tick(&f).await;
+    let r = run1(&f).await;
+    assert_eq!(r.run_state(), Some(RS::InReview), "{:?}", r.error);
+    assert_eq!(store::gate_wait(&f.ctx.db, 1).await.unwrap(), None, "a step that went on clears the wait");
+}
+
 // ── P9 fix round ───────────────────────────────────────────────────────
 
 /// A reviewer of another vendor that answers with `reply` and keeps the
@@ -2293,11 +2315,25 @@ async fn code_does_not_approve_a_plan_whose_level_may_run_on_a_provider_that_is_
 /// reviewer's review runs again without a refusal.
 #[tokio::test]
 async fn c1_fix_a_task_stopped_by_an_install_starts_its_step_again() {
+    stopped_task_starts_its_step_again(tasks::INTERRUPTED_BY_INSTALL).await;
+}
+
+/// Package S3: a task whose session start or prompt waited at the send gate
+/// (the worker ends it `interrupted` with `tasks::INTERRUPTED_BY_SEND_GATE`)
+/// starts its step again for every role, as for an install: no attempt, no
+/// refusal, no failed run; its level choice is recorded as `waited`, which
+/// no model record counts as a start.
+#[tokio::test]
+async fn a_task_that_waited_at_the_send_gate_starts_its_step_again() {
+    stopped_task_starts_its_step_again(tasks::INTERRUPTED_BY_SEND_GATE).await;
+}
+
+async fn stopped_task_starts_its_step_again(reason: &'static str) {
     tokio::time::timeout(std::time::Duration::from_secs(180), async {
         let stopped = |f: &Fixture, id: String| {
             let db = f.ctx.tasks_db.clone();
             async move {
-                tasks::finish_for_tests(&db, &id, TaskStatus::Interrupted, None, Some(tasks::INTERRUPTED_BY_INSTALL)).await.unwrap();
+                tasks::finish_for_tests(&db, &id, TaskStatus::Interrupted, None, Some(reason)).await.unwrap();
             }
         };
         // The lead's turn.
@@ -2322,6 +2358,10 @@ async fn c1_fix_a_task_stopped_by_an_install_starts_its_step_again() {
         let a = &items(&f).await[0];
         assert_eq!((a.state.as_str(), a.attempts), ("building", 0), "retried without an attempt");
         assert_eq!(builder_tasks(&f).await.len(), 2);
+        if reason == tasks::INTERRUPTED_BY_SEND_GATE {
+            let outcome: Option<String> = sqlx::query_scalar("SELECT outcome FROM level_choices WHERE role = 'builder' ORDER BY id LIMIT 1").fetch_one(&f.ctx.db).await.unwrap();
+            assert_eq!(outcome.as_deref(), Some("waited"));
+        }
 
         // A reviewer.
         let f = fixture().await;

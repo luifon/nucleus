@@ -137,7 +137,7 @@ pub async fn run(settings: &Settings, workspace_root: &Path) -> Result<()> {
         tracing::info!(?promoted, "metabolism: promoted senders to killlist");
     }
 
-    post_digest(settings, &tally).await?;
+    post_digest(settings, workspace_root, &tally).await?;
 
     let _ = diary::record_observation(
         workspace_root,
@@ -272,7 +272,7 @@ fn parse_tally(raw: &str) -> Result<Tally> {
     Ok(tally)
 }
 
-async fn post_digest(settings: &Settings, tally: &Tally) -> Result<()> {
+async fn post_digest(settings: &Settings, workspace_root: &Path, tally: &Tally) -> Result<()> {
     if settings.discord.home_channel_id.is_empty() {
         tracing::warn!("DISCORD_HOME_CHANNEL_ID not set; skipping digest");
         return Ok(());
@@ -319,7 +319,7 @@ async fn post_digest(settings: &Settings, tally: &Tally) -> Result<()> {
         "{}▸ overnight email: {}{}",
         prefix, body_summary, trashed_suffix
     );
-    discord_sdk::send_announcement(&settings.discord.home_channel_id, &body)
+    discord_sdk::send_announcement(workspace_root, &settings.discord.home_channel_id, &body)
         .await
         .map(|_| ())
 }

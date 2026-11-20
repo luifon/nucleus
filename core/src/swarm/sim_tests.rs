@@ -10,6 +10,14 @@
 //! its own workspace and its own fake sleep-counting clock. Real time is the
 //! simulation's; each clock runs at its own rate within 1 ± 0.1 % (A1).
 //!
+//! Package S3 adds sends: each node sends with an ordinary permit (the act's
+//! maximum up to `[swarm] act_max`) and sometimes a long act (up to 280 s)
+//! through the long path: its refusal asks the next report for a long
+//! answer, the decider gives it only to the primary and holds for it, and a
+//! granted long act runs its whole maximum in real time while its permit is
+//! dropped at once (the next answers are normal again). The property covers
+//! every send.
+//!
 //! Seeded and reproducible: a failing schedule prints its seed. The normal
 //! run checks [`DEFAULT_SCHEDULES`] schedules of [`STEPS`] simulated
 //! seconds; `NUCLEUS_S2B_SCHEDULES=<n>` runs more, `NUCLEUS_S2B_SEED=<s>`
@@ -141,6 +149,9 @@ struct Stats {
     outage_permits: usize,
     /// Different nodes that held a permit.
     holders: std::collections::BTreeSet<usize>,
+    /// Ordinary sends and granted long acts (package S3).
+    sends: usize,
+    long_acts: usize,
 }
 
 /// One schedule. Returns the overlapping pair when the property fails.
@@ -238,8 +249,22 @@ async fn schedule(seed: u64) -> Result<Stats, String> {
             if sn.asleep_until.is_some_and(|u| real < u) || !rng.chance(0.5) {
                 continue;
             }
-            let d = Duration::from_secs(rng.range(0, 30));
-            if gate::permit_with(sn.n.ws.path(), &sn.n.local(), &sn.n.clock, &Action { kind: ActionKind::StatusProbe, max: d }).is_ok() {
+            // Package S3: a send of up to act_max, or now and then a long act
+            // through the long path (its key stays the same until granted).
+            let long = rng.chance(0.05);
+            let d = if long { Duration::from_secs(rng.range(41, 280)) } else { Duration::from_secs(rng.range(0, 40)) };
+            let action = Action { kind: if long { ActionKind::GitNetwork } else { ActionKind::WhatsAppSend }, max: d };
+            let granted = if long {
+                gate::permit_long_with(sn.n.ws.path(), &sn.n.local(), &sn.n.clock, &action, &format!("sim-long-{i}")).is_ok()
+            } else {
+                gate::permit_with(sn.n.ws.path(), &sn.n.local(), &sn.n.clock, &action).is_ok()
+            };
+            if granted {
+                if long {
+                    stats.long_acts += 1;
+                } else {
+                    stats.sends += 1;
+                }
                 // The action runs for d on the node's clock: at most
                 // d / (1 - rho) real time.
                 let end = real + Duration::from_secs_f64(d.as_secs_f64() / (1.0 - RHO));
@@ -283,22 +308,25 @@ async fn no_two_nodes_ever_hold_overlapping_permits() {
     };
     let limit = Duration::from_secs(60 + 30 * seeds.len() as u64);
     tokio::time::timeout(limit, async {
-        let (mut permits, mut outage, mut takeovers) = (0, 0, 0);
+        let (mut permits, mut outage, mut takeovers, mut sends, mut long_acts) = (0, 0, 0, 0, 0);
         for seed in seeds.iter().copied() {
             match schedule(seed).await {
                 Ok(st) => {
                     permits += st.permits;
                     outage += st.outage_permits;
                     takeovers += usize::from(st.holders.len() > 1);
+                    sends += st.sends;
+                    long_acts += st.long_acts;
                 }
                 Err(e) => panic!("{e}"),
             }
         }
         eprintln!(
-            "S2B-PROPERTY {} schedules of {STEPS} s: {permits} permits, {outage} while the decider was unreachable, {takeovers} schedules with more than one holder; no overlap",
+            "S2B-PROPERTY {} schedules of {STEPS} s: {permits} permits ({sends} sends, {long_acts} long acts), {outage} while the decider was unreachable, {takeovers} schedules with more than one holder; no overlap",
             seeds.len()
         );
         assert!(permits > 0 && outage > 0, "the schedules exercised permits and the outage path");
+        assert!(sends > 0 && (seeds.len() < 3 || long_acts > 0), "the schedules exercised sends and long acts");
     })
     .await
     .expect("time limit");

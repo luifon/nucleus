@@ -14,7 +14,10 @@
 
 pub mod beat;
 pub mod gate;
+pub mod long_act;
 pub mod outage;
+#[cfg(test)]
+pub(crate) mod outward_sites;
 pub mod promise;
 pub mod report;
 pub mod role;
@@ -34,6 +37,10 @@ pub const OUTAGE_FILE: &str = "memory/swarm/outage.json";
 /// The job runs ([`beat`]).
 pub const BEATS_DIR: &str = "memory/swarm/beats";
 
+#[cfg(test)]
+pub(crate) mod permit_cases;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

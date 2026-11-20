@@ -73,7 +73,7 @@ pub struct Held {
 /// The largest validity the settings accept (review S1-01): the hold after
 /// a start uses it when the stored state does not say which validity the
 /// last answer had.
-pub const MAX_VALIDITY: Duration = Duration::from_secs(300);
+pub const MAX_VALIDITY: Duration = Duration::from_millis(swarm_proto::wire::MAX_VALIDITY_MS);
 
 /// What this process knows that is not stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +117,10 @@ pub struct Decision {
     pub note: Option<Note>,
     /// What changed, in order (for the history).
     pub changes: Vec<Change>,
+    /// The end of the hold this decision was made under (package S3: an
+    /// answer to the primary stores a held validity that reaches at least
+    /// this far, so a normal answer after a long one does not shorten it).
+    pub hold_until: Duration,
 }
 
 /// The rule.
@@ -157,15 +161,15 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
         // state file written by `init` after a lost one does not say whether
         // a permit still runs).
         return match desired {
-            Some(_) if !may_switch => Decision { stored: s, names: None, note: Some(Note::RestartWaiting), changes },
+            Some(_) if !may_switch => Decision { stored: s, names: None, note: Some(Note::RestartWaiting), changes, hold_until },
             Some(d) => {
                 s.term += 1;
                 s.primary = Some(d.clone());
                 s.withdrawn = false;
                 changes.push(Change::First);
-                Decision { stored: s, names: Some(d), note: None, changes }
+                Decision { stored: s, names: Some(d), note: None, changes, hold_until }
             }
-            None => Decision { stored: s, names: None, note: Some(Note::NoWorkingNode), changes },
+            None => Decision { stored: s, names: None, note: Some(Note::NoWorkingNode), changes, hold_until },
         };
     };
 
@@ -193,28 +197,28 @@ pub fn decide(stored: &Stored, live: &Live, seen: &BTreeMap<String, Seen>, confi
                 s.withdrawn = false;
                 changes.push(Change::Reinstated);
             }
-            Decision { stored: s, names: Some(p), note: None, changes }
+            Decision { stored: s, names: Some(p), note: None, changes, hold_until }
         }
         None => {
             if !s.withdrawn {
                 s.withdrawn = true;
                 changes.push(Change::Withdrawn);
             }
-            Decision { stored: s, names: None, note: Some(Note::NoWorkingNode), changes }
+            Decision { stored: s, names: None, note: Some(Note::NoWorkingNode), changes, hold_until }
         }
         Some((d, why)) if may_switch => {
             s.term += 1;
             s.primary = Some(d.clone());
             s.withdrawn = false;
             changes.push(why);
-            Decision { stored: s, names: Some(d), note: None, changes }
+            Decision { stored: s, names: Some(d), note: None, changes, hold_until }
         }
         Some(_) => {
             if !s.withdrawn {
                 s.withdrawn = true;
                 changes.push(Change::Withdrawn);
             }
-            Decision { stored: s, names: None, note: Some(waiting_note), changes }
+            Decision { stored: s, names: None, note: Some(waiting_note), changes, hold_until }
         }
     }
 }

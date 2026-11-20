@@ -148,29 +148,29 @@ async fn the_daily_read_stores_a_local_list_and_marks_a_new_model_once() {
 #[tokio::test]
 async fn the_reader_refuses_outside_hosts_plain_http_and_large_bodies() {
     limited(async {
-        let e = fetch("https://docs.example.com/models.md", true).await.unwrap_err();
+        let e = fetch(std::path::Path::new("/nonexistent-ws"), "https://docs.example.com/models.md", true).await.unwrap_err();
         assert!(format!("{e:#}").contains("localhost"), "{e:#}");
         let fake = Fake::start().await;
-        let e = fetch(&format!("{}/x", fake.url), false).await.unwrap_err();
+        let e = fetch(std::path::Path::new("/nonexistent-ws"), &format!("{}/x", fake.url), false).await.unwrap_err();
         assert!(format!("{e:#}").contains("https"), "{e:#}");
         let big = "p".repeat(MAX_LIST_BYTES + 10);
         fake.serve("/big", &big);
-        let e = fetch(&format!("{}/big", fake.url), true).await.unwrap_err();
+        let e = fetch(std::path::Path::new("/nonexistent-ws"), &format!("{}/big", fake.url), true).await.unwrap_err();
         assert!(format!("{e:#}").contains("larger"), "{e:#}");
         fake.set("/same", format!("HTTP/1.1 302 Found\r\nLocation: {}/list\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", fake.url));
         fake.serve("/list", "probe-a\n");
-        assert_eq!(fetch(&format!("{}/same", fake.url), true).await.unwrap(), "probe-a\n", "a redirect on the same host is followed");
+        assert_eq!(fetch(std::path::Path::new("/nonexistent-ws"), &format!("{}/same", fake.url), true).await.unwrap(), "probe-a\n", "a redirect on the same host is followed");
         // Mutation M5: at most three redirects are followed; a redirect
         // loop on the same host stops.
         let hop = |from: &str, to: &str| fake.set(from, format!("HTTP/1.1 302 Found\r\nLocation: {}{to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", fake.url));
         hop("/h1", "/h2");
         hop("/h2", "/h3");
         hop("/h3", "/list");
-        assert_eq!(fetch(&format!("{}/h1", fake.url), true).await.unwrap(), "probe-a\n", "three redirects are followed");
+        assert_eq!(fetch(std::path::Path::new("/nonexistent-ws"), &format!("{}/h1", fake.url), true).await.unwrap(), "probe-a\n", "three redirects are followed");
         hop("/h0", "/h1");
-        assert!(fetch(&format!("{}/h0", fake.url), true).await.is_err(), "a fourth redirect is not followed");
+        assert!(fetch(std::path::Path::new("/nonexistent-ws"), &format!("{}/h0", fake.url), true).await.is_err(), "a fourth redirect is not followed");
         hop("/loop", "/loop");
-        assert!(fetch(&format!("{}/loop", fake.url), true).await.is_err(), "a redirect loop stops");
+        assert!(fetch(std::path::Path::new("/nonexistent-ws"), &format!("{}/loop", fake.url), true).await.is_err(), "a redirect loop stops");
     })
     .await
 }
@@ -450,6 +450,25 @@ async fn retired_and_one_day_ids_are_not_current_and_new_models_cause_one_compar
         let tz = chrono_tz::UTC;
         assert!(!due(&pool, at("2027-03-05T10:00:00Z"), tz).await.unwrap(), "a new model, 3 days after the last comparison: not yet");
         assert!(due(&pool, at("2027-03-10T10:00:00Z"), tz).await.unwrap(), "8 days after: due");
+    })
+    .await
+}
+
+
+/// Package S3: the model list reader is a read that waits without a permit
+/// (nothing is fetched); with the permit or `[swarm]` off it reads.
+#[tokio::test]
+async fn the_model_list_read_takes_its_permit() {
+    use crate::swarm::test_support::{http_counter_with, waits_code, ws, Gate, PRIMARY};
+    limited(async {
+        let (url, hits) = http_counter_with("probe-a\n");
+        let e = fetch(ws(Gate::NotPrimary).path(), &format!("{url}/models.txt"), true).await.unwrap_err();
+        assert_eq!(waits_code(&e), Some("names-other"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        for g in [Gate::Off, PRIMARY] {
+            fetch(ws(g).path(), &format!("{url}/models.txt"), true).await.unwrap();
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     })
     .await
 }

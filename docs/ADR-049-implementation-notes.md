@@ -8376,3 +8376,271 @@ from his terminal; the next valid reading establishes the week again.
   is refused at add; an existing one with `--body` files nothing.
 - Existing `provider_models` rows with `new = 1` stay new; ids last seen
   more than 90 days ago are removed at the next daily read.
+
+## Package S3: the send gate
+
+ADR-049 §2.3: "Every outward action checks, immediately before it acts,
+that the stored answer is still valid and names this node. If not, the
+action waits. No outward action has a path around the gate." §3.8: "Every
+outward step of a task goes through the send gate." Rulings D-S3.1 (the gate
+covers Nucleus's own outward code and every session Nucleus starts; the
+operator's own interactive sessions stay under the approvals hook only),
+D-S3.2 (backups are per machine and not gated) and D-S9.3 (the diagnostic
+WhatsApp scripts run only on the primary with the bot stopped), and the
+coordinator's answers to four questions of this package (Q1–Q4).
+
+### The permit at a call site
+
+- `swarm::gate::act(ws, &Action { kind, max })` (Rust) and
+  `swarm_gate.ts` `permit` / `requirePermit` (TypeScript) are taken
+  immediately before the act. A permit is given when `n + max + send_margin
+  < until` (S2) or `< E` on the outage path (S2b); the call site runs the act
+  with at most `permit.max()`. One permit per act: the outbound drain takes
+  one per send, a tick its control permit and each outward act inside it its
+  own.
+- "Waits": the act is not attempted, its row stays pending and no attempt is
+  counted. In Rust a refusal is a `gate::Waits` error that every call site's
+  caller recognises with `gate::waits(&e)`; in TypeScript a refused decision
+  or a `SendGateWaits` error. A refused permit never becomes a failure, a
+  retry count, an alert to the operator or a fix round (per site below).
+- `[swarm] enabled = false`: "not in a swarm: allowed", nothing is read.
+
+### Time limits and long acts (Q1)
+
+- `[swarm] act_max` (default 40 s) is the maximum of an ordinary act; the
+  settings loader refuses `act_max + send_margin + report_every +
+  request_timeout >= validity` (`[swarm] validity`, default 60 s, the
+  decider's normal validity), `act_max + send_margin + promise_every +
+  promise_grace >= promise_for`, and `control_tick_max > act_max`.
+- An act longer than `act_max` is a long act. Its permit is asked with a key
+  (`gate::permit_long`, the call site's stable name of the act). When the
+  stored answer does not cover it, the gate writes a request in
+  `memory/swarm/long-acts/` (`swarm::long_act`) and refuses with
+  `long-answer-pending`; the reporter's next report carries
+  `want_validity_ms` = the act's maximum + `send_margin` + `report_every` +
+  `request_timeout`, at most `MAX_VALIDITY` (300 s). The act starts on a
+  later attempt, when the stored answer covers its whole maximum; the permit
+  removes the request when the act ends, and a request not renewed ends
+  `REQUEST_LIFE` (120 s) after the validity it asked for. The reports then
+  return to the normal validity.
+- The longest maximum of a long act is `MAX_VALIDITY` minus those margins:
+  287 s with the defaults (`SwarmTiming::long_limit`). Code's long acts state
+  at most `config::SWARM_LONG_ACT_MAX` = 280 s, and the loader refuses
+  settings whose long limit is below it: git push 280 s, a gh write call
+  280 s, a WhatsApp media send 90 s. A maximum above the long limit is
+  refused (`act-too-long`).
+- The protocol: one optional field in the report (`want_validity_ms`,
+  absent in older reports); the answer already carries `validity_ms`. The
+  decider gives a longer validity only to the node the answer names as
+  primary, bounded by `MAX_VALIDITY` and never below its configured
+  validity; a request from another node is ignored. It stores the validity
+  with the answer before it answers (A3) and its hold uses it (S1-01).
+  One change of the decider beyond the field: the stored held validity is at
+  least the time to the end of the hold the answer was decided under, so a
+  normal answer after a long one does not shorten the hold while the long act
+  may still run, also across a restart (tests
+  `a_long_validity_goes_only_to_the_named_primary_and_is_bounded`,
+  `the_hold_after_a_long_answer_is_the_long_one_also_across_a_restart`).
+- The cost: while a long answer is held, a takeover after a failure of the
+  primary waits up to that validity instead of the normal one; only when the
+  primary fails during a long act. During a decider outage (S2b) the outage
+  permit is bounded by the peers' promise length, so a long act waits
+  (`long-act-waits-for-decider`) until the decider answers again; the work
+  pipeline shows it in `work show` and counts no attempt.
+
+### Reads (Q2)
+
+A read is a call that cannot create or change anything on the remote side.
+It takes a permit with maximum 0 ("this node is primary now", refused on a
+worker) and keeps its own time limit. Each read and why it sends no state:
+
+| Read | Sends no state because |
+|---|---|
+| git `fetch` and `ls-remote` of an HTTPS remote (`work::git` `sync_mirror`, `remote_head`, `remote_branch`, `remote_heads`) | git's read protocol: refs and objects are only downloaded |
+| `gh pr view`, `gh pr list`, `gh repo view`, `gh issue view` | read commands |
+| `gh api` with `-X GET`, or with no method and no fields (gh sends GET) | a GET of the REST API |
+| `gh api graphql` whose every `query=` is a `query` (no `mutation`) | a GraphQL query reads |
+| the model list reader (`models::check::fetch`) | a GET of a public page |
+| the service watch's checks of a target that is not loopback or tailnet | a GET of a health route, or a TCP connect that sends no bytes |
+| the dashboard's probe of its own public address | a GET of `/api/health` |
+| an approved reminder condition and fallback command | a check whose output Nucleus reads (ADR-041 M7 approves each command) |
+
+Every other gh call is a write (`gh_is_read`): `pr create`, `issue
+comment`, an `api` call with another method or with fields and no `-X GET`,
+a graphql mutation, `--input`. git `push` is a write.
+
+### Sessions (Q3)
+
+A session Nucleus starts takes a permit for its start and for each prompt
+Nucleus types into it later; what the session does inside its own process is
+its sandbox's and its profile's matter.
+
+- The start's permit covers the window's creation (`tmux new-window`,
+  `SESSION_START_MAX` 10 s, enforced) or a windowless runner's process start.
+  The ready check that follows only reads the screen and is not covered (a
+  change from my question's wording, which said "through the ready check":
+  the ready check has a 60 s limit, longer than `act_max`, and sends
+  nothing).
+- A prompt takes a permit with maximum 0: typing is local terminal input of
+  a size-dependent duration (a long brief can take more than 40 s), and the
+  turn it starts runs inside the session's own process. A long-lived session
+  on a demoted node gets no new prompt.
+- Reason (b): a session the node daemon starts on a worker at the primary's
+  signed request (`SpawnOptions.placed_by_primary`, set only by
+  `node::server`) takes no permit there; the primary's call to the node is
+  the gated act. The daemon accepts a session or clone route only from the
+  node its own stored answer names as primary (verified for this node, this
+  boot and the highest term seen; its validity is not required, because
+  during a decider outage the primary continues on this node's promise):
+  `gate::accepts_placement`, 409 otherwise. Prompts typed into that session
+  later come from the primary through the same routes and follow the same
+  rule.
+- What a task session on a worker can still reach by itself: anything its
+  sandbox and profile allow inside its own process. For a builder that is
+  its program's provider, the network inside its command sandbox (a
+  repository's test command can fetch packages) and its own git commands in
+  its clone (the clone's remote is the local mirror; the sandbox denies the
+  rest). It cannot push, open a pull request, comment or send a message: those
+  are Nucleus's steps on the primary. The gate does not cover what a session
+  does inside its own process.
+- A task whose start or prompt waited ends `interrupted` with
+  `tasks::INTERRUPTED_BY_SEND_GATE`; the work pipeline starts its step again
+  without counting an attempt or a refusal (as for an install), its level
+  choice is recorded `waited` (no model record counts it as a start), and no
+  result is delivered.
+
+### The table of sites
+
+Every site in the code as it is now. The Rust list is
+`swarm::outward_sites::SITES` and `GATED_CALLS`, the TypeScript list
+`outward_sites.test.ts`; both tests fail for a site that is not listed.
+Reasons not gated: (a) the reporter's and the promise protocol's own
+messages; (b) a session Nucleus starts on a worker for the primary; (c)
+per-machine actions ruled not gated (backup); (d) reads of local tailnet
+peers for health.
+
+| Site | Reaches | Gated | Maximum / reason |
+|---|---|---|---|
+| `work::git::mirror_git_remote` push (`push_leased`, `push_engineer`) | the configured GitHub remote | yes, long act | 280 s |
+| `work::git::mirror_git_remote` fetch, ls-remote | the remote | read | 600 s (own) |
+| `work::git::git_command_net` | refuses a network subcommand to a non-local remote without a permit | — | — |
+| `work::github::GhCli::run` writes (`pr create`, `issue comment`, `api` POST/PATCH) | GitHub | yes, long act | 280 s |
+| `work::github::GhCli::run` reads | GitHub | read | 300 s (own) |
+| `ntfy::publish` (reminders, backup and update alerts) | the ntfy server | yes | 20 s |
+| `discord_sdk` `send_message`, `send_message_once`, `send_announcement` | Discord | yes | 20 s |
+| Discord bot posts (message, interaction response and follow-up, typing, command registration) | Discord | yes | 20 s |
+| Discord bot gateway client | Discord | no | S9 (receiving) |
+| `node::client::NodeClient::call`, session and clone routes | a worker's daemon | yes, maximum 0 | own limits (placement; reason (b) on the worker) |
+| `NodeClient` capabilities, health | a worker's daemon | no | (d) |
+| `NodeClient::swarm_promise` | a peer's daemon | no | (a) |
+| `claude_session::launch_window` (every Rust session: fires, the calendar channel, the mail sweep, interpreters, reviews, tasks, the usage probe, the bots' pools) | the model provider, from the session's process | yes | 10 s (the window's creation) |
+| `runner::codex::CodexRun::start` | the provider | yes | 10 s |
+| a prompt typed into a session (Claude Code, Codex) | — | yes, maximum 0 | — |
+| `cmd::broker` login request | the login broker, which logs into a site | yes | `act_max` |
+| `cmd::broker` continued login (the operator's held step) | the broker | yes, maximum 0 | held step not counted |
+| `models::check::fetch` | a provider's public page | read | 20 s (own) |
+| `services::check` (public target) | a watched service | read | 10 s (own) |
+| `services::check` (loopback or tailnet target) | a tailnet peer | no | (d) |
+| dashboard probe of its public address | the tunnel | read | 5 s (own) |
+| reminder condition and fallback commands | (an approved command) | read | own limit |
+| `swarm::report` request and internet probe | the decider; one public address | no | (a) |
+| `swarm::promise` requests | peers | no | (a) |
+| `node::identity` `tailscale whois`, the tailnet socket | the local tailnet | no | (d) |
+| backup: restic, ssh, the off-site object store | this machine's repositories | no | (c) |
+| the broker's browser, its egress proxy, its credential store | sites, the store | no | behind the broker request's permit (Q4 i); the operator's unlock is D-S3.1 |
+| the file-sync tool's API on localhost; tmux; local git without a network subcommand; ps, lsof; the operator's status-line command; launchd and systemd; this binary as a subprocess | this machine | — | not outward sites (Q4 iii) |
+| WhatsApp drain (`outbound_drain.ts`, each send; the test instance's file transport too) | WhatsApp | yes (media: long act) | text 20 s, media 90 s |
+| `send.ts`, `check.ts`, `list-groups.ts` (own connection) | WhatsApp | yes, D-S9.3 | `act_max`, only with the bot stopped (no beat within 2 min) |
+| the bot's Discord alert (`discord_alert.ts`, one function) | Discord | yes | 5 s |
+| `claude_session.ts` `launchWindow`, `submit`, `askOnce` | the provider | yes | 10 s / maximum 0 |
+| the bot's own WhatsApp connection | WhatsApp | no | S9 |
+
+Not outward and listed: the Discord bot's reads of the dashboard and the news
+API on 127.0.0.1, `claude --version`, the sandbox probes.
+
+### Waits per site (no failure path taken)
+
+- Work pipeline: a step whose outward act waited records the wait
+  (`store::set_gate_wait`, shown by `work show` and cleared by the next step
+  that goes on), counts no step error and does not fail or block the run. A
+  push that waits withdraws its push intent. The engineer's draft pull
+  request checks the push's permit before it asks the operator's approval
+  (`engineers: waits` instead of a request).
+- Reminders: a skill-fire whose session waits withdraws the started attempt
+  of every channel (`store::withdraw_attempt`: pending, no attempt, not held
+  as interrupted), with no streak, alert or fallback; a channel delivery
+  that waits withdraws its attempt; a condition that waits skips the reminder
+  this tick (not a broken watcher).
+- Tasks: see Sessions; a Discord delivery that waits releases its claim and
+  uncounts its outbox attempt.
+- Intake and the work interpreter: the arrival or message stays as it was
+  and the pass ends with the wait (no start failure, no inbound attempt).
+- Usage guard: a probe that cannot start is not recorded.
+- Second reviews (learned skills, the independent reviewer): not decided
+  this run, nothing recorded.
+- Service watch: a check that waits records nothing.
+- `nucleus` commands and jobs: a wait is printed and the process exits 0.
+- WhatsApp bot: a send that waits goes back to pending with its id and no
+  attempt (the link-down rule); a chat payload stays first in the queue
+  (no retry, no dropped session, no note) and is typed again after 5 s; a
+  job is marked `waits`; braindump planning, media imports and acts send no
+  failure reply.
+- The dashboard chat answers 409 with the wait.
+
+### The TypeScript gate
+
+`messaging/whatsapp/src/swarm_gate.ts` reads `nucleus.toml` (`[swarm]`,
+`[nodes] name`, `[instance] test`), `memory/swarm/answer.json` (its Ed25519
+signature checked with `decider_key` over `<domain>\n<body>` on every call,
+the domain by instance kind), `memory/swarm/promise.json` (first, A7: a
+running promise refuses; one of another boot or unreadable is replaced by a
+full promise and refuses) and `memory/swarm/outage.json` (the outage permit
+`E`), with the Rust gate's rules in the Rust gate's order. It caches
+nothing: every call reads the settings, the files and the clock. A missing,
+unreadable or newer-format answer file refuses. The clock is
+`nucleus swarm clock` (the sleep-counting clock and the boot identity as
+JSON; Node.js has no clock that counts sleep on macOS); a clock that cannot
+be read refuses. Both gates decide every case of
+`core/fixtures/swarm-permit-cases.json` (27 cases, every refusal code;
+`swarm::permit_cases`, `swarm_gate.test.ts`); the file is generated by the
+Rust gate and committed.
+
+### The invariant test
+
+`swarm::outward_sites` (Rust) and `outward_sites.test.ts` (TypeScript) scan
+the production code. Rust forms: `reqwest::Client::new(`,
+`reqwest::Client::builder(`, `reqwest::get(`, `TcpStream::connect(`,
+`UdpSocket::bind(`, `UnixStream::connect(`, every `Command::new(…)` keyed by
+its program, the Discord client's `.send_message(`, `.say(`,
+`.create_response(`, `.create_followup(`, `set_global_commands(`,
+`broadcast_typing(`, `start_typing(`, the gateway's `Client::builder(&`, and
+tmux's `"new-window"`. TypeScript forms: `fetch(`, `makeWASocket(`,
+`.sendMessage(`, `spawn(`, `spawnSync(`, `execFile(`, `execFileSync(`,
+`execSync(`, `promisify(exec)`, `net.connect(`, `createConnection(`,
+`http(s).request(`, `http(s).get(`, `new WebSocket(`, `"new-window"`. Each site
+is listed with its count per file and its class; a gated site must have its
+permit call and its limit in its file, a read its permit call; `placed_by_primary`
+is set only in `node::server`. A new client, program start or post fails
+until it is listed.
+
+### The property
+
+The S2b property test's model has sends: each node sends with ordinary
+permits (up to `act_max`) and long acts (up to 280 s) through the long path,
+whose permits are dropped at once (the next answers are normal again), so
+the decider's hold must cover the long validity it gave. No two nodes ever
+send at overlapping real times.
+
+### Changes for a live instance
+
+With `[swarm] enabled = false` the permit is always given, and these limits
+change: a git push 600 → 280 s, a gh write call 300 → 280 s, a Discord post
+(no limit) → 20 s, the WhatsApp bot's second Discord alert (no limit) → 5 s
+(both alerts are one function now), the start of a session's window gets
+10 s (`tmux new-window`), and the Discord bot shows one typing indicator per
+turn instead of repeating it. Nothing else changes.
+
+With `[swarm]` on: every site above waits on a node without a permit;
+`[swarm] validity` and `act_max` must be set consistently with the decider;
+the diagnostic WhatsApp scripts need the bot stopped; a long act asks for a
+long answer first (a delay of one report interval).

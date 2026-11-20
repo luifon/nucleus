@@ -970,6 +970,18 @@ pub async fn begin_attempts(pool: &SqlitePool, reminder_id: i64, channels: &[Str
     Ok(())
 }
 
+/// Package S3: withdraw the started attempt of a channel whose delivery
+/// waited at the send gate: nothing was attempted, so the channel stays
+/// pending with no attempt counted and is not held as interrupted.
+pub async fn withdraw_attempt(pool: &SqlitePool, reminder_id: i64, channel: &str) -> Result<()> {
+    sqlx::query("UPDATE reminder_channels SET attempt_started_at = NULL WHERE reminder_id = ?1 AND channel = ?2 AND status = 'pending'")
+        .bind(reminder_id)
+        .bind(channel)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// The pending channels of `reminder_id` whose last attempt started and
 /// recorded no outcome: an earlier process stopped between the action and
 /// its receipt. The tick lock serializes ticks, so no attempt of this tick
@@ -1627,6 +1639,23 @@ mod seed_tests {
             .await
             .unwrap();
         assert!(interrupted_channels(&pool, id2).await.unwrap().is_empty());
+    }
+
+    /// Package S3: a delivery that waited at the send gate withdraws its
+    /// started attempt: the channel stays pending with no attempt counted
+    /// and is not held as interrupted at the next tick.
+    #[tokio::test]
+    async fn a_delivery_that_waits_withdraws_its_attempt() {
+        let pool = temp_pool("waits").await;
+        let due = Utc::now() - chrono::Duration::minutes(1);
+        let id = insert_with_channels(&pool, None, "x", "", true, due, &["ntfy".to_string()], "test", None, None, None, None).await.unwrap();
+        begin_attempts(&pool, id, &["ntfy".to_string()], due).await.unwrap();
+        withdraw_attempt(&pool, id, "ntfy").await.unwrap();
+        assert!(interrupted_channels(&pool, id).await.unwrap().is_empty(), "not held");
+        let (status, attempts): (String, i64) =
+            sqlx::query_as("SELECT status, attempts FROM reminder_channels WHERE reminder_id = ?1").bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), attempts), ("pending", 0));
+        assert_eq!(pending_due_with_channels(&pool, Utc::now()).await.unwrap().len(), 1, "still due");
     }
 
     #[tokio::test]

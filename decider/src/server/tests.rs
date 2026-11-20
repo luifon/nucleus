@@ -14,16 +14,18 @@ struct Node {
     key: SigningKey,
     seq: std::cell::Cell<u64>,
     kind: InstanceKind,
+    /// The validity the next reports ask for (package S3).
+    want: std::cell::Cell<Option<u64>>,
 }
 
 impl Node {
     fn new(name: &'static str) -> Node {
         let der = SigningKey::generate().unwrap();
-        Node { name, key: SigningKey::from_pkcs8(&der).unwrap(), der, seq: Default::default(), kind: InstanceKind::Test }
+        Node { name, key: SigningKey::from_pkcs8(&der).unwrap(), der, seq: Default::default(), kind: InstanceKind::Test, want: Default::default() }
     }
     /// The same node and key, reporting as another instance kind.
     fn as_kind(&self, kind: InstanceKind) -> Node {
-        Node { name: self.name, key: SigningKey::from_pkcs8(&self.der).unwrap(), der: self.der.clone(), seq: self.seq.clone(), kind }
+        Node { name: self.name, key: SigningKey::from_pkcs8(&self.der).unwrap(), der: self.der.clone(), seq: self.seq.clone(), kind, want: Default::default() }
     }
     fn report(&self, clock: &FakeClock, working: bool) -> Signed {
         self.seq.set(self.seq.get() + 1);
@@ -41,6 +43,7 @@ impl Node {
             term_seen: 0,
             list_version,
             clone: CloneInfo::default(),
+            want_validity_ms: self.want.get(),
         };
         wire::seal(&self.key, &r)
     }
@@ -425,5 +428,59 @@ fn after_init_or_an_older_state_file_the_first_naming_waits_for_the_bound() {
         let (at, term) = first.expect("named after the hold");
         assert!(at >= start + crate::rule::MAX_VALIDITY + 2 * S, "older {older}: named {:?} after the start", at - start);
         assert_eq!(term, 9, "above the floor");
+    }
+}
+
+/// Package S3: a long answer goes only to the named primary, bounded by
+/// MAX_VALIDITY; a request from another node is ignored.
+#[test]
+fn a_long_validity_goes_only_to_the_named_primary_and_is_bounded() {
+    let f = fixture();
+    let d = f.start();
+    f.a.want.set(Some(200_000));
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!((a.primary.as_deref(), a.validity_ms), (Some("node-a"), 200_000));
+    f.b.want.set(Some(200_000));
+    let b = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+    assert_eq!((b.primary.as_deref(), b.validity_ms), (Some("node-a"), 60_000), "not named: the request is ignored");
+    f.a.want.set(Some(900_000));
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!(a.validity_ms, swarm_proto::wire::MAX_VALIDITY_MS, "bounded");
+    f.a.want.set(Some(1_000));
+    let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+    assert_eq!(a.validity_ms, 60_000, "never below the configured validity");
+}
+
+/// Package S3: after a long answer, the hold is the long one: a normal
+/// answer after it does not shorten it, and neither does a restart of the
+/// decider. B is named only after T + 200 s + grace.
+#[test]
+fn the_hold_after_a_long_answer_is_the_long_one_also_across_a_restart() {
+    for restart in [false, true] {
+        let f = fixture();
+        let mut d = f.start();
+        f.a.want.set(Some(200_000));
+        let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+        assert_eq!(a.validity_ms, 200_000);
+        let t = f.clock.now();
+        f.clock.advance(5 * S);
+        f.a.want.set(None);
+        let a = f.answer(&d.report(&f.a.report(&f.clock, true)).unwrap());
+        assert_eq!(a.validity_ms, 60_000, "the next answer is normal");
+        if restart {
+            d = f.restart();
+        }
+        // A stops reporting; B reports every 5 s.
+        let mut first_b = None;
+        for _ in 0..120 {
+            f.clock.advance(5 * S);
+            let ans = f.answer(&d.report(&f.b.report(&f.clock, true)).unwrap());
+            if ans.primary.as_deref() == Some("node-b") {
+                first_b = Some(f.clock.now());
+                break;
+            }
+        }
+        let at = first_b.expect("B is named");
+        assert!(at >= t + 200 * S + 2 * S, "restart {restart}: B named {:?} after the long answer", at - t);
     }
 }

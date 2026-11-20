@@ -9,7 +9,7 @@
 use super::event::{Comment, Discussion, Event, GateEvidence, NewEvent, PollBatch, SourceAdapter, SourceState};
 use anyhow::{bail, Context, Result};
 use sqlx::SqlitePool;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +31,64 @@ pub trait GhRunner: Send + Sync {
 /// The pinned `gh` binary: its hash is checked right before every call.
 pub struct GhCli {
     pub pin: super::tools::Pin,
+    /// Package S3: the workspace root whose send gate every call takes a
+    /// permit from.
+    pub gate_root: PathBuf,
+}
+
+/// The time limit of a gh read (it keeps its own limit; package S3).
+pub const GH_READ_LIMIT: Duration = Duration::from_secs(300);
+/// The maximum of a gh write call (package S3: a long act).
+pub const GH_WRITE_MAX: Duration = crate::config::SWARM_LONG_ACT_MAX;
+
+/// Package S3: whether a gh call sends no state (a read). A read is a `pr
+/// view`, `pr list`, `issue view` or `repo view`; an `api` call with `-X
+/// GET`; an `api` call without a method and without fields (gh sends GET
+/// then); an `api graphql` call whose every query is a `query` (not a
+/// `mutation`). Everything else can create or change something and is a
+/// write: `pr create`, `issue comment`, an `api` call with another method or
+/// with fields and no `-X GET`.
+pub fn gh_is_read(args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        ["pr", "view", ..] | ["pr", "list", ..] | ["issue", "view", ..] | ["repo", "view", ..] => true,
+        ["api", rest @ ..] => {
+            let method = rest.iter().position(|x| *x == "-X" || *x == "--method").and_then(|i| rest.get(i + 1)).map(|m| m.to_ascii_uppercase());
+            if let Some(m) = method {
+                return m == "GET";
+            }
+            let fields: Vec<&str> = rest.windows(2).filter(|w| matches!(w[0], "-f" | "-F" | "--field" | "--raw-field")).map(|w| w[1]).collect();
+            if fields.is_empty() {
+                return !rest.iter().any(|x| *x == "--input");
+            }
+            // graphql: only queries (no mutation, no other operation).
+            rest.first() == Some(&"graphql")
+                && fields.iter().filter_map(|f| f.strip_prefix("query=")).all(|q| q.trim_start().starts_with("query") && !q.contains("mutation"))
+                && fields.iter().any(|f| f.starts_with("query="))
+        }
+        _ => false,
+    }
+}
+
+/// The stable key of a gh write for its long-answer request: the
+/// arguments without the values of `--body-file` (a fresh temporary path
+/// per attempt).
+fn gh_write_key(args: &[String]) -> String {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "--body-file" {
+            skip = true;
+            continue;
+        }
+        out.push(a.as_str());
+    }
+    let d = <sha2::Sha256 as sha2::Digest>::digest(out.join("\0").as_bytes());
+    format!("gh-write-{}", d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 /// No `gh` (work has no GitHub source): every call fails.
@@ -47,15 +105,27 @@ impl GhRunner for NoGh {
 impl GhRunner for GhCli {
     async fn run(&self, args: &[String], cwd: Option<&Path>) -> Result<GhOut> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // Package S3: the permit immediately before the call. A read takes
+        // maximum 0 and keeps GH_READ_LIMIT; a write is a long act and runs
+        // at most its permit's maximum.
+        use crate::swarm::gate::{act, act_long, Action, ActionKind};
+        let (permit, limit) = if gh_is_read(args) {
+            (act(&self.gate_root, &Action::read())?, GH_READ_LIMIT)
+        } else {
+            let p = act_long(&self.gate_root, &Action { kind: ActionKind::GitHubWrite, max: GH_WRITE_MAX }, &gh_write_key(args))?;
+            let m = p.max();
+            (p, m)
+        };
         let mut cmd = self.pin.start(super::tools::Tool::Gh, &refs)?;
         cmd.args(args).stdin(std::process::Stdio::null()).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
-        let out = tokio::time::timeout(Duration::from_secs(300), cmd.output())
+        let out = tokio::time::timeout(limit, cmd.output())
             .await
-            .context("gh did not finish within 300 s")?
+            .with_context(|| format!("gh did not finish within {} s", limit.as_secs()))?
             .with_context(|| format!("running {}", self.pin.path.display()))?;
+        drop(permit);
         Ok(GhOut {
             ok: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -740,6 +810,9 @@ pub(crate) mod tests {
         /// Run once, after answering the first call whose arguments contain
         /// the needle (something changes at GitHub right after that call).
         pub hooks: Mutex<Vec<(String, Hook)>>,
+        /// Package S3: calls whose arguments contain one of these answer
+        /// as a refused permit of the send gate (nothing runs).
+        pub waits: Mutex<Vec<String>>,
     }
 
     impl FakeGh {
@@ -774,6 +847,12 @@ pub(crate) mod tests {
                 shown.push_str(&format!(" BODY<<{body}>>"));
             }
             self.calls.lock().unwrap().push(shown);
+            if self.waits.lock().unwrap().iter().any(|n| joined.contains(n.as_str())) {
+                return Err(anyhow::Error::new(crate::swarm::gate::Waits {
+                    kind: crate::swarm::gate::ActionKind::GitHubWrite,
+                    refusal: crate::swarm::gate::Refusal::NamesOther { primary: "node-b".into(), term: 2 },
+                }));
+            }
             let mut answer = GhOut { ok: false, stdout: String::new(), stderr: format!("no fake rule for: {joined}") };
             for (needle, out) in self.rules.lock().unwrap().iter() {
                 let hit = match needle.strip_suffix('$') {
@@ -794,6 +873,70 @@ pub(crate) mod tests {
             }
             Ok(answer)
         }
+    }
+
+    /// Package S3: which gh calls are reads (they send no state).
+    #[test]
+    fn gh_reads_and_writes_are_told_apart() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for read in [
+            a(&["pr", "view", "u", "--repo", "o/r"]),
+            a(&["pr", "list", "--repo", "o/r"]),
+            a(&["repo", "view", "o/r"]),
+            a(&["api", "user"]),
+            a(&["api", "repos/o/r/collaborators/x", "--silent"]),
+            a(&["api", "-X", "GET", "repos/o/r/issues", "-f", "state=open"]),
+            a(&["api", "graphql", "-f", "query=query($o:String!){repository(owner:$o){id}}", "-f", "o=x"]),
+        ] {
+            assert!(gh_is_read(&read), "{read:?}");
+        }
+        for write in [
+            a(&["pr", "create", "--repo", "o/r"]),
+            a(&["issue", "comment", "3", "--repo", "o/r", "--body-file", "/tmp/x"]),
+            a(&["api", "-X", "POST", "repos/o/r/issues"]),
+            a(&["api", "repos/o/r/issues", "-f", "title=x"]),
+            a(&["api", "graphql", "-f", "query=mutation{addStar(input:{}){clientMutationId}}"]),
+            a(&["api", "repos/o/r/x", "--input", "f"]),
+            a(&["pr", "merge", "1"]),
+        ] {
+            assert!(!gh_is_read(&write), "{write:?}");
+        }
+        assert_eq!(gh_write_key(&a(&["issue", "comment", "3", "--body-file", "/tmp/a"])), gh_write_key(&a(&["issue", "comment", "3", "--body-file", "/tmp/b"])));
+    }
+
+    /// Package S3: the real gh runner takes its permit before gh starts: a
+    /// call that waits never starts the program; with the permit or with
+    /// `[swarm]` off it starts.
+    #[tokio::test]
+    async fn the_gh_runner_takes_its_permit_before_the_program_starts() {
+        use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let d = tempfile::tempdir().unwrap();
+            let marker = d.path().join("ran");
+            let script = d.path().join("gh");
+            std::fs::write(&script, format!("#!/bin/sh\ntouch {}\necho '{{}}'\n", marker.display())).unwrap();
+            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let pin = super::super::tools::Pin::new(&script).unwrap();
+            for (g, args) in [(Gate::NotPrimary, vec!["pr", "create"]), (Gate::NotPrimary, vec!["pr", "view", "u"])] {
+                let w = ws(g);
+                let gh = GhCli { pin: pin.clone(), gate_root: w.path().to_path_buf() };
+                let e = gh.run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None).await.unwrap_err();
+                assert_eq!(waits_code(&e), Some("names-other"), "{args:?}");
+                assert!(!marker.exists(), "gh did not start");
+            }
+            for g in [Gate::Off, PRIMARY] {
+                let w = ws(g);
+                let gh = GhCli { pin: pin.clone(), gate_root: w.path().to_path_buf() };
+                match gh.run(&["pr".to_string(), "view".into(), "u".into()], None).await {
+                    Ok(_) => assert!(marker.exists(), "{g:?}"),
+                    // A test instance's spawn guard of another test in this
+                    // process refuses gh after the gate allowed it.
+                    Err(e) => assert!(e.downcast_ref::<super::super::tools::TestInstanceRefused>().is_some() && waits_code(&e).is_none(), "{e:#}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

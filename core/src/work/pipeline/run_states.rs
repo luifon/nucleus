@@ -76,7 +76,16 @@ pub(super) async fn step_run(ctx: &Ctx, run: &Run, r: &mut TickReport) {
     }
     .await;
     match res {
+        // Package S3: an outward act of the step waited at the send gate.
+        // Not an error: no step error is counted, the run's failure path is
+        // not taken, and `work show` names the wait.
+        Err(e) if crate::swarm::gate::waits(&e).is_some() => {
+            let w = crate::swarm::gate::waits(&e).map(|w| w.to_string()).unwrap_or_default();
+            tracing::info!(run = run.id, wait = %w, "work: a step waits at the send gate");
+            let _ = store::set_gate_wait(&ctx.db, run.id, &w).await;
+        }
         Ok(()) => {
+            let _ = store::clear_gate_wait(&ctx.db, run.id).await;
             if let Ok(now) = store::run(&ctx.db, run.id).await {
                 if run.step_errors > 0 && now.stage == before {
                     let _ = store::update_run_in(&ctx.db, run.id, state_of(&now).unwrap_or(RS::Queued), vec![("step_errors", 0i64.into())]).await;

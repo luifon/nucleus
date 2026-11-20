@@ -3081,6 +3081,22 @@ pub struct SwarmConfig {
     /// permit (review S2-01): it takes a permit for this duration.
     #[serde(default = "d_swarm_control_tick_max")]
     pub control_tick_max: String,
+    /// Package S3: the decider's normal validity (D-S1.2; the decider's own
+    /// setting decides what it gives, this one only checks `act_max`).
+    #[serde(default = "d_swarm_validity")]
+    pub validity: String,
+    /// Package S3: the longest ordinary outward act. An act with a longer
+    /// maximum is a long act: it asks the reporter for a long answer and
+    /// starts only when the stored answer covers its whole maximum.
+    #[serde(default = "d_swarm_act_max")]
+    pub act_max: String,
+}
+
+fn d_swarm_validity() -> String {
+    "60s".into()
+}
+fn d_swarm_act_max() -> String {
+    "40s".into()
 }
 
 fn d_swarm_control_tick_max() -> String {
@@ -3152,7 +3168,27 @@ pub struct SwarmTiming {
     pub promise_probe_timeout: std::time::Duration,
     pub outage_notice_after: std::time::Duration,
     pub control_tick_max: std::time::Duration,
+    pub validity: std::time::Duration,
+    pub act_max: std::time::Duration,
 }
+
+impl SwarmTiming {
+    /// The longest validity a long act can be given beyond its own maximum:
+    /// the margin, one report interval and one request (package S3).
+    pub fn long_overhead(&self) -> std::time::Duration {
+        self.send_margin + self.report_every + self.request_timeout
+    }
+    /// The longest maximum of a long act: MAX_VALIDITY minus
+    /// [`Self::long_overhead`] (287 s with the defaults).
+    pub fn long_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(swarm_proto::wire::MAX_VALIDITY_MS).saturating_sub(self.long_overhead())
+    }
+}
+
+/// The maximum every long act in the code states at most (package S3): git
+/// push and gh write calls. `validate` refuses settings whose long limit is
+/// below it.
+pub const SWARM_LONG_ACT_MAX: std::time::Duration = std::time::Duration::from_secs(280);
 
 impl SwarmConfig {
     pub fn timing(&self) -> Result<SwarmTiming> {
@@ -3169,6 +3205,8 @@ impl SwarmConfig {
             promise_probe_timeout: parse_duration(&self.promise_probe_timeout).context("promise_probe_timeout")?,
             outage_notice_after: parse_duration(&self.outage_notice_after).context("outage_notice_after")?,
             control_tick_max: parse_duration(&self.control_tick_max).context("control_tick_max")?,
+            validity: parse_duration(&self.validity).context("validity")?,
+            act_max: parse_duration(&self.act_max).context("act_max")?,
         })
     }
 
@@ -3183,6 +3221,27 @@ impl SwarmConfig {
         }
         if t.promise_grace + t.promise_every >= t.promise_for {
             bail!("promise_for must be longer than promise_every + promise_grace");
+        }
+        // Package S3: an ordinary act must fit in a normal answer, and on the
+        // outage path in a promise; the long acts must fit in MAX_VALIDITY.
+        if t.act_max + t.long_overhead() >= t.validity {
+            bail!("act_max + send_margin + report_every + request_timeout must be shorter than validity (an ordinary act could never get a permit)");
+        }
+        if t.act_max + t.send_margin + t.promise_every + t.promise_grace >= t.promise_for {
+            bail!("act_max + send_margin + promise_every + promise_grace must be shorter than promise_for");
+        }
+        if t.control_tick_max > t.act_max {
+            bail!("control_tick_max must be at most act_max (a control tick is an ordinary act)");
+        }
+        if t.long_limit() < SWARM_LONG_ACT_MAX {
+            bail!(
+                "send_margin + report_every + request_timeout leave {} s for a long act; git push and gh write calls need {} s",
+                t.long_limit().as_secs(),
+                SWARM_LONG_ACT_MAX.as_secs()
+            );
+        }
+        if t.validity > std::time::Duration::from_millis(swarm_proto::wire::MAX_VALIDITY_MS) {
+            bail!("validity must be at most {} s", swarm_proto::wire::MAX_VALIDITY_MS / 1000);
         }
         if !swarm_proto::keys::valid_public_key(&self.decider_key) {
             bail!("decider_key must be the decider's base64 Ed25519 public key (nucleus-decider pubkey)");

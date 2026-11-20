@@ -26,7 +26,7 @@ async fn a_changed_git_is_refused_at_the_first_local_git_call() {
     std::fs::write(&wrapper, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display())).unwrap();
     sh(&root, "chmod +x git");
     tools::pin_git_at(&wrapper).unwrap();
-    let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None };
+    let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None, gate_root: None };
     let work = root.join("work");
     let mirror = git::sync_mirror(&work, "acme/widget", &remote).await.unwrap();
     // A worker replaces git.

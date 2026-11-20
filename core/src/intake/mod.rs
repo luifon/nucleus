@@ -180,6 +180,10 @@ pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64
         match assign(ctx, &a).await {
             Ok(Some(o)) => out.push(o),
             Ok(None) => {}
+            // Package S3: the interpreter's session waited at the send gate.
+            // Not a failure: the arrival stays new and the pass ends; the
+            // caller sees the wait (the operator's command prints it).
+            Err(e) if crate::swarm::gate::waits(&e).is_some() => return Err(e),
             // The operator's words whose reading failed belong to this call:
             // settled as unclear, never read later (review C11-05).
             Err(e) if a.origin == Origin::Words.as_str() => {
@@ -198,6 +202,8 @@ pub async fn run_once(ctx: &IntakeCtx<'_>, _lock: &IntakeLock, words: Option<i64
         }
         match start(ctx, &a, &s).await {
             Ok(o) => out.push(o),
+            // Package S3: a wait is not a start failure (none counted).
+            Err(e) if crate::swarm::gate::waits(&e).is_some() => return Err(e),
             Err(e) => {
                 tracing::warn!(arrival = a.id, err = %format!("{e:#}"), "intake: starting an arrival failed");
                 if store::start_failed(&ctx.db, a.id, MAX_START_FAILURES, &t.intake_failed).await? {

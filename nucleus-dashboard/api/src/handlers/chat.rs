@@ -571,6 +571,11 @@ impl From<sqlx::Error> for ChatError {
 
 impl From<anyhow::Error> for ChatError {
     fn from(e: anyhow::Error) -> Self {
+        // Package S3: a session start or prompt that waited at the send gate
+        // is a conflict with its reason, not an internal error.
+        if let Some(w) = nucleus_core::swarm::gate::waits(&e) {
+            return Self::Conflict(w.to_string());
+        }
         Self::Internal(e.to_string())
     }
 }

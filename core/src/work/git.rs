@@ -245,6 +245,10 @@ pub struct Remote {
     /// The pinned `gh`, the only credential helper, for an HTTPS URL;
     /// `None` for a local repository path (tests).
     pub gh: Option<Pin>,
+    /// Package S3: the workspace root whose send gate an HTTPS remote's
+    /// network commands take a permit from (`None` for a local path, which
+    /// reaches no network).
+    pub gate_root: Option<PathBuf>,
 }
 
 impl Remote {
@@ -254,7 +258,7 @@ impl Remote {
     /// git would read it from a configuration file the agent can write.
     /// `gh_bin` is resolved to an absolute path through `PATH` when it is a
     /// bare name.
-    pub fn for_repo(template: &str, repo: &str, gh: Option<&Pin>) -> Result<Remote> {
+    pub fn for_repo(template: &str, repo: &str, gh: Option<&Pin>, gate_root: &Path) -> Result<Remote> {
         check_repo_name(repo)?;
         let url = template.replace("{repo}", repo);
         if url.trim().is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\' || c == '\'') {
@@ -262,10 +266,10 @@ impl Remote {
         }
         if url.starts_with("https://") {
             let gh = gh.context("an HTTPS remote needs gh, and no gh is pinned")?;
-            return Ok(Remote { url, gh: Some(gh.clone()) });
+            return Ok(Remote { url, gh: Some(gh.clone()), gate_root: Some(gate_root.to_path_buf()) });
         }
         if url.starts_with('/') {
-            return Ok(Remote { url, gh: None });
+            return Ok(Remote { url, gh: None, gate_root: None });
         }
         bail!("the remote URL for {repo} must start with https:// (SSH and other transports are not supported)")
     }
@@ -274,6 +278,22 @@ impl Remote {
     /// (after [`HARDENING`] reset the list), after checking its hash: git
     /// runs the helper itself, so the check happens right before the git
     /// process that may run it starts.
+    /// Package S3: the permit of a network command to this remote. A local
+    /// path reaches no network: no permit. A read (fetch, ls-remote) takes
+    /// maximum 0 ("this node is primary now") and keeps its own limit; a
+    /// push is a long act ([`PUSH_MAX`]) keyed by `push_key`.
+    fn net_permit(&self, push_key: Option<&str>) -> Result<Option<crate::swarm::gate::Permit>> {
+        if self.url.starts_with('/') {
+            return Ok(None);
+        }
+        let ws = self.gate_root.as_deref().context("a network remote without the workspace root of its send gate")?;
+        use crate::swarm::gate::{act, act_long, Action, ActionKind};
+        Ok(Some(match push_key {
+            Some(key) => act_long(ws, &Action { kind: ActionKind::GitNetwork, max: PUSH_MAX }, key)?,
+            None => act(ws, &Action::read())?,
+        }))
+    }
+
     fn credential_args(&self) -> Result<Vec<String>> {
         match &self.gh {
             Some(gh) => {
@@ -308,8 +328,38 @@ pub fn check_repo_name(repo: &str) -> Result<()> {
 /// right before), [`HARDENING`], no system or global configuration, no
 /// inherited `GIT_*` variable, then `env`.
 pub(super) fn git_command(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<tokio::process::Command> {
+    git_command_net(cwd, pre, args, env, None)
+}
+
+/// The time limit of a push (package S3: a long act, at most
+/// `config::SWARM_LONG_ACT_MAX`, the permit's maximum).
+pub const PUSH_MAX: Duration = crate::config::SWARM_LONG_ACT_MAX;
+/// The time limit of every other git command (a read keeps it).
+pub const GIT_LIMIT: Duration = Duration::from_secs(600);
+
+/// The remote a network subcommand in `args` names (its first argument that
+/// is not an option), when it is not a local absolute path: such a command
+/// reaches the network and needs a permit (package S3).
+fn network_remote<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let sub = args.iter().position(|a| !a.starts_with('-'))?;
+    if !NETWORK_SUBCOMMANDS.contains(&args[sub]) {
+        return None;
+    }
+    let remote = args[sub + 1..].iter().find(|a| !a.starts_with('-')).copied().unwrap_or("");
+    (!remote.starts_with('/')).then_some(remote)
+}
+
+/// [`git_command`] with the permit of a network command (package S3): a
+/// network subcommand to a remote that is not a local path is refused
+/// without one.
+fn git_command_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>) -> Result<tokio::process::Command> {
     check_live_folders(cwd, pre, args, env)?;
+    // The test instance's spawn guard stays first (Pin::start), then the
+    // send gate's permit (package S3).
     let mut cmd = super::tools::git_pin()?.start(super::tools::Tool::Git, args)?;
+    if let (Some(remote), None) = (network_remote(args), net) {
+        bail!("git {} to {remote:?} without a permit of the send gate", args.iter().find(|a| !a.starts_with('-')).unwrap_or(&""));
+    }
     // The environment, in this order (review P5-01): every inherited `GIT_*`
     // variable is removed first, then the final values are set, so an
     // inherited variable can never remove one of them.
@@ -367,11 +417,16 @@ pub const LOCAL_ONLY: &[&str] = &[
 /// Run git in `cwd` with [`HARDENING`], extra `-c` options and extra
 /// environment (see [`git_command`]).
 pub(super) async fn run(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)]) -> Result<GitOut> {
-    let mut cmd = git_command(cwd, pre, args, env)?;
+    run_net(cwd, pre, args, env, None, GIT_LIMIT).await
+}
+
+/// [`run`] with a network command's permit and its time limit.
+async fn run_net(cwd: &Path, pre: &[String], args: &[&str], env: &[(&str, &str)], net: Option<&crate::swarm::gate::Permit>, limit: Duration) -> Result<GitOut> {
+    let mut cmd = git_command_net(cwd, pre, args, env, net)?;
     cmd.stdin(std::process::Stdio::null());
-    let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+    let out = tokio::time::timeout(limit, cmd.output())
         .await
-        .context("git did not finish within 600 s")?
+        .with_context(|| format!("git did not finish within {} s", limit.as_secs()))?
         .context("running git")?;
     Ok(GitOut {
         ok: out.status.success(),
@@ -399,6 +454,22 @@ pub(super) async fn mirror_git(mirror: &Path, pre: &[String], args: &[&str], env
     let mut all = vec![format!("--git-dir={}", mirror.display())];
     all.extend(pre.iter().cloned());
     run(mirror, &all, args, env).await
+}
+
+/// A network command on the mirror against `remote` (package S3): the
+/// permit is taken immediately before the command; a push is a long act
+/// keyed by `push_key` and runs at most its permit's maximum, a read keeps
+/// [`GIT_LIMIT`].
+async fn mirror_git_remote(mirror: &Path, remote: &Remote, args: &[&str], push_key: Option<&str>) -> Result<GitOut> {
+    let mut all = vec![format!("--git-dir={}", mirror.display())];
+    all.extend(remote.credential_args()?);
+    let permit = remote.net_permit(push_key)?;
+    let limit = match (&permit, push_key) {
+        (Some(p), Some(_)) => p.max(),
+        (None, Some(_)) => PUSH_MAX,
+        _ => GIT_LIMIT,
+    };
+    run_net(mirror, &all, args, &[], permit.as_ref(), limit).await
 }
 
 /// A hardened git command on the mirror whose standard output is kept as
@@ -786,13 +857,7 @@ pub async fn open_mirror(clones_dir: &Path, repo: &str, remote: &Remote) -> Resu
 pub async fn sync_mirror(clones_dir: &Path, repo: &str, remote: &Remote) -> Result<PathBuf> {
     let mirror = mirror_path(clones_dir, repo);
     reset_mirror(&mirror, remote).await?;
-    let out = mirror_git(
-        &mirror,
-        &remote.credential_args()?,
-        &["fetch", "--quiet", "--prune", "--no-tags", "--update-head-ok", &remote.url, "+refs/heads/*:refs/heads/*"],
-        &[],
-    )
-    .await?;
+    let out = mirror_git_remote(&mirror, remote, &["fetch", "--quiet", "--prune", "--no-tags", "--update-head-ok", &remote.url, "+refs/heads/*:refs/heads/*"], None).await?;
     if !out.ok {
         bail!("fetching {} failed: {}", repo, out.stderr);
     }
@@ -810,7 +875,7 @@ pub async fn default_branch(mirror: &Path, remote: &Remote, configured: Option<&
 
 /// The remote's HEAD branch, read live.
 pub async fn remote_head(mirror: &Path, remote: &Remote) -> Result<String> {
-    let out = mirror_git(mirror, &remote.credential_args()?, &["ls-remote", "--symref", &remote.url, "HEAD"], &[]).await?;
+    let out = mirror_git_remote(mirror, remote, &["ls-remote", "--symref", &remote.url, "HEAD"], None).await?;
     if !out.ok {
         bail!("reading the remote's HEAD failed: {}", out.stderr);
     }
@@ -827,7 +892,7 @@ pub async fn remote_branch(mirror: &Path, remote: &Remote, branch: &str) -> Resu
     check_branch_name(branch)?;
     reset_mirror(mirror, remote).await?;
     let want = format!("refs/heads/{branch}");
-    let out = mirror_git(mirror, &remote.credential_args()?, &["ls-remote", &remote.url, &want], &[]).await?;
+    let out = mirror_git_remote(mirror, remote, &["ls-remote", &remote.url, &want], None).await?;
     if !out.ok {
         bail!("reading {want} at the remote failed: {}", out.stderr);
     }
@@ -1922,9 +1987,9 @@ pub async fn push_leased(mirror: &Path, remote: &Remote, sha: &str, branch: &str
             bail!("{id:?} is not a commit id");
         }
     }
-    let out = mirror_git(
+    let out = mirror_git_remote(
         mirror,
-        &remote.credential_args()?,
+        remote,
         &[
             "push",
             "--quiet",
@@ -1934,7 +1999,7 @@ pub async fn push_leased(mirror: &Path, remote: &Remote, sha: &str, branch: &str
             &remote.url,
             &format!("{sha}:refs/heads/{branch}"),
         ],
-        &[],
+        Some(&format!("git-push {branch}")),
     )
     .await?;
     if !out.ok {
@@ -1989,7 +2054,7 @@ pub async fn is_ancestor(mirror: &Path, ancestor: &str, descendant: &str) -> Res
 /// name to commit.
 pub async fn remote_heads(mirror: &Path, remote: &Remote) -> Result<std::collections::BTreeMap<String, String>> {
     reset_mirror(mirror, remote).await?;
-    let out = mirror_git(mirror, &remote.credential_args()?, &["ls-remote", &remote.url, "refs/heads/*"], &[]).await?;
+    let out = mirror_git_remote(mirror, remote, &["ls-remote", &remote.url, "refs/heads/*"], None).await?;
     if !out.ok {
         bail!("reading the remote's branches failed: {}", out.stderr);
     }
@@ -2202,9 +2267,9 @@ pub async fn push_engineer(
             bail!("{id:?} is not a commit id");
         }
     }
-    let out = mirror_git(
+    let out = mirror_git_remote(
         mirror,
-        &remote.credential_args()?,
+        remote,
         &[
             "push",
             "--quiet",
@@ -2214,13 +2279,19 @@ pub async fn push_engineer(
             &remote.url,
             &format!("{sha}:refs/heads/{branch}"),
         ],
-        &[],
+        Some(&format!("git-push {branch}")),
     )
     .await?;
     if !out.ok {
         bail!("pushing {branch} failed: {}", out.stderr);
     }
     Ok(())
+}
+
+/// Package S3: whether a push of `branch` to `remote` would get its permit
+/// now (taken and released; a long answer is asked for when needed).
+pub fn push_permit(remote: &Remote, branch: &str) -> Result<()> {
+    remote.net_permit(Some(&format!("git-push {branch}"))).map(|_| ())
 }
 
 /// Remove the item's clone (the collected commit stays in the mirror and on
@@ -2497,7 +2568,7 @@ mod tests {
             "git config user.email t@example.invalid && git config user.name T && echo one > a.txt && git add a.txt \
              && git commit -qm init && git push -q origin HEAD:main",
         );
-        let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None };
+        let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None, gate_root: None };
         (d, root, remote)
     }
 
@@ -2702,7 +2773,7 @@ mod tests {
     async fn a_partial_or_shallow_mirror_is_refused() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
-        let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None };
+        let remote = Remote { url: root.join("remote.git").to_string_lossy().into_owned(), gh: None, gate_root: None };
         let mirror = root.join("m.git");
         reset_mirror(&mirror, &remote).await.unwrap();
         std::fs::write(mirror.join("shallow"), "0000000000000000000000000000000000000000\n").unwrap();
@@ -3175,14 +3246,14 @@ mod tests {
         let sh_bin = resolve_bin("sh").unwrap();
         assert!(sh_bin.is_absolute());
         let pin = Pin::new(&sh_bin).unwrap();
-        let r = Remote::for_repo("https://github.com/{repo}.git", "acme/widget", Some(&pin)).unwrap();
+        let r = Remote::for_repo("https://github.com/{repo}.git", "acme/widget", Some(&pin), Path::new("/ws")).unwrap();
         assert_eq!(r.gh.as_ref().map(|p| p.path.clone()), Some(sh_bin.canonicalize().unwrap()));
-        assert!(Remote::for_repo("https://github.com/{repo}.git", "acme/widget", None).is_err(), "HTTPS needs a pinned gh");
-        assert!(Remote::for_repo("https://github.com/{repo}.git", "acme/../x", Some(&pin)).is_err());
+        assert!(Remote::for_repo("https://github.com/{repo}.git", "acme/widget", None, Path::new("/ws")).is_err(), "HTTPS needs a pinned gh");
+        assert!(Remote::for_repo("https://github.com/{repo}.git", "acme/../x", Some(&pin), Path::new("/ws")).is_err());
         let scp_style = format!("{}@{}:{{repo}}.git", "git", "github.com");
-        assert!(Remote::for_repo(&scp_style, "acme/widget", Some(&pin)).is_err(), "no SSH");
-        assert!(Remote::for_repo("ssh://github.com/{repo}.git", "acme/widget", Some(&pin)).is_err());
-        assert!(Remote::for_repo("ext::sh -c touch% /tmp/x", "acme/widget", Some(&pin)).is_err());
+        assert!(Remote::for_repo(&scp_style, "acme/widget", Some(&pin), Path::new("/ws")).is_err(), "no SSH");
+        assert!(Remote::for_repo("ssh://github.com/{repo}.git", "acme/widget", Some(&pin), Path::new("/ws")).is_err());
+        assert!(Remote::for_repo("ext::sh -c touch% /tmp/x", "acme/widget", Some(&pin), Path::new("/ws")).is_err());
         assert_eq!(item_ref(7), "refs/nucleus/item-7");
     }
 
@@ -3296,4 +3367,45 @@ mod tests {
         assert!(check_clones_dir(Path::new("relative"), ws.path()).is_err());
         assert_eq!(repo_dir(Path::new("/w"), "acme/widget"), PathBuf::from("/w/acme__widget"));
     }
+
+    /// Package S3: a network command to an HTTPS remote takes its permit
+    /// before git starts (a read: maximum 0; a push: a long act whose limit
+    /// is its permit's maximum); without one nothing runs. A local path
+    /// reaches no network and takes none.
+    #[tokio::test]
+    async fn a_network_command_to_a_remote_takes_its_permit_first() {
+        use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let w = ws(Gate::NotPrimary);
+            let d = tempfile::tempdir().unwrap();
+            let remote = Remote { url: "https://127.0.0.1:9/acme/widget.git".into(), gh: None, gate_root: Some(w.path().to_path_buf()) };
+            let e = sync_mirror(d.path(), "acme/widget", &remote).await.unwrap_err();
+            assert_eq!(waits_code(&e), Some("names-other"), "{e:#}");
+            let mirror = mirror_path(d.path(), "acme/widget");
+            let e = push_permit(&remote, "nucleus/run-1").unwrap_err();
+            assert_eq!(waits_code(&e), Some("names-other"));
+            let e = remote_heads(&mirror, &remote).await.unwrap_err();
+            assert_eq!(waits_code(&e), Some("names-other"), "{e:#}");
+            // A remote without its gate's root is refused, and git refuses a
+            // network command without a permit.
+            let bare = Remote { url: "https://127.0.0.1:9/acme/widget.git".into(), gh: None, gate_root: None };
+            assert!(format!("{:#}", sync_mirror(d.path(), "acme/widget", &bare).await.unwrap_err()).contains("workspace root of its send gate"));
+            let e = git_command(d.path(), &[], &["fetch", "https://127.0.0.1:9/x.git"], &[]).unwrap_err();
+            assert!(format!("{e:#}").contains("without a permit of the send gate"), "{e:#}");
+            assert!(network_remote(&["fetch", "--quiet", "/local/mirror", "x"]).is_none(), "a local path is not network");
+            assert_eq!(network_remote(&["push", "--quiet", "--force-with-lease=a:b", "https://h/x", "c"]), Some("https://h/x"));
+            // With the permit or [swarm] off, git runs (and fails to connect).
+            for g in [Gate::Off, PRIMARY] {
+                let w = ws(g);
+                let r = Remote { url: "https://127.0.0.1:9/acme/widget.git".into(), gh: None, gate_root: Some(w.path().to_path_buf()) };
+                let d = tempfile::tempdir().unwrap();
+                let e = sync_mirror(d.path(), "acme/widget", &r).await.unwrap_err();
+                assert_eq!(waits_code(&e), None, "{g:?}: past the gate: {e:#}");
+            }
+            assert_eq!(PUSH_MAX, Duration::from_secs(280), "the push's limit is the long-act maximum");
+        })
+        .await
+        .unwrap();
+    }
+
 }

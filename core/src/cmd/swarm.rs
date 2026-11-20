@@ -29,10 +29,21 @@ pub enum Cmd {
     Keygen,
     /// Print the reporter key's public key.
     Pubkey,
+    /// Package S3: this machine's sleep-counting clock and boot identity as
+    /// JSON (`{"boot_id":…,"now_ms":…}`), the clock the gate measures with;
+    /// the WhatsApp bot's gate reads it (Node.js has no clock that counts
+    /// sleep on macOS).
+    Clock,
 }
 
 pub async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = Cli::parse_from(args);
+    if matches!(cli.cmd, Cmd::Clock) {
+        use swarm_proto::clock::Clock;
+        let c = swarm_proto::clock::SystemClock;
+        println!("{}", serde_json::json!({ "boot_id": c.boot_id(), "now_ms": c.now().as_millis() as u64 }));
+        return Ok(());
+    }
     let settings = crate::config::Settings::load().context("loading settings")?;
     let ws = settings.workspace_root()?;
     run_cmd(&ws, cli.cmd).await
@@ -45,6 +56,7 @@ pub async fn run_cmd(ws: &Path, cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Report => report::run(ws).await,
+        Cmd::Clock => unreachable!("handled before the settings load"),
         Cmd::Keygen => {
             let local = Local::load(ws)?;
             let public = swarm_proto::keys::SigningKey::create_file(&crate::config::expand_home(&local.cfg.key_file)).map_err(anyhow::Error::msg)?;

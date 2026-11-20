@@ -72,6 +72,7 @@ fn sandbox_spec(ctx: &ProfileContext, profile: WriteProfile) -> SandboxSpec {
 
 fn base_spawn(ctx: &ProfileContext, write: WriteProfile) -> SpawnOptions {
     SpawnOptions {
+        placed_by_primary: false,
         recorded_choice: false,
         runner_sandbox: None,
         runner: RunnerId::ClaudeCode,
@@ -168,6 +169,13 @@ impl SessionProfile {
     /// Persona / instructions appended to the system prompt.
     pub fn system_prompt(mut self, p: impl Into<String>) -> Self {
         self.spawn.append_system_prompt = Some(p.into());
+        self
+    }
+
+    /// Package S3, reason (b): the node daemon starts this session for the
+    /// primary (only `node::server` calls this).
+    pub fn placed_by_primary(mut self) -> Self {
+        self.spawn.placed_by_primary = true;
         self
     }
 
@@ -303,6 +311,9 @@ impl SessionProfile {
                 opts.resume_session_id = Some(id.clone());
                 match Session::spawn(opts).await {
                     Ok(s) => s,
+                    // Package S3: a start that waited at the send gate keeps
+                    // the day's session (nothing is wrong with it).
+                    Err(e) if crate::swarm::gate::waits(&e).is_some() => return Err(e),
                     Err(e) => {
                         // The recorded session is dead (transcript gone, TUI
                         // stuck on a prompt we don't handle). Forget it and

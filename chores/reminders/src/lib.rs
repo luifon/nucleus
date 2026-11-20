@@ -878,6 +878,11 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
             // nudge went missing. A watcher is a cheap subprocess; running it
             // twice is far cheaper than losing the delivery.
             let mut eval = run_condition(workspace_root, reminder.id, &cmd, timeout_secs).await;
+            // Package S3: the condition waited at the send gate; the
+            // reminder is not evaluated this tick (not a broken watcher).
+            if eval.as_ref().err().is_some_and(|e| nucleus_core::swarm::gate::waits(e).is_some()) {
+                continue;
+            }
             if let Err(e) = &eval {
                 tracing::warn!(
                     id = reminder.id,
@@ -1082,6 +1087,15 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         // failed channel delivery is not a successful fire
                         // for that channel, even if the underlying session
                         // produced a reply.
+                        // Package S3: the forward waited at the send gate; the
+                        // channel stays pending, no attempt counted.
+                        if let Err(e) = &forward {
+                            if nucleus_core::swarm::gate::waits(e).is_some() {
+                                tracing::info!(id = reminder.id, channel = %ch.channel, "skill-fire forward waits at the send gate");
+                                store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
+                                continue;
+                            }
+                        }
                         let (recorded_msg_id, forward_err) = match forward {
                             Ok(fw_msg) => (format!("{}|fwd:{}", msg_id, fw_msg), None),
                             Err(e) => {
@@ -1130,6 +1144,15 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                         ),
                         diary::Tag::Routine,
                     );
+                }
+                // Package S3: the session's start or prompt waited at the send
+                // gate. Not a failure: no streak, no alert, no fallback; every
+                // channel stays pending with no attempt counted.
+                Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
+                    tracing::info!(id = reminder.id, wait = %format!("{e:#}"), "skill-fire waits at the send gate");
+                    for ch in &channels {
+                        store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
+                    }
                 }
                 Err(e) => {
                     // {:#} keeps the whole anyhow chain — persisting only
@@ -1283,6 +1306,11 @@ async fn due(settings: &Settings, workspace_root: &Path) -> Result<()> {
                             ),
                             diary::Tag::Routine,
                         );
+                    }
+                    // Package S3: waited at the send gate; pending, no attempt.
+                    Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
+                        tracing::info!(id = reminder.id, channel = %ch.channel, "deliver waits at the send gate");
+                        store::withdraw_attempt(&pool, reminder.id, &ch.channel).await?;
                     }
                     Err(e) => {
                         let err = format!("{e:#}");
@@ -1642,7 +1670,7 @@ async fn deliver(
                 } else {
                     part.clone()
                 };
-                ids.push(discord_sdk::send_announcement(&settings.discord.home_channel_id, &body).await?);
+                ids.push(discord_sdk::send_announcement(workspace_root, &settings.discord.home_channel_id, &body).await?);
             }
             Ok(ids.join(","))
         }
@@ -2062,6 +2090,10 @@ fn reminder_shell(cmd: &str, workspace_root: &Path) -> tokio::process::Command {
 /// into `reminders.db`) does not run and counts as false; a store that
 /// cannot be read is an error (a broken watcher).
 async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: u64) -> Result<CondEval> {
+    // Package S3: an approved condition is a check whose output Nucleus
+    // reads; it takes a read permit (this node is primary now) and keeps
+    // its own time limit.
+    let _permit = nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read())?;
     let Some(files) = commands::recorded_files_at(workspace_root, id, commands::Kind::Condition, cmd).await? else {
         tracing::info!(id, "condition not recorded (waits for the operator's approval); counts as false");
         return Ok(CondEval { truthy: false, context: None });
@@ -2074,6 +2106,8 @@ async fn run_condition(workspace_root: &Path, id: i64, cmd: &str, timeout_secs: 
 /// failure alert.
 async fn run_recorded_fallback(workspace_root: &Path, id: i64, cmd: Option<&str>) -> Option<String> {
     let c = cmd?;
+    // Package S3: a read permit, as for a condition; none: no fallback.
+    let _permit = nucleus_core::swarm::gate::act(workspace_root, &nucleus_core::swarm::gate::Action::read()).ok()?;
     match commands::recorded_files_at(workspace_root, id, commands::Kind::Fallback, c).await {
         Ok(Some(files)) => run_fallback_checked(workspace_root, Some(c), Some(&files)).await,
         Ok(None) => {

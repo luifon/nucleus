@@ -211,6 +211,7 @@ impl Reporter<'_> {
             term_seen: stored.as_ref().map(|s| s.highest_term).unwrap_or(0),
             list_version,
             clone: CloneInfo::default(),
+            want_validity_ms: super::long_act::wanted(&self.ws, self.clock),
         };
         let boot_id = self.clock.boot_id();
         // The send time: the permit is measured from here (§6).

@@ -433,6 +433,12 @@ async fn tunnel(State(s): State<Arc<DashboardState>>) -> Json<TunnelResp> {
         }
     };
     let probe = format!("{}/api/health", url.trim_end_matches('/'));
+    // Package S3: a read of the public address (a GET of its health route,
+    // it sends no state): a permit with maximum 0; the 5 s limit stays. A
+    // node that is not primary shows the wait instead of a probe.
+    if let Err(w) = nucleus_core::swarm::gate::act(&s.workspace_root, &nucleus_core::swarm::gate::Action::read()) {
+        return Json(TunnelResp { configured: true, url: Some(probe), ok: false, status_code: None, elapsed_ms: None, error: Some(format!("{w:#}")) });
+    }
     let started = Instant::now();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))

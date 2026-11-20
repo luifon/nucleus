@@ -358,6 +358,13 @@ pub struct SpawnOptions {
     /// `--add-dir` (the operator-private tree included) and no
     /// `--allowed-tools`, whatever `add_dirs` and `allowed_tools` hold.
     pub no_tools: bool,
+    /// Package S3, reason (b): a session the node daemon starts on a worker
+    /// at the primary's signed request (a builder or reviewer placed on a
+    /// node). Its start and prompts take no permit here: the primary's call
+    /// to the node is the gated act, and the daemon accepts it only from the
+    /// node its stored answer names as primary. Set only by
+    /// `node::server` (the invariant test checks).
+    pub placed_by_primary: bool,
     /// The write sandbox of the session's profile (ADR-041 layer 2), passed
     /// as `--settings`. `None` passes nothing, so the session follows the
     /// settings files alone (examples and tests). Every profile sets it:
@@ -862,6 +869,10 @@ impl ClaudeCodeRun {
     /// `<pasted_content>`, which Claude Code treats as text the user may
     /// not have written.
     async fn type_prompt(&mut self, payload: &str) -> Result<SubmitOutcome> {
+        // Package S3: a prompt Nucleus types takes a permit with maximum 0
+        // (this node is primary now): the typing is local terminal input;
+        // the turn it starts runs inside the session's own process.
+        let _permit = session_permit(&self.opts, crate::swarm::gate::ActionKind::SessionPrompt, Duration::ZERO)?;
         // Size the transcript BEFORE sending: growth past this mark is proof
         // claude accepted the message.
         let pre_send_len = tokio::fs::metadata(&self.transcript_path)
@@ -994,7 +1005,14 @@ async fn launch_window(
     // one more duplicate per message (2026-06-11 WhatsApp DM outage).
     // The name stays purely cosmetic, for `tmux attach` debuggability.
     let new_window = new_window_args(opts, session_id, resuming, window_name, model_override, &env, &bin)?;
-    let out = Command::new("tmux").args(&new_window).output().await.context("tmux new-window")?;
+    // Package S3: the start is an outward act (the program then reaches its
+    // provider from its own process); the permit covers the window's
+    // creation, which is given SESSION_START_MAX.
+    let _permit = session_permit(opts, crate::swarm::gate::ActionKind::SessionStart, SESSION_START_MAX)?;
+    let out = tokio::time::timeout(SESSION_START_MAX, Command::new("tmux").args(&new_window).output())
+        .await
+        .context("tmux new-window did not return within the session start's limit")?
+        .context("tmux new-window")?;
     if !out.status.success() {
         anyhow::bail!(
             "tmux new-window failed: {}",
@@ -1200,6 +1218,7 @@ impl SessionPool {
     /// How this pool spawns `chat_key`'s session (resuming `resume` when set).
     fn spawn_options(&self, chat_key: &str, resume: Option<String>) -> SpawnOptions {
         SpawnOptions {
+            placed_by_primary: false,
             recorded_choice: false,
             runner_sandbox: None,
             runner: self.config.runner,
@@ -1986,6 +2005,20 @@ async fn ensure_tmux_account_env(server: &[&str], account: Option<&str>) {
         tracing::info!(var = %k, "tmux server lacks {k}; setting it from the account database");
         let _ = Command::new("tmux").args(server).args(["set-environment", "-g", &k, &v]).output().await;
     }
+}
+
+/// The longest a session's start may take on its permit: the creation of
+/// its window (`tmux new-window`) or the start of a windowless runner's
+/// process (package S3).
+pub const SESSION_START_MAX: Duration = Duration::from_secs(10);
+
+/// The permit of a session's start or prompt (package S3); none for a
+/// session the node daemon starts for the primary (reason (b)).
+pub(crate) fn session_permit(opts: &SpawnOptions, kind: crate::swarm::gate::ActionKind, max: Duration) -> Result<Option<crate::swarm::gate::Permit>> {
+    if opts.placed_by_primary {
+        return Ok(None);
+    }
+    crate::swarm::gate::act(&opts.workspace_root, &crate::swarm::gate::Action { kind, max }).map(Some)
 }
 
 /// The `claude` binary a session starts: the options' program (hash checked
@@ -3622,6 +3655,7 @@ mod tests {
 
     fn args_test_opts(workspace_root: &Path, add_dirs: Vec<PathBuf>) -> SpawnOptions {
         SpawnOptions {
+            placed_by_primary: false,
             recorded_choice: false,
             runner_sandbox: None,
             runner: RunnerId::ClaudeCode,
@@ -4276,6 +4310,40 @@ mod tests {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         crate::runner::Program { path, sha256: None }
+    }
+
+    /// Package S3: a session's start and its prompts take a permit; a
+    /// session the daemon starts for the primary takes none (reason (b)).
+    #[test]
+    fn a_session_start_and_its_prompts_take_a_permit_unless_placed_by_the_primary() {
+        use crate::swarm::gate::ActionKind;
+        use crate::swarm::test_support::{waits_code, ws, Gate, PRIMARY};
+        let w = ws(Gate::NotPrimary);
+        let mut o = args_test_opts(w.path(), vec![]);
+        let e = session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap_err();
+        assert_eq!(waits_code(&e), Some("names-other"));
+        assert_eq!(waits_code(&session_permit(&o, ActionKind::SessionPrompt, Duration::ZERO).unwrap_err()), Some("names-other"));
+        o.placed_by_primary = true;
+        assert!(session_permit(&o, ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_none());
+        for g in [Gate::Off, PRIMARY] {
+            let w = ws(g);
+            assert!(session_permit(&args_test_opts(w.path(), vec![]), ActionKind::SessionStart, SESSION_START_MAX).unwrap().is_some());
+        }
+    }
+
+    /// Package S3: a start that waits opens no window.
+    #[tokio::test]
+    async fn a_session_start_that_waits_opens_no_window() {
+        use crate::swarm::test_support::{waits_code, ws, Gate};
+        let w = ws(Gate::NotPrimary);
+        let mut o = args_test_opts(w.path(), vec![]);
+        o.tmux_session = format!("nucleus-s3-gate-{}", std::process::id());
+        let e = tokio::time::timeout(Duration::from_secs(30), Session::spawn(o.clone())).await.unwrap().err().expect("waits");
+        assert_eq!(waits_code(&e), Some("names-other"), "{e:#}");
+        let out = Command::new("tmux").args(["list-windows", "-t", &o.tmux_session, "-F", "#{window_name}"]).output().await;
+        let windows = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().count()).unwrap_or(0);
+        let _ = Command::new("tmux").args(["kill-session", "-t", &o.tmux_session]).output().await;
+        assert!(windows <= 1, "only the session's own first window, no claude window");
     }
 
     fn fake_opts(ws: &Path, session: &str, program: crate::runner::Program) -> SpawnOptions {

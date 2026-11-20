@@ -28,18 +28,33 @@ pub fn control_permit(ws: &Path) -> Result<Permit, Refusal> {
     permit(ws, &Action { kind: ActionKind::ControlTick, max })
 }
 
-/// What kind of outward action asks (code-owned; S3 adds its call sites).
+/// What kind of outward action asks (code-owned; package S3's call sites,
+/// listed with their maxima in the notes' table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
     WhatsAppSend,
     DiscordSend,
     NtfyPublish,
+    /// A git push to a remote (a long act).
     GitNetwork,
+    /// A gh call that can create or change something (a long act).
     GitHubWrite,
     CalendarSession,
     MailSweep,
     NodeCall,
     CloneTransfer,
+    /// A read that sends no state (maximum 0: "this node is primary now";
+    /// the read keeps its own time limit): git fetch, clone and ls-remote
+    /// of a remote, gh reads, the model list, the service checks, the
+    /// dashboard's probe of its public address.
+    NetworkRead,
+    /// The start of a session Nucleus starts (window through the ready
+    /// check, or a windowless runner's process).
+    SessionStart,
+    /// A prompt Nucleus types into a session it started.
+    SessionPrompt,
+    /// A request to the login broker (from the workspace-side client).
+    BrokerRequest,
     /// `nucleus swarm status`'s question "would an action get a permit".
     StatusProbe,
     /// A control tick: intake, the work tick (review S2-01; its maximum is
@@ -63,11 +78,66 @@ pub struct Permit {
     kind: ActionKind,
     term: u64,
     deadline: Option<Duration>,
+    max: Duration,
+    /// A long act's request, removed when the act ends (the permit drops).
+    long: Option<std::path::PathBuf>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Some(p) = &self.long {
+            super::long_act::end(p);
+        }
+    }
+}
+
+impl Action {
+    /// A read that sends no state: maximum 0.
+    pub fn read() -> Action {
+        Action { kind: ActionKind::NetworkRead, max: Duration::ZERO }
+    }
+}
+
+/// A refused permit as an error for a call site (package S3): the act was
+/// not attempted and waits. Call sites recognise it with [`waits`] and take
+/// none of their failure paths (no attempt counted, no retry count, no
+/// alert, no fix round).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waits {
+    pub kind: ActionKind,
+    pub refusal: Refusal,
+}
+
+impl std::fmt::Display for Waits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "waits (send gate): {}", self.refusal.text())
+    }
+}
+impl std::error::Error for Waits {}
+
+/// The [`Waits`] in `e`'s chain, if the error is a refused permit.
+pub fn waits(e: &anyhow::Error) -> Option<&Waits> {
+    e.chain().find_map(|c| c.downcast_ref::<Waits>())
+}
+
+/// [`permit`] for a call site: a refusal is a [`Waits`] error.
+pub fn act(ws: &Path, action: &Action) -> anyhow::Result<Permit> {
+    permit(ws, action).map_err(|refusal| anyhow::Error::new(Waits { kind: action.kind, refusal }))
+}
+
+/// [`permit_long`] for a call site: a refusal is a [`Waits`] error.
+pub fn act_long(ws: &Path, action: &Action, key: &str) -> anyhow::Result<Permit> {
+    permit_long(ws, action, key).map_err(|refusal| anyhow::Error::new(Waits { kind: action.kind, refusal }))
 }
 
 impl Permit {
     pub fn kind(&self) -> ActionKind {
         self.kind
+    }
+    /// The act's maximum: the call site's time limit (it must not run
+    /// longer; package S3 sites take their timeout from here).
+    pub fn max(&self) -> Duration {
+        self.max
     }
     pub fn term(&self) -> u64 {
         self.term
@@ -126,6 +196,15 @@ pub enum Refusal {
     PeersHaveNotPromised,
     /// The outage permit's end E has passed.
     OutageEnded,
+    /// A long act: the stored answer does not cover its maximum yet; the
+    /// next report asks the decider for a long answer (package S3).
+    LongAnswerPending { term: u64, needed: Duration },
+    /// A long act during a decider outage: the peers' promises cannot cover
+    /// it; it waits until the decider answers again.
+    LongActWaitsForDecider,
+    /// The act's maximum is above what any answer can cover (a call site
+    /// that states too long a maximum, or a long act without its key).
+    ActTooLong { max: Duration, limit: Duration },
 }
 
 fn secs(d: Duration) -> String {
@@ -133,6 +212,37 @@ fn secs(d: Duration) -> String {
 }
 
 impl Refusal {
+    /// A stable code per kind (package S3: the shared permit cases compare
+    /// the Rust and TypeScript gates by it).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::NoDeciderKey => "no-decider-key",
+            Self::NoAnswer => "no-answer",
+            Self::Unreadable => "unreadable",
+            Self::BadSignature => "bad-signature",
+            Self::OtherNode => "other-node",
+            Self::BootIdUnknown => "boot-id-unknown",
+            Self::Rebooted => "rebooted",
+            Self::ClockBehind => "clock-behind",
+            Self::LowerTerm { .. } => "lower-term",
+            Self::NamesNobody { .. } => "names-nobody",
+            Self::NamesOther { .. } => "names-other",
+            Self::Expired { .. } => "expired",
+            Self::TooShort { .. } => "too-short",
+            Self::PromiseRunning { .. } => "promise-running",
+            Self::PromiseOtherBoot => "promise-other-boot",
+            Self::PromiseUnreadable => "promise-unreadable",
+            Self::OutageOff => "outage-off",
+            Self::NotOnOutagePath => "not-on-outage-path",
+            Self::PeersHaveNotPromised => "peers-have-not-promised",
+            Self::OutageEnded => "outage-ended",
+            Self::LongAnswerPending { .. } => "long-answer-pending",
+            Self::LongActWaitsForDecider => "long-act-waits-for-decider",
+            Self::ActTooLong { .. } => "act-too-long",
+        }
+    }
+
     pub fn text(&self) -> String {
         match self {
             Self::Settings => "the [swarm] settings cannot be read".into(),
@@ -161,6 +271,11 @@ impl Refusal {
             Self::NotOnOutagePath => "this node is not continuing on promises".into(),
             Self::PeersHaveNotPromised => "not every other node of the list has promised".into(),
             Self::OutageEnded => "the outage permit's end has passed".into(),
+            Self::LongAnswerPending { term, needed } => {
+                format!("term {term}: the act needs {} of validity; the next report asks the decider for a long answer", secs(*needed))
+            }
+            Self::LongActWaitsForDecider => "waits for the decider: a long act cannot run on the peers' promises".into(),
+            Self::ActTooLong { max, limit } => format!("the act's maximum {} is above the limit {}", secs(*max), secs(*limit)),
         }
     }
 }
@@ -187,6 +302,35 @@ pub fn evaluate(stored: &StoredAnswer, local: &Local, clock: &dyn Clock) -> Resu
         return Err(Refusal::ClockBehind);
     }
     Ok((a.clone(), sent + Duration::from_millis(a.validity_ms)))
+}
+
+/// Package S3, reason (b): whether this node's daemon accepts a placement
+/// (a session or a clone route) from `caller`. With `[swarm]` on, only from
+/// the node this node's stored answer names as primary, the answer verified
+/// for this node, this boot and the highest term seen (its validity is not
+/// required: during a decider outage the primary continues on this node's
+/// promise). With `[swarm]` off: always.
+pub fn accepts_placement(ws: &Path, caller: &str) -> Result<(), Refusal> {
+    let local = Local::load(ws).map_err(|_| Refusal::Settings)?;
+    if !local.cfg.enabled {
+        return Ok(());
+    }
+    accepts_placement_with(ws, &local, &swarm_proto::clock::SystemClock, caller)
+}
+
+/// [`accepts_placement`] with given settings and clock (`[swarm]` on).
+pub fn accepts_placement_with(ws: &Path, local: &Local, clock: &dyn Clock, caller: &str) -> Result<(), Refusal> {
+    let stored = match role::load(ws) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err(Refusal::NoAnswer),
+        Err(_) => return Err(Refusal::Unreadable),
+    };
+    let (a, _) = evaluate(&stored, local, clock)?;
+    match a.primary {
+        Some(p) if p == caller => Ok(()),
+        Some(p) => Err(Refusal::NamesOther { primary: p, term: a.term }),
+        None => Err(Refusal::NamesNobody { term: a.term, note: a.note }),
+    }
 }
 
 /// The role from the stored answer (with `[swarm]` on).
@@ -219,35 +363,77 @@ pub fn role_for_display(ws: &Path, local: &Local, clock: &dyn Clock) -> Role {
 /// path to a permit without a deadline, and it is not reachable with
 /// `[swarm]` on.
 pub fn permit(ws: &Path, action: &Action) -> Result<Permit, Refusal> {
-    let local = Local::load(ws).map_err(|_| Refusal::Settings)?;
-    if !local.cfg.enabled {
-        return Ok(Permit { kind: action.kind, term: 0, deadline: None });
-    }
-    permit_with(ws, &local, &swarm_proto::clock::SystemClock, action)
+    permit_keyed(ws, action, None)
 }
 
-/// [`permit`] with given settings and clock (`[swarm]` on).
+/// The permit for a long act (maximum above `[swarm] act_max`), keyed by the
+/// call site's stable name of the act ([`super::long_act`]). With `[swarm]`
+/// off: allowed, as [`permit`].
+pub fn permit_long(ws: &Path, action: &Action, key: &str) -> Result<Permit, Refusal> {
+    permit_keyed(ws, action, Some(key))
+}
+
+fn permit_keyed(ws: &Path, action: &Action, key: Option<&str>) -> Result<Permit, Refusal> {
+    let local = Local::load(ws).map_err(|_| Refusal::Settings)?;
+    if !local.cfg.enabled {
+        return Ok(Permit { kind: action.kind, term: 0, deadline: None, max: action.max, long: None });
+    }
+    decide(ws, &local, &swarm_proto::clock::SystemClock, action, key)
+}
+
+/// [`permit`] with given settings and clock (`[swarm]` on). An act above
+/// `act_max` is refused here ([`Refusal::ActTooLong`]): it must use
+/// [`permit_long_with`].
 pub fn permit_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action) -> Result<Permit, Refusal> {
+    decide(ws, local, clock, action, None)
+}
+
+/// [`permit_long`] with given settings and clock (`[swarm]` on).
+pub fn permit_long_with(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, key: &str) -> Result<Permit, Refusal> {
+    decide(ws, local, clock, action, Some(key))
+}
+
+fn decide(ws: &Path, local: &Local, clock: &dyn Clock, action: &Action, long_key: Option<&str>) -> Result<Permit, Refusal> {
     let t = local.cfg.timing().map_err(|_| Refusal::Settings)?;
+    let long = action.max > t.act_max;
+    if long && (long_key.is_none() || action.max > t.long_limit()) {
+        let limit = if long_key.is_none() { t.act_max } else { t.long_limit() };
+        return Err(Refusal::ActTooLong { max: action.max, limit });
+    }
     // A7: the promise first; it forbids every permit whatever the answer.
     super::promise::check(ws, clock, t.promise_for)?;
     let margin = t.send_margin;
     let needed = action.max + margin;
+    let grant = |term| Permit {
+        kind: action.kind,
+        term,
+        deadline: Some(clock.now() + action.max),
+        max: action.max,
+        long: long_key.filter(|_| long).map(|k| super::long_act::path(ws, k)),
+    };
     match role_for_display(ws, local, clock) {
         Role::Primary { term, remaining } => {
             // n + d + m < until.
             if needed < remaining {
-                Ok(Permit { kind: action.kind, term, deadline: Some(clock.now() + action.max) })
+                Ok(grant(term))
+            } else if let (true, Some(key)) = (long, long_key) {
+                // The next report asks for a validity that covers the act
+                // from a fresh answer: its maximum, the margin, one report
+                // interval and one request.
+                super::long_act::request(ws, clock, key, action.max + t.long_overhead()).map_err(|_| Refusal::Settings)?;
+                Err(Refusal::LongAnswerPending { term, needed })
             } else {
                 Err(Refusal::TooShort { term, remaining, needed })
             }
         }
-        // The outage permit (S2b): n + d + m < E.
+        // The outage permit (S2b): n + d + m < E. A long act does not run
+        // on promises: it waits for the decider.
         Role::NotPrimary { why, term, .. } => match super::outage::permit_end(ws, local, clock) {
+            Ok(_) if long => Err(Refusal::LongActWaitsForDecider),
             Ok(e) => {
                 let remaining = e.saturating_sub(clock.now());
                 if needed < remaining {
-                    Ok(Permit { kind: action.kind, term, deadline: Some(clock.now() + action.max) })
+                    Ok(grant(term))
                 } else {
                     Err(Refusal::TooShort { term, remaining, needed })
                 }

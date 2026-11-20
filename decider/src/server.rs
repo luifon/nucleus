@@ -197,7 +197,7 @@ impl Decider {
         let Ok(current) = &inner.state else {
             // No usable state: name nobody, store nothing.
             let note = inner.state.as_ref().err().copied();
-            return Ok(self.answer(&r, None, 0, note, &[]));
+            return Ok(self.answer(&r, None, 0, note, &[], self.cfg.timing.validity));
         };
         let held = match (current.held_validity_ms, current.held_grace_ms) {
             (Some(v), Some(g)) => Some(rule::Held { validity: Duration::from_millis(v), grace: Duration::from_millis(g) }),
@@ -220,10 +220,15 @@ impl Decider {
             next.history.drain(..cut);
         }
         let names_reporter = d.names.as_deref() == Some(r.node.as_str());
+        let validity = self.validity_for(&r, names_reporter);
         if names_reporter {
             next.last_answer_to_primary = Some(Stamp { boot_id: self.clock.boot_id(), boot_ms: now.as_millis() as u64, wall_ms: wall });
             // S1-01: the values this answer is given with, stored with T.
-            next.held_validity_ms = Some(self.cfg.timing.validity.as_millis() as u64);
+            // Package S3: at least as far as the hold it was decided under
+            // reaches, so a normal answer after a long one does not shorten
+            // the hold while the primary's long act may still run.
+            let reach = d.hold_until.saturating_sub(now).saturating_sub(self.cfg.timing.grace);
+            next.held_validity_ms = Some(validity.max(reach).as_millis() as u64);
             next.held_grace_ms = Some(self.cfg.timing.grace.as_millis() as u64);
         }
         // A3: stored and flushed before the answer is sent.
@@ -240,10 +245,22 @@ impl Decider {
         let applied = next.list.clone();
         let term = next.term;
         inner.state = Ok(next);
-        Ok(self.answer(&r, d.names, term, d.note, &applied))
+        Ok(self.answer(&r, d.names, term, d.note, &applied, validity))
     }
 
-    fn answer(&self, r: &Report, primary: Option<String>, term: u64, note: Option<Note>, applied: &[NodeKey]) -> Signed {
+    /// The validity an answer to `r` is given with (package S3): the
+    /// configured one, or the longer one the report asks for when the answer
+    /// names the reporter, at most [`rule::MAX_VALIDITY`]. A request from a
+    /// node that is not named is ignored.
+    fn validity_for(&self, r: &Report, names_reporter: bool) -> Duration {
+        let normal = self.cfg.timing.validity;
+        match r.want_validity_ms {
+            Some(ms) if names_reporter => Duration::from_millis(ms).min(rule::MAX_VALIDITY).max(normal),
+            _ => normal,
+        }
+    }
+
+    fn answer(&self, r: &Report, primary: Option<String>, term: u64, note: Option<Note>, applied: &[NodeKey], validity: Duration) -> Signed {
         // The newest list, and while a change waits the nodes of both (a node
         // that continues on promises asks every node that could be named,
         // package S2b).
@@ -259,7 +276,7 @@ impl Decider {
             instance_kind: self.cfg.instance,
             primary,
             term,
-            validity_ms: self.cfg.timing.validity.as_millis() as u64,
+            validity_ms: validity.as_millis() as u64,
             list_version: wire::list_version(&self.cfg.list),
             nodes,
             as_of_wall: self.clock.wall_ms(),

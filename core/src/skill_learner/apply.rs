@@ -248,7 +248,10 @@ async fn reviewed(
 ) -> Result<std::result::Result<(String, String), String>> {
     let run = auto_edit::second_review(reviewers.primary, reviewers.fallback, prompt);
     let (who, answer, raw) = match tokio::time::timeout(REVIEW_LIMIT, run).await {
-        Ok(r) => r,
+        Ok(Ok(r)) => r,
+        // Package S3: the review's session waited at the send gate: nothing
+        // is recorded, the suggestion stays undecided.
+        Ok(Err(w)) => return Err(anyhow::Error::new(w)),
         Err(_) => ("-".to_string(), None, "the second review timed out".to_string()),
     };
     let verdict = answer.as_ref().map(|a| a.verdict);
@@ -512,6 +515,7 @@ pub async fn run(
         Ok(Decision::Applied(e)) => Some(format!("{what} #{id}: applied (change {e})")),
         Ok(Decision::Waits(w, _)) => Some(format!("{what} #{id}: waits for the operator ({})", w.text())),
         Ok(Decision::Later(why)) => Some(format!("{what} #{id}: not decided this run ({why})")),
+        Err(e) if crate::swarm::gate::waits(&e).is_some() => Some(format!("{what} #{id}: not decided this run ({e:#})")),
         Err(e) => Some(format!("{what} #{id}: failed: {e:#}")),
     };
     let skills: Vec<i64> = sqlx::query_scalar("SELECT id FROM suggestions WHERE status = 'pending' AND wait_reason IS NULL ORDER BY id")

@@ -3342,6 +3342,37 @@ pub(crate) mod tests {
     }
 }
 
+// ── The send gate's wait (ADR-049 package S3) ───────────────────────────
+
+fn gate_wait_key(run_id: i64) -> String {
+    format!("gatewait:{run_id}")
+}
+
+/// Record that run `run_id`'s step waits at the send gate (the refusal's
+/// code-owned words); the first time with the time now.
+pub async fn set_gate_wait(pool: &SqlitePool, run_id: i64, text: &str) -> Result<()> {
+    let v = serde_json::json!({ "text": text, "since": crate::timestamp::now() }).to_string();
+    sqlx::query("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = json_set(meta.value, '$.text', ?3)")
+        .bind(gate_wait_key(run_id))
+        .bind(v)
+        .bind(text)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn clear_gate_wait(pool: &SqlitePool, run_id: i64) -> Result<()> {
+    sqlx::query("DELETE FROM meta WHERE key = ?1").bind(gate_wait_key(run_id)).execute(pool).await?;
+    Ok(())
+}
+
+/// Run `run_id`'s send-gate wait: (text, since).
+pub async fn gate_wait(pool: &SqlitePool, run_id: i64) -> Result<Option<(String, String)>> {
+    let Some(v) = meta(pool, &gate_wait_key(run_id)).await? else { return Ok(None) };
+    let v: serde_json::Value = serde_json::from_str(&v)?;
+    Ok(Some((v["text"].as_str().unwrap_or_default().to_string(), v["since"].as_str().unwrap_or_default().to_string())))
+}
+
 // ── The usage guard's wait (ADR-049 §4.3, C5) ───────────────────────────
 
 /// The `meta` key of run `run_id`'s usage wait: one row per run, whatever

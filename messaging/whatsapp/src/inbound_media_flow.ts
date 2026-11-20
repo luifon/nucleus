@@ -29,6 +29,7 @@ import type { OutboundQueueStore } from "./db.js";
 import type { DocRecord, DocStore } from "./docstore.js";
 import type { JobOutcome, JobRow, JobStore } from "./jobs.js";
 import { fill, type BotTexts } from "./texts.js";
+import { SendGateWaits } from "./swarm_gate.js";
 
 export type MediaRole = "whatsapp-group" | "braindump" | "dm";
 
@@ -183,15 +184,20 @@ export async function handleInboundMedia(
         importPromise.then(
           (resultLine) => reply(resultLine, "job-import", "import-result"),
           (e) =>
-            reply(
-              fill(d.texts.importFailed, { name: record.logicalName, error: (e as Error).message }),
-              "job-import",
-              "import-result",
-            ),
+            e instanceof SendGateWaits
+              ? undefined
+              : reply(
+                  fill(d.texts.importFailed, { name: record.logicalName, error: (e as Error).message }),
+                  "job-import",
+                  "import-result",
+                ),
         );
       }
     } catch (e) {
-      reply(fill(d.texts.importFailedInWindow, { error: (e as Error).message }), "job-import", "import-result");
+      // Package S3: a session that waited at the send gate is not a failure.
+      if (!(e instanceof SendGateWaits)) {
+        reply(fill(d.texts.importFailedInWindow, { error: (e as Error).message }), "job-import", "import-result");
+      }
     } finally {
       await d.presence(chatId, "paused");
     }
@@ -242,13 +248,19 @@ export async function handleInboundMedia(
               "job-act",
               "act-result",
             ),
-          (e) => reply(fill(d.texts.actFailed, { name: record.logicalName, error: (e as Error).message }), "job-act", "act-result"),
+          (e) =>
+            e instanceof SendGateWaits ? undefined : reply(fill(d.texts.actFailed, { name: record.logicalName, error: (e as Error).message }), "job-act", "act-result"),
         );
       }
     } catch (e) {
       // In-window failure (the job row is already marked failed by the
       // runner).
       const err = (e as Error).message;
+      // Package S3: a session that waited at the send gate is not a failure.
+      if (e instanceof SendGateWaits) {
+        d.log.info({ chatId, jobId }, "whatsapp: act-on-media job waits at the send gate");
+        return;
+      }
       d.log.error({ chatId, jobId, err }, "whatsapp: act-on-media job failed in-window");
       reply(fill(d.texts.actFailedInWindow, { error: err }), "job-act", "act-result");
     } finally {

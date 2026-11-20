@@ -118,7 +118,7 @@ fn client(n: &Node, signer: &Arc<Signer>) -> NodeClient {
         tailscale_login: Some(crate::node::server::tests::OPERATOR_LOGIN.into()),
         tailscale_tag: None,
     };
-    NodeClient::new(peer, "mac".into(), Arc::new(LocalKey(signer.clone())), Arc::new(ids)).unwrap().allow_any_address().with_instance(true)
+    NodeClient::new(std::path::PathBuf::from("/nonexistent-ws"), peer, "mac".into(), Arc::new(LocalKey(signer.clone())), Arc::new(ids)).unwrap().allow_any_address().with_instance(true)
 }
 
 /// A fixture whose work context places items on `nodes`; the control plane

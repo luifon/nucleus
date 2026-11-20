@@ -38,6 +38,7 @@ import {
   sendTimeoutFor,
 } from "./outbound.js";
 import { filterOutbound, type Audience, type SecretRules } from "./secret_filter.js";
+import type { Decision } from "./swarm_gate.js";
 
 export const OUTBOUND_MAX_ATTEMPTS = 5;
 export const CONNECTION_ROT_THRESHOLD = 5;
@@ -115,6 +116,10 @@ export interface DrainDeps {
     row: OutboundRow,
   ) => Promise<WAMessage | undefined>;
   newMessageId: () => string;
+  /** Package S3: the send gate (swarm_gate.ts `permit`), asked immediately
+   *  before each send with the send's time limit and the row's key (a
+   *  media send above `[swarm] act_max` is a long act). */
+  gate: (maxMs: number, longKey: string) => Promise<Decision>;
   rules: () => SecretRules;
   /** The note appended to a redacted message ({count}). */
   withheldNote: string;
@@ -286,6 +291,16 @@ export class OutboundDrain {
     const quoted = parseQuoted(r.quotedJson, jid);
     const epoch = this.epoch;
     const linkLost = () => !this.up || this.epoch !== epoch;
+    // Package S3: one permit per send, immediately before it, covering the
+    // send's whole time limit. A refusal is the link-down rule: the row goes
+    // back to pending with its id, no attempt is counted, the tick stops.
+    const timeoutMs = (this.d.timeoutFor ?? sendTimeoutFor)(r.kind);
+    const permit = await this.d.gate(timeoutMs, `wa-send-${r.id}`);
+    if (!permit.granted) {
+      this.d.store.markWaits(r.id, permit.text);
+      this.d.log.info({ id: r.id, refusal: permit.refusal }, "whatsapp: outbound send waits at the send gate — row kept pending, attempt not counted");
+      return true;
+    }
     let promise: Promise<WAMessage | undefined>;
     try {
       promise = this.d.send(jid, content, quoted ? { messageId: msgId, quoted } : { messageId: msgId }, r);
@@ -303,10 +318,10 @@ export class OutboundDrain {
         return { ok: false as const, err };
       },
     );
-    const timeoutMs = (this.d.timeoutFor ?? sendTimeoutFor)(r.kind);
+    void settled.then(() => permit.release());
     let outcome: Awaited<typeof settled>;
     try {
-      outcome = await withTimeout(settled, timeoutMs);
+      outcome = await withTimeout(settled, permit.maxMs);
     } catch (e) {
       if (!(e instanceof SendTimeoutError)) throw e;
       // The send may still succeed: keep the row in_flight (not retryable

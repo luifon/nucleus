@@ -48,6 +48,7 @@ fn user_records(transcript: &Path) -> Vec<serde_json::Value> {
 async fn ask_and_session_send_arrive_as_typed_prompts() {
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
+        placed_by_primary: false,
         recorded_choice: false,
         runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,
@@ -145,6 +146,7 @@ async fn typing_time_64k() {
     const SESSION: &str = "nucleus-test-typing";
     let ws = workspace();
     let mut session = Session::spawn(SpawnOptions {
+        placed_by_primary: false,
         recorded_choice: false,
         runner_sandbox: None,
         runner: nucleus_core::runner::RunnerId::ClaudeCode,

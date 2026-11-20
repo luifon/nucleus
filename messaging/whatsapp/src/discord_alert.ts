@@ -8,12 +8,23 @@
 // because Discord is also misbehaving.
 
 import pino from "pino";
+import type { Decision } from "./swarm_gate.js";
 
 const log = pino({ level: process.env.NUCLEUS_LOG ?? "info" });
 
 const SUPPRESS_EMBEDS = 4;
 
-export async function alertDiscordHome(body: string): Promise<void> {
+/** The time limit of one alert post (package S3: its permit's maximum). */
+export const ALERT_MAX_MS = 5_000;
+
+/** Post `body` to the Discord home channel. Package S3: `gate` is asked
+ *  immediately before the post with ALERT_MAX_MS; a refusal posts nothing. */
+export async function alertDiscordHome(body: string, gate: (maxMs: number) => Promise<Decision>): Promise<void> {
+  const permit = await gate(ALERT_MAX_MS);
+  if (!permit.granted) {
+    log.info({ refusal: permit.refusal }, "discord_alert: waits at the send gate — not posted");
+    return;
+  }
   const token = process.env.DISCORD_BOT_TOKEN;
   const channelId = process.env.DISCORD_HOME_CHANNEL_ID;
   if (!token || !channelId) {
@@ -35,7 +46,7 @@ export async function alertDiscordHome(body: string): Promise<void> {
         body: JSON.stringify({ content: body, flags: SUPPRESS_EMBEDS }),
         // This sits on exit paths (connection-rot, drain watchdog) — a
         // hung Discord call must never block the respawn.
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(permit.maxMs),
       },
     );
     if (!res.ok) {

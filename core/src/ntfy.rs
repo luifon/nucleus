@@ -155,16 +155,22 @@ fn error_detail(cfg: &NtfyConfig, rules: &CredentialRules, text: &str) -> String
     cap_bytes(&rules.redact(&text).text, 300)
 }
 
-/// Publishes `n` and returns the ntfy message ID.
+/// The time limit of one publish (package S3: the permit's maximum).
+pub const PUBLISH_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Publishes `n` and returns the ntfy message ID. Package S3: the permit is
+/// taken immediately before the request; a refusal is a
+/// [`crate::swarm::gate::Waits`] error (nothing sent).
 pub async fn publish(cfg: &NtfyConfig, workspace_root: &Path, n: &Notification<'_>) -> Result<String> {
     let env_text = std::fs::read_to_string(workspace_root.join(".env")).unwrap_or_default();
     let rules = rules(cfg, &env_text);
     let body = body(cfg, n, &rules);
+    let permit = crate::swarm::gate::act(workspace_root, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::NtfyPublish, max: PUBLISH_MAX })?;
     // JSON publishing goes to the server root; the topic is in the body.
     let resp = reqwest::Client::new()
         .post(&cfg.url)
         .bearer_auth(&cfg.token)
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(permit.max())
         .json(&body)
         .send()
         .await
@@ -187,6 +193,29 @@ pub async fn publish(cfg: &NtfyConfig, workspace_root: &Path, n: &Notification<'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Package S3: a publish that waits reaches no server and counts as
+    /// nothing; with the permit or `[swarm]` off it is sent.
+    #[tokio::test]
+    async fn a_publish_takes_its_permit_immediately_before_the_request() {
+        use crate::swarm::test_support::{http_counter, waits_code, ws, Gate, PRIMARY};
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let (url, hits) = http_counter();
+            let cfg = NtfyConfig { url, topic: "t".into(), token: "tok".into() };
+            let n = Notification { title: None, message: "m", priority: None, tags: &[], click: None };
+            for (g, want) in [(Gate::NotPrimary, Some("names-other")), (Gate::Primary { remaining: std::time::Duration::from_secs(10) }, Some("too-short"))] {
+                let e = publish(&cfg, ws(g).path(), &n).await.unwrap_err();
+                assert_eq!(waits_code(&e), want);
+            }
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the server");
+            for g in [Gate::Off, PRIMARY] {
+                publish(&cfg, ws(g).path(), &n).await.unwrap();
+            }
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        })
+        .await
+        .unwrap();
+    }
 
     fn cfg() -> NtfyConfig {
         NtfyConfig { url: "https://ntfy.test".into(), topic: "nucleus".into(), token: "tk_x".into() }

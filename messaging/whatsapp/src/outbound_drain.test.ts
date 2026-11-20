@@ -8,9 +8,12 @@ import os from "node:os";
 import path from "node:path";
 import { BufferJSON, type AnyMessageContent, type WAMessage } from "@whiskeysockets/baileys";
 import { ChatSessionStore, IN_FLIGHT_GRACE_MS, OutboundQueueStore } from "./db.js";
-import { CONNECTION_ROT_THRESHOLD, OUTBOUND_MAX_ATTEMPTS, OutboundDrain, isLinkError, parseQuoted } from "./outbound_drain.js";
+import { CONNECTION_ROT_THRESHOLD, type DrainDeps, OUTBOUND_MAX_ATTEMPTS, OutboundDrain, isLinkError, parseQuoted } from "./outbound_drain.js";
 import { DatabaseSync } from "node:sqlite";
 import { buildRules } from "./secret_filter.js";
+
+/** The send gate with `[swarm]` off (package S3). */
+const GATE_OPEN = async (maxMs: number) => ({ granted: true as const, maxMs, deadlineMs: null, release() {} });
 
 const CHAT = "5511999999999@s.whatsapp.net";
 // Synthetic ids built at runtime: the committed-secrets scanner reads a
@@ -27,7 +30,7 @@ interface Call {
   reject: (e: Error) => void;
 }
 
-function setup(envText = "", opts: { rotMinSpanMs?: number; linkUp?: boolean } = {}) {
+function setup(envText = "", opts: { rotMinSpanMs?: number; linkUp?: boolean; gate?: DrainDeps["gate"] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nucleus-drain-"));
   const dbPath = path.join(dir, "whatsapp.db");
   new ChatSessionStore(dbPath);
@@ -45,6 +48,7 @@ function setup(envText = "", opts: { rotMinSpanMs?: number; linkUp?: boolean } =
         calls.push({ jid, content, opts, resolve, reject });
       }),
     newMessageId: () => `ID${++ids}`,
+    gate: opts.gate ?? GATE_OPEN,
     rules: () => buildRules(envText, "SomeClientName\n", HOME),
     withheldNote: "({count} withheld)",
     mediaMaxBytes: 1024,
@@ -271,4 +275,36 @@ test("a message error (not the link) still counts attempts and fails the row at 
   assert.equal(row.status, "failed");
   assert.equal(row.attempts, OUTBOUND_MAX_ATTEMPTS);
   assert.equal(t.fatals.length, 0);
+});
+
+// Package S3: one permit per send, immediately before it, with the send's
+// time limit; a refusal keeps the row pending with no attempt counted and
+// sends nothing; the next tick with a permit sends it.
+test("a send that waits at the send gate is not attempted and keeps its row pending", async () => {
+  const asked: [number, string][] = [];
+  let open = false;
+  const gate: DrainDeps["gate"] = async (maxMs, key) => {
+    asked.push([maxMs, key]);
+    return open
+      ? { granted: true, maxMs, deadlineMs: 1, release() {} }
+      : { granted: false, refusal: "expired", text: "waits (send gate): expired" };
+  };
+  const t = setup("", { gate });
+  const id = t.store.enqueue({ target: CHAT, body: "hello", source: "chat-reply" });
+  const id2 = t.store.enqueue({ target: CHAT, body: "second", source: "chat-reply" });
+  await t.drain.tick();
+  assert.equal(t.calls.length, 0, "nothing sent");
+  assert.deepEqual(asked, [[50, `wa-send-${id}`]], "asked once with the send's limit and the row's key; the tick stopped");
+  const row = attempts(t.dbPath, id);
+  assert.deepEqual([row.status, row.attempts], ["pending", 0]);
+  assert.match(row.last_error ?? "", /send gate.*attempt not counted/);
+  assert.equal(t.warnings.length, 0, "no failure warning");
+  open = true;
+  await t.drain.tick();
+  assert.equal(t.calls.length, 1);
+  t.calls[0].resolve({ key: { id: "ID1" } } as WAMessage);
+  await wait(10);
+  assert.equal(t.store.status(id), "sent");
+  assert.equal(asked.length, 2, "a permit per send, not per tick");
+  void id2;
 });

@@ -311,7 +311,7 @@ pub fn clone_path(root: &Path, rec: &CloneRecord) -> Result<PathBuf> {
 /// mirror is fed only by bundles and never fetches).
 fn node_mirror(root: &Path, repo: &str) -> (PathBuf, Remote) {
     let mirror = git::mirror_path(root, repo);
-    let remote = Remote { url: mirror.to_string_lossy().into_owned(), gh: None };
+    let remote = Remote { url: mirror.to_string_lossy().into_owned(), gh: None, gate_root: None };
     (mirror, remote)
 }
 

@@ -11,6 +11,8 @@ import { exitWhileGateClosed } from "./restore_gate.js";
 import { enterInstance, exitIfTestInstance } from "./instance.js";
 import { resolveWaVersion, waVersionCachePath } from "./wa_version.js";
 import path from "node:path";
+import { enterScriptGate } from "./swarm_gate.js";
+import { findNucleusBin } from "./config.js";
 
 const log = pino({ level: "info" });
 const baileysLogger = pino({ level: "silent" });
@@ -32,6 +34,9 @@ async function main() {
   exitWhileGateClosed(workspaceRoot, "check");
   // ADR-049 §6 step 2: a test instance opens no WhatsApp connection.
   exitIfTestInstance(instance, "check");
+  // Package S3, decision D-S9.3: only on the primary, only with the bot
+  // stopped, and within the send gate's permit.
+  await enterScriptGate("check", workspaceRoot, findNucleusBin(workspaceRoot));
   const authDir = path.join(workspaceRoot, "messaging/whatsapp/auth");
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await resolveWaVersion({ cachePath: waVersionCachePath(workspaceRoot), log });

@@ -1,0 +1,119 @@
+//! Package S3's per-site tests: a workspace whose send gate decides as in
+//! production (`gate::permit`, the machine's own sleep-counting clock), with
+//! a stored answer written for this machine's clock now.
+
+use std::path::Path;
+use std::time::Duration;
+
+use swarm_proto::clock::{Clock, SystemClock};
+use swarm_proto::keys::SigningKey;
+use swarm_proto::wire::{self, Answer, InstanceKind, NodeKey};
+
+use super::role::{self, StoredAnswer};
+
+/// How the gate of a test workspace answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// `[swarm] enabled = false`: "not in a swarm: allowed".
+    Off,
+    /// The stored answer names this node with `remaining` validity.
+    Primary { remaining: Duration },
+    /// The stored answer names another node.
+    NotPrimary,
+    /// The stored answer (to this node) names `name` as primary.
+    Names(&'static str),
+}
+
+pub const PRIMARY: Gate = Gate::Primary { remaining: Duration::from_secs(55) };
+
+/// Write `[swarm]` (and `extra` settings) into `<ws>/nucleus.toml` and the
+/// stored answer for `gate`. `extra` is appended as is (other tables of a
+/// test's settings).
+pub fn set_gate(ws: &Path, gate: Gate, extra: &str) {
+    let der = SigningKey::generate().unwrap();
+    let k = SigningKey::from_pkcs8(&der).unwrap();
+    let enabled = gate != Gate::Off;
+    let toml = format!(
+        "[swarm]\nenabled = {enabled}\ndecider_key = \"{}\"\ninternet_probe = \"127.0.0.1:9\"\n[nodes]\nname = \"node-a\"\n[instance]\ntest = true\n{extra}",
+        k.public_key_b64()
+    );
+    std::fs::write(ws.join("nucleus.toml"), toml).unwrap();
+    let _ = std::fs::remove_file(ws.join(super::ANSWER_FILE));
+    let (primary, validity) = match gate {
+        Gate::Off => return,
+        Gate::Primary { remaining } => (Some("node-a"), remaining),
+        Gate::NotPrimary => (Some("node-b"), Duration::from_secs(60)),
+        Gate::Names(n) => (Some(n), Duration::from_secs(60)),
+    };
+    let c = SystemClock;
+    let a = Answer {
+        to: "node-a".into(),
+        seq: 1,
+        instance_kind: InstanceKind::Test,
+        primary: primary.map(String::from),
+        term: 1,
+        validity_ms: validity.as_millis() as u64,
+        list_version: "v".into(),
+        nodes: vec![NodeKey { name: "node-a".into(), public_key: "a".into() }, NodeKey { name: "node-b".into(), public_key: "b".into() }],
+        as_of_wall: 0,
+        note: None,
+    };
+    let s = StoredAnswer {
+        format: role::ANSWER_FORMAT,
+        answer: wire::seal(&k, &a),
+        sent_at_boot_ms: c.now().as_millis() as u64,
+        boot_id: c.boot_id().expect("this machine's boot identity"),
+        sent_at_wall: c.wall_ms(),
+        received_at_wall: c.wall_ms(),
+        highest_term: 1,
+        named_since_boot_ms: None,
+    };
+    role::store(ws, &s).unwrap();
+}
+
+/// A new workspace with `gate`.
+pub fn ws(gate: Gate) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    set_gate(d.path(), gate, "");
+    d
+}
+
+#[test]
+fn the_helper_gives_the_permits_it_names() {
+    use super::gate::{permit, Action, ActionKind};
+    let act = |max| Action { kind: ActionKind::NtfyPublish, max: Duration::from_secs(max) };
+    assert!(permit(ws(Gate::Off).path(), &act(20)).unwrap().deadline().is_none());
+    assert!(permit(ws(PRIMARY).path(), &act(20)).unwrap().deadline().is_some());
+    assert_eq!(permit(ws(Gate::NotPrimary).path(), &act(20)).unwrap_err().code(), "names-other");
+    assert_eq!(permit(ws(Gate::Primary { remaining: Duration::from_secs(10) }).path(), &act(20)).unwrap_err().code(), "too-short");
+}
+
+/// A local HTTP server that answers every request with 200 and `body`,
+/// counting the requests: (base URL, count).
+pub fn http_counter_with(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n2 = n.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let _ = s.read(&mut buf);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (url, n)
+}
+
+/// [`http_counter_with`] answering `{"id":"x"}` (an ntfy publish's answer).
+pub fn http_counter() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    http_counter_with("{\"id\":\"x\"}")
+}
+
+/// The refusal code of a `gate::Waits` error, or None.
+pub fn waits_code(e: &anyhow::Error) -> Option<&'static str> {
+    super::gate::waits(e).map(|w| w.refusal.code())
+}

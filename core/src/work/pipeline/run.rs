@@ -478,9 +478,10 @@ async fn follow_builder(ctx: &Ctx, run: &Run, item: &store::Item) -> Result<()> 
             TaskStatus::Done => (true, String::new()),
             // An install stopped the builder's worker: the item is ready
             // again and the attempt is not counted.
-            _ if tasks::ended_by_install(t) => {
+            _ if tasks::ended_to_restart(t) => {
                 let set = vec![("current_task_id", Val::Text(None)), ("last_task_id", Val::from(id.clone()))];
-                let reason = format!("the builder task {} was stopped by an install; it starts again", t.short_id());
+                let why = if tasks::ended_by_install(t) { "was stopped by an install" } else { "did not start: no permit of the send gate" };
+                let reason = format!("the builder task {} {why}; it starts again", t.short_id());
                 store::advance_item(&ctx.db, item.id, ItemState::Building, ItemEvent::TaskEndedAttemptsLeft, Who::Code, &reason, set).await?;
                 return Ok(());
             }
@@ -1643,6 +1644,8 @@ async fn independent_review_inner(ctx: &Ctx, run: &Run, mirror: &Path, integ: &s
     let reply = match reviewer.review(&system, &prompt).await {
         ReviewerResult::Reply(t) => t,
         ReviewerResult::Unreachable(w) | ReviewerResult::Failed(w) => return Ok(Some(clip(&w, 300))),
+        // Package S3: the step waits (no review refusal is recorded).
+        ReviewerResult::Waits(w) => return Err(anyhow::Error::new(w)),
     };
     let findings = match review::parse_review(&reply) {
         Ok(f) => f,
@@ -1759,6 +1762,12 @@ async fn publish_branch(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remot
         // A crash after the push and before the next write: the next tick
         // settles the intent ([`settle_push_intent`]).
         if let Err(e) = git::push_checked(mirror, remote, integ, &branch, &lease).await {
+            // Package S3: the push waited at the send gate and was not
+            // attempted: its intent is withdrawn and the step waits.
+            if crate::swarm::gate::waits(&e).is_some() {
+                store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
+                return Err(e);
+            }
             return refuse_publish(ctx, run, &format!("pushing {branch}: {}", clip(&format!("{e:#}"), 400))).await;
         }
         store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("pushed_sha", integ.to_string().into()), ("pushed_at", crate::timestamp::now().into()), ("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
@@ -1856,6 +1865,11 @@ async fn publish_merge(ctx: &Ctx, run: &Run, mirror: &Path, remote: &git::Remote
         return Ok(());
     }
     if let Err(e) = git::push_checked(mirror, remote, integ, &default, &base).await {
+        // Package S3: not attempted; the intent is withdrawn, the step waits.
+        if crate::swarm::gate::waits(&e).is_some() {
+            store::update_run_in(&ctx.db, run.id, RS::Publishing, vec![("push_intent", Val::Text(None)), ("push_target", Val::Text(None))]).await?;
+            return Err(e);
+        }
         if let Some(u) = e.downcast_ref::<git::PushUnverified>() {
             return refuse_publish(ctx, run, &u.to_string()).await;
         }

@@ -1,0 +1,483 @@
+// The send gate in the WhatsApp bot (ADR-049 package S3).
+//
+// The same rules as the Rust gate (`core/src/swarm/gate.rs`,
+// `permit_with` / `permit_long_with`), on the same files: the stored answer
+// `memory/swarm/answer.json` (its Ed25519 signature checked with
+// `[swarm] decider_key` on every call), the promise `memory/swarm/promise.json`
+// (read first: a running promise forbids every permit, assumption A7) and
+// the outage path's state `memory/swarm/outage.json` (package S2b). Both
+// gates decide every case of `core/fixtures/swarm-permit-cases.json`
+// (`swarm_gate.test.ts`, `core/src/swarm/permit_cases.rs`).
+//
+// - Nothing is cached: every call reads the settings, the files and the
+//   clock again.
+// - A missing, unreadable or newer-format answer file refuses.
+// - The clock is the machine's sleep-counting clock and boot identity, read
+//   from `nucleus swarm clock` (Node.js has no clock that counts sleep on
+//   macOS); a clock that cannot be read refuses.
+// - With `[swarm] enabled = false` (or no nucleus.toml) the answer is "not
+//   in a swarm: allowed", without a deadline, and nothing else is read.
+//
+// A permit is taken immediately before the act and covers its maximum: the
+// caller runs the act with at most `permit.maxMs`. A long act (a maximum
+// above `[swarm] act_max`) has a key; when the stored answer does not cover
+// it, the gate writes a request in `memory/swarm/long-acts/` for the
+// reporter and refuses with `long-answer-pending`; `permit.release()`
+// removes the request when the act ends.
+
+import { createPublicKey, verify as edVerify } from "node:crypto";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { parse as parseToml } from "smol-toml";
+
+export const ANSWER_FILE = "memory/swarm/answer.json";
+export const PROMISE_FILE = "memory/swarm/promise.json";
+export const OUTAGE_FILE = "memory/swarm/outage.json";
+export const LONG_ACTS_DIR = "memory/swarm/long-acts";
+const ANSWER_FORMAT = 1;
+const PROMISE_FORMAT = 1;
+const LONG_FORMAT = 1;
+/** swarm_proto::wire::MAX_VALIDITY_MS */
+export const MAX_VALIDITY_MS = 300_000;
+/** swarm::long_act::REQUEST_LIFE */
+const LONG_REQUEST_LIFE_MS = 120_000;
+
+/** The sleep-counting clock and the boot identity (None when unreadable). */
+export interface ClockReading {
+  nowMs: number;
+  bootId: string | null;
+}
+
+export type ClockSource = () => Promise<ClockReading>;
+
+/** `nucleus swarm clock`, with a 5 s limit. */
+export function binaryClock(nucleusBin: string): ClockSource {
+  return () =>
+    new Promise((resolve) => {
+      execFile(nucleusBin, ["swarm", "clock"], { timeout: 5_000, encoding: "utf8" }, (err, stdout) => {
+        if (err) return resolve({ nowMs: 0, bootId: null });
+        try {
+          const v = JSON.parse(stdout) as { boot_id?: unknown; now_ms?: unknown };
+          resolve({
+            nowMs: typeof v.now_ms === "number" ? v.now_ms : 0,
+            bootId: typeof v.boot_id === "string" && v.boot_id ? v.boot_id : null,
+          });
+        } catch {
+          resolve({ nowMs: 0, bootId: null });
+        }
+      });
+    });
+}
+
+export interface SwarmSettings {
+  enabled: boolean;
+  deciderKey: string;
+  node: string;
+  test: boolean;
+  sendMarginMs: number;
+  actMaxMs: number;
+  reportEveryMs: number;
+  requestTimeoutMs: number;
+  promiseForMs: number;
+  promiseGraceMs: number;
+  outagePath: boolean;
+}
+
+/** `<n>s`, `<n>m` or `<n>h`, n > 0 (swarm_proto::duration::parse). */
+export function parseDuration(text: string): number | null {
+  const m = /^\s*(\d+)([smh])\s*$/.exec(text);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  return n * (m[2] === "s" ? 1_000 : m[2] === "m" ? 60_000 : 3_600_000);
+}
+
+/** `[swarm]`, `[nodes] name` and `[instance] test` of `<ws>/nucleus.toml`;
+ *  a missing file is the defaults (off); an unreadable one is null. */
+export function readSettings(ws: string): SwarmSettings | null {
+  let parsed: Record<string, unknown> = {};
+  const p = path.join(ws, "nucleus.toml");
+  try {
+    parsed = parseToml(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return null;
+  }
+  const sw = (parsed.swarm ?? {}) as Record<string, unknown>;
+  const nodes = (parsed.nodes ?? {}) as Record<string, unknown>;
+  const inst = (parsed.instance ?? {}) as Record<string, unknown>;
+  const dur = (k: string, d: string): number | null => parseDuration(typeof sw[k] === "string" ? (sw[k] as string) : d);
+  const values = {
+    sendMarginMs: dur("send_margin", "5s"),
+    actMaxMs: dur("act_max", "40s"),
+    reportEveryMs: dur("report_every", "5s"),
+    requestTimeoutMs: dur("request_timeout", "3s"),
+    promiseForMs: dur("promise_for", "60s"),
+    promiseGraceMs: dur("promise_grace", "2s"),
+  };
+  if (Object.values(values).some((v) => v === null)) return null;
+  return {
+    enabled: sw.enabled === true,
+    deciderKey: typeof sw.decider_key === "string" ? sw.decider_key : "",
+    node: typeof nodes.name === "string" ? nodes.name : "local",
+    test: inst.test === true,
+    outagePath: sw.outage_path !== false,
+    ...(values as Record<keyof typeof values, number>),
+  };
+}
+
+export type Refusal =
+  | "settings"
+  | "no-decider-key"
+  | "no-answer"
+  | "unreadable"
+  | "bad-signature"
+  | "other-node"
+  | "boot-id-unknown"
+  | "rebooted"
+  | "clock-behind"
+  | "lower-term"
+  | "names-nobody"
+  | "names-other"
+  | "expired"
+  | "too-short"
+  | "promise-running"
+  | "promise-other-boot"
+  | "outage-off"
+  | "not-on-outage-path"
+  | "peers-have-not-promised"
+  | "outage-ended"
+  | "long-answer-pending"
+  | "long-act-waits-for-decider"
+  | "act-too-long";
+
+export interface Permit {
+  granted: true;
+  /** The act's maximum: the caller's time limit. */
+  maxMs: number;
+  /** The sleep-counting clock's reading the act must end before (null only
+   *  with `[swarm]` off). */
+  deadlineMs: number | null;
+  /** Remove a long act's request (call when the act ended). */
+  release(): void;
+}
+
+export interface Refused {
+  granted: false;
+  refusal: Refusal;
+  /** Code-owned words for logs (`waits (send gate): …`). */
+  text: string;
+}
+
+export type Decision = Permit | Refused;
+
+const refused = (refusal: Refusal): Refused => ({ granted: false, refusal, text: `waits (send gate): ${refusal}` });
+
+const SPKI_ED25519 = Buffer.from("302a300506032b6570032100", "hex");
+
+function validPublicKey(b64: string): boolean {
+  try {
+    return Buffer.from(b64.trim(), "base64").length === 32 && /^[A-Za-z0-9+/=\s]+$/.test(b64);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify `sig` (base64) of `<domain>\n<body>` with the base64 key. */
+export function verifySigned(publicKeyB64: string, domain: string, body: string, sigB64: string): boolean {
+  try {
+    const raw = Buffer.from(publicKeyB64.trim(), "base64");
+    if (raw.length !== 32) return false;
+    const key = createPublicKey({ key: Buffer.concat([SPKI_ED25519, raw]), format: "der", type: "spki" });
+    return edVerify(null, Buffer.from(`${domain}\n${body}`, "utf8"), key, Buffer.from(sigB64.trim(), "base64"));
+  } catch {
+    return false;
+  }
+}
+
+interface StoredAnswer {
+  format: number;
+  answer: { body: string; sig: string };
+  sent_at_boot_ms: number;
+  boot_id: string;
+  highest_term: number;
+}
+
+interface Answer {
+  to: string;
+  seq: number;
+  instance_kind: string;
+  primary: string | null;
+  term: number;
+  validity_ms: number;
+}
+
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isStr = (v: unknown): v is string => typeof v === "string";
+
+function readJson(file: string): { missing: true } | { missing: false; value: unknown } | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? { missing: true } : null;
+  }
+  try {
+    return { missing: false, value: JSON.parse(text) };
+  } catch {
+    return null;
+  }
+}
+
+/** The stored answer: "none", "bad" (unreadable or another format), or it. */
+function loadAnswer(ws: string): "none" | "bad" | StoredAnswer {
+  const r = readJson(path.join(ws, ANSWER_FILE));
+  if (r === null) return "bad";
+  if (r.missing) return "none";
+  const v = r.value as Record<string, unknown>;
+  const a = v?.answer as Record<string, unknown> | undefined;
+  const ok =
+    v && isNum(v.format) && a && isStr(a.body) && isStr(a.sig) && isNum(v.sent_at_boot_ms) && isStr(v.boot_id) &&
+    typeof v.sent_at_wall === "number" && typeof v.received_at_wall === "number" && isNum(v.highest_term);
+  if (!ok || v.format !== ANSWER_FORMAT) return "bad";
+  return v as unknown as StoredAnswer;
+}
+
+/** The answer and its `until`, or why it cannot be used (gate::evaluate). */
+function evaluate(stored: StoredAnswer, s: SwarmSettings, clock: ClockReading): { answer: Answer; untilMs: number } | Refusal {
+  if (!validPublicKey(s.deciderKey)) return "no-decider-key";
+  const domain = s.test ? "nucleus-swarm-answer-test-v1" : "nucleus-swarm-answer-v1";
+  if (!verifySigned(s.deciderKey, domain, stored.answer.body, stored.answer.sig)) return "bad-signature";
+  let a: Answer;
+  try {
+    a = JSON.parse(stored.answer.body) as Answer;
+  } catch {
+    return "bad-signature";
+  }
+  if (
+    !a || !isStr(a.to) || !isNum(a.seq) || !isNum(a.term) || !isNum(a.validity_ms) ||
+    !(a.primary === null || isStr(a.primary)) || a.instance_kind !== (s.test ? "test" : "live") ||
+    !isStr((a as unknown as Record<string, unknown>).list_version) || !Array.isArray((a as unknown as Record<string, unknown>).nodes) ||
+    typeof (a as unknown as Record<string, unknown>).as_of_wall !== "number"
+  ) {
+    return "bad-signature";
+  }
+  if (a.to !== s.node) return "other-node";
+  if (clock.bootId === null) return "boot-id-unknown";
+  if (clock.bootId !== stored.boot_id) return "rebooted";
+  if (a.term < stored.highest_term) return "lower-term";
+  if (clock.nowMs < stored.sent_at_boot_ms) return "clock-behind";
+  return { answer: a, untilMs: stored.sent_at_boot_ms + a.validity_ms };
+}
+
+type Role = { primary: true; term: number; remainingMs: number } | { primary: false; why: Refusal };
+
+function role(ws: string, s: SwarmSettings, clock: ClockReading): Role {
+  const stored = loadAnswer(ws);
+  if (stored === "none") return { primary: false, why: "no-answer" };
+  if (stored === "bad") return { primary: false, why: "unreadable" };
+  const e = evaluate(stored, s, clock);
+  if (typeof e === "string") return { primary: false, why: e };
+  const p = e.answer.primary;
+  if (p === s.node) {
+    return clock.nowMs < e.untilMs ? { primary: true, term: e.answer.term, remainingMs: e.untilMs - clock.nowMs } : { primary: false, why: "expired" };
+  }
+  return { primary: false, why: p === null ? "names-nobody" : "names-other" };
+}
+
+/** Write `bytes` through a flushed temporary file and a rename (mode 0600). */
+function writePrivate(file: string, text: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.tmp`);
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
+}
+
+/** promise::check: a running promise refuses; one of another boot or an
+ *  unreadable one is replaced by a full promise from now and refuses. */
+function checkPromise(ws: string, s: SwarmSettings, clock: ClockReading): Refusal | null {
+  const r = readJson(path.join(ws, PROMISE_FILE));
+  if (r !== null && r.missing) return null;
+  const v = r?.missing === false ? (r.value as Record<string, unknown>) : null;
+  const usable =
+    v && v.format === PROMISE_FORMAT && isStr(v.boot_id) && isNum(v.made_at_boot_ms) && isNum(v.length_ms) &&
+    clock.bootId !== null && v.boot_id === clock.bootId;
+  if (!usable) {
+    if (clock.bootId === null) return "promise-other-boot";
+    try {
+      writePrivate(
+        path.join(ws, PROMISE_FILE),
+        JSON.stringify({ format: PROMISE_FORMAT, boot_id: clock.bootId, made_at_boot_ms: clock.nowMs, length_ms: s.promiseForMs, to: "", to_term: 0 }),
+      );
+    } catch {
+      // The refusal stands either way.
+    }
+    return "promise-other-boot";
+  }
+  const end = (v.made_at_boot_ms as number) + (v.length_ms as number);
+  return clock.nowMs < end ? "promise-running" : null;
+}
+
+/** outage::permit_end: the end E of the outage permit, or why none. */
+function outageEnd(ws: string, s: SwarmSettings, clock: ClockReading): number | Refusal {
+  if (!s.outagePath) return "outage-off";
+  const r = readJson(path.join(ws, OUTAGE_FILE));
+  const o = r?.missing === false ? (r.value as Record<string, unknown>) : null;
+  if (!o || o.active !== true) return "not-on-outage-path";
+  if (clock.bootId !== o.boot_id) return "rebooted";
+  const stored = loadAnswer(ws);
+  if (stored === "none" || stored === "bad") return "not-on-outage-path";
+  const e = evaluate(stored, s, clock);
+  if (typeof e === "string") return "not-on-outage-path";
+  if (e.answer.primary !== s.node || e.answer.term !== o.term || e.answer.seq !== o.answer_seq || !isNum(o.entered_at_boot_ms) || o.entered_at_boot_ms >= e.untilMs) {
+    return "not-on-outage-path";
+  }
+  const peers = Array.isArray(o.peers) ? (o.peers as Record<string, unknown>[]) : [];
+  let end = Infinity;
+  for (const p of peers) {
+    if (!isNum(p.sent_at_boot_ms) || !isNum(p.length_ms)) return "peers-have-not-promised";
+    end = Math.min(end, Math.max(0, p.sent_at_boot_ms + p.length_ms - s.promiseGraceMs));
+  }
+  if (!Number.isFinite(end)) return "peers-have-not-promised";
+  return clock.nowMs >= end ? "outage-ended" : end;
+}
+
+/** long_act::path */
+export function longActPath(ws: string, key: string): string {
+  const name = [...key].map((c) => (/[A-Za-z0-9_-]/.test(c) ? c : "_")).slice(0, 120).join("");
+  return path.join(ws, LONG_ACTS_DIR, `${name}.json`);
+}
+
+function requestLong(ws: string, key: string, wantMs: number, clock: ClockReading): void {
+  if (clock.bootId === null) return;
+  const want = Math.min(wantMs, MAX_VALIDITY_MS);
+  writePrivate(
+    longActPath(ws, key),
+    JSON.stringify({ format: LONG_FORMAT, boot_id: clock.bootId, want_validity_ms: want, expires_at_boot_ms: clock.nowMs + want + LONG_REQUEST_LIFE_MS }),
+  );
+}
+
+const noRelease = (): void => {};
+
+/** The permit decision with given settings and clock (`[swarm]` on). */
+export function decideWith(ws: string, s: SwarmSettings, clock: ClockReading, maxMs: number, longKey: string | null): Decision {
+  const longOverhead = s.sendMarginMs + s.reportEveryMs + s.requestTimeoutMs;
+  const longLimit = Math.max(0, MAX_VALIDITY_MS - longOverhead);
+  const long = maxMs > s.actMaxMs;
+  if (long && (longKey === null || maxMs > longLimit)) return refused("act-too-long");
+  // A7: the promise first.
+  const pr = checkPromise(ws, s, clock);
+  if (pr) return refused(pr);
+  const needed = maxMs + s.sendMarginMs;
+  const grant = (): Permit => {
+    const file = long && longKey !== null ? longActPath(ws, longKey) : null;
+    return {
+      granted: true,
+      maxMs,
+      deadlineMs: clock.nowMs + maxMs,
+      release: file ? () => fs.rmSync(file, { force: true }) : noRelease,
+    };
+  };
+  const r = role(ws, s, clock);
+  if (r.primary) {
+    if (needed < r.remainingMs) return grant();
+    if (long && longKey !== null) {
+      try {
+        requestLong(ws, longKey, maxMs + longOverhead, clock);
+      } catch {
+        return refused("settings");
+      }
+      return refused("long-answer-pending");
+    }
+    return refused("too-short");
+  }
+  const e = outageEnd(ws, s, clock);
+  if (typeof e === "string") return refused(r.why);
+  if (long) return refused("long-act-waits-for-decider");
+  return needed < e - clock.nowMs ? grant() : refused("too-short");
+}
+
+/** The permit for an act of `maxMs` (a long act: with `longKey`). */
+export async function permit(ws: string, clock: ClockSource, maxMs: number, longKey: string | null = null): Promise<Decision> {
+  const s = readSettings(ws);
+  if (s === null) return refused("settings");
+  if (!s.enabled) return { granted: true, maxMs, deadlineMs: null, release: noRelease };
+  return decideWith(ws, s, await clock(), maxMs, longKey);
+}
+
+/** A connected bot writes its beat every minute (swarm_beat.ts). */
+export const BOT_BEAT_FRESH_MS = 120_000;
+
+/** Decision D-S9.3, for a script that opens its own WhatsApp connection
+ *  (`send.ts`, `check.ts`, `list-groups.ts`): with `[swarm]` on it runs only
+ *  while the bot is stopped (no beat in the last two minutes: one device,
+ *  one connection) and only with a permit of `[swarm] act_max` for its whole
+ *  connection; it ends at the permit's maximum. With `[swarm]` off: allowed
+ *  as before. Returns null when allowed, else the refusal's words. */
+export async function scriptGate(ws: string, clock: ClockSource, wallNowMs: number = Date.now()): Promise<{ maxMs: number | null } | { refused: string }> {
+  const s = readSettings(ws);
+  if (s === null) return { refused: "the [swarm] settings cannot be read" };
+  if (!s.enabled) return { maxMs: null };
+  try {
+    const beat = Number(fs.readFileSync(path.join(ws, "memory/swarm/beats/whatsapp"), "utf8").trim());
+    if (Number.isFinite(beat) && wallNowMs - beat < BOT_BEAT_FRESH_MS) {
+      return { refused: "the bot is connected (its WhatsApp beat is recent); stop the bot first (decision D-S9.3)" };
+    }
+  } catch {
+    // No beat: the bot is not connected.
+  }
+  const d = decideWith(ws, s, await clock(), s.actMaxMs, null);
+  return d.granted ? { maxMs: d.maxMs } : { refused: d.text };
+}
+
+/** [`scriptGate`] for a script's main: exits 4 when refused; with a permit,
+ *  ends the process at its maximum (exit 5). */
+export async function enterScriptGate(name: string, ws: string, nucleusBin: string | null): Promise<void> {
+  const g = await scriptGate(ws, binaryClock(nucleusBin ?? "nucleus"));
+  if ("refused" in g) {
+    console.error(`${name}: waits (send gate): ${g.refused}`);
+    process.exit(4);
+  }
+  if (g.maxMs !== null) {
+    setTimeout(() => {
+      console.error(`${name}: the send gate's permit ends (${g.maxMs} ms); exiting`);
+      process.exit(5);
+    }, g.maxMs);
+  }
+}
+
+/** The clock of the workspace's own built `nucleus` (release, then debug;
+ *  else `nucleus` on PATH). */
+export function workspaceClock(ws: string): ClockSource {
+  for (const p of ["target/release/nucleus", "target/debug/nucleus"]) {
+    const full = path.join(ws, p);
+    if (fs.existsSync(full)) return binaryClock(full);
+  }
+  return binaryClock("nucleus");
+}
+
+/** A refused permit as an error (the Rust `swarm::gate::Waits`): the act was
+ *  not attempted; callers take none of their failure paths. */
+export class SendGateWaits extends Error {
+  constructor(public readonly refusal: Refusal) {
+    super(`waits (send gate): ${refusal}`);
+    this.name = "SendGateWaits";
+  }
+}
+
+/** The permit for an act, or a SendGateWaits error. */
+export async function requirePermit(ws: string, maxMs: number, clock: ClockSource = workspaceClock(ws), longKey: string | null = null): Promise<Permit> {
+  const d = await permit(ws, clock, maxMs, longKey);
+  if (!d.granted) throw new SendGateWaits(d.refusal);
+  return d;
+}
+
+/** The longest a session's start may take on its permit (the window's
+ *  creation; claude_session::SESSION_START_MAX). */
+export const SESSION_START_MAX_MS = 10_000;

@@ -812,6 +812,15 @@ promise_every = "5s"
 promise_grace = "2s"
 promise_probe_timeout = "3s"
 outage_notice_after = "30m"
+# Package S3, the send gate: the decider's normal validity (its own setting
+# decides; this one checks act_max), and the longest ordinary outward act.
+# act_max + send_margin + report_every + request_timeout must stay below
+# validity. A longer act (git push, gh writes: 280 s; a WhatsApp media send:
+# 90 s) asks the decider for a long answer first and starts only when the
+# stored answer covers it; while it holds, a takeover after a primary failure
+# waits up to that validity.
+validity = "60s"
+act_max = "40s"
 
 # ADR-047 multi-machine nodes. Off by default: every task runs on this
 # machine and `nucleus node serve` refuses to start. The two-machine layout

@@ -86,6 +86,19 @@ fn no_args(name: &str, sub: &[OsString], what: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Package S3: an outward act that waited at the send gate is not a
+    // failure of the command (a job's run, a CLI call): the wait is printed
+    // and the process exits 0.
+    match run_main().await {
+        Err(e) if nucleus_core::swarm::gate::waits(&e).is_some() => {
+            eprintln!("{e:#}");
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+async fn run_main() -> Result<()> {
     // ADR-043 (review r3 L1): every store migrates only its registered
     // schema, so a database missing from the registry fails at its first
     // open instead of running without update snapshots.

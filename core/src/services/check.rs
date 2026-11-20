@@ -38,12 +38,38 @@ fn bounded(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() || *c == '\n').take(RESULT_CHARS).collect()
 }
 
-/// Run one check of `target`. Never an error: a failure to reach the
-/// target is a failed check.
-pub async fn run(target: &Target, test_instance: bool) -> Checked {
-    if let Err(e) = super::check_allowed(target, test_instance) {
-        return Checked { up: false, detail: e.to_string() };
+/// Package S3, reason (d): a check of a loopback or tailnet address (a
+/// tailnet IP, a `*.ts.net` name, `localhost`) is a read of a local tailnet
+/// peer for health and takes no permit. Any other target is a read that
+/// takes a permit with maximum 0 and keeps [`TIMEOUT`].
+pub fn tailnet_or_local(target: &Target) -> bool {
+    let host = match target {
+        Target::Http { url, .. } => reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
+        Target::Tcp { host, .. } => host.clone(),
+    };
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".ts.net") {
+        return true;
     }
+    h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || crate::node::identity::is_tailnet_ip(ip))
+}
+
+/// Run one check of `target`. Never an error: a failure to reach the
+/// target is a failed check. `None`: the check waited at the send gate
+/// (package S3) and did not run; nothing is recorded.
+pub async fn run(ws: &std::path::Path, target: &Target, test_instance: bool) -> Option<Checked> {
+    if let Err(e) = super::check_allowed(target, test_instance) {
+        return Some(Checked { up: false, detail: e.to_string() });
+    }
+    let _permit = if tailnet_or_local(target) {
+        None
+    } else {
+        Some(crate::swarm::gate::permit(ws, &crate::swarm::gate::Action::read()).ok()?)
+    };
+    Some(run_checked(target).await)
+}
+
+async fn run_checked(target: &Target) -> Checked {
     match target {
         Target::Http { url, expect, .. } => http(url, *expect).await,
         Target::Tcp { host, port } => tcp(host, *port).await,
@@ -80,5 +106,32 @@ async fn tcp(host: &str, port: u16) -> Checked {
         }
         Ok(Err(e)) => Checked { up: false, detail: bounded(&format!("connection refused or failed: {e}")) },
         Err(_) => Checked { up: false, detail: format!("no connection within {} s", TIMEOUT.as_secs()) },
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::swarm::test_support::{ws, Gate, PRIMARY};
+
+    /// Package S3: a check of a public target is a read that waits without
+    /// a permit (None: nothing recorded); a loopback or tailnet target is
+    /// reason (d) and runs whatever the gate says.
+    #[tokio::test]
+    async fn a_public_check_waits_and_a_local_one_runs() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let public = Target::Http { url: "http://example.invalid:9/health".into(), host: "example.invalid".into(), expect: 200 };
+            let local = Target::Tcp { host: "127.0.0.1".into(), port: 9 };
+            assert!(run(ws(Gate::NotPrimary).path(), &public, false).await.is_none());
+            assert!(run(ws(Gate::NotPrimary).path(), &local, true).await.is_some(), "reason (d)");
+            for g in [Gate::Off, PRIMARY] {
+                assert!(run(ws(g).path(), &public, false).await.is_some(), "{g:?}");
+            }
+            assert!(tailnet_or_local(&Target::Tcp { host: "100.64.0.10".into(), port: 1 }));
+            assert!(tailnet_or_local(&Target::Http { url: "https://box.example-tailnet.ts.net/x".into(), host: "box.example-tailnet.ts.net".into(), expect: 200 }));
+            assert!(!tailnet_or_local(&public));
+        })
+        .await
+        .unwrap();
     }
 }

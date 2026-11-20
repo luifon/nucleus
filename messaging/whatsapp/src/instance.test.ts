@@ -24,6 +24,9 @@ import {
   withConnectorDeny,
 } from "./instance.js";
 
+/** The send gate with `[swarm]` off (package S3). */
+const GATE_OPEN = async (maxMs: number) => ({ granted: true as const, maxMs, deadlineMs: null, release() {} });
+
 const CHAT = "5511999999999@s.whatsapp.net";
 const PREFIX = "test.whatsapp-copy";
 
@@ -178,6 +181,7 @@ function fileDrain(root: string, opts: { failMarkSentOnce?: boolean } = {}) {
     send: fileSender(outboundFilePath(root), () => new Date("2026-11-18T12:00:00Z")),
     fileMode: true,
     newMessageId: () => `ID${++ids}`,
+    gate: GATE_OPEN,
     rules: () => buildRules("", "", "/nonexistent-home"),
     withheldNote: "({count} withheld)",
     mediaMaxBytes: 1024,

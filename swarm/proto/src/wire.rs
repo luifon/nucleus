@@ -211,7 +211,17 @@ pub struct Report {
     /// The list version of the node's last answer (assumption A9).
     pub list_version: Option<String>,
     pub clone: CloneInfo,
+    /// Package S3, a long act: the validity this node asks for (an act whose
+    /// maximum is longer than an ordinary act's). The decider gives it only
+    /// to the node it names as primary, at most [`MAX_VALIDITY_MS`]; absent
+    /// for the normal validity (and in reports of older builds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub want_validity_ms: Option<u64>,
 }
+
+/// The largest validity a decider gives or accepts in its settings (review
+/// S1-01; package S3's long answers are bounded by it too).
+pub const MAX_VALIDITY_MS: u64 = 300_000;
 
 impl Message for Report {
     const KIND: Kind = Kind::Report;
@@ -465,6 +475,7 @@ mod tests {
             term_seen: 0,
             list_version: None,
             clone: CloneInfo::default(),
+            want_validity_ms: None,
         }
     }
 

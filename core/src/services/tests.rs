@@ -73,7 +73,7 @@ async fn the_http_check_sends_one_plain_get_follows_no_redirect_and_reads_a_boun
     tokio::time::timeout(Duration::from_secs(60), async {
         let (port, h, seen) = serve("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
         let t = Target::Http { url: format!("http://127.0.0.1:{port}/health"), host: "127.0.0.1".into(), expect: 200 };
-        let c = check::run(&t, true).await;
+        let c = check::run(std::path::Path::new("/nonexistent-ws"), &t, true).await.unwrap();
         assert!(c.up, "{c:?}");
         let req = seen.lock().unwrap()[0].clone();
         assert!(req.starts_with("GET /health HTTP/1.1"), "{req}");
@@ -82,7 +82,7 @@ async fn the_http_check_sends_one_plain_get_follows_no_redirect_and_reads_a_boun
         // A redirect is not followed: the status is the answer.
         let (port, h, seen) = serve("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         let t = Target::Http { url: format!("http://127.0.0.1:{port}/"), host: "127.0.0.1".into(), expect: 200 };
-        let c = check::run(&t, true).await;
+        let c = check::run(std::path::Path::new("/nonexistent-ws"), &t, true).await.unwrap();
         assert!(!c.up && c.detail.starts_with("status 302"), "{c:?}");
         assert_eq!(seen.lock().unwrap().len(), 1);
         h.abort();
@@ -90,17 +90,17 @@ async fn the_http_check_sends_one_plain_get_follows_no_redirect_and_reads_a_boun
         let body: &'static str = Box::leak(format!("HTTP/1.1 500 Oops\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{}", "x".repeat(100_000)).into_boxed_str());
         let (port, h, _) = serve(body).await;
         let t = Target::Http { url: format!("http://127.0.0.1:{port}/"), host: "127.0.0.1".into(), expect: 200 };
-        let c = check::run(&t, true).await;
+        let c = check::run(std::path::Path::new("/nonexistent-ws"), &t, true).await.unwrap();
         assert!(!c.up && c.detail.chars().count() <= check::RESULT_CHARS, "{}", c.detail.len());
         h.abort();
         // tcp: a listener is up; a closed port is down.
         let (port, h, _) = serve("").await;
-        assert!(check::run(&Target::Tcp { host: "127.0.0.1".into(), port }, true).await.up);
+        assert!(check::run(std::path::Path::new("/nonexistent-ws"), &Target::Tcp { host: "127.0.0.1".into(), port }, true).await.unwrap().up);
         h.abort();
         let closed = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
-        assert!(!check::run(&Target::Tcp { host: "127.0.0.1".into(), port: closed }, true).await.up);
+        assert!(!check::run(std::path::Path::new("/nonexistent-ws"), &Target::Tcp { host: "127.0.0.1".into(), port: closed }, true).await.unwrap().up);
         // A test instance never connects to a target off this machine.
-        let c = check::run(&Target::Tcp { host: "192.0.2.1".into(), port: 80 }, true).await;
+        let c = check::run(std::path::Path::new("/nonexistent-ws"), &Target::Tcp { host: "192.0.2.1".into(), port: 80 }, true).await.unwrap();
         assert!(!c.up && c.detail.starts_with("services-not-local"), "{c:?}");
     })
     .await

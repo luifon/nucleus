@@ -235,7 +235,7 @@ fn local_host(h: &str) -> bool {
 /// Fetch `url`'s body under the reader's limits. `test`: a test instance,
 /// which may fetch only a localhost URL; a live instance fetches only
 /// `https`.
-pub async fn fetch(url: &str, test: bool) -> Result<String> {
+pub async fn fetch(ws: &Path, url: &str, test: bool) -> Result<String> {
     let u = reqwest::Url::parse(url).context("the source URL")?;
     let host = u.host_str().context("the source URL has no host")?.to_string();
     if test && !local_host(&host) {
@@ -253,6 +253,9 @@ pub async fn fetch(url: &str, test: bool) -> Result<String> {
             attempt.follow()
         }
     });
+    // Package S3: a read (a GET of a public page, it sends no state): the
+    // permit with maximum 0 immediately before; FETCH_LIMIT stays.
+    let _permit = crate::swarm::gate::act(ws, &crate::swarm::gate::Action::read())?;
     let client = reqwest::Client::builder()
         .user_agent(CLIENT_NAME)
         .redirect(policy)
@@ -391,8 +394,10 @@ pub async fn check(workspace_root: &Path, table: &super::ModelsConfig, test: boo
                 ProviderRead { provider: p.name.clone(), status: "not-available".into(), detail: detail.into(), models: 0, new_models: vec![] }
             }
             Some(src) => {
-                let got = match fetch(&src.url, test).await {
+                let got = match fetch(workspace_root, &src.url, test).await {
                     Ok(body) => parse_list(src.format, src.prefix.as_deref(), &body).map_err(anyhow::Error::msg),
+                    // Package S3: the read waited: nothing is recorded.
+                    Err(e) if crate::swarm::gate::waits(&e).is_some() => return Err(e),
                     Err(e) => Err(e),
                 };
                 match got {
@@ -464,7 +469,7 @@ pub struct ModelRecord {
 pub async fn record(pool: &SqlitePool) -> Result<Vec<ModelRecord>> {
     const EFF: &str = "SELECT id, run_id, item_id, COALESCE(provider, 'default') AS provider, COALESCE(answered_model, model) AS model
                          FROM level_choices WHERE role = 'builder' AND item_id IS NOT NULL
-                          AND (outcome IS NULL OR outcome NOT IN ('unavailable', 'on_node'))";
+                          AND (outcome IS NULL OR outcome NOT IN ('unavailable', 'on_node', 'waited'))";
     let mut out: BTreeMap<(String, String), ModelRecord> = BTreeMap::new();
     let built: Vec<(String, String, i64)> =
         sqlx::query_as(&format!("SELECT provider, model, COUNT(DISTINCT item_id) FROM ({EFF}) GROUP BY provider, model")).fetch_all(pool).await?;
@@ -648,9 +653,9 @@ pub async fn levels_on_fallback(pool: &SqlitePool, now: DateTime<Utc>) -> Result
         // whose model has not answered yet).
         "SELECT l.level,
                 (SELECT MIN(c.chosen_at) FROM level_choices c WHERE c.level = l.level AND c.position >= 1
-                    AND (c.outcome IS NULL OR c.outcome NOT IN ('unavailable', 'on_node'))
+                    AND (c.outcome IS NULL OR c.outcome NOT IN ('unavailable', 'on_node', 'waited'))
                     AND c.id > COALESCE((SELECT MAX(z.id) FROM level_choices z WHERE z.level = l.level AND z.position = 0
-                        AND (z.outcome IS NULL OR z.outcome NOT IN ('unavailable', 'on_node'))
+                        AND (z.outcome IS NULL OR z.outcome NOT IN ('unavailable', 'on_node', 'waited'))
                         AND (z.answered_model IS NOT NULL OR z.outcome IN ('done', 'ended'))), 0))
            FROM (SELECT DISTINCT level FROM level_choices) l",
     )

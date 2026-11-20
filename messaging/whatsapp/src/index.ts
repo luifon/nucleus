@@ -34,6 +34,7 @@ import { InboundGate, TurnStore } from "./turn_store.js";
 import { fill, type BotTexts } from "./texts.js";
 import { SecretRuleSource } from "./secret_filter.js";
 import { OutboundDrain, withTimeout } from "./outbound_drain.js";
+import { binaryClock, permit as swarmPermit } from "./swarm_gate.js";
 import { appendEntry as diaryAppendEntry } from "./diary.js";
 import {
   ChatSessionStore,
@@ -75,21 +76,16 @@ let hasConnectedOnce = false;
 
 /** One-shot operator alert on the INDEPENDENT channel (discord-home) —
  *  alerting through the broken WhatsApp link would be a design error.
- *  Best-effort: missing env or a failed POST only logs. */
+ *  Best-effort: missing env, a refused permit or a failed POST only logs.
+ *  Package S3: one function posts to Discord (discord_alert.ts), through
+ *  the send gate. */
+let discordGate: (maxMs: number) => Promise<import("./swarm_gate.js").Decision> = async (maxMs) => ({
+  granted: false,
+  refusal: "settings",
+  text: `waits (send gate): the bot's settings are not loaded yet (${maxMs} ms)`,
+});
 async function discordAlert(body: string): Promise<void> {
-  const token = process.env.DISCORD_BOT_TOKEN;
-  const channel = process.env.DISCORD_HOME_CHANNEL_ID;
-  if (!token || !channel) return;
-  try {
-    const resp = await fetch(`https://discord.com/api/v10/channels/${channel}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: body }),
-    });
-    if (!resp.ok) throw new Error(`discord ${resp.status}`);
-  } catch (e) {
-    console.error("whatsapp: discord alert failed:", (e as Error).message);
-  }
+  await alertDiscordHome(body, discordGate);
 }
 import { alertDiscordHome } from "./discord_alert.js";
 import { nucleusActionStores } from "./checked_output.js";
@@ -671,6 +667,7 @@ async function main() {
   // of every send and uses the socket of the current connection.
   const secretRules = new SecretRuleSource(config.workspaceRoot);
   whatsappBeat = new WhatsAppBeat(config.workspaceRoot);
+  discordGate = (maxMs) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus"), maxMs);
   // ADR-049 §6 step 2: a test instance writes each message to a file and
   // never connects (file_transport.ts botTransport).
   const transport = botTransport(config, {
@@ -704,6 +701,7 @@ async function main() {
     send: transport.send,
     fileMode: transport.mode === "file",
     newMessageId: () => generateMessageIDV2(liveSock?.user?.id),
+    gate: (maxMs, longKey) => swarmPermit(config.workspaceRoot, binaryClock(config.nucleusBin ?? "nucleus"), maxMs, longKey),
     rules: () => secretRules.current(),
     withheldNote: texts.secretsWithheld,
     mediaMaxBytes: config.mediaMaxBytes,
@@ -714,7 +712,7 @@ async function main() {
     },
     fatal: async (msg) => {
       log.error(msg);
-      await withTimeout(alertDiscordHome(msg), 5_000).catch(() => {});
+      await withTimeout(alertDiscordHome(msg, discordGate), 5_000).catch(() => {});
       process.exit(1);
     },
   });
@@ -1117,7 +1115,7 @@ function startOutboundDrain(drain: OutboundDrain): void {
     if (running !== null && running > DRAIN_WATCHDOG_MS) {
       const msg = `⚠️ WhatsApp outbound drain stuck >${Math.round(DRAIN_WATCHDOG_MS / 1000)}s — exiting for launchd respawn.`;
       log.error({ runningMs: running }, msg);
-      await withTimeout(alertDiscordHome(msg), 5_000).catch(() => {});
+      await withTimeout(alertDiscordHome(msg, discordGate), 5_000).catch(() => {});
       process.exit(1);
     }
     await drain.tick().catch((e) => log.error({ err: (e as Error).message }, "whatsapp: outbound drain tick failed"));

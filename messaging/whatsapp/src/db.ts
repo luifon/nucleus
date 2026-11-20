@@ -929,6 +929,17 @@ export class OutboundQueueStore {
       .run(`${error} (link down; attempt not counted)`, id);
   }
 
+  /** Package S3: the send waited at the send gate and was not attempted:
+   *  back to pending with its id, no attempt counted (as for a lost link). */
+  markWaits(id: number, reason: string): void {
+    this.db
+      .prepare(
+        `UPDATE outbound_queue SET status = 'pending', last_error = ?
+          WHERE id = ? AND status IN ('pending','in_flight')`,
+      )
+      .run(`${reason} (attempt not counted)`, id);
+  }
+
   /** Terminal failure regardless of attempts — for non-retryable errors
    *  (missing/oversized media file): retrying can never succeed. */
   markFailedTerminal(id: number, error: string): void {

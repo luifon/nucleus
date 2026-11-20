@@ -376,7 +376,10 @@ impl SessionHost for LiveHost {
             &req.task_id,
             profile,
             Some(&self.settings.nodes.name),
-        );
+        )
+        // Package S3, reason (b): the primary's call to this node was the
+        // gated act; the route accepted it only from the named primary.
+        .placed_by_primary();
         // The recorded choice (ADR-049 C3), checked by `check_choice` in the
         // route and again here: exactly the runner and model the primary
         // recorded.
@@ -1139,11 +1142,25 @@ async fn auth_layer(
     };
     match check_signature(&state, entry, &parts.method, &path, &parts.headers, &bytes) {
         Ok(caller) => {
+            // Package S3, reason (b): sessions and clones only for the node
+            // this node's stored answer names as primary.
+            if placement_route(&path) {
+                if let Err(r) = crate::swarm::gate::accepts_placement(&state.workspace_root, &caller) {
+                    tracing::warn!(peer = %peer, caller, reason = %r.text(), path = %path, "node: placement refused (not the primary)");
+                    return err(StatusCode::CONFLICT, format!("not the primary this node's answer names: {}", r.text()));
+                }
+            }
             parts.extensions.insert(CallerName(caller));
             next.run(Request::from_parts(parts, axum::body::Body::from(bytes))).await
         }
         Err(r) => refuse(r),
     }
+}
+
+/// The routes that place work on this node (package S3): every session and
+/// clone route; not the capabilities, the health or the promise route.
+pub fn placement_route(path: &str) -> bool {
+    path.starts_with("/v1/sessions") || path.starts_with("/v1/clones")
 }
 
 // ── handlers ────────────────────────────────────────────────────────────

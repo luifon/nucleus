@@ -84,7 +84,12 @@ fn fx() -> Fx {
 
 impl Fx {
     fn permit(&self, max: u64) -> Result<gate::Permit, Refusal> {
-        gate::permit_with(self.ws.path(), &self.local, &self.clock, &act(max))
+        // Above act_max (40 s) through the long path (package S3).
+        if max > 40 {
+            gate::permit_long_with(self.ws.path(), &self.local, &self.clock, &act(max), "edge")
+        } else {
+            gate::permit_with(self.ws.path(), &self.local, &self.clock, &act(max))
+        }
     }
     fn primary(&self) {
         store(self.ws.path(), &self.k, &answer("node-a", Some("node-a"), 3, 1, InstanceKind::Test), &self.clock, 3);
@@ -98,7 +103,12 @@ fn the_permit_at_the_edges_of_the_remaining_validity() {
     f.primary();
     // 60 s validity, 5 s margin: at once, an action of up to 54 s passes.
     assert!(f.permit(54).is_ok());
-    assert!(matches!(f.permit(55), Err(Refusal::TooShort { term: 3, .. })), "55 + 5 = 60 is not below 60");
+    // Above act_max the long path refuses with a request for a long answer.
+    assert!(matches!(f.permit(55), Err(Refusal::LongAnswerPending { term: 3, .. })), "55 + 5 = 60 is not below 60");
+    assert!(matches!(
+        gate::permit_with(f.ws.path(), &f.local, &f.clock, &act(41)),
+        Err(Refusal::ActTooLong { .. })
+    ), "an ordinary permit above act_max is refused");
     f.clock.advance(30 * S);
     assert_eq!(f.permit(24).unwrap().deadline(), Some(f.clock.now() + 24 * S));
     assert!(f.permit(25).is_err());
@@ -601,4 +611,48 @@ fn a_job_record_from_the_future_counts_as_none() {
     assert_eq!(super::beat::age(d.path(), super::beat::Beat::WorkTick, 990_000), None, "10 s in the future");
     assert_eq!(super::beat::age(d.path(), super::beat::Beat::WorkTick, 997_000), Some(Duration::ZERO), "within 5 s");
     assert_eq!(super::beat::age(d.path(), super::beat::Beat::WorkTick, 1_030_000), Some(30 * S));
+}
+
+
+/// Package S3: a long act asks for a long answer, starts when the stored
+/// answer covers it, removes its request when it ends; on the outage path
+/// it waits for the decider.
+#[test]
+fn a_long_act_asks_for_a_long_answer_and_starts_when_it_covers_it() {
+    let f = fx();
+    f.primary();
+    let long = Action { kind: ActionKind::GitNetwork, max: 200 * S };
+    let r = gate::permit_long_with(f.ws.path(), &f.local, &f.clock, &long, "git-push x");
+    assert!(matches!(r, Err(Refusal::LongAnswerPending { .. })), "{r:?}");
+    assert_eq!(super::long_act::wanted(f.ws.path(), &f.clock), Some(213_000), "200 s + margin 5 + report 5 + request 3");
+    // The decider's long answer arrives.
+    let mut a = answer("node-a", Some("node-a"), 3, 2, InstanceKind::Test);
+    a.validity_ms = 213_000;
+    store(f.ws.path(), &f.k, &a, &f.clock, 3);
+    let p = gate::permit_long_with(f.ws.path(), &f.local, &f.clock, &long, "git-push x").expect("covered");
+    assert_eq!((p.max(), p.deadline()), (200 * S, Some(f.clock.now() + 200 * S)));
+    drop(p);
+    assert_eq!(super::long_act::wanted(f.ws.path(), &f.clock), None, "the act ended: back to the normal validity");
+    // Above the long limit: never.
+    let too = Action { kind: ActionKind::GitNetwork, max: 290 * S };
+    assert!(matches!(gate::permit_long_with(f.ws.path(), &f.local, &f.clock, &too, "k"), Err(Refusal::ActTooLong { .. })));
+}
+
+/// Package S3, reason (b): the daemon accepts a placement only from the node
+/// its stored answer names as primary (verified, this boot, highest term),
+/// also after the answer's validity (the outage path).
+#[test]
+fn a_placement_is_accepted_only_from_the_named_primary() {
+    let f = fx();
+    assert_eq!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-b"), Err(Refusal::NoAnswer));
+    store(f.ws.path(), &f.k, &answer("node-a", Some("node-b"), 3, 1, InstanceKind::Test), &f.clock, 3);
+    assert_eq!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-b"), Ok(()));
+    assert!(matches!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-c"), Err(Refusal::NamesOther { .. })));
+    f.clock.advance(120 * S);
+    assert_eq!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-b"), Ok(()), "validity is not required");
+    store(f.ws.path(), &f.k, &answer("node-a", Some("node-b"), 3, 2, InstanceKind::Test), &f.clock, 4);
+    assert!(matches!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-b"), Err(Refusal::LowerTerm { .. })), "a higher term was seen");
+    let (other, _) = key();
+    store(f.ws.path(), &other, &answer("node-a", Some("node-b"), 5, 3, InstanceKind::Test), &f.clock, 5);
+    assert_eq!(gate::accepts_placement_with(f.ws.path(), &f.local, &f.clock, "node-b"), Err(Refusal::BadSignature));
 }

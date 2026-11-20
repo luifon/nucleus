@@ -241,7 +241,8 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx) -> Result<Report> {
         if !due(st.as_ref(), s.interval_secs) {
             continue;
         }
-        let c = check::run(&s.target, work.test_instance).await;
+        // Package S3: a check that waited at the send gate records nothing.
+        let Some(c) = check::run(&work.ws, &s.target, work.test_instance).await else { continue };
         r.checked.push(s.name.clone());
         match store::record(&db, &s.name, c.up, &c.detail, s.failures, s.recover).await? {
             store::Change::Opened { event_ref, .. } => {
@@ -268,7 +269,7 @@ pub async fn run_once(work: &crate::work::pipeline::Ctx) -> Result<Report> {
     for o in store::unchecked(&db).await? {
         let Some(s) = services.iter().find(|s| s.name == o.name) else { continue };
         let Some(task) = diagnosis_ended(work, &intake_db, &o.event_ref).await? else { continue };
-        let c = check::run(&s.target, work.test_instance).await;
+        let Some(c) = check::run(&work.ws, &s.target, work.test_instance).await else { continue };
         if !store::task_checked(&db, o.id, c.up).await? || c.up {
             continue;
         }

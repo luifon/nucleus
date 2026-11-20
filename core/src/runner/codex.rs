@@ -240,6 +240,9 @@ pub struct CodexRun {
     /// [`crate::work::git::COMMAND_MARKER`]; a stop or a timeout ends the
     /// group and every process of this user that carries the marker.
     group: Option<crate::sandbox::command::CommandRecord>,
+    /// The options' workspace root and whether the daemon started the run
+    /// for the primary (package S3: the prompt's permit).
+    gate: (PathBuf, bool),
 }
 
 impl CodexRun {
@@ -276,6 +279,9 @@ impl CodexRun {
                 (program, args)
             }
         };
+        // Package S3: the start is an outward act (the program reaches its
+        // provider); the spawn itself returns at once.
+        let _permit = crate::claude_session::session_permit(opts, crate::swarm::gate::ActionKind::SessionStart, crate::claude_session::SESSION_START_MAX)?;
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(args)
             // Only the reduced environment (ADR-049 C3), then the one
@@ -302,6 +308,7 @@ impl CodexRun {
             state: State::Waiting(child),
             answer: None,
             ended_clean: false,
+            gate: (opts.workspace_root.clone(), opts.placed_by_primary),
         })
     }
 
@@ -336,6 +343,13 @@ impl AgentRun for CodexRun {
         let State::Waiting(mut child) = std::mem::replace(&mut self.state, State::Ended) else {
             return Err(RunnerError::Unsupported { runner: RunnerId::Codex, op: Operation::SubmitFollowUp }.into());
         };
+        // Package S3: the prompt's permit (maximum 0), as for a window.
+        if !self.gate.1 {
+            if let Err(e) = crate::swarm::gate::act(&self.gate.0, &crate::swarm::gate::Action { kind: crate::swarm::gate::ActionKind::SessionPrompt, max: Duration::ZERO }) {
+                self.state = State::Waiting(child);
+                return Err(e);
+            }
+        }
         let started_at = chrono::Utc::now();
         if let Some(mut stdin) = child.stdin.take() {
             // A write error shows as the process's own failure at turn end.
@@ -441,6 +455,7 @@ mod tests {
 
     fn opts(root: &std::path::Path, program: Option<super::super::Program>) -> SpawnOptions {
         SpawnOptions {
+            placed_by_primary: false,
             recorded_choice: false,
             runner_sandbox: None,
             runner: RunnerId::Codex,

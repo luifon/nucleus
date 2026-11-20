@@ -173,7 +173,7 @@ pub fn work_tools(ws: &Path, work: &WorkConfig, test_instance: bool) -> Result<(
     let need_gh = !test_instance && !work.repos.is_empty();
     let tools = super::tools::ToolPins::pin(&work.github.gh_bin, need_gh)?;
     let gh: Arc<dyn GhRunner> = match &tools.gh {
-        Some(pin) => Arc::new(github::GhCli { pin: pin.clone() }),
+        Some(pin) => Arc::new(github::GhCli { pin: pin.clone(), gate_root: ws.to_path_buf() }),
         None => Arc::new(github::NoGh),
     };
     Ok((tools, gh))
@@ -992,6 +992,9 @@ pub async fn dashboard_message(ctx: &Ctx, n: i64, text: &str, kind: ReplyKind) -
     let outcome = match handle_message(ctx, &origin, text, &msg_ref, "text", arrived, Trigger::Routed).await {
         Ok(Handled::Done(o)) => o,
         Ok(other) => bail!("a dashboard message was handled as {other:?}"),
+        // Package S3: the interpreter waited at the send gate: the message
+        // is not marked failed; the page shows the wait.
+        Err(e) if crate::swarm::gate::waits(&e).is_some() => return Err(e),
         Err(e) => {
             let err = format!("{e:#}");
             let _ = store::inbound_finish(&ctx.db, &msg_ref, "failed", Some(&clip(&err, 1_000))).await;
@@ -1217,6 +1220,8 @@ async fn interpret_row(ctx: &Ctx, row: &crate::whatsapp_queue::WorkInbound, aske
         Ok(Handled::Done(_)) => Ok(Latest::Handled),
         Ok(Handled::NotADecision) => Ok(Latest::NotADecision),
         Ok(Handled::Earlier) => Ok(Latest::NoMessage("already interpreted".into())),
+        // Package S3: a wait is not an attempt.
+        Err(e) if crate::swarm::gate::waits(&e).is_some() => Err(e),
         Err(e) => {
             let _ = store::inbound_attempt_failed(&ctx.db, &msg_ref, &clip(&format!("{e:#}"), 1_000)).await;
             Err(e)
@@ -2659,6 +2664,8 @@ pub(super) async fn settle_task_choice(ctx: &Ctx, t: &tasks::Task) -> Result<Opt
         (TaskStatus::Queued | TaskStatus::Running, _) => None,
         (_, Some(r)) => Some(r.as_str()),
         (TaskStatus::Done, None) => Some("done"),
+        // Package S3: the session never started (the send gate).
+        _ if t.error.as_deref() == Some(tasks::INTERRUPTED_BY_SEND_GATE) => Some("waited"),
         _ => Some("ended"),
     };
     let answered: Option<String> =
@@ -2699,7 +2706,8 @@ async fn task_state(ctx: &Ctx, run: &Run) -> Result<TaskState> {
         TaskStatus::Queued | TaskStatus::Running => TaskState::Running,
         _ if refusal.is_some() => TaskState::Refused { id: t.id.clone(), why: t.error.clone().unwrap_or_default() },
         TaskStatus::Done => TaskState::Done { id: t.id.clone(), result: t.result.clone().unwrap_or_default() },
-        _ if tasks::ended_by_install(&t) => TaskState::StoppedByInstall { id: t.id.clone() },
+        // An install or the send gate (package S3): the step starts again.
+        _ if tasks::ended_to_restart(&t) => TaskState::StoppedByInstall { id: t.id.clone() },
         s => TaskState::Ended {
             id: t.id.clone(),
             why: format!("the task {} ended as {}: {}", t.short_id(), s.as_str(), t.error.as_deref().unwrap_or("no reason")),
@@ -2986,7 +2994,7 @@ async fn plan_classification(ctx: &Ctx, run: &Run) -> Option<String> {
 
 /// The configured remote of the run's repo (never read from a clone).
 fn remote_for(ctx: &Ctx, repo: &str) -> Result<git::Remote> {
-    git::Remote::for_repo(&ctx.cfg.github.remote_url, repo, ctx.tools.gh.as_ref())
+    git::Remote::for_repo(&ctx.cfg.github.remote_url, repo, ctx.tools.gh.as_ref(), &ctx.ws)
         .map_err(|e| anyhow::Error::new(Fatal(format!("{e:#}"))))
 }
 
